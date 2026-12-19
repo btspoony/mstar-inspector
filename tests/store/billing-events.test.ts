@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { BILLING_EVENT_VERSION, parseBillingEvent } from "../../src/contracts/billing";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
+import { parseBillingEvent } from "../../src/contracts/billing-wire";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   applyBillingEvent,
@@ -5778,5 +5779,73 @@ describe("a full refund of a period that has not started is an accepted fact", (
     });
     expect(facts.subscription()).toMatchObject({ status: "refunded", refunded_cents: 2000 });
     expect(periodRefunds(facts)).toBe(0);
+  });
+});
+
+describe("concurrent and reordered deliveries stay idempotent", () => {
+  test("a forced identical interleave answers duplicate to the loser with one inbox, lot and admission row", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    let winner: BillingEventOutcome | undefined;
+    const racing = raceBeforeBatch(database, async () => {
+      winner = await applyOn(database, started());
+    });
+
+    expect(await applyOn(racing, started())).toEqual({ kind: "duplicate", sequence: 1 });
+    expect(winner).toEqual({ kind: "applied", sequence: 1, type: "subscription.started" });
+    expect(facts.inbox()).toEqual([{ source_event_id: "evt-1", sequence: 1, outcome: "applied" }]);
+    expect(facts.lots()).toEqual([
+      { id: `subscription:${WORKSPACE}:sub-1:${AT}`, source: "subscription", remaining_micros: INCLUDED_MICROS },
+    ]);
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_credit_entries")).toBe(1);
+    expect(facts.count("SELECT COUNT(*) AS n FROM billing_event_admission_order")).toBe(1);
+  });
+
+  test("a reordered stream replayed end to end keeps one row per event and one grant", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    const newest = started({ sequence: 5, subscriptionRef: "sub-new", periodEnd: NEXT_END });
+    const stale = started({ sourceEventId: "evt-old", sequence: 3, subscriptionRef: "sub-old" });
+
+    expect(await applyOn(database, newest)).toEqual({
+      kind: "applied",
+      sequence: 5,
+      type: "subscription.started",
+    });
+    expect(await applyOn(database, stale)).toEqual({ kind: "ignored_stale", sequence: 3 });
+    expect(await applyOn(database, stale)).toEqual({ kind: "duplicate", sequence: 3 });
+    expect(await applyOn(database, newest)).toEqual({ kind: "duplicate", sequence: 5 });
+    expect(
+      await applyOn(
+        database,
+        started({ sourceEventId: "evt-6", sequence: 6, subscriptionRef: "sub-new", periodEnd: NEXT_END }),
+        { now: new Date(PERIOD_END) },
+      ),
+    ).toEqual({ kind: "applied", sequence: 6, type: "subscription.started" });
+
+    expect(facts.inbox()).toEqual([
+      { source_event_id: "evt-old", sequence: 3, outcome: "ignored_stale" },
+      { source_event_id: "evt-1", sequence: 5, outcome: "applied" },
+      { source_event_id: "evt-6", sequence: 6, outcome: "applied" },
+    ]);
+    expect(facts.lots()).toEqual([
+      {
+        id: `subscription:${WORKSPACE}:sub-new:${AT}`,
+        source: "subscription",
+        remaining_micros: INCLUDED_MICROS,
+      },
+    ]);
+    expect(facts.entries()).toEqual([
+      {
+        id: `grant:subscription:${WORKSPACE}:sub-new:${AT}`,
+        lot_id: `subscription:${WORKSPACE}:sub-new:${AT}`,
+        kind: "grant",
+        amount_micros: INCLUDED_MICROS,
+      },
+    ]);
+    expect(await liveBalance(database)).toEqual({
+      balanceMicros: INCLUDED_MICROS,
+      includedRemainingMicros: INCLUDED_MICROS,
+    });
   });
 });

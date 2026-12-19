@@ -18,13 +18,18 @@ import type {
   BillingGatewayCommandPayload,
   BillingLotSource,
 } from "../contracts/billing";
+import { buildBillingHandoffPayload } from "../contracts/billing-wire";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { quoteBillingCatalog, quoteBillingPlan } from "../store/billing-catalog";
 import { resolveEffectiveCreditPosition } from "../store/billing-credits";
 import { readWorkspaceBillingProjection } from "../store/billing-projection";
 import { readD1Bookmark, sessionForRead } from "../store/d1-session";
 import type { D1Like } from "../store/types";
-import { billingHandoffConfig, signBillingHandoffPayload } from "../worker/billing-gateway";
+import {
+  billingHandoffConfig,
+  encodeBillingHandoffPayload,
+  signBillingHandoffPayload,
+} from "../worker/billing-gateway";
 import { deploymentModeOf } from "../worker/env";
 import { effectiveAppCap, PRO_PLAN_ID, resolveWorkspacePlan } from "./entitlement";
 import { canManageRole, requireMember, tenantNotFound, type DashboardContext } from "./index";
@@ -420,46 +425,9 @@ async function dispatchCommand(
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + 300;
 
-  let payloadObj: Record<string, unknown>;
-  switch (pinned.kind) {
-    case "subscription.checkout":
-      payloadObj = {
-        version: 1,
-        commandId,
-        workspaceId,
-        kind: "subscription.checkout",
-        planId: pinned.planId,
-        catalogVersionId: pinned.catalogVersionId,
-        returnUrl,
-        iat,
-        exp,
-      };
-      break;
-    case "subscription.portal":
-      payloadObj = {
-        version: 1,
-        commandId,
-        workspaceId,
-        kind: "subscription.portal",
-        returnUrl,
-        iat,
-        exp,
-      };
-      break;
-    case "subscription.cancel":
-      payloadObj = {
-        version: 1,
-        commandId,
-        workspaceId,
-        kind: "subscription.cancel",
-        atPeriodEnd: true,
-        returnUrl,
-        iat,
-        exp,
-      };
-      break;
-  }
-  const payload = base64urlEncode(new TextEncoder().encode(JSON.stringify(payloadObj)));
+  const payload = encodeBillingHandoffPayload(
+    buildBillingHandoffPayload({ commandId, workspaceId, command: pinned, returnUrl, iat, exp }),
+  );
   const signature = await signBillingHandoffPayload(config.secret, payload);
   return c.json(
     { commandId, handoffUrl: config.handoffUrl, payload, signature },

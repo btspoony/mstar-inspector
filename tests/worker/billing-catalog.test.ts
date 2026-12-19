@@ -7,6 +7,7 @@ import {
   BILLING_TIMESTAMP_WINDOW_SEC,
   signBillingRequest,
 } from "../../src/worker/billing-gateway";
+import { BillingCatalogResponseSchema } from "../../src/contracts/billing-wire";
 import { billingCatalogApp } from "../../src/worker/billing-catalog";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
@@ -344,7 +345,8 @@ describe("the catalog payload contract", () => {
     });
     const response = await signedPost(JSON.stringify(payload), { env: saasEnv(db) });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
+    const body = BillingCatalogResponseSchema.parse(await response.json());
+    expect(body).toEqual({
       ok: true,
       generatedAt: AT,
       applied: 1,
@@ -357,6 +359,27 @@ describe("the catalog payload contract", () => {
       .get(`pro:${AT}`) as { price_cents: number | null };
     expect(row.price_cents).toBeNull();
   });
+
+  test("accepts a whitespace-only sku and ignores an unknown whitespace-only planId", async () => {
+    const db = createMigratedTestD1();
+    const payload = snapshot({
+      plans: [
+        { planId: "pro", sku: " ", priceCents: 2000, currency: "USD", billingPeriod: "month", active: true },
+        { planId: " ", sku: "x", priceCents: 2000, currency: "USD", billingPeriod: "month", active: true },
+      ],
+    });
+    const response = await signedPost(JSON.stringify(payload), { env: saasEnv(db) });
+    expect(response.status).toBe(200);
+    const body = BillingCatalogResponseSchema.parse(await response.json());
+    expect(body).toEqual({
+      ok: true,
+      generatedAt: AT,
+      applied: 1,
+      unchanged: 0,
+      ignored: [" "],
+      catalogVersions: { pro: `pro:${AT}` },
+    });
+  });
 });
 
 describe("the catalog webhook applies, replays, rejects stale and conflicts", () => {
@@ -365,7 +388,8 @@ describe("the catalog webhook applies, replays, rejects stale and conflicts", ()
     const response = await signedPost(JSON.stringify(snapshot()), { env: saasEnv(db) });
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(await response.json()).toEqual({
+    const body = BillingCatalogResponseSchema.parse(await response.json());
+    expect(body).toEqual({
       ok: true,
       generatedAt: AT,
       applied: 2,
@@ -393,7 +417,8 @@ describe("the catalog webhook applies, replays, rejects stale and conflicts", ()
     expect((await signedPost(body, { env: saasEnv(db) })).status).toBe(200);
     const replay = await signedPost(body, { env: saasEnv(db) });
     expect(replay.status).toBe(200);
-    expect(await replay.json()).toEqual({
+    const replayBody = BillingCatalogResponseSchema.parse(await replay.json());
+    expect(replayBody).toEqual({
       ok: true,
       generatedAt: AT,
       applied: 0,
@@ -423,7 +448,8 @@ describe("the catalog webhook applies, replays, rejects stale and conflicts", ()
       { env: saasEnv(db) },
     );
     expect(unchanged.status).toBe(200);
-    expect(await unchanged.json()).toEqual({
+    const unchangedBody = BillingCatalogResponseSchema.parse(await unchanged.json());
+    expect(unchangedBody).toEqual({
       ok: true,
       generatedAt: LATER,
       applied: 0,

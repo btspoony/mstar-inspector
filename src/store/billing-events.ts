@@ -16,13 +16,13 @@
  */
 import {
   BILLING_EVENT_VERSION,
-  parseBillingEvent,
   type BillingCatalogVersion,
   type BillingEventEnvelope,
   type BillingEventRejection,
   type BillingEventSource,
   type BillingEventType,
 } from "../contracts/billing";
+import { parseBillingEvent } from "../contracts/billing-wire";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { resolveWorkspacePlan } from "../dashboard/entitlement";
 import { planBillingCatalogSnapshot } from "./billing-catalog";

@@ -209,6 +209,17 @@ async function mount(options: {
   };
   const calls: Call[] = [];
   const submissions: FormSubmission[] = [];
+  const history = { replaced: [] as string[], pushed: 0 };
+  const realReplaceState = win.history.replaceState;
+  const realPushState = win.history.pushState;
+  win.history.replaceState = (...args: Parameters<typeof realReplaceState>) => {
+    if (typeof args[2] === "string") history.replaced.push(args[2]);
+    realReplaceState.apply(win.history, args);
+  };
+  win.history.pushState = (...args: Parameters<typeof realPushState>) => {
+    history.pushed += 1;
+    realPushState.apply(win.history, args);
+  };
   const realFetch = globalThis.fetch;
   const realSubmit = win.HTMLFormElement.prototype.submit;
   win.HTMLFormElement.prototype.submit = function recordSubmit(this: HTMLFormElement) {
@@ -250,6 +261,7 @@ async function mount(options: {
   const node = container as unknown as DomElement;
   return {
     win,
+    history,
     calls,
     submissions,
     node,
@@ -259,6 +271,8 @@ async function mount(options: {
     },
     async close() {
       await act(async () => root.unmount());
+      win.history.replaceState = realReplaceState;
+      win.history.pushState = realPushState;
       win.HTMLFormElement.prototype.submit = realSubmit;
       globalThis.fetch = realFetch;
       cleanup();
@@ -748,42 +762,149 @@ describe("WorkspacePlanUsage — billing return banner", () => {
   ] as const;
 
   for (const [billing, key] of CASES) {
-    test(`billing=${billing} shows the localized notice and strips the return query`, async () => {
+    test(`billing=${billing} strips foreign params before usage resolves and clears its own keys after the banner renders`, async () => {
+      let searchDuringUsage = "";
+      let hashDuringUsage = "";
+      const respond = defaultHandler();
       const view = await mount({
         locale: "zh_CN",
-        url: `${PATH}?keep=1&billing=${billing}&code=provider_code&tab=usage#records`,
+        url: `${PATH}?session_id=sess_provider_1&sig=provider_signature&keep=1&billing=${billing}&code=provider_code&tab=usage#records`,
+        respond: (call) => {
+          if (call.url.endsWith("/api/settings/review-usage")) {
+            searchDuringUsage = window.location.search;
+            hashDuringUsage = window.location.hash;
+          }
+          return respond(call);
+        },
       });
       try {
+        expect(searchDuringUsage).toBe(`?billing=${billing}&code=provider_code`);
+        expect(hashDuringUsage).toBe("#records");
         expect(view.text()).toContain(t("zh_CN", key));
-        expect(view.win.location.search).toBe("?keep=1&tab=usage");
+        expect(view.win.location.search).toBe("");
         expect(view.win.location.hash).toBe("#records");
         expect(view.win.location.pathname).toBe("/dashboard/ws_acme/settings");
+        expect(view.history.replaced).toEqual([
+          `/dashboard/ws_acme/settings?billing=${billing}&code=provider_code#records`,
+          "/dashboard/ws_acme/settings#records",
+        ]);
+        expect(view.history.pushed).toBe(0);
+        expect(view.text()).not.toContain("sess_provider_1");
+        expect(view.text()).not.toContain("provider_signature");
       } finally {
         await view.close();
       }
     });
   }
 
-  test("a clean mount shows no return banner and leaves the URL untouched", async () => {
-    const view = await mount({ locale: "en" });
+  test("a return without foreign keys is rewritten once", async () => {
+    const view = await mount({
+      locale: "en",
+      url: `${PATH}?billing=checkout_complete`,
+    });
     try {
-      for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+      expect(view.text()).toContain(t("en", "workspace.billingReturnCheckoutComplete"));
       expect(view.win.location.search).toBe("");
+      expect(view.history.replaced).toEqual(["/dashboard/ws_acme/settings"]);
+      expect(view.history.pushed).toBe(0);
     } finally {
       await view.close();
     }
   });
 
-  test("prototype-named billing values show no banner and are stripped", async () => {
+  test("a failed usage read keeps Inspector's keys until the retry shows the banner", async () => {
+    let usageReads = 0;
+    const base = defaultHandler();
+    const view = await mount({
+      locale: "en",
+      url: `${PATH}?billing=checkout_complete&code=provider_code#records`,
+      respond: (call) => {
+        if (call.url.endsWith("/api/settings/review-usage")) {
+          usageReads += 1;
+          return usageReads === 1
+            ? json({ error: "boom" }, 500)
+            : json(usagePayload());
+        }
+        return base(call);
+      },
+    });
+    try {
+      expect(view.win.location.search).toBe("?billing=checkout_complete&code=provider_code");
+      expect(view.text()).toContain(t("en", "common.loadFailed"));
+      expect(view.text()).not.toContain(t("en", "workspace.billingReturnCheckoutComplete"));
+      await click(view.win, view.buttonByText(t("en", "common.retry")));
+      await flush();
+      expect(view.text()).toContain(t("en", "workspace.billingReturnCheckoutComplete"));
+      expect(view.win.location.search).toBe("");
+      expect(view.win.location.hash).toBe("#records");
+      expect(view.history.pushed).toBe(0);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("foreign-only query parameters are stripped on mount with no banner", async () => {
+    const view = await mount({
+      locale: "en",
+      url: `${PATH}?session_id=sess_provider_1&sig=provider_signature#records`,
+    });
+    try {
+      for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+      expect(view.win.location.search).toBe("");
+      expect(view.win.location.hash).toBe("#records");
+      expect(view.win.location.pathname).toBe("/dashboard/ws_acme/settings");
+      expect(view.history.replaced).toEqual(["/dashboard/ws_acme/settings#records"]);
+      expect(view.history.pushed).toBe(0);
+      expect(view.text()).not.toContain("sess_provider_1");
+      expect(view.text()).not.toContain("provider_signature");
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("a self-hosted mount clears billing return keys without showing a banner", async () => {
+    const view = await mount({
+      locale: "en",
+      deploymentMode: "self-hosted",
+      url: `${PATH}?billing=checkout_complete&code=provider_code&sig=provider_signature#records`,
+    });
+    try {
+      for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+      expect(view.win.location.search).toBe("");
+      expect(view.win.location.hash).toBe("#records");
+      expect(view.win.location.pathname).toBe("/dashboard/ws_acme/settings");
+      expect(view.history.replaced).toEqual(["/dashboard/ws_acme/settings#records"]);
+      expect(view.history.pushed).toBe(0);
+      expect(view.text()).not.toContain("provider_signature");
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("a clean mount shows no return banner and leaves the URL untouched", async () => {
+    const view = await mount({ locale: "en" });
+    try {
+      for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+      expect(view.win.location.search).toBe("");
+      expect(view.history.replaced).toEqual([]);
+      expect(view.history.pushed).toBe(0);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("unknown billing values show no banner and clear the whole query", async () => {
     for (const billing of ["constructor", "__proto__", "toString"]) {
       const view = await mount({
         locale: "en",
-        url: `${PATH}?billing=${billing}&keep=1`,
+        url: `${PATH}?billing=${billing}&session_id=sess_provider_1&keep=1`,
       });
       try {
         for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
-        expect(view.win.location.search).toBe("?keep=1");
+        expect(view.win.location.search).toBe("");
         expect(view.text()).not.toContain(billing);
+        expect(view.history.replaced.at(-1)).toBe("/dashboard/ws_acme/settings");
+        expect(view.history.pushed).toBe(0);
       } finally {
         await view.close();
       }

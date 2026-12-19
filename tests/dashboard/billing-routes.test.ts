@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
+import { BillingHandoffPayloadSchema } from "../../src/contracts/billing-wire";
 import { APP_ROUTES } from "../../src/dashboard/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { ensureBillingCatalogSnapshot, quoteBillingPlan } from "../../src/store/billing-catalog";
@@ -355,7 +356,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
       expect(body.signature).toMatch(/^[0-9a-f]{64}$/);
       expect(body.signature).toBe(await hmacHex(GATEWAY_SECRET, body.payload));
       bodies.push(body);
-      const decoded = decodeHandoff(body);
+      const decoded = BillingHandoffPayloadSchema.parse(decodeHandoff(body));
       expect(decoded.returnUrl).toBe("https://worker.local/dashboard/ws-acme/settings");
       expect(Math.abs(Number(decoded.iat) - nowSec)).toBeLessThanOrEqual(5);
       expect(Number(decoded.exp) - Number(decoded.iat)).toBe(300);
@@ -397,6 +398,13 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
       kind: "subscription.cancel",
       atPeriodEnd: true,
     });
+    for (const [body, kind] of [
+      [checkout!, "subscription.checkout"],
+      [portal!, "subscription.portal"],
+      [cancel!, "subscription.cancel"],
+    ] as const) {
+      expect(BillingHandoffPayloadSchema.parse(decodeHandoff(body)).kind).toBe(kind);
+    }
     expect(Object.keys(decodeHandoff(cancel!)).sort()).toEqual(
       ["version", "commandId", "workspaceId", "kind", "atPeriodEnd", "returnUrl", "iat", "exp"].sort(),
     );

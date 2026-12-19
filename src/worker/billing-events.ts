@@ -10,6 +10,7 @@
  */
 import { Hono } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
+import { bodyOf, statusOf } from "../contracts/billing-wire";
 import { applyBillingEvent, type BillingEventOutcome } from "../store/billing-events";
 import { writeWorkerLog } from "../observability/workers-log";
 import { billingGatewaySecret, verifyBillingRequest } from "./billing-gateway";
@@ -22,49 +23,6 @@ export type BillingEventRouteEnv = {
   DEPLOYMENT_MODE?: string;
   BILLING_GATEWAY_SECRET?: string;
 };
-
-/**
- * Outcome → HTTP status. A duplicate is a 200 (the sender's retry succeeded
- * vacuously), a conflict and a rejection are the sender's problem (409/400),
- * and a stale or deferred event was accepted and recorded, so it is a 200.
- */
-function statusOf(outcome: BillingEventOutcome): 200 | 400 | 409 | 500 {
-  switch (outcome.kind) {
-    case "applied":
-    case "duplicate":
-    case "deferred":
-    case "ignored_stale":
-      return 200;
-    case "conflict":
-      return 409;
-    case "rejected":
-      return 400;
-    case "refused":
-      return 500;
-  }
-}
-
-/** The canonical answer: the outcome kind plus the event's own sequence. */
-function bodyOf(outcome: BillingEventOutcome): Record<string, unknown> {
-  switch (outcome.kind) {
-    case "applied":
-      return { outcome: "applied", sequence: outcome.sequence };
-    case "deferred":
-      return { outcome: "deferred", sequence: outcome.sequence, dueAt: outcome.dueAt };
-    case "duplicate":
-      // The stored receipt's frozen position, so a sender can tell an exact
-      // replay from a reordering without re-reading the inbox.
-      return { outcome: "duplicate", sequence: outcome.sequence };
-    case "ignored_stale":
-      return { outcome: "ignored_stale", sequence: outcome.sequence };
-    case "conflict":
-      return { outcome: "conflict" };
-    case "rejected":
-      return { outcome: "rejected", code: outcome.code, field: outcome.field };
-    case "refused":
-      return { outcome: "refused" };
-  }
-}
 
 /** The sources the signed intake can prove; anything else is not logged. */
 const INTAKE_SOURCES: Record<string, true> = { gateway: true, operator: true, system: true };

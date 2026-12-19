@@ -26,7 +26,16 @@
     "handoffRequest.formBody",
     "handoffRequest.payloadJson",
     "handoffResponse.status",
-    "handoffResponse.location"
+    "handoffResponse.location",
+    "eventsRequest.method",
+    "eventsRequest.path",
+    "eventsRequest.headers.content-type",
+    "eventsRequest.headers.x-billing-timestamp",
+    "eventsRequest.headers.x-billing-signature",
+    "eventsRequest.rawBody",
+    "eventsResponse",
+    "eventReceipts",
+    "handoffPayloads"
   ],
-  "semanticDigest": "f406e935fc0584a71e7f0bacd3f444c19b3e29e8eae46fb5daf5ff6deb6c4f43"
+  "semanticDigest": "80ed9061d69f3e27c3559f6fdd264d8c8ffa42ec293fec2dd29ac75877a5911a"
 }
