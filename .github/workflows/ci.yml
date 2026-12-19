@@ -97,6 +97,12 @@ jobs:
           (cd "$TMP" && bun install --frozen-lockfile)
           rm -rf "$TMP"
 
+      # The tracked billing wire fixture is rendered from the shared route
+      # schemas. A schema change without `--write`, or a hand edit, fails here,
+      # offline: no sibling checkout is needed for this step.
+      - name: Billing wire fixture
+        run: bun scripts/billing-wire-fixture.ts --check
+
       - name: Typecheck
         run: bun run typecheck
 
