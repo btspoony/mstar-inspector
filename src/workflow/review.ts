@@ -1238,15 +1238,6 @@ export async function runReviewAttemptWorkflow(
   step: WorkflowStep,
   enqueueSuccessor: SuccessorQueue,
 ): Promise<void> {
-  // A resumed invocation must not issue timestamps before facts already written
-  // for this attempt: acquire the shared clock (one owner) seeded from the
-  // persisted floor. One bounded, best-effort read at workflow start, outside
-  // every domain step. Overlapping invocations each hold their own owner, so a
-  // tail release decrements rather than erasing a live clock.
-  acquireAttemptEventClock(
-    ref.attemptId,
-    await readAttemptEventClock(deps.env.DB, ref.attemptId, deliveryKeyOf(ref.payload)),
-  );
   const cleanup: CleanupInput = {};
   let handedOff = false;
   let settlementOwed = false;
@@ -1264,6 +1255,15 @@ export async function runReviewAttemptWorkflow(
     pendingHandoff = mergeHandoffs(pendingHandoff, handoff);
   };
   try {
+    // A resumed invocation must not issue timestamps before facts already written
+    // for this attempt: acquire the shared clock (one owner) seeded from the
+    // persisted floor. One bounded, best-effort read inside the guarded body.
+    // Overlapping invocations each hold their own owner, so a tail release
+    // decrements rather than erasing a live clock.
+    acquireAttemptEventClock(
+      ref.attemptId,
+      await readAttemptEventClock(deps.env.DB, ref.attemptId, deliveryKeyOf(ref.payload)),
+    );
     if ((await ensureHostChannel(deps, ref)) === "paused") {
       await settleSkippedRow(deps, ref.payload, ref.payload.head_sha, "review paused", { paused: true });
       return;
@@ -1585,6 +1585,17 @@ export async function runReviewAttemptWorkflow(
         if (!(err instanceof Error && err.name === "WorkflowTimeoutError")) {
           waitPlatformFault = err;
           waitPlatformFaulted = true;
+          deps.log.warn(
+            {
+              ...payloadIdentityFields(ref.payload),
+              event: "review_wait_platform_fault",
+              attempt_id: ref.attemptId,
+              error_cause: `${err instanceof Error ? err.name : typeof err}: ${redactSecrets(
+                err instanceof Error ? err.message : String(err),
+              )}`,
+            },
+            "wait-runner platform fault — rethrowing without settlement so a live runner is never raced",
+          );
           throw err;
         }
         waited = { outcome: "timeout" };

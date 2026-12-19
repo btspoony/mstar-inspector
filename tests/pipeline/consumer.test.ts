@@ -170,6 +170,7 @@ const {
   bindUnboundThreads,
   capRetryDelaysSeconds,
   createReviewConsumer,
+  QUEUE_MAX_ATTEMPTS,
 } = await loadConsumer();
 
 let h = createConsumerHarness();
@@ -886,6 +887,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     h.commenterState.preparedReviewError = new Error("post failed");
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow("post failed");
@@ -899,6 +901,7 @@ describe("createReviewConsumer", () => {
   test("sandbox exec failure → failure row (stage=sandbox) + rethrow, destroy (AL-6)", async () => {
     h.sandbox.error = new Error("container unavailable");
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow("container unavailable");
@@ -1073,6 +1076,7 @@ describe("createReviewConsumer", () => {
     const db = await createSeededTestD1();
     const check = attachedCheck("attempt-provisioning-unavailable");
     h.sandbox.provisionOutcome = "unavailable";
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
       ...h.overrides,
       checks: check.hooks,
@@ -1153,6 +1157,7 @@ describe("createReviewConsumer", () => {
       response: { headers: { "retry-after": "60" } },
     });
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow("Forbidden");
@@ -1167,6 +1172,7 @@ describe("createReviewConsumer", () => {
   test("token mint failure → failure row (stage=pipeline, GitHub auth not sandbox) + rethrow, destroy", async () => {
     h.commenterState.tokenError = new Error("installation token mint failed");
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow("installation token mint failed");
@@ -1180,6 +1186,7 @@ describe("createReviewConsumer", () => {
   test("clone exitCode !== 0 → failure row (stage=sandbox) + rethrow, destroy, no post/insert", async () => {
     h.sandbox.cloneExitCode = 128;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/clone failed/);
@@ -1207,6 +1214,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = "review: session failed: boom\nprovider echo: opencode-key\n";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     const message = await consumer(h.makeBatch(makePayload())).then(
@@ -1230,6 +1238,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = "";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1241,6 +1250,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStdout = "✓✓";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     const message = await consumer(h.makeBatch(makePayload())).then(
@@ -1255,6 +1265,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = `${"x".repeat(5000)}\nrunner: seat budget exceeded after 600s\n`;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     const message = await consumer(h.makeBatch(makePayload())).then(
@@ -1357,6 +1368,7 @@ describe("createReviewConsumer", () => {
       attributionEntries(attributeChain(verdicts)),
     );
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     const message = await consumer(h.makeBatch(makePayload())).then(
@@ -1402,14 +1414,15 @@ describe("createReviewConsumer", () => {
     ]);
   });
 
-  test("a terminal workflow failure stamps the claim on the FIRST delivery — there is no retry ladder on this route", async () => {
+  test("a workflow failure below the queue cap stamps the failed claim and retries the delivery", async () => {
     h.sandbox.runnerExitCode = 1;
     h.queueState.attempts = 3;
     const db = await createSeededTestD1();
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
-    await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/runner failed/);
+    await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
 
+    expect(h.messageRetryCalls).toEqual([{ attempts: 3, delaySeconds: 15 }]);
     expect(h.messageAckCalls).toHaveLength(0);
     expect(h.kvPuts).toEqual([
       {
@@ -1445,7 +1458,7 @@ describe("createReviewConsumer", () => {
         {
           id: "m-healthy",
           timestamp: new Date(),
-          attempts: 1,
+          attempts: QUEUE_MAX_ATTEMPTS,
           body: makePayload(),
           retry: () => {},
           ack: () => {},
@@ -1453,7 +1466,7 @@ describe("createReviewConsumer", () => {
         {
           id: "m-legacy",
           timestamp: new Date(),
-          attempts: 1,
+          attempts: QUEUE_MAX_ATTEMPTS,
           body: legacyPayload as ReviewJobPayload,
           retry: () => {},
           ack: () => {},
@@ -1478,6 +1491,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.numstatExitCode = 1;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/numstat failed/);
@@ -1503,6 +1517,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.numstatStderr = `fatal: bad object (challenge ${secretToken})`;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     const message = await h.expectFailureRedacted(consumer, db, { secret: secretToken, tail: "challenge" });
@@ -1514,6 +1529,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffExitCode = 1;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1539,6 +1555,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffExitCode = 1;
     h.sandbox.diffStderr = `HTTP 401: Bad credentials (challenge ${secretToken})`;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     const message = await h.expectFailureRedacted(consumer, db, { secret: secretToken, tail: "challenge" });
@@ -1590,6 +1607,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffExitCode = 1;
     h.sandbox.diffStderr = "HTTP 401: Bad credentials (https://api.github.com/repos/acme/widgets/pulls/42)";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1610,6 +1628,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffStderr = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
     h.sandbox.diffBaseRef = "";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1632,6 +1651,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffStderr = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
     h.sandbox.baseRefExitCode = 1;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1657,6 +1677,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffStderr = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
     h.sandbox.mergeBaseExitCode = 128;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1687,6 +1708,7 @@ describe("createReviewConsumer", () => {
       h.sandbox.diffStderr = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
       h.sandbox.mergeBaseSha = answer;
       const db = await createSeededTestD1();
+      h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
       const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
       await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1718,6 +1740,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffStderr = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
     h.sandbox.diffBaseRef = "main; rm -rf /";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1741,6 +1764,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffStderr = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
     h.sandbox.fetchExitCode = 128;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1774,6 +1798,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.fetchExitCode = 128;
     h.sandbox.fetchStderr = `fatal: could not read Username (challenge ${secretToken})`;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await h.expectFailureRedacted(consumer, db, {
@@ -1794,6 +1819,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.diffStderr = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
     h.sandbox.localDiffExitCode = 1;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -1915,6 +1941,7 @@ describe("createReviewConsumer", () => {
     const clock = { now: realNow() };
     try {
       Date.now = () => clock.now;
+      h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
       const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
         ...h.overrides,
         attemptCapMs: 1_200_000,
@@ -2440,6 +2467,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.writeInputExitCode = 1;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/runner input write failed/);
@@ -2487,6 +2515,7 @@ describe("createReviewConsumer", () => {
   test("an input write its own step cap killed stays a generic write error", async () => {
     h.sandbox.writeInputExitCode = 124;
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), undefined, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -2681,6 +2710,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = "review: session failed: boom";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/runner failed/);
@@ -2713,6 +2743,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = "review: session failed: boom";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/runner failed/);
@@ -2729,6 +2760,7 @@ describe("createReviewConsumer", () => {
     h.sandbox.resolvedSha = "";
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(
@@ -2990,6 +3022,7 @@ describe("createReviewConsumer", () => {
       TEST_APP_ID,
       "",
     );
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -3042,7 +3075,7 @@ describe("createReviewConsumer", () => {
         {
           id: "m-healthy",
           timestamp: new Date(),
-          attempts: 1,
+          attempts: QUEUE_MAX_ATTEMPTS,
           body: makePayload(),
           retry: () => {},
           ack: () => {},
@@ -3050,7 +3083,7 @@ describe("createReviewConsumer", () => {
         {
           id: "m-comma",
           timestamp: new Date(),
-          attempts: 1,
+          attempts: QUEUE_MAX_ATTEMPTS,
           body: makePayload({ botRef: { appId: commaAppId, botId: commaAppId }, targetId: `target-${commaAppId}` }),
           retry: () => {},
           ack: () => {},
@@ -3121,7 +3154,7 @@ describe("createReviewConsumer", () => {
         {
           id: "m-healthy",
           timestamp: new Date(),
-          attempts: 1,
+          attempts: QUEUE_MAX_ATTEMPTS,
           body: makePayload(),
           retry: () => {},
           ack: () => {},
@@ -3129,7 +3162,7 @@ describe("createReviewConsumer", () => {
         {
           id: "m-override",
           timestamp: new Date(),
-          attempts: 1,
+          attempts: QUEUE_MAX_ATTEMPTS,
           body: makePayload({ botRef: { appId: overrideAppId, botId: overrideAppId }, targetId: `target-${overrideAppId}` }),
           retry: () => {},
           ack: () => {},
@@ -3284,6 +3317,47 @@ describe("createReviewConsumer", () => {
     expect(Object.values(runnerEnv)).not.toContain("must-not-leak");
     expect(Object.values(runnerEnv)).not.toContain("env-gemini-not-app");
     expect(JSON.stringify(runnerCredentialPools())).not.toContain("must-not-leak");
+  });
+
+  test("a processMessage throw below the queue cap retries the message with 15s and records consumer_delivery_retry", async () => {
+    h.sandbox.runnerExitCode = 1;
+    h.sandbox.runnerStderr = "review: session failed: boom";
+    const db = await createSeededTestD1();
+    const pending: Promise<unknown>[] = [];
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never }),
+      h.testLog,
+      h.overrides,
+      { waitUntil: (promise) => pending.push(promise) },
+    );
+
+    await expect(consumer(h.makeBatch(makePayload()))).resolves.toBeUndefined();
+    await Promise.all(pending);
+
+    expect(h.messageRetryCalls).toEqual([{ attempts: 1, delaySeconds: 15 }]);
+    expect(h.messageAckCalls).toHaveLength(0);
+    const rows = db.raw
+      .query("SELECT data_json FROM review_attempt_events WHERE event = 'consumer_delivery_retry'")
+      .all() as Array<{ data_json: string }>;
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]!.data_json)).toMatchObject({
+      handler: "process_message",
+      delay_s: 15,
+      delivery_attempt: 1,
+    });
+  });
+
+  test("a processMessage throw at the queue cap rethrows instead of retrying", async () => {
+    h.sandbox.runnerExitCode = 1;
+    h.sandbox.runnerStderr = "review: session failed: boom";
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
+    const db = await createSeededTestD1();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/runner failed/);
+
+    expect(h.messageRetryCalls).toHaveLength(0);
+    expect(h.messageAckCalls).toHaveLength(0);
   });
 
   test("a live admission row for the PR → guard-held delayed retry (15s), no throw, no post/insert (BB-3)", async () => {
@@ -4314,9 +4388,10 @@ describe("createReviewConsumer", () => {
     expect(inflightRows(db)).toHaveLength(0);
   });
 
-  test("real failures keep the throw → queue retry → DLQ behavior (BB-3 unchanged)", async () => {
+  test("a real failure at the queue cap rethrows and keeps the DLQ behavior (BB-3)", async () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = "review: session failed: boom";
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const db = await createSeededTestD1();
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
@@ -5493,6 +5568,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
         return db.prepare(query);
       },
     } as typeof db;
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: failingDb as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow("d1 down at staging");
@@ -5906,6 +5982,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     h.commenterState.preparedReviewError = new Error("socket hangup after send");
     const db = await createSeededTestD1();
     const terminalizeCalls: Array<{ publicationId: string | null; outcome: string }> = [];
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
       ...h.overrides,
       checks: {
@@ -5944,6 +6021,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
       },
     } as typeof db2;
     const terminalizeCalls2: Array<{ publicationId: string | null; outcome: string }> = [];
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer2 = createReviewConsumer(await h.makeEnv({ DB: failingDb as never }), h.testLog, {
       ...h.overrides,
       checks: {
@@ -5969,6 +6047,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     h.commenterState.preparedReviewError = Object.assign(new Error("error code: 502"), { status: 502 });
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
       ...h.overrides,
       checks: {
@@ -6387,6 +6466,7 @@ describe("definitive pre-send rejection in the consumer (spec §7.7, P67-QC-010)
     h.commenterState.preparedReviewError = new Error("socket hangup after send");
     const db = await createSeededTestD1();
     const terminalized: Array<{ outcome: string; publicationId: string | null }> = [];
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
       ...h.overrides,
       checks: {
@@ -7029,6 +7109,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
   test("a bot with no review target is a DLQ failure, never a review on defaulted configuration", async () => {
     const db = await createSeededTestD1();
     db.raw.prepare("DELETE FROM review_targets WHERE app_id = ?").run(TEST_APP_ID);
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -7223,6 +7304,7 @@ describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
     h.sandbox.runnerExitCode = 1;
     h.sandbox.runnerStderr = "review: session failed: boom";
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const adapter = checksAdapterFor(db);
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
       ...h.overrides,
@@ -9707,6 +9789,7 @@ describe("workspace attribution gate (one read face)", () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
     dropWorkspaceMapping(db);
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
@@ -9726,6 +9809,7 @@ describe("workspace attribution gate (one read face)", () => {
 
   test("a genuinely missing App takes the same not-found path", async () => {
     const db = await createSeededTestD1();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(
@@ -9960,6 +10044,7 @@ describe("usage ledger (migration 0031)", () => {
   test("a soft-deleted workspace is unresolvable — fail closed before any sandbox or usage row", async () => {
     const db = await createSeededTestD1();
     db.raw.prepare("UPDATE workspaces SET deleted_at = datetime('now') WHERE id = 'default'").run();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/or its workspace is deleted/);
@@ -10138,6 +10223,7 @@ describe("usage ledger (migration 0031)", () => {
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
     h.sandbox.runnerExitCode = 1;
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(/runner failed/);
     expect(usageRows(db).map((row) => row.seq)).toEqual([1]);
 
@@ -10247,6 +10333,7 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
     seedClaim(db, payload, 9001, "queued");
 
     db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = ?").run(TEST_APP_ID);
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
       h.testLog,
@@ -10373,6 +10460,7 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
        VALUES ('review.concurrency.system', '1', datetime('now'), 'tester')`,
     ).run();
     await seedInflight(db, { owner: "other", repo: "app", pr_number: 7, workspace_id: "other" });
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: dbFailingOn(db, "SET state = 'queued', payload_json") as never }),
       h.testLog,
@@ -10437,6 +10525,7 @@ describe("comment-trigger claim consumption (migration 0048)", () => {
   test("a job without comment_id never touches the claim table", async () => {
     const db = await createSeededTestD1();
     db.raw.prepare("UPDATE github_apps SET status = 'disabled' WHERE id = ?").run(TEST_APP_ID);
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const consumer = createReviewConsumer(
       await h.makeEnv({ DB: db as never }),
       h.testLog,

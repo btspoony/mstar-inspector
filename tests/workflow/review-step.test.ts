@@ -3158,6 +3158,13 @@ describe("the detached paid step", () => {
     expect(steps).not.toContain("settle-runner");
     expect(steps).not.toContain("settle-failure");
     expect(steps).not.toContain("cleanup");
+    const fault = h.logLines.find((line) => line.fields.event === "review_wait_platform_fault");
+    expect(fault).toBeDefined();
+    expect(fault!.level).toBe("warn");
+    expect(fault!.fields.attempt_id).toBe(ATTEMPT_ID);
+    expect(String(fault!.fields.error_cause)).toBe(
+      "WorkflowInternalError: workflow engine connection lost",
+    );
   });
 
   test("the Coordinator is told runnerLaunched after launch and attemptFinished in finally", async () => {

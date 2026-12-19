@@ -3,6 +3,7 @@ import type { ExecutionContext, MessageBatch } from "@cloudflare/workers-types";
 import "../helpers/cloudflare-workers-mock";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
+import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 
 const { default: worker, runReviewQueueBatch } = await import("../../src/worker/index");
 
@@ -41,6 +42,32 @@ async function fakeConsumer(): Promise<never> {
 
 const CTX = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
 const BATCH = { queue: "review", messages: [] } as unknown as MessageBatch<never>;
+
+function batchWithMessages(
+  messages: Array<{ attempts: number; retry?: ((options?: { delaySeconds?: number }) => void) | null }>,
+): { batch: MessageBatch<never>; retries: Array<{ delaySeconds?: number }> } {
+  const retries: Array<{ delaySeconds?: number }> = [];
+  const batch = {
+    queue: "review",
+    messages: messages.map((message, index) => ({
+      id: `m-${index}`,
+      timestamp: new Date(),
+      attempts: message.attempts,
+      body: {},
+      ...(message.retry === null
+        ? {}
+        : {
+            retry:
+              message.retry ??
+              ((options?: { delaySeconds?: number }) => {
+                retries.push(options ?? {});
+              }),
+          }),
+      ack: () => {},
+    })),
+  } as unknown as MessageBatch<never>;
+  return { batch, retries };
+}
 
 function store(db: TestD1, value: string): void {
   db.raw
@@ -132,6 +159,49 @@ describe("the review route's deployment gate", () => {
     const line = JSON.parse(warnLines[0]!) as Record<string, unknown>;
     expect(line.answer).toBe("unreadable-state");
     expect(line.gate_reason).toBe("read-failed");
+  });
+
+  test("an unreadable read below the cap retries each message with a 15s delay and returns", async () => {
+    reset();
+    const failing = {
+      prepare() {
+        throw new Error("settings unavailable");
+      },
+    };
+    const { batch, retries } = batchWithMessages([{ attempts: 1 }, { attempts: QUEUE_MAX_ATTEMPTS - 1 }]);
+
+    await expect(
+      runReviewQueueBatch(batch, { DB: failing } as never, CTX, fakeConsumer),
+    ).resolves.toBeUndefined();
+
+    expect(retries).toEqual([{ delaySeconds: 15 }, { delaySeconds: 15 }]);
+    expect(settlements).toHaveLength(0);
+    expect(logLines).toHaveLength(1);
+    const line = JSON.parse(logLines[0]!) as Record<string, unknown>;
+    expect(line.event).toBe("review_queue_state_retry");
+    expect(line.answer).toBe("unreadable-state");
+    expect(line.batch_messages).toBe(2);
+    expect(line.retry_delay_s).toBe(15);
+    const warn = JSON.parse(warnLines[0]!) as Record<string, unknown>;
+    expect(warn.answer).toBe("unreadable-state");
+    expect(warn.gate_reason).toBe("read-failed");
+  });
+
+  test("an unreadable read at the cap or without retry still throws", async () => {
+    const failing = {
+      prepare() {
+        throw new Error("settings unavailable");
+      },
+    };
+    for (const message of [{ attempts: QUEUE_MAX_ATTEMPTS }, { attempts: 1, retry: null }] as const) {
+      reset();
+      const { batch, retries } = batchWithMessages([message]);
+      await expect(
+        runReviewQueueBatch(batch, { DB: failing } as never, CTX, fakeConsumer),
+      ).rejects.toThrow("unreadable");
+      expect(retries).toHaveLength(0);
+      expect(settlements).toHaveLength(0);
+    }
   });
 });
 

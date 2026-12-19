@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ExecutionContext, MessageBatch } from "@cloudflare/workers-types";
 import "../helpers/cloudflare-workers-mock";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 
 const { runReviewQueueBatch } = await import("../../src/worker/index");
 
@@ -160,6 +161,40 @@ describe("worker queue wiring (spec §7.10)", () => {
     expect(settleRuns).toHaveLength(settleCallsBefore + 1);
     expect(settleRuns.at(-1)!.batch).toBe(batch);
     expect(settleRuns.at(-1)!.halt).toBe("paused-platform");
+  });
+
+  test("an unreadable maintenance read retries below-cap messages and throws at the cap", async () => {
+    const retries: Array<{ delaySeconds?: number }> = [];
+    const makeBatch = (attempts: number): MessageBatch<ReviewJobPayload> =>
+      ({
+        queue: "review",
+        messages: [
+          {
+            id: "m-1",
+            timestamp: new Date(),
+            attempts,
+            body: {},
+            retry: (options?: { delaySeconds?: number }) => {
+              retries.push(options ?? {});
+            },
+            ack: () => {},
+          },
+        ],
+      }) as unknown as MessageBatch<ReviewJobPayload>;
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const env = envWithGate({ REVIEW_WORKFLOW: { create: async () => ({}) } }, [], true);
+    const consumerCallsBefore = consumerRuns.length;
+
+    await expect(
+      runReviewQueueBatch(makeBatch(1), env, ctx, async () => fakeConsumerModule()),
+    ).resolves.toBeUndefined();
+    expect(retries).toEqual([{ delaySeconds: 15 }]);
+    expect(consumerRuns).toHaveLength(consumerCallsBefore);
+
+    await expect(
+      runReviewQueueBatch(makeBatch(QUEUE_MAX_ATTEMPTS), env, ctx, async () => fakeConsumerModule()),
+    ).rejects.toThrow("the maintenance window is unreadable");
+    expect(retries).toHaveLength(1);
   });
 
   test("a failed maintenance read names maintenance in the redelivery error — not the gate", async () => {
