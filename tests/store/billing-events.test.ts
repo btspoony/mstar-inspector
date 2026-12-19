@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { BILLING_EVENT_VERSION, parseBillingEvent } from "../../src/contracts/billing";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
+import { parseBillingEvent } from "../../src/contracts/billing-wire";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   applyBillingEvent,

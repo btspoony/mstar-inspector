@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BILLING_EVENT_TYPES,
   BILLING_EVENT_VERSION,
   BYOK_RATE_MAX_BPS,
   CREDIT_MICROS_PER_CREDIT,
   DEFAULT_BYOK_RATE_BPS,
-  parseBillingEvent,
   type BillingEventPayloads,
-  type BillingEventParseResult,
+  type BillingEventSource,
+  type BillingEventType,
 } from "../../src/contracts/billing";
+import { parseBillingEvent, type BillingEventParseResult } from "../../src/contracts/billing-wire";
 
 const STARTED: BillingEventPayloads["subscription.started"] = {
   subscriptionRef: "sub-1",
@@ -58,6 +60,100 @@ async function rejected(
   if (result.ok) throw new Error("expected a rejection");
   return result;
 }
+
+/**
+ * One fixed sample per event type, each hash captured from the pre-schema
+ * parser. `payload_hash` is the persisted idempotency identity, so these
+ * bytes must stay stable. The table covers the closed vocabulary in order.
+ */
+const GOLDEN_PAYLOAD_HASHES: ReadonlyArray<{
+  type: BillingEventType;
+  source: BillingEventSource;
+  payload: Record<string, unknown>;
+  hash: string;
+}> = [
+  {
+    type: "subscription.started",
+    source: "gateway",
+    payload: {
+      subscriptionRef: "sub-started",
+      planId: "pro",
+      periodStart: "2026-12-01T00:00:00.000Z",
+      periodEnd: "2027-01-01T00:00:00.000Z",
+      catalogVersionId: "pro:2026-12-01T00:00:00.000Z",
+    },
+    hash: "0cc5de9a0e804cc95d29d5f41f0f8eed73f4b4005f757d16b20600c60b206170",
+  },
+  {
+    type: "subscription.renewed",
+    source: "gateway",
+    payload: {
+      subscriptionRef: "sub-renewed",
+      planId: "pro",
+      periodStart: "2027-01-01T00:00:00.000Z",
+      periodEnd: "2027-02-01T00:00:00.000Z",
+    },
+    hash: "b7c1dcaeae116333dfe6deb3558bd3e5e45cfd738809f74a80d9aaf1a3856165",
+  },
+  {
+    type: "subscription.canceled",
+    source: "gateway",
+    payload: { subscriptionRef: "sub-canceled" },
+    hash: "d6b855c25dce05863197634b00020437f616e719c3878fed38901dd8f32a6344",
+  },
+  {
+    type: "subscription.past_due",
+    source: "gateway",
+    payload: { subscriptionRef: "sub-past-due" },
+    hash: "c4ce5a2d0dfb4b0aeef31c20c0d201a42156fba06fa73a5ad7f4e39e5766a0d6",
+  },
+  {
+    type: "subscription.recovered",
+    source: "gateway",
+    payload: { subscriptionRef: "sub-recovered" },
+    hash: "cf016197457e8890cd9ccd6120eb5b4ec5ec1854e6e4b0b0301fe2c4926cdbe7",
+  },
+  {
+    type: "subscription.expired",
+    source: "gateway",
+    payload: { subscriptionRef: "sub-expired" },
+    hash: "6fadd417ab8ce07b9139483e95700ab832e320ccc587d6680cf0eea7a2594cbb",
+  },
+  {
+    type: "subscription.refunded",
+    source: "gateway",
+    payload: {
+      subscriptionRef: "sub-refunded",
+      periodStart: "2026-12-05T00:00:00.000Z",
+      refundId: "refund-1",
+      kind: "partial",
+      amountCents: 500,
+      cumulativeAmountCents: 1200,
+    },
+    hash: "44c49991dc909dd8137afd868e647d320db0a3b5ebfcdcca1f775bce1fde8379",
+  },
+  {
+    type: "credit.comp_granted",
+    source: "operator",
+    payload: {
+      grantId: "grant-1",
+      amountMicros: 5_000_000,
+      expiresAt: "2027-03-01T00:00:00.000Z",
+      reason: "support",
+    },
+    hash: "c026ec5785c8b3ef8b158c738604140ae76c0acfbb2a6bb24e5663803881dd31",
+  },
+  {
+    type: "operator.plan_override",
+    source: "operator",
+    payload: {
+      planId: "pro",
+      reason: "support",
+      expiresAt: "2027-03-01T00:00:00.000Z",
+    },
+    hash: "89bca26458fe98866d5ab2ada44bbd37d765326d9b75fbc69981d2341f64638d",
+  },
+];
 
 describe("billing contract constants", () => {
   test("the denominations and rate bounds are the published ones", () => {
@@ -364,5 +460,39 @@ describe("parseBillingEvent — payload hashing", () => {
       payload: { subscriptionRef: "sub-1" },
     });
     expect(canceled.payloadHash).not.toBe(expired.payloadHash);
+  });
+});
+
+describe("parseBillingEvent — payload hash stability", () => {
+  test("every payload sample parses", async () => {
+    expect(GOLDEN_PAYLOAD_HASHES.map((row) => row.type)).toEqual([...BILLING_EVENT_TYPES]);
+    for (const row of GOLDEN_PAYLOAD_HASHES) {
+      const result = await parseBillingEvent(
+        eventOf({ type: row.type, source: row.source, payload: row.payload }),
+      );
+      expect(result.ok).toBe(true);
+    }
+  });
+
+  test("payload hashes are stable bytes per event type", async () => {
+    for (const row of GOLDEN_PAYLOAD_HASHES) {
+      const result = await parseBillingEvent(
+        eventOf({ type: row.type, source: row.source, payload: row.payload }),
+      );
+      if (!result.ok) throw new Error(`expected a parsed ${row.type} event`);
+      expect(result.payloadHash).toBe(row.hash);
+    }
+  });
+
+  test("every payload schema refuses an unknown key with its own name", async () => {
+    for (const row of GOLDEN_PAYLOAD_HASHES) {
+      expect(
+        await rejected({
+          type: row.type,
+          source: row.source,
+          payload: { ...row.payload, unexpected: true },
+        }),
+      ).toEqual({ ok: false, code: "payload", field: "unexpected" });
+    }
   });
 });

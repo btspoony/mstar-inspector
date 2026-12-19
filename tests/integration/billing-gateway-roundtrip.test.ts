@@ -28,7 +28,8 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { readWorkspaceBillingProjection } from "../../src/store/billing-projection";
 import { applyOperatorCreditGrant, applyDueBillingEvents } from "../../src/store/billing-events";
 import { creditEntitlementRefusal, readActiveSubscription } from "../../src/store/billing-entitlement";
-import { BILLING_EVENT_VERSION, parseBillingEvent } from "../../src/contracts/billing";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
+import { parseBillingEvent } from "../../src/contracts/billing-wire";
 import { semanticView, type WireFixture } from "../../scripts/billing-wire-fixture";
 import {
   SALE_CATALOG_FROM as PEER_SALE_CATALOG_FROM,
