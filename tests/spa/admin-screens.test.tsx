@@ -212,6 +212,7 @@ const FLAGS = [
   { key: "review_global", enabled: true },
   { key: "signup_open", enabled: true },
   { key: "workspace_creation_open", enabled: false },
+  { key: "billing_checkout_open", enabled: true },
 ];
 
 function seatsCell(surface: Surface, needle: string): string {
@@ -347,6 +348,8 @@ describe("Flags screen", () => {
     expect(surface.text()).toContain("review_global");
     expect(surface.text()).toContain("signup_open");
     expect(surface.text()).toContain("workspace_creation_open");
+    expect(surface.text()).toContain("billing_checkout_open");
+    expect(surface.text()).toContain("New subscription checkout is closed.");
     expect(surface.text()).toContain("Queued work is not cancelled.");
     expect(rowContaining(surface, "review_global")?.querySelector('[data-slot="toggle"]')?.textContent).toBe("ON");
     expect(
@@ -488,6 +491,7 @@ describe("Flags screen", () => {
     expect(surface.text()).toContain("服务器开关");
     expect(surface.text()).toContain("关闭时的影响");
     expect(surface.text()).not.toContain("Effect when off");
+    expect(surface.text()).toContain("新的订阅结账已关闭。");
     const toggle = rowContaining(surface, "review_global")?.querySelector('[data-slot="toggle"]') ?? null;
     await surface.click(toggle);
     const dialog = surface.win.document.querySelector('[role="alertdialog"]');

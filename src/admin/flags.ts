@@ -5,6 +5,7 @@ export const SERVER_FLAG_KEYS = [
   "review_global",
   "signup_open",
   "workspace_creation_open",
+  "billing_checkout_open",
 ] as const;
 
 export type ServerFlagKey = (typeof SERVER_FLAG_KEYS)[number];

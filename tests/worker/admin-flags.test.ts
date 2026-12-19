@@ -95,7 +95,12 @@ function mintedSession(res: Response): boolean {
 describe("isFlagEnabled", () => {
   test("an absent row reads as enabled — fail-open to current behaviour", async () => {
     const db = createMigratedTestD1();
-    for (const key of ["review_global", "signup_open", "workspace_creation_open"] as const) {
+    for (const key of [
+      "review_global",
+      "signup_open",
+      "workspace_creation_open",
+      "billing_checkout_open",
+    ] as const) {
       expect(await isFlagEnabled(db, key)).toBe(true);
     }
   });
@@ -103,8 +108,10 @@ describe("isFlagEnabled", () => {
   test("a stored row is the effective value", async () => {
     const db = createMigratedTestD1();
     setFlagRow(db, "signup_open", 0);
+    setFlagRow(db, "billing_checkout_open", 0);
     setFlagRow(db, "review_global", 1);
     expect(await isFlagEnabled(db, "signup_open")).toBe(false);
+    expect(await isFlagEnabled(db, "billing_checkout_open")).toBe(false);
     expect(await isFlagEnabled(db, "review_global")).toBe(true);
   });
 });
@@ -402,6 +409,7 @@ describe("GET/PATCH /_internal_admin/api/flags", () => {
         { key: "review_global", enabled: true },
         { key: "signup_open", enabled: true },
         { key: "workspace_creation_open", enabled: true },
+        { key: "billing_checkout_open", enabled: true },
       ],
     });
   });

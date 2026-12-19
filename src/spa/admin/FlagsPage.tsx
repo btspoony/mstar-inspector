@@ -22,6 +22,7 @@ const EFFECT_KEYS: Record<string, DictionaryKey> = {
   review_global: "admin.flags.effectReviewGlobal",
   signup_open: "admin.flags.effectSignupOpen",
   workspace_creation_open: "admin.flags.effectWorkspaceCreationOpen",
+  billing_checkout_open: "admin.flags.effectBillingCheckoutOpen",
 };
 
 type PendingWrite = { key: string; enabled: boolean };

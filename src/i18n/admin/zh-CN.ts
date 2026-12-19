@@ -39,6 +39,7 @@ export const zhCNAdmin: AdminDictionary = {
       effectReviewGlobal: "不再排队新的审查。每个 App 的暂停开关不受影响。",
       effectSignupOpen: "未知的 GitHub 登录无法首次登录，已有账号不受影响。",
       effectWorkspaceCreationOpen: "任何工作区都无法创建，运维自己的也不例外。",
+      effectBillingCheckoutOpen: "新的订阅结账已关闭。现有订阅的管理与取消仍然可用。",
       confirmTitle: "将 {flag} 从 {from} 切换为 {to}？",
       confirmButton: "确认",
       cancelButton: "取消",

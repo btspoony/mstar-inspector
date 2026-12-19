@@ -45,6 +45,7 @@ export function deriveBillingActions(input: {
   subscription: BillingRead["subscription"];
   catalog: BillingCatalogPlan[];
   canManage: boolean;
+  checkoutOpen: boolean;
 }): BillingActions {
   if (!input.canManage) return { portal: false, cancel: false, checkout: null };
   const metered = input.view.kind === "metered";
@@ -60,9 +61,9 @@ export function deriveBillingActions(input: {
     portal,
     cancel,
     checkout:
-      target === null
-        ? null
-        : { planId: target.id, planName: target.name, priceCents: target.priceCents },
+      input.checkoutOpen && target !== null
+        ? { planId: target.id, planName: target.name, priceCents: target.priceCents }
+        : null,
   };
 }
 
