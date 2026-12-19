@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { PageSkeleton, type SkeletonKind } from "../../src/spa/components/state/PageSkeleton";
 import { EmptyState } from "../../src/spa/components/state/EmptyState";
 import { ErrorState } from "../../src/spa/components/state/ErrorState";
+import { ApiError } from "../../src/spa/api";
 import { t } from "../../src/i18n";
 
 const spaRoot = join(import.meta.dir, "../../src/spa");
@@ -36,11 +37,14 @@ const emptyState = (props: {
     }),
   );
 
-const errorState = (overrides: { locale?: "en" | "zh_CN"; message?: string; onRetry?: boolean } = {}) =>
+const errorState = (
+  overrides: { locale?: "en" | "zh_CN"; message?: string; error?: unknown; onRetry?: boolean } = {},
+) =>
   renderToStaticMarkup(
     createElement(ErrorState, {
       locale: overrides.locale ?? "en",
       ...(overrides.message === undefined ? {} : { message: overrides.message }),
+      ...(overrides.error === undefined ? {} : { error: overrides.error }),
       ...(overrides.onRetry ? { onRetry: () => {} } : {}),
     }),
   );
@@ -171,5 +175,44 @@ describe("ErrorState (AD-582)", () => {
   test("common.retry exists in both locales (en/zh parity, atomic addition)", () => {
     expect(t("en", "common.retry")).toBe("Retry");
     expect(t("zh_CN", "common.retry")).toBe("重试");
+  });
+});
+
+describe("ErrorState error classification", () => {
+  const cases = [
+    ["unauthorized", 401, "common.errorUnauthorized"],
+    ["forbidden", 403, "common.errorForbidden"],
+    ["server", 500, "common.errorServer"],
+    ["network", 0, "common.errorNetwork"],
+    ["contract", 200, "common.errorContract"],
+  ] as const;
+
+  test.each(cases)("%s cause renders localized copy with a next-step hint", (cause, status, key) => {
+    const error = new ApiError(status, "", cause);
+    for (const locale of ["en", "zh_CN"] as const) {
+      const out = errorState({ locale, error, onRetry: true });
+      expect(out).toContain(t(locale, key));
+      expect(out).not.toContain(t(locale, "common.loadFailed"));
+      expect(out).toContain(`>${t(locale, "common.retry")}</button>`);
+    }
+  });
+
+  test("an explicit message keeps precedence over a classified error", () => {
+    const out = errorState({
+      message: "Rate limited.",
+      error: new ApiError(401, "", "unauthorized"),
+    });
+    expect(out).toContain(">Rate limited.<");
+    expect(out).not.toContain(t("en", "common.errorUnauthorized"));
+  });
+
+  test("unclassified errors and the generic http cause fall back to common.loadFailed", () => {
+    expect(errorState({ error: new ApiError(429, "slow down", "http") })).toContain(
+      `>${t("en", "common.loadFailed")}<`,
+    );
+    expect(errorState({ error: new ApiError(429, "slow down") })).toContain(
+      `>${t("en", "common.loadFailed")}<`,
+    );
+    expect(errorState({ error: new Error("boom") })).toContain(`>${t("en", "common.loadFailed")}<`);
   });
 });

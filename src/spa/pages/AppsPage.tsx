@@ -13,13 +13,13 @@ import {
 } from "@design-system";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { PageHeader } from "@/components/PageHeader";
-import { saveDefaultApp } from "../api";
+import { ApiError, saveDefaultApp } from "../api";
 import { cachedApiJson } from "../query-cache";
 import { settingsErrorMessage } from "./settings-helpers";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import type { SpaBoot } from "../boot";
 import { AppAvatar } from "../components/AppAvatar";
-import { ErrorState } from "../components/state/ErrorState";
+import { ErrorState, errorStateMessage } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { deliveryOutcomeLabel } from "../delivery-outcome";
 import { formatRelativeTime } from "../relative-time";
@@ -166,7 +166,7 @@ export function withoutRetiredListTab(): string | null {
 export type AppsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: AppsPayload }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message?: string; error?: unknown };
 /** The default-App write's state, owned by the stateful page. */
 export type DefaultAppWrite = {
   /** Free: the control is absent and the fixed rule is stated instead. */
@@ -328,20 +328,25 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         // A late read from a previous workspace must not replace this one's list.
         if (appsRequestRef.current !== request || apiBase() !== addressed) return;
         if (parsed === null) {
+          const failure = new ApiError(200, "", "contract");
           const keepTree = background || snapshot !== null;
-          if (keepTree) setLoadNotice({ kind: "error", message: t(locale, "common.loadFailed") });
-          else setApps({ kind: "error", message: t(locale, "common.loadFailed") });
+          if (keepTree) {
+            setLoadNotice({ kind: "error", message: errorStateMessage(locale, undefined, failure) });
+          } else {
+            setApps({ kind: "error", error: failure });
+          }
           return;
         }
         setApps({ kind: "ok", payload: parsed });
         setLoadNotice(null);
       } catch (err) {
         if (appsRequestRef.current !== request || apiBase() !== addressed) return;
-        const message =
-          err instanceof Error && err.message !== "" ? err.message : t(locale, "common.loadFailed");
         // A background failure rides the page notice; the loaded tree stays.
-        if (background || snapshot !== null) setLoadNotice({ kind: "error", message });
-        else setApps({ kind: "error", message });
+        if (background || snapshot !== null) {
+          setLoadNotice({ kind: "error", message: errorStateMessage(locale, undefined, err) });
+        } else {
+          setApps({ kind: "error", error: err });
+        }
       }
     },
     [base, locale],
@@ -595,7 +600,12 @@ export function AppsView({
       <PageHeader title={t(locale, "apps.heading")} />
       {installationFlow}
       {appsState.kind === "error" ? (
-        <ErrorState locale={locale} message={appsState.message} onRetry={onRetry} />
+        <ErrorState
+          locale={locale}
+          message={appsState.message}
+          error={appsState.error}
+          onRetry={onRetry}
+        />
       ) : null}
       {loaded !== null ? (
         <>

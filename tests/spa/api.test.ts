@@ -36,9 +36,34 @@ test.each(requests)("%s rejects an opaque session redirect and navigates to logi
   const read = spyOn(response, "text");
   const navigate = spyOn(dom.win.location, "replace").mockImplementation(() => {});
   globalThis.fetch = (async () => response) as unknown as typeof fetch;
-  await expect(request()).rejects.toBeInstanceOf(ApiError);
+  const failure = await request().catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(ApiError);
+  expect((failure as ApiError).cause).toBe("unauthorized");
   expect(navigate).toHaveBeenCalledWith("/dashboard/login");
   expect(read).not.toHaveBeenCalled();
+});
+
+test("fetchJson classifies 401, 403, 5xx, other 4xx, network and contract failures", async () => {
+  const cases: Array<[string, () => Response, number, string, string]> = [
+    ["401", () => new Response('{"error":"expired"}', { status: 401 }), 401, '{"error":"expired"}', "unauthorized"],
+    ["403", () => new Response('{"error":"denied"}', { status: 403 }), 403, '{"error":"denied"}', "forbidden"],
+    ["500", () => new Response("boom", { status: 500 }), 500, "boom", "server"],
+    ["429", () => new Response("slow down", { status: 429 }), 429, "slow down", "http"],
+    ["bad json", () => new Response("not json", { status: 200 }), 200, "", "contract"],
+  ];
+  for (const [name, response, status, body, cause] of cases) {
+    globalThis.fetch = (async () => response()) as unknown as typeof fetch;
+    const failure = await fetchJson("/dashboard/acme/api/apps").catch((error: unknown) => error);
+    expect(failure, name).toBeInstanceOf(ApiError);
+    expect(failure, name).toMatchObject({ status, body, cause });
+  }
+
+  globalThis.fetch = (async () => {
+    throw new TypeError("failed to fetch");
+  }) as unknown as typeof fetch;
+  const network = await fetchJson("/dashboard/acme/api/apps").catch((error: unknown) => error);
+  expect(network).toBeInstanceOf(ApiError);
+  expect(network).toMatchObject({ status: 0, body: "", cause: "network" });
 });
 
 test.each(requests)("%s preserves a successful JSON response", async (name, request) => {
