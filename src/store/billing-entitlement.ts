@@ -63,6 +63,22 @@ export async function readActiveSubscription(
 }
 
 /**
+ * Whether one paid subscription row still entitles its workspace at `atIso`.
+ * A `past_due` row is covered only inside its pinned grace window; every other
+ * status is covered only inside its current billing period. THE rule shared by
+ * `creditEntitlementRefusal` and `resolveWorkspacePlans`.
+ */
+export function isPaidRowEntitledAt(
+  row: { payment_status: string; grace_until: string | null; current_period_end: string | null },
+  atIso: string,
+): boolean {
+  if (row.payment_status === "past_due") {
+    return row.grace_until !== null && row.grace_until > atIso;
+  }
+  return row.current_period_end !== null && row.current_period_end > atIso;
+}
+
+/**
  * Whether the read subscription state still admits the reservation's tier at
  * `at`, or why it does not. Pure: callers own the read, so preflight, replay
  * and settlement all judge the same row by the same rule.
@@ -75,7 +91,7 @@ export function creditEntitlementRefusal(
   const pastDue = subscription !== null && subscription.payment_status === "past_due";
   // A still-active past-due row is bounded by its pinned grace deadline; the
   // period end it already crossed must not shorten that advertised grace.
-  if (pastDue && (subscription.grace_until === null || subscription.grace_until <= at)) {
+  if (pastDue && !isPaidRowEntitledAt(subscription, at)) {
     return "not-entitled";
   }
 
@@ -89,10 +105,7 @@ export function creditEntitlementRefusal(
   if (subscription === null || isFreeTierPlan(subscription.plan_id)) {
     return "billing-period-unconfigured";
   }
-  if (
-    !pastDue &&
-    (subscription.current_period_end === null || subscription.current_period_end <= at)
-  ) {
+  if (!pastDue && !isPaidRowEntitledAt(subscription, at)) {
     return "not-entitled";
   }
   if (

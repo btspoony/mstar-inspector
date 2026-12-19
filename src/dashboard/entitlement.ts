@@ -3,6 +3,7 @@ import type { D1Like } from "../store/types";
 import { quotaSpent, resolveWorkspaceMonthlyQuota } from "../store/quota-store";
 import { getProAppLimit } from "./runtime-config-store";
 import type { WorkspaceStoreD1 } from "./workspace-store";
+import { isPaidRowEntitledAt } from "../store/billing-entitlement";
 
 /**
  * The plan shape the entitlement decisions read; the catalogue's other limits
@@ -164,9 +165,10 @@ export function decodeWorkspacePlanRows(
  *   today does, so conditioning on "no subscription" would leave existing
  *   deployments capped — spec §4), and it answers before any read at all. The
  *   row stays truthful for a switch back to `saas`; only resolution ignores it.
- * - An active subscription row wins; absence falls back to the seeded `free`
- *   row. A missing `free` row means migration 0031 did not apply, so it throws
- *   instead of inventing limits.
+ * - An active subscription row inside its paid window wins; absence, a lapsed
+ *   period end, or an expired past-due grace window falls back to the seeded
+ *   `free` row. A missing `free` row means migration 0031 did not apply, so it
+ *   throws instead of inventing limits.
  * - The App cap is then resolved per tier ({@link withAppCap}): `free` is `0`,
  *   `pro` is the operator's stored cap (5 when unset), other plans keep their
  *   catalogue column, and NULL stays the one spelling of unlimited.
@@ -191,20 +193,31 @@ export async function resolveWorkspacePlans(
     return resolved;
   }
 
+  const nowIso = new Date().toISOString();
   for (let at = 0; at < workspaceIds.length; at += PLAN_QUERY_CHUNK) {
     const chunk = workspaceIds.slice(at, at + PLAN_QUERY_CHUNK);
     const placeholders = chunk.map(() => "?").join(", ");
     const subscribed = await db
       .prepare(
         `SELECT s.workspace_id AS workspaceId, p.id AS id, p.name AS name, p.included_members AS includedMembers,
-                p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace
+                p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace,
+                s.payment_status AS payment_status, s.grace_until AS grace_until,
+                s.current_period_end AS current_period_end
            FROM workspace_subscriptions s
            JOIN plans p ON p.id = s.plan_id
           WHERE s.workspace_id IN (${placeholders}) AND s.status = 'active'`,
       )
       .bind(...chunk)
-      .all<PlanLimitsRow & { workspaceId: string }>();
+      .all<
+        PlanLimitsRow & {
+          workspaceId: string;
+          payment_status: string;
+          grace_until: string | null;
+          current_period_end: string | null;
+        }
+      >();
     for (const row of subscribed.results) {
+      if (!isPaidRowEntitledAt(row, nowIso)) continue;
       resolved.set(row.workspaceId, planLimits(row));
     }
   }

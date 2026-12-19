@@ -9,9 +9,11 @@ import {
 } from "../../src/dashboard/entitlement";
 import { countFreeMembershipsForLogin, createWorkspace } from "../../src/dashboard/workspace-store";
 import { createInvite } from "../../src/dashboard/invite-store";
+import { creditEntitlementRefusal, isPaidRowEntitledAt } from "../../src/store/billing-entitlement";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 
 const TS = "2026-10-24T00:00:00.000Z";
+const PAID_PERIOD_END = "2099-01-01T00:00:00.000Z";
 
 function seedUser(db: TestD1, id: string, login: string): void {
   db.raw
@@ -33,12 +35,33 @@ function seedMembership(db: TestD1, workspaceId: string, userId: string): void {
     .run(workspaceId, userId, TS);
 }
 
-function seedSubscription(db: TestD1, workspaceId: string, planId: string, status = "active"): void {
+function seedSubscription(
+  db: TestD1,
+  workspaceId: string,
+  planId: string,
+  status = "active",
+  paid: {
+    paymentStatus?: "current" | "past_due";
+    graceUntil?: string | null;
+    currentPeriodEnd?: string | null;
+  } = {},
+): void {
   db.raw
     .prepare(
-      "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+      `INSERT INTO workspace_subscriptions
+         (workspace_id, plan_id, status, created_at, updated_at, payment_status, grace_until, current_period_end)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(workspaceId, planId, status, TS, TS);
+    .run(
+      workspaceId,
+      planId,
+      status,
+      TS,
+      TS,
+      paid.paymentStatus ?? "current",
+      paid.graceUntil ?? null,
+      paid.currentPeriodEnd === undefined ? PAID_PERIOD_END : paid.currentPeriodEnd,
+    );
 }
 
 function seedProAppLimit(db: TestD1, value: string): void {
@@ -114,6 +137,140 @@ describe("resolveWorkspacePlan", () => {
     db.raw.prepare("DELETE FROM plans WHERE id = 'free'").run();
     await expect(resolveWorkspacePlan(db, "default", "saas")).rejects.toThrow(/seeded 'free' row/);
     db.raw.close();
+  });
+});
+
+describe("resolveWorkspacePlan — paid window enforcement", () => {
+  const now = Date.now();
+  const past = new Date(now - 60_000).toISOString();
+  const future = new Date(now + 60_000).toISOString();
+
+  test("past_due inside grace_until resolves to the paid plan", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, "default", "pro", "active", {
+      paymentStatus: "past_due",
+      graceUntil: future,
+      currentPeriodEnd: past,
+    });
+    expect((await resolveWorkspacePlan(db, "default", "saas")).id).toBe("pro");
+    db.raw.close();
+  });
+
+  test("past_due with null grace_until falls back to free", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, "default", "pro", "active", {
+      paymentStatus: "past_due",
+      graceUntil: null,
+      currentPeriodEnd: future,
+    });
+    expect((await resolveWorkspacePlan(db, "default", "saas")).id).toBe("free");
+    db.raw.close();
+  });
+
+  test("past_due at or past grace_until falls back to free", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, "default", "pro", "active", {
+      paymentStatus: "past_due",
+      graceUntil: past,
+      currentPeriodEnd: future,
+    });
+    expect((await resolveWorkspacePlan(db, "default", "saas")).id).toBe("free");
+    db.raw.close();
+  });
+
+  test("active with null or past current_period_end falls back to free", async () => {
+    for (const currentPeriodEnd of [null, past]) {
+      const db = createMigratedTestD1();
+      seedSubscription(db, "default", "pro", "active", { currentPeriodEnd });
+      expect((await resolveWorkspacePlan(db, "default", "saas")).id).toBe("free");
+      db.raw.close();
+    }
+  });
+
+  test("active with a future current_period_end resolves to the paid plan", async () => {
+    const db = createMigratedTestD1();
+    seedSubscription(db, "default", "pro", "active", { currentPeriodEnd: future });
+    expect((await resolveWorkspacePlan(db, "default", "saas")).id).toBe("pro");
+    db.raw.close();
+  });
+});
+
+describe("isPaidRowEntitledAt", () => {
+  const at = "2026-12-19T12:00:00.000Z";
+  const before = "2026-12-19T11:00:00.000Z";
+  const after = "2026-12-19T13:00:00.000Z";
+
+  test("past_due rows are admitted only inside grace_until", () => {
+    expect(
+      isPaidRowEntitledAt({ payment_status: "past_due", grace_until: after, current_period_end: before }, at),
+    ).toBe(true);
+    expect(
+      isPaidRowEntitledAt({ payment_status: "past_due", grace_until: at, current_period_end: after }, at),
+    ).toBe(false);
+    expect(
+      isPaidRowEntitledAt({ payment_status: "past_due", grace_until: before, current_period_end: after }, at),
+    ).toBe(false);
+    expect(
+      isPaidRowEntitledAt({ payment_status: "past_due", grace_until: null, current_period_end: after }, at),
+    ).toBe(false);
+  });
+
+  test("other statuses are admitted only inside current_period_end", () => {
+    expect(
+      isPaidRowEntitledAt({ payment_status: "current", grace_until: null, current_period_end: after }, at),
+    ).toBe(true);
+    expect(
+      isPaidRowEntitledAt({ payment_status: "current", grace_until: null, current_period_end: at }, at),
+    ).toBe(false);
+    expect(
+      isPaidRowEntitledAt({ payment_status: "current", grace_until: null, current_period_end: before }, at),
+    ).toBe(false);
+    expect(
+      isPaidRowEntitledAt({ payment_status: "current", grace_until: after, current_period_end: null }, at),
+    ).toBe(false);
+  });
+});
+
+describe("creditEntitlementRefusal — unchanged reservation rule", () => {
+  const at = "2026-12-19T12:00:00.000Z";
+  const before = "2026-12-19T11:00:00.000Z";
+  const after = "2026-12-19T13:00:00.000Z";
+  const pinned = {
+    periodStart: "2026-11-19T00:00:00.000Z",
+    subscriptionRef: "sub-1",
+    catalogVersionId: "cat-1",
+  };
+  const row = {
+    plan_id: "pro",
+    payment_status: "current",
+    grace_until: null,
+    current_period_start: pinned.periodStart,
+    current_period_end: after,
+    catalog_version_id: pinned.catalogVersionId,
+    subscription_ref: pinned.subscriptionRef,
+  };
+
+  test("an in-period paid row admits its pinned period", () => {
+    expect(creditEntitlementRefusal(row, pinned, at)).toBeNull();
+  });
+
+  test("a past_due row is admitted only inside grace_until", () => {
+    const pastDue = { ...row, payment_status: "past_due", current_period_end: before };
+    expect(creditEntitlementRefusal({ ...pastDue, grace_until: after }, pinned, at)).toBeNull();
+    expect(creditEntitlementRefusal({ ...pastDue, grace_until: at }, pinned, at)).toBe("not-entitled");
+    expect(creditEntitlementRefusal({ ...pastDue, grace_until: before }, pinned, at)).toBe("not-entitled");
+    expect(creditEntitlementRefusal({ ...pastDue, grace_until: null }, pinned, at)).toBe("not-entitled");
+  });
+
+  test("a lapsed period refuses paid reservations while a Free reservation still ignores it", () => {
+    expect(creditEntitlementRefusal({ ...row, current_period_end: before }, pinned, at)).toBe("not-entitled");
+    expect(
+      creditEntitlementRefusal(
+        { ...row, plan_id: "free", current_period_end: null },
+        { periodStart: null, subscriptionRef: null, catalogVersionId: pinned.catalogVersionId },
+        at,
+      ),
+    ).toBeNull();
   });
 });
 

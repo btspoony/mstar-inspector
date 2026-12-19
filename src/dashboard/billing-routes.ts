@@ -436,7 +436,7 @@ async function dispatchCommand(
       returnUrl,
       iat,
       exp,
-      livemode: billingLivemode(c.env as { BILLING_LIVEMODE?: string }),
+      livemode: billingLivemode(c.env),
     }),
   );
   const signature = await signBillingHandoffPayload(config.secret, payload);

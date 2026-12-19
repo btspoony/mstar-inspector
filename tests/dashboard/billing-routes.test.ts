@@ -13,6 +13,7 @@ const SESSION_SECRET = ["test", "billing", "routes", "session", "32-bytes!"].joi
 const GATEWAY_SECRET = "gateway-shared-secret-value";
 const HANDOFF_URL = "https://gateway.example.com/api/billing/handoff";
 const TS = "2026-10-01T00:00:00.000Z";
+const PAID_PERIOD_END = "2099-01-01T00:00:00.000Z";
 
 function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
   return {
@@ -82,9 +83,11 @@ function fixture(): TestD1 {
   seedMembership(db, "ws-other", seedUser(db, "olga"), "owner");
   seed(
     db,
-    "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES ('ws-acme', 'pro', 'active', ?, ?)",
+    "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_start, current_period_end) VALUES ('ws-acme', 'pro', 'active', ?, ?, ?, ?)",
     TS,
     TS,
+    TS,
+    PAID_PERIOD_END,
   );
   return db;
 }
@@ -479,7 +482,7 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
         ["cancel", { atPeriodEnd: true }],
       ] as const) {
         const res = await post(db, path, { ...body, intentKey: `intent-live-${flag ?? "none"}-${path}` }, {
-          env: (flag === undefined ? commandEnv() : { ...commandEnv(), BILLING_LIVEMODE: flag }) as Partial<Env>,
+          env: flag === undefined ? commandEnv() : { ...commandEnv(), BILLING_LIVEMODE: flag },
         });
         expect(res.status).toBe(200);
         expect(decodeHandoff((await res.json()) as HandoffBody).livemode).toBe(expected);
