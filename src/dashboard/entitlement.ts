@@ -3,7 +3,7 @@ import type { D1Like } from "../store/types";
 import { quotaSpent, resolveWorkspaceMonthlyQuota } from "../store/quota-store";
 import { getProAppLimit } from "./runtime-config-store";
 import type { WorkspaceStoreD1 } from "./workspace-store";
-import { isPaidRowEntitledAt } from "../store/billing-entitlement";
+import { isPaidRowEntitledAt } from "../contracts/billing";
 
 /**
  * The plan shape the entitlement decisions read; the catalogue's other limits
@@ -120,10 +120,13 @@ export async function resolveWorkspacePlan(
 /**
  * Statement resolving a single workspace's plan (active subscription else
  * seeded `free` row) in one query for inclusion inside a route `db.batch()`.
+ * The active row joins only while {@link isPaidRowEntitledAt} holds at `now`,
+ * so decoding matches {@link resolveWorkspacePlans} for the same instant.
  */
 export function workspacePlanStatement(
   db: Pick<WorkspaceStoreD1, "prepare">,
   workspaceId: string,
+  now: Date = new Date(),
 ) {
   return db
     .prepare(
@@ -132,11 +135,22 @@ export function workspacePlanStatement(
          FROM plans p
          LEFT JOIN workspace_subscriptions s
            ON s.plan_id = p.id AND s.workspace_id = ?1 AND s.status = 'active'
+          AND (
+            (s.payment_status = 'past_due' AND s.grace_until IS NOT NULL AND s.grace_until > ?3)
+            OR (
+              s.payment_status <> 'past_due'
+              AND (
+                (s.subscription_ref IS NULL AND s.catalog_version_id IS NULL
+                 AND s.current_period_start IS NULL AND s.current_period_end IS NULL)
+                OR (s.current_period_end IS NOT NULL AND s.current_period_end > ?3)
+              )
+            )
+          )
         WHERE s.workspace_id = ?1 OR p.id = ?2
         ORDER BY (s.workspace_id IS NOT NULL) DESC
         LIMIT 1`,
     )
-    .bind(workspaceId, FREE_PLAN_ID);
+    .bind(workspaceId, FREE_PLAN_ID, now.toISOString());
 }
 
 /** Decode the row returned by {@link workspacePlanStatement} (with `includeAppCaps: false` semantics). */

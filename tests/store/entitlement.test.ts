@@ -9,7 +9,8 @@ import {
 } from "../../src/dashboard/entitlement";
 import { countFreeMembershipsForLogin, createWorkspace } from "../../src/dashboard/workspace-store";
 import { createInvite } from "../../src/dashboard/invite-store";
-import { creditEntitlementRefusal, isPaidRowEntitledAt } from "../../src/store/billing-entitlement";
+import { isPaidRowEntitledAt } from "../../src/contracts/billing";
+import { creditEntitlementRefusal } from "../../src/store/billing-entitlement";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 
 const TS = "2026-10-24T00:00:00.000Z";

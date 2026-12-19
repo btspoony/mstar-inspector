@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { checkEntitlement } from "../../src/dashboard/entitlement";
+import {
+  checkEntitlement,
+  decodeWorkspacePlanRows,
+  resolveWorkspacePlans,
+  workspacePlanStatement,
+} from "../../src/dashboard/entitlement";
 import { t } from "../../src/i18n";
 import type { WorkspaceStoreD1 } from "../../src/dashboard/workspace-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -39,6 +44,121 @@ function migrated(shape: (typeof SHAPES)[number] | null): TestD1 {
 }
 
 const SELF_HOSTED = { planId: "unlimited", includedMembers: null, sharedBotAllowed: true, appsPerWorkspace: null };
+
+describe("workspacePlanStatement — parity with resolveWorkspacePlans", () => {
+  const NOW = new Date("2026-12-19T12:00:00.000Z");
+  const BEFORE = "2026-12-19T11:00:00.000Z";
+  const AFTER = "2026-12-19T13:00:00.000Z";
+
+  type PaidRow = {
+    paymentStatus: "current" | "past_due";
+    graceUntil: string | null;
+    currentPeriodStart: string | null;
+    currentPeriodEnd: string | null;
+    subscriptionRef: string | null;
+    catalogVersionId: string | null;
+  };
+
+  function seedPaidRow(db: TestD1, row: PaidRow): void {
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions
+           (workspace_id, plan_id, status, created_at, updated_at, subscription_ref, catalog_version_id,
+            current_period_start, current_period_end, payment_status, grace_until)
+         VALUES (?, 'pro', 'active', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        WS,
+        TS,
+        TS,
+        row.subscriptionRef,
+        row.catalogVersionId,
+        row.currentPeriodStart,
+        row.currentPeriodEnd,
+        row.paymentStatus,
+        row.graceUntil,
+      );
+  }
+
+  const cases: Array<{ name: string; row: PaidRow; expected: string }> = [
+    {
+      name: "expired period",
+      row: {
+        paymentStatus: "current",
+        graceUntil: null,
+        currentPeriodStart: BEFORE,
+        currentPeriodEnd: BEFORE,
+        subscriptionRef: "sub-1",
+        catalogVersionId: null,
+      },
+      expected: "free",
+    },
+    {
+      name: "past_due inside its grace window",
+      row: {
+        paymentStatus: "past_due",
+        graceUntil: AFTER,
+        currentPeriodStart: BEFORE,
+        currentPeriodEnd: BEFORE,
+        subscriptionRef: "sub-1",
+        catalogVersionId: null,
+      },
+      expected: "pro",
+    },
+    {
+      name: "past_due after its grace window",
+      row: {
+        paymentStatus: "past_due",
+        graceUntil: BEFORE,
+        currentPeriodStart: BEFORE,
+        currentPeriodEnd: AFTER,
+        subscriptionRef: "sub-1",
+        catalogVersionId: null,
+      },
+      expected: "free",
+    },
+    {
+      name: "future period end",
+      row: {
+        paymentStatus: "current",
+        graceUntil: null,
+        currentPeriodStart: BEFORE,
+        currentPeriodEnd: AFTER,
+        subscriptionRef: "sub-1",
+        catalogVersionId: null,
+      },
+      expected: "pro",
+    },
+    {
+      name: "period-less operator override",
+      row: {
+        paymentStatus: "current",
+        graceUntil: null,
+        currentPeriodStart: null,
+        currentPeriodEnd: null,
+        subscriptionRef: null,
+        catalogVersionId: null,
+      },
+      expected: "pro",
+    },
+  ];
+
+  for (const { name, row, expected } of cases) {
+    test(`${name} resolves the same plan in a batch and in the async resolver`, async () => {
+      const db = createMigratedTestD1();
+      seedPaidRow(db, row);
+      const rows = await workspacePlanStatement(db, WS, NOW).all();
+      const batched = decodeWorkspacePlanRows(rows.results, "saas");
+      const resolved = (await resolveWorkspacePlans(db, [WS], "saas", {
+        now: NOW,
+        includeAppCaps: false,
+      })).get(WS)!;
+      expect(batched).toEqual(resolved);
+      expect(batched.id).toBe(expected);
+      db.raw.close();
+    });
+  }
+});
 
 describe("checkEntitlement — shared-bot, the decision table", () => {
   for (const mode of ["saas", "self-hosted"] as const) {

@@ -230,11 +230,13 @@ describe("the shared billing wire fixture", () => {
     const raw = JSON.parse(fixture.eventsRequest.rawBody) as Record<string, unknown>;
     const baseline = await parseBillingEvent(raw);
     expect(baseline.ok).toBe(true);
+    if (!baseline.ok) return;
+    expect(baseline.event.livemode).toBeUndefined();
     for (const livemode of [true, false]) {
       const parsed = await parseBillingEvent({ ...raw, livemode });
       expect(parsed.ok, String(livemode)).toBe(true);
-      if (!baseline.ok || !parsed.ok) continue;
-      expect(parsed.event).toMatchObject({ livemode });
+      if (!parsed.ok) continue;
+      expect(parsed.event.livemode, String(livemode)).toBe(livemode);
       expect(parsed.payloadHash).toBe(baseline.payloadHash);
       expect(BillingEventEnvelopeSchema.safeParse({ ...raw, livemode }).success).toBe(true);
     }

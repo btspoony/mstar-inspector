@@ -9,8 +9,6 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Queue } from "@cloudflare/workers-types";
 import { REVIEW_HALT_CODES } from "../../src/contracts/failure-codes";
 import { REDACTED } from "../../src/pipeline/redact";
@@ -787,16 +785,63 @@ describe("backfillReviewSignals", () => {
     });
   });
 
-  test("migration 0171 pins every REVIEW_HALT_CODES member in its trigger and drain predicates", () => {
-    const sql = readFileSync(
-      join(import.meta.dir, "../../migrations/0171_review_signal_outbox_halt_codes.sql"),
-      "utf8",
+  test("the live triggers suppress every REVIEW_HALT_CODES member across settled, dead-lettered and unowned failures", () => {
+    const db = createMigratedTestD1();
+    const insertOpen = db.raw.prepare(
+      `INSERT INTO review_attempt_handoffs
+         (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+       VALUES (?, ?, ?, 'created', ?, ?)`,
     );
-    for (const code of REVIEW_HALT_CODES) {
-      const occurrences = sql.split(`'${code}'`).length - 1;
-      // settled trigger, dead-letter trigger, unowned trigger, pending-row drain.
-      expect(occurrences).toBe(4);
+    const settle = db.raw.prepare(
+      "UPDATE review_attempt_handoffs SET settled_ms = ?, settled_effects = ? WHERE attempt_id = ?",
+    );
+    const deadLetter = db.raw.prepare(
+      "UPDATE review_attempt_handoffs SET settlement_dead_letter = ? WHERE attempt_id = ?",
+    );
+    for (const [index, code] of REVIEW_HALT_CODES.entries()) {
+      const settledId = `halt-trigger-settled-${index}`;
+      insertOpen.run(`delivery-${settledId}`, settledId, payloadJson(), FROM_MS + index, FROM_MS + index);
+      seedFailureRecord(db, { id: settledId, code });
+      settle.run(FROM_MS + 10 + index, JSON.stringify(["failure-row"]), settledId);
+
+      const deadId = `halt-trigger-dead-${index}`;
+      insertOpen.run(`delivery-${deadId}`, deadId, payloadJson(), FROM_MS + index, FROM_MS + index);
+      seedFailureRecord(db, { id: deadId, code });
+      deadLetter.run("claim-stamp-unowned", deadId);
+
+      seedUnownedFailure(db, {
+        id: `halt-trigger-unowned-${index}`,
+        createdMs: FROM_MS + 100 + index,
+        code,
+      });
     }
+    // Control rows prove each live trigger path still writes a signal.
+    for (const [attemptId, effects] of [
+      ["control-trigger-settled", ["failure-row"]],
+      ["control-trigger-dead", null],
+    ] as const) {
+      insertOpen.run(
+        `delivery-${attemptId}`,
+        attemptId,
+        payloadJson(),
+        FROM_MS,
+        FROM_MS,
+      );
+      seedFailureRecord(db, { id: attemptId, code: "review.output.invalid" });
+      if (effects === null) deadLetter.run("claim-stamp-unowned", attemptId);
+      else settle.run(FROM_MS + 1, JSON.stringify(effects), attemptId);
+    }
+    seedUnownedFailure(db, {
+      id: "control-trigger-unowned",
+      createdMs: FROM_MS + 2,
+      code: "review.delivery.quota_exhausted",
+    });
+
+    expect(outbox(db).map((row) => row.event_id)).toEqual([
+      "control-trigger-dead",
+      "control-trigger-settled",
+      "rf:control-trigger-unowned",
+    ]);
   });
 
   test("a D1 fault degrades to one redacted warn and writes nothing", async () => {

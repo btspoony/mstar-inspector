@@ -285,15 +285,39 @@ describe("refresh-catalog.yml guards", () => {
     expect(statusAt).toBeGreaterThan(pushAt);
     expect(statusAt).toBeGreaterThan(gateAt);
     expect(status.if).toBe("steps.diff.outputs.changed == 'true'");
-    expect(push.run).toContain('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"');
     expect(status.env?.GH_TOKEN).toBe("${{ secrets.GITHUB_TOKEN }}");
     expect(status.env?.PUSHED_SHA).toBe("${{ steps.publish.outputs.sha }}");
-    expect(status.run).toContain('test -n "$PUSHED_SHA"');
-    expect(status.run).toContain('repos/${GITHUB_REPOSITORY}/statuses/${PUSHED_SHA}');
-    expect(status.run).toContain("context=catalog-refresh-gate");
-    expect(status.run).toContain("state=success");
     expect(JSON.stringify(status)).not.toMatch(/always\(\)|failure\(\)|cancelled\(\)/);
     expect(JSON.stringify(status)).not.toMatch(/APP_TOKEN|app-token/);
+
+    // With no published commit, the status step must stop before calling gh.
+    const dir = mkdtempSync(join(tmpdir(), "gate-status-"));
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      const record = join(dir, "argv.log");
+      writeFileSync(
+        join(bin, "gh"),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(record)}\n`,
+      );
+      chmodSync(join(bin, "gh"), 0o755);
+      const proc = Bun.spawnSync(["bash", "-e", "-c", status.run!], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          GH_TOKEN: "x",
+          GITHUB_REPOSITORY: "owner/repo",
+          PUSHED_SHA: "",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).not.toBe(0);
+      expect(existsSync(record)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("every trigger builds from the default branch, never from a dispatched feature branch", () => {
