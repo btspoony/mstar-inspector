@@ -23,6 +23,7 @@ import { storedInputText } from "../helpers/review-input-bucket";
 import { readWorkflowInput } from "../../src/store/review-input-store";
 import type { AttemptRef } from "../../src/pipeline/review-attempt-execution";
 import { PhaseTransientError } from "../../src/pipeline/review-attempt-execution";
+import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import { CHUNK_MAX_BYTES, EVENT_DATA_MAX_BYTES } from "../../src/contracts/log-event";
 import type { WorkflowStepConfig } from "cloudflare:workers";
 const routeKv = { get: async () => null, put: async () => {}, delete: async () => {} };
@@ -278,6 +279,7 @@ describe("review route — every handoff is a durable record", () => {
   });
 
   test("a definite create failure is settled as a failure, and the redelivery replays the same attempt id", async () => {
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const db = await createSeededTestD1();
     const payload = makePayload();
     const ids: string[] = [];
@@ -681,6 +683,7 @@ describe("review route — workflow step results stay bound and survive throws",
   });
 
   test("a transient prepare failure rethrows the original error and persists diagnostics out of band", async () => {
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     h.sandbox.cloneExitCode = 1;
     const db = await createSeededTestD1();
     const started: AttemptRef[] = [];
@@ -900,6 +903,7 @@ describe("review route — workflow step results stay bound and survive throws",
   });
 
   test("a live transient failure settles and rethrows with its original string cause", async () => {
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
     const base = inlineWorkflowStep();
@@ -954,6 +958,7 @@ describe("review route — workflow step results stay bound and survive throws",
   });
 
   test("a replayed recorded cause settles and rethrows equivalently", async () => {
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const db = await createSeededTestD1();
     const base = inlineWorkflowStep();
     let attemptId = "";
@@ -1011,6 +1016,7 @@ describe("review route — workflow step results stay bound and survive throws",
   });
 
   test("a reference prepare survives a platform-rejected review step with no cuts", async () => {
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     // Multibyte on purpose: a character count must not stand in for the bytes.
     const hunk = `+${"z".repeat(100)}界\n`.repeat(8840);

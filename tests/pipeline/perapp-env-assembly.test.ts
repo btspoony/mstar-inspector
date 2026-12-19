@@ -14,6 +14,7 @@ import { withFrozenClock } from "../helpers/clock";
 import { inlineWorkflowStarter } from "../helpers/workflow-route";
 import type { CommenterEnv, InstallationTokenGrant, ReviewCommenter, TokenInput } from "../../src/pipeline/comment";
 import type { ConsumerLog, ConsumerLogFields, PipelineEnv } from "../../src/pipeline/consumer";
+import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import { createFakeReviewInputBucket } from "../helpers/review-input-bucket";
 import { runnerTimeoutMs } from "../../src/review-budget";
 import { runtimeModelChain } from "../../src/pipeline/review-attempt";
@@ -274,7 +275,7 @@ function makeBatch(...bodies: ReviewJobPayload[]): MessageBatch<ReviewJobPayload
     messages: bodies.map((body, i) => ({
       id: `m${i}`,
       timestamp: new Date(),
-      attempts: 1,
+      attempts: QUEUE_MAX_ATTEMPTS,
       body,
       retry: () => {},
       ack: () => {},

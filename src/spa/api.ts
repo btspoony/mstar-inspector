@@ -68,8 +68,8 @@ export class ApiError extends Error {
   readonly body: string;
   readonly cause: ApiErrorCause;
 
-  constructor(status: number, body: string, cause: ApiErrorCause = "http") {
-    super(`HTTP ${status}`);
+  constructor(status: number, body: string, cause: ApiErrorCause = "http", message = `HTTP ${status}`) {
+    super(message);
     this.name = "ApiError";
     this.status = status;
     this.body = body;
@@ -104,8 +104,8 @@ export async function fetchJson(url: string): Promise<unknown> {
       headers: { Accept: "application/json" },
       redirect: "manual",
     });
-  } catch {
-    throw new ApiError(0, "", "network");
+  } catch (err) {
+    throw new ApiError(0, "", "network", err instanceof Error ? err.message : String(err));
   }
   handleRedirect(res);
   if (!res.ok) throw new ApiError(res.status, await res.text(), classifyStatus(res.status, res.type));

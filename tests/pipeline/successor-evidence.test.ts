@@ -33,6 +33,7 @@ import { readAttemptCheckProof } from "../../src/store/review-route-store";
 import { readAttemptEvents } from "../../src/store/attempt-log-store";
 import { deliveryKeyOf } from "../../src/store/review-route-store";
 import { REVIEW_LEVEL_KEY } from "../../src/dashboard/runtime-config-store";
+import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 
 const flushLog = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -1048,6 +1049,7 @@ describe("consumer delivery outcomes and probes", () => {
 
   test("a throwing start stores consumer_delivery_thrown and no finished event", async () => {
     const h = createConsumerHarness();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const db = await createSeededTestD1();
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, {
       ...h.overrides,
@@ -1329,6 +1331,7 @@ describe("consumer delivery correlation and non-blocking logs", () => {
 
   test("a pre-handoff throw is delivery-key correlated and a recovered attempt reads it", async () => {
     const h = createConsumerHarness();
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
     const db = await createSeededTestD1();
     const payload = makePayload();
     const failingStatement = {

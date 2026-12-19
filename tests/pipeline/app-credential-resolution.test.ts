@@ -14,6 +14,7 @@ import { sk, fakePem } from "../helpers/fake-secrets";
 import { OBSERVE_UNAVAILABLE } from "../helpers/consumer-fixtures";
 import type { CommenterEnv, InstallationTokenGrant, ReviewCommenter, TokenInput } from "../../src/pipeline/comment";
 import type { ConsumerLog, ConsumerLogFields, PipelineEnv } from "../../src/pipeline/consumer";
+import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import { createFakeReviewInputBucket } from "../helpers/review-input-bucket";
 
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -224,7 +225,7 @@ function makeBatch(...bodies: ReviewJobPayload[]): MessageBatch<ReviewJobPayload
     messages: bodies.map((body, i) => ({
       id: `m${i}`,
       timestamp: new Date(),
-      attempts: 1,
+      attempts: QUEUE_MAX_ATTEMPTS,
       body,
       retry: () => {
         retryIds.push(`m${i}`);

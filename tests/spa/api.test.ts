@@ -63,7 +63,7 @@ test("fetchJson classifies 401, 403, 5xx, other 4xx, network and contract failur
   }) as unknown as typeof fetch;
   const network = await fetchJson("/dashboard/acme/api/apps").catch((error: unknown) => error);
   expect(network).toBeInstanceOf(ApiError);
-  expect(network).toMatchObject({ status: 0, body: "", cause: "network" });
+  expect(network).toMatchObject({ status: 0, body: "", cause: "network", message: "failed to fetch" });
 });
 
 test.each(requests)("%s preserves a successful JSON response", async (name, request) => {
