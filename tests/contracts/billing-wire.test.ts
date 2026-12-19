@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import fixture from "../fixtures/billing-wire/request-response.json";
+import {
+  BillingCatalogRequestSchema,
+  BillingCatalogResponseSchema,
+  BillingEventEnvelopeSchema,
+  BillingEventReceiptSchema,
+  BillingHandoffFormSchema,
+  BillingHandoffPayloadSchema,
+  BillingHandoffRedirectSchema,
+} from "../../src/contracts/billing-wire";
 import { signBillingHandoffPayload, signBillingRequest } from "../../src/worker/billing-gateway";
 
 const enc = new TextEncoder();
@@ -101,5 +110,103 @@ describe("the shared billing wire fixture", () => {
         scale: "scale:2026-12-01T00:00:00.000Z",
       },
     });
+  });
+
+  test("every fixture wire parses through the shared schemas", async () => {
+    const catalogRequest = BillingCatalogRequestSchema.parse(
+      JSON.parse(fixture.catalogRequest.rawBody) as unknown,
+    );
+    expect(catalogRequest.plans.map((plan) => plan.planId)).toEqual(["pro", "scale"]);
+    expect(BillingCatalogResponseSchema.parse(fixture.catalogResponse.body)).toEqual({
+      ok: true,
+      generatedAt: "2026-12-01T00:00:00.000Z",
+      applied: 2,
+      unchanged: 0,
+      ignored: [],
+      catalogVersions: {
+        pro: "pro:2026-12-01T00:00:00.000Z",
+        scale: "scale:2026-12-01T00:00:00.000Z",
+      },
+    });
+
+    const envelope = BillingEventEnvelopeSchema.parse(
+      JSON.parse(fixture.eventsRequest.rawBody) as unknown,
+    );
+    expect(envelope.type).toBe("subscription.started");
+    expect(envelope.sequence).toBe(fixture.eventsResponse.body.sequence);
+    expect(
+      await oracleSignature(
+        fixture.signature.secret,
+        signedInput(fixture.signature.timestamp, fixture.eventsRequest.rawBody),
+      ),
+    ).toBe(fixture.eventsRequest.headers["x-billing-signature"]);
+    expect(fixture.eventsRequest.headers["x-billing-timestamp"]).toBe(fixture.signature.timestamp);
+    expect(BillingEventReceiptSchema.parse(fixture.eventsResponse.body)).toEqual({
+      outcome: "applied",
+      sequence: 1,
+    });
+
+    expect(fixture.eventReceipts.map((receipt) => receipt.status)).toEqual([
+      200, 200, 200, 200, 409, 400, 500,
+    ]);
+    const outcomes = fixture.eventReceipts.map(
+      (receipt) => BillingEventReceiptSchema.parse(receipt.body).outcome,
+    );
+    expect(outcomes).toEqual([
+      "applied",
+      "deferred",
+      "duplicate",
+      "ignored_stale",
+      "conflict",
+      "rejected",
+      "refused",
+    ]);
+    for (const receipt of fixture.eventReceipts) {
+      expect(JSON.stringify(BillingEventReceiptSchema.parse(receipt.body))).toBe(
+        JSON.stringify(receipt.body),
+      );
+    }
+
+    expect(
+      JSON.stringify(BillingHandoffPayloadSchema.parse(fixture.handoffRequest.payloadJson)),
+    ).toBe(JSON.stringify(fixture.handoffPayloads.checkout));
+    for (const payload of Object.values(fixture.handoffPayloads)) {
+      expect(JSON.stringify(BillingHandoffPayloadSchema.parse(payload))).toBe(
+        JSON.stringify(payload),
+      );
+    }
+    expect(fixture.handoffPayloads.checkout.kind).toBe("subscription.checkout");
+    expect(fixture.handoffPayloads.portal.kind).toBe("subscription.portal");
+    expect(fixture.handoffPayloads.cancel).toMatchObject({
+      kind: "subscription.cancel",
+      atPeriodEnd: true,
+    });
+
+    const form = BillingHandoffFormSchema.parse(
+      Object.fromEntries(new URLSearchParams(fixture.handoffRequest.formBody)),
+    );
+    expect(form).toEqual({
+      payload: fixture.handoffRequest.payload,
+      signature: fixture.handoffRequest.signature,
+    });
+    const redirect = BillingHandoffRedirectSchema.parse(fixture.handoffResponse);
+    expect(redirect.status).toBe(303);
+    expect(redirect.location).toBe("https://checkout.test/public-1");
+  });
+
+  test("catalogVersions is required and must map every plan to a version string", () => {
+    const body = fixture.catalogResponse.body;
+    const { catalogVersions: _omitted, ...withoutVersions } = body;
+    expect(BillingCatalogResponseSchema.safeParse(withoutVersions).success).toBe(false);
+    expect(BillingCatalogResponseSchema.safeParse({ ...body, catalogVersions: undefined }).success).toBe(
+      false,
+    );
+    expect(BillingCatalogResponseSchema.safeParse({ ...body, catalogVersions: null }).success).toBe(
+      false,
+    );
+    expect(BillingCatalogResponseSchema.safeParse({ ...body, catalogVersions: { pro: 1 } }).success).toBe(
+      false,
+    );
+    expect(BillingCatalogResponseSchema.safeParse(body).success).toBe(true);
   });
 });

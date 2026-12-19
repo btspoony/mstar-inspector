@@ -29,7 +29,11 @@ import { readWorkspaceBillingProjection } from "../../src/store/billing-projecti
 import { applyOperatorCreditGrant, applyDueBillingEvents } from "../../src/store/billing-events";
 import { creditEntitlementRefusal, readActiveSubscription } from "../../src/store/billing-entitlement";
 import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
-import { parseBillingEvent } from "../../src/contracts/billing-wire";
+import {
+  BillingEventReceiptSchema,
+  BillingHandoffPayloadSchema,
+  parseBillingEvent,
+} from "../../src/contracts/billing-wire";
 import { semanticView, type WireFixture } from "../../scripts/billing-wire-fixture";
 import {
   SALE_CATALOG_FROM as PEER_SALE_CATALOG_FROM,
@@ -426,6 +430,9 @@ describe("tenant commands answer signed browser handoffs and write no entitlemen
       expect(body.signature).toMatch(/^[0-9a-f]{64}$/);
       expect(body.signature).toBe(await oracleSignature(SECRET, body.payload));
       const decoded = decodeHandoff(body);
+      expect(JSON.stringify(BillingHandoffPayloadSchema.parse(decoded))).toBe(
+        JSON.stringify(decoded),
+      );
       expect(decoded.returnUrl).toBe(`https://worker.local/dashboard/${WORKSPACE}/settings`);
       expect(Number(decoded.exp) - Number(decoded.iat)).toBe(300);
       expect(Math.abs(Number(decoded.iat) - Math.floor(Date.now() / 1000))).toBeLessThanOrEqual(5);
@@ -1086,10 +1093,11 @@ describe("the intake answers with exactly the canonical receipts", () => {
     const db = await fixtureDb();
     const started = await signedPost(db, canonicalEvent());
     expect(started.status).toBe(200);
-    expect(receiptKeys((await started.json()) as Record<string, unknown>)).toEqual([
-      "outcome",
-      "sequence",
-    ]);
+    const startedBody = (await started.json()) as Record<string, unknown>;
+    expect(JSON.stringify(BillingEventReceiptSchema.parse(startedBody))).toBe(
+      JSON.stringify(startedBody),
+    );
+    expect(receiptKeys(startedBody)).toEqual(["outcome", "sequence"]);
 
     const futureStart = new Date(Date.now() + 10 * DAY_MS).toISOString();
     const futureEnd = new Date(Date.now() + 40 * DAY_MS).toISOString();
@@ -1104,27 +1112,43 @@ describe("the intake answers with exactly the canonical receipts", () => {
       }),
     );
     expect(deferred.status).toBe(200);
-    expect(await deferred.json()).toEqual({
+    const deferredBody = (await deferred.json()) as Record<string, unknown>;
+    expect(JSON.stringify(BillingEventReceiptSchema.parse(deferredBody))).toBe(
+      JSON.stringify(deferredBody),
+    );
+    expect(deferredBody).toEqual({
       outcome: "deferred",
       sequence: 3,
       dueAt: futureStart,
     });
 
     const duplicate = await signedPost(db, canonicalEvent());
-    expect(await duplicate.json()).toEqual({ outcome: "duplicate", sequence: 1 });
+    const duplicateBody = (await duplicate.json()) as Record<string, unknown>;
+    expect(JSON.stringify(BillingEventReceiptSchema.parse(duplicateBody))).toBe(
+      JSON.stringify(duplicateBody),
+    );
+    expect(duplicateBody).toEqual({ outcome: "duplicate", sequence: 1 });
 
     // Slot 2 is free and below the source maximum: an acknowledged no-op that
     // keeps its own position.
     const stale = await signedPost(db, lifecycleEvent("subscription.past_due", 2));
     expect(stale.status).toBe(200);
-    expect(await stale.json()).toEqual({ outcome: "ignored_stale", sequence: 2 });
+    const staleBody = (await stale.json()) as Record<string, unknown>;
+    expect(JSON.stringify(BillingEventReceiptSchema.parse(staleBody))).toBe(
+      JSON.stringify(staleBody),
+    );
+    expect(staleBody).toEqual({ outcome: "ignored_stale", sequence: 2 });
 
     // The same identity with different bytes is the sender's problem only.
     const changed = canonicalEvent({ sequence: 1 });
     (changed.payload as Record<string, unknown>).periodEnd = futureEnd;
     const conflict = await signedPost(db, changed);
     expect(conflict.status).toBe(409);
-    expect(await conflict.json()).toEqual({ outcome: "conflict" });
+    const conflictBody = (await conflict.json()) as Record<string, unknown>;
+    expect(JSON.stringify(BillingEventReceiptSchema.parse(conflictBody))).toBe(
+      JSON.stringify(conflictBody),
+    );
+    expect(conflictBody).toEqual({ outcome: "conflict" });
   });
 });
 

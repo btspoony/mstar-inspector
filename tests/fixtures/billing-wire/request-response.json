@@ -1,5 +1,5 @@
 {
-  "description": "Shared synthetic wire fixture for the inverted billing boundary: Contract 1 gateway->Inspector POST /api/billing/catalog and Contract 2 Inspector SPA->Gateway POST /api/billing/handoff. The secret is not a credential; an independently implemented HMAC oracle must reproduce the signatures from the documented signed inputs. Each repository keeps a semantic copy; `scripts/billing-wire-fixture.ts --check <sibling copy>` proves parity.",
+  "description": "Shared synthetic wire fixture for the inverted billing boundary: Contract 1 gateway->Inspector POST /api/billing/catalog, Contract 2 gateway->Inspector POST /api/billing/events and Contract 3 Inspector SPA->Gateway POST /api/billing/handoff. The secret is not a credential; an independently implemented HMAC oracle must reproduce the signatures from the documented signed inputs. The tracked copy and its semantic pin are rendered from the shared wire schemas by `scripts/billing-wire-fixture.ts --write` and checked offline by `--check`; `--check <sibling copy>` proves parity with a sibling semantic copy.",
   "catalogRequest": {
     "method": "POST",
     "path": "/api/billing/catalog",
@@ -57,5 +57,105 @@
   "handoffResponse": {
     "status": 303,
     "location": "https://checkout.test/public-1"
+  },
+  "eventsRequest": {
+    "method": "POST",
+    "path": "/api/billing/events",
+    "headers": {
+      "content-type": "application/json",
+      "x-billing-timestamp": "1796083200",
+      "x-billing-signature": "852926b019f4a6bc412dbb7d8b55e206ba030b618f8e9bd08a234e52518124f7"
+    },
+    "rawBody": "{\"version\":2,\"source\":\"gateway\",\"sourceEventId\":\"evt-1\",\"workspaceId\":\"ws_1\",\"sequence\":1,\"type\":\"subscription.started\",\"occurredAt\":\"2026-12-01T00:00:00.000Z\",\"effectiveAt\":\"2026-12-01T00:00:00.000Z\",\"payload\":{\"subscriptionRef\":\"sub_1\",\"planId\":\"pro\",\"periodStart\":\"2026-12-01T00:00:00.000Z\",\"periodEnd\":\"2027-01-01T00:00:00.000Z\",\"catalogVersionId\":\"pro:2026-12-01T00:00:00.000Z\"}}"
+  },
+  "eventsResponse": {
+    "status": 200,
+    "body": {
+      "outcome": "applied",
+      "sequence": 1
+    }
+  },
+  "eventReceipts": [
+    {
+      "status": 200,
+      "body": {
+        "outcome": "applied",
+        "sequence": 1
+      }
+    },
+    {
+      "status": 200,
+      "body": {
+        "outcome": "deferred",
+        "sequence": 1,
+        "dueAt": "2026-12-01T00:00:00.000Z"
+      }
+    },
+    {
+      "status": 200,
+      "body": {
+        "outcome": "duplicate",
+        "sequence": 1
+      }
+    },
+    {
+      "status": 200,
+      "body": {
+        "outcome": "ignored_stale",
+        "sequence": 1
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "outcome": "conflict"
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "outcome": "rejected",
+        "code": "payload",
+        "field": "amountCents"
+      }
+    },
+    {
+      "status": 500,
+      "body": {
+        "outcome": "refused"
+      }
+    }
+  ],
+  "handoffPayloads": {
+    "checkout": {
+      "version": 1,
+      "commandId": "ws_1:subscription.checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "workspaceId": "ws_1",
+      "kind": "subscription.checkout",
+      "planId": "pro",
+      "catalogVersionId": "pro:2026-12-01T00:00:00.000Z",
+      "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
+      "iat": 1800000000,
+      "exp": 1800000300
+    },
+    "portal": {
+      "version": 1,
+      "commandId": "ws_1:subscription.checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "workspaceId": "ws_1",
+      "kind": "subscription.portal",
+      "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
+      "iat": 1800000000,
+      "exp": 1800000300
+    },
+    "cancel": {
+      "version": 1,
+      "commandId": "ws_1:subscription.checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "workspaceId": "ws_1",
+      "kind": "subscription.cancel",
+      "atPeriodEnd": true,
+      "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
+      "iat": 1800000000,
+      "exp": 1800000300
+    }
   }
 }
