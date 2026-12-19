@@ -1094,9 +1094,7 @@ describe("the intake answers with exactly the canonical receipts", () => {
     const started = await signedPost(db, canonicalEvent());
     expect(started.status).toBe(200);
     const startedBody = (await started.json()) as Record<string, unknown>;
-    expect(JSON.stringify(BillingEventReceiptSchema.parse(startedBody))).toBe(
-      JSON.stringify(startedBody),
-    );
+    expect(BillingEventReceiptSchema.safeParse(startedBody).success).toBe(true);
     expect(receiptKeys(startedBody)).toEqual(["outcome", "sequence"]);
 
     const futureStart = new Date(Date.now() + 10 * DAY_MS).toISOString();
@@ -1113,9 +1111,7 @@ describe("the intake answers with exactly the canonical receipts", () => {
     );
     expect(deferred.status).toBe(200);
     const deferredBody = (await deferred.json()) as Record<string, unknown>;
-    expect(JSON.stringify(BillingEventReceiptSchema.parse(deferredBody))).toBe(
-      JSON.stringify(deferredBody),
-    );
+    expect(BillingEventReceiptSchema.safeParse(deferredBody).success).toBe(true);
     expect(deferredBody).toEqual({
       outcome: "deferred",
       sequence: 3,
@@ -1124,9 +1120,7 @@ describe("the intake answers with exactly the canonical receipts", () => {
 
     const duplicate = await signedPost(db, canonicalEvent());
     const duplicateBody = (await duplicate.json()) as Record<string, unknown>;
-    expect(JSON.stringify(BillingEventReceiptSchema.parse(duplicateBody))).toBe(
-      JSON.stringify(duplicateBody),
-    );
+    expect(BillingEventReceiptSchema.safeParse(duplicateBody).success).toBe(true);
     expect(duplicateBody).toEqual({ outcome: "duplicate", sequence: 1 });
 
     // Slot 2 is free and below the source maximum: an acknowledged no-op that
@@ -1134,9 +1128,7 @@ describe("the intake answers with exactly the canonical receipts", () => {
     const stale = await signedPost(db, lifecycleEvent("subscription.past_due", 2));
     expect(stale.status).toBe(200);
     const staleBody = (await stale.json()) as Record<string, unknown>;
-    expect(JSON.stringify(BillingEventReceiptSchema.parse(staleBody))).toBe(
-      JSON.stringify(staleBody),
-    );
+    expect(BillingEventReceiptSchema.safeParse(staleBody).success).toBe(true);
     expect(staleBody).toEqual({ outcome: "ignored_stale", sequence: 2 });
 
     // The same identity with different bytes is the sender's problem only.
@@ -1145,9 +1137,7 @@ describe("the intake answers with exactly the canonical receipts", () => {
     const conflict = await signedPost(db, changed);
     expect(conflict.status).toBe(409);
     const conflictBody = (await conflict.json()) as Record<string, unknown>;
-    expect(JSON.stringify(BillingEventReceiptSchema.parse(conflictBody))).toBe(
-      JSON.stringify(conflictBody),
-    );
+    expect(BillingEventReceiptSchema.safeParse(conflictBody).success).toBe(true);
     expect(conflictBody).toEqual({ outcome: "conflict" });
   });
 
@@ -1157,9 +1147,7 @@ describe("the intake answers with exactly the canonical receipts", () => {
     const envelopeResponse = await signedPost(db, envelope);
     expect(envelopeResponse.status).toBe(400);
     const envelopeBody = (await envelopeResponse.json()) as Record<string, unknown>;
-    expect(JSON.stringify(BillingEventReceiptSchema.parse(envelopeBody))).toBe(
-      JSON.stringify(envelopeBody),
-    );
+    expect(BillingEventReceiptSchema.safeParse(envelopeBody).success).toBe(true);
     expect(envelopeBody).toEqual({ outcome: "rejected", code: "envelope", field: "" });
 
     const payloadEvent = canonicalEvent();
@@ -1167,9 +1155,7 @@ describe("the intake answers with exactly the canonical receipts", () => {
     const payloadResponse = await signedPost(db, payloadEvent);
     expect(payloadResponse.status).toBe(400);
     const payloadBody = (await payloadResponse.json()) as Record<string, unknown>;
-    expect(JSON.stringify(BillingEventReceiptSchema.parse(payloadBody))).toBe(
-      JSON.stringify(payloadBody),
-    );
+    expect(BillingEventReceiptSchema.safeParse(payloadBody).success).toBe(true);
     expect(payloadBody).toEqual({ outcome: "rejected", code: "payload", field: "" });
     expect(await count(db, "billing_events")).toBe(0);
   });

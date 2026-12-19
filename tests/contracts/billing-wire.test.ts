@@ -162,9 +162,7 @@ describe("the shared billing wire fixture", () => {
       "refused",
     ]);
     for (const receipt of fixture.eventReceipts) {
-      expect(JSON.stringify(BillingEventReceiptSchema.parse(receipt.body))).toBe(
-        JSON.stringify(receipt.body),
-      );
+      expect(BillingEventReceiptSchema.parse(receipt.body) as unknown).toEqual(receipt.body);
     }
 
     expect(

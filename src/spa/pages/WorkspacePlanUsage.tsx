@@ -166,9 +166,13 @@ export function WorkspacePlanUsage({
   const [initialNotice] = useState<OpNotice | null>(() => billingReturnNotice(locale));
 
   useEffect(() => {
+    if (deploymentMode === "self-hosted") {
+      stripBillingReturnQuery();
+      return;
+    }
     stripForeignReturnQuery();
     if (initialNotice === null) stripBillingReturnQuery();
-  }, [initialNotice]);
+  }, [initialNotice, deploymentMode]);
 
   useEffect(() => {
     let live = true;

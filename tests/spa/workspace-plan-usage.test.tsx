@@ -862,6 +862,25 @@ describe("WorkspacePlanUsage — billing return banner", () => {
     }
   });
 
+  test("a self-hosted mount clears billing return keys without showing a banner", async () => {
+    const view = await mount({
+      locale: "en",
+      deploymentMode: "self-hosted",
+      url: `${PATH}?billing=checkout_complete&code=provider_code&sig=provider_signature#records`,
+    });
+    try {
+      for (const [, key] of CASES) expect(view.text()).not.toContain(t("en", key));
+      expect(view.win.location.search).toBe("");
+      expect(view.win.location.hash).toBe("#records");
+      expect(view.win.location.pathname).toBe("/dashboard/ws_acme/settings");
+      expect(view.history.replaced).toEqual(["/dashboard/ws_acme/settings#records"]);
+      expect(view.history.pushed).toBe(0);
+      expect(view.text()).not.toContain("provider_signature");
+    } finally {
+      await view.close();
+    }
+  });
+
   test("a clean mount shows no return banner and leaves the URL untouched", async () => {
     const view = await mount({ locale: "en" });
     try {
