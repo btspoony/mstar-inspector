@@ -8,6 +8,12 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-19
+
+### Changed
+
+- **omp SDK 19.8.0**: the root and `packages/runner` `@oh-my-pi/pi-coding-agent` pins move from 19.7.1 to 19.8.0, and the affected lockfiles re-resolve so the `@oh-my-pi/*` family stays on a single 19.8.0 copy. Harness remains at 5.6.0. The vendored provider-catalog snapshots are re-extracted from the installed `@oh-my-pi/pi-catalog` 19.8.0 using the existing models.dev 2026-12-17 input; the recorded source version, extraction date, and some model vocabulary move. The `# image-inputs:` fingerprint is refreshed to `f4b5c24271802695502049b3d6d5bcce` because the runner manifest and lockfile are image inputs.
+
 ## [1.6.3] - 2026-12-17
 
 ### Added
