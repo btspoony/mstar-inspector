@@ -6,6 +6,21 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-20
+
+### Added
+
+- **计费部署模式校验**：`BILLING_LIVEMODE` 现在是部署形态值（本地与 staging 为 `false`，生产为 `true`）。公开目录请求、事件信封以及签名的 checkout/portal/cancel 交接载荷新增可选 `livemode` 字段；目录与事件入口在验签后核对，与部署模式不一致时 fail-closed 返回 `403 livemode_mismatch`。
+- **结算入口开关**：新增服务端 flag `billing_checkout_open`（缺省视为开启），并在管理端 flag 与目录响应中暴露；关闭时 checkout 返回 `403 billing_checkout_closed`，portal 与 cancel 仍可用，Plan & Usage 页面隐藏 checkout 操作。
+- **权益与目录边界修复**：过期的 `past_due` 与周期结束订阅在两条套餐解析路径中统一回落到 Free，无周期的运维覆盖保持有效；review-credit 授权对过期付费行返回 `not-entitled`，不再放出免费额度。签名目录快照的 `generatedAt` 超前写入时钟超过五分钟时以 `409 catalog_clock_skew` 拒绝。
+
+### Fixed
+
+- **Review 告警通道**：前向迁移 `0171_review_signal_outbox_halt_codes.sql` 将全部主动停机码从 outbox 触发器中排除，并清理待处理的停机行；`review_failures` 保持完整。
+- **故障边界与 webhook 路由**：队列批次在重试上限以内显式重试、到达上限时抛出；工作流时钟读取留在受保护流程内并对 wait-runner 平台故障做归因；付费步骤保持零重试；webhook 机器人选择改用工作区生效的 review 深度配置。
+- **Review 引擎与结算**：被拒绝的过期 runner 会为每次尝试入队抢占任务；adoption 过期时的 token 用量写入在同一原子批次中，并由每次调用的结算回执（`0172_review_settlement_receipt.sql`）保护，过期或冲突的重放无法覆盖。管理端 data-upgrades 列表对 pending/completed 项跳过预检，除非显式请求 recheck。
+- **HTTP 与刷新校验**：SPA 的 `fetchJson`/`ErrorState` 对 401/403/5xx/网络/契约错误给出可操作的分类文案；生产路由补上 `/index.html`；基于 cookie 认证的 dashboard 与 admin 应用挂载同源 `Origin`/`Sec-Fetch-Site` 写请求校验；`refresh-catalog.yml` 在 gate 通过后为推送的提交发布 `catalog-refresh-gate` 状态。
+
 ## [1.7.0] - 2026-12-19
 
 ### Changed
