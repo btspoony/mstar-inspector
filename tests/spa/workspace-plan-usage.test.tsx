@@ -1107,6 +1107,51 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
     }
   });
 
+  test("unconfigured billing skips the catalog and hides checkout", async () => {
+    const view = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        usage: freeUsage,
+        billing: { ...freeBilling, billingConfigured: false },
+        catalog: json(catalogPayload()),
+      }),
+    });
+    try {
+      expect(view.calls.filter((call) => call.url.endsWith("/api/billing/catalog"))).toHaveLength(0);
+      expect(view.buttonByText(subscribeLabel("en"))).toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("configured billing requests the catalog once", async () => {
+    const view = await mount({
+      locale: "en",
+      respond: defaultHandler({
+        usage: freeUsage,
+        billing: { ...freeBilling, billingConfigured: true },
+        catalog: json(catalogPayload()),
+      }),
+    });
+    try {
+      expect(view.calls.filter((call) => call.url.endsWith("/api/billing/catalog"))).toHaveLength(1);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("legacy billing without billingConfigured requests the catalog once", async () => {
+    const view = await mount({
+      locale: "en",
+      respond: defaultHandler({ usage: freeUsage, billing: freeBilling, catalog: json(catalogPayload()) }),
+    });
+    try {
+      expect(view.calls.filter((call) => call.url.endsWith("/api/billing/catalog"))).toHaveLength(1);
+    } finally {
+      await view.close();
+    }
+  });
+
   test("a failed checkout retry reuses the same intent key and submits once it succeeds", async () => {
     let attempts = 0;
     const keys: string[] = [];
