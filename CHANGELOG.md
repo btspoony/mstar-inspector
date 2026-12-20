@@ -8,6 +8,12 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-20
+
+### Fixed
+
+- **Billing catalog availability**: Plan & Usage now waits for the billing read to confirm gateway configuration before requesting the catalog, preventing an expected `503` on unconfigured deployments while preserving fail-closed catalog and subscription commands.
+
 ## [1.8.0] - 2026-12-20
 
 ### Added
