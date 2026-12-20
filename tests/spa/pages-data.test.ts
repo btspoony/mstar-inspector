@@ -661,24 +661,24 @@ describe("members/apps/settings parsers", () => {
     test("parseBillingRead accepts the served shape", () => {
       expect(parseBillingRead(billing)).not.toBeNull();
     });
- 
+
     test.each([true, false])("parseBillingRead preserves billingConfigured: %s", (billingConfigured) => {
       expect(parseBillingRead({ ...billing, billingConfigured })).toEqual(
         expect.objectContaining({ billingConfigured }),
       );
     });
- 
+
     test("parseBillingRead defaults omitted billingConfigured to true", () => {
       expect(parseBillingRead(billing)).toEqual(expect.objectContaining({ billingConfigured: true }));
     });
- 
+
     test.each(["true", 1, null])(
       "parseBillingRead rejects non-boolean billingConfigured: %s",
       (billingConfigured) => {
         expect(parseBillingRead({ ...billing, billingConfigured })).toBeNull();
       },
     );
- 
+
     test("parseBillingRead parses pending Free grant and warning percent, with absent fields as null", () => {
       expect(parseBillingRead(billing)).toEqual(
         expect.objectContaining({ pendingFreeGrant: null, lowBalanceWarningPercent: null }),

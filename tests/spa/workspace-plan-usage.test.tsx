@@ -1106,7 +1106,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       await view.close();
     }
   });
- 
+
   test("unconfigured billing skips the catalog and hides checkout", async () => {
     const view = await mount({
       locale: "en",
@@ -1123,7 +1123,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       await view.close();
     }
   });
- 
+
   test("configured billing requests the catalog once", async () => {
     const view = await mount({
       locale: "en",
@@ -1139,7 +1139,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       await view.close();
     }
   });
- 
+
   test("legacy billing without billingConfigured requests the catalog once", async () => {
     const view = await mount({
       locale: "en",
@@ -1151,7 +1151,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       await view.close();
     }
   });
- 
+
   test("a failed checkout retry reuses the same intent key and submits once it succeeds", async () => {
     let attempts = 0;
     const keys: string[] = [];
