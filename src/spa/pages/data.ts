@@ -3283,6 +3283,7 @@ export type BillingLedgerRow = {
 };
 export type BillingRead = {
   plan: BillingPlanRef;
+  billingConfigured: boolean;
   subscription: BillingSubscriptionState;
   credits: BillingCreditBalance;
   pendingFreeGrant: { amountMicros: number; expiresAt: string } | null;
@@ -3341,6 +3342,8 @@ export function parseBillingRead(data: unknown): BillingRead | null {
   if (!isRecord(data) || hasRpKey(data)) return null;
   const plan = data.plan;
   if (!isRecord(plan) || typeof plan.id !== "string" || typeof plan.name !== "string") return null;
+  const billingConfigured = data.billingConfigured === undefined ? true : data.billingConfigured;
+  if (typeof billingConfigured !== "boolean") return null;
   const subscription = data.subscription;
   if (!isRecord(subscription)) return null;
   const { status, paymentStatus, currentPeriodStart, currentPeriodEnd, cancelAtPeriodEnd, graceUntil } =
@@ -3396,6 +3399,7 @@ export function parseBillingRead(data: unknown): BillingRead | null {
   }
   return {
     plan: { id: plan.id, name: plan.name },
+    billingConfigured,
     subscription: {
       status,
       paymentStatus,

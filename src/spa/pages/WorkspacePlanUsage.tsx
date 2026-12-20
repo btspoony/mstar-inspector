@@ -258,6 +258,7 @@ function SaasPlanUsage({
   const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
   const [catalog, setCatalog] = useState<BillingCatalogPlan[]>([]);
   const [checkoutOpen, setCheckoutOpen] = useState(true);
+  const billingConfigured = billing?.billingConfigured;
   const intentKeys = useRef(new Map<string, string>());
 
   useEffect(() => {
@@ -265,6 +266,12 @@ function SaasPlanUsage({
   }, [initialNotice]);
 
   useEffect(() => {
+    if (billingConfigured === undefined) return;
+    if (!billingConfigured) {
+      setCatalog([]);
+      setCheckoutOpen(false);
+      return;
+    }
     let live = true;
     fetchJson(`${apiBase()}/api/billing/catalog`).then(
       (data) => {
@@ -279,7 +286,7 @@ function SaasPlanUsage({
     return () => {
       live = false;
     };
-  }, []);
+  }, [billingConfigured]);
 
   useEffect(() => {
     let live = true;

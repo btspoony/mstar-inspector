@@ -258,6 +258,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
 
   return c.json({
     workspaceId,
+    billingConfigured: billingHandoffConfig(c.env) !== null,
     plan: { id: plan.id, name: plan.name },
     subscription: {
       status: stored?.subscriptionStatus ?? "active",
