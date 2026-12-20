@@ -221,7 +221,21 @@ describe("GET /dashboard/<ref>/api/billing", () => {
     expect(text).not.toContain("rp");
     expect(text).not.toContain("RP");
   });
-
+ 
+  test("billing read reports an unconfigured handoff gateway", async () => {
+    const db = fixture();
+    const res = await call(db, "/ws-acme/api/billing", { login: "frank" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ billingConfigured: false });
+  });
+ 
+  test("billing read reports a configured handoff gateway", async () => {
+    const db = fixture();
+    const res = await call(db, "/ws-acme/api/billing", { login: "frank", env: commandEnv() });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ billingConfigured: true });
+  });
+ 
   test("an outsider of the addressed workspace gets the tenant 404", async () => {
     const db = fixture();
     expect((await call(db, "/ws-acme/api/billing", { login: "olga" })).status).toBe(404);
