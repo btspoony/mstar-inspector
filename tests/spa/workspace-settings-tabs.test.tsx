@@ -196,13 +196,13 @@ describe("workspace settings tabs", () => {
     try {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await flush();
-      // The first paint owns the plan/usage face's review usage, catalog,
-      // billing and ledger reads.
+      // The first paint owns the plan/usage face's review usage, billing,
+      // ledger and catalog reads; catalog waits for billing configuration.
       expect(calls).toEqual([
         "/dashboard/ws_acme/api/settings/review-usage",
-        "/dashboard/ws_acme/api/billing/catalog",
         "/dashboard/ws_acme/api/billing",
         "/dashboard/ws_acme/api/billing/ledger",
+        "/dashboard/ws_acme/api/billing/catalog",
       ]);
 
       const tabs = () => [...container.querySelectorAll('[role="tab"]')];
