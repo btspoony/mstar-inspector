@@ -21,6 +21,7 @@ const usage = (overrides: Partial<ReviewUsage> = {}): ReviewUsage => ({
 
 const billing = (overrides: Partial<BillingRead> = {}): BillingRead => ({
   plan: { id: "pro", name: "Pro" },
+  billingConfigured: true,
   subscription: {
     status: "active",
     paymentStatus: "current",
