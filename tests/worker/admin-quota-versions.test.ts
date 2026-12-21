@@ -6,7 +6,12 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { quotaMonth, quotaStartsOn } from "../../src/store/quota-store";
 import { listQuotaVersions } from "../../src/admin/quota-versions";
-import { quoteBillingCatalog, quoteBillingPlan } from "../../src/store/billing-catalog";
+import {
+  QuotaTermsUnrepresentableError,
+  quoteBillingCatalog,
+  quoteBillingPlan,
+  quotaTermsForCeiling,
+} from "../../src/store/billing-catalog";
 import type { DashboardD1, DashboardD1Statement } from "../../src/dashboard/users";
 import { QUOTA_PLAN_SKIP_REASON, QUOTA_STAGE } from "../../src/contracts/failure-stages";
 import { BYOK_RATE_MAX_BPS } from "../../src/contracts/billing";
@@ -764,6 +769,19 @@ describe("quota publish catalog materialization", () => {
       expect(await res.json()).toMatchObject({ version: 4, materializedPlans: [] });
     });
     expect(quotaWriteState(db).catalog).toEqual(before.catalog);
+  });
+
+  test("the quota calculator exposes a typed unrepresentable-terms error", () => {
+    let failure: unknown;
+    try {
+      quotaTermsForCeiling("free", 1, { rpPerCredit: RP_PER_CREDIT_MAX, byokRateBps: 500 });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(QuotaTermsUnrepresentableError);
+    expect(failure).toMatchObject({
+      message: `billing catalog cannot express plan 'free': 1 RP at ${RP_PER_CREDIT_MAX} RP per Credit is not a positive whole number of micro-Credits`,
+    });
   });
 
   test("unrepresentable staged terms are a deterministic 400 with no writes", async () => {

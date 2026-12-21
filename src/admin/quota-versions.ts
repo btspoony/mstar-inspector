@@ -15,6 +15,7 @@ import {
 import { readMonthlyRpByWorkspace } from "../store/usage-store";
 import {
   planCatalogMaterializationForQuota,
+  QuotaTermsUnrepresentableError,
   type CatalogMaterializationPlan,
   type MaterializedCatalogPlan,
 } from "../store/billing-catalog";
@@ -238,7 +239,7 @@ export async function createQuotaVersion(
         "now",
       );
     } catch (err) {
-      if (err instanceof Error && err.message.startsWith("billing catalog cannot express plan '")) {
+      if (err instanceof QuotaTermsUnrepresentableError) {
         return { kind: "quota_terms_unrepresentable", error: err.message };
       }
       throw err;

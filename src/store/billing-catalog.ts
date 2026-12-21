@@ -85,6 +85,13 @@ export type QuotaTerms = {
   byokRateBps: number;
 };
 
+export class QuotaTermsUnrepresentableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "QuotaTermsUnrepresentableError";
+  }
+}
+
 type CatalogTerms = PlanTerms & QuotaTerms;
 
 function catalogVersion(row: CatalogRow): BillingCatalogVersion {
@@ -133,7 +140,7 @@ function includedCreditMicros(
   const micros = (scaled * 2n + BigInt(rpPerCredit)) / (2n * BigInt(rpPerCredit));
   const value = Number(micros);
   if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new Error(
+    throw new QuotaTermsUnrepresentableError(
       `billing catalog cannot express plan '${planId}': ${monthlyRp} RP at ${rpPerCredit} RP per Credit is not a positive whole number of micro-Credits`,
     );
   }
