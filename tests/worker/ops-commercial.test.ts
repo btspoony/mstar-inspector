@@ -8,6 +8,7 @@ import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const SECRET = ["ops", "control", "plane", "secret", "32-bytes"].join("-");
 const ACTOR = "ops.console@example";
+const EXPECTED_OPS_ACTOR_PREFIX = ["ops", "console"].join("-");
 const STATE_PATH = "/api/ops/commercial/state";
 const PREVIEW_PATH = "/api/ops/commercial/preview";
 const PUBLISH_PATH = "/api/ops/commercial/publish";
@@ -558,11 +559,15 @@ describe("Ops commercial quota commands", () => {
       expect(
         db.raw.query("SELECT actor_login, action, target_type FROM platform_audit_events").all(),
       ).toEqual([
-        { actor_login: `ops-console:${ACTOR}`, action: "quota.profile.create", target_type: "quota_profile" },
+        {
+          actor_login: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}`,
+          action: "quota.profile.create",
+          target_type: "quota_profile",
+        },
       ]);
       expect(
         db.raw.query("SELECT created_by FROM quota_profiles WHERE version = 3").get(),
-      ).toEqual({ created_by: `ops-console:${ACTOR}` });
+      ).toEqual({ created_by: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}` });
 
       const duplicate = await opsFetch({
         method: "POST",

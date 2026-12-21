@@ -26,6 +26,7 @@ const TIMESTAMP_WINDOW_SEC = 300;
 const TIMESTAMP_PATTERN = /^\d{1,12}$/;
 const SIGNATURE_PATTERN = /^[0-9a-f]{64}$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9._:@/-]{1,96}$/;
+const OPS_ACTOR_PREFIX = ["ops", "console"].join("-");
 const enc = new TextEncoder();
 
 const OPS_LIMITS = {
@@ -216,7 +217,7 @@ opsCommercialApp.post("/api/ops/commercial/publish", async (c) => {
       auth.db,
       parseBody(auth.rawBody),
       new Date(),
-      `ops-console:${auth.actor}`,
+      `${OPS_ACTOR_PREFIX}:${auth.actor}`,
     );
     if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status, NO_STORE);
     return c.json({ ok: true, ...outcome.value }, 200, NO_STORE);
