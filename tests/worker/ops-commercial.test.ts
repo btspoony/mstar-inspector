@@ -28,6 +28,11 @@ type OpsFetchOptions = {
   headers?: Record<string, string>;
 };
 
+type BillingCatalogSyncBody = {
+  generatedAt: string;
+  receivedAt: string;
+};
+
 function envFor(db: TestD1 | undefined, extra: Partial<Env> = {}): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
@@ -269,6 +274,18 @@ describe("Ops commercial admission", () => {
     }
   });
 
+  test("a Gateway secret does not configure the Ops boundary", async () => {
+    const response = await opsFetch({
+      env: envFor(createMigratedTestD1(), {
+        BILLING_GATEWAY_SECRET: ["gateway", "only", "secret"].join("-"),
+        OPS_CONTROL_PLANE_SECRET: undefined,
+      }),
+    });
+    expect(response.status).toBe(503);
+    expectNoStore(response);
+    expect(await response.json()).toEqual({ error: "ops_control_plane_unconfigured" });
+  });
+
   test("unknown Ops paths still carry no-store", async () => {
     const response = await opsFetch({ path: "/api/ops/commercial/unknown" });
     expect(response.status).toBe(404);
@@ -478,10 +495,6 @@ describe("Ops commercial state", () => {
         judgingVersion: 1,
         nextVersion: 3,
         plans: [{ id: "free" }, { id: "pro" }, { id: "unlimited" }],
-        billingCatalogSync: {
-          generatedAt: "2026-12-20T00:00:00.000Z",
-          receivedAt: "2026-12-20T00:00:01.000Z",
-        },
         limits: {
           quotaBaseMax: QUOTA_BASE_MAX,
           rpCeilingMax: RP_CEILING_MAX,
@@ -489,6 +502,12 @@ describe("Ops commercial state", () => {
           byokRateMaxBps: BYOK_RATE_MAX_BPS,
         },
       });
+      const billingCatalogSync = body.billingCatalogSync as BillingCatalogSyncBody | null;
+      expect(billingCatalogSync).toEqual({
+        generatedAt: "2026-12-20T00:00:00.000Z",
+        receivedAt: "2026-12-20T00:00:01.000Z",
+      });
+      expect(Object.keys(billingCatalogSync ?? {}).sort()).toEqual(["generatedAt", "receivedAt"]);
       expect(body.catalog).toEqual([
         {
           planId: "free",
