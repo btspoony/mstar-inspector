@@ -409,6 +409,27 @@ export type CoveringCatalogVersion = {
   byokRateBps: number;
 };
 
+/** The last accepted inbound Gateway snapshot, as read by the Ops state surface. */
+export type BillingCatalogSyncState = {
+  generatedAt: string;
+  receivedAt: string;
+};
+
+/** Read the single Gateway sync marker; internal materialization never writes it. */
+export async function readBillingCatalogSync(db: D1Like): Promise<BillingCatalogSyncState | null> {
+  const row = await db
+    .prepare(
+      "SELECT generated_at, received_at FROM billing_catalog_sync WHERE id = 'catalog'",
+    )
+    .first<{ generated_at: string; received_at: string }>();
+  return row === null
+    ? null
+    : {
+        generatedAt: row.generated_at,
+        receivedAt: row.received_at,
+      };
+}
+
 /**
  * Plan immutable catalog versions for the quota terms of `quota`.
  *

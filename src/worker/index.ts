@@ -72,6 +72,7 @@ import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
 import { billingApp } from "./billing-events";
 import { billingCatalogApp } from "./billing-catalog";
+import { opsCommercialApp } from "./ops-commercial";
 import { writeWorkerLog } from "../observability/workers-log";
 import { APP_VERSION } from "../version";
 
@@ -83,6 +84,7 @@ const app = new Hono<{ Bindings: Env }>();
  */
 app.route("/", billingApp);
 app.route("/", billingCatalogApp);
+app.route("/", opsCommercialApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);
