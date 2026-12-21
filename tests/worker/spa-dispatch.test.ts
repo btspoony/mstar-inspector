@@ -245,6 +245,7 @@ describe("SPA dispatch", () => {
         "/healthz",
         "/setup/*",
         "/api/billing/*",
+        "/api/ops/*",
         "/index.html",
         "/admin.html",
       ]);

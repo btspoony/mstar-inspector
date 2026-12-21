@@ -242,6 +242,7 @@
       "/healthz",
       "/setup/*",
       "/api/billing/*",
+      "/api/ops/*",
       "/index.html",
       "/admin.html"
     ]
@@ -429,6 +430,7 @@
           "/healthz",
           "/setup/*",
           "/api/billing/*",
+          "/api/ops/*",
           "/index.html",
           "/admin.html"
         ]
@@ -436,7 +438,7 @@
       // Workers Routes, not a Custom Domain: the marketing Worker owns
       // `inspector.mstar.page/*` (the landing page), and a Custom Domain would
       // claim that whole hostname so the second Worker could not exist. These
-      // eight patterns are every path this Worker answers; Cloudflare resolves
+      // nine patterns are every path this Worker answers; Cloudflare resolves
       // the longest match, so each one wins over the marketing route. The
       // `mstar.page` zone must be active here, and a proxied DNS record for
       // `inspector.mstar.page` must exist — `zone_name` routes never create one.
@@ -458,6 +460,10 @@
         },
         {
           "pattern": "inspector.mstar.page/api/billing/*",
+          "zone_name": "mstar.page"
+        },
+        {
+          "pattern": "inspector.mstar.page/api/ops/*",
           "zone_name": "mstar.page"
         },
         {
