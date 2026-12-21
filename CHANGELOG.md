@@ -8,6 +8,12 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-21
+
+### Changed
+
+- **Quota profile base-weight ceiling**: Raised `QUOTA_BASE_MAX` from `300` to `1,000` RP so operators can publish quota versions with higher tier weights (such as a `400` RP Deep tier under `1 Credit = 100 RP`) while keeping chain multiplier products representable within `RP_CEILING_MAX`.
+
 ## [1.8.1] - 2026-12-20
 
 ### Fixed
