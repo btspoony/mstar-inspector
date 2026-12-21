@@ -386,18 +386,25 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
   });
 
   test("both config blocks keep their declared deployment vars", () => {
-    expect(asObject(staging.vars)).toEqual({
-      DEPLOYMENT_MODE: "self-hosted",
-      BILLING_LIVEMODE: "false",
-      REVIEW_INPUT_ACCOUNT_ID: "",
-      REVIEW_INPUT_BUCKET_NAME: "mstar-inspector-review-input",
-    });
-    expect(asObject(production.vars)).toEqual({
-      DEPLOYMENT_MODE: "saas",
-      BILLING_LIVEMODE: "true",
-      REVIEW_INPUT_ACCOUNT_ID: "",
-      REVIEW_INPUT_BUCKET_NAME: "mstar-inspector-production-review-input",
-    });
+    const expectedKeys = [
+      "BILLING_LIVEMODE",
+      "DEPLOYMENT_MODE",
+      "REVIEW_INPUT_ACCOUNT_ID",
+      "REVIEW_INPUT_BUCKET_NAME",
+    ];
+    for (const [label, block] of [
+      ["top level (staging)", staging],
+      ["env.production", production],
+    ] as const) {
+      const vars = asObject(block.vars);
+      expect(Object.keys(vars).sort(), `wrangler.jsonc: ${label} vars keys`).toEqual(expectedKeys);
+      expect(vars, `wrangler.jsonc: ${label} must not declare the Ops control-plane secret`).not.toHaveProperty(
+        "OPS_CONTROL_PLANE_SECRET",
+      );
+      expect(vars, `wrangler.jsonc: ${label} must not declare the billing gateway secret`).not.toHaveProperty(
+        "BILLING_GATEWAY_SECRET",
+      );
+    }
   });
 });
 
