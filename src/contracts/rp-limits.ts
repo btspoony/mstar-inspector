@@ -13,8 +13,8 @@
  * room to spare so a sum of ceilings never loses precision.
  *
  * `BOT_MULTIPLIER_MAX` keeps the PRICE representable at the largest level
- * weight a profile may carry (`QUOTA_BASE_MAX` = the shipped deep weight): a
- * review then costs at most 300 × 1,000 = 300,000 RP. A multiplier past it
+ * weight a profile may carry (`QUOTA_BASE_MAX` = 1,000 RP): a
+ * single-bot review then costs at most 1,000 × 1,000 = 1,000,000 RP. A multiplier past it
  * would price a single review above any ceiling that can be stored, so no
  * consumer could ever afford it.
  *
@@ -57,7 +57,7 @@
 import { BYOK_RATE_MAX_BPS } from "./billing";
 
 export const RP_CEILING_MAX = 1_000_000_000;
-export const QUOTA_BASE_MAX = 300;
+export const QUOTA_BASE_MAX = 1_000;
 export const BOT_MULTIPLIER_MAX = 1_000;
 export const BOT_MULTIPLIER_MIN = 0.01;
 export const CHAIN_MULTIPLIER_MAX = Math.floor(RP_CEILING_MAX / QUOTA_BASE_MAX);

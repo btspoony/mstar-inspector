@@ -168,8 +168,8 @@ describe("the shared RP domain", () => {
     expect(1e-200 * 1e-200).toBe(0);
     expect(isServedChainProduct(1e-200 * 1e-200)).toBe(false);
     // The WRITE bound is exactly "no storable ceiling could cover one review".
-    expect(isRpCeiling(CHAIN_MULTIPLIER_MAX * 300)).toBe(true);
-    expect(CHAIN_MULTIPLIER_MAX * 300 <= RP_CEILING_MAX).toBe(true);
+    expect(isRpCeiling(CHAIN_MULTIPLIER_MAX * QUOTA_BASE_MAX)).toBe(true);
+    expect(CHAIN_MULTIPLIER_MAX * QUOTA_BASE_MAX <= RP_CEILING_MAX).toBe(true);
   });
 });
 
@@ -178,8 +178,9 @@ describe("the pricing writer refuses what the reader cannot parse", () => {
 
   test("a NEW quota version still refuses a base weight past the write bound", () => {
     const candidate = (deep: number) => ({ base: { quick: 1, default: 2, deep }, rpPerCredit: 1000 });
+    expect(parseQuotaNumbers(candidate(400)).ok).toBe(true);
     expect(parseQuotaNumbers(candidate(QUOTA_BASE_MAX)).ok).toBe(true);
-    // The charge accepts a legacy 400; publishing a NEW one is still refused.
+    // The charge accepts a legacy weight past the write bound; publishing a NEW one is still refused.
     expect(parseQuotaNumbers(candidate(QUOTA_BASE_MAX + 1)).ok).toBe(false);
   });
 

@@ -471,7 +471,7 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-solo"] });
 
     // Every factor is inside the single-bot write bound (1000).
-    // 1000 × 1000 × 4 = 4,000,000 > CHAIN_MULTIPLIER_MAX (3,333,333).
+    // 1000 × 1000 × 4 = 4,000,000 > CHAIN_MULTIPLIER_MAX (1,000,000).
     expect(
       await store.replaceInstallChain({
         appId: "app-1",
@@ -487,11 +487,12 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     const db = createMigratedTestD1();
     seedWorkspace(db, "provider");
     seedApp(db, "app-1");
-    // 1000 × 1000 × 3 = 3,000,000 < CHAIN_MULTIPLIER_MAX, and each factor is a
-    // value `isBotMultiplier` admits, so a real operator can write this chain.
+    // 1000 × 100 × 9 = 900,000 < CHAIN_MULTIPLIER_MAX (1,000,000), and each
+    // factor is a value `isBotMultiplier` admits, so a real operator can write
+    // this chain.
     seedBotWithMultiplier(db, "bot-1000a", 1000);
-    seedBotWithMultiplier(db, "bot-1000b", 1000);
-    seedBotWithMultiplier(db, "bot-3", 3);
+    seedBotWithMultiplier(db, "bot-100", 100);
+    seedBotWithMultiplier(db, "bot-9", 9);
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
 
@@ -499,12 +500,12 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
       await store.replaceInstallChain({
         appId: "app-1",
         workspaceId: "default",
-        botIds: ["bot-1000a", "bot-1000b", "bot-3"],
+        botIds: ["bot-1000a", "bot-100", "bot-9"],
       }),
     ).toBe("ok");
     const chain = (await store.listInstallChainBots("default")).get("app-1") ?? [];
     const product = chain.reduce((total, bot) => total * bot.multiplier, 1);
-    expect(product).toBe(3_000_000);
+    expect(product).toBe(900_000);
     expect(isServedChainProduct(product)).toBe(true);
     db.raw.close();
   });
@@ -657,16 +658,17 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     // price it high: a retained ARCHIVED row, exactly the state served as ×1.
     await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-z"] });
     db.raw.prepare("UPDATE review_bots SET archived_at = ? WHERE id = 'bot-z'").run(TS);
-    db.raw.run("UPDATE review_bots SET multiplier = 1000 WHERE id IN ('bot-z', 'bot-x', 'bot-y')");
-    db.raw.run("UPDATE review_bots SET multiplier = 3 WHERE id = 'bot-w'");
+    db.raw.run("UPDATE review_bots SET multiplier = 1000 WHERE id IN ('bot-z', 'bot-x')");
+    db.raw.run("UPDATE review_bots SET multiplier = 100 WHERE id = 'bot-y'");
+    db.raw.run("UPDATE review_bots SET multiplier = 9 WHERE id = 'bot-w'");
     await store.replaceInstallChain({
       appId: "app-1",
       workspaceId: "default",
       botIds: ["bot-z", "bot-x", "bot-y"],
     });
 
-    // The visible product is 1000 × 1000 × 3 = 3,000,000, inside the bound.
-    // Counting the archived 1000 as well would make 3 × 10^9 and refuse.
+    // The visible product is 1000 × 100 × 9 = 900,000, inside the bound.
+    // Counting the archived 1000 as well would make 9 × 10^8 and refuse.
     expect(
       await store.replaceInstallChain({
         appId: "app-1",

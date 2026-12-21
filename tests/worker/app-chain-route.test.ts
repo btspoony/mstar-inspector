@@ -12,7 +12,7 @@ import { createUser, type DashboardD1 } from "../../src/dashboard/users";
 import { applyMigrations, APPS_UI_MIGRATIONS } from "../helpers/migration-shapes";
 import { createTestD1 } from "../store/helpers";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
-import { isServedChainProduct } from "../../src/contracts/rp-limits";
+import { CHAIN_MULTIPLIER_MAX, isServedChainProduct } from "../../src/contracts/rp-limits";
 
 const SESSION_SECRET = ["test", "chain", "route", "session", "32-bytes!"].join("-");
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -428,20 +428,22 @@ describe("PATCH /api/apps/:appId/chain", () => {
 
   test("a chain exactly at the bound is accepted and the served product parses", async () => {
     const { db } = await world();
-    // 3 × 239 × 4,649 = 3,333,333 = CHAIN_MULTIPLIER_MAX.
-    for (const [id, multiplier] of [["bot-3", 3], ["bot-239", 239], ["bot-4649", 4649]] as const) {
+    // 100 × 100 × 100 = 1,000,000 = CHAIN_MULTIPLIER_MAX.
+    for (const [id, multiplier] of [["bot-100a", 100], ["bot-100b", 100], ["bot-100c", 100]] as const) {
       db.raw
         .prepare("INSERT INTO review_bots (id, workspace_id, name, multiplier, created_at, updated_at) VALUES (?, 'default', ?, ?, datetime('now'), datetime('now'))")
         .run(id, id, multiplier);
     }
 
     const res = await patch(`/dashboard/default/api/apps/${GH_APP_ID}/chain`, "octocat", makeEnv(db), {
-      botIds: ["bot-3", "bot-239", "bot-4649"],
+      botIds: ["bot-100a", "bot-100b", "bot-100c"],
     });
 
     expect(res.status).toBe(200);
     const body = (await res.json()) as { chain: Array<{ multiplier: number }> };
-    expect(isServedChainProduct(body.chain.reduce((product, row) => product * row.multiplier, 1))).toBe(true);
+    const product = body.chain.reduce((acc, row) => acc * row.multiplier, 1);
+    expect(product).toBe(CHAIN_MULTIPLIER_MAX);
+    expect(isServedChainProduct(product)).toBe(true);
     db.raw.close();
   });
 });
