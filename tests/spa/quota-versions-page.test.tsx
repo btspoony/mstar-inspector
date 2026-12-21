@@ -208,13 +208,59 @@ describe("console quota versions page", () => {
     expect(surface.text()).toContain(
       t("en", "admin.quotaVersions.previewCount", { count: 2, total: 12 }),
     );
+    // The server echo still carries its startsOn, but the displayed adoption
+    // date is derived from effectiveFrom, not the echo.
     expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.previewStartsOn", { date: "2026-12-01" }),
+      t("en", "admin.quotaVersions.previewStartsOn", { date: "2027-04-01" }),
     );
     expect(surface.text()).toContain(
       t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2027-04-01" }),
     );
     expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
+    await surface.close();
+  });
+
+  test("a month-start effective date shows already-bound workspaces next month's 1st", async () => {
+    const now = new Date();
+    const currentMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+      .toISOString()
+      .slice(0, 10);
+    const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
+      .toISOString()
+      .slice(0, 10);
+    const echo = { ...IMPACT, startsOn: currentMonthStart };
+    const surface = await mount((request) => {
+      if (request.url.endsWith("/quota-versions/preview")) return json(echo);
+      if (request.url.endsWith("/quota-versions") && request.method === "POST") {
+        return json({ version: 2, startsOn: currentMonthStart }, 201);
+      }
+      return json(DATA);
+    });
+    await surface.type("#quota-effective-from", currentMonthStart);
+    expect(surface.text()).toContain(
+      t("en", "admin.quotaVersions.effectiveFromJudges", { date: nextMonthStart }),
+    );
+    expect(surface.text()).not.toContain(
+      t("en", "admin.quotaVersions.effectiveFromJudges", { date: currentMonthStart }),
+    );
+    await surface.click(previewButton(surface));
+    expect(surface.text()).toContain(
+      t("en", "admin.quotaVersions.previewStartsOn", { date: nextMonthStart }),
+    );
+    expect(surface.text()).not.toContain(
+      t("en", "admin.quotaVersions.previewStartsOn", { date: currentMonthStart }),
+    );
+
+    // The server's impact echo stays part of the publish body unchanged while
+    // the displayed adoption date comes from the helper.
+    await surface.click(publishButton(surface));
+    const publish = surface.sent.find(
+      (request) => request.method === "POST" && request.url.endsWith("/quota-versions"),
+    );
+    expect(publish?.body).toMatchObject({
+      effectiveFrom: currentMonthStart,
+      impact: echo,
+    });
     await surface.close();
   });
 

@@ -29,6 +29,23 @@ const STATE_COPY = {
 
 const todayDate = (): string => new Date().toISOString().slice(0, 10);
 
+/**
+ * When workspaces already bound to a version adopt the candidate: a version
+ * effective at or before the current UTC month's 1st is already covered by
+ * the month's binding, so adoption waits for the next UTC month boundary;
+ * otherwise the version's first covered month start (quotaStartsOn).
+ */
+function boundAdoptionDate(effectiveFrom: string, now: Date = new Date()): string {
+  const currentMonthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  const at = new Date(`${effectiveFrom}T00:00:00.000Z`).getTime();
+  if (at <= currentMonthStart) {
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
+      .toISOString()
+      .slice(0, 10);
+  }
+  return quotaStartsOn(effectiveFrom);
+}
+
 function wholeNumber(raw: string): number | null {
   return /^\d+$/.test(raw.trim()) && Number(raw) > 0 ? Number(raw) : null;
 }
@@ -501,7 +518,7 @@ function CreateQuotaVersionForm({
               <p className="text-xs text-muted-foreground">
                 {/^\d{4}-\d{2}-\d{2}$/.test(drafts.effectiveFrom)
                   ? t(locale, "admin.quotaVersions.effectiveFromJudges", {
-                      date: quotaStartsOn(`${drafts.effectiveFrom}T00:00:00.000Z`),
+                      date: boundAdoptionDate(drafts.effectiveFrom),
                     })
                   : null}
               </p>
@@ -593,7 +610,9 @@ function CreateQuotaVersionForm({
                   })}
             </p>
             <p className="text-xs text-muted-foreground">
-              {t(locale, "admin.quotaVersions.previewStartsOn", { date: preview.impact.startsOn })}
+              {t(locale, "admin.quotaVersions.previewStartsOn", {
+                date: boundAdoptionDate(drafts.effectiveFrom),
+              })}
             </p>
           </div>
         ) : (
