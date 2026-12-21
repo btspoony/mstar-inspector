@@ -476,7 +476,7 @@ export async function runQuotaPublish(
     return {
       ok: false,
       status: 400,
-      error: `effectiveFrom must be after ${month.startIso.slice(0, 10)}: the month in progress keeps the version that covered its 1st`,
+      error: `effectiveFrom must be on or after ${month.startIso.slice(0, 10)}: the month in progress keeps the version that covered its 1st`,
     };
   }
   const impact = parseQuotaImpact(body);
@@ -485,7 +485,7 @@ export async function runQuotaPublish(
       ok: false,
       status: 400,
       error:
-        "body must carry the impact you previewed: POST /api/quota-versions/preview first, then publish with its { count, total, startsOn, byokRateBps }",
+        "body must carry the impact you previewed: run the preview endpoint first, then publish with its { count, total, startsOn, byokRateBps }",
     };
   }
   const fresh = await previewQuotaImpact(db, candidate.value, now);

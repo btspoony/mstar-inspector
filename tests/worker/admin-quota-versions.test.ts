@@ -406,7 +406,7 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     const db = fixture();
     const res = await adminFetch(db, "POST", "/api/quota-versions", candidate());
     expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toContain("/preview");
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining("run the preview endpoint first") });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({ n: SEEDED_PROFILES });
   });
 
@@ -570,7 +570,9 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     const impact = { count: 0, total: 1, startsOn: nextFirst() };
     const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
     expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toContain("month in progress");
+    expect(await res.json()).toMatchObject({
+      error: expect.stringContaining(`effectiveFrom must be on or after ${month.startIso.slice(0, 10)}`),
+    });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({ n: SEEDED_PROFILES });
   });
 
