@@ -390,8 +390,8 @@ rate changes what every own-key review costs even when no ceiling moved.
 The write's audit action is `quota.profile.create`, with `target_type`
 `quota_profile`, the new profile id as `target_id`, and the candidate pricing,
 ceilings, effective date and notes in `detail_json`. The actor is the
-signed-in operator here and `<OPS_ACTOR_PREFIX>:<actor>` — the dedicated
-operations actor prefix — on the Ops surface (§ 3.10),
+signed-in operator here and the exact audit actor `ops-console:<actor>` on
+the Ops surface (§ 3.10),
 and is stored as the profile's `created_by` too. GET and preview append no
 audit rows.
 
@@ -518,7 +518,7 @@ environments and routed in production (`wrangler.jsonc`). Decision record:
 |-------|----------|
 | `GET /api/ops/commercial/state` | `{ version: 1, judgingVersion, nextVersion, plans, versions, uncoveredPlanIds, catalog, billingCatalogSync, limits }` — the § 3.7 `listQuotaVersions` payload plus `catalog`, the newest covering `billing_catalog_versions` row per plan ordered by `plan_id` (`{ planId, catalogVersionId, effectiveFrom, priceCents, includedCreditMicros, creditsUnlimited, rpPerCredit, byokRateBps }`, a `null` `priceCents` included); `billingCatalogSync`, the Gateway watermark as `{ generatedAt, receivedAt }` or `null`, with no digest; and `limits: { quotaBaseMax, rpCeilingMax, rpPerCreditMax, byokRateMaxBps }`. Read-only and unaudited. |
 | `POST /api/ops/commercial/preview` | The § 3.7 preview body; runs `runQuotaPreview` and answers `200` with its `{ count, total, startsOn, byokRateBps }`, or the command's `{ error }` with its 400. Writes nothing. |
-| `POST /api/ops/commercial/publish` | The § 3.7 publish body including the preview's `impact`; runs `runQuotaPublish` as `<OPS_ACTOR_PREFIX>:<actor>` — the dedicated operations actor prefix, `OPS_ACTOR_PREFIX = ["ops", "console"].join("-")` in `src/worker/ops-commercial.ts` — and answers `200 { ok: true, version, startsOn, materializedPlans }`, or the command's `{ error }` with its 400 or 409. |
+| `POST /api/ops/commercial/publish` | The § 3.7 publish body including the preview's `impact`; runs `runQuotaPublish` as the exact audit actor `ops-console:<actor>` and answers `200 { ok: true, version, startsOn, materializedPlans }`, or the command's `{ error }` with its 400 or 409. |
 
 Request contract:
 
@@ -538,6 +538,14 @@ Request contract:
   runs before admission.
 - Every answer carries `cache-control: no-store`, including an unknown Ops
   path.
+- `ops-console:<actor>` is the exact cross-service audit wire contract: the
+  `quota.profile.create` audit row and the profile's `created_by` carry it
+  verbatim, and `src/worker/ops-commercial.ts` builds the same value from
+  `OPS_ACTOR_PREFIX`. The public-boundary guard registers this one phrase for
+  this file by name in `ALLOWED_PHRASES`
+  (`scripts/check-public-boundary.ts`); that is a per-file registration of
+  the audit wire value, not a general allowance — the rule is unchanged and
+  no file outside that list may carry the phrase.
 
 | Condition | Answer |
 |-----------|--------|
@@ -562,7 +570,7 @@ Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COL
 Written for: flag toggles, workspace plan changes
 (`workspace.plan.set`, §3.8), quota publication
 (`quota.profile.create`, §3.7 — from the admin console under the signed-in
-operator, from the Ops surface under `<OPS_ACTOR_PREFIX>:<actor>`, §3.10), Credits grants
+operator, from the Ops surface under `ops-console:<actor>`, §3.10), Credits grants
 (`workspace.credit.grant`, §3.8), the billing grace and low-balance threshold
 settings (`runtime.billing_past_due_grace.set` and
 `runtime.billing_low_balance_warn_percent.set`, §3.8), the scheduling runtime writes
@@ -652,7 +660,7 @@ string — the mode is a separate conjunct.
   verified over the exact raw body bytes before the actor is validated or any
   store work runs, and a query string is refused, never ignored.
 - The Ops surface shares the admin quota commands: one parser, one month-start
-  guard and one publish path, audited as `<OPS_ACTOR_PREFIX>:<actor>`.
+  guard and one publish path, audited as `ops-console:<actor>`.
 
 ## Where it lives
 
