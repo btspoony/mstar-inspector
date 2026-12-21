@@ -1,0 +1,693 @@
+import { describe, expect, jest, test } from "bun:test";
+import worker from "../../src/worker/index";
+import type { Env } from "../../src/worker/env";
+import { BYOK_RATE_MAX_BPS } from "../../src/contracts/billing";
+import { QUOTA_BASE_MAX, RP_CEILING_MAX, RP_PER_CREDIT_MAX } from "../../src/contracts/rp-limits";
+import { quotaMonth } from "../../src/store/quota-store";
+import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+
+const SECRET = ["ops", "control", "plane", "secret", "32-bytes"].join("-");
+const ACTOR = "ops.console@example";
+const EXPECTED_OPS_ACTOR_PREFIX = "ops-console";
+const STATE_PATH = "/api/ops/commercial/state";
+const PREVIEW_PATH = "/api/ops/commercial/preview";
+const PUBLISH_PATH = "/api/ops/commercial/publish";
+const NOW = "2026-12-21T12:00:00.000Z";
+const BODY_LIMIT = 65_536;
+const encoder = new TextEncoder();
+
+type OpsFetchOptions = {
+  env?: Env;
+  method?: string;
+  path?: string;
+  actor?: string | null;
+  timestamp?: number | string;
+  signature?: string | null;
+  body?: string | Uint8Array;
+  stream?: ReadableStream<Uint8Array>;
+  headers?: Record<string, string>;
+};
+
+type BillingCatalogSyncBody = {
+  generatedAt: string;
+  receivedAt: string;
+};
+
+function envFor(db: TestD1 | undefined, extra: Partial<Env> = {}): Env {
+  return {
+    REVIEW_QUEUE: { send: async () => {} },
+    IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
+    DEPLOYMENT_MODE: "saas",
+    OPS_CONTROL_PLANE_SECRET: SECRET,
+    DB: db,
+    ...extra,
+  } as unknown as Env;
+}
+
+async function signPrefix(secret: string, prefix: string, body: Uint8Array): Promise<string> {
+  const head = encoder.encode(prefix);
+  const payload = new Uint8Array(head.length + body.length);
+  payload.set(head, 0);
+  payload.set(body, head.length);
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+  ]);
+  const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function signCanonical(
+  secret: string,
+  timestamp: string,
+  method: string,
+  path: string,
+  actor: string,
+  body: Uint8Array,
+): Promise<string> {
+  const pathname = new URL(path, "https://worker.local").pathname;
+  return signPrefix(secret, `${timestamp}\n${method.toUpperCase()}\n${pathname}\n${actor}\n`, body);
+}
+
+async function opsFetch(options: OpsFetchOptions = {}): Promise<Response> {
+  const method = options.method ?? "GET";
+  const path = options.path ?? STATE_PATH;
+  const actor = options.actor === undefined ? ACTOR : options.actor;
+  const timestamp = String(options.timestamp ?? Math.floor(Date.now() / 1000));
+  const rawBody =
+    options.body === undefined
+      ? new Uint8Array(0)
+      : typeof options.body === "string"
+        ? encoder.encode(options.body)
+        : options.body;
+  const signature =
+    options.signature === undefined
+      ? await signCanonical(SECRET, timestamp, method, path, actor ?? "", rawBody)
+      : options.signature;
+  const headers: Record<string, string> = {
+    "x-ops-timestamp": timestamp,
+    ...options.headers,
+  };
+  if (actor !== null) headers["x-ops-actor"] = actor;
+  if (signature !== null) headers["x-ops-signature"] = signature;
+  if (method !== "GET" && (options.body !== undefined || options.stream !== undefined)) {
+    headers["content-type"] = "application/json";
+  }
+  return worker.fetch(
+    new Request(`https://worker.local${path}`, {
+      method,
+      headers,
+      body: method === "GET" ? undefined : (options.stream ?? options.body),
+    }),
+    options.env ?? envFor(createMigratedTestD1()),
+  );
+}
+
+function expectNoStore(response: Response): void {
+  expect(response.headers.get("cache-control")).toBe("no-store");
+}
+
+async function withSystemTime<T>(instant: string, run: () => Promise<T>): Promise<T> {
+  jest.useFakeTimers();
+  jest.setSystemTime(new Date(instant));
+  try {
+    return await run();
+  } finally {
+    jest.useRealTimers();
+  }
+}
+
+function seed(db: TestD1, sql: string, ...params: Array<string | number | null>): void {
+  db.raw.prepare(sql).run(...params);
+}
+
+function seedWorkspace(db: TestD1, id: string): void {
+  seed(
+    db,
+    "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, ?, NULL)",
+    id,
+    id,
+    id,
+    "2026-10-01T00:00:00.000Z",
+  );
+}
+
+function seedSubscription(db: TestD1, workspaceId: string, planId: string): void {
+  seed(
+    db,
+    "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES (?, ?, 'active', ?, ?)",
+    workspaceId,
+    planId,
+    "2026-10-01T00:00:00.000Z",
+    "2026-10-01T00:00:00.000Z",
+  );
+}
+
+function seedUsage(db: TestD1, workspaceId: string, rp: number): void {
+  const reviewId = `prior-${workspaceId}-${rp}`;
+  seed(
+    db,
+    `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source)
+     VALUES (?, 1, ?, ?, ?, ?, 'byok')`,
+    reviewId,
+    `token-${reviewId}`,
+    workspaceId,
+    new Date().toISOString(),
+    rp,
+  );
+}
+
+function seedCatalogVersion(
+  db: TestD1,
+  input: {
+    planId: string;
+    effectiveFrom: string;
+    priceCents: number | null;
+    includedCreditMicros: number | null;
+    creditsUnlimited?: boolean;
+    rpPerCredit?: number;
+    byokRateBps?: number;
+  },
+): void {
+  seed(
+    db,
+    `INSERT INTO billing_catalog_versions (
+       id, plan_id, effective_from, price_cents, included_members,
+       apps_per_workspace, shared_bot_allowed, included_credit_micros,
+       credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+     ) VALUES (?, ?, ?, ?, 5, 10, 1, ?, ?, ?, ?, ?)`,
+    `${input.planId}:${input.effectiveFrom}`,
+    input.planId,
+    input.effectiveFrom,
+    input.priceCents,
+    input.includedCreditMicros,
+    input.creditsUnlimited ? 1 : 0,
+    input.rpPerCredit ?? 20,
+    input.byokRateBps ?? 500,
+    input.effectiveFrom,
+  );
+}
+
+function nextFirst(): string {
+  const end = new Date(quotaMonth(new Date()).endIso);
+  return new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() + 1, 1)).toISOString().slice(0, 10);
+}
+
+function candidate(effectiveFrom = nextFirst()): Record<string, unknown> {
+  return {
+    effectiveFrom,
+    base: { quick: 1, default: 2, deep: 6 },
+    rpPerCredit: 20,
+    byokRateBps: 500,
+    monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+    notes: "ops fixture",
+  };
+}
+
+function faultDb(): TestD1 {
+  return {
+    prepare() {
+      throw new Error("store prepare fault");
+    },
+    async batch() {
+      throw new Error("store batch fault");
+    },
+  } as unknown as TestD1;
+}
+
+function profileCount(db: TestD1): number {
+  return (db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get() as { n: number }).n;
+}
+
+function auditCount(db: TestD1): number {
+  return (db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get() as { n: number }).n;
+}
+
+describe("Ops commercial admission", () => {
+  test("self-hosted returns an empty 404 before secret or DB reads", async () => {
+    let secretReads = 0;
+    let dbReads = 0;
+    const env = {
+      DEPLOYMENT_MODE: "self-hosted",
+      get OPS_CONTROL_PLANE_SECRET() {
+        secretReads += 1;
+        throw new Error("the Ops secret must not be read");
+      },
+      get DB() {
+        dbReads += 1;
+        throw new Error("the Ops store must not be read");
+      },
+    } as unknown as Env;
+
+    for (const [method, path] of [
+      ["GET", STATE_PATH],
+      ["POST", PREVIEW_PATH],
+      ["POST", PUBLISH_PATH],
+    ] as const) {
+      const response = await opsFetch({ env, method, path, body: method === "GET" ? undefined : "{}" });
+      expect(response.status).toBe(404);
+      expectNoStore(response);
+      expect(await response.text()).toBe("");
+    }
+    expect(secretReads).toBe(0);
+    expect(dbReads).toBe(0);
+  });
+
+  test("every non-SaaS deployment mode is refused before configuration", async () => {
+    for (const mode of [undefined, "", "SaaS", "prod"]) {
+      const response = await opsFetch({ env: envFor(createMigratedTestD1(), { DEPLOYMENT_MODE: mode }) });
+      expect(response.status, String(mode)).toBe(404);
+      expectNoStore(response);
+      expect(await response.text()).toBe("");
+    }
+  });
+
+  test("SaaS without the dedicated secret or DB returns the generic 503", async () => {
+    for (const extra of [
+      { OPS_CONTROL_PLANE_SECRET: undefined },
+      { OPS_CONTROL_PLANE_SECRET: "" },
+      { DB: undefined },
+    ] as Array<Partial<Env>>) {
+      const response = await opsFetch({ env: envFor(createMigratedTestD1(), extra) });
+      expect(response.status, JSON.stringify(extra)).toBe(503);
+      expectNoStore(response);
+      expect(await response.json()).toEqual({ error: "ops_control_plane_unconfigured" });
+    }
+  });
+
+  test("a Gateway secret does not configure the Ops boundary", async () => {
+    const response = await opsFetch({
+      env: envFor(createMigratedTestD1(), {
+        BILLING_GATEWAY_SECRET: ["gateway", "only", "secret"].join("-"),
+        OPS_CONTROL_PLANE_SECRET: undefined,
+      }),
+    });
+    expect(response.status).toBe(503);
+    expectNoStore(response);
+    expect(await response.json()).toEqual({ error: "ops_control_plane_unconfigured" });
+  });
+
+  test("unknown Ops paths still carry no-store", async () => {
+    const response = await opsFetch({ path: "/api/ops/commercial/unknown" });
+    expect(response.status).toBe(404);
+    expectNoStore(response);
+  });
+});
+
+describe("Ops commercial signature boundary", () => {
+  test("missing, malformed, stale and mismatched signatures share one 401", async () => {
+    await withSystemTime(NOW, async () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const cases: OpsFetchOptions[] = [
+        { signature: null },
+        { signature: "deadbeef" },
+        { signature: "A".repeat(64) },
+        { signature: "G".repeat(64) },
+        { signature: "0".repeat(64) },
+        { timestamp: "not-a-timestamp" },
+        { timestamp: nowSec + 301 },
+        { timestamp: nowSec - 301 },
+      ];
+      for (const options of cases) {
+        const response = await opsFetch({ ...options, env: envFor(faultDb()) });
+        expect(response.status, JSON.stringify(options)).toBe(401);
+        expectNoStore(response);
+        expect(await response.json()).toEqual({ error: "invalid_signature" });
+      }
+
+      const missingTimestamp = await worker.fetch(
+        new Request(`https://worker.local${STATE_PATH}`, {
+          headers: { "x-ops-actor": ACTOR, "x-ops-signature": "0".repeat(64) },
+        }),
+        envFor(faultDb()),
+      );
+      expect(missingTimestamp.status).toBe(401);
+      expectNoStore(missingTimestamp);
+      expect(await missingTimestamp.json()).toEqual({ error: "invalid_signature" });
+    });
+  });
+
+  test("the 300-second skew boundary is inclusive in both directions", async () => {
+    await withSystemTime(NOW, async () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const timestamp of [nowSec - 300, nowSec + 300]) {
+        const response = await opsFetch({ timestamp });
+        expect(response.status, String(timestamp)).toBe(200);
+        expectNoStore(response);
+      }
+    });
+  });
+
+  test("canonical bytes require newlines, uppercase method, pathname and actor", async () => {
+    await withSystemTime(NOW, async () => {
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const valid = await opsFetch();
+      expect(valid.status).toBe(200);
+      expectNoStore(valid);
+
+      const wrongPrefixes = [
+        `${timestamp}.GET.${STATE_PATH}.${ACTOR}.`,
+        `${timestamp}\nGET\n${STATE_PATH}\n${ACTOR}`,
+        `${timestamp}\nget\n${STATE_PATH}\n${ACTOR}\n`,
+        `${timestamp}\nGET\nhttps://worker.local${STATE_PATH}\n${ACTOR}\n`,
+        `${timestamp}\nGET\n${STATE_PATH}\n\n`,
+      ];
+      for (const prefix of wrongPrefixes) {
+        const response = await opsFetch({ timestamp, signature: await signPrefix(SECRET, prefix, new Uint8Array(0)) });
+        expect(response.status, prefix).toBe(401);
+        expectNoStore(response);
+        expect(await response.json()).toEqual({ error: "invalid_signature" });
+      }
+    });
+  });
+
+  test("the signature covers the exact raw POST bytes", async () => {
+    await withSystemTime(NOW, async () => {
+      const raw = JSON.stringify(candidate(), null, 2);
+      const accepted = await opsFetch({ method: "POST", path: PREVIEW_PATH, body: raw });
+      expect(accepted.status).toBe(200);
+      expectNoStore(accepted);
+
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = await signCanonical(SECRET, timestamp, "POST", PREVIEW_PATH, ACTOR, encoder.encode(raw));
+      const tampered = raw.replace('"rpPerCredit": 20', '"rpPerCredit": 21');
+      const refused = await opsFetch({ method: "POST", path: PREVIEW_PATH, body: tampered, timestamp, signature });
+      expect(refused.status).toBe(401);
+      expectNoStore(refused);
+      expect(await refused.json()).toEqual({ error: "invalid_signature" });
+    });
+  });
+
+  test("a non-empty query is refused before signature or store work", async () => {
+    const response = await opsFetch({ path: `${STATE_PATH}?actor=someone-else`, env: envFor(faultDb()) });
+    expect(response.status).toBe(400);
+    expectNoStore(response);
+    expect(await response.json()).toEqual({ error: "ops_query_refused" });
+  });
+
+  test("actor validation happens only after a valid signature", async () => {
+    await withSystemTime(NOW, async () => {
+      for (const actor of ["", "bad actor", "bad#actor", "a".repeat(97), null]) {
+        const response = await opsFetch({ actor, env: envFor(faultDb()) });
+        expect(response.status, String(actor)).toBe(400);
+        expectNoStore(response);
+        expect(await response.json()).toEqual({ error: "invalid_actor" });
+      }
+
+      const invalidActorBadSignature = await opsFetch({ actor: "bad actor", signature: "0".repeat(64) });
+      expect(invalidActorBadSignature.status).toBe(401);
+      expectNoStore(invalidActorBadSignature);
+      expect(await invalidActorBadSignature.json()).toEqual({ error: "invalid_signature" });
+
+      const maxActor = "a".repeat(96);
+      const valid = await opsFetch({ actor: maxActor });
+      expect(valid.status).toBe(200);
+      expectNoStore(valid);
+    });
+  });
+
+  test("declared and streamed bodies over 65,536 bytes are refused unread", async () => {
+    const declared = await opsFetch({
+      method: "POST",
+      path: PREVIEW_PATH,
+      body: "{}",
+      headers: { "content-length": String(BODY_LIMIT + 1) },
+    });
+    expect(declared.status).toBe(413);
+    expectNoStore(declared);
+    expect(await declared.json()).toEqual({ error: "payload_too_large" });
+
+    const big = new Uint8Array(BODY_LIMIT + 1).fill(0x20);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(big);
+        controller.close();
+      },
+    });
+    const streamed = await opsFetch({ method: "POST", path: PREVIEW_PATH, body: big, stream });
+    expect(streamed.status).toBe(413);
+    expectNoStore(streamed);
+    expect(await streamed.json()).toEqual({ error: "payload_too_large" });
+  });
+
+  test("a streamed body exactly at the cap is accepted", async () => {
+    await withSystemTime(NOW, async () => {
+      const emptyPadding = JSON.stringify({ ...candidate(), padding: "" });
+      const padding = "x".repeat(BODY_LIMIT - encoder.encode(emptyPadding).length);
+      const raw = JSON.stringify({ ...candidate(), padding });
+      expect(encoder.encode(raw).length).toBe(BODY_LIMIT);
+      const bytes = encoder.encode(raw);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.slice(0, 32_768));
+          controller.enqueue(bytes.slice(32_768));
+          controller.close();
+        },
+      });
+      const response = await opsFetch({ method: "POST", path: PREVIEW_PATH, body: raw, stream });
+      expect(response.status).toBe(200);
+      expectNoStore(response);
+    });
+  });
+});
+
+describe("Ops commercial state", () => {
+  test("state includes covering null-price rows, sync state and domain limits", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      seedCatalogVersion(db, {
+        planId: "free",
+        effectiveFrom: "2026-10-01T00:00:00.000Z",
+        priceCents: 0,
+        includedCreditMicros: 100_000_000,
+      });
+      seedCatalogVersion(db, {
+        planId: "free",
+        effectiveFrom: "2026-12-01T00:00:00.000Z",
+        priceCents: 0,
+        includedCreditMicros: 150_000_000,
+        rpPerCredit: 25,
+        byokRateBps: 400,
+      });
+      seedCatalogVersion(db, {
+        planId: "pro",
+        effectiveFrom: "2026-12-01T00:00:00.000Z",
+        priceCents: null,
+        includedCreditMicros: null,
+        creditsUnlimited: true,
+        rpPerCredit: 30,
+        byokRateBps: 300,
+      });
+      seed(
+        db,
+        `INSERT INTO billing_catalog_sync (id, generated_at, payload_digest, received_at)
+         VALUES ('catalog', ?, ?, ?)`,
+        "2026-12-20T00:00:00.000Z",
+        "fixture-digest",
+        "2026-12-20T00:00:01.000Z",
+      );
+
+      const response = await opsFetch({ env: envFor(db) });
+      expect(response.status).toBe(200);
+      expectNoStore(response);
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body).toMatchObject({
+        version: 1,
+        judgingVersion: 1,
+        nextVersion: 3,
+        plans: [{ id: "free" }, { id: "pro" }, { id: "unlimited" }],
+        limits: {
+          quotaBaseMax: QUOTA_BASE_MAX,
+          rpCeilingMax: RP_CEILING_MAX,
+          rpPerCreditMax: RP_PER_CREDIT_MAX,
+          byokRateMaxBps: BYOK_RATE_MAX_BPS,
+        },
+      });
+      const billingCatalogSync = body.billingCatalogSync as BillingCatalogSyncBody | null;
+      expect(billingCatalogSync).toEqual({
+        generatedAt: "2026-12-20T00:00:00.000Z",
+        receivedAt: "2026-12-20T00:00:01.000Z",
+      });
+      expect(Object.keys(billingCatalogSync ?? {}).sort()).toEqual(["generatedAt", "receivedAt"]);
+      expect(body.catalog).toEqual([
+        {
+          planId: "free",
+          catalogVersionId: "free:2026-12-01T00:00:00.000Z",
+          effectiveFrom: "2026-12-01T00:00:00.000Z",
+          priceCents: 0,
+          includedCreditMicros: 150_000_000,
+          creditsUnlimited: false,
+          rpPerCredit: 25,
+          byokRateBps: 400,
+        },
+        {
+          planId: "pro",
+          catalogVersionId: "pro:2026-12-01T00:00:00.000Z",
+          effectiveFrom: "2026-12-01T00:00:00.000Z",
+          priceCents: null,
+          includedCreditMicros: null,
+          creditsUnlimited: true,
+          rpPerCredit: 30,
+          byokRateBps: 300,
+        },
+      ]);
+
+      seed(db, "DELETE FROM billing_catalog_sync");
+      const absent = await opsFetch({ env: envFor(db) });
+      expect(absent.status).toBe(200);
+      expectNoStore(absent);
+      const absentBody = (await absent.json()) as { billingCatalogSync: unknown };
+      expect(absentBody.billingCatalogSync).toBeNull();
+    });
+  });
+});
+
+describe("Ops commercial quota commands", () => {
+  test("preview and publish share the impact contract and audit the Ops actor", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      seedWorkspace(db, "ws-over");
+      seedSubscription(db, "ws-over", "free");
+      seedUsage(db, "ws-over", 2001);
+      const before = { profiles: profileCount(db), audit: auditCount(db) };
+      const liveWorkspaces = db.raw.query("SELECT COUNT(*) AS n FROM workspaces WHERE deleted_at IS NULL").get() as {
+        n: number;
+      };
+      const body = candidate();
+
+      const preview = await opsFetch({ method: "POST", path: PREVIEW_PATH, body: JSON.stringify(body), env: envFor(db) });
+      expect(preview.status).toBe(200);
+      expectNoStore(preview);
+      const impact = (await preview.json()) as Record<string, unknown>;
+      expect(impact).toEqual({ count: 1, total: liveWorkspaces.n, startsOn: nextFirst(), byokRateBps: 500 });
+      expect({ profiles: profileCount(db), audit: auditCount(db) }).toEqual(before);
+
+      const published = await opsFetch({
+        method: "POST",
+        path: PUBLISH_PATH,
+        body: JSON.stringify({ ...body, impact }),
+        env: envFor(db),
+      });
+      expect(published.status).toBe(200);
+      expectNoStore(published);
+      expect(await published.json()).toEqual({
+        ok: true,
+        version: 3,
+        startsOn: nextFirst(),
+        materializedPlans: [],
+      });
+      expect(
+        db.raw.query("SELECT actor_login, action, target_type FROM platform_audit_events").all(),
+      ).toEqual([
+        {
+          actor_login: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}`,
+          action: "quota.profile.create",
+          target_type: "quota_profile",
+        },
+      ]);
+      expect(
+        db.raw.query("SELECT created_by FROM quota_profiles WHERE version = 3").get(),
+      ).toEqual({ created_by: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}` });
+
+      const duplicate = await opsFetch({
+        method: "POST",
+        path: PUBLISH_PATH,
+        body: JSON.stringify({ ...body, impact }),
+        env: envFor(db),
+      });
+      expect(duplicate.status).toBe(409);
+      expectNoStore(duplicate);
+      expect(await duplicate.json()).toEqual({ error: expect.stringContaining("already starts at") });
+      expect(profileCount(db)).toBe(before.profiles + 1);
+      expect(auditCount(db)).toBe(before.audit + 1);
+    });
+  });
+
+  test("an immediate publish returns materialized plans without moving Gateway sync state", async () => {
+    await withSystemTime("2026-12-01T00:00:00.000Z", async () => {
+      const db = createMigratedTestD1();
+      for (const [planId, priceCents, includedCreditMicros] of [
+        ["free", 0, 100_000_000],
+        ["pro", 2000, 1_000_000_000],
+      ] as const) {
+        seedCatalogVersion(db, {
+          planId,
+          effectiveFrom: "2026-10-24T00:00:00.000Z",
+          priceCents,
+          includedCreditMicros,
+        });
+      }
+      const syncBefore = db.raw.query("SELECT * FROM billing_catalog_sync").all();
+      const body = {
+        ...candidate("2026-12-01"),
+        rpPerCredit: 1000,
+        byokRateBps: 300,
+      };
+      const preview = await opsFetch({ method: "POST", path: PREVIEW_PATH, body: JSON.stringify(body), env: envFor(db) });
+      expect(preview.status).toBe(200);
+      expectNoStore(preview);
+      const impact = await preview.json();
+
+      const published = await opsFetch({
+        method: "POST",
+        path: PUBLISH_PATH,
+        body: JSON.stringify({ ...body, impact }),
+        env: envFor(db),
+      });
+      expect(published.status).toBe(200);
+      expectNoStore(published);
+      expect(await published.json()).toEqual({
+        ok: true,
+        version: 3,
+        startsOn: "2026-12-01",
+        materializedPlans: [
+          { planId: "free", catalogVersionId: "free:2026-12-01T00:00:00.000Z", effectiveFrom: "2026-12-01T00:00:00.000Z" },
+          { planId: "pro", catalogVersionId: "pro:2026-12-01T00:00:00.000Z", effectiveFrom: "2026-12-01T00:00:00.000Z" },
+        ],
+      });
+      expect(db.raw.query("SELECT * FROM billing_catalog_sync").all()).toEqual(syncBefore);
+    });
+  });
+
+  test("a moved impact is a 409 and writes nothing", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      seedWorkspace(db, "ws-moving");
+      seedSubscription(db, "ws-moving", "free");
+      const body = candidate();
+      const preview = await opsFetch({ method: "POST", path: PREVIEW_PATH, body: JSON.stringify(body), env: envFor(db) });
+      expect(preview.status).toBe(200);
+      expectNoStore(preview);
+      const impact = (await preview.json()) as Record<string, unknown>;
+      expect(impact.count).toBe(0);
+
+      seedUsage(db, "ws-moving", 5000);
+      const before = { profiles: profileCount(db), audit: auditCount(db) };
+      const stale = await opsFetch({
+        method: "POST",
+        path: PUBLISH_PATH,
+        body: JSON.stringify({ ...body, impact }),
+        env: envFor(db),
+      });
+      expect(stale.status).toBe(409);
+      expectNoStore(stale);
+      expect(await stale.json()).toEqual({ error: expect.stringContaining("impact moved") });
+      expect({ profiles: profileCount(db), audit: auditCount(db) }).toEqual(before);
+    });
+  });
+
+  test("store faults on state, preview and publish return the generic 503", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = faultDb();
+      for (const [method, path, body] of [
+        ["GET", STATE_PATH, undefined],
+        ["POST", PREVIEW_PATH, JSON.stringify(candidate())],
+        ["POST", PUBLISH_PATH, JSON.stringify(candidate())],
+      ] as const) {
+        const response = await opsFetch({ method, path, body, env: envFor(db) });
+        expect(response.status, path).toBe(503);
+        expectNoStore(response);
+        expect(await response.json()).toEqual({ error: "ops_control_plane_unavailable" });
+      }
+    });
+  });
+});

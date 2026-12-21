@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window } from "happy-dom";
@@ -108,6 +108,20 @@ const rateValue = (surface: Surface): string | null => {
 const rateError = (surface: Surface): string | null =>
   surface.container.querySelector("#quota-byok-rate-error")?.textContent ?? null;
 
+const inputValue = (surface: Surface, selector: string): string | null => {
+  const input = surface.container.querySelector(selector);
+  return input instanceof surface.win.HTMLInputElement ? input.value : null;
+};
+
+const monthlyInput = (surface: Surface, plan: string): DomElement | null =>
+  surface.container.querySelector(`#quota-monthly-${plan}`);
+
+const monthlyHint = (surface: Surface, plan: string): string | null =>
+  surface.container.querySelector(`#quota-monthly-${plan}-hint`)?.textContent ?? null;
+
+const monthlyError = (surface: Surface, plan: string): string | null =>
+  surface.container.querySelector(`#quota-monthly-${plan}-error`)?.textContent ?? null;
+
 const previewRequests = (surface: Surface): Sent[] =>
   surface.sent.filter((request) => request.url.endsWith("/quota-versions/preview"));
 
@@ -175,32 +189,90 @@ describe("console quota versions page", () => {
   });
 
   test("the preview posts the candidate numbers and shows the count and the first judging 1st", async () => {
+    // Pin the clock before 2027-03-18 so the computed 2027-04-01 date stays
+    // valid after that date passes on real clocks.
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-12-21T12:00:00.000Z"));
     const surface = await mount((request) =>
       request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
     );
-    // A mid-month effective-from judges from the next month's 1st. The literal
-    // is the rule's result, not a call to the helper the page renders with.
-    await surface.type("#quota-effective-from", "2027-03-18");
-    await surface.click(previewButton(surface));
+    try {
+      // A mid-month effective-from judges from the next month's 1st. The literal
+      // is the rule's result, not a call to the helper the page renders with.
+      await surface.type("#quota-effective-from", "2027-03-18");
+      await surface.click(previewButton(surface));
 
-    const preview = surface.sent.find((request) => request.url.endsWith("/quota-versions/preview"));
-    expect(preview?.body).toMatchObject({
-      effectiveFrom: "2027-03-18",
-      base: { quick: 1, default: 2, deep: 6 },
-      rpPerCredit: 20,
-      byokRateBps: 500,
-      monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+      const preview = surface.sent.find((request) => request.url.endsWith("/quota-versions/preview"));
+      expect(preview?.body).toMatchObject({
+        effectiveFrom: "2027-03-18",
+        base: { quick: 1, default: 2, deep: 6 },
+        rpPerCredit: 20,
+        byokRateBps: 500,
+        monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+      });
+      expect(surface.text()).toContain(
+        t("en", "admin.quotaVersions.previewCount", { count: 2, total: 12 }),
+      );
+      // The server echo still carries its startsOn, but the displayed adoption
+      // date is derived from effectiveFrom, not the echo.
+      expect(surface.text()).toContain(
+        t("en", "admin.quotaVersions.previewStartsOn", { date: "2027-04-01" }),
+      );
+      expect(surface.text()).toContain(
+        t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2027-04-01" }),
+      );
+      expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      jest.useRealTimers();
+      await surface.close();
+    }
+  });
+
+  test("a month-start effective date shows already-bound workspaces next month's 1st", async () => {
+    const now = new Date();
+    const currentMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+      .toISOString()
+      .slice(0, 10);
+    const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
+      .toISOString()
+      .slice(0, 10);
+    const echo = { ...IMPACT, startsOn: currentMonthStart };
+    const surface = await mount((request) => {
+      if (request.url.endsWith("/quota-versions/preview")) return json(echo);
+      if (request.url.endsWith("/quota-versions") && request.method === "POST") {
+        return json({ version: 2, startsOn: currentMonthStart }, 201);
+      }
+      return json(DATA);
     });
-    expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.previewCount", { count: 2, total: 12 }),
+    expect(inputValue(surface, "#quota-effective-from")).toBe(new Date().toISOString().slice(0, 10));
+    expect(surface.container.querySelector("#quota-effective-from")?.getAttribute("min")).toBe(
+      currentMonthStart,
     );
+    await surface.type("#quota-effective-from", currentMonthStart);
     expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.previewStartsOn", { date: "2026-12-01" }),
+      t("en", "admin.quotaVersions.effectiveFromJudges", { date: nextMonthStart }),
     );
+    expect(surface.text()).not.toContain(
+      t("en", "admin.quotaVersions.effectiveFromJudges", { date: currentMonthStart }),
+    );
+    await surface.click(previewButton(surface));
     expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2027-04-01" }),
+      t("en", "admin.quotaVersions.previewStartsOn", { date: nextMonthStart }),
     );
-    expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
+    expect(surface.text()).not.toContain(
+      t("en", "admin.quotaVersions.previewStartsOn", { date: currentMonthStart }),
+    );
+
+    // The server's impact echo stays part of the publish body unchanged while
+    // the displayed adoption date comes from the helper.
+    await surface.click(publishButton(surface));
+    const publish = surface.sent.find(
+      (request) => request.method === "POST" && request.url.endsWith("/quota-versions"),
+    );
+    expect(publish?.body).toMatchObject({
+      effectiveFrom: currentMonthStart,
+      impact: echo,
+    });
     await surface.close();
   });
 
@@ -231,7 +303,7 @@ describe("console quota versions page", () => {
     await surface.click(previewButton(surface));
     expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
 
-    await surface.type("#quota-monthly-pro", "15000");
+    await surface.type("#quota-monthly-pro", "750");
 
     expect(publishButton(surface)?.hasAttribute("disabled")).toBe(true);
     expect(surface.text()).toContain(t("en", "admin.quotaVersions.previewRequired"));
@@ -442,16 +514,15 @@ describe("console quota versions page", () => {
     // Stored as 500 basis points, shown as the decimal an operator sets.
     expect(body).toContain(t("en", "admin.quotaVersions.detailsByokRate", { rate: "0.05" }));
     expect(body).toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", credits: 100 }),
     );
+    expect(body).toContain(t("en", "admin.quotaVersions.detailsCeilingRp", { rp: 2000 }));
     expect(body).toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 }),
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", credits: 1000 }),
     );
+    expect(body).toContain(t("en", "admin.quotaVersions.detailsCeilingRp", { rp: 20000 }));
     expect(body).toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", {
-        plan: "Unlimited",
-        ceiling: t("en", "admin.quotaVersions.detailsUnlimited"),
-      }),
+      t("en", "admin.quotaVersions.detailsCeilingUnlimited", { plan: "Unlimited" }),
     );
     expect(body).not.toContain("null");
     // The panel holds no interactive control; the toggle is the way back.
@@ -482,18 +553,16 @@ describe("console quota versions page", () => {
     const detailsCell = surface.container.querySelector('[id^="details-"]');
     const body = detailsCell?.textContent ?? "";
     const absentLine = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
-    const unlimitedCeiling = t("en", "admin.quotaVersions.detailsCeiling", {
+    const unlimitedCeiling = t("en", "admin.quotaVersions.detailsCeilingUnlimited", {
       plan: "Unlimited",
-      ceiling: t("en", "admin.quotaVersions.detailsUnlimited"),
     });
     expect(absentLine).not.toBe(unlimitedCeiling);
-    // The coverage statement is its own sentence: no RP unit attaches to it.
+    // The coverage statement is its own sentence: no Credits or RP unit attaches to it.
+    expect(absentLine).not.toContain("Credits");
     expect(absentLine).not.toContain("RP");
     expect(body).toContain(absentLine);
     expect(body).toContain(unlimitedCeiling);
-    expect(body).not.toContain(
-      t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" }) + " RP monthly",
-    );
+    expect(body).not.toContain(`${absentLine} Credits monthly`);
     await surface.close();
   });
 
@@ -542,20 +611,199 @@ describe("console quota versions page", () => {
     for (const plan of DATA.plans) {
       expect(bareBody).toContain(t("en", "admin.quotaVersions.detailsNotCovered", { plan: plan.name }));
     }
-    // With no published ceilings at all, the unit must not appear anywhere.
-    expect(bareBody).not.toContain("RP monthly");
+    // With no published ceilings at all, the Credits unit must not appear anywhere.
+    expect(bareBody).not.toContain("Credits");
     await bare.close();
   });
 
   test("the coverage statement carries no unit in either locale", () => {
-    expect(t("en", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 })).toContain("RP");
-    expect(t("zh_CN", "admin.quotaVersions.detailsCeiling", { plan: "Pro", ceiling: 20000 })).toContain("RP");
-    const enAbsent = t("en", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
-    const zhAbsent = t("zh_CN", "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
-    expect(enAbsent).not.toContain("RP");
-    expect(zhAbsent).not.toContain("RP");
-    expect(zhAbsent).toContain("Pro");
-    expect(enAbsent).toContain("Pro");
+    for (const locale of ["en", "zh_CN"] as const) {
+      const ceiling = t(locale, "admin.quotaVersions.detailsCeiling", { plan: "Pro", credits: 1000 });
+      expect(ceiling).toContain("Credits");
+      expect(ceiling).not.toContain("RP");
+      expect(t(locale, "admin.quotaVersions.detailsCeilingRp", { rp: 20000 })).toContain("RP");
+      const absent = t(locale, "admin.quotaVersions.detailsNotCovered", { plan: "Pro" });
+      expect(absent).not.toContain("Credit");
+      expect(absent).not.toContain("RP");
+      expect(absent).toContain("Pro");
+    }
+  });
+
+  test("monthly allowances are entered in Credits and show derived RP as helper text", async () => {
+    const surface = await mount(() => json(DATA));
+    expect(surface.container.querySelector('label[for="quota-monthly-free"]')?.textContent).toBe(
+      t("en", "admin.quotaVersions.fieldMonthlyCredits", { plan: "Free" }),
+    );
+    expect(surface.container.querySelector('label[for="quota-monthly-free"]')?.textContent).not.toContain(
+      "RP",
+    );
+    expect(inputValue(surface, "#quota-monthly-free")).toBe("100");
+    expect(inputValue(surface, "#quota-monthly-pro")).toBe("1000");
+    expect(inputValue(surface, "#quota-monthly-unlimited")).toBe("");
+    expect(monthlyHint(surface, "free")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsDerived", { rp: 2000 }),
+    );
+    expect(monthlyHint(surface, "pro")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsDerived", { rp: 20000 }),
+    );
+    expect(monthlyHint(surface, "unlimited")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsHint"),
+    );
+    await surface.close();
+  });
+
+  test("a Credits edit maps exactly to monthlyRp and updates derived RP helper", async () => {
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
+    );
+    await surface.type("#quota-monthly-pro", "750");
+    expect(monthlyHint(surface, "pro")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsDerived", { rp: 15000 }),
+    );
+    await surface.click(previewButton(surface));
+    const preview = previewRequests(surface).at(-1);
+    expect(preview?.body).toMatchObject({
+      monthlyRp: { free: 2000, pro: 15000, unlimited: null },
+    });
+    await surface.close();
+  });
+
+  test("changing RP per credit recalculates derived RP from the Credits drafts", async () => {
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
+    );
+    await surface.type("#quota-rp-per-credit", "10");
+    expect(monthlyHint(surface, "free")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsDerived", { rp: 1000 }),
+    );
+    expect(monthlyHint(surface, "pro")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsDerived", { rp: 10000 }),
+    );
+    await surface.click(previewButton(surface));
+    const preview = previewRequests(surface).at(-1);
+    expect(preview?.body).toMatchObject({
+      rpPerCredit: 10,
+      monthlyRp: { free: 1000, pro: 10000, unlimited: null },
+    });
+    await surface.close();
+  });
+
+  test("a legacy RP value that is not whole Credits fails closed until replaced", async () => {
+    const legacy = {
+      ...DATA,
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: { free: 2001, pro: 20000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(legacy),
+    );
+    expect(inputValue(surface, "#quota-monthly-free")).toBe("");
+    expect(monthlyInput(surface, "free")?.getAttribute("aria-invalid")).toBe("true");
+    expect(monthlyError(surface, "free")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsLegacy", { rp: 2001, rate: 20 }),
+    );
+    expect(previewButton(surface)?.hasAttribute("disabled")).toBe(true);
+    await surface.click(previewButton(surface));
+    expect(surface.sent.filter((request) => request.method === "POST")).toEqual([]);
+
+    await surface.type("#quota-monthly-free", "100");
+    expect(monthlyInput(surface, "free")?.getAttribute("aria-invalid")).toBeNull();
+    expect(monthlyError(surface, "free")).toBeNull();
+    await surface.click(previewButton(surface));
+    expect(previewRequests(surface).at(-1)?.body).toMatchObject({
+      monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+    });
+    await surface.close();
+  });
+
+  test("fractional, zero, unsafe and out-of-domain Credits are rejected", async () => {
+    const cases = [
+      ["100.5", "monthlyCreditsWhole"],
+      ["0", "monthlyCreditsWhole"],
+      ["9007199254740993", "monthlyCreditsDomain"],
+      ["50000001", "monthlyCreditsDomain"],
+    ] as const;
+    for (const [typed, errorKey] of cases) {
+      const surface = await mount((request) =>
+        request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
+      );
+      await surface.type("#quota-monthly-free", typed);
+      expect(monthlyError(surface, "free")).toBe(t("en", `admin.quotaVersions.${errorKey}`));
+      expect(monthlyInput(surface, "free")?.getAttribute("aria-invalid")).toBe("true");
+      expect(previewButton(surface)?.hasAttribute("disabled")).toBe(true);
+      expect(publishButton(surface)?.hasAttribute("disabled")).toBe(true);
+      await surface.click(previewButton(surface));
+      expect(surface.sent.filter((request) => request.method === "POST")).toEqual([]);
+      await surface.close();
+    }
+  });
+
+  test("an absent plan key in the current version is not treated as unlimited in the form", async () => {
+    const gapped = {
+      ...DATA,
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: { free: 2000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount((request) =>
+      request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(gapped),
+    );
+    expect(inputValue(surface, "#quota-monthly-pro")).toBe("");
+    expect(monthlyInput(surface, "pro")?.getAttribute("aria-invalid")).toBe("true");
+    expect(monthlyError(surface, "pro")).toBe(
+      t("en", "admin.quotaVersions.monthlyCreditsUncovered", { plan: "Pro" }),
+    );
+    expect(previewButton(surface)?.hasAttribute("disabled")).toBe(true);
+    await surface.click(previewButton(surface));
+    expect(surface.sent.filter((request) => request.method === "POST")).toEqual([]);
+
+    await surface.type("#quota-monthly-pro", "1000");
+    expect(monthlyInput(surface, "pro")?.getAttribute("aria-invalid")).toBeNull();
+    expect(monthlyError(surface, "pro")).toBeNull();
+    await surface.click(previewButton(surface));
+    expect(previewRequests(surface).at(-1)?.body).toMatchObject({
+      monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+    });
+    await surface.close();
+  });
+
+  test("a non-divisible stored RP ceiling in details fails closed instead of rounding or unlimited", async () => {
+    const legacy = {
+      ...DATA,
+      versions: [
+        {
+          ...DATA.versions[0],
+          monthlyRp: { free: 2001, pro: 20000, unlimited: null },
+        },
+      ],
+    };
+    const surface = await mount(() => json(legacy));
+    await surface.click(expandToggle(surface, 1));
+    const body = surface.container.querySelector('[id^="details-"]')?.textContent ?? "";
+    expect(body).toContain(
+      t("en", "admin.quotaVersions.detailsCeilingUnrepresentable", {
+        plan: "Free",
+        rp: 2001,
+        rate: 20,
+      }),
+    );
+    expect(body).not.toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", credits: 100 }),
+    );
+    expect(body).not.toContain(
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", credits: 101 }),
+    );
+    expect(body).not.toContain(
+      t("en", "admin.quotaVersions.detailsCeilingUnlimited", { plan: "Free" }),
+    );
+    await surface.close();
   });
 
   test("opening another version's toggle moves the single details row", async () => {
@@ -594,7 +842,10 @@ describe("console quota versions page", () => {
     expect(firstToggle?.getAttribute("aria-controls")).toBe(firstDetailsId);
     expect(secondToggle?.getAttribute("aria-controls")).toBeNull();
     expect(detailsRows(surface)[0]?.textContent).toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 2000 }),
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", credits: 100 }),
+    );
+    expect(detailsRows(surface)[0]?.textContent).toContain(
+      t("en", "admin.quotaVersions.detailsCeilingRp", { rp: 2000 }),
     );
 
     await surface.click(secondToggle);
@@ -606,7 +857,10 @@ describe("console quota versions page", () => {
       detailsRows(surface)[0]?.getAttribute("id"),
     );
     expect(detailsRows(surface)[0]?.textContent).toContain(
-      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", ceiling: 1000 }),
+      t("en", "admin.quotaVersions.detailsCeiling", { plan: "Free", credits: 100 }),
+    );
+    expect(detailsRows(surface)[0]?.textContent).toContain(
+      t("en", "admin.quotaVersions.detailsCeilingRp", { rp: 1000 }),
     );
     await surface.close();
   });

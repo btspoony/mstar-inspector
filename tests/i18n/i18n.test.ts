@@ -559,3 +559,57 @@ describe("admin quota BYOK rate copy", () => {
     }
   });
 });
+
+describe("admin quota Credits-first and effective-date copy", () => {
+  test("monthly allowance inputs and details are Credits-first, with RP only as helper or failure detail", () => {
+    for (const locale of LOCALES) {
+      const field = t(locale, "admin.quotaVersions.fieldMonthlyCredits", { plan: "Pro" });
+      expect(field).toContain("Pro");
+      expect(field).toContain("Credits");
+      expect(field).not.toContain("RP");
+      const ceiling = t(locale, "admin.quotaVersions.detailsCeiling", { plan: "Pro", credits: 1000 });
+      expect(ceiling).toContain("1000");
+      expect(ceiling).toContain("Credits");
+      expect(ceiling).not.toContain("RP");
+      expect(t(locale, "admin.quotaVersions.monthlyCreditsDerived", { rp: 20000 })).toContain("20000");
+      expect(t(locale, "admin.quotaVersions.detailsCeilingRp", { rp: 20000 })).toContain("RP");
+      expect(t(locale, "admin.quotaVersions.monthlyCreditsHint")).not.toHaveLength(0);
+      expect(t(locale, "admin.quotaVersions.monthlyCreditsWhole")).not.toHaveLength(0);
+      expect(t(locale, "admin.quotaVersions.monthlyCreditsDomain")).not.toHaveLength(0);
+      expect(t(locale, "admin.quotaVersions.monthlyCreditsUncovered", { plan: "Pro" })).toContain("Pro");
+      expect(t(locale, "admin.quotaVersions.monthlyCreditsLegacy", { rp: 2001, rate: 20 })).toContain("2001");
+      const unrepresentable = t(locale, "admin.quotaVersions.detailsCeilingUnrepresentable", {
+        plan: "Pro",
+        rp: 2001,
+        rate: 20,
+      });
+      expect(unrepresentable).toContain("Pro");
+      expect(unrepresentable).toContain("2001");
+    }
+    expect(t("en", "admin.quotaVersions.fieldMonthlyCredits", { plan: "Pro" })).not.toBe(
+      t("zh_CN", "admin.quotaVersions.fieldMonthlyCredits", { plan: "Pro" }),
+    );
+  });
+
+  test("effective-date copy explains immediate quotes versus next UTC month adoption in EN and ZH", () => {
+    const enHint = t("en", "admin.quotaVersions.effectiveFromHint");
+    expect(enHint).toContain("today or earlier");
+    expect(enHint).toContain("Free");
+    expect(enHint).toContain("renewed");
+    expect(enHint).toContain("UTC month");
+    expect(enHint).toContain("next");
+    const zhHint = t("zh_CN", "admin.quotaVersions.effectiveFromHint");
+    expect(zhHint).toContain("今天或更早");
+    expect(zhHint).toContain("Free");
+    expect(zhHint).toContain("续费");
+    expect(zhHint).toContain("UTC");
+    for (const locale of LOCALES) {
+      const preview = t(locale, "admin.quotaVersions.previewStartsOn", { date: "2027-01-01" });
+      expect(preview).toContain("2027-01-01");
+      expect(preview).not.toContain("current month keeps");
+      expect(t(locale, "admin.quotaVersions.effectiveFromJudges", { date: "2027-01-01" })).toContain(
+        "2027-01-01",
+      );
+    }
+  });
+});

@@ -1,8 +1,8 @@
 import { useState, type SubmitEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import { Button, CardContent, CardHeader, cn, Input } from "@design-system";
-import { quotaStartsOn } from "../../store/quota-store";
-import { isByokRateBps } from "../../contracts/rp-limits";
+import { quotaMonth, quotaStartsOn } from "../../store/quota-store";
+import { isByokRateBps, isRpCeiling, isRpPerCredit } from "../../contracts/rp-limits";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { PageHeader } from "../components/PageHeader";
@@ -28,6 +28,24 @@ const STATE_COPY = {
 } as const satisfies Record<QuotaVersionRow["state"], DictionaryKey>;
 
 const todayDate = (): string => new Date().toISOString().slice(0, 10);
+const monthStartDate = (): string => quotaMonth(new Date()).startIso.slice(0, 10);
+
+/**
+ * When workspaces already bound to a version adopt the candidate: a version
+ * effective at or before the current UTC month's 1st is already covered by
+ * the month's binding, so adoption waits for the next UTC month boundary;
+ * otherwise the version's first covered month start (quotaStartsOn).
+ */
+function boundAdoptionDate(effectiveFrom: string, now: Date = new Date()): string {
+  const currentMonthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  const at = new Date(`${effectiveFrom}T00:00:00.000Z`).getTime();
+  if (at <= currentMonthStart) {
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
+      .toISOString()
+      .slice(0, 10);
+  }
+  return quotaStartsOn(effectiveFrom);
+}
 
 function wholeNumber(raw: string): number | null {
   return /^\d+$/.test(raw.trim()) && Number(raw) > 0 ? Number(raw) : null;
@@ -57,6 +75,8 @@ function decimalRate(bps: number): string {
   return fraction.length === 0 ? String(Math.floor(bps / 10_000)) : `${Math.floor(bps / 10_000)}.${fraction}`;
 }
 
+type CeilingDraft = { raw: string; legacyRp: number | null; uncovered: boolean };
+
 type Drafts = {
   effectiveFrom: string;
   quick: string;
@@ -65,15 +85,50 @@ type Drafts = {
   rpPerCredit: string;
   byokRate: string;
   notes: string;
-  ceilings: Record<string, string>;
+  ceilings: Record<string, CeilingDraft>;
 };
+
+type Allowance =
+  | { kind: "unlimited" }
+  | { kind: "credits"; rp: number }
+  | { kind: "error"; problem: "whole" | "domain" };
+
+function evaluateAllowance(raw: string, rate: number): Allowance {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { kind: "unlimited" };
+  if (!/^\d+$/.test(trimmed)) return { kind: "error", problem: "whole" };
+  const credits = Number(trimmed);
+  if (!Number.isSafeInteger(credits)) return { kind: "error", problem: "domain" };
+  if (credits <= 0) return { kind: "error", problem: "whole" };
+  const rp = credits * rate;
+  if (!Number.isSafeInteger(rp) || !isRpCeiling(rp)) return { kind: "error", problem: "domain" };
+  return { kind: "credits", rp };
+}
+
+function isWholeCredits(rp: number, rate: number): boolean {
+  return Number.isSafeInteger(rp) && Number.isSafeInteger(rate) && rate > 0 && rp % rate === 0;
+}
 
 function seedDrafts(data: QuotaVersionsData): Drafts {
   const current = data.versions.find((row) => row.version === data.judgingVersion);
-  const ceilings: Record<string, string> = {};
+  const ceilings: Record<string, CeilingDraft> = {};
   for (const plan of data.plans) {
-    const rp = current?.monthlyRp[plan.id] ?? null;
-    ceilings[plan.id] = rp === null ? "" : String(rp);
+    if (current === undefined) {
+      ceilings[plan.id] = { raw: "", legacyRp: null, uncovered: false };
+      continue;
+    }
+    if (!Object.hasOwn(current.monthlyRp, plan.id)) {
+      ceilings[plan.id] = { raw: "", legacyRp: null, uncovered: true };
+      continue;
+    }
+    const rp = current.monthlyRp[plan.id] ?? null;
+    if (rp === null) {
+      ceilings[plan.id] = { raw: "", legacyRp: null, uncovered: false };
+      continue;
+    }
+    ceilings[plan.id] = isWholeCredits(rp, current.rpPerCredit)
+      ? { raw: String(rp / current.rpPerCredit), legacyRp: null, uncovered: false }
+      : { raw: "", legacyRp: rp, uncovered: false };
   }
   return {
     effectiveFrom: todayDate(),
@@ -93,20 +148,18 @@ function candidateOf(drafts: Drafts, data: QuotaVersionsData): QuotaCandidate | 
   const deep = wholeNumber(drafts.deep);
   const rpPerCredit = wholeNumber(drafts.rpPerCredit);
   if (quick === null || standard === null || deep === null) return null;
-  if (rpPerCredit === null) return null;
+  if (rpPerCredit === null || !isRpPerCredit(rpPerCredit)) return null;
   const rate = parseRate(drafts.byokRate);
   if (!("bps" in rate)) return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(drafts.effectiveFrom)) return null;
   const monthlyRp: Record<string, number | null> = {};
   for (const plan of data.plans) {
-    const raw = drafts.ceilings[plan.id] ?? "";
-    if (raw.trim().length === 0) {
-      monthlyRp[plan.id] = null;
-      continue;
-    }
-    const rp = wholeNumber(raw);
-    if (rp === null) return null;
-    monthlyRp[plan.id] = rp;
+    const draft = drafts.ceilings[plan.id] ?? { raw: "", legacyRp: null, uncovered: true };
+    if (draft.legacyRp !== null) return null;
+    if (draft.uncovered && draft.raw.trim().length === 0) return null;
+    const allowance = evaluateAllowance(draft.raw, rpPerCredit);
+    if (allowance.kind === "error") return null;
+    monthlyRp[plan.id] = allowance.kind === "unlimited" ? null : allowance.rp;
   }
   return {
     effectiveFrom: drafts.effectiveFrom,
@@ -251,15 +304,43 @@ function QuotaVersionDetails({
           // number or as the unlimited spelling — while an uncovered plan gets
           // its own unitless sentence.
           const covered = Object.hasOwn(row.monthlyRp, plan.id);
-          const line = covered
-            ? t(locale, "admin.quotaVersions.detailsCeiling", {
-                plan: plan.name,
-                ceiling: row.monthlyRp[plan.id] ?? t(locale, "admin.quotaVersions.detailsUnlimited"),
-              })
-            : t(locale, "admin.quotaVersions.detailsNotCovered", { plan: plan.name });
+          const rp = covered ? row.monthlyRp[plan.id] : undefined;
+          if (rp === undefined) {
+            return (
+              <li key={plan.id} className="text-sm tabular-nums">
+                {t(locale, "admin.quotaVersions.detailsNotCovered", { plan: plan.name })}
+              </li>
+            );
+          }
+          if (rp === null) {
+            return (
+              <li key={plan.id} className="text-sm tabular-nums">
+                {t(locale, "admin.quotaVersions.detailsCeilingUnlimited", { plan: plan.name })}
+              </li>
+            );
+          }
+          if (!isWholeCredits(rp, row.rpPerCredit)) {
+            return (
+              <li key={plan.id} className="text-sm tabular-nums">
+                {t(locale, "admin.quotaVersions.detailsCeilingUnrepresentable", {
+                  plan: plan.name,
+                  rp,
+                  rate: row.rpPerCredit,
+                })}
+              </li>
+            );
+          }
           return (
-            <li key={plan.id} className="text-sm tabular-nums">
-              {line}
+            <li key={plan.id} className="flex flex-wrap items-baseline gap-x-2 text-sm tabular-nums">
+              <span>
+                {t(locale, "admin.quotaVersions.detailsCeiling", {
+                  plan: plan.name,
+                  credits: rp / row.rpPerCredit,
+                })}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {t(locale, "admin.quotaVersions.detailsCeilingRp", { rp })}
+              </span>
             </li>
           );
         })}
@@ -287,6 +368,8 @@ function CreateQuotaVersionForm({
   const patch = (change: Partial<Drafts>) => setDrafts((previous) => ({ ...previous, ...change }));
   const candidate = candidateOf(drafts, data);
   const rate = parseRate(drafts.byokRate);
+  const creditRate = wholeNumber(drafts.rpPerCredit);
+  const validCreditRate = creditRate !== null && isRpPerCredit(creditRate) ? creditRate : null;
   // A blank field is incomplete, not wrong: only a value the operator actually
   // typed gets a rejection sentence.
   const rateError =
@@ -426,7 +509,7 @@ function CreateQuotaVersionForm({
                 type="date"
                 className="w-44"
                 required
-                min={todayDate()}
+                min={monthStartDate()}
                 value={drafts.effectiveFrom}
                 onChange={(event) => patch({ effectiveFrom: event.target.value })}
               />
@@ -436,7 +519,7 @@ function CreateQuotaVersionForm({
               <p className="text-xs text-muted-foreground">
                 {/^\d{4}-\d{2}-\d{2}$/.test(drafts.effectiveFrom)
                   ? t(locale, "admin.quotaVersions.effectiveFromJudges", {
-                      date: quotaStartsOn(`${drafts.effectiveFrom}T00:00:00.000Z`),
+                      date: boundAdoptionDate(drafts.effectiveFrom),
                     })
                   : null}
               </p>
@@ -462,16 +545,44 @@ function CreateQuotaVersionForm({
             {field("quota-byok-rate", t(locale, "admin.quotaVersions.fieldByokRate"), drafts.byokRate, (next) => patch({ byokRate: next }), { hint: t(locale, "admin.quotaVersions.byokRateHint"), error: rateError })}
           </div>
           <div className="flex flex-wrap items-end gap-3">
-            {data.plans.map((plan) =>
-              field(
+            {data.plans.map((plan) => {
+              const draft = drafts.ceilings[plan.id] ?? { raw: "", legacyRp: null, uncovered: true };
+              let error: string | null = null;
+              let hint = t(locale, "admin.quotaVersions.monthlyCreditsHint");
+              if (draft.uncovered) {
+                error = t(locale, "admin.quotaVersions.monthlyCreditsUncovered", { plan: plan.name });
+              } else if (draft.legacyRp !== null) {
+                error = t(locale, "admin.quotaVersions.monthlyCreditsLegacy", {
+                  rp: draft.legacyRp,
+                  rate: drafts.rpPerCredit.trim(),
+                });
+              } else if (validCreditRate !== null) {
+                const allowance = evaluateAllowance(draft.raw, validCreditRate);
+                if (allowance.kind === "error") {
+                  error = t(
+                    locale,
+                    allowance.problem === "whole"
+                      ? "admin.quotaVersions.monthlyCreditsWhole"
+                      : "admin.quotaVersions.monthlyCreditsDomain",
+                  );
+                } else if (allowance.kind === "credits") {
+                  hint = t(locale, "admin.quotaVersions.monthlyCreditsDerived", { rp: allowance.rp });
+                }
+              }
+              return field(
                 `quota-monthly-${plan.id}`,
-                t(locale, "admin.quotaVersions.fieldMonthlyRp", { plan: plan.name }),
-                drafts.ceilings[plan.id] ?? "",
+                t(locale, "admin.quotaVersions.fieldMonthlyCredits", { plan: plan.name }),
+                draft.raw,
                 (next) =>
-                  patch({ ceilings: { ...drafts.ceilings, [plan.id]: next } }),
-                { hint: t(locale, "admin.quotaVersions.monthlyRpHint"), inputMode: "numeric", required: false },
-              ),
-            )}
+                  patch({
+                    ceilings: {
+                      ...drafts.ceilings,
+                      [plan.id]: { raw: next, legacyRp: null, uncovered: false },
+                    },
+                  }),
+                { hint, error, inputMode: "numeric", required: false },
+              );
+            })}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -500,7 +611,9 @@ function CreateQuotaVersionForm({
                   })}
             </p>
             <p className="text-xs text-muted-foreground">
-              {t(locale, "admin.quotaVersions.previewStartsOn", { date: preview.impact.startsOn })}
+              {t(locale, "admin.quotaVersions.previewStartsOn", {
+                date: boundAdoptionDate(drafts.effectiveFrom),
+              })}
             </p>
           </div>
         ) : (

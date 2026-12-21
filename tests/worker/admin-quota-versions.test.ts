@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, jest, mock, test } from "bun:test";
 import { Webhooks } from "@octokit/webhooks";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
@@ -6,6 +6,12 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { quotaMonth, quotaStartsOn } from "../../src/store/quota-store";
 import { listQuotaVersions } from "../../src/admin/quota-versions";
+import {
+  QuotaTermsUnrepresentableError,
+  quoteBillingCatalog,
+  quoteBillingPlan,
+  quotaTermsForCeiling,
+} from "../../src/store/billing-catalog";
 import type { DashboardD1, DashboardD1Statement } from "../../src/dashboard/users";
 import { QUOTA_PLAN_SKIP_REASON, QUOTA_STAGE } from "../../src/contracts/failure-stages";
 import { BYOK_RATE_MAX_BPS } from "../../src/contracts/billing";
@@ -145,6 +151,83 @@ function candidate(effectiveFrom = nextFirst()): Record<string, unknown> {
     byokRateBps: 500,
     monthlyRp: { free: 2000, pro: 20000, unlimited: null },
     notes: "fixture",
+  };
+}
+
+const BASELINE_AT = "2026-10-24T00:00:00.000Z";
+
+function seedCatalogVersion(
+  db: TestD1,
+  input: {
+    planId: string;
+    effectiveFrom: string;
+    includedCreditMicros: number;
+    rpPerCredit: number;
+    byokRateBps: number;
+  },
+): void {
+  seed(
+    db,
+    `INSERT INTO billing_catalog_versions (
+       id, plan_id, effective_from, price_cents, included_members,
+       apps_per_workspace, shared_bot_allowed, included_credit_micros,
+       credits_unlimited, rp_per_credit, byok_rate_bps, created_at
+     ) VALUES (?, ?, ?, 0, 5, ?, 1, ?, 0, ?, ?, ?)`,
+    `${input.planId}:${input.effectiveFrom}`,
+    input.planId,
+    input.effectiveFrom,
+    input.planId === "free" ? 0 : 10,
+    input.includedCreditMicros,
+    input.rpPerCredit,
+    input.byokRateBps,
+    input.effectiveFrom,
+  );
+}
+
+function seedPricedCatalog(db: TestD1): void {
+  seedCatalogVersion(db, {
+    planId: "free",
+    effectiveFrom: BASELINE_AT,
+    includedCreditMicros: 100_000_000,
+    rpPerCredit: 20,
+    byokRateBps: 500,
+  });
+  seedCatalogVersion(db, {
+    planId: "pro",
+    effectiveFrom: BASELINE_AT,
+    includedCreditMicros: 1_000_000_000,
+    rpPerCredit: 20,
+    byokRateBps: 500,
+  });
+}
+
+function quotaWriteState(db: TestD1) {
+  return {
+    profiles: db.raw.query("SELECT * FROM quota_profiles ORDER BY id").all(),
+    ceilings: db.raw.query("SELECT * FROM quota_profile_plans ORDER BY profile_id, plan_id").all(),
+    audit: db.raw.query("SELECT * FROM platform_audit_events ORDER BY id").all(),
+    catalog: db.raw.query("SELECT * FROM billing_catalog_versions ORDER BY plan_id, effective_from").all(),
+  };
+}
+
+async function withSystemTime<T>(instant: string, run: () => Promise<T>): Promise<T> {
+  jest.useFakeTimers();
+  jest.setSystemTime(new Date(instant));
+  try {
+    return await run();
+  } finally {
+    jest.useRealTimers();
+  }
+}
+
+function writeBeforePublishBatch(db: TestD1, write: () => void): TestD1 {
+  return {
+    raw: db.raw,
+    prepare: db.prepare.bind(db),
+    async batch(statements: Parameters<TestD1["batch"]>[0]) {
+      write();
+      return db.batch(statements);
+    },
   };
 }
 
@@ -328,7 +411,7 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     const db = fixture();
     const res = await adminFetch(db, "POST", "/api/quota-versions", candidate());
     expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toContain("/preview");
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining("run the preview endpoint first") });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({ n: SEEDED_PROFILES });
   });
 
@@ -356,7 +439,7 @@ describe("POST /_internal_admin/api/quota-versions", () => {
 
     const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
     expect(res.status).toBe(201);
-    expect(await res.json()).toEqual({ version: 3, startsOn: nextFirst() });
+    expect(await res.json()).toEqual({ version: 3, startsOn: nextFirst(), materializedPlans: [] });
 
     const versions = db.raw.query("SELECT id, version FROM quota_profiles ORDER BY version").all();
     expect(versions).toEqual([
@@ -484,14 +567,17 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     });
   });
 
-  test("refuses an effective time that would judge the month in progress", async () => {
+  test("refuses an effective date before the month in progress", async () => {
     const db = fixture();
     const month = quotaMonth(new Date());
-    const body = candidate(month.startIso.slice(0, 10));
+    const earlier = new Date(Date.parse(month.startIso) - 86_400_000).toISOString().slice(0, 10);
+    const body = candidate(earlier);
     const impact = { count: 0, total: 1, startsOn: nextFirst() };
     const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
     expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toContain("month in progress");
+    expect(await res.json()).toMatchObject({
+      error: expect.stringContaining(`effectiveFrom must be on or after ${month.startIso.slice(0, 10)}`),
+    });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({ n: SEEDED_PROFILES });
   });
 
@@ -510,7 +596,11 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     const following = new Date(
       Date.UTC(new Date(first).getUTCFullYear(), new Date(first).getUTCMonth() + 1, 1),
     );
-    expect(await res.json()).toEqual({ version: 3, startsOn: following.toISOString().slice(0, 10) });
+    expect(await res.json()).toEqual({
+      version: 3,
+      startsOn: following.toISOString().slice(0, 10),
+      materializedPlans: [],
+    });
   });
 
   test("refuses a second version at an instant another already holds", async () => {
@@ -540,7 +630,7 @@ describe("POST /_internal_admin/api/quota-versions", () => {
     };
     const res = await adminFetch(db, "POST", "/api/quota-versions", { ...candidate(), impact });
     expect(res.status).toBe(201);
-    expect(await res.json()).toEqual({ version: 1, startsOn: nextFirst() });
+    expect(await res.json()).toEqual({ version: 1, startsOn: nextFirst(), materializedPlans: [] });
 
     const listed = (await (await adminFetch(db, "GET", "/api/quota-versions")).json()) as {
       judgingVersion: number | null;
@@ -558,6 +648,265 @@ describe("POST /_internal_admin/api/quota-versions", () => {
         monthlyRp: { free: 2000, pro: 20000, unlimited: null },
       },
     ]);
+  });
+});
+
+describe("quota publish catalog materialization", () => {
+  test("month-start equality publishes atomically and immediately quotes the materialized terms", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const syncBefore = db.raw.query("SELECT * FROM billing_catalog_sync").all();
+    const monthStart = quotaMonth(new Date()).startIso;
+    const body = {
+      ...candidate(monthStart.slice(0, 10)),
+      rpPerCredit: 1_000,
+      byokRateBps: 300,
+    };
+
+    await withSystemTime(monthStart, async () => {
+      const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+        count: number;
+      };
+      expect(impact.count).toBe(0);
+      const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
+      expect(res.status).toBe(201);
+      expect(await res.json()).toEqual({
+        version: 3,
+        startsOn: monthStart.slice(0, 10),
+        materializedPlans: [
+          { planId: "free", catalogVersionId: `free:${monthStart}`, effectiveFrom: monthStart },
+          { planId: "pro", catalogVersionId: `pro:${monthStart}`, effectiveFrom: monthStart },
+        ],
+      });
+    });
+
+    expect(await quoteBillingCatalog(db, monthStart)).toMatchObject([
+      {
+        planId: "free",
+        catalogVersion: {
+          id: `free:${monthStart}`,
+          includedCreditMicros: 2_000_000,
+          rpPerCredit: 1_000,
+          byokRateBps: 300,
+        },
+      },
+      {
+        planId: "pro",
+        catalogVersion: {
+          id: `pro:${monthStart}`,
+          includedCreditMicros: 20_000_000,
+          rpPerCredit: 1_000,
+          byokRateBps: 300,
+        },
+      },
+    ]);
+    expect(await quoteBillingPlan(db, "pro", monthStart)).toMatchObject({
+      id: `pro:${monthStart}`,
+      includedCreditMicros: 20_000_000,
+      rpPerCredit: 1_000,
+      byokRateBps: 300,
+    });
+    expect(db.raw.query("SELECT actor_login FROM platform_audit_events").all()).toEqual([
+      { actor_login: OPERATOR },
+    ]);
+    expect(db.raw.query("SELECT * FROM billing_catalog_sync").all()).toEqual(syncBefore);
+  });
+
+  test("a future version stages without materializing the active catalog", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const before = quotaWriteState(db);
+    const body = candidate();
+    const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+      count: number;
+      total: number;
+      startsOn: string;
+      byokRateBps: number;
+    };
+
+    const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ version: 3, startsOn: nextFirst(), materializedPlans: [] });
+    expect(quotaWriteState(db).catalog).toEqual(before.catalog);
+  });
+
+  test("a staged instant before the active profile is not materialized", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const monthStart = quotaMonth(new Date()).startIso;
+    const activeAt = new Date(Date.parse(monthStart) + 10 * 86_400_000).toISOString();
+    const stagedAt = new Date(Date.parse(monthStart) + 5 * 86_400_000).toISOString();
+    const nowAt = new Date(Date.parse(monthStart) + 20 * 86_400_000).toISOString();
+    seed(
+      db,
+      `INSERT INTO quota_profiles (
+         id, version, effective_from, base_quick, base_standard, base_deep,
+         rp_per_credit, byok_rate_bps, notes, created_at, created_by
+       ) VALUES ('quota-active-mid', 3, ?, 1, 2, 6, 20, 500, NULL, ?, 'test')`,
+      activeAt,
+      activeAt,
+    );
+    for (const [planId, monthlyRp] of Object.entries({ free: 2000, pro: 20000, unlimited: null })) {
+      seed(
+        db,
+        "INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES ('quota-active-mid', ?, ?)",
+        planId,
+        monthlyRp,
+      );
+    }
+    const before = quotaWriteState(db);
+    const body = candidate(stagedAt.slice(0, 10));
+
+    await withSystemTime(nowAt, async () => {
+      const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+        count: number;
+        total: number;
+        startsOn: string;
+        byokRateBps: number;
+      };
+      const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
+      expect(res.status).toBe(201);
+      expect(await res.json()).toMatchObject({ version: 4, materializedPlans: [] });
+    });
+    expect(quotaWriteState(db).catalog).toEqual(before.catalog);
+  });
+
+  test("the quota calculator exposes a typed unrepresentable-terms error", () => {
+    let failure: unknown;
+    try {
+      quotaTermsForCeiling("free", 1, { rpPerCredit: RP_PER_CREDIT_MAX, byokRateBps: 500 });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(QuotaTermsUnrepresentableError);
+    expect(failure).toMatchObject({
+      message: `billing catalog cannot express plan 'free': 1 RP at ${RP_PER_CREDIT_MAX} RP per Credit is not a positive whole number of micro-Credits`,
+    });
+  });
+
+  test("unrepresentable staged terms are a deterministic 400 with no writes", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const before = quotaWriteState(db);
+    const monthStart = quotaMonth(new Date()).startIso;
+    const body = {
+      ...candidate(monthStart.slice(0, 10)),
+      rpPerCredit: RP_PER_CREDIT_MAX,
+      monthlyRp: { free: 1, pro: 20000, unlimited: null },
+    };
+
+    await withSystemTime(monthStart, async () => {
+      const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+        count: number;
+        total: number;
+        startsOn: string;
+        byokRateBps: number;
+      };
+      const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: expect.stringContaining("cannot express plan 'free'") });
+    });
+    expect(quotaWriteState(db)).toEqual(before);
+  });
+
+  test("unrepresentable future terms are a deterministic 400 with no writes", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const before = quotaWriteState(db);
+    const body = {
+      ...candidate(),
+      rpPerCredit: RP_PER_CREDIT_MAX,
+      monthlyRp: { free: 1, pro: 20000, unlimited: null },
+    };
+    const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+      count: number;
+      total: number;
+      startsOn: string;
+      byokRateBps: number;
+    };
+
+    const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining("cannot express plan 'free'") });
+    expect(quotaWriteState(db)).toEqual(before);
+  });
+
+  test("a catalog fence conflict rolls back profile, ceilings and audit together", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const before = quotaWriteState(db);
+    const monthStart = quotaMonth(new Date()).startIso;
+    const body = {
+      ...candidate(monthStart.slice(0, 10)),
+      rpPerCredit: 1_000,
+      byokRateBps: 300,
+    };
+    const conflicted = writeBeforePublishBatch(db, () => {
+      seedCatalogVersion(db, {
+        planId: "free",
+        effectiveFrom: monthStart,
+        includedCreditMicros: 1,
+        rpPerCredit: 1,
+        byokRateBps: 0,
+      });
+    });
+
+    await withSystemTime(monthStart, async () => {
+      const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+        count: number;
+        total: number;
+        startsOn: string;
+        byokRateBps: number;
+      };
+      const res = await adminFetch(conflicted, "POST", "/api/quota-versions", { ...body, impact });
+      expect(res.status).toBe(500);
+      expect(await res.json()).toMatchObject({ error: "internal_error" });
+    });
+
+    const after = quotaWriteState(db);
+    expect(after.profiles).toEqual(before.profiles);
+    expect(after.ceilings).toEqual(before.ceilings);
+    expect(after.audit).toEqual(before.audit);
+    expect(after.catalog).toHaveLength(before.catalog.length + 1);
+  });
+
+  test("reports only catalog versions whose insert changed state", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const monthStart = quotaMonth(new Date()).startIso;
+    const body = {
+      ...candidate(monthStart.slice(0, 10)),
+      rpPerCredit: 1_000,
+      byokRateBps: 300,
+    };
+    const raced = writeBeforePublishBatch(db, () => {
+      seedCatalogVersion(db, {
+        planId: "free",
+        effectiveFrom: monthStart,
+        includedCreditMicros: 2_000_000,
+        rpPerCredit: 1_000,
+        byokRateBps: 300,
+      });
+    });
+
+    await withSystemTime(monthStart, async () => {
+      const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+        count: number;
+        total: number;
+        startsOn: string;
+        byokRateBps: number;
+      };
+      const res = await adminFetch(raced, "POST", "/api/quota-versions", { ...body, impact });
+      expect(res.status).toBe(201);
+      expect(await res.json()).toEqual({
+        version: 3,
+        startsOn: monthStart.slice(0, 10),
+        materializedPlans: [
+          { planId: "pro", catalogVersionId: `pro:${monthStart}`, effectiveFrom: monthStart },
+        ],
+      });
+    });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM quota_profiles").get()).toEqual({ n: SEEDED_PROFILES + 1 });
   });
 });
 

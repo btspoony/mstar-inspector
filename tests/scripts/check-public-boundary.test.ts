@@ -65,6 +65,34 @@ describe("public boundary rules", () => {
     expect(scanContent("DESIGN.md", "Bold Signal-Cyan ops-console design system")).toEqual([]);
   });
 
+  test("the audit wire prefix is allowed only in exact contract files", () => {
+    const tsPaths = ["src/worker/ops-commercial.ts", "tests/worker/ops-commercial.test.ts"] as const;
+    const docPaths = [
+      "docs/specs/architecture/billing-and-credits.md",
+      "docs/specs/architecture/operator-admin-surface.md",
+      ".agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md",
+      ".changes/unreleased/commercial-catalog-control-plane.md",
+    ] as const;
+    for (const path of tsPaths) {
+      expect(scanContent(path, 'const OPS_ACTOR_PREFIX = "ops-console";'), path).toEqual([]);
+      expect(scanContent(path, 'const value = "mstar-ops-console";').length, path).toBeGreaterThan(0);
+    }
+    for (const path of docPaths) {
+      expect(scanContent(path, "`ops-console:<actor>`"), path).toEqual([]);
+      expect(scanContent(path, "`mstar-ops-console:<actor>`").length, path).toBeGreaterThan(0);
+    }
+    for (const path of [
+      "src/worker/other.ts",
+      "tests/worker/other.test.ts",
+      "docs/example.md",
+      "src/worker/ops-commercial.ts.bak",
+    ]) {
+      expect(scanContent(path, 'const OPS_ACTOR_PREFIX = "ops-console";').length, path).toBeGreaterThan(0);
+      expect(scanContent(path, "`ops-console:<actor>`").length, path).toBeGreaterThan(0);
+    }
+    expect(scanContent(tsPaths[0], "Ops Console").length).toBeGreaterThan(0);
+  });
+
   test("generated paths and the guard itself are skipped", () => {
     expect(isSkippedPath("foo.generated.ts")).toBe(true);
     expect(isSkippedPath("scripts/provider-catalog/generated/catalog.ts")).toBe(true);

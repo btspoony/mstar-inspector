@@ -13,6 +13,13 @@ import {
   type QuotaProfileVersion,
 } from "../store/quota-store";
 import { readMonthlyRpByWorkspace } from "../store/usage-store";
+import {
+  planCatalogMaterializationForQuota,
+  QuotaTermsUnrepresentableError,
+  quotaTermsForCeiling,
+  type CatalogMaterializationPlan,
+  type MaterializedCatalogPlan,
+} from "../store/billing-catalog";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 
 /** One plan of the catalogue, as the create form labels its ceiling field. */
@@ -171,8 +178,9 @@ export type CreateQuotaVersionInput = QuotaCandidate & {
 };
 
 export type CreateQuotaVersionOutcome =
-  | { kind: "ok"; version: number }
-  | { kind: "effective_from_taken" };
+  | { kind: "ok"; version: number; materializedPlans: MaterializedCatalogPlan[] }
+  | { kind: "effective_from_taken" }
+  | { kind: "quota_terms_unrepresentable"; error: string };
 
 const PROFILE_INSERT_SQL = `
   INSERT INTO quota_profiles
@@ -209,8 +217,38 @@ export async function createQuotaVersion(
     .bind(input.effectiveFrom)
     .first<{ present: number }>();
   if (taken !== null) return { kind: "effective_from_taken" };
+  const active = await db
+    .prepare(
+      `SELECT effective_from AS effectiveFrom FROM quota_profiles
+        WHERE effective_from <= ?1 ORDER BY effective_from DESC LIMIT 1`,
+    )
+    .bind(now)
+    .first<{ effectiveFrom: string }>();
+  let materialization: CatalogMaterializationPlan = { versions: [], statements: [] };
+  if (active !== null && active.effectiveFrom < input.effectiveFrom && input.effectiveFrom <= now) {
+    try {
+      materialization = await planCatalogMaterializationForQuota(
+        db,
+        {
+          profileId: id,
+          effectiveFrom: input.effectiveFrom,
+          rpPerCredit: input.rpPerCredit,
+          byokRateBps: input.byokRateBps,
+          monthlyRp: input.monthlyRp,
+        },
+        new Date(now),
+        "now",
+      );
+    } catch (err) {
+      if (err instanceof QuotaTermsUnrepresentableError) {
+        return { kind: "quota_terms_unrepresentable", error: err.message };
+      }
+      throw err;
+    }
+  }
+  let materializedPlans: MaterializedCatalogPlan[] = [];
   try {
-    await db.batch([
+    const results = await db.batch([
       db
         .prepare(PROFILE_INSERT_SQL)
         .bind(
@@ -244,7 +282,12 @@ export async function createQuotaVersion(
           }),
           now,
         ),
+      ...materialization.statements,
     ]);
+    const materializationOffset = planIds.length + 2;
+    materializedPlans = materialization.versions.filter(
+      (_, index) => (results[materializationOffset + index * 2]?.meta.changes ?? 0) > 0,
+    );
   } catch (err) {
     if (err instanceof Error && /UNIQUE constraint failed: quota_profiles\.effective_from/.test(err.message)) {
       return { kind: "effective_from_taken" };
@@ -255,7 +298,7 @@ export async function createQuotaVersion(
     .prepare(`SELECT version AS version FROM quota_profiles WHERE id = ?`)
     .bind(id)
     .first<{ version: number }>();
-  return { kind: "ok", version: row?.version ?? 0 };
+  return { kind: "ok", version: row?.version ?? 0, materializedPlans };
 }
 
 function utcDate(date: string): string | null {
@@ -388,4 +431,104 @@ export function parseQuotaImpact(body: unknown): QuotaImpact | null {
   const byokRateBps = isByokRateBps(impact.byokRateBps) ? impact.byokRateBps : null;
   if (byokRateBps === null) return null;
   return { count, total, startsOn, byokRateBps };
+}
+
+export type QuotaCommandResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; status: 400 | 409; error: string };
+
+export type QuotaPublishResult = {
+  version: number;
+  startsOn: string;
+  materializedPlans: MaterializedCatalogPlan[];
+};
+
+/** The shared preview command used by every operator surface. */
+export async function runQuotaPreview(
+  db: DashboardD1,
+  body: unknown,
+  now: Date = new Date(),
+): Promise<QuotaCommandResult<QuotaImpact>> {
+  const plans = await listPlans(db);
+  const candidate = parseQuotaCandidate(
+    body,
+    plans.map((plan) => plan.id),
+  );
+  if (!candidate.ok) return { ok: false, status: 400, error: candidate.error };
+  return { ok: true, value: await previewQuotaImpact(db, candidate.value, now) };
+}
+
+/** The shared publish command, including stale-impact and duplicate mapping. */
+export async function runQuotaPublish(
+  db: DashboardD1,
+  body: unknown,
+  now: Date,
+  actorLogin: string,
+): Promise<QuotaCommandResult<QuotaPublishResult>> {
+  const plans = await listPlans(db);
+  const candidate = parseQuotaCandidate(
+    body,
+    plans.map((plan) => plan.id),
+  );
+  if (!candidate.ok) return { ok: false, status: 400, error: candidate.error };
+  const numbers = parseQuotaNumbers(body);
+  if (!numbers.ok) return { ok: false, status: 400, error: numbers.error };
+  const month = quotaMonth(now);
+  if (candidate.value.effectiveFrom < month.startIso) {
+    return {
+      ok: false,
+      status: 400,
+      error: `effectiveFrom must be on or after ${month.startIso.slice(0, 10)}: the month in progress keeps the version that covered its 1st`,
+    };
+  }
+  const impact = parseQuotaImpact(body);
+  if (impact === null) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        "body must carry the impact you previewed: run the preview endpoint first, then publish with its { count, total, startsOn, byokRateBps }",
+    };
+  }
+  const fresh = await previewQuotaImpact(db, candidate.value, now);
+  if (fresh.byokRateBps !== impact.byokRateBps) {
+    return {
+      ok: false,
+      status: 409,
+      error: `byokRateBps changed since it was previewed (it is ${fresh.byokRateBps} now); preview these numbers again before publishing`,
+    };
+  }
+  if (fresh.count !== impact.count || fresh.total !== impact.total || fresh.startsOn !== impact.startsOn) {
+    return {
+      ok: false,
+      status: 409,
+      error: `the impact moved since it was previewed (it is ${fresh.count} of ${fresh.total} now); preview these numbers again before publishing`,
+    };
+  }
+  const input = { ...candidate.value, ...numbers.value };
+  try {
+    for (const [planId, monthlyRp] of Object.entries(input.monthlyRp)) {
+      quotaTermsForCeiling(planId, monthlyRp, input);
+    }
+  } catch (err) {
+    if (err instanceof QuotaTermsUnrepresentableError) {
+      return { ok: false, status: 400, error: err.message };
+    }
+    throw err;
+  }
+  const outcome = await createQuotaVersion(db, input, now.toISOString(), actorLogin);
+  if (outcome.kind === "effective_from_taken") {
+    return {
+      ok: false,
+      status: 409,
+      error: `another quota version already starts at ${candidate.value.effectiveFrom}`,
+    };
+  }
+  if (outcome.kind === "quota_terms_unrepresentable") {
+    return { ok: false, status: 400, error: outcome.error };
+  }
+  return {
+    ok: true,
+    value: { version: outcome.version, startsOn: fresh.startsOn, materializedPlans: outcome.materializedPlans },
+  };
 }

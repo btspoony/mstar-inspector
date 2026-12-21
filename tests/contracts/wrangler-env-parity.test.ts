@@ -141,6 +141,7 @@ const WORKER_ENTRY_PATHS = [
   "/webhook/ws-id/app-id",
   "/setup/app-id",
   "/api/billing/events",
+  "/api/ops/commercial/state",
   "/index.html",
 ] as const;
 
@@ -321,6 +322,10 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     ).toEqual(["review-dlq-prod"]);
 
     const routes = asArray(production.routes);
+    expect(routes, `wrangler.jsonc: prod Ops API route`).toContainEqual({
+      pattern: "inspector.mstar.page/api/ops/*",
+      zone_name: "mstar.page",
+    });
     expect(
       routes.filter((entry) => entry.zone_name !== "mstar.page" || "custom_domain" in entry),
       `wrangler.jsonc: prod routes are Workers Routes on the mstar.page zone — a Custom Domain ` +
@@ -380,13 +385,26 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     ]);
   });
 
-  test("env.production.vars carries exactly the declared deployment vars", () => {
-    expect(Object.keys(asObject(production.vars)).sort()).toEqual([
+  test("both config blocks keep their declared deployment vars", () => {
+    const expectedKeys = [
       "BILLING_LIVEMODE",
       "DEPLOYMENT_MODE",
       "REVIEW_INPUT_ACCOUNT_ID",
       "REVIEW_INPUT_BUCKET_NAME",
-    ]);
+    ];
+    for (const [label, block] of [
+      ["top level (staging)", staging],
+      ["env.production", production],
+    ] as const) {
+      const vars = asObject(block.vars);
+      expect(Object.keys(vars).sort(), `wrangler.jsonc: ${label} vars keys`).toEqual(expectedKeys);
+      expect(vars, `wrangler.jsonc: ${label} must not declare the Ops control-plane secret`).not.toHaveProperty(
+        "OPS_CONTROL_PLANE_SECRET",
+      );
+      expect(vars, `wrangler.jsonc: ${label} must not declare the billing gateway secret`).not.toHaveProperty(
+        "BILLING_GATEWAY_SECRET",
+      );
+    }
   });
 });
 

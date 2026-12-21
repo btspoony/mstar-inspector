@@ -78,12 +78,19 @@ type PlanTerms = {
 };
 
 /** The quota-derived terms: the only ones a newer profile may move. */
-type QuotaTerms = {
+export type QuotaTerms = {
   includedCreditMicros: number | null;
   creditsUnlimited: boolean;
   rpPerCredit: number;
   byokRateBps: number;
 };
+
+export class QuotaTermsUnrepresentableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "QuotaTermsUnrepresentableError";
+  }
+}
 
 type CatalogTerms = PlanTerms & QuotaTerms;
 
@@ -133,7 +140,7 @@ function includedCreditMicros(
   const micros = (scaled * 2n + BigInt(rpPerCredit)) / (2n * BigInt(rpPerCredit));
   const value = Number(micros);
   if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new Error(
+    throw new QuotaTermsUnrepresentableError(
       `billing catalog cannot express plan '${planId}': ${monthlyRp} RP at ${rpPerCredit} RP per Credit is not a positive whole number of micro-Credits`,
     );
   }
@@ -171,10 +178,27 @@ async function derivePlanTerms(db: D1Like, planId: string): Promise<PlanTerms> {
 }
 
 /**
- * The quota-derived terms at `instant`. A NULL ceiling is the explicit legacy
- * non-commercial state (`credits_unlimited`), never a zero allowance; an absent
- * ceiling row is a configuration defect, so it refuses with the profile's own
- * diagnostic instead of freezing a row nothing can interpret.
+ * The pure quota-derived terms for one plan ceiling under a profile's rates.
+ * A NULL ceiling is the explicit legacy non-commercial state
+ * (`credits_unlimited`), never a zero allowance.
+ */
+export function quotaTermsForCeiling(
+  planId: string,
+  monthlyRp: number | null,
+  profile: { rpPerCredit: number; byokRateBps: number },
+): QuotaTerms {
+  return {
+    includedCreditMicros: includedCreditMicros(planId, monthlyRp, profile.rpPerCredit),
+    creditsUnlimited: monthlyRp === null,
+    rpPerCredit: profile.rpPerCredit,
+    byokRateBps: profile.byokRateBps,
+  };
+}
+
+/**
+ * The quota-derived terms at `instant`. An absent ceiling row is a
+ * configuration defect, so it refuses with the profile's own diagnostic
+ * instead of freezing a row nothing can interpret.
  */
 async function deriveQuotaTerms(db: D1Like, planId: string, instant: string): Promise<QuotaTerms> {
   const profile = await resolveQuotaProfile(db, instant);
@@ -186,12 +210,7 @@ async function deriveQuotaTerms(db: D1Like, planId: string, instant: string): Pr
   for (const row of ceilingRows.results) ceilings[row.plan_id] = row.monthly_rp;
   const monthlyRp = planMonthlyRp(profile.id, ceilings, planId);
 
-  return {
-    includedCreditMicros: includedCreditMicros(planId, monthlyRp, profile.rpPerCredit),
-    creditsUnlimited: monthlyRp === null,
-    rpPerCredit: profile.rpPerCredit,
-    byokRateBps: profile.byokRateBps,
-  };
+  return quotaTermsForCeiling(planId, monthlyRp, profile);
 }
 
 function sameQuotaTerms(row: CatalogRow, terms: QuotaTerms): boolean {
@@ -361,6 +380,191 @@ function frozenPlanTerms(row: CatalogRow): PlanTerms {
     appsPerWorkspace: row.apps_per_workspace,
     sharedBotAllowed: row.shared_bot_allowed !== 0,
   };
+}
+
+/** One immutable catalog version a quota materialization intends to append. */
+export type MaterializedCatalogPlan = {
+  planId: string;
+  catalogVersionId: string;
+  effectiveFrom: string;
+};
+
+/** The quota version a materialization is derived from: stored or staged. */
+export type QuotaMaterializationSource = {
+  profileId: string;
+  effectiveFrom: string;
+  rpPerCredit: number;
+  byokRateBps: number;
+  monthlyRp: Record<string, number | null>;
+};
+
+/** The insert/fence batch one materialization plans across all eligible plans. */
+export type CatalogMaterializationPlan = {
+  versions: MaterializedCatalogPlan[];
+  statements: D1StatementLike[];
+};
+
+/** The covering catalog row an Ops state reader sees for one plan. */
+export type CoveringCatalogVersion = {
+  planId: string;
+  catalogVersionId: string;
+  effectiveFrom: string;
+  priceCents: number | null;
+  includedCreditMicros: number | null;
+  creditsUnlimited: boolean;
+  rpPerCredit: number;
+  byokRateBps: number;
+};
+
+/** The last accepted inbound Gateway snapshot, as read by the Ops state surface. */
+export type BillingCatalogSyncState = {
+  generatedAt: string;
+  receivedAt: string;
+};
+
+/** Read the single Gateway sync marker; internal materialization never writes it. */
+export async function readBillingCatalogSync(db: D1Like): Promise<BillingCatalogSyncState | null> {
+  const row = await db
+    .prepare(
+      "SELECT generated_at, received_at FROM billing_catalog_sync WHERE id = 'catalog'",
+    )
+    .first<{ generated_at: string; received_at: string }>();
+  return row === null
+    ? null
+    : {
+        generatedAt: row.generated_at,
+        receivedAt: row.received_at,
+      };
+}
+
+/**
+ * Plan immutable catalog versions for the quota terms of `quota`.
+ *
+ * Reads only `plans` and `billing_catalog_versions`; never `quota_profiles` or
+ * `billing_catalog_sync`. A plan with no covering snapshot, a NULL price, or
+ * equal quota terms is a no-op. Every insert is paired with the same-key fence
+ * so a conflicting row aborts the whole batch.
+ */
+export async function planCatalogMaterializationForQuota(
+  db: D1Like,
+  quota: QuotaMaterializationSource,
+  now: Date,
+  anchor: "profile-boundary" | "now",
+): Promise<CatalogMaterializationPlan> {
+  const nowIso = now.toISOString();
+  const plans = await db
+    .prepare(
+      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed
+         FROM plans WHERE included_members IS NOT NULL ORDER BY id`,
+    )
+    .all<PlanRow>();
+  const versions: MaterializedCatalogPlan[] = [];
+  const statements: D1StatementLike[] = [];
+
+  for (const plan of plans.results) {
+    const covering = await coveringSnapshot(db, plan.id, nowIso);
+    if (covering === null || covering.price_cents === null) continue;
+    const monthlyRp = planMonthlyRp(quota.profileId, quota.monthlyRp, plan.id);
+    const quotaTerms = quotaTermsForCeiling(plan.id, monthlyRp, quota);
+    if (sameQuotaTerms(covering, quotaTerms)) continue;
+
+    const candidate =
+      anchor === "profile-boundary" && quota.effectiveFrom > covering.effective_from
+        ? quota.effectiveFrom
+        : nowIso;
+    if (candidate <= covering.effective_from) {
+      if (anchor === "now") {
+        console.warn({
+          event: "ops_catalog_materialize_same_instant",
+          planId: plan.id,
+          coveringEffectiveFrom: covering.effective_from,
+        });
+      }
+      continue;
+    }
+
+    const terms: CatalogTerms = { ...frozenPlanTerms(covering), ...quotaTerms };
+    statements.push(
+      snapshotInsertStatement(db, plan.id, candidate, terms, nowIso),
+      snapshotFenceStatement(db, plan.id, candidate, terms, nowIso),
+    );
+    versions.push({
+      planId: plan.id,
+      catalogVersionId: snapshotId(plan.id, candidate),
+      effectiveFrom: candidate,
+    });
+  }
+
+  return { versions, statements };
+}
+
+/**
+ * Resolve the active quota profile at `now`, materialize its due catalog
+ * crossings, and return only the versions whose inserts actually changed state.
+ */
+export async function materializeCatalogForActiveQuota(
+  db: D1Like,
+  now: Date = new Date(),
+): Promise<{ profileId: string; versions: MaterializedCatalogPlan[] }> {
+  const profile = await resolveQuotaProfile(db, now.toISOString());
+  const ceilingRows = await db
+    .prepare(`SELECT plan_id, monthly_rp FROM quota_profile_plans WHERE profile_id = ?1`)
+    .bind(profile.id)
+    .all<{ plan_id: string; monthly_rp: number | null }>();
+  const monthlyRp: Record<string, number | null> = {};
+  for (const row of ceilingRows.results) monthlyRp[row.plan_id] = row.monthly_rp;
+
+  const planned = await planCatalogMaterializationForQuota(
+    db,
+    {
+      profileId: profile.id,
+      effectiveFrom: profile.effectiveFrom,
+      rpPerCredit: profile.rpPerCredit,
+      byokRateBps: profile.byokRateBps,
+      monthlyRp,
+    },
+    now,
+    "profile-boundary",
+  );
+  if (planned.statements.length === 0) return { profileId: profile.id, versions: [] };
+
+  const results = await db.batch(planned.statements);
+  const changed = planned.versions.filter(
+    (_, index) => (results[index * 2]?.meta.changes ?? 0) > 0,
+  );
+  return { profileId: profile.id, versions: changed };
+}
+
+/** The covering catalog version for every plan at `at`, including NULL prices. */
+export async function listCoveringCatalogVersions(
+  db: D1Like,
+  at: string,
+): Promise<CoveringCatalogVersion[]> {
+  const instant = normalizeRfc3339(at);
+  if (instant === undefined) {
+    throw new Error(`billing catalog needs an RFC3339 instant, got '${at}'`);
+  }
+  const rows = await db
+    .prepare(
+      `SELECT ${CATALOG_COLUMNS} FROM billing_catalog_versions v
+        WHERE v.effective_from = (
+          SELECT MAX(v2.effective_from) FROM billing_catalog_versions v2
+           WHERE v2.plan_id = v.plan_id AND v2.effective_from <= ?1
+        )
+        ORDER BY v.plan_id ASC`,
+    )
+    .bind(instant)
+    .all<CatalogRow>();
+  return rows.results.map((row) => ({
+    planId: row.plan_id,
+    catalogVersionId: row.id,
+    effectiveFrom: row.effective_from,
+    priceCents: row.price_cents,
+    includedCreditMicros: row.included_credit_micros,
+    creditsUnlimited: row.credits_unlimited !== 0,
+    rpPerCredit: row.rp_per_credit,
+    byokRateBps: row.byok_rate_bps,
+  }));
 }
 
 /**
