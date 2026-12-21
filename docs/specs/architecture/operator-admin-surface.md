@@ -2,7 +2,7 @@
 
 ## Scope
 
-The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, scheduling and platform runtime settings, billing grace and Credits grants, read lists, support grants and audit ledgers.
+The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, scheduling and platform runtime settings, billing grace and Credits grants, read lists, support grants and audit ledgers — and the signed SaaS Ops commercial control plane (§ 3.10) that reads quota and catalogue state and publishes quota versions without a browser session.
 
 ## Current state
 ### 1. Identity and authorization
@@ -42,6 +42,14 @@ A handler fault answers `500 { "error": "internal_error", "detail": … }` rathe
 than Hono's bare text: `detail` is the error's redacted `name: message`, because
 this surface is where a deployment gets diagnosed and a provider or GitHub
 message can carry a token verbatim.
+
+`/api/ops/commercial/*` is a second, session-less operator surface (§ 3.10): a
+signed machine boundary mounted on the same Worker
+(`app.route("/", opsCommercialApp)`, `src/worker/index.ts`) before the SPA
+dispatch. It never joins the `/_internal_admin` sub-app, never reads the
+session cookie and never widens `isOperatorReadPath`; its admission is the
+signature over the dedicated `OPS_CONTROL_PLANE_SECRET`, not
+`PLATFORM_OPERATORS`.
 
 ### 3. Surfaces
 
@@ -295,7 +303,7 @@ ceiling row: `monthly_rp = NULL` means unlimited, not missing.
 |-------|----------|
 | `GET /_internal_admin/api/quota-versions` | Returns `judgingVersion`, `nextVersion`, `plans`, `versions` and `uncoveredPlanIds`. Each version includes its derived interval, `past`/`current`/`scheduled` state, pricing factors (including `byokRateBps`), notes and per-plan ceilings. |
 | `POST /_internal_admin/api/quota-versions/preview` | Accepts `{ effectiveFrom, monthlyRp, byokRateBps }`; reads current UTC-month usage and returns `{ count, total, startsOn, byokRateBps }` without writing. This is today's usage against the candidate ceilings, not a prediction of next month's spend. |
-| `POST /_internal_admin/api/quota-versions` | Accepts the candidate plus `base`, `source`, `rpPerCredit`, `byokRateBps`, optional `notes` and the preview's `impact: { count, total, startsOn, byokRateBps }`. Appends the profile, all per-plan ceilings and one audit row in a single batch; returns `201 { version, startsOn }`. |
+| `POST /_internal_admin/api/quota-versions` | Accepts the candidate plus `base`, `source`, `rpPerCredit`, `byokRateBps`, optional `notes` and the preview's `impact: { count, total, startsOn, byokRateBps }`. Appends the profile, all per-plan ceilings and one audit row in a single batch, together with the immutable catalogue rows an immediate publish materializes (below); returns `201 { version, startsOn, materializedPlans }`. |
 
 The GET uses two SELECTs in one batch: ordered profiles joined to their plan
 ceilings, and the plan catalogue. The judging profile, intervals, next ordinal
@@ -310,8 +318,10 @@ with NO binding gets — the profile in force at this instant, not the one
 covering the month's 1st — because a bound workspace may sit on an older version
 and the binding is the point.
 
-Publication requires `effectiveFrom` (a UTC `YYYY-MM-DD` date) after the current
-month's first day, a ceiling for every catalogue plan, positive integer pricing
+Publication requires `effectiveFrom` (a UTC `YYYY-MM-DD` date) on or after the
+current month's first day — a date equal to the month start is accepted and
+applies immediately, an earlier date is 400 because the month in progress keeps
+the version that covered its 1st — a ceiling for every catalogue plan, positive integer pricing
 factors and positive integer or NULL ceilings. The rate divides every amount on
 every face, so the writer applies the bounded WRITE domain
 (`isRpPerCredit`): a rate above it would scale every real spend to `0.00`.
@@ -320,6 +330,51 @@ changed result is 409 and requires a new preview. An already-used effective date
 is also 409. `version` is derived inside the insert as `MAX(version) + 1`, with
 unique constraints on version and effective date. Existing profiles are never
 rewritten.
+
+Both operator surfaces run the same commands. `runQuotaPreview` and
+`runQuotaPublish` (`src/admin/quota-versions.ts`) hold the parsers, the
+month-start guard, the impact recomputation, the duplicate mapping and the
+`createQuotaVersion` store path; the admin handlers and the Ops routes (§ 3.10)
+are thin adapters that differ only in actor and response status. A publish
+must echo the preview its operator decided on: `impact: { count, total,
+startsOn, byokRateBps }` is required, a moved impact or a changed rate is 409,
+and neither error names a surface-specific route.
+
+Publishing also appends the catalogue rows the new quota terms need, in the
+same batch. When the staged `effectiveFrom` is later than the active profile's
+and not later than now, `createQuotaVersion` plans the immutable
+`billing_catalog_versions` rows from the staged input and appends their
+insert/fence statements to the profile, ceiling and audit batch, so
+`quoteBillingCatalog` and `quoteBillingPlan` quote the new terms at once and a
+catalog fence conflict rolls the whole publish back. `materializedPlans` in the
+response lists only the `{ planId, catalogVersionId, effectiveFrom }` rows
+whose insert changed state. Staged terms the catalogue cannot express — a
+monthly RP ceiling that is not a positive whole number of micro-Credits at the
+version's `rpPerCredit` — are a deterministic 400 carrying the calculator's
+message, with no profile, ceiling, audit or catalog write. A future or
+non-active staged version materializes on the scheduled lane instead; the
+billing page states the timestamp policy (billing and Credits § Automatic quota
+materialization).
+
+The console (`QuotaVersionsPage`, `src/spa/admin/QuotaVersionsPage.tsx`) is
+Credits-first. Monthly allowances are entered as whole Credits and converted
+client-side with exactly `monthlyRp = credits × rpPerCredit`; the result must
+pass `isRpCeiling`, so a fractional, zero, unsafe or out-of-domain value is an
+inline error that disables preview and publish. The wire shape is unchanged —
+`monthlyRp` is still what preview and publish carry — and RP appears only as
+the secondary helper text under each input and in a version's details. A blank
+ceiling is an explicit unlimited (`null`) for a plan the judging version covers;
+a plan absent from the judging version is an uncovered error, never unlimited.
+A stored RP ceiling that is not whole Credits at its rate is shown as an
+explicit unrepresentable line and seeds an empty draft carrying the stored
+value, so it is never rounded, replaced or read as unlimited.
+
+An `effectiveFrom` of today or earlier applies immediately to new Free
+workspaces and to new or renewed paid quotes, because the catalogue is
+materialized at publish. A workspace already bound to a quota version for the
+current UTC month keeps that binding and adopts the new version at the next
+UTC month boundary; the form hint and the preview's `startsOn` copy say so in
+both locales.
 
 `byokRateBps` is an additive, versioned pricing factor. It is a whole number of
 basis points in the inclusive range `0..1500` (`isByokRateBps`), where `0` is a
@@ -334,7 +389,9 @@ rate changes what every own-key review costs even when no ceiling moved.
 
 The write's audit action is `quota.profile.create`, with `target_type`
 `quota_profile`, the new profile id as `target_id`, and the candidate pricing,
-ceilings, effective date and notes in `detail_json`. GET and preview append no
+ceilings, effective date and notes in `detail_json`. The actor is the
+signed-in operator here and `ops-console:<actor>` on the Ops surface (§ 3.10),
+and is stored as the profile's `created_by` too. GET and preview append no
 audit rows.
 
 ### 3.8 Billing settings and Credits grants
@@ -444,13 +501,67 @@ removed; `/api/targets/defaults`, `/repos/all?tab=settings` and
 `/api/settings/review-usage` remain. Decision record:
 [platform scheduling runtime](../../../.agents/adr/implemented/architecture/2026-12-17-platform-scheduling-runtime.md).
 
+### 3.10 Signed Ops commercial control plane
+
+`opsCommercialApp` (`src/worker/ops-commercial.ts`) is the SaaS-only signed
+machine surface the Ops Console uses to read commercial state and to preview and
+publish a quota version without a browser session. It is a separate trust
+boundary from the billing Gateway: every request is signed with the dedicated
+Worker secret binding `OPS_CONTROL_PLANE_SECRET` (`src/worker/env.ts`), and
+neither `BILLING_GATEWAY_SECRET` nor `signBillingRequest` is reused. The secret
+is never a `vars` entry. `/api/ops/*` is Worker-first in both Wrangler
+environments and routed in production (`wrangler.jsonc`). Decision record:
+[signed Ops control plane](../../../.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md).
+
+| Route | Contract |
+|-------|----------|
+| `GET /api/ops/commercial/state` | `{ version: 1, judgingVersion, nextVersion, plans, versions, uncoveredPlanIds, catalog, billingCatalogSync, limits }` — the § 3.7 `listQuotaVersions` payload plus `catalog`, the newest covering `billing_catalog_versions` row per plan ordered by `plan_id` (`{ planId, catalogVersionId, effectiveFrom, priceCents, includedCreditMicros, creditsUnlimited, rpPerCredit, byokRateBps }`, a `null` `priceCents` included); `billingCatalogSync`, the Gateway watermark as `{ generatedAt, receivedAt }` or `null`, with no digest; and `limits: { quotaBaseMax, rpCeilingMax, rpPerCreditMax, byokRateMaxBps }`. Read-only and unaudited. |
+| `POST /api/ops/commercial/preview` | The § 3.7 preview body; runs `runQuotaPreview` and answers `200` with its `{ count, total, startsOn, byokRateBps }`, or the command's `{ error }` with its 400. Writes nothing. |
+| `POST /api/ops/commercial/publish` | The § 3.7 publish body including the preview's `impact`; runs `runQuotaPublish` as `ops-console:<actor>` and answers `200 { ok: true, version, startsOn, materializedPlans }`, or the command's `{ error }` with its 400 or 409. |
+
+Request contract:
+
+- Headers: `x-ops-timestamp` (Unix seconds, 1–12 digits), `x-ops-signature`
+  (64 lowercase hex characters, HMAC-SHA256) and `x-ops-actor`, which must
+  match `^[A-Za-z0-9._:@/-]{1,96}$`.
+- Signed bytes are UTF-8 `${timestamp}\n${method}\n${path}\n${actor}\n`
+  followed by the exact raw body bytes: `method` uppercased, `path` the URL
+  pathname, an empty body for `GET`. The separators are newlines because the
+  actor grammar permits `.`, so a dot-joined string would be ambiguous.
+- The timestamp must be within 300 seconds of the Worker clock on either side;
+  the digest is compared in constant time (`timingSafeEqual`).
+- `authorize` runs one order: mode, configuration, query, body, signature,
+  actor. A non-empty query string is refused rather than ignored; a declared or
+  streamed body over 65,536 bytes is refused before the signature is read; the
+  actor grammar is checked only on a signature-valid request; and no store work
+  runs before admission.
+- Every answer carries `cache-control: no-store`, including an unknown Ops
+  path.
+
+| Condition | Answer |
+|-----------|--------|
+| self-hosted or any other non-SaaS mode | 404, empty body, before any secret or DB read |
+| missing `OPS_CONTROL_PLANE_SECRET` or DB | 503 `ops_control_plane_unconfigured` |
+| non-empty query string | 400 `ops_query_refused` |
+| body over 65,536 bytes | 413 `payload_too_large` |
+| missing, malformed, stale or mismatched signature | 401 `invalid_signature` |
+| signature-valid actor outside the grammar | 400 `invalid_actor` |
+| invalid body, earlier month date or missing impact | the command's 400 `{ error }` |
+| moved impact, changed rate or duplicate effective date | the command's 409 `{ error }` |
+| store fault on state, preview or publish | 503 `ops_control_plane_unavailable`; no driver detail |
+
+The state read exposes no workspace row, tenant identifier or secret, and the
+sync watermark exposes no digest. The billing page states what a publish
+materializes (billing and Credits § Automatic quota materialization).
+
 ### 4. Platform audit
 
 Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COLLATE NOCASE, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL)` with an index on `(created_at)`.
 
 Written for: flag toggles, workspace plan changes
 (`workspace.plan.set`, §3.8), quota publication
-(`quota.profile.create`, §3.7), Credits grants
+(`quota.profile.create`, §3.7 — from the admin console under the signed-in
+operator, from the Ops surface under `ops-console:<actor>`, §3.10), Credits grants
 (`workspace.credit.grant`, §3.8), the billing grace and low-balance threshold
 settings (`runtime.billing_past_due_grace.set` and
 `runtime.billing_low_balance_warn_percent.set`, §3.8), the scheduling runtime writes
@@ -536,6 +647,11 @@ string — the mode is a separate conjunct.
   no refusal face echoes the key, the body or the status code.
 - A billing grace change never rewrites an already pinned `grace_until`.
 - A comp grant creates a `comp` lot and can never create a `top_up` lot.
+- Every Ops commercial answer is `cache-control: no-store`; its signature is
+  verified over the exact raw body bytes before the actor is validated or any
+  store work runs, and a query string is refused, never ignored.
+- The Ops surface shares the admin quota commands: one parser, one month-start
+  guard and one publish path, audited as `ops-console:<actor>`.
 
 ## Where it lives
 
@@ -553,7 +669,12 @@ string — the mode is a separate conjunct.
   `review.multi_push.strategy`, `review.multi_push.rapid_push_debounce_ms`), their
   parsers/readers/writers and the key-domain registry.
 - `src/dashboard/apps-store.ts`: the bot-scope transition and its audit row.
-- `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write.
+- `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write; `createQuotaVersion` with its atomic immediate materialization, and the shared `runQuotaPreview` / `runQuotaPublish` commands both operator surfaces call.
+- `src/worker/ops-commercial.ts`: `opsCommercialApp` — the signed state, preview and publish routes, their canonical string, bounded-body reader and admission order (§3.10).
+- `src/worker/env.ts`: `OPS_CONTROL_PLANE_SECRET`, the dedicated optional Worker secret binding (§3.10).
+- `wrangler.jsonc`: `/api/ops/*` in both `assets.run_worker_first` lists and the production route.
+- `src/store/billing-catalog.ts`: `planCatalogMaterializationForQuota`, `materializeCatalogForActiveQuota`, `listCoveringCatalogVersions`, `readBillingCatalogSync` and the `quotaTermsForCeiling` calculator behind §3.7 publication.
+- `src/spa/admin/QuotaVersionsPage.tsx`: the Credits-first quota version form and details (§3.7).
 - `src/admin/index.ts` billing branches: the `billingPastDueGraceHours` and `billingLowBalanceWarnPercent` runtime settings and the `POST /api/workspaces/:id/credit-grants` comp-grant writer.
 - `src/admin/index.ts` runtime branches: the `workspaceConcurrency` and `multiPush` GET/PATCH groups (§3.9).
 - `src/pipeline/concurrency-reader.ts` and `src/pipeline/multi-push-settings-reader.ts`: the admission readers over the platform scheduling keys.
@@ -570,4 +691,4 @@ string — the mode is a separate conjunct.
 
 ## Change obligations
 
-Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together.
+Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together. A change to the Ops canonical string, its headers, skew window, body cap, admission order or error codes updates § 3.10, the signed Ops control plane decision record and `tests/worker/ops-commercial.test.ts` together.
