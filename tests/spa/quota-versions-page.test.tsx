@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window } from "happy-dom";
@@ -189,35 +189,43 @@ describe("console quota versions page", () => {
   });
 
   test("the preview posts the candidate numbers and shows the count and the first judging 1st", async () => {
+    // Pin the clock before 2027-03-18 so the computed 2027-04-01 date stays
+    // valid after that date passes on real clocks.
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-12-21T12:00:00.000Z"));
     const surface = await mount((request) =>
       request.url.endsWith("/quota-versions/preview") ? json(IMPACT) : json(DATA),
     );
-    // A mid-month effective-from judges from the next month's 1st. The literal
-    // is the rule's result, not a call to the helper the page renders with.
-    await surface.type("#quota-effective-from", "2027-03-18");
-    await surface.click(previewButton(surface));
+    try {
+      // A mid-month effective-from judges from the next month's 1st. The literal
+      // is the rule's result, not a call to the helper the page renders with.
+      await surface.type("#quota-effective-from", "2027-03-18");
+      await surface.click(previewButton(surface));
 
-    const preview = surface.sent.find((request) => request.url.endsWith("/quota-versions/preview"));
-    expect(preview?.body).toMatchObject({
-      effectiveFrom: "2027-03-18",
-      base: { quick: 1, default: 2, deep: 6 },
-      rpPerCredit: 20,
-      byokRateBps: 500,
-      monthlyRp: { free: 2000, pro: 20000, unlimited: null },
-    });
-    expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.previewCount", { count: 2, total: 12 }),
-    );
-    // The server echo still carries its startsOn, but the displayed adoption
-    // date is derived from effectiveFrom, not the echo.
-    expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.previewStartsOn", { date: "2027-04-01" }),
-    );
-    expect(surface.text()).toContain(
-      t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2027-04-01" }),
-    );
-    expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
-    await surface.close();
+      const preview = surface.sent.find((request) => request.url.endsWith("/quota-versions/preview"));
+      expect(preview?.body).toMatchObject({
+        effectiveFrom: "2027-03-18",
+        base: { quick: 1, default: 2, deep: 6 },
+        rpPerCredit: 20,
+        byokRateBps: 500,
+        monthlyRp: { free: 2000, pro: 20000, unlimited: null },
+      });
+      expect(surface.text()).toContain(
+        t("en", "admin.quotaVersions.previewCount", { count: 2, total: 12 }),
+      );
+      // The server echo still carries its startsOn, but the displayed adoption
+      // date is derived from effectiveFrom, not the echo.
+      expect(surface.text()).toContain(
+        t("en", "admin.quotaVersions.previewStartsOn", { date: "2027-04-01" }),
+      );
+      expect(surface.text()).toContain(
+        t("en", "admin.quotaVersions.effectiveFromJudges", { date: "2027-04-01" }),
+      );
+      expect(publishButton(surface)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      jest.useRealTimers();
+      await surface.close();
+    }
   });
 
   test("a month-start effective date shows already-bound workspaces next month's 1st", async () => {
@@ -236,6 +244,10 @@ describe("console quota versions page", () => {
       }
       return json(DATA);
     });
+    expect(inputValue(surface, "#quota-effective-from")).toBe(new Date().toISOString().slice(0, 10));
+    expect(surface.container.querySelector("#quota-effective-from")?.getAttribute("min")).toBe(
+      currentMonthStart,
+    );
     await surface.type("#quota-effective-from", currentMonthStart);
     expect(surface.text()).toContain(
       t("en", "admin.quotaVersions.effectiveFromJudges", { date: nextMonthStart }),

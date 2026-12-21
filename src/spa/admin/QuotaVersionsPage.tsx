@@ -1,7 +1,7 @@
 import { useState, type SubmitEvent } from "react";
 import { ChevronRight } from "lucide-react";
 import { Button, CardContent, CardHeader, cn, Input } from "@design-system";
-import { quotaStartsOn } from "../../store/quota-store";
+import { quotaMonth, quotaStartsOn } from "../../store/quota-store";
 import { isByokRateBps, isRpCeiling, isRpPerCredit } from "../../contracts/rp-limits";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -28,6 +28,7 @@ const STATE_COPY = {
 } as const satisfies Record<QuotaVersionRow["state"], DictionaryKey>;
 
 const todayDate = (): string => new Date().toISOString().slice(0, 10);
+const monthStartDate = (): string => quotaMonth(new Date()).startIso.slice(0, 10);
 
 /**
  * When workspaces already bound to a version adopt the candidate: a version
@@ -508,7 +509,7 @@ function CreateQuotaVersionForm({
                 type="date"
                 className="w-44"
                 required
-                min={todayDate()}
+                min={monthStartDate()}
                 value={drafts.effectiveFrom}
                 onChange={(event) => patch({ effectiveFrom: event.target.value })}
               />
