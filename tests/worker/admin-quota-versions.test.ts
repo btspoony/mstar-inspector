@@ -809,6 +809,28 @@ describe("quota publish catalog materialization", () => {
     expect(quotaWriteState(db)).toEqual(before);
   });
 
+  test("unrepresentable future terms are a deterministic 400 with no writes", async () => {
+    const db = fixture();
+    seedPricedCatalog(db);
+    const before = quotaWriteState(db);
+    const body = {
+      ...candidate(),
+      rpPerCredit: RP_PER_CREDIT_MAX,
+      monthlyRp: { free: 1, pro: 20000, unlimited: null },
+    };
+    const impact = (await (await adminFetch(db, "POST", "/api/quota-versions/preview", body)).json()) as {
+      count: number;
+      total: number;
+      startsOn: string;
+      byokRateBps: number;
+    };
+
+    const res = await adminFetch(db, "POST", "/api/quota-versions", { ...body, impact });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining("cannot express plan 'free'") });
+    expect(quotaWriteState(db)).toEqual(before);
+  });
+
   test("a catalog fence conflict rolls back profile, ceilings and audit together", async () => {
     const db = fixture();
     seedPricedCatalog(db);

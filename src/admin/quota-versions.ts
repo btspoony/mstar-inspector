@@ -16,6 +16,7 @@ import { readMonthlyRpByWorkspace } from "../store/usage-store";
 import {
   planCatalogMaterializationForQuota,
   QuotaTermsUnrepresentableError,
+  quotaTermsForCeiling,
   type CatalogMaterializationPlan,
   type MaterializedCatalogPlan,
 } from "../store/billing-catalog";
@@ -504,7 +505,18 @@ export async function runQuotaPublish(
       error: `the impact moved since it was previewed (it is ${fresh.count} of ${fresh.total} now); preview these numbers again before publishing`,
     };
   }
-  const outcome = await createQuotaVersion(db, { ...candidate.value, ...numbers.value }, now.toISOString(), actorLogin);
+  const input = { ...candidate.value, ...numbers.value };
+  try {
+    for (const [planId, monthlyRp] of Object.entries(input.monthlyRp)) {
+      quotaTermsForCeiling(planId, monthlyRp, input);
+    }
+  } catch (err) {
+    if (err instanceof QuotaTermsUnrepresentableError) {
+      return { ok: false, status: 400, error: err.message };
+    }
+    throw err;
+  }
+  const outcome = await createQuotaVersion(db, input, now.toISOString(), actorLogin);
   if (outcome.kind === "effective_from_taken") {
     return {
       ok: false,
