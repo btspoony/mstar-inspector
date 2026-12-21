@@ -8,7 +8,7 @@ import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const SECRET = ["ops", "control", "plane", "secret", "32-bytes"].join("-");
 const ACTOR = "ops.console@example";
-const EXPECTED_OPS_ACTOR_PREFIX = ["ops", "console"].join("-");
+const EXPECTED_OPS_ACTOR_PREFIX = "ops-console";
 const STATE_PATH = "/api/ops/commercial/state";
 const PREVIEW_PATH = "/api/ops/commercial/preview";
 const PUBLISH_PATH = "/api/ops/commercial/publish";

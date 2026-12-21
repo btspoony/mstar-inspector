@@ -44,10 +44,19 @@ export const BOUNDARY_RULES: ReadonlyArray<{ name: string; pattern: RegExp }> = 
   },
 ];
 
-/** Exact public phrases that mention a console style adjective, not a system. */
+/**
+ * Exact per-file phrase exceptions. The ops-console entries are the signed
+ * control-plane audit wire contract and its tests/docs, not a generic allowance.
+ */
 const ALLOWED_PHRASES: Readonly<Record<string, readonly string[]>> = {
   ".agents/knowledge/best-practices/spa-hand-rolled-svg-charts.md": ["ops-console aesthetic"],
   "DESIGN.md": ["ops-console design system"],
+  "src/worker/ops-commercial.ts": ["ops-console"],
+  "tests/worker/ops-commercial.test.ts": ["ops-console"],
+  "docs/specs/architecture/billing-and-credits.md": ["ops-console"],
+  "docs/specs/architecture/operator-admin-surface.md": ["ops-console"],
+  ".agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md": ["ops-console"],
+  ".changes/unreleased/commercial-catalog-control-plane.md": ["ops-console"],
 };
 
 /** The guard and its negative test necessarily name every banned pattern. */

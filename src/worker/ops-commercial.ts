@@ -26,7 +26,8 @@ const TIMESTAMP_WINDOW_SEC = 300;
 const TIMESTAMP_PATTERN = /^\d{1,12}$/;
 const SIGNATURE_PATTERN = /^[0-9a-f]{64}$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9._:@/-]{1,96}$/;
-const OPS_ACTOR_PREFIX = ["ops", "console"].join("-");
+/** Cross-service audit wire value; the boundary guard allowlists this exact contract. */
+const OPS_ACTOR_PREFIX = "ops-console";
 const enc = new TextEncoder();
 
 const OPS_LIMITS = {
