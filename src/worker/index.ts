@@ -6,6 +6,7 @@ import { reconcileReviewLifecycle } from "./lifecycle-reconcile";
 import { reconcileReviewChecks } from "./check-reconcile";
 import { reconcileReviewRoute } from "../pipeline/route-reconcile";
 import { applyDueBillingEvents, BILLING_DUE_ROW_CAP } from "../store/billing-events";
+import { materializeCatalogForActiveQuota } from "../store/billing-catalog";
 import { redactSecrets } from "../pipeline/redact";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import { IDEMPOTENCY_SECONDS } from "../contracts/idem";
@@ -1310,11 +1311,25 @@ export default {
         return;
       }
     }
+    const db = env.DB;
+    if (db !== undefined && (env as Env).DEPLOYMENT_MODE === "saas") {
+      try {
+        await materializeCatalogForActiveQuota(db, new Date());
+      } catch {
+        // A materialization fault can carry SQL text or tenant identifiers in
+        // its driver message; log only a closed reason code. Never throw out of
+        // lane: the Check lane and every sibling cron lane must still run.
+        writeWorkerLog(
+          "warn",
+          { event: "ops_catalog_crossing_failed", detail: "catalog crossing failed" },
+          "catalog crossing failed",
+        );
+      }
+    }
     if (controller.cron === CHECK_RECOVERY_CRON) {
       await runCheckReconcileStage(env, waitUntil);
       return;
     }
-    const db = env.DB;
     if (db === undefined) {
       defaultSweepLog.warn(
         { event: "ops_sweep_db_unbound", detail: "DB binding missing — sweep skipped" },
