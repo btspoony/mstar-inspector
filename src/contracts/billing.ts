@@ -230,43 +230,11 @@ export type CreditLot = {
   createdAt: string;
 };
 
-/** One append-only ledger entry. `amountMicros` is signed; 0 is a zero-rate spend. */
-export type CreditEntry = {
-  id: string;
-  workspaceId: string;
-  /** Null only on a zero-amount consumption: nothing was allocated. */
-  lotId: string | null;
-  kind: BillingEntryKind;
-  amountMicros: number;
-  /** Set together on a consumption, referencing the RP usage fact. */
-  reviewId: string | null;
-  seq: number | null;
-  executionToken: string | null;
-  catalogVersionId: string | null;
-  createdAt: string;
-};
-
-/** The single pre-start reservation of one review execution. */
-export type CreditHold = {
-  /** Also the durable attempt identity: one hold per execution, replay-safe. */
-  executionToken: string;
-  workspaceId: string;
-  /** Zero for a zero-rate BYOK preflight; never negative. */
-  amountMicros: number;
-  status: BillingHoldStatus;
-  catalogVersionId: string;
-  reviewId: string | null;
-  createdAt: string;
-  expiresAt: string;
-  resolvedAt: string | null;
-};
-
 export const BILLING_COMMAND_KINDS = Object.freeze([
   "subscription.checkout",
   "subscription.portal",
   "subscription.cancel",
 ] as const);
-export type BillingGatewayCommandKind = (typeof BILLING_COMMAND_KINDS)[number];
 
 export type BillingGatewayCommandPayload =
   | { kind: "subscription.checkout"; planId: string; catalogVersionId: string }
@@ -274,18 +242,6 @@ export type BillingGatewayCommandPayload =
   | { kind: "subscription.cancel"; atPeriodEnd: true };
 
 export type BillingGatewayCommandStatus = "pending" | "sent" | "failed";
-
-/** A command persisted before it is sent; a retry reuses `commandId`. */
-export type BillingGatewayCommand = {
-  commandId: string;
-  workspaceId: string;
-  payload: BillingGatewayCommandPayload;
-  status: BillingGatewayCommandStatus;
-  /** Canonical JSON response body once the gateway answered, else NULL. */
-  response: string | null;
-  createdAt: string;
-  updatedAt: string;
-};
 
 /** A rebuildable read model for display and reconstruction, never enforcement. */
 export type WorkspaceBillingProjection = {
