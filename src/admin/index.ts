@@ -168,16 +168,7 @@ import { adminPaginationOf, parseAdminListQuery } from "./list-page";
 import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage-store";
 import { WORKSPACE_SLUG_PATTERN, listWorkspaces, readOfficialWorkspace, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
 import { applyOperatorCreditGrant } from "../store/billing-events";
-import {
-  createQuotaVersion,
-  listPlans,
-  listQuotaVersions,
-  parseQuotaCandidate,
-  parseQuotaImpact,
-  parseQuotaNumbers,
-  previewQuotaImpact,
-} from "./quota-versions";
-import { quotaMonth } from "../store/quota-store";
+import { listQuotaVersions, runQuotaPreview, runQuotaPublish } from "./quota-versions";
 import {
   appendD1BookmarkCookie,
   readD1Bookmark,
@@ -1464,13 +1455,8 @@ async function previewQuotaVersion(c: AdminContext): Promise<Response> {
     parsed = await c.req.json();
   } catch {
   }
-  const plans = await listPlans(db);
-  const candidate = parseQuotaCandidate(
-    parsed,
-    plans.map((plan) => plan.id),
-  );
-  if (!candidate.ok) return c.json({ error: candidate.error }, 400);
-  return c.json(await previewQuotaImpact(db, candidate.value, new Date()));
+  const outcome = await runQuotaPreview(db, parsed, new Date());
+  return outcome.ok ? c.json(outcome.value) : c.json({ error: outcome.error }, outcome.status);
 }
 
 async function publishQuotaVersion(c: AdminContext): Promise<Response> {
@@ -1483,56 +1469,9 @@ async function publishQuotaVersion(c: AdminContext): Promise<Response> {
     parsed = await c.req.json();
   } catch {
   }
-  const plans = await listPlans(db);
-  const candidate = parseQuotaCandidate(
-    parsed,
-    plans.map((plan) => plan.id),
-  );
-  if (!candidate.ok) return c.json({ error: candidate.error }, 400);
-  const numbers = parseQuotaNumbers(parsed);
-  if (!numbers.ok) return c.json({ error: numbers.error }, 400);
-  const now = new Date();
-  const month = quotaMonth(now);
-  if (candidate.value.effectiveFrom <= month.startIso) {
-    return c.json(
-      {
-        error: `effectiveFrom must be after ${month.startIso.slice(0, 10)}: the month in progress keeps the version that covered its 1st`,
-      },
-      400,
-    );
-  }
-  const impact = parseQuotaImpact(parsed);
-  if (impact === null) {
-    return c.json(
-      {
-        error:
-          "body must carry the impact you previewed: POST /api/quota-versions/preview first, then publish with its { count, total, startsOn, byokRateBps }",
-      },
-      400,
-    );
-  }
-  const fresh = await previewQuotaImpact(db, candidate.value, now);
-  if (fresh.byokRateBps !== impact.byokRateBps) {
-    return c.json(
-      {
-        error: `byokRateBps changed since it was previewed (it is ${fresh.byokRateBps} now); preview these numbers again before publishing`,
-      },
-      409,
-    );
-  }
-  if (fresh.count !== impact.count || fresh.total !== impact.total || fresh.startsOn !== impact.startsOn) {
-    return c.json(
-      {
-        error: `the impact moved since it was previewed (it is ${fresh.count} of ${fresh.total} now); preview these numbers again before publishing`,
-      },
-      409,
-    );
-  }
-  const outcome = await createQuotaVersion(db, { ...candidate.value, ...numbers.value }, now.toISOString(), login);
-  if (outcome.kind === "effective_from_taken") {
-    return c.json({ error: `another quota version already starts at ${candidate.value.effectiveFrom}` }, 409);
-  }
-  return c.json({ version: outcome.version, startsOn: fresh.startsOn }, 201);
+  const outcome = await runQuotaPublish(db, parsed, new Date(), login);
+  if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status);
+  return c.json(outcome.value, 201);
 }
 
 /** `GET /api/workspaces/:id/billing` — read-only billing troubleshooting view. */
