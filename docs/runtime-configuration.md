@@ -283,7 +283,7 @@ inventory; per-key notes in `.env.example`):
 
 | Worker name | Purpose | Required |
 |---|---|---|
-| `DASHBOARD_ENCRYPTION_KEY` | AES-256-GCM master key for the App credentials stored in D1 | yes, for the dashboard/consumer credential paths |
+| `DASHBOARD_ENCRYPTION_KEY` | AES-256-GCM master key for the App credentials and the Ops control-plane key pool (`ops_control_plane_keys`) stored in D1 | yes, for the dashboard/consumer credential paths and the signed Ops surface |
 | `DASHBOARD_SESSION_SECRET` | dashboard session/state cookie HMAC key | yes, for sign-in |
 | `GITHUB_OAUTH_CLIENT_SECRET` | user OAuth login App secret | yes, for sign-in |
 | `ALERT_WEBHOOK_URL` | ops sweep alert webhook; unset = log-only alerting | no (deleted from the Worker when unset) |

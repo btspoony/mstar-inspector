@@ -1262,7 +1262,7 @@ bulk` writes, and what `src/worker/env.ts` reads) stay unchanged:
 | `OAUTH_CLIENT_ID` | `GITHUB_OAUTH_CLIENT_ID` | **variable** (not sensitive) | dashboard | user OAuth login (distinct from the review App) |
 | `OAUTH_CLIENT_SECRET` | `GITHUB_OAUTH_CLIENT_SECRET` | secret | dashboard | user OAuth login App secret |
 | `DASHBOARD_SESSION_SECRET` | `DASHBOARD_SESSION_SECRET` | secret | dashboard | session-cookie HMAC key |
-| `DASHBOARD_ENCRYPTION_KEY` | `DASHBOARD_ENCRYPTION_KEY` | secret | multi-App | AES-256-GCM master key for D1-stored App credentials |
+| `DASHBOARD_ENCRYPTION_KEY` | `DASHBOARD_ENCRYPTION_KEY` | secret | multi-App | AES-256-GCM master key for the D1-stored App credentials and the Ops control-plane key pool |
 | `ALERT_WEBHOOK_URL` | `ALERT_WEBHOOK_URL` | secret | no — **NEW** | ops sweep alert webhook; unset = log-only alerting (§ Ops config) |
 
 The Deploy workflow maps `vars.OAUTH_CLIENT_ID` →
@@ -2139,6 +2139,22 @@ first use). Encryption-dependent dashboard routes (manifest commit, App
 settings) fail **closed with 5xx** when it is missing or malformed — the
 hold is kept and nothing is stored, so fixing the env makes the retry
 succeed.
+
+The same secret is also the root key of the Ops control-plane key pool: every
+operator-minted Ops signing key is stored in `ops_control_plane_keys`
+(migration `0173`) as a `secretbox` envelope under `DASHBOARD_ENCRYPTION_KEY`,
+bound to its row by an AAD, and the signed `/api/ops/commercial/*` surface
+decrypts that pool on every request
+(`docs/specs/architecture/operator-admin-surface.md` § 3.10 and § 3.11). No
+second secret is added. Two operational consequences follow. The Ops key mint
+at `/_internal_admin/ops-keys` fails closed with
+`503 ops_control_plane_unconfigured` while this key is missing or malformed.
+And because `secretbox` has no re-wrap, replacing the key leaves every stored
+Ops credential undecryptable — `503 ops_control_plane_unavailable` — until the
+operator revokes the pre-change rows and mints replacements: revoke before
+mint whenever the five-key active pool is full, in the order the
+[signed Ops control plane](../.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md)
+record states.
 
 The deploy **refuses a malformed key before it deploys anything**. Both deploy
 workflows run `bun scripts/assert-encryption-key.ts` as a pre-deploy gate, in

@@ -537,15 +537,21 @@ Request contract:
 - `authorize` runs one order: mode, key resolution, query, body, signature,
   actor. Key resolution is
   `loadActiveOpsControlPlaneSecrets(db, DASHBOARD_ENCRYPTION_KEY)`
-  (`src/store/ops-control-plane-keys.ts`): at most `MAX_ACTIVE_OPS_KEYS` (5)
-  rows with `revoked_at IS NULL`, each decrypted under the AAD
-  `ops_control_plane_keys.secret_enc:<id>`, and the digest is accepted when any
-  one of them matches (`signatureMatchesAny`), so two active keys both
+  (`src/store/ops-control-plane-keys.ts`): one prepared
+  `SELECT id, secret_enc ... WHERE revoked_at IS NULL ORDER BY created_at DESC
+  LIMIT ?` bound to `MAX_ACTIVE_OPS_KEYS` (5) — the bounded key read, at most
+  five rows, each decrypted under the AAD
+  `ops_control_plane_keys.secret_enc:<id>` — and the digest is accepted when
+  any one of them matches (`signatureMatchesAny`), so two active keys both
   authenticate during a rotation and a revoked key stops authenticating on the
-  next request. A non-empty query string is refused rather than ignored; a
+  next request. That key read is the only store work before admission, and it
+  runs ahead of the query, body and signature checks, so an unbound `DB` or an
+  unreadable or undecryptable pool answers its 503 before an unsigned request
+  is parsed. A non-empty query string is refused rather than ignored; a
   declared or streamed body over 65,536 bytes is refused before the signature
   is read; the actor grammar is checked only on a signature-valid request; and
-  no store work runs before admission.
+  the route's own store reads and writes — state, preview, publish — start
+  only after admission.
 - Every answer carries `cache-control: no-store`, including an unknown Ops
   path.
 - `ops-console:<actor>` is the exact cross-service audit wire contract: the
@@ -594,11 +600,22 @@ revoke. Table `ops_control_plane_keys (id TEXT PRIMARY KEY, label TEXT NOT NULL,
 | `DELETE /_internal_admin/api/ops-keys/:id` | Answers `200 { ok: true, id, revokedAt }`; an id that is not a UUID is `400 { error }` (`isOpsKeyId`), an unknown or already-revoked id is `404 ops_key_not_found`, and neither writes. Each success appends `ops_control_plane_key.revoke`. |
 
 All three sit in the local `ADMIN_ROUTES` table of `src/admin/index.ts` behind
-the operator gate (`operatorLogin`), `sameOriginGuard` and the D1 primary
-session (`adminMutationDb` for both writes); every answer carries
-`cache-control: private, no-store`. Validation lives in
-`src/admin/ops-control-plane-keys.ts`. Self-hosted registers none of them, as
-for every admin route.
+the operator gate (`operatorLogin`, `src/admin/gate.ts`): the admin session
+cookie is checked per handler, and a missing session or a non-operator gets
+the same 404 as every admin route. `sameOriginGuard`
+(`src/dashboard/request-origin.ts`) is a mutation guard — it rejects only
+`POST`, `PUT`, `PATCH` and `DELETE` whose `Sec-Fetch-Site` is cross-site or
+whose `Origin` is not the request origin (`403 { error: "cross_origin_request"
+}`), so here it covers the `POST` mint and the `DELETE` revoke, and the D1
+primary session (`adminMutationDb`) is opened for those same two methods. The
+`GET` list passes through it untouched — `sameOriginMutation` answers `pass`
+for every non-mutating method — so the guard is not what protects it: the
+list is a read behind the operator cookie, answers metadata only
+(`OpsControlPlaneKeyMetadata`) and is not a cross-site mutation surface, the
+`SameSite=Lax` session cookie remaining its cross-site guard as for every
+admin read. Every answer carries `cache-control: private, no-store`.
+Validation lives in `src/admin/ops-control-plane-keys.ts`. Self-hosted
+registers none of them, as for every admin route.
 
 The console page is `OpsKeysPage` (`src/spa/admin/OpsKeysPage.tsx`), page id
 `ops-keys` in `ADMIN_PAGES` (`src/spa/admin/pages.ts`, nav label
@@ -618,8 +635,12 @@ helper, and renders, under the `admin.opsKeys.*` dictionary in EN and ZH:
   Active/Revoked status with the revocation time — which never receives the
   secret or the ciphertext;
 - a revoke confirmation `alertdialog` (`revokeConfirmTitle`,
-  `revokeConfirmDescription`) whose confirm action is disabled while the revoke
-  is in flight and whose initial focus is Cancel.
+  `revokeConfirmDescription`) whose initial focus is Cancel. Confirm closes
+  the dialog and sends the `DELETE`; while that request is pending the target
+  row's Revoke action is disabled (`revokingId === row.id`) and no other
+  row's is. The dialog is already closed by then, so it shows no in-flight
+  state; the row stays Active until the server's `revokedAt` lands, then
+  shows Revoked with that time.
 
 A refused write renders `admin.opsKeys.createFailed` or
 `admin.opsKeys.revokeFailed` with the server's `{ error }` as
@@ -725,7 +746,8 @@ string — the mode is a separate conjunct.
 - A comp grant creates a `comp` lot and can never create a `top_up` lot.
 - Every Ops commercial answer is `cache-control: no-store`; its signature is
   verified over the exact raw body bytes before the actor is validated or any
-  store work runs, and a query string is refused, never ignored.
+  store work other than the bounded active-key read runs, and a query string
+  is refused, never ignored.
 - The Ops surface shares the admin quota commands: one parser, one month-start
   guard and one publish path, audited as `ops-console:<actor>`.
 - An Ops credential exists in plaintext only in the `201` answer that minted
