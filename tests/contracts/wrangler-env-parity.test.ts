@@ -398,9 +398,6 @@ describe("wrangler env.production parity (PR #63 should-fix)", () => {
     ] as const) {
       const vars = asObject(block.vars);
       expect(Object.keys(vars).sort(), `wrangler.jsonc: ${label} vars keys`).toEqual(expectedKeys);
-      expect(vars, `wrangler.jsonc: ${label} must not declare the Ops control-plane secret`).not.toHaveProperty(
-        "OPS_CONTROL_PLANE_SECRET",
-      );
       expect(vars, `wrangler.jsonc: ${label} must not declare the billing gateway secret`).not.toHaveProperty(
         "BILLING_GATEWAY_SECRET",
       );

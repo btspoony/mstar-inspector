@@ -1,10 +1,10 @@
 /**
  * The SaaS-only signed Ops commercial control plane.
  *
- * This is a separate trust boundary from the billing Gateway: its dedicated
- * secret signs the method, pathname, actor and exact body bytes of every
- * state, preview and publish request. Self-hosted deployments refuse before
- * reading either the secret or the database.
+ * This is a separate trust boundary from the billing Gateway: every active
+ * D1-stored key signs the method, pathname, actor and exact body bytes of
+ * each state, preview and publish request. Self-hosted deployments refuse
+ * before reading the database or any key.
  */
 import { Hono, type Context } from "hono";
 import type { D1Database } from "@cloudflare/workers-types";
@@ -17,6 +17,7 @@ import { BYOK_RATE_MAX_BPS } from "../contracts/billing";
 import { QUOTA_BASE_MAX, RP_CEILING_MAX, RP_PER_CREDIT_MAX } from "../contracts/rp-limits";
 import { timingSafeEqual } from "../dashboard/session";
 import { listCoveringCatalogVersions, readBillingCatalogSync } from "../store/billing-catalog";
+import { loadActiveOpsControlPlaneSecrets } from "../store/ops-control-plane-keys";
 import type { Env } from "./env";
 
 const NO_STORE = { "cache-control": "no-store" };
@@ -117,14 +118,29 @@ async function readBodyWithinLimit(request: Request): Promise<Uint8Array<ArrayBu
   return bytes;
 }
 
+async function signatureMatchesAny(
+  secrets: string[],
+  input: Omit<Parameters<typeof signatureMatches>[0], "secret">,
+): Promise<boolean> {
+  let matched = false;
+  for (const secret of secrets) {
+    if (await signatureMatches({ ...input, secret })) matched = true;
+  }
+  return matched;
+}
+
 async function authorize(c: Context<{ Bindings: Env }>, readBody: boolean): Promise<OpsAuthorization> {
-  const secret = c.env.OPS_CONTROL_PLANE_SECRET;
   const db = c.env.DB;
-  if (!secret || !db) {
+  if (!db) {
     return {
       ok: false,
       response: c.json({ error: "ops_control_plane_unconfigured" }, 503, NO_STORE),
     };
+  }
+  const keys = await loadActiveOpsControlPlaneSecrets(db, c.env.DASHBOARD_ENCRYPTION_KEY);
+  if (keys.kind !== "ok") {
+    const error = keys.kind === "unconfigured" ? "ops_control_plane_unconfigured" : "ops_control_plane_unavailable";
+    return { ok: false, response: c.json({ error }, 503, NO_STORE) };
   }
 
   const url = new URL(c.req.url);
@@ -146,8 +162,7 @@ async function authorize(c: Context<{ Bindings: Env }>, readBody: boolean): Prom
   }
 
   const actor = c.req.header("x-ops-actor") ?? "";
-  const validSignature = await signatureMatches({
-    secret,
+  const validSignature = await signatureMatchesAny(keys.secrets, {
     timestamp: c.req.header("x-ops-timestamp"),
     signature: c.req.header("x-ops-signature"),
     method: c.req.method,

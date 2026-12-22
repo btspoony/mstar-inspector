@@ -19,6 +19,7 @@ export const enAdmin = {
       quotaVersions: "Quota versions",
       users: "Users",
       supportGrants: "Support access",
+      opsKeys: "Ops credentials",
       dataUpgrades: "Data upgrades",
     },
     refusalDetail: "Server: {detail}",
@@ -640,6 +641,37 @@ export const enAdmin = {
       revokeAction: "Revoke",
       emptyTitle: "No open support windows",
       emptyDescription: "No operator holds cross-workspace access right now.",
+    },
+    opsKeys: {
+      description:
+        "Ops control plane signing credentials stored encrypted in D1. The secret is shown once when generated; at most five keys are active.",
+      loadFailed: "Could not load the Ops credentials.",
+      createFailed:
+        "Could not generate the Ops credential. Check the list below and revoke any new key for which no secret was received.",
+      revokeFailed: "Could not revoke the Ops credential.",
+      newKeyTitle: "Generate a credential",
+      labelLabel: "Label",
+      labelPlaceholder: "staging-primary",
+      generateAction: "Generate key",
+      secretWarning:
+        "Copy this secret now. It is shown once and cannot be retrieved again after you dismiss it or reload the page. Generate is unavailable until you click Dismiss.",
+      copyAction: "Copy",
+      copiedAction: "Copied",
+      copyFailed: "Copy failed. Select the secret and copy it manually.",
+      dismissAction: "Dismiss",
+      labelColumn: "Label",
+      createdByColumn: "Created by",
+      statusColumn: "Status",
+      statusActive: "Active",
+      statusRevoked: "Revoked",
+      revokeAction: "Revoke",
+      revokeConfirmTitle: "Revoke {label}?",
+      revokeConfirmDescription:
+        "The Ops control plane stops authenticating with this credential immediately. Revocation cannot be undone.",
+      cancelAction: "Cancel",
+      confirmRevokeAction: "Revoke key",
+      emptyTitle: "No Ops credentials",
+      emptyDescription: "Generate the first credential to authenticate the Ops control plane.",
     },
     dataUpgrades: {
       description:

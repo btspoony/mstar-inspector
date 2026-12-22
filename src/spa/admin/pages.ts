@@ -12,6 +12,7 @@ export const ADMIN_PAGES = [
   { id: "quota-versions", labelKey: "admin.nav.quotaVersions" },
   { id: "users", labelKey: "admin.nav.users" },
   { id: "support-grants", labelKey: "admin.nav.supportGrants" },
+  { id: "ops-keys", labelKey: "admin.nav.opsKeys" },
   { id: "data-upgrades", labelKey: "admin.nav.dataUpgrades" },
 ] as const satisfies readonly { id: string; labelKey: AdminLabelKey }[];
 

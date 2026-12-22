@@ -16,6 +16,7 @@ export function DataTable<T>({
   rowProps,
   details,
   expandedKey,
+  scrollable,
 }: {
   columns: readonly DataTableColumn<T>[];
   rows: readonly T[];
@@ -24,11 +25,17 @@ export function DataTable<T>({
   rowProps?: (row: T) => ComponentProps<"tr">;
   details?: (row: T) => ReactNode;
   expandedKey?: string | null;
+  scrollable?: boolean;
 }) {
   if (rows.length === 0 && empty !== undefined) return <>{empty}</>;
 
   return (
-    <div className="overflow-hidden rounded-md border border-(--border-default)">
+    <div
+      className={cn(
+        "rounded-md border border-(--border-default)",
+        scrollable ? "overflow-x-auto" : "overflow-hidden",
+      )}
+    >
       <Table>
         <TableHeader className="bg-(--surface-raised)">
           <TableRow className="h-(--row-h-compact) hover:bg-inherit">

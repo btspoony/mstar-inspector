@@ -47,6 +47,9 @@ const UsersPage = lazy(() =>
 const SupportGrantsPage = lazy(() =>
   import("./SupportGrantsPage").then((module) => ({ default: module.SupportGrantsPage })),
 );
+const OpsKeysPage = lazy(() =>
+  import("./OpsKeysPage").then((module) => ({ default: module.OpsKeysPage })),
+);
 const DataUpgradePage = lazy(() =>
   import("./DataUpgradePage").then((module) => ({ default: module.DataUpgradePage })),
 );
@@ -60,6 +63,7 @@ const SCREENS: Record<AdminPageId, ComponentType<{ locale: Locale }>> = {
   "quota-versions": QuotaVersionsPage,
   users: UsersPage,
   "support-grants": SupportGrantsPage,
+  "ops-keys": OpsKeysPage,
   "data-upgrades": DataUpgradePage,
 };
 

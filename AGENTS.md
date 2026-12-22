@@ -107,7 +107,24 @@ Pick the narrowest level that owns the decision. A value that only the platform'
 
 A source constant is allowed ONLY for an invariant nobody may configure: protocol limits (GitHub body size, signature freshness), platform hard caps, enum values, wire-format sizes. "It is only a default" is not an exemption — a default is the absent-row fallback of a configuration surface, read from that surface at runtime.
 
-Secrets are out of scope here: they keep their existing secret-store path.
+Secrets are not exempt; they have their own surface. A credential an operator may
+mint, rotate or revoke is **runtime-managed**: a D1 row encrypted through
+`createSecretbox` (`src/dashboard/secretbox.ts`) under a row-bound AAD, with an
+operator-admin lifecycle — mint once, list metadata only, revoke — and never a
+Worker secret binding. `ops_control_plane_keys`
+(`migrations/0173_ops_control_plane_keys.sql`, managed at
+`/_internal_admin/ops-keys`) is the pattern to copy: plaintext shown once at
+mint, a bounded active pool, metadata-only list and audit rows, and a revoke that
+stops authentication on the next request. A new secret therefore ships as an
+encrypted table plus its admin route and page in the same change, not as a
+`wrangler` secret.
+
+The one exception is the root key. `DASHBOARD_ENCRYPTION_KEY` stays a deploy-time
+Worker secret because it encrypts every D1-stored credential and cannot live
+inside the table it protects. The signed Ops control plane record
+(`.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md`)
+states why the Ops signing credential moved out of a binding into that envelope
+and why the root key itself does not move.
 
 `wrangler.jsonc` `vars` and `.dev.vars` carry deployment-shape facts only (`DEPLOYMENT_MODE`), never a tuning knob. A new tunable ships with its surface in the same change: the store key, the read path with its documented absent-row default, the admin or settings write route, and the UI control.
 

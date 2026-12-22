@@ -22,8 +22,6 @@ export type Env = {
   BILLING_HANDOFF_URL?: string;
   /** Shared HMAC secret for signed handoff payloads and inbound billing webhooks. */
   BILLING_GATEWAY_SECRET?: string;
-  /** Dedicated HMAC secret for the signed SaaS Ops commercial control plane. */
-  OPS_CONTROL_PLANE_SECRET?: string;
   /**
    * Optional Cloudflare Queue producer for the review-result signal lane.
    * Absent (for example a self-hosted deployment that removed the producer

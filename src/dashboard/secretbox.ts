@@ -72,6 +72,11 @@ export type Secretbox = {
   decryptSecret(envelope: string, aad: string): Promise<string>;
 };
 
+/** Force the lazy master-key import without encrypting; throws SecretboxKeyError if missing or malformed. */
+export async function validateSecretboxKey(rawKey: string | undefined): Promise<void> {
+  await importKey(rawKey);
+}
+
 /**
  * Bind the secretbox to a master key. `rawKey` is the DASHBOARD_ENCRYPTION_KEY
  * env value; it is NOT validated here (lazy — first use), so constructing a

@@ -163,6 +163,13 @@ import { createRepoLookup } from "./installation-repositories";
 import { redactSecrets } from "../pipeline/redact";
 import { requestMaintenanceReplay, type MaintenanceReplayOutcome } from "./maintenance-replay";
 import { createSupportGrant, revokeSupportGrant } from "./support-grants";
+import {
+  createOpsKey as createOpsKeyRecord,
+  isOpsKeyId,
+  listOpsKeys,
+  parseOpsKeyLabel,
+  revokeOpsKey as revokeOpsKeyRecord,
+} from "./ops-control-plane-keys";
 import { listUsers } from "./users";
 import { adminPaginationOf, parseAdminListQuery } from "./list-page";
 import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage-store";
@@ -1546,6 +1553,58 @@ async function createGrant(c: AdminContext): Promise<Response> {
   return c.json({ grant: outcome.grant }, 201);
 }
 
+async function readOpsKeys(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = c.env.DB;
+  if (!db) return c.notFound();
+  return c.json({ keys: await listOpsKeys(db) });
+}
+
+async function createOpsKey(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = adminMutationDb(c);
+  if (!db) return c.notFound();
+  let parsed: unknown = null;
+  try {
+    parsed = await c.req.json();
+  } catch {
+  }
+  const validation = parseOpsKeyLabel(parsed);
+  if (!validation.ok) return c.json({ error: validation.error }, 400);
+  const outcome = await createOpsKeyRecord(db, {
+    label: validation.label,
+    createdBy: login,
+    now: new Date().toISOString(),
+    masterKey: c.env.DASHBOARD_ENCRYPTION_KEY,
+  });
+  if (outcome.kind === "unconfigured") {
+    return c.json({ error: "ops_control_plane_unconfigured" }, 503);
+  }
+  if (outcome.kind === "limit_reached") {
+    return c.json({ error: "ops_key_limit_reached" }, 409);
+  }
+  return c.json({ key: outcome.key, secret: outcome.secret }, 201);
+}
+
+async function revokeOpsKey(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = adminMutationDb(c);
+  if (!db) return c.notFound();
+  const id = c.req.param("id");
+  if (id === undefined || !isOpsKeyId(id)) {
+    return c.json({ error: "invalid ops key: id must be a UUID" }, 400);
+  }
+  const now = new Date().toISOString();
+  const outcome = await revokeOpsKeyRecord(db, { id, revokedBy: login, now });
+  if (outcome.kind === "not_found") {
+    return c.json({ error: "ops_key_not_found" }, 404);
+  }
+  return c.json({ ok: true, id, revokedAt: outcome.revokedAt });
+}
+
 async function revokeGrant(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -1745,6 +1804,9 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   { method: "get", path: "/api/support-grants", handler: readSupportGrants },
   { method: "post", path: "/api/support-grants", handler: createGrant },
   { method: "delete", path: "/api/support-grants/:id", handler: revokeGrant },
+  { method: "get", path: "/api/ops-keys", handler: readOpsKeys },
+  { method: "post", path: "/api/ops-keys", handler: createOpsKey },
+  { method: "delete", path: "/api/ops-keys/:id", handler: revokeOpsKey },
   { method: "get", path: "/api/data-upgrades", handler: readDataUpgrades },
   { method: "post", path: "/api/data-upgrades/:id/:action", handler: dataUpgradeAction },
   { method: "post", path: "/api/maintenance-deferred/:failureId/replay", handler: replayMaintenanceDeferred },
@@ -1764,6 +1826,14 @@ function adminMutationDb(c: AdminContext): AdminPrimaryDb | undefined {
   return adminPrimarySessions.get(c.req.raw) ?? c.env.DB;
 }
 
+adminApp.use("/api/ops-keys", async (c, next) => {
+  c.header("cache-control", "private, no-store");
+  await next();
+});
+adminApp.use("/api/ops-keys/*", async (c, next) => {
+  c.header("cache-control", "private, no-store");
+  await next();
+});
 adminApp.use("*", sameOriginGuard);
 
 adminApp.use("*", async (c, next) => {
