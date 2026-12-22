@@ -537,6 +537,44 @@ describe("ops keys page — refusals", () => {
       await surface.close();
     }
   });
+
+  test("a failed revoke after server-side revocation reloads Revoked state and keeps localized refusal", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      let keys: unknown[] = [KEY_A, KEY_B];
+      const surface = await mount((request) => {
+        if (request.method === "DELETE") {
+          keys = [
+            { ...KEY_A, revokedAt: "2026-12-22T10:00:00.000Z", revokedBy: "ops-other" },
+            KEY_B,
+          ];
+          return json({ error: "ops_key_not_found" }, 404);
+        }
+        return json({ keys });
+      }, locale);
+      try {
+        const activeRow = surface.container.querySelector(`tr[data-key-id="${KEY_A.id}"]`) as DomElement | null;
+        await surface.click(surface.button(t(locale, "admin.opsKeys.revokeAction"), activeRow ?? undefined));
+        const dialog = surface.win.document.querySelector('[role="alertdialog"]');
+        await surface.click(
+          surface.button(t(locale, "admin.opsKeys.confirmRevokeAction"), (dialog as DomElement | null) ?? undefined),
+        );
+        await surface.settle();
+
+        const alert = surface.container.querySelector('[role="alert"]');
+        expect(alert?.textContent).toContain(t(locale, "admin.opsKeys.revokeFailed"));
+        expect(alert?.textContent).toContain(
+          t(locale, "admin.refusalDetail", { detail: "ops_key_not_found" }),
+        );
+        const rowAfter = surface.container.querySelector(`tr[data-key-id="${KEY_A.id}"]`) as DomElement | null;
+        expect(rowAfter?.textContent).toContain(t(locale, "admin.opsKeys.statusRevoked"));
+        expect(rowAfter?.textContent).not.toContain(t(locale, "admin.opsKeys.statusActive"));
+        expect(surface.button(t(locale, "admin.opsKeys.revokeAction"), rowAfter ?? undefined)).toBeNull();
+        expect(surface.sent.filter((request) => request.method === "GET")).toHaveLength(2);
+      } finally {
+        await surface.close();
+      }
+    }
+  });
 });
 
 describe("ops keys page — registration and locale parity", () => {

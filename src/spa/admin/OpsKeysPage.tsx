@@ -96,6 +96,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
       );
       reload();
     } catch (error) {
+      reload();
       const generic = t(locale, "admin.opsKeys.revokeFailed");
       setRefusal(
         error instanceof AdminWriteError
