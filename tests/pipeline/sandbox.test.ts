@@ -1708,12 +1708,12 @@ describe("SandboxV1 absolute exec deadline", () => {
     const clock = Bun.spawnSync(["/bin/sh", "-c", "date +%s%3N 2>/dev/null"]).stdout.toString().trim();
     const millisecondClock = /^\d{13}$/.test(clock);
 
-    const nowSeconds = 1_800_000_000;
-    const nowMs = nowSeconds * 1000;
+    const nowMs = Date.now();
+    const nowSeconds = Math.floor(nowMs / 1000);
     function runProbe(deadlineMs: number) {
       const dateStub = millisecondClock
         ? `date() { echo ${nowMs}; }`
-        : `date() { if [ "$1" = "+%s" ]; then echo ${nowSeconds}; else echo 1234567890123456789; fi; }`;
+        : `date() { if [ "$1" = "+%s" ]; then echo ${nowSeconds}; else echo ${nowMs}0; fi; }`;
       return Bun.spawnSync([
         "/bin/sh",
         "-c",
