@@ -8,6 +8,12 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-22
+
+### Fixed
+
+- **Public-boundary changelog allowlist**: Updated `scripts/check-public-boundary.ts` to register the archived `1.9.0` commercial control-plane fragment and the assembled `CHANGELOG.md` / `CHANGELOG_CN.md` entries for the exact audit actor wire format so release checks pass after fragment archival.
+
 ## [1.9.0] - 2026-12-22
 
 ### Added
