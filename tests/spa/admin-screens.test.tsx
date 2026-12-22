@@ -2967,6 +2967,12 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(hasRow("entry_000_zyxwvutsrqp")).toBe(true);
       expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 1 of 4");
       expect(activePagerDisabled()).toEqual([true, true]);
+      const failedPager = activePanel()?.querySelector('[data-slot="long-list-pagination"]');
+      expect(failedPager?.getAttribute("aria-busy")).not.toBe("true");
+      expect(failedPager?.querySelector("nav")?.getAttribute("aria-busy")).not.toBe("true");
+      expect(failedPager?.querySelector('[data-slot="long-list-status"]')?.textContent).not.toContain(
+        "Loading",
+      );
       expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
       const beforeLedgerRetry = surface.sent.length;
       failPages.delete("ledger:2");
@@ -3048,6 +3054,11 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
       expect(activePagerDisabled()).toEqual([true, true]);
       expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
+      const failedPager = activePanel()?.querySelector('[data-slot="long-list-pagination"]');
+      expect(failedPager?.getAttribute("aria-busy")).not.toBe("true");
+      expect(failedPager?.querySelector('[data-slot="long-list-status"]')?.textContent).not.toContain(
+        "Loading",
+      );
 
       await selectSheetTab(surface, "Credit ledger");
       expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
@@ -3068,6 +3079,158 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(sheetContent(surface)?.querySelector('code[title="lot_020_abcdefghijk"]')).not.toBeNull();
       expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 3 of 3");
       expect(activePagerDisabled()).toEqual([false, true]);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("failed pager stays idle in aria-busy and restores prior connected focus after banner recovery", async () => {
+    let failLotsPage3 = true;
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        if (failLotsPage3 && url.searchParams.get("lotsPage") === "3") {
+          return json({ error: "lots unavailable" }, 503);
+        }
+        return defaultBillingRespond(request);
+      },
+    );
+    const activePanel = () =>
+      sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const navButton = (index: number) =>
+      activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button')[index] ?? null;
+    const bannerRetry = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
+    try {
+      await surface.click(navButton(1));
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain(
+        "Page 2 of 3",
+      );
+
+      const previous = navButton(0);
+      await act(async () => {
+        (previous as unknown as HTMLElement).focus();
+      });
+      await surface.click(navButton(1));
+
+      const pager = activePanel()?.querySelector('[data-slot="long-list-pagination"]');
+      expect(pager?.getAttribute("aria-busy")).not.toBe("true");
+      expect(pager?.querySelector("nav")?.getAttribute("aria-busy")).not.toBe("true");
+      expect(pager?.getAttribute("data-state")).toBe("ready");
+      expect(pager?.querySelector('[data-slot="long-list-status"]')?.textContent).not.toContain(
+        "Loading",
+      );
+      expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(
+        [...(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button') ?? [])].map(
+          (button) => (button as unknown as HTMLButtonElement).disabled,
+        ),
+      ).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
+
+      failLotsPage3 = false;
+      await surface.click(bannerRetry());
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).toBeNull();
+      expect(surface.win.document.activeElement === previous).toBe(true);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("billing banner Retry does not steal inbox search focus on failure, re-render, or recovery", async () => {
+    let failInboxSearch = true;
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        if (failInboxSearch && (url.searchParams.get("inboxQuery") ?? "") !== "") {
+          return json({ error: "inbox search unavailable" }, 503);
+        }
+        return defaultBillingRespond(request);
+      },
+    );
+    const activePanel = () =>
+      sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const refreshBanner = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]') ?? null;
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      const search = activePanel()?.querySelector('input[type="search"]') ?? null;
+      expect(search).not.toBeNull();
+      await act(async () => {
+        (search as unknown as HTMLElement).focus();
+      });
+      await surface.type(search, "refund");
+      expect(refreshBanner()).not.toBeNull();
+      expect(surface.win.document.activeElement === search).toBe(true);
+
+      await surface.type(search, "refunds");
+      expect(refreshBanner()).not.toBeNull();
+      expect(surface.win.document.activeElement === search).toBe(true);
+
+      failInboxSearch = false;
+      await surface.click(refreshBanner()?.querySelector("button") ?? null);
+      expect(refreshBanner()).toBeNull();
+      expect(surface.win.document.activeElement === search).toBe(true);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("billing banner Retry does not steal focus from an open grant dialog", async () => {
+    const pageTwoGate = Promise.withResolvers<Response>();
+    let holdPageTwo = false;
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        if (holdPageTwo && url.searchParams.get("lotsPage") === "2") return pageTwoGate.promise;
+        return defaultBillingRespond(request);
+      },
+    );
+    try {
+      holdPageTwo = true;
+      const nextButton =
+        sheetContent(surface)?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null;
+      await surface.click(nextButton);
+      const grantTrigger = [...(sheetContent(surface)?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Grant Credits",
+      );
+      await surface.click(grantTrigger ?? null);
+      const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      const cancelButton =
+        [...(dialog?.querySelectorAll("button") ?? [])].find((node) => node.textContent === "Cancel") ??
+        null;
+      expect(cancelButton).not.toBeNull();
+      await act(async () => {
+        (cancelButton as unknown as HTMLElement).focus();
+      });
+      expect(cancelButton?.closest('[role="dialog"]')).not.toBeNull();
+
+      holdPageTwo = false;
+      await act(async () => {
+        pageTwoGate.resolve(json({ error: "lots unavailable" }, 503));
+      });
+      await act(async () => {});
+      await act(async () => {});
+      const bannerRetry =
+        sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
+      expect(bannerRetry).not.toBeNull();
+      expect(surface.win.document.activeElement === cancelButton).toBe(true);
     } finally {
       await surface.close();
     }

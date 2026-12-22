@@ -13,6 +13,8 @@ type CommonProps<T> = {
   getItemKey: (item: T) => string;
   renderItem: (item: T) => ReactNode;
   loading: boolean;
+  /** Disables paged prev/next navigation without marking the list busy or loading. */
+  navigationDisabled?: boolean;
   /** A caught read failure (classified by ErrorState) or an explicit message. */
   error: unknown;
   onRetry: () => void;
@@ -41,7 +43,17 @@ type FocusTrigger = "load-more" | "prev" | "next" | "retry";
  * native control cluster below the list.
  */
 export function LongListPagination<T>(props: LongListPaginationProps<T>) {
-  const { items, getItemKey, renderItem, loading, error, onRetry, emptyState, ariaLabel } = props;
+  const {
+    items,
+    getItemKey,
+    renderItem,
+    loading,
+    navigationDisabled = false,
+    error,
+    onRetry,
+    emptyState,
+    ariaLabel,
+  } = props;
   const locale = readBoot().locale;
   const hasItems = items.length > 0;
 
@@ -174,6 +186,7 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
     const trigger = pendingFocus.current;
     if (trigger === null) return;
     pendingFocus.current = null;
+    if (navigationDisabled) return;
     const root = rootRef.current;
     if (root === null) return;
     let target: HTMLElement | null | undefined;
@@ -210,7 +223,7 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
             : root.querySelector<HTMLElement>('[data-slot="long-list-status"]');
     }
     target?.focus();
-  }, [busy, errorMessage, items.length, info.mode, hasMore, currentPage, pageCount]);
+  }, [busy, navigationDisabled, errorMessage, items.length, info.mode, hasMore, currentPage, pageCount]);
 
   const handleLoadMore = () => {
     if (props.mode !== "load-more") return;
@@ -234,7 +247,7 @@ export function LongListPagination<T>(props: LongListPaginationProps<T>) {
     props.onPageChange(next);
   };
 
-  const pending = busy || errorMessage !== null;
+  const pending = busy || errorMessage !== null || navigationDisabled;
 
   return (
     <div

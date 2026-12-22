@@ -655,6 +655,44 @@ describe("LongListPagination paged mode", () => {
       await view.cleanup();
     }
   });
+
+  test("navigationDisabled blocks paged nav without busy, loading copy, or pending nav focus", async () => {
+    const onPageChange = mock((_page: number) => {});
+    const items = ROWS.slice(1, 3);
+    const view = await mount(
+      pagedProps({ items, page: 2, pageSize: 2, total: 6, onPageChange }),
+    );
+    try {
+      const next = buttonNamed(view.container, "Next")!;
+      next.focus();
+      await view.click(next);
+      expect(onPageChange.mock.calls).toEqual([[3]]);
+
+      const outside = view.win.document.createElement("button");
+      view.win.document.body.appendChild(outside);
+      outside.focus();
+      await view.rerender(
+        pagedProps({ items, page: 2, pageSize: 2, total: 6, onPageChange, navigationDisabled: true }),
+      );
+      expect(buttonNamed(view.container, "Previous")!.disabled).toBe(true);
+      expect(buttonNamed(view.container, "Next")!.disabled).toBe(true);
+      expect(rootSlot(view.container).getAttribute("aria-busy")).not.toBe("true");
+      expect(view.container.querySelector("nav")?.getAttribute("aria-busy")).not.toBe("true");
+      expect(rootSlot(view.container).getAttribute("data-state")).toBe("ready");
+      expect(status(view.container)?.textContent).not.toBe("Loading…");
+      expect(status(view.container)?.textContent).toBe("3–4 / 6");
+      expect(view.win.document.activeElement as unknown).toBe(outside);
+
+      await view.rerender(
+        pagedProps({ items, page: 2, pageSize: 2, total: 6, onPageChange, navigationDisabled: false }),
+      );
+      expect(buttonNamed(view.container, "Previous")!.disabled).toBe(false);
+      expect(buttonNamed(view.container, "Next")!.disabled).toBe(false);
+      expect(view.win.document.activeElement as unknown).toBe(outside);
+    } finally {
+      await view.cleanup();
+    }
+  });
 });
 
 describe("LongListPagination copy and boundaries", () => {

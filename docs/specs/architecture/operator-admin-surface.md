@@ -547,11 +547,16 @@ Workspaces table, standalone Credit grant, and wide billing Sheet UX:
   `billing-refresh-error` banner (`PageNotice` plus Retry) rendered outside the
   scroll body above the tabs; each `LongListPagination` receives `error={null}`
   and renders no inline `long-list-error`. Every pager keeps naming the loaded
-  page from `view.pagination.*.page` and receives `loading` combined with its
-  tab's active error so prev/next stay disabled while that tab's read is failed
-  (a same-facts failure disables all three pagers because banner Retry is the
-  single recovery action). Focus moves once to the banner Retry button when the
-  active tab's error transitions from null to non-null, and banner Retry
+  page from `view.pagination.*.page` and receives `loading={loading}` plus
+  `navigationDisabled` when its tab's active error is non-null, so prev/next
+  stay disabled while that tab's read is failed without forcing `aria-busy`,
+  Loading status, or list loading state (a same-facts failure disables all
+  three pagers because banner Retry is the single recovery action). Focus moves
+  once to the banner Retry button when the active tab's error transitions from
+  null to non-null unless the active element is an input, textarea, or select
+  or sits inside another `[role="dialog"]` outside the sheet. Moving focus
+  remembers the prior element and restores focus on recovery banner unmount if
+  that element is still connected and focus has not moved elsewhere; banner Retry
   re-issues the identical
   `{ lotsPage, ledgerPage, inboxPage, limit: 10, inboxOutcome, inboxQuery }`
   request, clearing the banner and re-enabling valid navigation on success. A

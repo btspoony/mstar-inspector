@@ -185,6 +185,7 @@ export function WorkspaceBillingSheet({
   const [grantNotice, setGrantNotice] = useState<string | null>(null);
   const bannerRetryRef = useRef<HTMLButtonElement>(null);
   const previousTabError = useRef<string | null>(null);
+  const priorBannerFocus = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -237,10 +238,38 @@ export function WorkspaceBillingSheet({
     return error.request[pageKey] !== loadedRequest[pageKey] ? error.message : null;
   };
   const activeError = errorFor(tab);
+  const bannerVisible = view !== null && error !== null;
   useEffect(() => {
-    if (activeError !== null && previousTabError.current === null) bannerRetryRef.current?.focus();
+    const doc = bannerRetryRef.current?.ownerDocument ?? document;
+    if (!bannerVisible) {
+      const prior = priorBannerFocus.current;
+      priorBannerFocus.current = null;
+      const active = doc.activeElement;
+      if (
+        prior !== null &&
+        prior.isConnected &&
+        (active === null || active === doc.body || !active.isConnected)
+      ) {
+        prior.focus();
+      }
+      previousTabError.current = activeError;
+      return;
+    }
+    if (activeError !== null && previousTabError.current === null) {
+      const retryButton = bannerRetryRef.current;
+      const active = doc.activeElement;
+      const protectedFocus =
+        active !== null &&
+        active.closest(
+          'input, textarea, select, [role="dialog"]:not([data-slot="sheet-content"])',
+        ) !== null;
+      if (!protectedFocus && retryButton !== null) {
+        if (active !== null && active !== retryButton) priorBannerFocus.current = active as HTMLElement;
+        retryButton.focus();
+      }
+    }
     previousTabError.current = activeError;
-  }, [activeError]);
+  }, [activeError, bannerVisible]);
   const none = t(locale, "admin.workspaces.billingNoValue");
 
   const lotColumns: DataTableColumn<WorkspaceBillingView["lots"][number]>[] = [
@@ -583,7 +612,8 @@ export function WorkspaceBillingSheet({
                         scrollable
                       />
                     )}
-                    loading={loading || errorFor("lots") !== null}
+                    loading={loading}
+                    navigationDisabled={errorFor("lots") !== null}
                     error={null}
                     onRetry={retry}
                     emptyState={
@@ -612,7 +642,8 @@ export function WorkspaceBillingSheet({
                         scrollable
                       />
                     )}
-                    loading={loading || errorFor("ledger") !== null}
+                    loading={loading}
+                    navigationDisabled={errorFor("ledger") !== null}
                     error={null}
                     onRetry={retry}
                     emptyState={
@@ -726,7 +757,8 @@ export function WorkspaceBillingSheet({
                           scrollable
                         />
                       )}
-                      loading={loading || errorFor("inbox") !== null}
+                      loading={loading}
+                      navigationDisabled={errorFor("inbox") !== null}
                       error={null}
                       onRetry={retry}
                       emptyState={
