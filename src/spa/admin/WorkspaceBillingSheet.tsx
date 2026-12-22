@@ -570,7 +570,7 @@ export function WorkspaceBillingSheet({
                       />
                     )}
                     loading={loading}
-                    error={errorFor("lots")}
+                    error={null}
                     onRetry={retry}
                     emptyState={
                       <p className="text-sm text-muted-foreground">
@@ -599,7 +599,7 @@ export function WorkspaceBillingSheet({
                       />
                     )}
                     loading={loading}
-                    error={errorFor("ledger")}
+                    error={null}
                     onRetry={retry}
                     emptyState={
                       <p className="text-sm text-muted-foreground">
@@ -713,7 +713,7 @@ export function WorkspaceBillingSheet({
                         />
                       )}
                       loading={loading}
-                      error={errorFor("inbox")}
+                      error={null}
                       onRetry={retry}
                       emptyState={
                         <p className="text-sm text-muted-foreground">
