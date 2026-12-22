@@ -279,7 +279,7 @@ export async function createTopupPack(
   db: D1Like,
   input: CreateBillingTopupPackInput,
   nowIso: string,
-  auditActor?: string,
+  auditActor: string,
 ): Promise<BillingTopupPack> {
   const sortOrder = input.sortOrder ?? 0;
   const active = input.active ?? true;
@@ -310,21 +310,17 @@ export async function createTopupPack(
         nowIso,
         nowIso,
       ),
+    db
+      .prepare(AUDIT_INSERT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        auditActor,
+        "topup_pack.create",
+        input.id,
+        packAuditDetail(null, pack),
+        nowIso,
+      ),
   ];
-  if (auditActor !== undefined) {
-    statements.push(
-      db
-        .prepare(AUDIT_INSERT_SQL)
-        .bind(
-          crypto.randomUUID(),
-          auditActor,
-          "topup_pack.create",
-          input.id,
-          packAuditDetail(null, pack),
-          nowIso,
-        ),
-    );
-  }
   await db.batch(statements);
   return pack;
 }
@@ -339,7 +335,7 @@ export async function updateTopupPack(
   packId: string,
   patch: UpdateBillingTopupPackInput,
   nowIso: string,
-  auditActor?: string,
+  auditActor: string,
 ): Promise<BillingTopupPack | null> {
   const existing = await readTopupPack(db, packId);
   if (existing === null) return null;
@@ -402,20 +398,18 @@ export async function updateTopupPack(
     createdAt: existing.createdAt,
     updatedAt: nowIso,
   };
-  if (auditActor !== undefined) {
-    statements.push(
-      db
-        .prepare(AUDIT_INSERT_SQL)
-        .bind(
-          crypto.randomUUID(),
-          auditActor,
-          "topup_pack.update",
-          packId,
-          packAuditDetail(existing, updated),
-          nowIso,
-        ),
-    );
-  }
+  statements.push(
+    db
+      .prepare(AUDIT_INSERT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        auditActor,
+        "topup_pack.update",
+        packId,
+        packAuditDetail(existing, updated),
+        nowIso,
+      ),
+  );
   await db.batch(statements);
   return updated;
 }

@@ -478,7 +478,11 @@ describe("runTopupPackUpsert shared command", () => {
       db,
       { id: "topup_direct", name: "Direct", creditMicros: 1_000_000, maxQuantity: 1 },
       AT,
+      OPERATOR,
     );
     expect(pack.id).toBe("topup_direct");
+    expect(auditRows(db)).toMatchObject([
+      { actor_login: OPERATOR, action: "topup_pack.create", target_id: "topup_direct" },
+    ]);
   });
 });

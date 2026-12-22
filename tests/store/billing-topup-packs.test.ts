@@ -16,6 +16,7 @@ import {
 const AT = "2026-12-05T00:00:00.000Z";
 const LATER = "2026-12-20T00:00:00.000Z";
 const MARCH = "2027-03-01T00:00:00.000Z";
+const ACTOR = "operator";
 
 function db(): TestD1 {
   return createMigratedTestD1();
@@ -100,6 +101,7 @@ describe("the runtime Top-Up pack store", () => {
         sortOrder: 5,
       },
       AT,
+      ACTOR,
     );
     expect(created).toEqual({
       id: "topup_550",
@@ -152,6 +154,7 @@ describe("the runtime Top-Up pack store", () => {
         active: false,
       },
       AT,
+      ACTOR,
     );
     insertVersion(database, {
       packId: "topup_retired",
@@ -176,6 +179,7 @@ describe("the runtime Top-Up pack store", () => {
       "topup_100",
       { creditMicros: 120_000_000 },
       LATER,
+      ACTOR,
     );
     expect(updated).toMatchObject({
       id: "topup_100",
@@ -202,7 +206,7 @@ describe("the runtime Top-Up pack store", () => {
       },
     ]);
 
-    await updateTopupPack(database, "topup_100", { maxQuantity: 5 }, MARCH);
+    await updateTopupPack(database, "topup_100", { maxQuantity: 5 }, MARCH, ACTOR);
     expect(versionRows(database).at(-1)).toEqual({
       id: `topup_100:${MARCH}`,
       pack_id: "topup_100",
@@ -218,6 +222,7 @@ describe("the runtime Top-Up pack store", () => {
       "topup_100",
       { name: "120 Credits", sortOrder: 2 },
       "2027-04-01T00:00:00.000Z",
+      ACTOR,
     );
     expect(renamed).toMatchObject({ name: "120 Credits", sortOrder: 2 });
     expect(versionRows(database)).toHaveLength(3);
@@ -244,10 +249,11 @@ describe("the runtime Top-Up pack store", () => {
       "topup_100",
       { creditMicros: 150_000_000 },
       LATER,
+      ACTOR,
     );
     expect(updated?.creditMicros).toBe(150_000_000);
     expect(versionRows(database)).toHaveLength(1);
-    expect(await updateTopupPack(database, "ghost", { name: "x" }, LATER)).toBeNull();
+    expect(await updateTopupPack(database, "ghost", { name: "x" }, LATER, ACTOR)).toBeNull();
   });
 
   test("updating terms with a historical purchase keeps prior snapshot and purchase untouched", async () => {
@@ -277,7 +283,7 @@ describe("the runtime Top-Up pack store", () => {
     const versionsBefore = versionRows(database);
     const purchaseBefore = database.raw.query("SELECT * FROM billing_topup_purchases").all();
 
-    await updateTopupPack(database, "topup_100", { maxQuantity: 5 }, LATER);
+    await updateTopupPack(database, "topup_100", { maxQuantity: 5 }, LATER, ACTOR);
 
     expect(database.raw.query("SELECT * FROM billing_topup_purchases").all()).toEqual(purchaseBefore);
     expect(versionRows(database).slice(0, versionsBefore.length)).toEqual(versionsBefore);
