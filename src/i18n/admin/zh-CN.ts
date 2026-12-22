@@ -507,6 +507,7 @@ export const zhCNAdmin: AdminDictionary = {
       billingLotPagerLabel: "额度批次翻页",
       billingLedgerPagerLabel: "额度账本翻页",
       billingCopyId: "复制 ID",
+      copyWorkspaceId: "复制 ID {id}",
       billingCopyLotId: "复制批次 ID",
       billingCopyEntryId: "复制流水 ID",
       billingLotStatusActive: "生效中",

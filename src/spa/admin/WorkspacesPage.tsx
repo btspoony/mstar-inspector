@@ -68,6 +68,14 @@ function seatHeadroom(row: WorkspaceRow): string {
   return row.includedMembers === null ? "—" : `${row.memberCount} / ${row.includedMembers}`;
 }
 
+async function copyWorkspaceId(value: string): Promise<void> {
+  try {
+    await navigator.clipboard?.writeText(value);
+  } catch {
+    // Clipboard permission may be denied; the full value stays in the row tooltip.
+  }
+}
+
 function workspacesEmptyState(locale: Locale, query: string) {
   return query !== "" ? (
     <EmptyState
@@ -240,8 +248,8 @@ export const WorkspacesTable = memo(function WorkspacesTable({
                 variant="ghost"
                 size="icon-xs"
                 className="size-5 shrink-0"
-                aria-label={t(locale, "admin.workspaces.billingCopyId")}
-                onClick={() => void navigator.clipboard?.writeText(row.id)}
+                aria-label={t(locale, "admin.workspaces.copyWorkspaceId", { id: row.id })}
+                onClick={() => void copyWorkspaceId(row.id)}
               >
                 <Copy />
               </Button>

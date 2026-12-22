@@ -3537,10 +3537,17 @@ describe("Workspaces row identity and standalone Credit grant", () => {
       expect(tag?.getAttribute("title")).toBe(`slug: guild\nid: ${rawId}`);
       expect(diffLine1.textContent).not.toContain(rawId);
 
-      const copyButton = (tag?.querySelector('button[aria-label="Copy ID"]') ?? null) as unknown as DomElement | null;
+      const copyButton = (tag?.querySelector(`button[aria-label="Copy ID ${rawId}"]`) ?? null) as unknown as DomElement | null;
       expect(copyButton?.getAttribute("data-variant")).toBe("ghost");
       await surface.click(copyButton);
       expect(copied).toEqual([rawId]);
+
+      Object.defineProperty(surface.win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async () => Promise.reject(new Error("denied")) },
+      });
+      await surface.click(copyButton);
+      expect(diffLine1.textContent).not.toContain(rawId);
 
       const actions = lineTwo(surface, "Guild");
       expect(actions.querySelectorAll("button")).toHaveLength(3);

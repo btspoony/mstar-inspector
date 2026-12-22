@@ -99,6 +99,8 @@ describe("admin App locale plumbing", () => {
     expect(t("zh_CN", "admin.workspaces.billingGrantRetryHint", { key: "intent-123" })).toBe(
       "已保留输入与幂等键 intent-123，可直接重试。",
     );
+    expect(t("en", "admin.workspaces.copyWorkspaceId", { id: "ws_1" })).toBe("Copy ID ws_1");
+    expect(t("zh_CN", "admin.workspaces.copyWorkspaceId", { id: "ws_1" })).toBe("复制 ID ws_1");
   });
 
   test("billing Sheet labels exist atomically in EN and ZH", () => {

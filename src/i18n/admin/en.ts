@@ -527,6 +527,7 @@ export const enAdmin = {
       billingLotPagerLabel: "Credit lots pages",
       billingLedgerPagerLabel: "Credit ledger pages",
       billingCopyId: "Copy ID",
+      copyWorkspaceId: "Copy ID {id}",
       billingCopyLotId: "Copy lot ID",
       billingCopyEntryId: "Copy entry ID",
       billingLotStatusActive: "Active",
