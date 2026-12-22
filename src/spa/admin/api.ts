@@ -1573,6 +1573,39 @@ export async function createGrant(input: GrantInput): Promise<void> {
 export async function revokeGrant(id: string): Promise<void> {
   await write("DELETE", `/support-grants/${encodeURIComponent(id)}`);
 }
+/** One Ops control-plane credential metadata row; ciphertext is never part of the wire. */
+export type OpsKeyRow = {
+  id: string;
+  label: string;
+  fingerprint: string;
+  createdBy: string;
+  createdAt: string;
+  revokedAt: string | null;
+  revokedBy: string | null;
+};
+function opsKeyRow(row: Json): OpsKeyRow {
+  return {
+    id: text(row, "id"),
+    label: text(row, "label"),
+    fingerprint: text(row, "fingerprint"),
+    createdBy: text(row, "createdBy"),
+    createdAt: text(row, "createdAt"),
+    revokedAt: maybeText(row, "revokedAt"),
+    revokedBy: maybeText(row, "revokedBy"),
+  };
+}
+export async function readOpsKeys(): Promise<OpsKeyRow[]> {
+  const body = map(await fetchJson(`${BASE}/ops-keys`), "ops keys response");
+  return list(body.keys, "keys").map(opsKeyRow);
+}
+export async function createOpsKey(label: string): Promise<{ key: OpsKeyRow; secret: string }> {
+  const body = map(await write("POST", "/ops-keys", { label }), "ops key create response");
+  return { key: opsKeyRow(map(body.key, "ops key")), secret: text(body, "secret") };
+}
+export async function revokeOpsKey(id: string): Promise<string> {
+  const body = map(await write("DELETE", `/ops-keys/${encodeURIComponent(id)}`), "ops key revoke response");
+  return text(body, "revokedAt");
+}
 /** A plan of the catalogue, as the quota form labels one ceiling field per plan. */
 export type QuotaPlan = { id: string; name: string };
 /** One `GET /api/quota-versions` row — the profile plus its derived interval. */
