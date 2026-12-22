@@ -556,7 +556,7 @@ describe("tenant Top-Up checkout pins the pack version across the real Worker", 
     expect(firstBody.commandId).toBe(`${WORKSPACE}:credit.top_up_checkout:intent-roundtrip-topup-1`);
     expect(firstBody.signature).toBe(await oracleSignature(SECRET, firstBody.payload));
     const decoded = decodeHandoff(firstBody);
-    expect(BillingHandoffPayloadSchema.parse(decoded)).toEqual(decoded);
+    expect(BillingHandoffPayloadSchema.parse(decoded as unknown) as unknown).toEqual(decoded);
     expect(decoded).toMatchObject({
       version: 1,
       kind: "credit.top_up_checkout",

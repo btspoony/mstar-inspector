@@ -301,8 +301,8 @@ describe("the shared billing wire fixture", () => {
           packId: "topup_100",
           sku: "topup_100",
           priceCents: 1000,
-          currency: "USD",
-          billingPeriod: "one_time",
+          currency: "USD" as const,
+          billingPeriod: "one_time" as const,
           active: true,
         },
       ],
@@ -330,7 +330,7 @@ describe("the shared billing wire fixture", () => {
     };
     expect(BillingCatalogRequestSchema.safeParse(inactiveNull).success).toBe(true);
 
-    const body = fixture.catalogResponse.body;
+    const body = { ...fixture.catalogResponse.body, ok: true as const };
     expect(BillingCatalogResponseSchema.parse(body)).toEqual(body);
     expect(
       BillingCatalogResponseSchema.safeParse({
@@ -530,6 +530,9 @@ describe("the Top-Up purchase and refund event wires", () => {
     );
     expect(reordered.ok).toBe(true);
     if (!reordered.ok) return;
+    if (reordered.event.type !== "credit.top_up_refunded") {
+      throw new Error(`expected credit.top_up_refunded, got ${reordered.event.type}`);
+    }
     expect(Object.keys(reordered.event.payload)).toEqual([
       "purchaseRef",
       "refundId",
