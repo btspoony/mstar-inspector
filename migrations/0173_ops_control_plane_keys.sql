@@ -17,5 +17,5 @@ CREATE TABLE ops_control_plane_keys (
   revoked_by  TEXT
 );
 
-CREATE INDEX ops_control_plane_keys_active_created
+CREATE INDEX ops_control_plane_keys_active
   ON ops_control_plane_keys (revoked_at, created_at);

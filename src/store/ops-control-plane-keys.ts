@@ -5,6 +5,9 @@ import type { D1Like } from "./types";
 /** Maximum number of simultaneously active Ops control-plane credentials. */
 export const MAX_ACTIVE_OPS_KEYS = 5;
 
+/** Maximum number of Ops control-plane key metadata rows returned by one listing. */
+export const OPS_KEY_LIST_LIMIT = 100;
+
 const SECRET_BYTES = 32;
 const AAD_PREFIX = "ops_control_plane_keys.secret_enc:";
 const METADATA_COLUMNS = `id, label, fingerprint,
@@ -118,14 +121,16 @@ export async function mintOpsControlPlaneKey(
   };
 }
 
-/** List key metadata active first, then newest; ciphertext never leaves the table. */
+/** List up to 100 key metadata rows active first, then newest; ciphertext never leaves the table. */
 export async function listOpsControlPlaneKeys(db: D1Like): Promise<OpsControlPlaneKeyMetadata[]> {
   const { results } = await db
     .prepare(
       `SELECT ${METADATA_COLUMNS}
          FROM ops_control_plane_keys
-        ORDER BY (revoked_at IS NOT NULL) ASC, created_at DESC, rowid DESC`,
+        ORDER BY (revoked_at IS NOT NULL) ASC, created_at DESC, rowid DESC
+        LIMIT ?1`,
     )
+    .bind(OPS_KEY_LIST_LIMIT)
     .all<OpsControlPlaneKeyMetadata>();
   return results;
 }

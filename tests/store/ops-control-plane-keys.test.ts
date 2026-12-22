@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createSecretbox, SecretboxKeyError } from "../../src/dashboard/secretbox";
+import * as opsKeyStore from "../../src/store/ops-control-plane-keys";
 import {
   MAX_ACTIVE_OPS_KEYS,
   listOpsControlPlaneKeys,
@@ -106,12 +107,12 @@ describe("migrations/0173_ops_control_plane_keys.sql", () => {
       .query(
         `SELECT name FROM sqlite_master
           WHERE type = 'index' AND tbl_name = 'ops_control_plane_keys'
-            AND name = 'ops_control_plane_keys_active_created'`,
+            AND name = 'ops_control_plane_keys_active'`,
       )
       .get();
     expect(index).not.toBeNull();
     const indexColumns = (
-      db.raw.query("PRAGMA index_info(ops_control_plane_keys_active_created)").all() as Array<{
+      db.raw.query("PRAGMA index_info(ops_control_plane_keys_active)").all() as Array<{
         name: string;
       }>
     ).map((column) => column.name);
@@ -245,6 +246,46 @@ describe("ops control plane key listing", () => {
       expect(serialized).not.toContain(outcome.secret);
     }
     expect(serialized).not.toContain("v1.primary.");
+  });
+
+  test("caps listings at 100 rows, active first then newest", async () => {
+    expect(opsKeyStore.OPS_KEY_LIST_LIMIT).toBe(100);
+    const db = createMigratedTestD1();
+    const insert = db.raw.prepare(
+      `INSERT INTO ops_control_plane_keys
+         (id, label, secret_enc, fingerprint, created_by, created_at, revoked_at, revoked_by)
+       VALUES (?1, ?2, 'v1.primary.ciphertext', ?3, 'alice', ?4, ?5, ?6)`,
+    );
+    const inserted = Array.from({ length: 101 }, (_, index) => ({
+      label: `key-${index}`,
+      createdAt: new Date(Date.UTC(2026, 11, 22, 10, index)).toISOString(),
+      revoked: index % 3 !== 0,
+    }));
+    for (const row of inserted) {
+      insert.run(
+        row.label,
+        row.label,
+        `sha256:${row.label.slice(4).padStart(12, "0")}`,
+        row.createdAt,
+        row.revoked ? "2026-12-22T12:00:00.000Z" : null,
+        row.revoked ? "bob" : null,
+      );
+    }
+
+    const list = await listOpsControlPlaneKeys(db);
+    expect(list).toHaveLength(100);
+    const activeNewestFirst = inserted
+      .filter((row) => !row.revoked)
+      .reverse()
+      .map((row) => row.label);
+    const revokedNewestFirst = inserted
+      .filter((row) => row.revoked)
+      .reverse()
+      .map((row) => row.label);
+    expect(list.map((item) => item.label)).toEqual(
+      [...activeNewestFirst, ...revokedNewestFirst].slice(0, 100),
+    );
+    expect(list.some((item) => item.label === "key-1")).toBe(false);
   });
 });
 
