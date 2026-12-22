@@ -44,7 +44,7 @@ and `en` keep key parity.
 (`src/spa/components/TableGroupRow.tsx:8-35`) renders one `TableRow`/`TableCell`
 band (`data-slot="table-group-row"`) whose title and count share an
 `inline-flex` row, with an optional hint beneath. The Bots table uses it for
-both groups (`src/spa/pages/BotsPage.tsx:168`), replacing the `colSpan` header
+both groups (`src/spa/pages/BotsPage.tsx:166`), replacing the `colSpan` header
 with a trailing `justify-between` count and removing `botMetrics` and
 `MetricBand`. `TargetsPage` also drops its `MetricBand`; detail pages keep their
 metric bands where a summary is the surface's job. `DESIGN.md:1054-1059` states
@@ -54,25 +54,25 @@ four list roots the gate checks.
 **Uniform Credits units lift into the header or heading; cells show pure
 values.** `DESIGN.md:1056-1059` and `DESIGN.md:1296-1298` state the unit rule and
 the ledger rule. `credits.usedThisMonthColumn` (`本月已用 (Credits)` /
-`Used this month (Credits)`, `src/i18n/zh-CN.ts:219`, `src/i18n/en.ts:246`) heads
-both the Bots list and the App detail chain (`src/spa/pages/BotsPage.tsx:259`,
-`src/spa/pages/AppDetailPage.tsx:428`). `usageCeilingDisplay`
+`Used this month (Credits)`, `src/i18n/zh-CN.ts:231`, `src/i18n/en.ts:259`) heads
+both the Bots list and the App detail chain (`src/spa/pages/BotsPage.tsx:280`,
+`src/spa/pages/AppDetailPage.tsx:436`). `usageCeilingDisplay`
 (`src/spa/pages/credits.ts:25-48`) returns the pure capped ratio
 `{used} / {ceiling}` or the unlimited form `{used} / ∞`; the unlimited cell
 keeps an `aria-hidden` Infinity icon inside a wrapper whose `title` and
 `sr-only` label carry `credits.unbounded` (`不限` / `no ceiling`) or
 `credits.unboundedOwn` (`不限（自有机器人）` / `unlimited (own bot)`)
-(`src/spa/pages/BotsPage.tsx:273-277`). The chain row's spend cell and capped
+(`src/spa/pages/BotsPage.tsx:283-296`). The chain row's spend cell and capped
 ceiling render pure numbers through `creditAmount`
-(`src/spa/pages/AppDetailPage.tsx:439,465`), and the disclosure label
+(`src/spa/pages/AppDetailPage.tsx:447,474`), and the disclosure label
 `apps.chain.detailCeiling` reads `每月上限 (Credits)` / `Monthly cap (Credits)`
-(`src/i18n/zh-CN.ts:654`, `src/i18n/en.ts:700`, rendered at
-`src/spa/pages/AppDetailPage.tsx:525`) with the same unlimited labels when
+(`src/i18n/zh-CN.ts:666`, `src/i18n/en.ts:713`, rendered at
+`src/spa/pages/AppDetailPage.tsx:536`) with the same unlimited labels when
 unbounded or owned. `workspace.billingLotAmounts` states the unit once
-(`{remaining} / {granted} Credits`, `src/i18n/zh-CN.ts:879`,
-`src/i18n/en.ts:937`, called with `creditNumber` at
+(`{remaining} / {granted} Credits`, `src/i18n/zh-CN.ts:901`,
+`src/i18n/en.ts:963`, called with `creditNumber` at
 `src/spa/pages/WorkspaceBillingTab.tsx:247-250`); `workspace.billingLedgerHeading`
-carries `(Credits)` once (`src/i18n/zh-CN.ts:882`, `src/i18n/en.ts:940`, rendered
+carries `(Credits)` once (`src/i18n/zh-CN.ts:912`, `src/i18n/en.ts:974`, rendered
 at `src/spa/pages/WorkspaceBillingTab.tsx:323`) and each ledger row renders a pure
 signed amount with an accessible `"<signed> Credits"` label (`aria-hidden` figure,
 `sr-only` unit)
