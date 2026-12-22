@@ -37,6 +37,7 @@ import { ConsolePath, Screen } from "./screen";
 import { TableSearch } from "./TableSearch";
 import { WorkspacePicker } from "./WorkspacePicker";
 import { WorkspaceBillingDialog } from "./WorkspaceBillingDialog";
+import { WorkspaceCreditGrantDialog } from "./WorkspaceCreditGrantDialog";
 
 const PLAN_IDS = ["free", "pro", "unlimited"] as const;
 
@@ -208,6 +209,7 @@ export const WorkspacesTable = memo(function WorkspacesTable({
   onPlanChange,
   onEditSlug,
   onOpenBilling,
+  onOpenGrant,
 }: {
   locale: Locale;
   rows: readonly WorkspaceRow[];
@@ -216,16 +218,23 @@ export const WorkspacesTable = memo(function WorkspacesTable({
   onPlanChange: (row: WorkspaceRow, planId: string) => void;
   onEditSlug: (row: WorkspaceRow) => void;
   onOpenBilling?: (row: WorkspaceRow) => void;
+  onOpenGrant: (row: WorkspaceRow) => void;
 }) {
   const columns: DataTableColumn<WorkspaceRow>[] = [
     {
       header: t(locale, "admin.workspaces.workspaceColumn"),
       cell: (row) => (
         <div className="flex flex-col gap-1">
-          <span className="text-sm font-medium">{row.name}</span>
-          <div className="flex flex-wrap items-center gap-2">
-            <code className="text-xs text-muted-foreground">{row.slug}</code>
-            <span className="text-xs text-muted-foreground">{row.id}</span>
+          <div data-slot="workspace-identity" className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium">{row.name}</span>
+            <code
+              className="text-xs text-muted-foreground"
+              title={row.slug !== row.id ? row.id : undefined}
+            >
+              {row.slug}
+            </code>
+          </div>
+          <div data-slot="workspace-actions" className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="ghost"
@@ -248,6 +257,16 @@ export const WorkspacesTable = memo(function WorkspacesTable({
                 {t(locale, "admin.workspaces.billingAction")}
               </Button>
             ) : null}
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={busy}
+              aria-label={t(locale, "admin.workspaces.grantAria", { name: row.name })}
+              onClick={() => onOpenGrant(row)}
+            >
+              {t(locale, "admin.workspaces.grantAction")}
+            </Button>
           </div>
         </div>
       ),
@@ -320,6 +339,8 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
   const [slugDraft, setSlugDraft] = useState("");
   const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
   const [billingTarget, setBillingTarget] = useState<WorkspaceRow | null>(null);
+  const [grantTarget, setGrantTarget] = useState<WorkspaceRow | null>(null);
+  const [grantNotice, setGrantNotice] = useState<string | null>(null);
 
   const changePlan = useCallback(
     async (target: WorkspaceRow, planId: string): Promise<void> => {
@@ -362,6 +383,11 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
 
   const openBilling = useCallback((row: WorkspaceRow): void => {
     setBillingTarget(row);
+  }, []);
+
+  const openGrant = useCallback((row: WorkspaceRow): void => {
+    setGrantNotice(null);
+    setGrantTarget(row);
   }, []);
 
   async function submitSlug(event: SubmitEvent<HTMLFormElement>) {
@@ -421,6 +447,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
               pending={deferredSearch !== search || loaded.pagination.page !== page}
             />
             {refusal ? <PageNotice kind="error" message={refusal} /> : null}
+            {grantNotice !== null ? <PageNotice kind="success" message={grantNotice} /> : null}
             <LongListPagination
               mode="paged"
               items={loaded.workspaces.length === 0 ? [] : [loaded.workspaces]}
@@ -434,6 +461,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
                   onPlanChange={changePlan}
                   onEditSlug={editSlug}
                   onOpenBilling={openBilling}
+                  onOpenGrant={openGrant}
                 />
               )}
               loading={loaded.pagination.page !== page}
@@ -499,6 +527,18 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
           workspaceId={billingTarget.id}
           workspaceName={billingTarget.name}
           onClose={() => setBillingTarget(null)}
+        />
+      ) : null}
+      {grantTarget !== null ? (
+        <WorkspaceCreditGrantDialog
+          key={grantTarget.id}
+          locale={locale}
+          workspace={{ id: grantTarget.id, name: grantTarget.name, slug: grantTarget.slug }}
+          onClose={() => setGrantTarget(null)}
+          onGranted={() => {
+            setGrantNotice(t(locale, "admin.workspaces.billingGrantSaved"));
+            reload();
+          }}
         />
       ) : null}
     </section>

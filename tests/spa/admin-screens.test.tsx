@@ -10,7 +10,8 @@ import { SupportGrantsPage } from "../../src/spa/admin/SupportGrantsPage";
 import { UsagePage } from "../../src/spa/admin/UsagePage";
 import { UsersPage } from "../../src/spa/admin/UsersPage";
 import { WorkspacesPage, WorkspacesTable } from "../../src/spa/admin/WorkspacesPage";
-import type { WorkspaceRow } from "../../src/spa/admin/api";
+import { WorkspaceCreditGrantDialog } from "../../src/spa/admin/WorkspaceCreditGrantDialog";
+import { readWorkspaceBilling, type WorkspaceRow } from "../../src/spa/admin/api";
 import { installDom } from "./dom";
 
 const realFetch = globalThis.fetch;
@@ -1943,7 +1944,8 @@ describe("Workspaces screen", () => {
   test("rows show owner, counts, seat headroom, plan name and creation date", async () => {
     const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }));
     const acme = rowContaining(surface, "Acme");
-    expect(acme?.textContent).toContain("ws_1");
+    expect(acme?.textContent).toContain("acme");
+    expect(acme?.querySelector("td code")?.getAttribute("title")).toContain("ws_1");
     expect(acme?.textContent).toContain("octocat");
     expect(acme?.textContent).toContain("3");
     expect(acme?.textContent).toContain("1 pending");
@@ -2398,6 +2400,7 @@ describe("Workspaces screen", () => {
           busy: false,
           onPlanChange: noop,
           onEditSlug: noop,
+          onOpenGrant: noop,
         }),
       );
     try {
@@ -2748,6 +2751,12 @@ describe("Workspaces screen — billing troubleshooting dialog", () => {
       },
     ],
     deferred: [],
+    pagination: {
+      lots: { page: 1, limit: 50, total: 1, pageCount: 1 },
+      ledger: { page: 1, limit: 50, total: 1, pageCount: 1 },
+      inbox: { page: 1, limit: 50, total: 1, pageCount: 1 },
+    },
+    totals: { lots: 1, ledger: 1, inbox: 1, deferred: 0 },
   };
 
   test("opens the read-only billing view and submits a comp Credit grant in micro-Credits", async () => {
@@ -2805,6 +2814,316 @@ describe("Workspaces screen — billing troubleshooting dialog", () => {
       );
     } finally {
       await surface.close();
+    }
+  });
+});
+
+describe("Workspaces row identity and standalone Credit grant", () => {
+  const BILLING_VIEW_WITH_PAGINATION = {
+    workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+    plan: { id: "pro", name: "Pro" },
+    subscription: {
+      status: "active",
+      paymentStatus: "current",
+      currentPeriodStart: "2026-11-15T00:00:00.000Z",
+      currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      graceUntil: null,
+      catalogVersionId: null,
+    },
+    projection: null,
+    lots: [],
+    ledger: [],
+    inbox: [],
+    deferred: [],
+    pagination: {
+      lots: { page: 1, limit: 50, total: 1, pageCount: 1 },
+      ledger: { page: 1, limit: 50, total: 1, pageCount: 1 },
+      inbox: { page: 1, limit: 50, total: 1, pageCount: 1 },
+    },
+    totals: { lots: 1, ledger: 1, inbox: 1, deferred: 0 },
+  };
+
+  const rowAction = (surface: Surface, rowLabel: string, actionLabel: string): DomElement | null =>
+    [...(rowContaining(surface, rowLabel)?.querySelectorAll("button") ?? [])].find(
+      (node) => node.textContent === actionLabel,
+    ) ?? null;
+
+  const lineOne = (surface: Surface, rowLabel: string): HTMLElement => {
+    const line1 = rowContaining(surface, rowLabel)?.querySelector('[data-slot="workspace-identity"]');
+    if (!(line1 instanceof HTMLElement)) throw new Error("workspace line 1 missing");
+    return line1;
+  };
+
+  const lineTwo = (surface: Surface, rowLabel: string): HTMLElement => {
+    const line2 = rowContaining(surface, rowLabel)?.querySelector('[data-slot="workspace-actions"]');
+    if (!(line2 instanceof HTMLElement)) throw new Error("workspace line 2 missing");
+    return line2;
+  };
+
+  const submitDialog = async (surface: Surface): Promise<void> => {
+    await act(async () => {
+      surface.win.document
+        .querySelector('[data-slot="dialog-content"] form')
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+  };
+
+  test("line 1 deduplicates slug === id, keeps raw id off line 1 in a tooltip when slug !== id, and line 2 has only ghost xs actions", async () => {
+    const identical = { ...WORKSPACES[0]!, id: "ws_identical_9", slug: "ws_identical_9", name: "Alpha" };
+    const distinct = { ...WORKSPACES[1]!, id: "ws_raw_7f3a", slug: "guild", name: "Guild" };
+    const surface = await workspacesScreen(() => json({ workspaces: [identical, distinct] }));
+    try {
+      const sameLine1 = lineOne(surface, "Alpha");
+      expect(sameLine1.textContent).toContain("ws_identical_9");
+      expect(sameLine1.textContent?.split("ws_identical_9")).toHaveLength(2);
+
+      const diffLine1 = lineOne(surface, "Guild");
+      expect(diffLine1.textContent).toContain("guild");
+      expect(diffLine1.textContent).not.toContain("ws_raw_7f3a");
+      expect(diffLine1.querySelector("code")?.getAttribute("title")).toContain("ws_raw_7f3a");
+
+      for (const [label, expected] of [
+        ["Alpha", ["Edit slug", "Billing", "Grant Credits"]],
+        ["Guild", ["Edit slug", "Billing", "Grant Credits"]],
+      ] as const) {
+        const buttons = [...lineTwo(surface, label).querySelectorAll("button")];
+        expect(buttons.map((node) => node.textContent)).toEqual([...expected]);
+        for (const button of buttons) {
+          expect(button.getAttribute("data-variant")).toBe("ghost");
+          expect(button.getAttribute("data-size")).toBe("xs");
+        }
+      }
+
+      const zh = await workspacesScreen(() => json({ workspaces: [distinct] }), "zh_CN");
+      try {
+        expect(
+          [...lineTwo(zh, "Guild").querySelectorAll("button")].map((node) => node.textContent),
+        ).toEqual(["编辑 slug", "账单", "额度赠予"]);
+      } finally {
+        await zh.close();
+      }
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("readWorkspaceBilling serializes query parameters and parses pagination and totals", async () => {
+    const { cleanup } = installDom("http://localhost/_internal_admin");
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return json(BILLING_VIEW_WITH_PAGINATION);
+    }) as typeof fetch;
+    try {
+      const view = await readWorkspaceBilling("ws_1", {
+        lotsPage: 2,
+        ledgerPage: 3,
+        inboxPage: 4,
+        limit: 25,
+        inboxOutcome: "deferred",
+        inboxQuery: "evt-1",
+      });
+      expect(view.pagination.lots).toEqual({ page: 1, limit: 50, total: 1, pageCount: 1 });
+      expect(view.totals).toEqual({ lots: 1, ledger: 1, inbox: 1, deferred: 0 });
+      const url = new URL(urls[0]!, "http://localhost");
+      expect(url.pathname).toBe("/_internal_admin/api/workspaces/ws_1/billing");
+      expect(url.searchParams.get("lotsPage")).toBe("2");
+      expect(url.searchParams.get("ledgerPage")).toBe("3");
+      expect(url.searchParams.get("inboxPage")).toBe("4");
+      expect(url.searchParams.get("limit")).toBe("25");
+      expect(url.searchParams.get("inboxOutcome")).toBe("deferred");
+      expect(url.searchParams.get("inboxQuery")).toBe("evt-1");
+
+      await readWorkspaceBilling("ws_1");
+      expect(urls[1]).toBe("/_internal_admin/api/workspaces/ws_1/billing");
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("row Grant Credits opens a sm:max-w-lg dialog with name/slug/id and issues zero billing-history fetches", async () => {
+    const surface = await workspacesScreen((request) => {
+      if (request.url.includes("/api/workspaces/ws_1/billing")) {
+        return json(BILLING_VIEW_WITH_PAGINATION);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.className).toContain("sm:max-w-lg");
+      expect(dialog?.textContent).toContain("Acme");
+      expect(dialog?.textContent).toContain("acme");
+      expect(dialog?.textContent).toContain("ws_1");
+      expect(
+        surface.sent.filter(
+          (request) => request.method === "GET" && request.url.includes("/api/workspaces/ws_1/billing"),
+        ),
+      ).toHaveLength(0);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("grant amount parses up to six decimals, rejects non-positive or 7+ decimals, keeps expiry optional and reason required", async () => {
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g1" }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      const dialog = () => surface.win.document.querySelector('[data-slot="dialog-content"]')!;
+
+      await surface.type('input[name="amountCredits"]', "0");
+      await surface.type('input[name="reason"]', "round down");
+      await submitDialog(surface);
+      await surface.type('input[name="amountCredits"]', "1.1234567");
+      await submitDialog(surface);
+      await surface.type('input[name="amountCredits"]', "1e2");
+      await submitDialog(surface);
+      expect(surface.sent.filter((request) => request.method === "POST")).toHaveLength(0);
+      expect(dialog().textContent).toContain("Enter a positive Credit amount and a reason.");
+
+      await surface.type('input[name="amountCredits"]', " 12.345678 ");
+      await surface.type('input[name="reason"]', "   ");
+      await submitDialog(surface);
+      expect(surface.sent.filter((request) => request.method === "POST")).toHaveLength(0);
+
+      await surface.type('input[name="reason"]', "  fractional grant  ");
+      await submitDialog(surface);
+      let posts = surface.sent.filter((request) => request.method === "POST");
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.body).toMatchObject({ amountMicros: 12_345_678, reason: "fractional grant" });
+      expect("expiresAt" in (posts[0]?.body as object)).toBe(false);
+
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      await surface.type('input[name="amountCredits"]', "0.000001");
+      await surface.type('input[name="expiresOn"]', "2027-03-31");
+      await surface.type('input[name="reason"]', "one micro");
+      await submitDialog(surface);
+      posts = surface.sent.filter((request) => request.method === "POST");
+      expect(posts).toHaveLength(2);
+      expect(posts[1]?.body).toMatchObject({
+        amountMicros: 1,
+        expiresAt: "2027-03-31T23:59:59.000Z",
+        reason: "one micro",
+      });
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("failed grant keeps the draft and retries unchanged facts with the same intentKey", async () => {
+    let failures = 3;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        if (failures > 0) {
+          failures -= 1;
+          return json({ error: "temporary refusal" }, 503);
+        }
+        return json({ grantId: "g-ok" }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      await surface.type('input[name="amountCredits"]', "50.25");
+      await surface.type('input[name="expiresOn"]', "2027-03-31");
+      await surface.type('input[name="reason"]', "outage compensation");
+      await submitDialog(surface);
+      await submitDialog(surface);
+
+      const postsBeforeSuccess = surface.sent.filter((request) => request.method === "POST");
+      expect(postsBeforeSuccess).toHaveLength(2);
+      const firstBody = postsBeforeSuccess[0]?.body as { intentKey: string };
+      const secondBody = postsBeforeSuccess[1]?.body as { intentKey: string };
+      expect(firstBody.intentKey).toBeTruthy();
+      expect(secondBody.intentKey).toBe(firstBody.intentKey);
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).not.toBeNull();
+      expect(surface.win.document.querySelector('[role="alert"]')?.textContent).toContain("Could not grant Credits.");
+      expect(
+        (surface.win.document.querySelector('input[name="amountCredits"]') as unknown as HTMLInputElement).value,
+      ).toBe("50.25");
+      expect(
+        (surface.win.document.querySelector('input[name="expiresOn"]') as unknown as HTMLInputElement).value,
+      ).toBe("2027-03-31");
+      expect(
+        (surface.win.document.querySelector('input[name="reason"]') as unknown as HTMLInputElement).value,
+      ).toBe("outage compensation");
+
+      await surface.type('input[name="reason"]', "changed reason");
+      await submitDialog(surface);
+      const thirdPost = surface.sent.filter((request) => request.method === "POST")[2]?.body as {
+        intentKey: string;
+      };
+      expect(thirdPost.intentKey).not.toBe(firstBody.intentKey);
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("successful grant closes the dialog, notifies the page, and refreshes via onGranted", async () => {
+    const pageSurface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g-1" }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      const readsBefore = pageSurface.sent.filter(
+        (request) => request.method === "GET" && request.url.startsWith("/_internal_admin/api/workspaces"),
+      ).length;
+      await pageSurface.click(rowAction(pageSurface, "Acme", "Grant Credits"));
+      await pageSurface.type('input[name="amountCredits"]', "2.5");
+      await pageSurface.type('input[name="reason"]', "manual correction");
+      await submitDialog(pageSurface);
+      expect(pageSurface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
+      expect(
+        [...pageSurface.container.querySelectorAll('[role="status"]')].some((node) =>
+          node.textContent?.includes("Comp grant applied."),
+        ),
+      ).toBe(true);
+      expect(
+        pageSurface.sent.filter(
+          (request) => request.method === "GET" && request.url.startsWith("/_internal_admin/api/workspaces"),
+        ).length,
+      ).toBeGreaterThan(readsBefore);
+    } finally {
+      await pageSurface.close();
+    }
+
+    const onGranted = jest.fn();
+    let closed = 0;
+    const standalone = await mount(
+      createElement(WorkspaceCreditGrantDialog, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {
+          closed += 1;
+        },
+        onGranted,
+      }),
+      (request) =>
+        request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")
+          ? json({ grantId: "g-direct" }, 201)
+          : json({ workspaces: WORKSPACES }),
+    );
+    try {
+      await standalone.type('input[name="amountCredits"]', "1.25");
+      await standalone.type('input[name="reason"]', "direct grant");
+      await submitDialog(standalone);
+      expect(onGranted).toHaveBeenCalledTimes(1);
+      expect(closed).toBe(1);
+      expect(standalone.sent.some((request) => request.url.includes("/billing"))).toBe(false);
+    } finally {
+      await standalone.close();
     }
   });
 });

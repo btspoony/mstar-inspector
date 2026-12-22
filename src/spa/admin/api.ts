@@ -1268,6 +1268,34 @@ export async function readWorkspaces(request: AdminListRequest): Promise<Workspa
     pagination: paginationOf(body),
   };
 }
+export type WorkspaceBillingInboxOutcome = "applied" | "ignored_stale" | "deferred";
+
+export type WorkspaceBillingQuery = {
+  lotsPage?: number;
+  ledgerPage?: number;
+  inboxPage?: number;
+  limit?: number;
+  inboxOutcome?: WorkspaceBillingInboxOutcome | null;
+  inboxQuery?: string;
+};
+
+export type WorkspaceBillingPageMeta = {
+  page: number;
+  limit: number;
+  total: number;
+  pageCount: number;
+};
+
+function billingPageMeta(value: unknown, what: string): WorkspaceBillingPageMeta {
+  const row = map(value, what);
+  return {
+    page: num(row, "page"),
+    limit: num(row, "limit"),
+    total: num(row, "total"),
+    pageCount: num(row, "pageCount"),
+  };
+}
+
 /** One workspace's read-only billing troubleshooting view. */
 export type WorkspaceBillingView = {
   workspace: { id: string; name: string; slug: string };
@@ -1320,10 +1348,31 @@ export type WorkspaceBillingView = {
     appliedAt: string | null;
     supersededAt: string | null;
   }>;
+  pagination: {
+    lots: WorkspaceBillingPageMeta;
+    ledger: WorkspaceBillingPageMeta;
+    inbox: WorkspaceBillingPageMeta;
+  };
+  totals: { lots: number; ledger: number; inbox: number; deferred: number };
 };
-export async function readWorkspaceBilling(workspaceId: string): Promise<WorkspaceBillingView> {
+export async function readWorkspaceBilling(
+  workspaceId: string,
+  query?: WorkspaceBillingQuery,
+): Promise<WorkspaceBillingView> {
+  const params = new URLSearchParams();
+  if (query?.lotsPage !== undefined) params.set("lotsPage", String(query.lotsPage));
+  if (query?.ledgerPage !== undefined) params.set("ledgerPage", String(query.ledgerPage));
+  if (query?.inboxPage !== undefined) params.set("inboxPage", String(query.inboxPage));
+  if (query?.limit !== undefined) params.set("limit", String(query.limit));
+  if (query?.inboxOutcome != null) params.set("inboxOutcome", query.inboxOutcome);
+  if (query?.inboxQuery !== undefined && query.inboxQuery.trim() !== "") {
+    params.set("inboxQuery", query.inboxQuery.trim());
+  }
+  const search = params.toString();
   const body = map(
-    await fetchJson(`${BASE}/workspaces/${encodeURIComponent(workspaceId)}/billing`),
+    await fetchJson(
+      `${BASE}/workspaces/${encodeURIComponent(workspaceId)}/billing${search === "" ? "" : `?${search}`}`,
+    ),
     "workspace billing response",
   );
   const workspace = map(body.workspace, "workspace");
@@ -1388,6 +1437,23 @@ export async function readWorkspaceBilling(workspaceId: string): Promise<Workspa
       appliedAt: maybeText(row, "appliedAt"),
       supersededAt: maybeText(row, "supersededAt"),
     })),
+    pagination: (() => {
+      const paging = map(body.pagination, "pagination");
+      return {
+        lots: billingPageMeta(paging.lots, "pagination.lots"),
+        ledger: billingPageMeta(paging.ledger, "pagination.ledger"),
+        inbox: billingPageMeta(paging.inbox, "pagination.inbox"),
+      };
+    })(),
+    totals: (() => {
+      const totals = map(body.totals, "totals");
+      return {
+        lots: num(totals, "lots"),
+        ledger: num(totals, "ledger"),
+        inbox: num(totals, "inbox"),
+        deferred: num(totals, "deferred"),
+      };
+    })(),
   };
 }
 export type CreditGrantInput = {

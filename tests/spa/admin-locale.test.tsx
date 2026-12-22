@@ -73,6 +73,15 @@ describe("admin App locale plumbing", () => {
     await cleanup();
   });
 
+  test("standalone credit grant row and dialog labels exist atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.grantAction")).toBe("Grant Credits");
+    expect(t("zh_CN", "admin.workspaces.grantAction")).toBe("额度赠予");
+    expect(t("en", "admin.workspaces.grantAria", { name: "Acme" })).toBe("Grant Credits to Acme");
+    expect(t("zh_CN", "admin.workspaces.grantAria", { name: "Acme" })).toBe("为 Acme 赠予额度");
+    expect(t("en", "admin.workspaces.grantDialogDescription").length).toBeGreaterThan(0);
+    expect(t("zh_CN", "admin.workspaces.grantDialogDescription").length).toBeGreaterThan(0);
+  });
+
   test("admin save labels use the shared verb-only copy in both locales", () => {
     for (const key of [
       "admin.runtime.reconcileSave",

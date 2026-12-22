@@ -492,6 +492,10 @@ export const enAdmin = {
       billingGrantSaved: "Comp grant applied.",
       billingGrantInvalid: "Enter a positive Credit amount and a reason.",
       billingGrantFailed: "Could not grant Credits.",
+      grantAction: "Grant Credits",
+      grantAria: "Grant Credits to {name}",
+      grantDialogDescription:
+        "Adds an audited comp Credit lot without loading billing history. Amount supports up to 6 decimal places.",
     },
     bots: {
       description:

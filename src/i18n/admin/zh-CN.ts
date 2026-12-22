@@ -473,6 +473,9 @@ export const zhCNAdmin: AdminDictionary = {
       billingGrantSaved: "补偿赠予已生效。",
       billingGrantInvalid: "请输入正数金额与原因。",
       billingGrantFailed: "无法赠予额度。",
+      grantAction: "额度赠予",
+      grantAria: "为 {name} 赠予额度",
+      grantDialogDescription: "添加经审计的补偿额度批次，不加载账单历史。金额最多支持 6 位小数。",
     },
     bots: {
       description:
