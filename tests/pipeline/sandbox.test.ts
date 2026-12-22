@@ -1708,34 +1708,35 @@ describe("SandboxV1 absolute exec deadline", () => {
     const clock = Bun.spawnSync(["/bin/sh", "-c", "date +%s%3N 2>/dev/null"]).stdout.toString().trim();
     const millisecondClock = /^\d{13}$/.test(clock);
 
+    const nowSeconds = 1_800_000_000;
+    const nowMs = nowSeconds * 1000;
+    function runProbe(deadlineMs: number) {
+      const dateStub = millisecondClock
+        ? `date() { echo ${nowMs}; }`
+        : `date() { if [ "$1" = "+%s" ]; then echo ${nowSeconds}; else echo 1234567890123456789; fi; }`;
+      return Bun.spawnSync([
+        "/bin/sh",
+        "-c",
+        `${dateStub}; ${EXEC_PROBE_DEADLINE_WRAPPER}`,
+        "mstar-probe",
+        String(deadlineMs),
+        "printf ok",
+      ]);
+    }
+
     // 800 ms left: inside the paid process's kill reserve and inside the final
     // second. The host admitted it, so the probe starts and answers.
-    const inside = Date.now() + 800;
-    const ran = Bun.spawnSync([
-      "/bin/sh",
-      "-c",
-      EXEC_PROBE_DEADLINE_WRAPPER,
-      "mstar-probe",
-      String(inside),
-      "printf ok",
-    ]);
-    expect(ran.stdout.toString()).toBe("ok");
+    const ran = runProbe(nowMs + 800);
+    expect(ran.stderr.toString()).toBe("");
     expect(ran.exitCode).toBe(0);
+    expect(ran.stdout.toString()).toBe("ok");
 
     // A window the clock can PROVE spent always refuses in the wrapper itself,
     // with the sentinel the paid wrapper also uses.
-    const past = Date.now() - (millisecondClock ? 1 : 2_000);
-    const refused = Bun.spawnSync([
-      "/bin/sh",
-      "-c",
-      EXEC_PROBE_DEADLINE_WRAPPER,
-      "mstar-probe",
-      String(past),
-      "printf ok",
-    ]);
+    const refused = runProbe(nowMs - (millisecondClock ? 1 : 2_000));
     expect(refused.exitCode).toBe(125);
-    expect(refused.stdout.toString()).toBe("");
     expect(refused.stderr.toString()).toContain(EXEC_DEADLINE_REFUSED_SENTINEL);
+    expect(refused.stdout.toString()).toBe("");
   });
 });
 
