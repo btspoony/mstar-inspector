@@ -96,8 +96,12 @@ function deferredStatus(
   locale: Locale,
   row: WorkspaceBillingView["deferred"][number],
 ): { label: string; tone: StatusTone } {
-  if (row.supersededAt !== null) return { label: "superseded", tone: "neutral" };
-  if (row.appliedAt !== null) return { label: "applied", tone: "success" };
+  if (row.supersededAt !== null) {
+    return { label: t(locale, "admin.workspaces.billingDeferredStatusSuperseded"), tone: "neutral" };
+  }
+  if (row.appliedAt !== null) {
+    return { label: t(locale, "admin.workspaces.billingDeferredStatusApplied"), tone: "success" };
+  }
   return { label: t(locale, "admin.workspaces.billingDeferredPending"), tone: "warn" };
 }
 
@@ -210,7 +214,7 @@ export function WorkspaceBillingSheet({
   }, [workspace.id, lotsPage, ledgerPage, inboxPage, inboxOutcome, deferredInboxQuery, reloadTick]);
 
   const retry = (): void => setReloadTick((previous) => previous + 1);
-  // A failed request describes only the tab whose facts differ from the loaded view.
+  // A same-facts failure applies to the whole loaded response; otherwise only the tab whose facts differ.
   const errorFor = (tabName: "lots" | "ledger" | "inbox"): string | null => {
     if (error === null || loadedRequest === null) return null;
     const sameFacts =
@@ -219,7 +223,7 @@ export function WorkspaceBillingSheet({
       error.request.inboxPage === loadedRequest.inboxPage &&
       error.request.inboxOutcome === loadedRequest.inboxOutcome &&
       error.request.inboxQuery === loadedRequest.inboxQuery;
-    if (sameFacts) return tabName === tab ? error.message : null;
+    if (sameFacts) return error.message;
     if (tabName === "inbox") {
       return error.request.inboxPage !== loadedRequest.inboxPage ||
         error.request.inboxOutcome !== loadedRequest.inboxOutcome ||

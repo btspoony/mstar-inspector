@@ -460,6 +460,8 @@ export const zhCNAdmin: AdminDictionary = {
       billingInboxEmpty: "暂无收件箱事件。",
       billingDeferredHeading: "延迟事件",
       billingDeferredPending: "待处理",
+      billingDeferredStatusApplied: "已应用",
+      billingDeferredStatusSuperseded: "已取代",
       billingOutcomeFilterLabel: "事件结果筛选",
       billingOutcomeAll: "全部",
       billingInboxSearchLabel: "搜索计费事件",

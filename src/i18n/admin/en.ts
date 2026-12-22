@@ -478,6 +478,8 @@ export const enAdmin = {
       billingInboxEmpty: "No inbox events.",
       billingDeferredHeading: "Deferred events",
       billingDeferredPending: "pending",
+      billingDeferredStatusApplied: "applied",
+      billingDeferredStatusSuperseded: "superseded",
       billingOutcomeFilterLabel: "Outcome filter",
       billingOutcomeAll: "All",
       billingInboxSearchLabel: "Search billing events",

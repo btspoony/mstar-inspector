@@ -345,7 +345,7 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
     expect(body.totals).toEqual({ lots: 125, ledger: 125, inbox: 125, deferred: 3 });
   });
 
-  test("filters inbox by outcome and case-insensitive trimmed search with instr(lower(...))", async () => {
+  test("filters inbox by outcome and case-insensitive trimmed search", async () => {
     const db = seedPagedBilling();
 
     const deferred = await adminRequest(
@@ -422,15 +422,77 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
     expect(blank.status).toBe(200);
     expect(((await blank.json()) as PagedBillingBody).pagination.inbox.total).toBe(125);
 
-    const captured = capturingDb(db);
-    const filtered = await adminRequest(
-      captured.db,
-      "/api/workspaces/ws-paged/billing?inboxQuery=GATEWAY",
+    const literalPercent = await adminRequest(
+      db,
+      "/api/workspaces/ws-paged/billing?inboxQuery=%25&limit=50",
       { method: "GET" },
     );
-    expect(filtered.status).toBe(200);
-    expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
-    expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
+    expect(literalPercent.status).toBe(200);
+    const literalPercentBody = (await literalPercent.json()) as PagedBillingBody;
+    expect(literalPercentBody.inbox).toEqual([]);
+    expect(literalPercentBody.pagination.inbox).toEqual({ page: 1, limit: 50, total: 0, pageCount: 0 });
+    expect(literalPercentBody.totals.inbox).toBe(0);
+
+    const literalUnderscore = await adminRequest(
+      db,
+      "/api/workspaces/ws-paged/billing?inboxQuery=_&limit=50",
+      { method: "GET" },
+    );
+    expect(literalUnderscore.status).toBe(200);
+    const literalUnderscoreBody = (await literalUnderscore.json()) as PagedBillingBody;
+    expect(literalUnderscoreBody.inbox).toHaveLength(25);
+    expect(
+      literalUnderscoreBody.inbox.every((row) => row.type === "credit.comp_granted"),
+    ).toBe(true);
+    expect(literalUnderscoreBody.pagination.inbox).toEqual({
+      page: 1,
+      limit: 50,
+      total: 25,
+      pageCount: 1,
+    });
+  });
+
+  test("treats percent and underscore in inbox search as literal characters", async () => {
+    const db = seedPagedBilling();
+    const ts = "2026-11-15T00:00:00.000Z";
+    db.raw
+      .prepare(
+        `INSERT INTO billing_events
+           (source, source_event_id, workspace_id, sequence, type, occurred_at, effective_at, payload, payload_hash, outcome, received_at)
+         VALUES ('gateway', 'evt-%-literal', 'ws-paged', 126, 'review.consumed', ?, ?, '{}', 'hash-literal', 'applied', ?)`,
+      )
+      .run(ts, ts, ts);
+
+    const byPercent = await adminRequest(
+      db,
+      "/api/workspaces/ws-paged/billing?inboxQuery=%25&limit=50",
+      { method: "GET" },
+    );
+    expect(byPercent.status).toBe(200);
+    const byPercentBody = (await byPercent.json()) as PagedBillingBody;
+    expect(byPercentBody.inbox.map((row) => row.sourceEventId)).toEqual(["evt-%-literal"]);
+    expect(byPercentBody.pagination.inbox.total).toBe(1);
+
+    const byUnderscore = await adminRequest(
+      db,
+      "/api/workspaces/ws-paged/billing?inboxQuery=_&limit=50",
+      { method: "GET" },
+    );
+    expect(byUnderscore.status).toBe(200);
+    const byUnderscoreBody = (await byUnderscore.json()) as PagedBillingBody;
+    expect(byUnderscoreBody.inbox).toHaveLength(25);
+    expect(byUnderscoreBody.inbox.every((row) => row.type === "credit.comp_granted")).toBe(true);
+    expect(byUnderscoreBody.pagination.inbox.total).toBe(25);
+
+    const byExactWildcardMix = await adminRequest(
+      db,
+      "/api/workspaces/ws-paged/billing?inboxQuery=evt-%25-literal&limit=50",
+      { method: "GET" },
+    );
+    expect(byExactWildcardMix.status).toBe(200);
+    expect(((await byExactWildcardMix.json()) as PagedBillingBody).inbox.map((row) => row.sourceEventId)).toEqual([
+      "evt-%-literal",
+    ]);
   });
 
   test("searches inbox by sequence substring while preserving opaque event ID lookup", async () => {
@@ -485,16 +547,6 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
     const bySubstringBody = (await bySubstring.json()) as PagedBillingBody;
     expect(bySubstringBody.inbox.map((row) => row.sourceEventId)).toEqual(["evt-9f3a1c"]);
     expect(bySubstringBody.pagination.inbox.total).toBe(1);
-
-    const captured = capturingDb(db);
-    const capturedRes = await adminRequest(
-      captured.db,
-      "/api/workspaces/ws-opaque/billing?inboxQuery=121&limit=100",
-      { method: "GET" },
-    );
-    expect(capturedRes.status).toBe(200);
-    expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
-    expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
   });
 
   test("invalid paging and filters answer 400 before any billing list read", async () => {

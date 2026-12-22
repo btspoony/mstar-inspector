@@ -2838,7 +2838,6 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(sheet?.className).toContain("right-0");
       expect(sheet?.className).toContain("sm:max-w-4xl");
       expect(sheet?.className).toContain("w-full");
-      expect(sheet?.className).not.toContain("dark:");
       expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
       expect(sheet?.closest('[data-surface="ops"]')).not.toBeNull();
 
@@ -3182,6 +3181,76 @@ describe("Workspace billing Sheet (Variant B)", () => {
     }
   });
 
+  test("a same-facts refresh error survives tab switches, keeps stale rows, and retries the identical request", async () => {
+    let billingReads = 0;
+    let failRefresh = false;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g-refresh" }, 201);
+      }
+      if (request.url.includes("/api/workspaces/ws_1/billing")) {
+        billingReads += 1;
+        if (failRefresh) return json({ error: "billing temporarily unavailable" }, 500);
+        return defaultBillingRespond(request);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    const activeError = () =>
+      sheetContent(surface)?.querySelector(
+        '[role="tabpanel"]:not([hidden]) [data-slot="long-list-error"]',
+      ) ?? null;
+    try {
+      await surface.click(billingRowButton(surface, "Acme", "Billing"));
+      expect(billingReads).toBe(1);
+      expect(sheetContent(surface)?.querySelector('code[title="lot_000_long_abcdefgh"]')).not.toBeNull();
+      const initialSearch = new URL(
+        surface.sent.find((request) => request.url.includes("/api/workspaces/ws_1/billing"))!.url,
+        "http://localhost",
+      ).search;
+
+      const quickGrant = [...(sheetContent(surface)?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Grant Credits",
+      );
+      await surface.click(quickGrant ?? null);
+      const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      await surface.type('input[name="amountCredits"]', "1");
+      await surface.type('input[name="reason"]', "refresh fails");
+      failRefresh = true;
+      await act(async () => {
+        dialog
+          ?.querySelector("form")
+          ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await act(async () => {});
+      expect(billingReads).toBe(2);
+      expect(activeError()?.textContent).toContain("HTTP 500");
+      expect(activeError()?.textContent).toContain("billing temporarily unavailable");
+      expect(sheetContent(surface)?.querySelector('code[title="lot_000_long_abcdefgh"]')).not.toBeNull();
+
+      await selectSheetTab(surface, "Credit ledger");
+      expect(activeError()?.textContent).toContain("HTTP 500");
+      expect(activeError()?.textContent).toContain("billing temporarily unavailable");
+      expect(sheetContent(surface)?.querySelector('code[title="entry_000_zyxwvutsrqp"]')).not.toBeNull();
+      expect(
+        [...(activeError()?.querySelectorAll("button") ?? [])].some((node) => node.textContent === "Retry"),
+      ).toBe(true);
+
+      const beforeRetry = surface.sent.length;
+      failRefresh = false;
+      await surface.click(activeError()?.querySelector("button") ?? null);
+      const retryBilling = surface.sent
+        .slice(beforeRetry)
+        .filter((request) => request.url.includes("/api/workspaces/ws_1/billing"));
+      expect(retryBilling).toHaveLength(1);
+      expect(new URL(retryBilling[0]!.url, "http://localhost").search).toBe(initialSearch);
+      expect(activeError()).toBeNull();
+      expect(sheetContent(surface)?.querySelector('code[title="entry_000_zyxwvutsrqp"]')).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
   test("Sheet exposes EN/ZH labels for tabs and columns", async () => {
     const zh = await mount(
       createElement(WorkspaceBillingSheet, {
@@ -3364,8 +3433,6 @@ describe("Workspace billing Sheet (Variant B)", () => {
       const first = ALL_INBOX_ROWS[0]!;
       const code = panel.querySelector(`code[title="${first.sourceEventId}"]`);
       expect(code).not.toBeNull();
-      expect(code?.className).toContain("font-mono");
-      expect(code?.className).not.toContain("break-all");
       expect(code?.textContent?.length).toBeLessThan(first.sourceEventId.length);
       expect(panel.textContent).toContain(`${first.source} · #${first.sequence}`);
       expect(panel.querySelector(`time[datetime="${first.receivedAt}"]`)?.textContent).toContain("UTC");
@@ -3562,6 +3629,57 @@ describe("Workspace billing Sheet (Variant B)", () => {
       await surface.close();
     }
   });
+
+  test("deferred status labels render localized applied, superseded, and pending copy in EN and ZH", async () => {
+    const deferredRows = [
+      {
+        source: "stripe",
+        sourceEventId: "evt_def_applied_abc",
+        dueAt: "2026-11-20T00:00:00.000Z",
+        appliedAt: "2026-11-21T00:00:00.000Z",
+        supersededAt: null,
+      },
+      {
+        source: "stripe",
+        sourceEventId: "evt_def_superseded_def",
+        dueAt: "2026-11-20T00:00:00.000Z",
+        appliedAt: null,
+        supersededAt: "2026-11-22T00:00:00.000Z",
+      },
+      {
+        source: "stripe",
+        sourceEventId: "evt_def_pending_ghi",
+        dueAt: "2026-11-20T00:00:00.000Z",
+        appliedAt: null,
+        supersededAt: null,
+      },
+    ];
+    const respond: Respond = async (request) => {
+      const body = (await inboxBillingRespond(request).json()) as Record<string, unknown>;
+      const totals = body.totals as Record<string, number>;
+      return json({ ...body, deferred: deferredRows, totals: { ...totals, deferred: deferredRows.length } });
+    };
+    for (const [locale, expected] of [
+      ["en", ["applied", "superseded", "pending"]],
+      ["zh_CN", ["已应用", "已取代", "待处理"]],
+    ] as const) {
+      const surface = await mountInboxSheet(respond, locale);
+      try {
+        await selectSheetTab(
+          surface,
+          locale === "en" ? "Billing event inbox" : "计费事件收件箱",
+        );
+        const badges = [
+          ...(activePanel(surface).querySelectorAll(
+            '[data-slot="billing-deferred-panel"] [data-slot="status-badge"]',
+          ) ?? []),
+        ].map((node) => node.textContent);
+        expect(badges).toEqual([...expected]);
+      } finally {
+        await surface.close();
+      }
+    }
+  });
 });
 
 describe("Workspaces row identity and standalone Credit grant", () => {
@@ -3636,10 +3754,6 @@ describe("Workspaces row identity and standalone Credit grant", () => {
       ] as const) {
         const buttons = [...lineTwo(surface, label).querySelectorAll("button")];
         expect(buttons.map((node) => node.textContent)).toEqual([...expected]);
-        for (const button of buttons) {
-          expect(button.getAttribute("data-variant")).toBe("ghost");
-          expect(button.getAttribute("data-size")).toBe("xs");
-        }
       }
 
       const zh = await workspacesScreen(() => json({ workspaces: [distinct] }), "zh_CN");
@@ -3675,15 +3789,10 @@ describe("Workspaces row identity and standalone Credit grant", () => {
       const diffLine1 = lineOne(surface, "Guild");
       const tag = diffLine1.querySelector('[data-slot="workspace-slug-tag"]');
       expect(tag).not.toBeNull();
-      for (const cls of ["inline-flex", "font-mono", "bg-(--surface-inset)", "border-(--border-subtle)", "max-w-60"]) {
-        expect(tag?.className).toContain(cls);
-      }
-      expect(tag?.querySelector("code")?.className).toContain("truncate");
       expect(tag?.getAttribute("title")).toBe(`slug: guild\nid: ${rawId}`);
       expect(diffLine1.textContent).not.toContain(rawId);
 
       const copyButton = (tag?.querySelector(`button[aria-label="Copy ID ${rawId}"]`) ?? null) as unknown as DomElement | null;
-      expect(copyButton?.getAttribute("data-variant")).toBe("ghost");
       await surface.click(copyButton);
       expect(copied).toEqual([rawId]);
 

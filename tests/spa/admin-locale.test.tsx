@@ -78,8 +78,8 @@ describe("admin App locale plumbing", () => {
     expect(t("zh_CN", "admin.workspaces.grantAction")).toBe("额度赠予");
     expect(t("en", "admin.workspaces.grantAria", { name: "Acme" })).toBe("Grant Credits to Acme");
     expect(t("zh_CN", "admin.workspaces.grantAria", { name: "Acme" })).toBe("为 Acme 赠予额度");
-    expect(t("en", "admin.workspaces.grantDialogDescription").length).toBeGreaterThan(0);
-    expect(t("zh_CN", "admin.workspaces.grantDialogDescription").length).toBeGreaterThan(0);
+    expect(t("en", "admin.workspaces.grantDialogDescription")).not.toBe("admin.workspaces.grantDialogDescription");
+    expect(t("zh_CN", "admin.workspaces.grantDialogDescription")).not.toBe("admin.workspaces.grantDialogDescription");
   });
 
   test("grant success and retained-key retry copy interpolates atomically in EN and ZH", () => {
@@ -189,6 +189,10 @@ describe("admin App locale plumbing", () => {
     const zhTruncated = t("zh_CN", "admin.workspaces.billingDeferredTruncated", { shown: 50, total: 73 });
     expect(zhTruncated).toContain("50");
     expect(zhTruncated).toContain("73");
+    expect(t("en", "admin.workspaces.billingDeferredStatusApplied")).toBe("applied");
+    expect(t("zh_CN", "admin.workspaces.billingDeferredStatusApplied")).toBe("已应用");
+    expect(t("en", "admin.workspaces.billingDeferredStatusSuperseded")).toBe("superseded");
+    expect(t("zh_CN", "admin.workspaces.billingDeferredStatusSuperseded")).toBe("已取代");
   });
 
   test("admin save labels use the shared verb-only copy in both locales", () => {
