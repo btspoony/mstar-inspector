@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   BILLING_CATALOG_MAX_FUTURE_SKEW_MS,
@@ -7,6 +8,7 @@ import {
   ensureBillingCatalogSnapshot,
   quoteBillingCatalog,
   quoteBillingPlan,
+  type BillingCatalogPackInput,
   type BillingCatalogPlanInput,
   type BillingCatalogSnapshotInput,
 } from "../../src/store/billing-catalog";
@@ -1164,5 +1166,223 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       ignored: [],
       catalogVersions: { pro: `pro:${AT}` },
     });
+  });
+});
+
+function packInput(overrides: Partial<BillingCatalogPackInput> & { packId: string }): BillingCatalogPackInput {
+  return {
+    sku: overrides.packId,
+    priceCents: 1000,
+    currency: "USD",
+    billingPeriod: "one_time",
+    active: true,
+    ...overrides,
+  };
+}
+
+function topupVersionRows(
+  database: TestD1,
+): Array<{ id: string; pack_id: string; effective_from: string; price_cents: number | null; credit_micros: number; max_quantity: number }> {
+  return database.raw
+    .query(
+      `SELECT id, pack_id, effective_from, price_cents, credit_micros, max_quantity
+         FROM billing_topup_catalog_versions ORDER BY pack_id, effective_from`,
+    )
+    .all() as Array<{
+    id: string;
+    pack_id: string;
+    effective_from: string;
+    price_cents: number | null;
+    credit_micros: number;
+    max_quantity: number;
+  }>;
+}
+
+describe("Wire 1 packs stay additive to the subscription catalog", () => {
+  test("a subscription-only snapshot keeps the exact legacy digest bytes and omits pack fields", async () => {
+    const database = db();
+    const snapshot = syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]);
+    const outcome = await applyBillingCatalogSnapshot(database, snapshot, SYNC_NOW);
+
+    expect("packVersions" in outcome).toBe(false);
+    expect("ignoredPacks" in outcome).toBe(false);
+    const legacyCanonical = JSON.stringify({
+      version: 1,
+      generatedAt: AT,
+      plans: [
+        {
+          planId: "pro",
+          sku: "pro_monthly",
+          priceCents: 2000,
+          currency: "USD",
+          billingPeriod: "month",
+          active: true,
+        },
+      ],
+    });
+    const expectedDigest = createHash("sha256").update(legacyCanonical).digest("hex");
+    expect(
+      database.raw
+        .query("SELECT payload_digest FROM billing_catalog_sync WHERE id = 'catalog'")
+        .get(),
+    ).toEqual({ payload_digest: expectedDigest });
+  });
+
+  test("packs extend the canonical digest and CAS conflict coverage", async () => {
+    const database = db();
+    const base = {
+      ...syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+      packs: [packInput({ packId: "topup_100", priceCents: 1000 })],
+    };
+    expect(await applyBillingCatalogSnapshot(database, base, SYNC_NOW)).toMatchObject({
+      kind: "applied",
+      applied: 2,
+    });
+
+    const changedPack = {
+      ...syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+      packs: [packInput({ packId: "topup_100", priceCents: 1100 })],
+    };
+    expect(await applyBillingCatalogSnapshot(database, changedPack, SYNC_NOW)).toEqual({
+      kind: "conflict",
+    });
+    expect(topupVersionRows(database)).toEqual([
+      {
+        id: `topup_100:${AT}`,
+        pack_id: "topup_100",
+        effective_from: AT,
+        price_cents: 1000,
+        credit_micros: 100_000_000,
+        max_quantity: 10,
+      },
+    ]);
+  });
+
+  test("known packs append immutable versions, unknown packs are ignored cleanly, and inactive packs freeze NULL", async () => {
+    const database = db();
+    const outcome = await applyBillingCatalogSnapshot(
+      database,
+      {
+        ...syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+        packs: [
+          packInput({ packId: "topup_100", priceCents: 1000 }),
+          packInput({ packId: "ghost", priceCents: 500 }),
+        ],
+      },
+      SYNC_NOW,
+    );
+    expect(outcome).toEqual({
+      kind: "applied",
+      generatedAt: AT,
+      applied: 2,
+      unchanged: 0,
+      ignored: [],
+      catalogVersions: { pro: `pro:${AT}` },
+      packVersions: { topup_100: `topup_100:${AT}` },
+      ignoredPacks: ["ghost"],
+    });
+    expect(topupVersionRows(database)).toEqual([
+      {
+        id: `topup_100:${AT}`,
+        pack_id: "topup_100",
+        effective_from: AT,
+        price_cents: 1000,
+        credit_micros: 100_000_000,
+        max_quantity: 10,
+      },
+    ]);
+
+    const replay = await applyBillingCatalogSnapshot(
+      database,
+      {
+        ...syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+        packs: [
+          packInput({ packId: "topup_100", priceCents: 1000 }),
+          packInput({ packId: "ghost", priceCents: 500 }),
+        ],
+      },
+      SYNC_NOW,
+    );
+    expect(replay).toEqual({
+      kind: "replay",
+      generatedAt: AT,
+      applied: 0,
+      unchanged: 2,
+      ignored: [],
+      catalogVersions: { pro: `pro:${AT}` },
+      packVersions: { topup_100: `topup_100:${AT}` },
+      ignoredPacks: ["ghost"],
+    });
+
+    const inactive = await applyBillingCatalogSnapshot(
+      database,
+      {
+        ...syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], LATER),
+        packs: [packInput({ packId: "topup_100", priceCents: 1000, active: false })],
+      },
+      new Date(LATER),
+    );
+    expect(inactive).toMatchObject({
+      kind: "applied",
+      applied: 1,
+      packVersions: { topup_100: `topup_100:${LATER}` },
+    });
+    expect(topupVersionRows(database).at(-1)).toEqual({
+      id: `topup_100:${LATER}`,
+      pack_id: "topup_100",
+      effective_from: LATER,
+      price_cents: null,
+      credit_micros: 100_000_000,
+      max_quantity: 10,
+    });
+  });
+
+  test("identical pack terms stay unchanged and packVersions is omitted when none matched", async () => {
+    const database = db();
+    await applyBillingCatalogSnapshot(
+      database,
+      {
+        ...syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })]),
+        packs: [packInput({ packId: "topup_100", priceCents: 1000 })],
+      },
+      SYNC_NOW,
+    );
+    const sameTerms = await applyBillingCatalogSnapshot(
+      database,
+      {
+        ...syncSnapshot([planInput({ planId: "pro", priceCents: 2000 })], LATER),
+        packs: [packInput({ packId: "topup_100", priceCents: 1000 })],
+      },
+      new Date(LATER),
+    );
+    expect(sameTerms).toEqual({
+      kind: "applied",
+      generatedAt: LATER,
+      applied: 0,
+      unchanged: 2,
+      ignored: [],
+      catalogVersions: { pro: `pro:${AT}` },
+      packVersions: { topup_100: `topup_100:${AT}` },
+    });
+    expect(topupVersionRows(database)).toHaveLength(1);
+
+    const ignoredOnly = await applyBillingCatalogSnapshot(
+      database,
+      {
+        ...syncSnapshot([planInput({ planId: "ghost", priceCents: 100 })], MARCH),
+        packs: [packInput({ packId: "ghost", priceCents: 500 })],
+      },
+      new Date(MARCH),
+    );
+    expect(ignoredOnly).toEqual({
+      kind: "applied",
+      generatedAt: MARCH,
+      applied: 0,
+      unchanged: 0,
+      ignored: ["ghost"],
+      catalogVersions: {},
+      ignoredPacks: ["ghost"],
+    });
+    expect("packVersions" in ignoredOnly).toBe(false);
   });
 });

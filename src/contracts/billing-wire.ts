@@ -125,12 +125,32 @@ const BillingCatalogPlanSchema = z
     }
   });
 
+const BillingCatalogPackSchema = z
+  .strictObject({
+    packId: catalogIdString,
+    sku: catalogIdString,
+    priceCents: moneyAtLeast(0).nullable(),
+    currency: z.literal("USD"),
+    billingPeriod: z.literal("one_time"),
+    active: z.boolean(),
+  })
+  .superRefine((pack, ctx) => {
+    if (pack.active && pack.priceCents === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["priceCents"],
+        message: "an active pack needs a price",
+      });
+    }
+  });
+
 const BillingCatalogRequestShape = z
   .strictObject({
     version: z.literal(1),
     generatedAt: utcGeneratedAt,
     livemode: z.boolean().optional(),
     plans: z.array(BillingCatalogPlanSchema).min(1),
+    packs: z.array(BillingCatalogPackSchema).optional(),
   })
   .superRefine((value, ctx) => {
     const seen = new Set<string>();
@@ -141,6 +161,14 @@ const BillingCatalogRequestShape = z
       }
       seen.add(plan.planId);
     }
+    const seenPacks = new Set<string>();
+    for (const pack of value.packs ?? []) {
+      if (seenPacks.has(pack.packId)) {
+        ctx.addIssue({ code: "custom", path: ["packs"], message: "duplicate packId" });
+        return;
+      }
+      seenPacks.add(pack.packId);
+    }
   })
   .transform(
     (value): BillingCatalogSnapshotInput => ({
@@ -148,6 +176,7 @@ const BillingCatalogRequestShape = z
       generatedAt: value.generatedAt,
       ...(value.livemode === undefined ? {} : { livemode: value.livemode }),
       plans: value.plans,
+      ...(value.packs === undefined ? {} : { packs: value.packs }),
     }),
   );
 
@@ -161,6 +190,8 @@ export const BillingCatalogResponseSchema = z.strictObject({
   unchanged: moneyAtLeast(0),
   ignored: z.array(z.string()),
   catalogVersions: z.record(z.string(), z.string()),
+  packVersions: z.record(z.string(), z.string()).optional(),
+  ignoredPacks: z.array(z.string()).optional(),
 });
 export type BillingCatalogResponse = z.infer<typeof BillingCatalogResponseSchema>;
 
@@ -174,6 +205,8 @@ export function billingCatalogResponseBody(
     unchanged: outcome.unchanged,
     ignored: outcome.ignored,
     catalogVersions: outcome.catalogVersions,
+    ...(outcome.packVersions === undefined ? {} : { packVersions: outcome.packVersions }),
+    ...(outcome.ignoredPacks === undefined ? {} : { ignoredPacks: outcome.ignoredPacks }),
   };
 }
 

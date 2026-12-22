@@ -92,10 +92,21 @@ describe("the shared billing wire fixture", () => {
       version: number;
       generatedAt: string;
       plans: Array<Record<string, unknown>>;
+      packs: Array<Record<string, unknown>>;
     };
     expect(parsed.version).toBe(1);
     expect(parsed.generatedAt).toBe("2026-12-01T00:00:00.000Z");
     expect(parsed.plans.map((plan) => plan.planId)).toEqual(["pro", "scale"]);
+    expect(parsed.packs).toEqual([
+      {
+        packId: "topup_100",
+        sku: "topup_100",
+        priceCents: 1000,
+        currency: "USD",
+        billingPeriod: "one_time",
+        active: true,
+      },
+    ]);
 
     const body = fixture.catalogResponse.body;
     expect(fixture.catalogResponse.status).toBe(200);
@@ -104,12 +115,15 @@ describe("the shared billing wire fixture", () => {
     expect(body).toEqual({
       ok: true,
       generatedAt: "2026-12-01T00:00:00.000Z",
-      applied: 2,
+      applied: 3,
       unchanged: 0,
       ignored: [],
       catalogVersions: {
         pro: "pro:2026-12-01T00:00:00.000Z",
         scale: "scale:2026-12-01T00:00:00.000Z",
+      },
+      packVersions: {
+        topup_100: "topup_100:2026-12-01T00:00:00.000Z",
       },
     });
   });
@@ -119,15 +133,19 @@ describe("the shared billing wire fixture", () => {
       JSON.parse(fixture.catalogRequest.rawBody) as unknown,
     );
     expect(catalogRequest.plans.map((plan) => plan.planId)).toEqual(["pro", "scale"]);
+    expect(catalogRequest.packs?.map((pack) => pack.packId)).toEqual(["topup_100"]);
     expect(BillingCatalogResponseSchema.parse(fixture.catalogResponse.body)).toEqual({
       ok: true,
       generatedAt: "2026-12-01T00:00:00.000Z",
-      applied: 2,
+      applied: 3,
       unchanged: 0,
       ignored: [],
       catalogVersions: {
         pro: "pro:2026-12-01T00:00:00.000Z",
         scale: "scale:2026-12-01T00:00:00.000Z",
+      },
+      packVersions: {
+        topup_100: "topup_100:2026-12-01T00:00:00.000Z",
       },
     });
 
@@ -246,6 +264,54 @@ describe("the shared billing wire fixture", () => {
         JSON.stringify(livemode),
       ).toBe(false);
     }
+  });
+
+  test("the catalog request accepts optional one-time packs and the response carries optional pack fields", () => {
+    const raw = JSON.parse(fixture.catalogRequest.rawBody) as Record<string, unknown>;
+    const withPacks = {
+      ...raw,
+      packs: [
+        {
+          packId: "topup_100",
+          sku: "topup_100",
+          priceCents: 1000,
+          currency: "USD",
+          billingPeriod: "one_time",
+          active: true,
+        },
+      ],
+    };
+    const parsed = BillingCatalogRequestSchema.parse(withPacks);
+    expect(parsed.packs).toEqual(withPacks.packs);
+
+    for (const bad of [
+      { ...withPacks, packs: [{ ...withPacks.packs[0], billingPeriod: "month" }] },
+      { ...withPacks, packs: [{ ...withPacks.packs[0], active: true, priceCents: null }] },
+      { ...withPacks, packs: [{ ...withPacks.packs[0], currency: "EUR" }] },
+      {
+        ...withPacks,
+        packs: [withPacks.packs[0], withPacks.packs[0]],
+      },
+    ]) {
+      expect(BillingCatalogRequestSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+    }
+
+    const body = fixture.catalogResponse.body;
+    expect(BillingCatalogResponseSchema.parse(body)).toEqual(body);
+    expect(
+      BillingCatalogResponseSchema.safeParse({
+        ...body,
+        packVersions: { topup_100: "topup_100:2026-12-01T00:00:00.000Z" },
+        ignoredPacks: ["ghost"],
+      }).success,
+    ).toBe(true);
+    expect(
+      BillingCatalogResponseSchema.safeParse({ ...body, packVersions: { topup_100: 1 } })
+        .success,
+    ).toBe(false);
+    expect(
+      BillingCatalogResponseSchema.safeParse({ ...body, ignoredPacks: null }).success,
+    ).toBe(false);
   });
 
   test("handoff payloads accept an optional livemode on every branch and the builder stamps only when passed", () => {

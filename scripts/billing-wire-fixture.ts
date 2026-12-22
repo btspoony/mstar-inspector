@@ -72,6 +72,16 @@ const CATALOG_REQUEST = {
       active: true,
     },
   ],
+  packs: [
+    {
+      packId: "topup_100",
+      sku: "topup_100",
+      priceCents: 1000,
+      currency: "USD",
+      billingPeriod: "one_time",
+      active: true,
+    },
+  ],
 };
 
 const EVENT = {
@@ -184,14 +194,18 @@ export async function buildWireFixture(): Promise<WireFixture> {
   const catalogVersions = Object.fromEntries(
     catalog.plans.map((plan) => [plan.planId, `${plan.planId}:${catalog.generatedAt}`]),
   );
+  const packVersions = Object.fromEntries(
+    (catalog.packs ?? []).map((pack) => [pack.packId, `${pack.packId}:${catalog.generatedAt}`]),
+  );
   const catalogResponseBody = BillingCatalogResponseSchema.parse(
     billingCatalogResponseBody({
       kind: "applied",
       generatedAt: catalog.generatedAt,
-      applied: catalog.plans.length,
+      applied: catalog.plans.length + (catalog.packs?.length ?? 0),
       unchanged: 0,
       ignored: [],
       catalogVersions,
+      ...(catalog.packs === undefined ? {} : { packVersions }),
     }),
   );
 
