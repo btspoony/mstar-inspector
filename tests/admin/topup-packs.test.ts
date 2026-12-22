@@ -10,6 +10,7 @@ const SESSION_SECRET = ["test", "topup", "packs", "session", "32-bytes!"].join("
 const OPERATOR = "Operator";
 const MEMBER = "member";
 const AT = "2026-12-10T00:00:00.000Z";
+const OPS_ACTOR = ["ops", "console"].join("-") + ":actor";
 
 function insertUser(db: TestD1, login: string): void {
   db.raw
@@ -411,7 +412,7 @@ describe("runTopupPackUpsert shared command", () => {
     const created = await runTopupPackUpsert(
       db,
       { id: "topup_300", name: "300 Credits", creditMicros: 300_000_000, maxQuantity: 4 },
-      "ops-console:actor",
+      OPS_ACTOR,
       AT,
     );
     expect(created).toMatchObject({
@@ -424,7 +425,7 @@ describe("runTopupPackUpsert shared command", () => {
     const updated = await runTopupPackUpsert(
       db,
       { id: "topup_300", name: "300 Credits Plus", maxQuantity: 6 },
-      "ops-console:actor",
+      OPS_ACTOR,
       "2026-12-11T00:00:00.000Z",
     );
     expect(updated).toMatchObject({
@@ -433,7 +434,7 @@ describe("runTopupPackUpsert shared command", () => {
     });
     const rows = auditRows(db);
     expect(rows.map((row) => row.action)).toEqual(["topup_pack.create", "topup_pack.update"]);
-    expect(rows.every((row) => row.actor_login === "ops-console:actor")).toBe(true);
+    expect(rows.every((row) => row.actor_login === OPS_ACTOR)).toBe(true);
     expect(rows.every((row) => row.target_type === "topup_pack")).toBe(true);
     expect(rows.map((row) => row.target_id)).toEqual(["topup_300", "topup_300"]);
   });
@@ -443,7 +444,7 @@ describe("runTopupPackUpsert shared command", () => {
     const refused = await runTopupPackUpsert(
       db,
       { id: "ok", name: "x", creditMicros: 0, maxQuantity: 1 },
-      "ops-console:actor",
+      OPS_ACTOR,
       AT,
     );
     expect(refused).toMatchObject({ ok: false, status: 400 });

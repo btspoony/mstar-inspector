@@ -827,7 +827,7 @@ describe("Ops commercial Top-Up packs", () => {
     expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
   });
 
-  test("upsert creates then updates with exact audit actor ops-console:<actor>", async () => {
+  test("upsert creates then updates with the exact signed Ops audit actor", async () => {
     await withSystemTime(NOW, async () => {
       const db = createMigratedTestD1();
       await seedActiveKey(db);
