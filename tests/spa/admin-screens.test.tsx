@@ -2924,6 +2924,14 @@ describe("Workspace billing Sheet (Variant B)", () => {
         return defaultBillingRespond(request);
       },
     );
+    const activePanel = () =>
+      sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const activePagerDisabled = () =>
+      [...(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button') ?? [])].map(
+        (button) => (button as unknown as HTMLButtonElement).disabled,
+      );
+    const bannerRetry = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
     try {
       const hasRow = (id: string) =>
         sheetContent(surface)?.querySelector(`code[title="${id}"]`) != null;
@@ -2957,15 +2965,20 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(sheet.querySelector('[data-slot="long-list-error"]')).toBeNull();
       expect(sheet.querySelector('[data-slot="billing-refresh-error"]')).not.toBeNull();
       expect(hasRow("entry_000_zyxwvutsrqp")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 1 of 4");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
       const beforeLedgerRetry = surface.sent.length;
       failPages.delete("ledger:2");
-      await surface.click(sheet.querySelector('[data-slot="billing-refresh-error"] button') ?? null);
+      await surface.click(bannerRetry());
       const ledgerRetryUrls = surface.sent
         .slice(beforeLedgerRetry)
         .map((request) => new URL(request.url, "http://localhost"));
       expect(ledgerRetryUrls).toHaveLength(1);
       expect(ledgerRetryUrls[0]?.searchParams.get("ledgerPage")).toBe("2");
       expect(hasRow("entry_010_zyxwvutsrqp")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 4");
+      expect(activePagerDisabled()).toEqual([false, false]);
 
       // Lots page is still at 1 independently, then reaches page 2.
       await selectSheetTab(surface, "Credit lots");
@@ -2985,12 +2998,17 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(sheetContent(surface)?.querySelector('[data-slot="long-list-error"]')).toBeNull();
       expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).not.toBeNull();
       expect(hasRow("lot_010_abcdefghijk")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
       const beforeLotsRetry = surface.sent.length;
       failPages.delete("lots:3");
-      await surface.click(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null);
+      await surface.click(bannerRetry());
       const lotsRetryUrl = new URL(surface.sent[beforeLotsRetry]!.url, "http://localhost");
       expect(lotsRetryUrl.searchParams.get("lotsPage")).toBe("3");
       expect(hasRow("lot_020_abcdefghijk")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 3 of 3");
+      expect(activePagerDisabled()).toEqual([false, true]);
     } finally {
       await surface.close();
     }
@@ -3014,29 +3032,42 @@ describe("Workspace billing Sheet (Variant B)", () => {
     );
     const activePanel = () =>
       sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const activePagerDisabled = () =>
+      [...(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button') ?? [])].map(
+        (button) => (button as unknown as HTMLButtonElement).disabled,
+      );
+    const bannerRetry = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
     try {
-      await surface.click(sheetContent(surface)?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      await surface.click(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
       expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
 
-      await surface.click(sheetContent(surface)?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      await surface.click(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
       expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
       expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).not.toBeNull();
       expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
 
       await selectSheetTab(surface, "Credit ledger");
       expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
       expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 1 of 4");
+      expect(activePagerDisabled()).toEqual([true, false]);
 
       await selectSheetTab(surface, "Credit lots");
       expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
       expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
       const beforeRetry = surface.sent.length;
       failLotsPage3 = false;
-      await surface.click(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null);
+      await surface.click(bannerRetry());
       const retryUrl = new URL(surface.sent[beforeRetry]!.url, "http://localhost");
       expect(retryUrl.searchParams.get("lotsPage")).toBe("3");
       expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).toBeNull();
       expect(sheetContent(surface)?.querySelector('code[title="lot_020_abcdefghijk"]')).not.toBeNull();
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 3 of 3");
+      expect(activePagerDisabled()).toEqual([false, true]);
     } finally {
       await surface.close();
     }
@@ -3214,6 +3245,12 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(scrollBody!.contains(alertNode!)).toBe(false);
       expect(refreshBanner()?.contains(alertNode!)).toBe(true);
       expect(sheetContent(surface)?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      const pagerButtons = [
+        ...(sheetContent(surface)?.querySelectorAll(
+          '[role="tabpanel"]:not([hidden]) [data-slot="long-list-nav"] button',
+        ) ?? []),
+      ];
+      expect(pagerButtons.every((button) => (button as unknown as HTMLButtonElement).disabled)).toBe(true);
       // Persistent banner sits outside the scroll body so it stays visible above scrolling rows.
       expect(alertNode?.textContent).toContain("Could not load this workspace's billing state.");
       expect(alertNode?.textContent).toContain("HTTP 500");
@@ -3250,6 +3287,10 @@ describe("Workspace billing Sheet (Variant B)", () => {
       await act(async () => {});
       expect(billingReads).toBe(2);
       expectSingleBannerOutsideScroll();
+      const focusedRetry = [...(refreshBanner()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Retry",
+      );
+      expect(surface.win.document.activeElement === focusedRetry).toBe(true);
       expect(activePage()).toContain("Page 1 of");
       expect(sheetContent(surface)?.querySelector('code[title="lot_000_long_abcdefgh"]')).not.toBeNull();
 
@@ -3276,6 +3317,12 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(sheetContent(surface)?.querySelector('[role="alert"]')).toBeNull();
       expect(sheetContent(surface)?.querySelector('[data-slot="long-list-error"]')).toBeNull();
       expect(sheetContent(surface)?.querySelector('code[title="entry_000_zyxwvutsrqp"]')).not.toBeNull();
+      const recoveredPager = [
+        ...(sheetContent(surface)?.querySelectorAll(
+          '[role="tabpanel"]:not([hidden]) [data-slot="long-list-nav"] button',
+        ) ?? []),
+      ].map((button) => (button as unknown as HTMLButtonElement).disabled);
+      expect(recoveredPager).toEqual([true, false]);
     } finally {
       await surface.close();
     }

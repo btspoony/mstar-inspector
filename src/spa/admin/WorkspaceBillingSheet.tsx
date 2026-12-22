@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useState } from "react";
+import { useDeferredValue, useEffect, useRef, useState } from "react";
 import {
   Button,
   Input,
@@ -183,6 +183,8 @@ export function WorkspaceBillingSheet({
   const [reloadTick, setReloadTick] = useState(0);
   const [grantOpen, setGrantOpen] = useState(false);
   const [grantNotice, setGrantNotice] = useState<string | null>(null);
+  const bannerRetryRef = useRef<HTMLButtonElement>(null);
+  const previousTabError = useRef<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -234,6 +236,11 @@ export function WorkspaceBillingSheet({
     const pageKey = tabName === "lots" ? "lotsPage" : "ledgerPage";
     return error.request[pageKey] !== loadedRequest[pageKey] ? error.message : null;
   };
+  const activeError = errorFor(tab);
+  useEffect(() => {
+    if (activeError !== null && previousTabError.current === null) bannerRetryRef.current?.focus();
+    previousTabError.current = activeError;
+  }, [activeError]);
   const none = t(locale, "admin.workspaces.billingNoValue");
 
   const lotColumns: DataTableColumn<WorkspaceBillingView["lots"][number]>[] = [
@@ -448,7 +455,14 @@ export function WorkspaceBillingSheet({
               kind="error"
               message={`${t(locale, "admin.workspaces.billingLoadFailed")} ${error.message}`}
             />
-            <Button type="button" variant="outline" size="sm" disabled={loading} onClick={retry}>
+            <Button
+              ref={bannerRetryRef}
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loading}
+              onClick={retry}
+            >
               {loading
                 ? t(locale, "admin.workspaces.billingLoading")
                 : t(locale, "admin.workspaces.billingRetry")}
@@ -569,7 +583,7 @@ export function WorkspaceBillingSheet({
                         scrollable
                       />
                     )}
-                    loading={loading}
+                    loading={loading || errorFor("lots") !== null}
                     error={null}
                     onRetry={retry}
                     emptyState={
@@ -598,7 +612,7 @@ export function WorkspaceBillingSheet({
                         scrollable
                       />
                     )}
-                    loading={loading}
+                    loading={loading || errorFor("ledger") !== null}
                     error={null}
                     onRetry={retry}
                     emptyState={
@@ -712,7 +726,7 @@ export function WorkspaceBillingSheet({
                           scrollable
                         />
                       )}
-                      loading={loading}
+                      loading={loading || errorFor("inbox") !== null}
                       error={null}
                       onRetry={retry}
                       emptyState={

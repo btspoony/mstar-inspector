@@ -542,16 +542,24 @@ Workspaces table, standalone Credit grant, and wide billing Sheet UX:
   deferred events rather than implying the capped list is complete; no deferred
   panel renders when `deferred` is empty.
 - After an initial successful load, a failed page or filter read never clears
-  `view`: previously loaded rows and the pinned deferred panel stay mounted,
-  the error and Retry action render inside the affected tab's
-  `LongListPagination`, its pager names the loaded page from
-  `view.pagination.*.page`, and Retry re-issues the identical
+  `view`: previously loaded rows and the pinned deferred panel stay mounted.
+  The only post-load error and Retry surface is the persistent
+  `billing-refresh-error` banner (`PageNotice` plus Retry) rendered outside the
+  scroll body above the tabs; each `LongListPagination` receives `error={null}`
+  and renders no inline `long-list-error`. Every pager keeps naming the loaded
+  page from `view.pagination.*.page` and receives `loading` combined with its
+  tab's active error so prev/next stay disabled while that tab's read is failed
+  (a same-facts failure disables all three pagers because banner Retry is the
+  single recovery action). Focus moves once to the banner Retry button when the
+  active tab's error transitions from null to non-null, and banner Retry
+  re-issues the identical
   `{ lotsPage, ledgerPage, inboxPage, limit: 10, inboxOutcome, inboxQuery }`
-  request. A tab-specific page or filter failure stays scoped to the tab whose
-  facts differ from the loaded view; a whole-response refresh failure whose
-  request facts equal the loaded request (for example a grant-triggered reload
-  or retry of identical facts) renders on every tab while `view` stays stale.
-  Initial-load failure renders `PageNotice` plus Retry instead; Retry
+  request, clearing the banner and re-enabling valid navigation on success. A
+  tab-specific page or filter failure stays scoped to the tab whose facts differ
+  from the loaded view; a whole-response refresh failure whose request facts
+  equal the loaded request (for example a grant-triggered reload or retry of
+  identical facts) renders on every tab while `view` stays stale. Initial-load
+  failure renders `PageNotice` plus Retry inside the body instead; Retry
   is disabled and shows the loading label while the retry is in flight. Stale
   responses from superseded requests are ignored. The inbox search input routes
   its value through `useDeferredValue` before the request effect.
