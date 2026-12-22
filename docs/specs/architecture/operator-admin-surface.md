@@ -567,7 +567,7 @@ Request contract:
 |-----------|--------|
 | self-hosted or any other non-SaaS mode | 404, empty body, from the sub-app middleware before `DB` or any key is read |
 | no `DB`, a missing or malformed `DASHBOARD_ENCRYPTION_KEY`, or zero active rows in `ops_control_plane_keys` | 503 `ops_control_plane_unconfigured` |
-| key resolution fails: DB read fault, malformed envelope, tampered or mis-bound ciphertext, or a different master key | 503 `ops_control_plane_unavailable`; no driver detail |
+| key resolution fails: DB read fault, malformed envelope, an envelope naming an unknown key id, tampered or mis-bound ciphertext, or a different master key. The unknown key id is a key-resolution failure of a well-formed envelope, not a missing root key, so it is never `ops_control_plane_unconfigured` | 503 `ops_control_plane_unavailable`; no driver detail |
 | non-empty query string | 400 `ops_query_refused` |
 | body over 65,536 bytes | 413 `payload_too_large` |
 | missing, malformed, stale or mismatched signature, or a revoked key | 401 `invalid_signature` |
@@ -652,7 +652,11 @@ after the mint landed — reloads the list before showing anything, so a key
 that was minted without its `201` reaching the operator still appears in the
 table; the `createFailed` copy, in both locales, names that recovery: check
 the list and revoke any new key for which no secret was received. The copy is
-complete in `src/i18n/admin/en.ts` and `src/i18n/admin/zh-CN.ts`.
+complete in `src/i18n/admin/en.ts` and `src/i18n/admin/zh-CN.ts`. A failed
+revoke — refused, or with its response lost after the server revoked —
+reloads the list the same way before showing the refusal, so a row the server
+revoked without its `200` reaching the operator shows Revoked with that time
+instead of an active Revoke action.
 
 ### 4. Platform audit
 

@@ -266,7 +266,7 @@ The tenant Plan & Usage view (`WorkspacePlanUsage` in `src/spa/pages/WorkspacePl
 | Scheduled catalog crossing | materialization throws | logged as `ops_catalog_crossing_failed` warn; sibling lanes continue and the next tick retries |
 | Ops commercial API | self-hosted | 404 empty body before any DB or key read; every answer carries `cache-control: no-store` |
 | Ops commercial API | no DB, a missing or malformed `DASHBOARD_ENCRYPTION_KEY`, or zero active rows in `ops_control_plane_keys` | 503 `ops_control_plane_unconfigured` |
-| Ops commercial API | key resolution fails: DB read fault, malformed envelope, corrupt or mis-bound ciphertext, or a different master key | 503 `ops_control_plane_unavailable`; no driver detail |
+| Ops commercial API | key resolution fails: DB read fault, malformed envelope, an envelope naming an unknown key id, corrupt or mis-bound ciphertext, or a different master key. The unknown key id is a key-resolution failure of a well-formed envelope, not a missing root key, so it is never `ops_control_plane_unconfigured` | 503 `ops_control_plane_unavailable`; no driver detail |
 | Ops commercial API | missing, malformed, stale or mismatched signature, or a revoked key | 401 `invalid_signature` |
 | Ops commercial API | store fault | 503 `ops_control_plane_unavailable`; no driver detail |
 
