@@ -56,7 +56,9 @@ const ALLOWED_PHRASES: Readonly<Record<string, readonly string[]>> = {
   "docs/specs/architecture/billing-and-credits.md": ["`ops-console:<actor>`"],
   "docs/specs/architecture/operator-admin-surface.md": ["`ops-console:<actor>`"],
   ".agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md": ["`ops-console:<actor>`"],
-  ".changes/unreleased/commercial-catalog-control-plane.md": ["`ops-console:<actor>`"],
+  ".changes/archive/1.9.0/commercial-catalog-control-plane.md": ["`ops-console:<actor>`"],
+  "CHANGELOG.md": ["`ops-console:<actor>`"],
+  "CHANGELOG_CN.md": ["`ops-console:<actor>`"],
 };
 
 /** The guard and its negative test necessarily name every banned pattern. */
