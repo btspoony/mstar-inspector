@@ -580,7 +580,8 @@ Request contract:
 | invalid body, earlier month date or missing impact | the command's 400 `{ error }` |
 | moved impact, changed rate or duplicate effective date | the command's 409 `{ error }` |
 | pack upsert with an unknown or price field, an invalid `id`, `name`, `creditMicros`, `maxQuantity`, `sortOrder` or `active`, or an update carrying no mutable field | the command's 400 `{ error }`; no pack, snapshot or audit row |
-| pack upsert on an unknown pack, or racing a same-id create | the command's 404 / 409 `{ error }`; no second pack, no audit row |
+| pack upsert updating an unknown pack | the command's 404 `{ error }`; no pack, snapshot or audit row |
+| pack upsert racing a same-id create, or its update path losing a race: the pack's write instant already equals now, a concurrent writer changed the row first, or the snapshot insert collides with one already stamped at now | the command's 409 `{ error }`; no pack, snapshot or audit row |
 | store fault on state, preview, publish or pack upsert | 503 `ops_control_plane_unavailable`; no driver detail |
 
 The state read exposes no workspace row, tenant identifier or secret, and the
@@ -684,8 +685,8 @@ pack is created, updated or upserted without a deploy.
 |-------|----------|
 | `GET /_internal_admin/api/topup-packs` | `{ packs, catalog }`: `packs` is `listTopupPacks` (`sort_order, id` order) and `catalog` every `billing_topup_catalog_versions` row (`listTopupCatalogVersions`). Read-only and unaudited. |
 | `POST /_internal_admin/api/topup-packs` | Body `{ id, name, creditMicros, maxQuantity, sortOrder?, active? }`; creates one pack and answers `201` with it, or `409 { error }` on a duplicate id. Audited as `topup_pack.create`. |
-| `PATCH /_internal_admin/api/topup-packs/:id` | Body with any of `name`, `creditMicros`, `maxQuantity`, `sortOrder`, `active` (at least one; `id` is refused); updates the pack and answers `200` with it, or `404 { error }` on an unknown id. Audited as `topup_pack.update`. |
-| `POST /api/ops/commercial/topup-packs` | Body `{ id, … }`: a new id needs `name`, `creditMicros` and `maxQuantity`; an existing id accepts the PATCH fields. Runs `runTopupPackUpsert` as the exact audit actor `ops-console:<actor>` and answers `200 { ok: true, created, pack }`. Audited as `topup_pack.create` or `topup_pack.update`. |
+| `PATCH /_internal_admin/api/topup-packs/:id` | Body with any of `name`, `creditMicros`, `maxQuantity`, `sortOrder`, `active` (at least one; `id` is refused); updates the pack and answers `200` with it, `404 { error }` on an unknown id, or `409 { error }` when the update loses a race (compare-and-set below). Audited as `topup_pack.update`. |
+| `POST /api/ops/commercial/topup-packs` | Body `{ id, … }`: a new id needs `name`, `creditMicros` and `maxQuantity`; an existing id accepts the PATCH fields. Runs `runTopupPackUpsert` as the exact audit actor `ops-console:<actor>` and answers `200 { ok: true, created, pack }`, or `409 { error }` when its update path loses a race (compare-and-set below). Audited as `topup_pack.create` or `topup_pack.update`. |
 
 Validation is shared by every write: `id` must match
 `^[a-z0-9][a-z0-9_-]{0,63}$`, `name` is trimmed to 1–120 characters,
@@ -708,6 +709,19 @@ Setting `active` to `false` removes the pack from the tenant catalog and from
 Wire 1 matching (a later Gateway snapshot lists it in `ignoredPacks`) without
 touching its snapshots or purchases; a newly created pack is sellable only
 after Wire 1 supplies a priced snapshot.
+
+An update is a compare-and-set on the whole previously read pack row. The
+`UPDATE` matches the pack id together with the `updated_at`, `name`,
+`credit_micros`, `max_quantity`, `sort_order` and `active` the store read, and
+the snapshot and audit inserts run only where that `UPDATE` changed a row.
+Three writes answer `409 { error }` instead — for the Admin `PATCH` and the
+Ops upsert's update path alike, and with no pack, snapshot or audit write: a
+write that finds the pack's `updated_at` already equal to the write instant
+(refused before the batch), a write whose row a concurrent writer changed
+between its read and its `UPDATE` (zero rows changed, the rest skipped), and a
+snapshot insert that collides with a `billing_topup_catalog_versions` row
+already stamped at the write instant (the batch aborts). The earlier writer's
+pack, snapshot and audit row stay exactly as committed.
 
 Every accepted write appends exactly one `platform_audit_events` row — action
 `topup_pack.create` or `topup_pack.update`, `target_type` `topup_pack`,
@@ -819,10 +833,13 @@ string — the mode is a separate conjunct.
   no refusal face echoes the key, the body or the status code.
 - A billing grace change never rewrites an already pinned `grace_until`.
 - A comp grant creates a `comp` lot and can never create a `top_up` lot.
-- Every Top-Up pack write carries exactly one `platform_audit_events` row in
-  the same batch as the pack change and any snapshot it appends; a pack price
-  is never accepted by an operator route, and no pack change needs a deploy,
-  a Worker env var or a secret.
+- Every accepted Top-Up pack write carries exactly one `platform_audit_events`
+  row in the same batch as the pack change and any snapshot it appends, and a
+  refused one writes neither: an update is a compare-and-set on the previously
+  read pack row, and a same-instant, lost or snapshot-colliding update answers
+  409 with no pack, snapshot or audit row. A pack price is never accepted by an
+  operator route, and no pack change needs a deploy, a Worker env var or a
+  secret.
 - Every Ops commercial answer is `cache-control: no-store`; its signature is
   verified over the exact raw body bytes before the actor is validated or any
   store work other than the bounded active-key read runs, and a query string
