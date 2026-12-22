@@ -155,6 +155,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
   const loadSequence = useRef(0);
   const [usableBots, setUsableBots] = useState<UsableBotOption[]>([]);
   const [usableBotsStatus, setUsableBotsStatus] = useState<UsableBotsStatus>("loading");
+  const [sharedBotAllowed, setSharedBotAllowed] = useState(true);
   const usableBotsSequence = useRef(0);
   const loadUsableInventory = useCallback(async (force = false): Promise<void> => {
     const sequence = ++usableBotsSequence.current;
@@ -162,6 +163,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     try {
       const loaded = await loadUsableBots(base, force ? { force: true } : undefined);
       if (sequence !== usableBotsSequence.current) return;
+      setSharedBotAllowed(loaded.shared_bot_allowed);
       setUsableBots(
         loaded.bots
           .filter((bot) => !bot.archived)
@@ -224,6 +226,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
       usableBotsSequence.current += 1;
       setUsableBots([]);
       setUsableBotsStatus("loading");
+      setSharedBotAllowed(true);
       return;
     }
     void loadUsableInventory();
@@ -284,6 +287,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
           from={from}
           usableBots={usableBots}
           usableBotsStatus={usableBotsStatus}
+          sharedBotAllowed={sharedBotAllowed}
           onRetryUsableBots={retryUsableBots}
           onReload={load}
           onSearch={commitSearch}
@@ -351,6 +355,8 @@ export function InstalledChainSection({
   canEditChain,
   usableBots,
   usableBotsStatus = "ok",
+  sharedBotAllowed = true,
+  canManage = canEditChain,
   onRetryUsableBots,
   rpPerCredit,
   onReordered,
@@ -361,6 +367,8 @@ export function InstalledChainSection({
   canEditChain: boolean;
   usableBots: readonly UsableBotOption[];
   usableBotsStatus?: UsableBotsStatus;
+  sharedBotAllowed?: boolean;
+  canManage?: boolean;
   onRetryUsableBots?: () => void;
   rpPerCredit?: number;
   onReordered: () => Promise<unknown>;
@@ -544,6 +552,8 @@ export function InstalledChainSection({
             bots={usableBots}
             mountedIds={mountedIds}
             status={usableBotsStatus}
+            sharedBotAllowed={sharedBotAllowed}
+            canManage={canManage}
             busy={busy}
             returnFocusRef={addButtonRef}
             returnFallbackRef={sectionTitleRef}
@@ -629,6 +639,8 @@ function AddBotDialog({
   bots,
   mountedIds,
   status,
+  sharedBotAllowed,
+  canManage,
   busy,
   returnFocusRef,
   returnFallbackRef,
@@ -641,6 +653,8 @@ function AddBotDialog({
   bots: readonly UsableBotOption[];
   mountedIds: ReadonlySet<string>;
   status: UsableBotsStatus;
+  sharedBotAllowed: boolean;
+  canManage: boolean;
   busy: boolean;
   returnFocusRef: { current: HTMLButtonElement | null };
   returnFallbackRef: { current: HTMLHeadingElement | null };
@@ -933,6 +947,30 @@ function AddBotDialog({
             </div>
           ) : null}
         </div>
+        {sharedBotAllowed ? null : (
+          <div
+            data-slot="add-bot-free-note"
+            role="note"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-(--tone-neutral-border) bg-(--tone-neutral-bg) px-3 py-2"
+          >
+            <span className="text-xs text-muted-foreground">
+              {t(locale, "bots.sharedFree.upgradeBody")}
+            </span>
+            {canManage ? (
+              <a
+                href={`${apiBase()}/settings?tab=plan-usage`}
+                onClick={(event) => spaClick(`${apiBase()}/settings?tab=plan-usage`, event)}
+                className="text-xs font-medium text-primary hover:underline"
+              >
+                {t(locale, "bots.sharedFree.upgradeAction")}
+              </a>
+            ) : (
+              <span className="text-xs text-muted-foreground">
+                {t(locale, "bots.sharedFree.memberHint")}
+              </span>
+            )}
+          </div>
+        )}
         <DialogFooter className="border-t border-(--border-subtle) pt-3">
           <DialogClose asChild>
             <Button variant="outline" size="sm">
@@ -971,6 +1009,7 @@ export function InstalledAppFace({
   notice,
   usableBots = [],
   usableBotsStatus = "ok",
+  sharedBotAllowed = true,
   onRetryUsableBots,
   onReload,
 }: {
@@ -980,6 +1019,7 @@ export function InstalledAppFace({
   notice: { kind: NoticeKind; message: string } | null;
   usableBots?: UsableBotOption[];
   usableBotsStatus?: UsableBotsStatus;
+  sharedBotAllowed?: boolean;
   onRetryUsableBots?: () => void;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
@@ -1083,6 +1123,8 @@ export function InstalledAppFace({
         canEditChain={payload.can_edit_chain}
         usableBots={usableBots}
         usableBotsStatus={usableBotsStatus}
+        sharedBotAllowed={sharedBotAllowed}
+        canManage={payload.can_manage}
         onRetryUsableBots={onRetryUsableBots}
         rpPerCredit={payload.rp_per_credit}
         onReordered={() => onReload({ background: true })}
@@ -1228,6 +1270,7 @@ export function AppDetailView({
   from = null,
   usableBots = [],
   usableBotsStatus = "ok",
+  sharedBotAllowed = true,
   onRetryUsableBots,
   onReload,
   onSearch,
@@ -1240,6 +1283,7 @@ export function AppDetailView({
   from?: AppDetailFrom | null;
   usableBots?: UsableBotOption[];
   usableBotsStatus?: UsableBotsStatus;
+  sharedBotAllowed?: boolean;
   onRetryUsableBots?: () => void;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onSearch: (next: AppDetailSearch) => void;
@@ -1254,6 +1298,7 @@ export function AppDetailView({
         notice={notice}
         usableBots={usableBots}
         usableBotsStatus={usableBotsStatus}
+        sharedBotAllowed={sharedBotAllowed}
         onRetryUsableBots={onRetryUsableBots}
         onReload={onReload}
       />

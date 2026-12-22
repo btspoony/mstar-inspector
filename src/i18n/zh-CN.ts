@@ -137,6 +137,13 @@ export const zhCN: WorkspaceDictionary = {
       metricOwned: "我创建的",
       metricShared: "共享给我的",
     },
+    sharedFree: {
+      title: "免费版不含平台提供的共享机器人",
+      body: "你仍可创建并使用自有密钥（BYOK）机器人，无需升级即可完成安装；升级到 Pro 后可使用平台提供的共享机器人。",
+      upgradeBody: "升级到 Pro 可使用平台提供的机器人，无需自行维护密钥与供应商。",
+      upgradeAction: "升级到 Pro",
+      memberHint: "需由工作区所有者或管理员升级套餐。",
+    },
     create: {
       open: "创建机器人",
       title: "创建机器人",
@@ -615,7 +622,7 @@ export const zhCN: WorkspaceDictionary = {
     availableEmpty: "平台尚未向本工作区共享任何应用。",
     createdTitle: "我创建的应用",
     createdEmpty: "本工作区还没有创建任何应用。",
-    createdUpgradeNotice: "升级到 Pro 即可创建自己的应用，请联系平台运维方。",
+    createdUpgradeNotice: "将此工作区升级到 Pro 套餐即可创建自己的应用。",
     createFormHint: "前往 GitHub 注册新的 App。",
     bots: {
       columnOwner: "提供方",

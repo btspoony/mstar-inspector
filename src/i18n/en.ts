@@ -161,6 +161,14 @@ export const en = {
       metricOwned: "Created by me",
       metricShared: "Shared with me",
     },
+    sharedFree: {
+      title: "Free does not include platform-provided shared bots",
+      body: "You can still create and use your own key-based (BYOK) bots and finish installation without upgrading. Upgrade to Pro to use platform-provided shared bots.",
+      upgradeBody:
+        "Upgrade to Pro to use platform-provided bots without maintaining keys or model providers yourself.",
+      upgradeAction: "Upgrade to Pro",
+      memberHint: "A workspace owner or admin can upgrade the plan.",
+    },
     create: {
       open: "Create bot",
       title: "Create bot",
@@ -660,7 +668,7 @@ export const en = {
     availableEmpty: "This platform shares no App with this workspace yet.",
     createdTitle: "My created Apps",
     createdEmpty: "No App created by this workspace yet.",
-    createdUpgradeNotice: "Upgrade to Pro to create your own Apps — contact the platform operator.",
+    createdUpgradeNotice: "Upgrade this workspace to Pro to create your own Apps.",
     createFormHint: "Opens GitHub to register a new App.",
     bots: {
       columnOwner: "Provided by",

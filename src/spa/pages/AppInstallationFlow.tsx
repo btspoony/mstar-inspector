@@ -384,6 +384,35 @@ export function InstallationFlowView({
           status={steps.bots}
           title={t(locale, "apps.installFlow.stepBots")}
         >
+          {payload.shared_bot_allowed ? null : (
+            <div
+              data-slot="install-free-callout"
+              role="note"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-(--tone-neutral-border) bg-(--tone-neutral-bg) px-3 py-2.5"
+            >
+              <div className="flex min-w-0 flex-col gap-1">
+                <p className="text-sm font-medium text-(--text-primary)">
+                  {t(locale, "bots.sharedFree.title")}
+                </p>
+                <p className="text-sm text-(--text-secondary)">
+                  {t(locale, "bots.sharedFree.body")}
+                </p>
+              </div>
+              {canManage ? (
+                <a
+                  href={`${apiBase()}/settings?tab=plan-usage`}
+                  onClick={(event) => spaClick(`${apiBase()}/settings?tab=plan-usage`, event)}
+                  className="text-sm font-medium text-primary hover:underline"
+                >
+                  {t(locale, "bots.sharedFree.upgradeAction")}
+                </a>
+              ) : (
+                <span className="text-sm text-muted-foreground">
+                  {t(locale, "bots.sharedFree.memberHint")}
+                </span>
+              )}
+            </div>
+          )}
           {steps.bots === "upcoming" ? (
             <p className="text-sm text-muted-foreground">{t(locale, "apps.installFlow.botsUpcoming")}</p>
           ) : steps.bots === "proven" ? (
