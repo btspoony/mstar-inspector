@@ -835,6 +835,7 @@ export const zhCN: WorkspaceDictionary = {
     inviteAcceptFailed: "接受邀请失败，请重试。",
     settingsOwnerOnly: "只有工作区所有者和管理员可以修改这些设置。",
     tabPlanUsage: "套餐与用量",
+    tabBilling: "账单",
     tabConfiguration: "配置",
     usageHeading: "审查用量",
     usageWindow: "审查 · {month}（UTC）",

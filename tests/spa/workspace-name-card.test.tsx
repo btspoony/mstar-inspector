@@ -164,6 +164,8 @@ describe("workspace configuration", () => {
     try {
       const { container, win } = page;
       await openConfiguration(win, container);
+      replaces.length = 0;
+      pushes.length = 0;
 
       expect(container.textContent).toContain(t("en", "workspace.nameHeading"));
       expect(t("en", "workspace.nameDescription")).toBe("Changing it does not change the workspace URL.");
@@ -492,7 +494,7 @@ describe("workspace configuration", () => {
       expect(nameInput(container)?.value).toBe("Acme Draft");
 
       await act(async () => {
-        win.history.pushState(null, "", "/dashboard/ws_beta/settings");
+        win.history.pushState(null, "", "/dashboard/ws_beta/settings?tab=configuration");
         win.dispatchEvent(new win.Event("popstate") as never);
       });
       await flush();

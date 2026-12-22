@@ -1,3 +1,4 @@
+import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import type { SpaBoot } from "../boot";
 import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "./data";
@@ -11,13 +12,14 @@ export type CommercialView =
 
 export function derivePlanUsageView(input: {
   deploymentMode: SpaBoot["deploymentMode"];
+  planId: string | null | undefined;
   usage: ReviewUsage;
   billing: BillingRead | null;
 }): CommercialView {
-  const { deploymentMode, usage } = input;
-  if (deploymentMode === "self-hosted") return { kind: "self-hosted" };
-  if (usage.plan.id === "unlimited") return { kind: "unlimited", planName: usage.plan.name };
-  if (usage.plan.id === "free") return { kind: "free", planName: usage.plan.name };
+  const { deploymentMode, planId, usage } = input;
+  if (deploymentMode === "self-hosted" || planId == null) return { kind: "self-hosted" };
+  if (planId === "unlimited") return { kind: "unlimited", planName: usage.plan.name };
+  if (isFreeTierPlan(planId)) return { kind: "free", planName: usage.plan.name };
   return { kind: "metered", planName: usage.plan.name };
 }
 

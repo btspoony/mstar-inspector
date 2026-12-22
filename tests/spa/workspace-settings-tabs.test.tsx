@@ -4,7 +4,11 @@ import { createRoot } from "react-dom/client";
 import type { Element as DomElement, Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
-import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
+import {
+  parseWorkspaceSettingsTab,
+  WorkspaceSettingsPage,
+  type WorkspaceSettingsTab,
+} from "../../src/spa/pages/WorkspaceSettingsPage";
 import { installDom } from "./dom";
 
 const PATH = "/dashboard/ws_acme/settings";
@@ -23,13 +27,25 @@ const QUOTA = {
 const json = (body: unknown): Response =>
   new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 
+type Membership = NonNullable<SpaBoot["memberships"]>[number];
+
+const membership = (overrides: Partial<Membership> = {}): Membership => ({
+  id: "ws_acme",
+  slug: "acme",
+  name: "Acme",
+  role: "owner",
+  plan: "Pro",
+  planId: "pro",
+  ...overrides,
+});
+
 const boot: SpaBoot = {
   locale: "en",
   login: "dana",
   name: "Dana",
   workspaceRef: "ws_acme",
   deploymentMode: "saas",
-  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
+  memberships: [membership()],
 };
 
 const usage = (beta = false) => ({
@@ -65,10 +81,11 @@ const billing = (beta = false) => ({
   updatedAt: "2026-11-16T00:00:00.000Z",
 });
 
-function stubPageFetch(): typeof fetch {
+function stubPageFetch(calls?: string[]): typeof fetch {
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
     const url = String(input);
+    calls?.push(url);
     if (url.endsWith("/api/settings/review-usage")) {
       return json(usage(url.startsWith("/dashboard/ws_beta/")));
     }
@@ -110,15 +127,17 @@ const pageTabs = (container: DomElement): DomElement[] => [
   ...container.querySelectorAll('[role="tab"]'),
 ];
 
-async function mountPage(locale: SpaBoot["locale"]) {
-  const { win, cleanup } = installDom(`http://localhost${PATH}`);
-  const realFetch = stubPageFetch();
+async function mountPage(
+  locale: SpaBoot["locale"],
+  options: { search?: string; boot?: Partial<SpaBoot>; calls?: string[] } = {},
+) {
+  const { win, cleanup } = installDom(`http://localhost${PATH}${options.search ?? ""}`);
+  const realFetch = stubPageFetch(options.calls);
+  const activeBoot: SpaBoot = { ...boot, ...options.boot, locale };
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
-  await act(async () =>
-    root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, locale } })),
-  );
+  await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot: activeBoot })));
   await flush();
   return {
     win,
@@ -131,168 +150,393 @@ async function mountPage(locale: SpaBoot["locale"]) {
   };
 }
 
+const tabLabels = (locale: SpaBoot["locale"]) => ({
+  planUsage: t(locale, "workspace.tabPlanUsage"),
+  reviewUsage: t(locale, "workspace.usageHeading"),
+  billing: t(locale, "workspace.tabBilling"),
+  configuration: t(locale, "workspace.tabConfiguration"),
+});
+
+describe("parseWorkspaceSettingsTab", () => {
+  const commercial: readonly WorkspaceSettingsTab[] = ["plan-usage", "billing", "configuration"];
+  const nonCommercial: readonly WorkspaceSettingsTab[] = ["plan-usage", "configuration"];
+
+  test("missing or invalid tab values normalize to plan-usage", () => {
+    expect(parseWorkspaceSettingsTab("", commercial)).toBe("plan-usage");
+    expect(parseWorkspaceSettingsTab("?tab=", commercial)).toBe("plan-usage");
+    expect(parseWorkspaceSettingsTab("?tab=bogus", commercial)).toBe("plan-usage");
+    expect(parseWorkspaceSettingsTab("?tab=quota", commercial)).toBe("plan-usage");
+    expect(parseWorkspaceSettingsTab("?foo=1&tab=billing", nonCommercial)).toBe("plan-usage");
+  });
+
+  test("canonical deep links resolve only within the allowed tab set", () => {
+    expect(parseWorkspaceSettingsTab("?tab=billing", commercial)).toBe("billing");
+    expect(parseWorkspaceSettingsTab("?tab=configuration", commercial)).toBe("configuration");
+    expect(parseWorkspaceSettingsTab("?tab=plan-usage", commercial)).toBe("plan-usage");
+    expect(parseWorkspaceSettingsTab("?foo=1&tab=configuration&bar=2", nonCommercial)).toBe(
+      "configuration",
+    );
+  });
+});
+
 describe("workspace settings tabs", () => {
-  test("both faces are in the bar, plan usage first, and neither ever prints the wire's unit", async () => {
+  test("tab set follows live membership planId and deployment mode, not display name or usage payload", async () => {
+    const labels = tabLabels("en");
+    const cases: Array<{
+      name: string;
+      boot: Partial<SpaBoot>;
+      expected: string[];
+    }> = [
+      {
+        name: "Free with paid display name",
+        boot: { memberships: [membership({ plan: "Pro", planId: "free" })] },
+        expected: [labels.planUsage, labels.billing, labels.configuration],
+      },
+      {
+        name: "Pro",
+        boot: { memberships: [membership({ plan: "Pro", planId: "pro" })] },
+        expected: [labels.planUsage, labels.billing, labels.configuration],
+      },
+      {
+        name: "custom metered plan",
+        boot: { memberships: [membership({ plan: "Studio", planId: "studio" })] },
+        expected: [labels.planUsage, labels.billing, labels.configuration],
+      },
+      {
+        name: "Unlimited hides Billing",
+        boot: { memberships: [membership({ plan: "Free", planId: "unlimited" })] },
+        expected: [labels.planUsage, labels.configuration],
+      },
+      {
+        name: "self-hosted uses Review usage",
+        boot: { deploymentMode: "self-hosted" },
+        expected: [labels.reviewUsage, labels.configuration],
+      },
+      {
+        name: "missing membership fails closed",
+        boot: { memberships: [] },
+        expected: [labels.planUsage, labels.configuration],
+      },
+    ];
+
+    for (const item of cases) {
+      const page = await mountPage("en", { boot: item.boot });
+      expect(pageTabs(page.container).map((tab) => tab.textContent), item.name).toEqual(item.expected);
+      await page.close();
+    }
+
     for (const locale of ["en", "zh_CN"] as const) {
-      const page = await mountPage(locale);
-      expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual([
-        t(locale, "workspace.tabPlanUsage"),
-        t(locale, "workspace.tabConfiguration"),
+      const localized = tabLabels(locale);
+      const free = await mountPage(locale, {
+        boot: { memberships: [membership({ plan: "Pro", planId: "free" })] },
+      });
+      expect(pageTabs(free.container).map((tab) => tab.textContent)).toEqual([
+        localized.planUsage,
+        localized.billing,
+        localized.configuration,
       ]);
-      expect(page.container.textContent).toContain("Pro");
-      expect(page.container.textContent).toContain(
-        t(locale, "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
-      );
-      const content = page.container.textContent ?? "";
-      expect(content).not.toMatch(/\bRP\b/);
-      expect(content).not.toMatch(/quota version|v2/i);
+      await free.close();
+
+      const sh = await mountPage(locale, { boot: { deploymentMode: "self-hosted" } });
+      expect(pageTabs(sh.container).map((tab) => tab.textContent)).toEqual([
+        localized.reviewUsage,
+        localized.configuration,
+      ]);
+      await sh.close();
+    }
+  });
+
+  test("default and invalid tabs open plan-usage without rewriting the URL on mount", async () => {
+    for (const search of ["", "?tab=invalid", "?tab=quota"]) {
+      const page = await mountPage("en", { search });
+      const tabs = pageTabs(page.container);
+      expect(tabs[0]!.getAttribute("data-state")).toBe("active");
+      expect(page.container.querySelector('[data-slot="plan-usage"]')).not.toBeNull();
+      expect(page.win.location.search).toBe(search);
       await page.close();
     }
   });
 
-  test("the hidden face mounts only when opened and stays mounted afterwards", async () => {
-    const page = await mountPage("en");
-    const [quotaTab, configurationTab] = pageTabs(page.container);
-    const panels = () => [...page.container.querySelectorAll('[data-slot="tabs-content"]')];
-
-    // Opening the page fills the plan/usage face alone: the configuration rows
-    // wait for the tab.
-    expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["active", "inactive"]);
-    expect(panels()[0]!.textContent).toContain(t("en", "workspace.planUsageAllowanceHeading"));
-    expect(panels()[1]!.textContent).toBe("");
-    expect(page.container.textContent ?? "").not.toContain(t("en", "workspace.defaultPolicyHeading"));
-
-    await click(page.win, configurationTab);
-    expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["inactive", "active"]);
-    const configuration = panels()[1]!;
-    expect(configuration.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
-    expect(configuration.textContent).toContain(t("en", "workspace.nameHeading"));
-    expect(panels()[0]!.textContent).toContain("83.50 Credits");
-
-    await click(page.win, quotaTab);
-    expect(panels().map((node) => node.getAttribute("data-state"))).toEqual(["active", "inactive"]);
-    // The visited face is kept alive, not remounted.
-    expect(panels()[1]).toBe(configuration);
-    expect(configuration.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
-    await page.close();
+  test("?tab=configuration deep link mounts configuration only and sends no plan or billing reads", async () => {
+    const calls: string[] = [];
+    const page = await mountPage("en", { search: "?tab=configuration", calls });
+    try {
+      const tabs = pageTabs(page.container);
+      expect(tabs[2]!.getAttribute("data-state")).toBe("active");
+      expect(page.container.querySelector('[data-slot="plan-usage"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+      expect(page.container.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(calls.filter((url) => url.includes("/api/settings/review-usage"))).toEqual([]);
+      expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
+    } finally {
+      await page.close();
+    }
   });
 
-  test("opening Configuration triggers no settings reads; a revisit re-reads nothing", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const realFetch = globalThis.fetch;
-    const calls: string[] = [];
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      calls.push(url);
-      if (url.endsWith("/api/settings/review-usage")) return json(usage());
-      if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
-      if (url.endsWith("/api/billing")) return json(billing());
-      if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
-      return json({ grants: [] });
-    }) as unknown as typeof fetch;
+  test("?tab=billing deep link selects the lazy Billing placeholder without mounting records in plan tab", async () => {
+    const page = await mountPage("en", { search: "?tab=billing" });
+    try {
+      const tabs = pageTabs(page.container);
+      expect(tabs[1]!.getAttribute("data-state")).toBe("active");
+      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).not.toBeNull();
+      expect(page.container.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="ledger-row"]')).toBeNull();
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("tab clicks use replaceState without pushState or popstate loops", async () => {
+    const page = await mountPage("en", { search: "?tab=plan-usage" });
+    try {
+      const win = page.win as unknown as Window;
+      let replaced = 0;
+      let pushed = 0;
+      let popstates = 0;
+      const realReplace = win.history.replaceState.bind(win.history);
+      const realPush = win.history.pushState.bind(win.history);
+      win.history.replaceState = (...args: Parameters<typeof realReplace>) => {
+        replaced += 1;
+        realReplace(...args);
+      };
+      win.history.pushState = (...args: Parameters<typeof realPush>) => {
+        pushed += 1;
+        realPush(...args);
+      };
+      win.addEventListener("popstate", () => {
+        popstates += 1;
+      });
+
+      await click(win as unknown as Window, pageTabs(page.container)[1]);
+      expect(replaced).toBe(1);
+      expect(pushed).toBe(0);
+      expect(popstates).toBe(0);
+      expect(pageTabs(page.container)[1]!.getAttribute("data-state")).toBe("active");
+      expect(new URLSearchParams(page.win.location.search).get("tab")).toBe("billing");
+
+      await click(win as unknown as Window, pageTabs(page.container)[0]);
+      expect(replaced).toBe(2);
+      expect(pushed).toBe(0);
+      expect(popstates).toBe(0);
+      expect(new URLSearchParams(page.win.location.search).get("tab")).toBe("plan-usage");
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("same-route synthetic and native popstate re-derive the tab and the listener cleans up on unmount", async () => {
+    const { win, cleanup } = installDom(`http://localhost${PATH}?tab=plan-usage`);
+    const realFetch = stubPageFetch();
+    let added = 0;
+    let removed = 0;
+    const realAdd = win.addEventListener.bind(win);
+    const realRemove = win.removeEventListener.bind(win);
+    (win as unknown as Record<string, unknown>).addEventListener = (
+      type: string,
+      ...rest: unknown[]
+    ) => {
+      if (type === "popstate") added += 1;
+      (realAdd as (...args: unknown[]) => void)(type, ...rest);
+    };
+    (win as unknown as Record<string, unknown>).removeEventListener = (
+      type: string,
+      ...rest: unknown[]
+    ) => {
+      if (type === "popstate") removed += 1;
+      (realRemove as (...args: unknown[]) => void)(type, ...rest);
+    };
+
     const container = win.document.createElement("div");
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
     try {
       await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await flush();
-      // The first paint owns the plan/usage face's review usage, billing,
-      // ledger and catalog reads; catalog waits for billing configuration.
-      expect(calls).toEqual([
-        "/dashboard/ws_acme/api/settings/review-usage",
-        "/dashboard/ws_acme/api/billing",
-        "/dashboard/ws_acme/api/billing/ledger",
-        "/dashboard/ws_acme/api/billing/catalog",
-      ]);
+      expect(added).toBeGreaterThanOrEqual(1);
+      const activeText = () =>
+        [...container.querySelectorAll('[role="tab"]')]
+          .find((node) => node.getAttribute("data-state") === "active")
+          ?.textContent?.trim();
 
-      const tabs = () => [...container.querySelectorAll('[role="tab"]')];
-      await click(win, tabs()[1]);
-      expect(calls).toHaveLength(4);
-      expect(calls.some((url) => /api\/settings\/(concurrency|multi-push|check-min-score)/.test(url))).toBe(
-        false,
-      );
-
-      await click(win, tabs()[0]);
-      await click(win, tabs()[1]);
-      expect(calls).toHaveLength(4);
-    } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
-
-  test("switching the workspace reloads the plan usage face with the new workspace's data", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const realFetch = stubPageFetch();
-    const calls: string[] = [];
-    const wrapped = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      calls.push(String(input));
-      return wrapped(input as RequestInfo, init);
-    }) as unknown as typeof fetch;
-
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    const text = () => container.textContent ?? "";
-    try {
-      await act(async () =>
-        root.render(
-          createElement(WorkspaceSettingsPage, {
-            boot: {
-              ...boot,
-              memberships: [
-                ...(boot.memberships ?? []),
-                { id: "ws_beta", slug: "beta", name: "Beta", role: "owner", plan: "Free", planId: "free" },
-              ],
-            },
-          }),
-        ),
-      );
-      await flush();
-      expect(text()).toContain("83.50 Credits");
-      expect(text()).toContain(
-        t("en", "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
-      );
-
+      // Synthetic same-route popstate (router.navigate shape).
       await act(async () => {
-        win.history.pushState(null, "", "/dashboard/ws_beta/settings");
+        win.history.pushState(null, "", `${PATH}?tab=billing`);
+        win.dispatchEvent(new win.PopStateEvent("popstate"));
+      });
+      await flush();
+      expect(activeText()).toBe(t("en", "workspace.tabBilling"));
+
+      // Bare same-route popstate resets to plan-usage.
+      await act(async () => {
+        win.history.pushState(null, "", PATH);
+        win.dispatchEvent(new win.PopStateEvent("popstate"));
+      });
+      await flush();
+      expect(activeText()).toBe(t("en", "workspace.tabPlanUsage"));
+
+      // Native history traversal popstate.
+      await act(async () => {
+        win.history.replaceState(null, "", `${PATH}?tab=configuration`);
         win.dispatchEvent(new win.Event("popstate"));
       });
       await flush();
-
-      expect(calls).toContain("/dashboard/ws_beta/api/settings/review-usage");
-      expect(calls).toContain("/dashboard/ws_beta/api/billing");
-      expect(calls.filter((url) => url === "/dashboard/ws_beta/api/billing")).toHaveLength(1);
-      expect(text()).toContain("40.00 Credits");
-      expect(text()).toContain(
-        t("en", "workspace.planUsageUsedOfTotal", { used: "10.00", total: "50.00" }),
-      );
-      expect(text()).not.toContain("83.50 Credits");
-      expect(text()).not.toContain(
-        t("en", "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
-      );
+      expect(activeText()).toBe(t("en", "workspace.tabConfiguration"));
+      expect(container.querySelector('[data-slot="plan-usage"]')).not.toBeNull(); // visited keep-alive
 
       await act(async () => root.unmount());
+      expect(removed).toBeGreaterThanOrEqual(1);
     } finally {
       globalThis.fetch = realFetch;
       cleanup();
     }
   });
 
-  test("PlanHero actions name the active workspace across switches in EN/ZH and stay read-only for members", async () => {
+  test("Unlimited and missing membership never mount Billing even for a ?tab=billing deep link", async () => {
+    for (const bootPatch of [
+      { memberships: [membership({ plan: "Unlimited", planId: "unlimited" })] },
+      { memberships: [] },
+    ] as Array<Partial<SpaBoot>>) {
+      const calls: string[] = [];
+      const page = await mountPage("en", {
+        search: "?tab=billing",
+        boot: bootPatch,
+        calls,
+      });
+      try {
+        expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+        expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual([
+          t("en", "workspace.tabPlanUsage"),
+          t("en", "workspace.tabConfiguration"),
+        ]);
+        expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
+        expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("self-hosted sends zero /api/billing* requests and renders no commercial copy", async () => {
+    for (const search of ["", "?tab=billing"]) {
+      const calls: string[] = [];
+      const page = await mountPage("zh_CN", {
+        search,
+        calls,
+        boot: {
+          deploymentMode: "self-hosted",
+          memberships: [membership({ plan: "Pro", planId: "pro" })],
+        },
+      });
+      try {
+        expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
+        const text = page.container.textContent ?? "";
+        expect(text).toContain(t("zh_CN", "workspace.usageOwnReviews"));
+        expect(text).not.toContain(t("zh_CN", "workspace.tabBilling"));
+        expect(text).not.toContain("Credits");
+        expect(text).not.toContain(t("zh_CN", "workspace.planUsageAllowanceHeading"));
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("the visited faces stay mounted on later switches and configuration keeps its rhythm", async () => {
+    const page = await mountPage("en");
+    try {
+      expect(page.container.textContent).toContain(
+        t("en", "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
+      );
+      expect(page.container.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+      expect(page.container.textContent).not.toContain(t("en", "workspace.defaultPolicyHeading"));
+
+      const configurationTab = pageTabs(page.container)[2]!;
+      await click(page.win, configurationTab);
+      const configuration = page.container.querySelector('[data-slot="workspace-configuration"]');
+      expect(configuration).not.toBeNull();
+      expect(configuration?.className).toContain("gap-(--spacing-4)");
+      expect(configuration?.className).not.toContain("gap-6");
+      expect(page.container.querySelector('[data-slot="plan-usage"]')).not.toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+
+      await click(page.win, pageTabs(page.container)[1]);
+      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).not.toBeNull();
+      await click(page.win, configurationTab);
+      expect(page.container.querySelector('[data-slot="workspace-configuration"]')).not.toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).not.toBeNull();
+
+      const tabsRoot = page.container.querySelector('[data-slot="tabs"]');
+      expect(tabsRoot?.className).toContain("gap-(--spacing-4)");
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("opening Configuration triggers no extra settings reads once plan usage has loaded", async () => {
+    const calls: string[] = [];
+    const page = await mountPage("en", { calls });
+    try {
+      expect(calls.filter((url) => url.includes("/api/billing/ledger"))).toEqual([]);
+      const countAfterPlan = calls.length;
+      expect(countAfterPlan).toBeGreaterThan(0);
+
+      await click(page.win, pageTabs(page.container)[2]);
+      expect(calls).toHaveLength(countAfterPlan);
+
+      await click(page.win, pageTabs(page.container)[0]);
+      await click(page.win, pageTabs(page.container)[2]);
+      expect(calls).toHaveLength(countAfterPlan);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("switching the workspace reloads plan usage, preserves ?tab=configuration and keeps roles valid", async () => {
+    const calls: string[] = [];
+    const { win, cleanup } = installDom(`http://localhost${PATH}?tab=configuration`);
+    const realFetch = stubPageFetch(calls);
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      const memberships = [
+        membership({ plan: "Pro", planId: "pro" }),
+        membership({ id: "ws_beta", slug: "beta", name: "Beta", plan: "Free", planId: "free" }),
+      ];
+      await act(async () =>
+        root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, memberships } })),
+      );
+      await flush();
+      expect(container.querySelector('[data-slot="plan-usage"]')).toBeNull();
+      expect(container.textContent).toContain("Acme");
+
+      await act(async () => {
+        win.history.pushState(null, "", "/dashboard/ws_beta/settings?tab=configuration");
+        win.dispatchEvent(new win.Event("popstate"));
+      });
+      await flush();
+      expect(pageTabs(container as unknown as DomElement)[2]!.getAttribute("data-state")).toBe("active");
+      expect(win.location.search).toBe("?tab=configuration");
+
+      await act(async () => {
+        win.history.pushState(null, "", "/dashboard/ws_beta/settings?tab=plan-usage");
+        win.dispatchEvent(new win.PopStateEvent("popstate"));
+      });
+      await flush();
+      expect(calls).toContain("/dashboard/ws_beta/api/settings/review-usage");
+      expect(container.textContent).toContain("40.00 Credits");
+      expect(container.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("PlanHero actions name the active workspace in EN/ZH and plain members get read-only configuration", async () => {
     for (const locale of ["en", "zh_CN"] as const) {
       const { win, cleanup } = installDom(`http://localhost${PATH}`);
-      const realFetch = globalThis.fetch;
-      globalThis.fetch = (async (input: unknown) => {
-        const url = String(input);
-        if (url.endsWith("/api/settings/review-usage")) return json(usage());
-        if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
-        if (url.endsWith("/api/billing")) return json(billing());
-        if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
-        return json({ grants: [] });
-      }) as unknown as typeof fetch;
+      const realFetch = stubPageFetch();
       const container = win.document.createElement("div");
       win.document.body.appendChild(container);
       const root = createRoot(container as unknown as Element);
@@ -302,8 +546,8 @@ describe("workspace settings tabs", () => {
         [...container.querySelectorAll("button")].find((node) => node.textContent?.trim() === manageLabel(name));
       try {
         const memberships = [
-          boot.memberships![0]!,
-          { id: "ws_beta", slug: "beta", name: "Beta", role: "owner" as const, plan: "Pro", planId: "pro" },
+          membership(),
+          membership({ id: "ws_beta", slug: "beta", name: "Beta" }),
         ];
         await act(async () =>
           root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, locale, memberships } })),
@@ -313,13 +557,12 @@ describe("workspace settings tabs", () => {
         expect(manageButton("Beta")).toBeUndefined();
 
         await act(async () => {
-          win.history.pushState(null, "", "/dashboard/ws_beta/settings");
+          win.history.pushState(null, "", "/dashboard/ws_beta/settings?tab=plan-usage");
           win.dispatchEvent(new win.Event("popstate"));
         });
         await flush();
         expect(manageButton("Beta")).toBeDefined();
         expect(manageButton("Acme")).toBeUndefined();
-
       } finally {
         await act(async () => root.unmount());
         globalThis.fetch = realFetch;
@@ -327,15 +570,7 @@ describe("workspace settings tabs", () => {
       }
 
       const memberDom = installDom(`http://localhost${PATH}`);
-      const memberFetch = globalThis.fetch;
-      globalThis.fetch = (async (input: unknown) => {
-        const url = String(input);
-        if (url.endsWith("/api/settings/review-usage")) return json(usage());
-        if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
-        if (url.endsWith("/api/billing")) return json(billing());
-        if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
-        return json({ grants: [] });
-      }) as unknown as typeof fetch;
+      const memberFetch = stubPageFetch();
       const memberContainer = memberDom.win.document.createElement("div");
       memberDom.win.document.body.appendChild(memberContainer);
       const memberRoot = createRoot(memberContainer as unknown as Element);
@@ -346,7 +581,7 @@ describe("workspace settings tabs", () => {
               boot: {
                 ...boot,
                 locale,
-                memberships: [{ ...boot.memberships![0]!, role: "member" }],
+                memberships: [membership({ role: "member" })],
               },
             }),
           ),
@@ -354,95 +589,18 @@ describe("workspace settings tabs", () => {
         await flush();
         const labels = [...memberContainer.querySelectorAll("button")].map((node) => node.textContent?.trim());
         expect(labels).not.toContain(manageLabel("Acme"));
-        expect(memberContainer.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+        await click(
+          memberDom.win,
+          [...memberContainer.querySelectorAll('[role="tab"]')].find(
+            (node) => node.textContent === t(locale, "workspace.tabConfiguration"),
+          ) as unknown as DomElement,
+        );
+        expect(memberContainer.textContent).toContain(t(locale, "workspace.settingsOwnerOnly"));
       } finally {
         await act(async () => memberRoot.unmount());
         globalThis.fetch = memberFetch;
         memberDom.cleanup();
       }
     }
-  });
-
-  test("the plan usage face rides the quota tab only in SaaS, and self-hosted starts no billing read", async () => {
-    for (const [deploymentMode, present] of [
-      ["saas", true],
-      ["self-hosted", false],
-    ] as const) {
-      const { win, cleanup } = installDom(`http://localhost${PATH}`);
-      const realFetch = globalThis.fetch;
-      const calls: string[] = [];
-      globalThis.fetch = (async (input: unknown) => {
-        const url = String(input);
-        calls.push(url);
-        if (url.endsWith("/api/settings/review-usage")) return json(usage());
-        if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
-        if (url.endsWith("/api/billing")) return json(billing());
-        if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
-        return json({ grants: [] });
-      }) as unknown as typeof fetch;
-      const container = win.document.createElement("div");
-      win.document.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
-      try {
-        await act(async () =>
-          root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, deploymentMode } })),
-        );
-        await flush();
-        const text = container.textContent ?? "";
-        expect(text.includes(t("en", "workspace.planUsageRecordsHeading")), deploymentMode).toBe(present);
-        expect(calls.includes("/dashboard/ws_acme/api/billing/catalog"), deploymentMode).toBe(present);
-        expect(calls.includes("/dashboard/ws_acme/api/billing"), deploymentMode).toBe(present);
-        expect(calls.includes("/dashboard/ws_acme/api/billing/ledger"), deploymentMode).toBe(present);
-        expect(
-          text.includes(
-            t("en", deploymentMode === "self-hosted" ? "workspace.usageHeading" : "workspace.tabPlanUsage"),
-          ),
-        ).toBe(true);
-      } finally {
-        await act(async () => root.unmount());
-        globalThis.fetch = realFetch;
-        cleanup();
-      }
-    }
-  });
-
-  test("a plain member sees no review-input-bound control", async () => {
-    const { win, cleanup } = installDom(`http://localhost${PATH}`);
-    const realFetch = stubPageFetch();
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    try {
-      await act(async () =>
-        root.render(
-          createElement(WorkspaceSettingsPage, {
-            boot: { ...boot, memberships: [{ ...boot.memberships![0]!, role: "member" }] },
-          }),
-        ),
-      );
-      await flush();
-      await click(win, pageTabs(container)[1]);
-      expect(container.textContent).toContain(t("en", "workspace.settingsOwnerOnly"));
-    } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
-
-  test("the tab bar and both faces keep the spacing-4 rhythm", async () => {
-    const page = await mountPage("en");
-    const tabsRoot = page.container.querySelector('[data-slot="tabs"]');
-    expect(tabsRoot?.className).toContain("gap-(--spacing-4)");
-    const panels = () => [...page.container.querySelectorAll('[data-slot="tabs-content"]')];
-    expect(panels()[0]!.querySelector('[data-slot="plan-usage"]')?.className).toContain(
-      "gap-(--spacing-4)",
-    );
-
-    await click(page.win, pageTabs(page.container)[1]);
-    const configuration = panels()[1]!.querySelector('[data-slot="workspace-configuration"]');
-    expect(configuration?.className).toContain("gap-(--spacing-4)");
-    expect(configuration?.className).not.toContain("gap-6");
-    await page.close();
   });
 });

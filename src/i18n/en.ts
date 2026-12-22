@@ -890,6 +890,7 @@ export const en = {
     inviteAcceptFailed: "Could not accept the invitation — try again.",
     settingsOwnerOnly: "Only workspace owners and admins can change these settings.",
     tabPlanUsage: "Plan & Usage",
+    tabBilling: "Billing",
     tabConfiguration: "Configuration",
     usageHeading: "Review usage",
     usageWindow: "Reviews · {month} (UTC)",

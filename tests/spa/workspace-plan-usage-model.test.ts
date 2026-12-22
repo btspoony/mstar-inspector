@@ -50,37 +50,42 @@ describe("derivePlanUsageView", () => {
     expect(
       derivePlanUsageView({
         deploymentMode: "self-hosted",
+        planId: "pro",
         usage: usage({ plan: { id: "pro", name: "Pro" } }),
         billing: billing(),
       }),
     ).toEqual({ kind: "self-hosted" });
   });
 
-  test("SaaS branches on the live plan id, never the display name", () => {
+  test("SaaS branches on live membership planId, never display name or usage payload plan id", () => {
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
-        usage: usage({ plan: { id: "free", name: "Free" } }),
+        planId: "free",
+        usage: usage({ plan: { id: "pro", name: "Pro" } }),
         billing: null,
-      }),
-    ).toEqual({ kind: "free", planName: "Free" });
+      }).kind,
+    ).toBe("free");
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
-        usage: usage({ plan: { id: "unlimited", name: "Unlimited" } }),
-        billing: null,
-      }),
-    ).toEqual({ kind: "unlimited", planName: "Unlimited" });
-    expect(
-      derivePlanUsageView({
-        deploymentMode: "saas",
+        planId: "unlimited",
         usage: usage({ plan: { id: "pro", name: "Pro" } }),
         billing: null,
       }),
-    ).toEqual({ kind: "metered", planName: "Pro" });
+    ).toEqual({ kind: "unlimited", planName: "Pro" });
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
+        planId: "pro",
+        usage: usage({ plan: { id: "free", name: "Free" } }),
+        billing: null,
+      }),
+    ).toEqual({ kind: "metered", planName: "Free" });
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "saas",
+        planId: "studio",
         usage: usage({ plan: { id: "studio", name: "Free" } }),
         billing: null,
       }),
@@ -88,10 +93,24 @@ describe("derivePlanUsageView", () => {
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
+        planId: "custom",
         usage: usage({ plan: { id: "custom", name: "Unlimited" } }),
         billing: null,
       }),
     ).toEqual({ kind: "metered", planName: "Unlimited" });
+  });
+
+  test("missing/null membership planId fails closed to non-commercial view, never free or paid", () => {
+    for (const planId of [null, undefined]) {
+      expect(
+        derivePlanUsageView({
+          deploymentMode: "saas",
+          planId,
+          usage: usage({ plan: { id: "pro", name: "Pro" } }),
+          billing: null,
+        }),
+      ).toEqual({ kind: "self-hosted" });
+    }
   });
 });
 
