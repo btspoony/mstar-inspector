@@ -71,7 +71,9 @@ describe("public boundary rules", () => {
       "docs/specs/architecture/billing-and-credits.md",
       "docs/specs/architecture/operator-admin-surface.md",
       ".agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md",
-      ".changes/unreleased/commercial-catalog-control-plane.md",
+      ".changes/archive/1.9.0/commercial-catalog-control-plane.md",
+      "CHANGELOG.md",
+      "CHANGELOG_CN.md",
     ] as const;
     for (const path of tsPaths) {
       expect(scanContent(path, 'const OPS_ACTOR_PREFIX = "ops-console";'), path).toEqual([]);
