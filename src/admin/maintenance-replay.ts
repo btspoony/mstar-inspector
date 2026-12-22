@@ -29,7 +29,7 @@ import type { DashboardD1 } from "../dashboard/users";
 import { redactSecrets } from "../pipeline/redact";
 
 /** The columns replay reads from one failure row (migration 0010 + 0071). */
-export type MaintenanceReplayFailureRow = {
+type MaintenanceReplayFailureRow = {
   id: string;
   target_id: string | null;
   installation_id: number;
@@ -42,10 +42,10 @@ export type MaintenanceReplayFailureRow = {
 };
 
 /** A live target, bot and workspace the replay job must resolve to. */
-export type MaintenanceReplayTarget = { targetId: string; appId: string };
+type MaintenanceReplayTarget = { targetId: string; appId: string };
 
 /** Where a replay request stands on its failure row. */
-export type MaintenanceReplayState = "requested" | "sent";
+type MaintenanceReplayState = "requested" | "sent";
 
 /**
  * What one request did. `refused` covers every precondition the operator
@@ -58,7 +58,7 @@ export type MaintenanceReplayOutcome =
   | { kind: "refused"; error: MaintenanceReplayRefusal; status: 404 | 409 | 503 };
 
 /** The frozen refusal vocabulary of the replay route. */
-export type MaintenanceReplayRefusal =
+type MaintenanceReplayRefusal =
   | "unknown_failure"
   | "not_maintenance_deferred"
   | "maintenance_active"
@@ -67,7 +67,7 @@ export type MaintenanceReplayRefusal =
   | "target_unavailable"
   | "queue_unavailable";
 
-export const MAINTENANCE_REPLAY_AUDIT_ACTION = "maintenance.deferred.replay";
+const MAINTENANCE_REPLAY_AUDIT_ACTION = "maintenance.deferred.replay";
 
 /**
  * The queue payload of a replay: the failure's delivery identity, the target's
@@ -75,7 +75,7 @@ export const MAINTENANCE_REPLAY_AUDIT_ACTION = "maintenance.deferred.replay";
  * credentials — the consumer resolves the authoritative head and every
  * admission itself, so a force-pushed PR reviews the head it now has.
  */
-export function maintenanceReplayPayload(
+function maintenanceReplayPayload(
   failure: MaintenanceReplayFailureRow,
   target: MaintenanceReplayTarget,
 ): ReviewJobPayload {
@@ -230,7 +230,7 @@ export async function requestMaintenanceReplay(
 }
 
 /** What one sweep retry did: the send resolved, or there is no live target left. */
-export type MaintenanceReplayRetry = "sent" | "target_unavailable";
+type MaintenanceReplayRetry = "sent" | "target_unavailable";
 
 /**
  * Retry ONE pending replay from the sweep's outbox scan: rebuild the frozen
