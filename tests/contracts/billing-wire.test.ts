@@ -292,9 +292,17 @@ describe("the shared billing wire fixture", () => {
         ...withPacks,
         packs: [withPacks.packs[0], withPacks.packs[0]],
       },
+      // The frozen snapshot column is `price_cents IS NULL OR price_cents > 0`.
+      { ...withPacks, packs: [{ ...withPacks.packs[0], active: true, priceCents: 0 }] },
+      { ...withPacks, packs: [{ ...withPacks.packs[0], active: false, priceCents: 0 }] },
     ]) {
       expect(BillingCatalogRequestSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
     }
+    const inactiveNull = {
+      ...withPacks,
+      packs: [{ ...withPacks.packs[0], active: false, priceCents: null }],
+    };
+    expect(BillingCatalogRequestSchema.safeParse(inactiveNull).success).toBe(true);
 
     const body = fixture.catalogResponse.body;
     expect(BillingCatalogResponseSchema.parse(body)).toEqual(body);

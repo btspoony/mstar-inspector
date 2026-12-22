@@ -135,6 +135,13 @@ const BillingCatalogPackSchema = z
     active: z.boolean(),
   })
   .superRefine((pack, ctx) => {
+    if (pack.priceCents === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["priceCents"],
+        message: "a pack price must be positive or null",
+      });
+    }
     if (pack.active && pack.priceCents === null) {
       ctx.addIssue({
         code: "custom",
