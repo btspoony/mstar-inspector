@@ -2,7 +2,7 @@
 
 ## Scope
 
-The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, scheduling and platform runtime settings, billing grace and Credits grants, read lists, support grants and audit ledgers — and the signed SaaS Ops commercial control plane (§ 3.10) that reads quota and catalogue state and publishes quota versions without a browser session.
+The SaaS-only `/_internal_admin` authorization boundary, flags, plan assignment, quota versions, bot scope, scheduling and platform runtime settings, billing grace, Credits grants and Top-Up pack configuration, read lists, support grants and audit ledgers — and the signed SaaS Ops commercial control plane (§ 3.10) that reads quota and catalogue state, publishes quota versions and upserts Top-Up packs without a browser session.
 
 ## Current state
 ### 1. Identity and authorization
@@ -64,6 +64,7 @@ Initial keys and their exact consumer:
 | `review_global` | enqueue decision in `src/worker/index.ts`, beside the per-App `review_enabled` pause gate | webhook still answers 2xx, nothing is enqueued. Already-queued reviews are **not** cancelled — the UI states this |
 | `signup_open` | OAuth callback's first-sign-in branch (`src/dashboard/index.ts` region) | an unknown login cannot create a `users` row; existing rows are unaffected |
 | `workspace_creation_open` | `POST /dashboard/api/workspaces` and the dashboard "new workspace" menu item | 409 with a named refusal; the menu item is disabled with the reason |
+| `billing_checkout_open` | the tenant subscription checkout and Top-Up checkout commands (`billingCheckoutRoute`, `billingTopupCheckoutRoute`) | 403 `billing_checkout_closed`; no command row is written. The catalog read still answers and reports the effective value as `checkoutOpen` |
 
 Read pattern: one prepared `SELECT enabled FROM server_flags WHERE key = ?` per decision
 site, no caching layer, no KV. Absent row = enabled (fail-open to current
@@ -446,7 +447,8 @@ refresh and a `platform_audit_events` row
 `201 { grantId, workspaceId, amountMicros, expiresAt }`. An invalid payload is
 400; an unknown workspace is 404 before the store, or 409 if the store refuses
 it. This route can never create a `top_up` lot, so it cannot stand in for a
-paid top-up product.
+paid top-up product; Top-Up Credits reach a workspace only through the
+canonical purchase event of a pack configured under § 3.12.
 
 Workspace plan assignment now writes one audited `operator.plan_override`
 event (`workspace.plan.set`) instead of updating `workspace_subscriptions`
@@ -621,8 +623,9 @@ removed; `/api/targets/defaults`, `/repos/all?tab=settings` and
 ### 3.10 Signed Ops commercial control plane
 
 `opsCommercialApp` (`src/worker/ops-commercial.ts`) is the SaaS-only signed
-machine surface the operations console uses to read commercial state and to preview and
-publish a quota version without a browser session. It is a separate trust
+machine surface the operations console uses to read commercial state, to
+preview and publish a quota version, and to upsert a Top-Up pack without a
+browser session. It is a separate trust
 boundary from the billing Gateway: every request is verified against the active
 rows of `ops_control_plane_keys`, credentials an operator mints and revokes at
 `/_internal_admin/ops-keys` (§ 3.11), and neither `BILLING_GATEWAY_SECRET` nor
@@ -633,9 +636,10 @@ environments and routed in production (`wrangler.jsonc`). Decision record:
 
 | Route | Contract |
 |-------|----------|
-| `GET /api/ops/commercial/state` | `{ version: 1, judgingVersion, nextVersion, plans, versions, uncoveredPlanIds, catalog, billingCatalogSync, limits }` — the § 3.7 `listQuotaVersions` payload plus `catalog`, the newest covering `billing_catalog_versions` row per plan ordered by `plan_id` (`{ planId, catalogVersionId, effectiveFrom, priceCents, includedCreditMicros, creditsUnlimited, rpPerCredit, byokRateBps }`, a `null` `priceCents` included); `billingCatalogSync`, the Gateway watermark as `{ generatedAt, receivedAt }` or `null`, with no digest; and `limits: { quotaBaseMax, rpCeilingMax, rpPerCreditMax, byokRateMaxBps }`. Read-only and unaudited. |
+| `GET /api/ops/commercial/state` | `{ version: 1, judgingVersion, nextVersion, plans, versions, uncoveredPlanIds, catalog, billingCatalogSync, topupPacks, topupCatalog, limits }` — the § 3.7 `listQuotaVersions` payload plus `catalog`, the newest covering `billing_catalog_versions` row per plan ordered by `plan_id` (`{ planId, catalogVersionId, effectiveFrom, priceCents, includedCreditMicros, creditsUnlimited, rpPerCredit, byokRateBps }`, a `null` `priceCents` included); `billingCatalogSync`, the Gateway watermark as `{ generatedAt, receivedAt }` or `null`, with no digest; `topupPacks`, every Top-Up pack definition (`listTopupPacks`, § 3.12), and `topupCatalog`, every immutable `billing_topup_catalog_versions` row (`listTopupCatalogVersions`); and `limits: { quotaBaseMax, rpCeilingMax, rpPerCreditMax, byokRateMaxBps }`. Read-only and unaudited. |
 | `POST /api/ops/commercial/preview` | The § 3.7 preview body; runs `runQuotaPreview` and answers `200` with its `{ count, total, startsOn, byokRateBps }`, or the command's `{ error }` with its 400. Writes nothing. |
 | `POST /api/ops/commercial/publish` | The § 3.7 publish body including the preview's `impact`; runs `runQuotaPublish` as the exact audit actor `ops-console:<actor>` and answers `200 { ok: true, version, startsOn, materializedPlans }`, or the command's `{ error }` with its 400 or 409. |
+| `POST /api/ops/commercial/topup-packs` | The § 3.12 upsert body keyed by `id`; runs `runTopupPackUpsert` as the exact audit actor `ops-console:<actor>` and answers `200 { ok: true, created, pack }`, or the command's `{ error }` with its 400, 404 or 409. |
 
 Request contract:
 
@@ -664,13 +668,14 @@ Request contract:
   is parsed. A non-empty query string is refused rather than ignored; a
   declared or streamed body over 65,536 bytes is refused before the signature
   is read; the actor grammar is checked only on a signature-valid request; and
-  the route's own store reads and writes — state, preview, publish — start
-  only after admission.
+  the route's own store reads and writes — state, preview, publish, pack
+  upsert — start only after admission.
 - Every answer carries `cache-control: no-store`, including an unknown Ops
   path.
 - `ops-console:<actor>` is the exact cross-service audit wire contract: the
-  `quota.profile.create` audit row and the profile's `created_by` carry it
-  verbatim, and `src/worker/ops-commercial.ts` builds the same value from
+  `quota.profile.create` audit row, the profile's `created_by` and the
+  `topup_pack.create` / `topup_pack.update` audit rows of the pack upsert
+  carry it verbatim, and `src/worker/ops-commercial.ts` builds the same value from
   `OPS_ACTOR_PREFIX`. The public-boundary guard registers this one phrase for
   this file by name in `ALLOWED_PHRASES`
   (`scripts/check-public-boundary.ts`); that is a per-file registration of
@@ -688,11 +693,17 @@ Request contract:
 | signature-valid actor outside the grammar | 400 `invalid_actor` |
 | invalid body, earlier month date or missing impact | the command's 400 `{ error }` |
 | moved impact, changed rate or duplicate effective date | the command's 409 `{ error }` |
-| store fault on state, preview or publish | 503 `ops_control_plane_unavailable`; no driver detail |
+| pack upsert with an unknown or price field, an invalid `id`, `name`, `creditMicros`, `maxQuantity`, `sortOrder` or `active`, or an update carrying no mutable field | the command's 400 `{ error }`; no pack, snapshot or audit row |
+| pack upsert updating an unknown pack | the command's 404 `{ error }`; no pack, snapshot or audit row |
+| pack upsert racing a same-id create, or its update path losing a race: the pack's write instant already equals now, a concurrent writer changed the row first, or the snapshot insert collides with one already stamped at now | the command's 409 `{ error }`; no pack, snapshot or audit row |
+| store fault on state, preview, publish or pack upsert | 503 `ops_control_plane_unavailable`; no driver detail |
 
 The state read exposes no workspace row, tenant identifier or secret, and the
-sync watermark exposes no digest. The billing page states what a publish
-materializes (billing and Credits § Automatic quota materialization).
+sync watermark exposes no digest; the pack state exposes pack definitions and
+their immutable snapshots only. The billing page states what a publish
+materializes (billing and Credits § Automatic quota materialization) and the
+pack rules the upsert feeds (billing and Credits § Top-Up packs and catalog
+versions).
 
 ### 3.11 Ops control plane credentials
 
@@ -772,6 +783,68 @@ reloads the list the same way before showing the refusal, so a row the server
 revoked without its `200` reaching the operator shows Revoked with that time
 instead of an active Revoke action.
 
+### 3.12 Top-Up pack configuration
+
+A Top-Up pack is runtime configuration in D1 (`billing_topup_packs`,
+`billing_topup_catalog_versions`, `billing_topup_purchases`; migration
+`0175_billing_topup_packs.sql`), never a source constant, a Worker env var or
+a secret. The Gateway owns a pack's price and active state on the wire (billing
+and Credits § Top-Up packs and catalog versions); these routes own its
+identity, Credit amount, quantity limit, display order and active flag, and
+never accept a price. The pack store is `src/store/billing-topup-packs.ts`;
+`src/admin/topup-packs.ts` holds the three commands both surfaces share, so a
+pack is created, updated or upserted without a deploy.
+
+| Route | Contract |
+|-------|----------|
+| `GET /_internal_admin/api/topup-packs` | `{ packs, catalog }`: `packs` is `listTopupPacks` (`sort_order, id` order) and `catalog` every `billing_topup_catalog_versions` row (`listTopupCatalogVersions`). Read-only and unaudited. |
+| `POST /_internal_admin/api/topup-packs` | Body `{ id, name, creditMicros, maxQuantity, sortOrder?, active? }`; creates one pack and answers `201` with it, or `409 { error }` on a duplicate id. Audited as `topup_pack.create`. |
+| `PATCH /_internal_admin/api/topup-packs/:id` | Body with any of `name`, `creditMicros`, `maxQuantity`, `sortOrder`, `active` (at least one; `id` is refused); updates the pack and answers `200` with it, `404 { error }` on an unknown id, or `409 { error }` when the update loses a race (compare-and-set below). Audited as `topup_pack.update`. |
+| `POST /api/ops/commercial/topup-packs` | Body `{ id, … }`: a new id needs `name`, `creditMicros` and `maxQuantity`; an existing id accepts the PATCH fields. Runs `runTopupPackUpsert` as the exact audit actor `ops-console:<actor>` and answers `200 { ok: true, created, pack }`, or `409 { error }` when its update path loses a race (compare-and-set below). Audited as `topup_pack.create` or `topup_pack.update`. |
+
+Validation is shared by every write: `id` must match
+`^[a-z0-9][a-z0-9_-]{0,63}$`, `name` is trimmed to 1–120 characters,
+`creditMicros` is a positive safe integer, `maxQuantity` a whole number in
+`1..100`, `sortOrder` a safe integer and `active` a boolean; any other key —
+including a price field — is 400 with an `unknown field(s)` message. `sortOrder`
+defaults to `0` and `active` to `true` on create. An invalid body writes no
+pack, snapshot or audit row. The admin routes sit behind the existing
+`operatorLogin` gate and `adminMutationDb` (404 for a non-operator, a missing
+session or a missing DB); the Ops route sits behind the signed boundary of
+§ 3.10.
+
+Changing `creditMicros` or `maxQuantity` while the pack's newest snapshot is
+priced appends a new immutable `billing_topup_catalog_versions` row at the
+prior price with `effective_from` = the write instant, in the same batch as
+the pack update: a purchase already pinned to the earlier version keeps its
+terms, and the tenant catalog quotes the new Credit amount under the unchanged
+price. A term change on an unpriced or never-priced pack appends nothing.
+Setting `active` to `false` removes the pack from the tenant catalog and from
+Wire 1 matching (a later Gateway snapshot lists it in `ignoredPacks`) without
+touching its snapshots or purchases; a newly created pack is sellable only
+after Wire 1 supplies a priced snapshot.
+
+An update is a compare-and-set on the whole previously read pack row. The
+`UPDATE` matches the pack id together with the `updated_at`, `name`,
+`credit_micros`, `max_quantity`, `sort_order` and `active` the store read, and
+the snapshot and audit inserts run only where that `UPDATE` changed a row.
+Three writes answer `409 { error }` instead — for the Admin `PATCH` and the
+Ops upsert's update path alike, and with no pack, snapshot or audit write: a
+write that finds the pack's `updated_at` already equal to the write instant
+(refused before the batch), a write whose row a concurrent writer changed
+between its read and its `UPDATE` (zero rows changed, the rest skipped), and a
+snapshot insert that collides with a `billing_topup_catalog_versions` row
+already stamped at the write instant (the batch aborts). The earlier writer's
+pack, snapshot and audit row stay exactly as committed.
+
+Every accepted write appends exactly one `platform_audit_events` row — action
+`topup_pack.create` or `topup_pack.update`, `target_type` `topup_pack`,
+`target_id` the pack id, `detail_json` `{"before":<pack>|null,"after":<pack>}`,
+actor the signed-in operator on the admin routes and `ops-console:<actor>` on
+the Ops route — in the same `db.batch()` as the pack change and any snapshot
+append, so a failed audit insert leaves no pack and no snapshot. The store
+functions require that actor: no caller can write an unaudited pack.
+
 ### 4. Platform audit
 
 Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COLLATE NOCASE, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL)` with an index on `(created_at)`.
@@ -779,7 +852,11 @@ Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COL
 Written for: flag toggles, workspace plan changes
 (`workspace.plan.set`, §3.8), quota publication
 (`quota.profile.create`, §3.7 — from the admin console under the signed-in
-operator, from the Ops surface under `ops-console:<actor>`, §3.10), the Ops
+operator, from the Ops surface under `ops-console:<actor>`, §3.10), Top-Up
+pack writes (`topup_pack.create` and `topup_pack.update`, §3.12 — `target_type`
+`topup_pack`, `target_id` the pack id, `detail_json` `{ before, after }`; from
+the admin console under the signed-in operator, from the Ops surface under
+`ops-console:<actor>`), the Ops
 credential mint and revoke (`ops_control_plane_key.create` and
 `ops_control_plane_key.revoke`, §3.11 — `target_type` `ops_control_plane_key`,
 `target_id` the key id, `detail_json` `{ label, fingerprint }` and never the
@@ -848,9 +925,10 @@ string — the mode is a separate conjunct.
 
 ### 6. Non-goals
 
-- No payment-provider integration, provider credentials, invoicing or top-up
-  purchase/refund. Commercial billing is business-owned; these routes configure
-  its rate, grace and comp grants only.
+- No payment-provider integration, provider credentials or invoicing. A Top-Up
+  purchase or refund is never written from these routes: it arrives only as a
+  canonical event. Commercial billing is business-owned; these routes configure
+  its rate, grace, comp grants and Top-Up packs only, and never a pack price.
 - No `plans` catalogue editor.
 - No operator impersonation of a workspace member (support grant remains the only
   cross-workspace access path).
@@ -869,12 +947,20 @@ string — the mode is a separate conjunct.
   no refusal face echoes the key, the body or the status code.
 - A billing grace change never rewrites an already pinned `grace_until`.
 - A comp grant creates a `comp` lot and can never create a `top_up` lot.
+- Every accepted Top-Up pack write carries exactly one `platform_audit_events`
+  row in the same batch as the pack change and any snapshot it appends, and a
+  refused one writes neither: an update is a compare-and-set on the previously
+  read pack row, and a same-instant, lost or snapshot-colliding update answers
+  409 with no pack, snapshot or audit row. A pack price is never accepted by an
+  operator route, and no pack change needs a deploy, a Worker env var or a
+  secret.
 - Every Ops commercial answer is `cache-control: no-store`; its signature is
   verified over the exact raw body bytes before the actor is validated or any
   store work other than the bounded active-key read runs, and a query string
   is refused, never ignored.
-- The Ops surface shares the admin quota commands: one parser, one month-start
-  guard and one publish path, audited as `ops-console:<actor>`.
+- The Ops surface shares the admin quota and Top-Up pack commands: one parser,
+  one month-start guard, one publish path and one pack upsert, audited as
+  `ops-console:<actor>`.
 - An Ops credential exists in plaintext only in the `201` answer that minted
   it: `ops_control_plane_keys` stores a `secretbox` envelope bound to its row id,
   and no list, audit row, log or error answer carries the secret or the
@@ -900,7 +986,9 @@ string — the mode is a separate conjunct.
   parsers/readers/writers and the key-domain registry.
 - `src/dashboard/apps-store.ts`: the bot-scope transition and its audit row.
 - `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write; `createQuotaVersion` with its atomic immediate materialization, and the shared `runQuotaPreview` / `runQuotaPublish` commands both operator surfaces call.
-- `src/worker/ops-commercial.ts`: `opsCommercialApp` — the signed state, preview and publish routes, their canonical string, bounded-body reader, admission order and verification against every active credential (`signatureMatchesAny`, §3.10).
+- `src/worker/ops-commercial.ts`: `opsCommercialApp` — the signed state, preview, publish and Top-Up pack upsert routes, their canonical string, bounded-body reader, admission order and verification against every active credential (`signatureMatchesAny`, §3.10).
+- `src/admin/topup-packs.ts`: `runTopupPackCreate`, `runTopupPackUpdate` and `runTopupPackUpsert` — the shared Top-Up pack commands, their body validation (a price is refused) and status mapping (§3.12).
+- `src/store/billing-topup-packs.ts` and `migrations/0175_billing_topup_packs.sql`: `billing_topup_packs`, the immutable `billing_topup_catalog_versions` and `billing_topup_purchases`; `createTopupPack` and `updateTopupPack` with the same-batch audit insert and snapshot append, `listTopupPacks`, `listTopupCatalogVersions` (§3.12).
 - `src/store/ops-control-plane-keys.ts` and `migrations/0173_ops_control_plane_keys.sql`: `ops_control_plane_keys`, its `ops_control_plane_keys_active` index, `MAX_ACTIVE_OPS_KEYS`, `OPS_KEY_LIST_LIMIT`, `OpsControlPlaneKeyMetadata`, `mintOpsControlPlaneKey`, `listOpsControlPlaneKeys`, `revokeOpsControlPlaneKey` and `loadActiveOpsControlPlaneSecrets` (§3.10, §3.11).
 - `src/admin/ops-control-plane-keys.ts`: the ops-key route validation and adapters — `parseOpsKeyLabel`, `isOpsKeyId`, `createOpsKey`, `listOpsKeys`, `revokeOpsKey` (§3.11).
 - `src/spa/admin/OpsKeysPage.tsx`: the Ops credentials console behind page id `ops-keys` (§3.11).
@@ -927,4 +1015,4 @@ string — the mode is a separate conjunct.
 
 ## Change obligations
 
-Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together. A change to the Ops canonical string, its headers, skew window, body cap, admission order or error codes updates § 3.10, the signed Ops control plane decision record and `tests/worker/ops-commercial.test.ts` together. A change to the Ops credential pool — its table, active cap, AAD prefix, list limit, audit actions or failure mapping — updates § 3.11, the same decision record and `tests/store/ops-control-plane-keys.test.ts` together.
+Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, the plan-override path, or a Top-Up pack field, validation rule, snapshot-append rule or audit action — updates this page and [billing and Credits](billing-and-credits.md) together. A change to the Ops canonical string, its headers, skew window, body cap, admission order or error codes updates § 3.10, the signed Ops control plane decision record and `tests/worker/ops-commercial.test.ts` together. A change to the Ops credential pool — its table, active cap, AAD prefix, list limit, audit actions or failure mapping — updates § 3.11, the same decision record and `tests/store/ops-control-plane-keys.test.ts` together.

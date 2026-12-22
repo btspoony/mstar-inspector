@@ -6,18 +6,18 @@
     "headers": {
       "content-type": "application/json",
       "x-billing-timestamp": "1796083200",
-      "x-billing-signature": "403e5ffdd309b7f6fd0af6a1886869eac489712980eee1dcbce28aa9b208f264"
+      "x-billing-signature": "c48a8b026cb64a987cfabe7f552831b7ca69e3158c4af1bbf06f618a9f7b34d6"
     },
-    "rawBody": "{\"version\":1,\"generatedAt\":\"2026-12-01T00:00:00.000Z\",\"plans\":[{\"planId\":\"pro\",\"sku\":\"pro_monthly\",\"priceCents\":2000,\"currency\":\"USD\",\"billingPeriod\":\"month\",\"active\":true},{\"planId\":\"scale\",\"sku\":\"scale_monthly\",\"priceCents\":9000,\"currency\":\"USD\",\"billingPeriod\":\"month\",\"active\":true}]}"
+    "rawBody": "{\"version\":1,\"generatedAt\":\"2026-12-01T00:00:00.000Z\",\"plans\":[{\"planId\":\"pro\",\"sku\":\"pro_monthly\",\"priceCents\":2000,\"currency\":\"USD\",\"billingPeriod\":\"month\",\"active\":true},{\"planId\":\"scale\",\"sku\":\"scale_monthly\",\"priceCents\":9000,\"currency\":\"USD\",\"billingPeriod\":\"month\",\"active\":true}],\"packs\":[{\"packId\":\"topup_100\",\"sku\":\"topup_100\",\"priceCents\":1000,\"currency\":\"USD\",\"billingPeriod\":\"one_time\",\"active\":true}]}"
   },
   "signature": {
     "algorithm": "HMAC-SHA256",
     "encoding": "lowercase hex, bare (no prefix)",
     "secret": "synthetic-billing-gateway-secret-0001",
     "timestamp": "1796083200",
-    "rawBodyBytes": 288,
+    "rawBodyBytes": 415,
     "signedInput": "timestamp + \".\" + rawBodyBytes, UTF-8",
-    "expectedSignature": "403e5ffdd309b7f6fd0af6a1886869eac489712980eee1dcbce28aa9b208f264"
+    "expectedSignature": "c48a8b026cb64a987cfabe7f552831b7ca69e3158c4af1bbf06f618a9f7b34d6"
   },
   "catalogResponse": {
     "status": 200,
@@ -26,12 +26,15 @@
     "body": {
       "ok": true,
       "generatedAt": "2026-12-01T00:00:00.000Z",
-      "applied": 2,
+      "applied": 3,
       "unchanged": 0,
       "ignored": [],
       "catalogVersions": {
         "pro": "pro:2026-12-01T00:00:00.000Z",
         "scale": "scale:2026-12-01T00:00:00.000Z"
+      },
+      "packVersions": {
+        "topup_100": "topup_100:2026-12-01T00:00:00.000Z"
       }
     }
   },
@@ -153,6 +156,18 @@
       "workspaceId": "ws_1",
       "kind": "subscription.cancel",
       "atPeriodEnd": true,
+      "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
+      "iat": 1800000000,
+      "exp": 1800000300
+    },
+    "topupCheckout": {
+      "version": 1,
+      "commandId": "ws_1:credit.top_up_checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "workspaceId": "ws_1",
+      "kind": "credit.top_up_checkout",
+      "packId": "topup_100",
+      "packVersionId": "topup_100:2026-12-01T00:00:00.000Z",
+      "quantity": 2,
       "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
       "iat": 1800000000,
       "exp": 1800000300

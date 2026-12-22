@@ -1107,3 +1107,213 @@ describe("0153 records a full refund of a not-yet-active period", () => {
     );
   });
 });
+
+describe("0175 adds Top-Up packs and widens the command journal", () => {
+  const TOPUP_MIGRATION = "0175_billing_topup_packs.sql";
+  const PREVIOUS_MIGRATION = "0173_ops_control_plane_keys.sql";
+
+  function insertTopupVersion(
+    database: TestD1,
+    overrides: {
+      id?: string;
+      packId?: string;
+      effectiveFrom?: string;
+      priceCents?: number | null;
+      creditMicros?: number;
+      maxQuantity?: number;
+    } = {},
+  ): void {
+    const packId = overrides.packId ?? "topup_100";
+    const effectiveFrom = overrides.effectiveFrom ?? AT;
+    database.raw
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        overrides.id ?? `${packId}:${effectiveFrom}`,
+        packId,
+        effectiveFrom,
+        overrides.priceCents === undefined ? 1000 : overrides.priceCents,
+        overrides.creditMicros ?? 100_000_000,
+        overrides.maxQuantity ?? 10,
+        AT,
+      );
+  }
+
+  test("applies after 0173 with foreign keys on, seeds topup_100 and shapes the three tables", () => {
+    expect(migrationsAfter(173)).toContain(TOPUP_MIGRATION);
+
+    const database = createMigratedTestD1();
+    expect(
+      (database.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys,
+    ).toBe(1);
+    expect(database.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+
+    expect(columns(database, "billing_topup_packs")).toEqual([
+      "id",
+      "name",
+      "credit_micros",
+      "max_quantity",
+      "sort_order",
+      "active",
+      "created_at",
+      "updated_at",
+    ]);
+    expect(columns(database, "billing_topup_catalog_versions")).toEqual([
+      "id",
+      "pack_id",
+      "effective_from",
+      "price_cents",
+      "credit_micros",
+      "max_quantity",
+      "created_at",
+    ]);
+    expect(columns(database, "billing_topup_purchases")).toEqual([
+      "workspace_id",
+      "purchase_ref",
+      "lot_id",
+      "pack_id",
+      "pack_version_id",
+      "quantity",
+      "amount_cents",
+      "refunded_cents",
+      "purchased_at",
+      "created_at",
+      "updated_at",
+    ]);
+    expect(
+      database.raw
+        .query(
+          `SELECT id, name, credit_micros, max_quantity, sort_order, active
+             FROM billing_topup_packs WHERE id = 'topup_100'`,
+        )
+        .get(),
+    ).toEqual({
+      id: "topup_100",
+      name: "100 Credits",
+      credit_micros: 100_000_000,
+      max_quantity: 10,
+      sort_order: 10,
+      active: 1,
+    });
+  });
+
+  test("rebuilds billing_gateway_commands with all eleven columns and preserves existing rows verbatim", () => {
+    const database = new Database(":memory:");
+    applyMigration(
+      database,
+      migrationsAfter(0).filter(
+        (name) => migrationNumber(name) <= migrationNumber(PREVIOUS_MIGRATION),
+      ),
+    );
+    const test = wrapDb(database);
+    expect(columns(test, "billing_gateway_commands")).toEqual([
+      "command_id",
+      "workspace_id",
+      "kind",
+      "request",
+      "status",
+      "response",
+      "created_at",
+      "updated_at",
+      "request_hash",
+      "lease_token",
+      "lease_until",
+    ]);
+
+    test.raw
+      .prepare(
+        `INSERT INTO billing_gateway_commands (
+           command_id, workspace_id, kind, request, status, response, created_at, updated_at,
+           request_hash, lease_token, lease_until
+         ) VALUES ('cmd-legacy', ?, 'subscription.checkout', '{"kind":"subscription.checkout"}',
+                   'sent', '{"url":"https://gateway.example.com/legacy"}', ?, ?,
+                   'legacy-hash', 'legacy-lease', '2026-12-02T00:00:00.000Z')`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    applyMigration(database, [TOPUP_MIGRATION]);
+
+    expect(
+      (test.raw.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys,
+    ).toBe(1);
+    expect(columns(test, "billing_gateway_commands")).toEqual([
+      "command_id",
+      "workspace_id",
+      "kind",
+      "request",
+      "status",
+      "response",
+      "created_at",
+      "updated_at",
+      "request_hash",
+      "lease_token",
+      "lease_until",
+    ]);
+    expect(
+      test.raw
+        .query(
+          `SELECT command_id, workspace_id, kind, request, status, response, created_at, updated_at,
+                  request_hash, lease_token, lease_until
+             FROM billing_gateway_commands WHERE command_id = 'cmd-legacy'`,
+        )
+        .get(),
+    ).toEqual({
+      command_id: "cmd-legacy",
+      workspace_id: WORKSPACE,
+      kind: "subscription.checkout",
+      request: '{"kind":"subscription.checkout"}',
+      status: "sent",
+      response: '{"url":"https://gateway.example.com/legacy"}',
+      created_at: AT,
+      updated_at: AT,
+      request_hash: "legacy-hash",
+      lease_token: "legacy-lease",
+      lease_until: "2026-12-02T00:00:00.000Z",
+    });
+
+    test.raw
+      .prepare(
+        `INSERT INTO billing_gateway_commands (
+           command_id, workspace_id, kind, request, status, created_at, updated_at
+         ) VALUES ('cmd-topup', ?, 'credit.top_up_checkout', '{}', 'pending', ?, ?)`,
+      )
+      .run(WORKSPACE, AT, AT);
+    expect(() =>
+      test.raw
+        .prepare(
+          `INSERT INTO billing_gateway_commands (
+             command_id, workspace_id, kind, request, status, created_at, updated_at
+           ) VALUES ('cmd-bad', ?, 'credit.unknown', '{}', 'pending', ?, ?)`,
+        )
+        .run(WORKSPACE, AT, AT),
+    ).toThrow(/CHECK/);
+  });
+
+  test("top-up catalog versions reject UPDATE and DELETE and enforce pack references", () => {
+    const database = createMigratedTestD1();
+    insertTopupVersion(database);
+
+    expect(() =>
+      database.raw
+        .prepare("UPDATE billing_topup_catalog_versions SET price_cents = 1 WHERE id = ?")
+        .run(`topup_100:${AT}`),
+    ).toThrow(/immutable/);
+    expect(() =>
+      database.raw.prepare("DELETE FROM billing_topup_catalog_versions").run(),
+    ).toThrow(/immutable/);
+
+    expect(() => insertTopupVersion(database, { packId: "ghost" })).toThrow(/FOREIGN KEY/);
+    expect(() =>
+      insertTopupVersion(database, { effectiveFrom: "2026-12-02T00:00:00.000Z", priceCents: 0 }),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      insertTopupVersion(database, {
+        effectiveFrom: "2026-12-03T00:00:00.000Z",
+        maxQuantity: 0,
+      }),
+    ).toThrow(/CHECK/);
+  });
+});

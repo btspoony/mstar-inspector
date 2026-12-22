@@ -5,7 +5,6 @@ import {
   rebuildWorkspaceBillingProjection,
 } from "../../src/store/billing-projection";
 import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
-import { checkEntitlement } from "../../src/dashboard/entitlement";
 
 const AT = "2026-12-05T00:00:00.000Z";
 const NOW = new Date(AT);
@@ -288,49 +287,5 @@ describe("rebuildWorkspaceBillingProjection derives the read model from owned ro
     );
     const stored = db.raw.query("SELECT COUNT(*) AS n FROM workspace_billing_projection").get() as { n: number };
     expect(stored.n).toBe(0);
-  });
-});
-
-describe("projection lag cannot change an RP quota decision", () => {
-  test("the review-quota verdict is unchanged by a stale projection row", async () => {
-    const db = createMigratedTestD1();
-    await rebuildWorkspaceBillingProjection(db, WORKSPACE, NOW);
-    const fresh = await readWorkspaceBillingProjection(db, WORKSPACE);
-
-    // Free's ceiling is 2000 RP. This suite proves the RP quota path only: the
-    // projection is display-only, so a row claiming zero balance must not add an
-    // RP spend refusal the entitlement path does not itself make. Whether Credit
-    // authorization is independent of this table is Task 8's evidence.
-    const verdict = await checkEntitlement({
-      db: db as never,
-      mode: "saas",
-      workspaceId: WORKSPACE,
-      kind: "review-quota",
-      now: NOW,
-      usedRp: 0,
-      costRp: 1,
-    });
-
-    expect(verdict.ok).toBe(true);
-    expect(fresh?.balanceMicros).toBe(0);
-  });
-
-  test("a refused quota verdict is the ceiling's, not the projection's", async () => {
-    const db = createMigratedTestD1();
-    await rebuildWorkspaceBillingProjection(db, WORKSPACE, NOW);
-
-    const verdict = await checkEntitlement({
-      db: db as never,
-      mode: "saas",
-      workspaceId: WORKSPACE,
-      kind: "review-quota",
-      now: NOW,
-      usedRp: 2_000,
-      costRp: 1,
-    });
-
-    expect(verdict.ok).toBe(false);
-    if (verdict.ok) throw new Error("unreachable");
-    expect(verdict.refusal).toEqual({ kind: "review-quota", limit: 2_000, used: 2_000, cost: 1 });
   });
 });

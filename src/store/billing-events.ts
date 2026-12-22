@@ -27,6 +27,11 @@ import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { resolveWorkspacePlan } from "../dashboard/entitlement";
 import { planBillingCatalogSnapshot } from "./billing-catalog";
 import { billingProjectionStatement } from "./billing-projection";
+import {
+  computeTopupGrantMicros,
+  computeTopupRevokeMicros,
+  readTopupCatalogVersion,
+} from "./billing-topup-packs";
 import type { D1Like, D1StatementLike } from "./types";
 
 
@@ -325,6 +330,11 @@ function refundRevocationPrefix(event: BillingEventEnvelope): string {
 /** The ledger id of one revocation this delivery writes. */
 function refundRevocationEntryId(event: BillingEventEnvelope, lotId: string): string {
   return `${refundRevocationPrefix(event)}${lotId}`;
+}
+
+/** The self-delimiting identity of one delivery, used for ledger fence ids. */
+function deliveryFrame(event: BillingEventEnvelope): string {
+  return `${event.source.length}:${event.source}:${event.sourceEventId.length}:${event.sourceEventId}`;
 }
 
 /** `ceil(unused × amount ÷ remainingValue)`, capped at the unused balance. */
@@ -713,7 +723,7 @@ function grantLotStatement(
   input: {
     lotId: string;
     workspaceId: string;
-    source: "subscription" | "comp";
+    source: "subscription" | "comp" | "top_up";
     grantedMicros: number;
     expiresAt: string | null;
     catalogVersionId: string | null;
@@ -1505,6 +1515,218 @@ async function subscriptionTransitionStatements(
       break;
     }
 
+    case "credit.top_up_purchased": {
+      const { purchaseRef, packId, packVersionId, quantity, amountCents } = event.payload;
+      // A distinct delivery reusing a purchaseRef is a conflicting sale, not a
+      // second grant. The fence aborts the batch when a concurrent writer
+      // recorded this purchase between the pre-read and the write.
+      statements.push(
+        ledgerFence(db, {
+          id: `topup-purchase-precedent:${deliveryFrame(event)}`,
+          workspaceId: event.workspaceId,
+          nowIso,
+          conditionSql: `EXISTS (
+              SELECT 1 FROM billing_topup_purchases
+               WHERE workspace_id = ?1 AND purchase_ref = ?2)`,
+          binds: [event.workspaceId, purchaseRef],
+        }),
+      );
+      const version = await readTopupCatalogVersion(db, packVersionId);
+      if (version === null) {
+        throw new Error(`unknown Top-Up pack version '${packVersionId}'`);
+      }
+      if (version.packId !== packId) {
+        throw new Error(`pack version '${packVersionId}' does not belong to pack '${packId}'`);
+      }
+      if (version.effectiveFrom > event.effectiveAt) {
+        throw new Error(
+          `pack version '${packVersionId}' is not yet effective at ${event.effectiveAt}`,
+        );
+      }
+      if (version.priceCents === null) {
+        throw new Error(`Top-Up pack version '${packVersionId}' is unpriced`);
+      }
+      if (quantity > version.maxQuantity) {
+        throw new Error(
+          `quantity ${quantity} exceeds pack max quantity ${version.maxQuantity}`,
+        );
+      }
+      const grantedMicros = computeTopupGrantMicros(version.creditMicros, quantity);
+      if (BigInt(version.priceCents) * BigInt(quantity) !== BigInt(amountCents)) {
+        throw new Error(
+          `amountCents ${amountCents} must equal pack price ${version.priceCents} × quantity ${quantity}`,
+        );
+      }
+      const lotId = `top_up:${event.workspaceId}:${purchaseRef}`;
+      statements.push(
+        grantLotStatement(db, {
+          lotId,
+          workspaceId: event.workspaceId,
+          source: "top_up",
+          grantedMicros,
+          expiresAt: null,
+          catalogVersionId: null,
+          sourceRef: purchaseRef,
+          nowIso,
+        }),
+        grantEntryStatement(db, { lotId, workspaceId: event.workspaceId, nowIso }),
+        stmt(
+          db,
+          `INSERT INTO billing_topup_purchases (
+             workspace_id, purchase_ref, lot_id, pack_id, pack_version_id, quantity,
+             amount_cents, refunded_cents, purchased_at, created_at, updated_at
+           )
+           SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?9
+            WHERE EXISTS (
+              SELECT 1 FROM billing_credit_lots
+               WHERE id = ?3 AND workspace_id = ?1 AND source = 'top_up' AND source_ref = ?2)
+              AND NOT EXISTS (
+                SELECT 1 FROM billing_topup_purchases
+                 WHERE workspace_id = ?1 AND purchase_ref = ?2)`,
+          event.workspaceId,
+          purchaseRef,
+          lotId,
+          packId,
+          packVersionId,
+          quantity,
+          amountCents,
+          event.effectiveAt,
+          nowIso,
+        ),
+      );
+      break;
+    }
+
+    case "credit.top_up_refunded": {
+      const { purchaseRef, refundId, kind, amountCents, cumulativeAmountCents } = event.payload;
+      const purchase = await db
+        .prepare(
+          `SELECT lot_id, amount_cents, refunded_cents
+             FROM billing_topup_purchases WHERE workspace_id = ?1 AND purchase_ref = ?2`,
+        )
+        .bind(event.workspaceId, purchaseRef)
+        .first<{ lot_id: string; amount_cents: number; refunded_cents: number }>();
+      if (purchase === null) {
+        throw new Error(`unknown Top-Up purchase '${purchaseRef}'`);
+      }
+      const expectedLotId = `top_up:${event.workspaceId}:${purchaseRef}`;
+      const lot = await db
+        .prepare(
+          `SELECT id, source, remaining_micros FROM billing_credit_lots
+            WHERE id = ?1 AND workspace_id = ?2`,
+        )
+        .bind(purchase.lot_id, event.workspaceId)
+        .first<{ id: string; source: string; remaining_micros: number }>();
+      if (
+        lot === null ||
+        lot.source !== "top_up" ||
+        lot.id !== expectedLotId ||
+        purchase.lot_id !== expectedLotId
+      ) {
+        throw new Error(`Top-Up purchase '${purchaseRef}' does not own its Top-Up lot`);
+      }
+      if (amountCents !== purchase.amount_cents) {
+        throw new Error(
+          `refund amountCents ${amountCents} does not match purchase total ${purchase.amount_cents}`,
+        );
+      }
+      if (cumulativeAmountCents > amountCents) {
+        throw new Error(
+          `cumulativeAmountCents ${cumulativeAmountCents} exceeds purchase total ${amountCents}`,
+        );
+      }
+      if (kind === "full" && cumulativeAmountCents !== amountCents) {
+        throw new Error(
+          `a full refund must record the full purchase total ${amountCents}, got ${cumulativeAmountCents}`,
+        );
+      }
+      const refundedBefore = purchase.refunded_cents;
+      const deltaCents = cumulativeAmountCents - refundedBefore;
+      if (deltaCents <= 0) return "ignored_stale";
+      const remainingValueCents = amountCents - refundedBefore;
+      const toRevoke =
+        kind === "full"
+          ? lot.remaining_micros
+          : computeTopupRevokeMicros(lot.remaining_micros, deltaCents, remainingValueCents);
+      const frame = deliveryFrame(event);
+      statements.push(
+        ledgerFence(db, {
+          id: `topup-refund-precedent:${frame}`,
+          workspaceId: event.workspaceId,
+          nowIso,
+          conditionSql: `NOT EXISTS (
+              SELECT 1 FROM billing_topup_purchases
+               WHERE workspace_id = ?1 AND purchase_ref = ?2
+                 AND refunded_cents = ?3 AND amount_cents = ?4 AND lot_id = ?5)`,
+          binds: [
+            event.workspaceId,
+            purchaseRef,
+            refundedBefore,
+            purchase.amount_cents,
+            expectedLotId,
+          ],
+        }),
+      );
+      if (toRevoke > 0) {
+        const after = lot.remaining_micros - toRevoke;
+        statements.push(
+          stmt(
+            db,
+            `INSERT INTO billing_credit_entries (id, workspace_id, lot_id, kind, amount_micros, created_at)
+             SELECT ?1, ?2, ?3, 'revoke', ?4, ?5
+              WHERE EXISTS (
+                SELECT 1 FROM billing_credit_lots
+                 WHERE id = ?3 AND workspace_id = ?2 AND source = 'top_up' AND remaining_micros = ?6)
+                AND NOT EXISTS (
+                  SELECT 1 FROM billing_credit_entries WHERE id = ?1)`,
+            refundRevocationEntryId(event, lot.id),
+            event.workspaceId,
+            lot.id,
+            -toRevoke,
+            nowIso,
+            lot.remaining_micros,
+          ),
+          stmt(
+            db,
+            `UPDATE billing_credit_lots SET remaining_micros = ?3
+              WHERE id = ?1 AND workspace_id = ?2 AND source = 'top_up' AND remaining_micros = ?4`,
+            lot.id,
+            event.workspaceId,
+            after,
+            lot.remaining_micros,
+          ),
+        );
+      }
+      statements.push(
+        stmt(
+          db,
+          `UPDATE billing_topup_purchases SET refunded_cents = ?2, updated_at = ?3
+            WHERE workspace_id = ?1 AND purchase_ref = ?4 AND refunded_cents <= ?2`,
+          event.workspaceId,
+          cumulativeAmountCents,
+          nowIso,
+          purchaseRef,
+        ),
+        ledgerFence(db, {
+          id: `topup-refund-fence:${frame}`,
+          workspaceId: event.workspaceId,
+          nowIso,
+          conditionSql: `(SELECT refunded_cents FROM billing_topup_purchases
+                            WHERE workspace_id = ?1 AND purchase_ref = ?2) <> ?3
+            OR ?4 <> (SELECT COALESCE(-SUM(amount_micros), 0) FROM billing_credit_entries
+                       WHERE workspace_id = ?1 AND kind = 'revoke' AND instr(id, ?5) = 1)`,
+          binds: [
+            event.workspaceId,
+            purchaseRef,
+            cumulativeAmountCents,
+            toRevoke,
+            refundRevocationPrefix(event),
+          ],
+        }),
+      );
+      break;
+    }
+
     case "operator.plan_override": {
       if (input.actorLogin === undefined) {
         throw new Error("an operator plan override needs its operator for audit");
@@ -1631,6 +1853,18 @@ export async function applyBillingEvent(
       if (order?.occupied) return { kind: "conflict" };
       return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
     }
+  }
+
+  if (event.type === "credit.top_up_purchased") {
+    // A distinct delivery for an already-recorded purchaseRef conflicts before
+    // any preparation; the exact same-sourceEventId replay above is a duplicate.
+    const recorded = await db
+      .prepare(
+        `SELECT 1 AS found FROM billing_topup_purchases WHERE workspace_id = ?1 AND purchase_ref = ?2`,
+      )
+      .bind(event.workspaceId, event.payload.purchaseRef)
+      .first<{ found: number }>();
+    if (recorded !== null) return { kind: "conflict" };
   }
 
   type Prepared =
@@ -1790,6 +2024,18 @@ export async function applyBillingEvent(
       // sender retries instead of being told a dropped event succeeded.
       const raced = await classifyInboxRace(db, event, parsed.payloadHash, local);
       if (raced !== null) return raced;
+      if (event.type === "credit.top_up_purchased") {
+        // The purchase fence aborted this batch because a concurrent delivery
+        // recorded the same purchaseRef first: the loser is a conflict, not a
+        // retryable storage fault, and writes no receipt.
+        const recorded = await db
+          .prepare(
+            `SELECT 1 AS found FROM billing_topup_purchases WHERE workspace_id = ?1 AND purchase_ref = ?2`,
+          )
+          .bind(event.workspaceId, event.payload.purchaseRef)
+          .first<{ found: number }>();
+        if (recorded !== null) return { kind: "conflict" };
+      }
       if (!(await workspaceExists(db, event.workspaceId))) {
         return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
       }

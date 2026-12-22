@@ -125,12 +125,39 @@ const BillingCatalogPlanSchema = z
     }
   });
 
+const BillingCatalogPackSchema = z
+  .strictObject({
+    packId: catalogIdString,
+    sku: catalogIdString,
+    priceCents: moneyAtLeast(0).nullable(),
+    currency: z.literal("USD"),
+    billingPeriod: z.literal("one_time"),
+    active: z.boolean(),
+  })
+  .superRefine((pack, ctx) => {
+    if (pack.priceCents === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["priceCents"],
+        message: "a pack price must be positive or null",
+      });
+    }
+    if (pack.active && pack.priceCents === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["priceCents"],
+        message: "an active pack needs a price",
+      });
+    }
+  });
+
 const BillingCatalogRequestShape = z
   .strictObject({
     version: z.literal(1),
     generatedAt: utcGeneratedAt,
     livemode: z.boolean().optional(),
     plans: z.array(BillingCatalogPlanSchema).min(1),
+    packs: z.array(BillingCatalogPackSchema).optional(),
   })
   .superRefine((value, ctx) => {
     const seen = new Set<string>();
@@ -141,6 +168,14 @@ const BillingCatalogRequestShape = z
       }
       seen.add(plan.planId);
     }
+    const seenPacks = new Set<string>();
+    for (const pack of value.packs ?? []) {
+      if (seenPacks.has(pack.packId)) {
+        ctx.addIssue({ code: "custom", path: ["packs"], message: "duplicate packId" });
+        return;
+      }
+      seenPacks.add(pack.packId);
+    }
   })
   .transform(
     (value): BillingCatalogSnapshotInput => ({
@@ -148,6 +183,7 @@ const BillingCatalogRequestShape = z
       generatedAt: value.generatedAt,
       ...(value.livemode === undefined ? {} : { livemode: value.livemode }),
       plans: value.plans,
+      ...(value.packs === undefined ? {} : { packs: value.packs }),
     }),
   );
 
@@ -161,6 +197,8 @@ export const BillingCatalogResponseSchema = z.strictObject({
   unchanged: moneyAtLeast(0),
   ignored: z.array(z.string()),
   catalogVersions: z.record(z.string(), z.string()),
+  packVersions: z.record(z.string(), z.string()).optional(),
+  ignoredPacks: z.array(z.string()).optional(),
 });
 export type BillingCatalogResponse = z.infer<typeof BillingCatalogResponseSchema>;
 
@@ -174,6 +212,8 @@ export function billingCatalogResponseBody(
     unchanged: outcome.unchanged,
     ignored: outcome.ignored,
     catalogVersions: outcome.catalogVersions,
+    ...(outcome.packVersions === undefined ? {} : { packVersions: outcome.packVersions }),
+    ...(outcome.ignoredPacks === undefined ? {} : { ignoredPacks: outcome.ignoredPacks }),
   };
 }
 
@@ -249,6 +289,42 @@ const PlanOverridePayloadSchema = z
     }),
   );
 
+const TopupPurchasedPayloadSchema = z
+  .strictObject({
+    purchaseRef: idString,
+    packId: idString,
+    packVersionId: idString,
+    quantity: moneyAtLeast(1),
+    amountCents: moneyAtLeast(1),
+  })
+  .transform(
+    (payload): BillingEventPayloads["credit.top_up_purchased"] => ({
+      purchaseRef: payload.purchaseRef,
+      packId: payload.packId,
+      packVersionId: payload.packVersionId,
+      quantity: payload.quantity,
+      amountCents: payload.amountCents,
+    }),
+  );
+
+const TopupRefundedPayloadSchema = z
+  .strictObject({
+    purchaseRef: idString,
+    refundId: idString,
+    kind: z.enum(["full", "partial"]),
+    amountCents: moneyAtLeast(1),
+    cumulativeAmountCents: moneyAtLeast(1),
+  })
+  .transform(
+    (payload): BillingEventPayloads["credit.top_up_refunded"] => ({
+      purchaseRef: payload.purchaseRef,
+      refundId: payload.refundId,
+      kind: payload.kind,
+      amountCents: payload.amountCents,
+      cumulativeAmountCents: payload.cumulativeAmountCents,
+    }),
+  );
+
 /**
  * One schema per event type. Typed as a complete mapped record over the closed
  * vocabulary, so adding an event type without its payload schema is a compile
@@ -265,6 +341,8 @@ const PAYLOAD_SCHEMAS: { [T in BillingEventType]: z.ZodType<BillingEventPayloads
   "subscription.refunded": RefundedPayloadSchema,
   "credit.comp_granted": CompGrantedPayloadSchema,
   "operator.plan_override": PlanOverridePayloadSchema,
+  "credit.top_up_purchased": TopupPurchasedPayloadSchema,
+  "credit.top_up_refunded": TopupRefundedPayloadSchema,
 };
 
 const eventVersion = z.union([z.literal(1), z.literal(2)]);
@@ -312,6 +390,8 @@ const BillingEventTypedShape = z.discriminatedUnion("type", [
   envelopeBranch("subscription.refunded", PAYLOAD_SCHEMAS["subscription.refunded"]),
   envelopeBranch("credit.comp_granted", PAYLOAD_SCHEMAS["credit.comp_granted"]),
   envelopeBranch("operator.plan_override", PAYLOAD_SCHEMAS["operator.plan_override"]),
+  envelopeBranch("credit.top_up_purchased", PAYLOAD_SCHEMAS["credit.top_up_purchased"]),
+  envelopeBranch("credit.top_up_refunded", PAYLOAD_SCHEMAS["credit.top_up_refunded"]),
 ]).superRefine((event, ctx) => {
   const operatorOnly =
     event.type === "credit.comp_granted" || event.type === "operator.plan_override";
@@ -320,6 +400,15 @@ const BillingEventTypedShape = z.discriminatedUnion("type", [
       code: "custom",
       path: ["source"],
       message: "only an operator event may mint Credits or override a plan",
+    });
+  }
+  const gatewayOnly =
+    event.type === "credit.top_up_purchased" || event.type === "credit.top_up_refunded";
+  if (gatewayOnly && event.source !== "gateway") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["source"],
+      message: "only a gateway event may record a Top-Up purchase or refund",
     });
   }
   if (
@@ -562,6 +651,19 @@ export const BillingHandoffPayloadSchema = z.union([
     exp: moneyAtLeast(0),
     livemode: z.boolean().optional(),
   }),
+  z.strictObject({
+    version: z.literal(1),
+    commandId: nonEmptyString,
+    workspaceId: nonEmptyString,
+    kind: z.literal("credit.top_up_checkout"),
+    packId: nonEmptyString,
+    packVersionId: nonEmptyString,
+    quantity: moneyAtLeast(1),
+    returnUrl: nonEmptyString,
+    iat: moneyAtLeast(0),
+    exp: moneyAtLeast(0),
+    livemode: z.boolean().optional(),
+  }),
 ]);
 export type BillingHandoffPayload = z.infer<typeof BillingHandoffPayloadSchema>;
 
@@ -608,6 +710,20 @@ export function buildBillingHandoffPayload(input: {
         workspaceId,
         kind: "subscription.cancel",
         atPeriodEnd: true,
+        returnUrl,
+        iat,
+        exp,
+        ...livemodeStamp,
+      };
+    case "credit.top_up_checkout":
+      return {
+        version: 1,
+        commandId,
+        workspaceId,
+        kind: "credit.top_up_checkout",
+        packId: command.packId,
+        packVersionId: command.packVersionId,
+        quantity: command.quantity,
         returnUrl,
         iat,
         exp,

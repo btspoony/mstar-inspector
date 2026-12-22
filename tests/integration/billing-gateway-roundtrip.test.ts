@@ -17,6 +17,10 @@ import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
+import type { DashboardD1 } from "../../src/dashboard/users";
+import type { D1Like } from "../../src/store/types";
+import { creditDebitStatements } from "../../src/store/billing-credits";
+import { selectReviewBot, type RelayInput } from "../../src/worker/select-review-bot";
 import {
   BILLING_SIGNATURE_HEADER,
   BILLING_TIMESTAMP_HEADER,
@@ -277,6 +281,26 @@ async function tenantCommand(
   return worker.fetch(await tenantRequest(path, body, origin), saasEnv(db));
 }
 
+async function topupCheckout(
+  db: D1Database,
+  body: Record<string, unknown>,
+  origin = "https://worker.local",
+): Promise<Response> {
+  const cookie = await createSessionValue("dana", null, SESSION_SECRET);
+  return worker.fetch(
+    new Request(`${origin}/dashboard/${WORKSPACE}/api/billing/top-up/checkout`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "content-type": "application/json",
+        Cookie: `${SESSION_COOKIE}=${cookie}`,
+      },
+      body: JSON.stringify(body),
+    }),
+    saasEnv(db),
+  );
+}
+
 type HandoffBody = {
   commandId: string;
   handoffUrl: string;
@@ -484,6 +508,94 @@ describe("tenant commands answer signed browser handoffs and write no entitlemen
     // A command records intent; only a canonical event changes entitlement.
     expect(await subscriptionRow(db)).toBeNull();
     expect(await count(db, "billing_credit_lots")).toBe(0);
+  });
+});
+
+describe("tenant Top-Up checkout pins the pack version across the real Worker", () => {
+  const PACK_VERSION_ID = "topup_100:2025-12-01T00:00:00.000Z";
+
+  test("catalog lists the active pack, checkout signs a pinned handoff, retry reuses it and a change conflicts", async () => {
+    const db = await fixtureDb();
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1000, 100000000, 10, ?2)`,
+      )
+      .bind(PACK_VERSION_ID, SNAPSHOT_FROM)
+      .run();
+
+    const cookie = await createSessionValue("dana", null, SESSION_SECRET);
+    const catalogRes = await worker.fetch(
+      new Request(`https://worker.local/dashboard/${WORKSPACE}/api/billing/catalog`, {
+        headers: { Accept: "application/json", Cookie: `${SESSION_COOKIE}=${cookie}` },
+      }),
+      saasEnv(db),
+    );
+    expect(catalogRes.status).toBe(200);
+    const catalog = (await catalogRes.json()) as { packs: Array<Record<string, unknown>> };
+    expect(catalog.packs).toEqual([
+      {
+        id: "topup_100",
+        name: "100 Credits",
+        priceCents: 1000,
+        creditMicros: 100_000_000,
+        maxQuantity: 10,
+        sortOrder: 10,
+        packVersionId: PACK_VERSION_ID,
+      },
+    ]);
+
+    const body = {
+      packId: "topup_100",
+      quantity: 2,
+      intentKey: "intent-roundtrip-topup-1",
+      priceCents: 1,
+      creditMicros: 999_999_999,
+    };
+    const first = await topupCheckout(db, body);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("cache-control")).toBe("no-store");
+    const firstBody = (await first.json()) as HandoffBody;
+    expect(firstBody.commandId).toBe(`${WORKSPACE}:credit.top_up_checkout:intent-roundtrip-topup-1`);
+    expect(firstBody.signature).toBe(await oracleSignature(SECRET, firstBody.payload));
+    const decoded = decodeHandoff(firstBody);
+    expect(BillingHandoffPayloadSchema.parse(decoded as unknown) as unknown).toEqual(decoded);
+    expect(decoded).toMatchObject({
+      version: 1,
+      kind: "credit.top_up_checkout",
+      workspaceId: WORKSPACE,
+      packId: "topup_100",
+      packVersionId: PACK_VERSION_ID,
+      quantity: 2,
+      returnUrl: `https://worker.local/dashboard/${WORKSPACE}/settings`,
+      livemode: false,
+    });
+    expect(JSON.stringify(decoded)).not.toContain("priceCents");
+    expect(JSON.stringify(decoded)).not.toContain("creditMicros");
+
+    const later = new Date(NOW + 60_000).toISOString();
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1200, 100000000, 10, ?2)`,
+      )
+      .bind(`topup_100:${later}`, later)
+      .run();
+
+    const retry = await topupCheckout(db, body);
+    expect(retry.status).toBe(200);
+    const retryBody = (await retry.json()) as HandoffBody;
+    expect(retryBody.commandId).toBe(firstBody.commandId);
+    expect(decodeHandoff(retryBody)).toMatchObject({ packVersionId: PACK_VERSION_ID, quantity: 2 });
+
+    const conflict = await topupCheckout(db, { ...body, quantity: 3 });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({
+      error: "billing_intent_conflict",
+      commandId: firstBody.commandId,
+    });
   });
 });
 
@@ -942,7 +1054,7 @@ describe("the shared synthetic wire fixture", () => {
 
     // A changed value is a different vector, stated field by field.
     const changedValue = structuredClone(fixture) as WireFixture;
-    changedValue.catalogResponse.body.applied = 3;
+    changedValue.catalogResponse.body.applied = fixture.catalogResponse.body.applied + 1;
     expect(semanticView(changedValue)).not.toEqual(semanticView(fixture as WireFixture));
 
     // Arrays are ordered facts: the same members in another order differ.
@@ -1024,17 +1136,345 @@ describe("the shared synthetic wire fixture", () => {
 
     const replay = await signedCatalogPost(db, fixture.catalogRequest.rawBody);
     expect(replay.status).toBe(200);
+    const fixtureCatalog = fixture.catalogResponse.body;
     expect(await replay.json()).toEqual({
       ok: true,
-      generatedAt: fixture.catalogResponse.body.generatedAt,
+      generatedAt: fixtureCatalog.generatedAt,
       applied: 0,
-      unchanged: 2,
+      unchanged: fixtureCatalog.applied + fixtureCatalog.unchanged,
       ignored: [],
       catalogVersions: {
-        pro: `pro:${fixture.catalogResponse.body.generatedAt}`,
-        scale: `scale:${fixture.catalogResponse.body.generatedAt}`,
+        pro: `pro:${fixtureCatalog.generatedAt}`,
+        scale: `scale:${fixtureCatalog.generatedAt}`,
+      },
+      ...(fixtureCatalog.packVersions === undefined
+        ? {}
+        : { packVersions: fixtureCatalog.packVersions }),
+    });
+  });
+});
+
+describe("Top-Up purchase and refund cross the signed intake once", () => {
+  const PACK_VERSION_ID = "topup_100:2025-12-01T00:00:00.000Z";
+
+  async function seedTopupPackVersion(db: D1Database): Promise<void> {
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1000, 100000000, 10, ?2)`,
+      )
+      .bind(PACK_VERSION_ID, SNAPSHOT_FROM)
+      .run();
+  }
+
+  function topupPurchaseEvent(overrides: EventOverrides = {}): Record<string, unknown> {
+    return canonicalEvent({
+      type: "credit.top_up_purchased",
+      sequence: overrides.sequence ?? 1,
+      sourceEventId: overrides.sourceEventId ?? "evt-topup-buy-1",
+      payload: overrides.payload ?? {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId: PACK_VERSION_ID,
+        quantity: 2,
+        amountCents: 2000,
       },
     });
+  }
+
+  function topupRefundEvent(
+    overrides: EventOverrides & { kind?: "full" | "partial"; cumulative?: number } = {},
+  ): Record<string, unknown> {
+    return canonicalEvent({
+      type: "credit.top_up_refunded",
+      sequence: overrides.sequence ?? 2,
+      sourceEventId: overrides.sourceEventId ?? "evt-topup-refund-1",
+      payload: overrides.payload ?? {
+        purchaseRef: "buy-1",
+        refundId: overrides.sourceEventId ?? "evt-topup-refund-1",
+        kind: overrides.kind ?? "partial",
+        amountCents: 2000,
+        cumulativeAmountCents: overrides.cumulative ?? 500,
+      },
+    });
+  }
+
+  test("purchase, partial refund, full refund, replay and conflict stay lot-scoped", async () => {
+    const db = await fixtureDb();
+    await seedTopupPackVersion(db);
+
+    const purchase = topupPurchaseEvent();
+    const applied = await signedPost(db, purchase);
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({ outcome: "applied", sequence: 1 });
+    expect(await lotsOf(db)).toEqual([
+      {
+        id: `top_up:${WORKSPACE}:buy-1`,
+        source: "top_up",
+        granted_micros: 200_000_000,
+        remaining_micros: 200_000_000,
+        expires_at: null,
+        catalog_version_id: null,
+      },
+    ]);
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(200_000_000);
+
+    const replay = await signedPost(db, purchase);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 1 });
+    const conflict = await signedPost(db, topupPurchaseEvent({
+      payload: {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId: PACK_VERSION_ID,
+        quantity: 1,
+        amountCents: 1000,
+      },
+    }));
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ outcome: "conflict" });
+
+    const partial = await signedPost(db, topupRefundEvent({ kind: "partial", cumulative: 500 }));
+    expect(partial.status).toBe(200);
+    expect(await partial.json()).toEqual({ outcome: "applied", sequence: 2 });
+    expect((await lotsOf(db))[0]?.remaining_micros).toBe(150_000_000);
+
+    const stale = await signedPost(
+      db,
+      topupRefundEvent({
+        sourceEventId: "evt-topup-refund-stale",
+        sequence: 3,
+        kind: "partial",
+        cumulative: 300,
+      }),
+    );
+    expect(stale.status).toBe(200);
+    expect(await stale.json()).toEqual({ outcome: "ignored_stale", sequence: 3 });
+
+    const full = await signedPost(
+      db,
+      topupRefundEvent({
+        sourceEventId: "evt-topup-refund-full",
+        sequence: 4,
+        kind: "full",
+        cumulative: 2000,
+      }),
+    );
+    expect(full.status).toBe(200);
+    expect(await full.json()).toEqual({ outcome: "applied", sequence: 4 });
+    expect((await lotsOf(db))[0]?.remaining_micros).toBe(0);
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(0);
+    expect(await count(db, "billing_credit_entries")).toBe(3);
+  });
+
+  test("a signed refund for an unknown purchase is a 500 refusal that writes no receipt", async () => {
+    const db = await fixtureDb();
+    await seedTopupPackVersion(db);
+    const refused = await signedPost(
+      db,
+      topupRefundEvent({
+        sourceEventId: "evt-topup-refund-unknown",
+        payload: {
+          purchaseRef: "missing",
+          refundId: "refund-missing",
+          kind: "full",
+          amountCents: 1000,
+          cumulativeAmountCents: 1000,
+        },
+      }),
+    );
+    expect(refused.status).toBe(500);
+    expect(await refused.json()).toEqual({ outcome: "refused" });
+    expect(await count(db, "billing_events")).toBe(0);
+    expect(await lotsOf(db)).toEqual([]);
+  });
+});
+
+describe("shared-bot admission spends Top-Up and comp Credits past the monthly RP ceiling", () => {
+  const PACK_VERSION_ID = "topup_100:2025-12-01T00:00:00.000Z";
+  const BOT_WORKSPACE = "ws-provider";
+  const SHARED_APP = "app-shared";
+  const SHARED_BOT = "bot-shared";
+  // deep: base 6 × multiplier 10 = 60 RP; at 20 RP per Credit = 3 Credits.
+  const REVIEW_MICROS = 3_000_000;
+
+  async function seedSharedBot(db: D1Database): Promise<void> {
+    const at = new Date().toISOString();
+    await db
+      .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?1, ?1, ?1, ?2)")
+      .bind(BOT_WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by,
+            status, created_at, updated_at)
+         VALUES (?1, 9101, ?1, 'enc', 'enc', 'fixture', 'active', ?2, ?2)`,
+      )
+      .bind(SHARED_APP, at)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO review_bots (id, workspace_id, name, scope, multiplier, created_at, updated_at)
+         VALUES (?1, ?2, ?1, 'shared', 10, ?3, ?3)`,
+      )
+      .bind(SHARED_BOT, BOT_WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?1, ?2, ?3)",
+      )
+      .bind(SHARED_APP, WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?1, ?2, 1, ?3)",
+      )
+      .bind(SHARED_APP, WORKSPACE, SHARED_BOT)
+      .run();
+    // Active Pro with a month already past Pro's 20 000 RP ceiling.
+    await db
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?1, 'pro', 'active', ?2, ?2)`,
+      )
+      .bind(WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO usage_events
+           (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         VALUES ('review-prior', 1, 'exec-prior', ?1, ?2, 1000000, 'shared', ?3)`,
+      )
+      .bind(WORKSPACE, NOW_ISO, SHARED_BOT)
+      .run();
+  }
+
+  function admission(db: D1Database) {
+    return selectReviewBot({
+      db: db as unknown as DashboardD1,
+      mode: "saas",
+      target: {
+        id: "target-shared",
+        workspace_id: WORKSPACE,
+        app_id: SHARED_APP,
+      } as unknown as RelayInput["target"],
+      now: new Date(),
+      level: "deep",
+    });
+  }
+
+  test("a purchased Top-Up lot admits the shared bot past monthly RP until a full refund refuses quota-plan", async () => {
+    const db = await fixtureDb();
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1000, 100000000, 10, ?2)`,
+      )
+      .bind(PACK_VERSION_ID, SNAPSHOT_FROM)
+      .run();
+    await seedSharedBot(db);
+
+    const purchase = canonicalEvent({
+      type: "credit.top_up_purchased",
+      sourceEventId: "evt-shared-buy-1",
+      sequence: 1,
+      payload: {
+        purchaseRef: "buy-shared-1",
+        packId: "topup_100",
+        packVersionId: PACK_VERSION_ID,
+        quantity: 2,
+        amountCents: 2000,
+      },
+    });
+    const bought = await signedPost(db, purchase);
+    expect(bought.status).toBe(200);
+    expect(await bought.json()).toEqual({ outcome: "applied", sequence: 1 });
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(200_000_000);
+    expect(await admission(db)).toEqual({ kind: "selected", botId: SHARED_BOT });
+
+    const replay = await signedPost(db, purchase);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 1 });
+
+    // The deep review spends 3 Credits from the top-up lot, past the monthly RP ceiling.
+    await db
+      .prepare(
+        `INSERT INTO usage_events
+           (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         VALUES ('review-topup-spend', 1, 'exec-topup-spend', ?1, ?2, 60, 'shared', ?3)`,
+      )
+      .bind(WORKSPACE, NOW_ISO, SHARED_BOT)
+      .run();
+    const debit = await creditDebitStatements(db as unknown as D1Like, {
+      workspaceId: WORKSPACE,
+      executionToken: "exec-topup-spend",
+      reviewId: "review-topup-spend",
+      seq: 1,
+      amountMicros: REVIEW_MICROS,
+      now: NOW_ISO,
+    });
+    await (db as unknown as D1Like).batch(debit.statements);
+    expect((await lotsOf(db)).find((lot) => lot.source === "top_up")?.remaining_micros).toBe(197_000_000);
+
+    const partial = await signedPost(
+      db,
+      canonicalEvent({
+        type: "credit.top_up_refunded",
+        sourceEventId: "evt-shared-refund-1",
+        sequence: 2,
+        payload: {
+          purchaseRef: "buy-shared-1",
+          refundId: "refund-shared-1",
+          kind: "partial",
+          amountCents: 2000,
+          cumulativeAmountCents: 500,
+        },
+      }),
+    );
+    expect(partial.status).toBe(200);
+    expect(await partial.json()).toEqual({ outcome: "applied", sequence: 2 });
+    // ceil(197 000 000 × 500 / 2000) = 49 250 000 revoked.
+    expect((await lotsOf(db)).find((lot) => lot.source === "top_up")?.remaining_micros).toBe(147_750_000);
+    expect(await admission(db)).toEqual({ kind: "selected", botId: SHARED_BOT });
+
+    const full = await signedPost(
+      db,
+      canonicalEvent({
+        type: "credit.top_up_refunded",
+        sourceEventId: "evt-shared-refund-2",
+        sequence: 3,
+        payload: {
+          purchaseRef: "buy-shared-1",
+          refundId: "refund-shared-2",
+          kind: "full",
+          amountCents: 2000,
+          cumulativeAmountCents: 2000,
+        },
+      }),
+    );
+    expect(full.status).toBe(200);
+    expect(await full.json()).toEqual({ outcome: "applied", sequence: 3 });
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(0);
+    expect(await admission(db)).toEqual({ kind: "refused", refusal: { kind: "quota-plan" } });
+  });
+
+  test("a comp lot admits the shared bot past monthly RP", async () => {
+    const db = await fixtureDb();
+    await seedSharedBot(db);
+    const granted = await applyOperatorCreditGrant(db as unknown as D1Like, {
+      workspaceId: WORKSPACE,
+      amountMicros: 5_000_000,
+      expiresAt: null,
+      reason: "courtesy",
+      actorLogin: "support",
+      now: NOW_ISO,
+      intentKey: "comp-shared-bot",
+    });
+    expect(granted.status).toBe("applied");
+    expect(await admission(db)).toEqual({ kind: "selected", botId: SHARED_BOT });
   });
 });
 

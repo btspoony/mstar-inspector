@@ -11,7 +11,6 @@ import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const WS = "default";
 const TS = "2026-10-24T00:00:00.000Z";
-const MONTH_START = "2026-11-01T00:00:00.000Z";
 
 function seedSubscription(db: TestD1, planId: string): void {
   db.raw
@@ -34,8 +33,6 @@ const SHAPES = [
     appsPerWorkspace: null,
   },
 ] as const;
-
-const CEILING = { free: 2000, pro: 20000, unlimited: null } as const;
 
 function migrated(shape: (typeof SHAPES)[number] | null): TestD1 {
   const db = createMigratedTestD1();
@@ -336,63 +333,6 @@ describe("checkEntitlement — app-count", () => {
     expect(verdict.ok).toBe(true);
     expect(verdict.plan.appsPerWorkspace).toBeNull();
     expect(reads).toBe(0);
-    db.raw.close();
-  });
-});
-
-describe("checkEntitlement — review-quota", () => {
-  test("a review that exactly fits the remaining headroom is admitted; one RP more is refused", async () => {
-    const db = migrated(SHAPES[0]!);
-    for (const [usedRp, costRp, allowed] of [
-      [1999, 1, true],
-      [1999, 2, false],
-      [2000, 1, false],
-    ] as const) {
-      const verdict = await checkEntitlement({
-        db,
-        mode: "saas",
-        workspaceId: WS,
-        kind: "review-quota",
-        now: new Date(MONTH_START),
-        usedRp,
-        costRp,
-      });
-      expect(verdict.ok).toBe(allowed);
-      if (!verdict.ok) {
-        expect(verdict.refusal).toEqual({ kind: "review-quota", limit: CEILING.free, used: usedRp, cost: costRp });
-      }
-    }
-    db.raw.close();
-  });
-
-  test("the ceiling follows the plan the same verdict resolved", async () => {
-    const db = migrated(SHAPES[2]!);
-    const verdict = await checkEntitlement({
-      db,
-      mode: "saas",
-      workspaceId: WS,
-      kind: "review-quota",
-      now: new Date(MONTH_START),
-      usedRp: 5000,
-      costRp: 100,
-    });
-    expect(verdict.ok).toBe(true);
-    expect(verdict.plan.id).toBe("pro");
-    db.raw.close();
-  });
-
-  test("a null ceiling is unlimited", async () => {
-    const db = migrated({ ...SHAPES[3]! });
-    const verdict = await checkEntitlement({
-      db,
-      mode: "saas",
-      workspaceId: WS,
-      kind: "review-quota",
-      now: new Date(MONTH_START),
-      usedRp: 10_000_000,
-      costRp: 1000,
-    });
-    expect(verdict.ok).toBe(true);
     db.raw.close();
   });
 });

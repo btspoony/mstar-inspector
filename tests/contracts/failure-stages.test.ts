@@ -4,8 +4,19 @@ import { describe, expect, test } from "bun:test";
 import {
   GITHUB_PRIMARY_RATE_LIMIT_PREFIX,
   GITHUB_RATE_LIMIT_PREFIX,
+  QUOTA_PLAN_SKIP_REASON,
   classifyGithubRateLimit,
 } from "../../src/contracts/failure-stages";
+
+describe("quota refusal copy", () => {
+  test("names exhausted workspace Credits and the admin recovery path without leaking workspace, plan, or balance", () => {
+    expect(QUOTA_PLAN_SKIP_REASON).toBe(
+      "the workspace's Credits are exhausted; a workspace admin can top up Credits or manage billing in Mstar Inspector",
+    );
+    expect(QUOTA_PLAN_SKIP_REASON).not.toMatch(/\b(free|pro|unlimited)\b/i);
+    expect(QUOTA_PLAN_SKIP_REASON).not.toMatch(/\d/);
+  });
+});
 
 describe("rate-limit error prefixes", () => {
   test("each prefix equals its documented literal", () => {

@@ -25,6 +25,11 @@ import type { BillingCatalogVersion } from "../contracts/billing";
 import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
+import {
+  coveringTopupCatalogVersion,
+  readTopupPack,
+  type BillingTopupCatalogVersion,
+} from "./billing-topup-packs";
 import { planMonthlyRp, resolveQuotaProfile } from "./quota-store";
 import type { D1Like, D1StatementLike } from "./types";
 
@@ -823,6 +828,16 @@ export type BillingCatalogPlanInput = {
   active: boolean;
 };
 
+/** One Top-Up pack as the signed inbound catalog webhook supplies it. */
+export type BillingCatalogPackInput = {
+  packId: string;
+  sku: string;
+  priceCents: number | null;
+  currency: "USD";
+  billingPeriod: "one_time";
+  active: boolean;
+};
+
 /** One complete signed catalog snapshot delivered to the inbound webhook. */
 export type BillingCatalogSnapshotInput = {
   version?: 1;
@@ -830,6 +845,8 @@ export type BillingCatalogSnapshotInput = {
   /** Deployment-mode stamp; not part of the canonical payload digest. */
   livemode?: boolean;
   plans: readonly BillingCatalogPlanInput[];
+  /** Additive Top-Up packs; omitted keeps the legacy subscription-only digest. */
+  packs?: readonly BillingCatalogPackInput[];
 };
 
 export type BillingCatalogApplyOutcome =
@@ -840,6 +857,8 @@ export type BillingCatalogApplyOutcome =
       unchanged: number;
       ignored: string[];
       catalogVersions: Record<string, string>;
+      packVersions?: Record<string, string>;
+      ignoredPacks?: string[];
     }
   | {
       kind: "replay";
@@ -848,6 +867,8 @@ export type BillingCatalogApplyOutcome =
       unchanged: number;
       ignored: string[];
       catalogVersions: Record<string, string>;
+      packVersions?: Record<string, string>;
+      ignoredPacks?: string[];
     }
   | { kind: "stale" }
   | { kind: "conflict" }
@@ -864,16 +885,116 @@ function canonicalCatalogSnapshot(snapshot: BillingCatalogSnapshotInput): string
       active: plan.active,
     }))
     .sort((a, b) => (a.planId < b.planId ? -1 : a.planId > b.planId ? 1 : 0));
+  // The `packs` key is added only when the sender included it, so every
+  // subscription-only snapshot keeps its historical digest bytes verbatim.
+  const packs =
+    snapshot.packs === undefined
+      ? undefined
+      : [...snapshot.packs]
+          .map((pack) => ({
+            packId: pack.packId,
+            sku: pack.sku,
+            priceCents: pack.priceCents,
+            currency: pack.currency,
+            billingPeriod: pack.billingPeriod,
+            active: pack.active,
+          }))
+          .sort((a, b) => (a.packId < b.packId ? -1 : a.packId > b.packId ? 1 : 0));
   return JSON.stringify({
     version: snapshot.version ?? 1,
     generatedAt: snapshot.generatedAt,
     plans,
+    ...(packs === undefined ? {} : { packs }),
   });
 }
 
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Pack-level terms frozen by Wire 1: price from the gateway, rest from the pack row. */
+type PackTerms = {
+  priceCents: number | null;
+  creditMicros: number;
+  maxQuantity: number;
+};
+
+function samePackTerms(row: BillingTopupCatalogVersion, terms: PackTerms): boolean {
+  return (
+    row.priceCents === terms.priceCents &&
+    row.creditMicros === terms.creditMicros &&
+    row.maxQuantity === terms.maxQuantity
+  );
+}
+
+/** The in-batch insert for one immutable pack snapshot, guarded on the sync state. */
+function guardedPackInsertStatement(
+  db: D1Like,
+  packId: string,
+  instant: string,
+  terms: PackTerms,
+  nowIso: string,
+  expected: SyncExpectation,
+): D1StatementLike {
+  const guard = syncGuardSql(expected, 8);
+  return db
+    .prepare(
+      `INSERT INTO billing_topup_catalog_versions (
+         id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+       )
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+        WHERE ${guard.sql}
+       ON CONFLICT (pack_id, effective_from) DO NOTHING`,
+    )
+    .bind(
+      `${packId}:${instant}`,
+      packId,
+      instant,
+      terms.priceCents,
+      terms.creditMicros,
+      terms.maxQuantity,
+      nowIso,
+      ...guard.binds,
+    );
+}
+
+/**
+ * Abort the batch when a concurrent writer landed a differing snapshot for this
+ * `(pack_id, effective_from)`. A moved sync state no-ops the fence so the CAS
+ * retries against fresh authority.
+ */
+function packSyncFenceStatement(
+  db: D1Like,
+  packId: string,
+  instant: string,
+  terms: PackTerms,
+  nowIso: string,
+  expected: SyncExpectation,
+): D1StatementLike {
+  const guard = syncGuardSql(expected, 7);
+  return db
+    .prepare(
+      `INSERT INTO billing_topup_catalog_versions (
+         id, pack_id, effective_from, credit_micros, max_quantity, created_at
+       )
+       SELECT v.id, ?1, 'preview-stale-guard', 1, 1, ?3
+         FROM billing_topup_catalog_versions v
+        WHERE v.pack_id = ?1 AND v.effective_from = ?2
+          AND ${guard.sql}
+          AND (v.price_cents IS NOT ?4
+            OR v.credit_micros IS NOT ?5
+            OR v.max_quantity IS NOT ?6)`,
+    )
+    .bind(
+      packId,
+      instant,
+      nowIso,
+      terms.priceCents,
+      terms.creditMicros,
+      terms.maxQuantity,
+      ...guard.binds,
+    );
 }
 
 function sameCatalogTerms(row: CatalogRow, terms: CatalogTerms): boolean {
@@ -1057,6 +1178,18 @@ export async function applyBillingCatalogSnapshot(
           catalogVersions[plan.planId] = covering?.id ?? snapshotId(plan.planId, generatedAt);
           unchanged += 1;
         }
+        const packVersions: Record<string, string> = {};
+        const ignoredPacks: string[] = [];
+        for (const pack of snapshot.packs ?? []) {
+          const packRow = await readTopupPack(db, pack.packId);
+          if (packRow === null || !packRow.active) {
+            ignoredPacks.push(pack.packId);
+            continue;
+          }
+          const covering = await coveringTopupCatalogVersion(db, pack.packId, generatedAt);
+          packVersions[pack.packId] = covering?.id ?? `${pack.packId}:${generatedAt}`;
+          unchanged += 1;
+        }
         return {
           kind: "replay",
           generatedAt,
@@ -1064,6 +1197,8 @@ export async function applyBillingCatalogSnapshot(
           unchanged,
           ignored,
           catalogVersions,
+          ...(Object.keys(packVersions).length > 0 ? { packVersions } : {}),
+          ...(ignoredPacks.length > 0 ? { ignoredPacks } : {}),
         };
       }
     }
@@ -1078,6 +1213,8 @@ export async function applyBillingCatalogSnapshot(
           };
     const ignored: string[] = [];
     const catalogVersions: Record<string, string> = {};
+    const packVersions: Record<string, string> = {};
+    const ignoredPacks: string[] = [];
     const statements: D1StatementLike[] = [];
     let applied = 0;
     let unchanged = 0;
@@ -1132,8 +1269,52 @@ export async function applyBillingCatalogSnapshot(
       );
     }
 
+    for (const pack of snapshot.packs ?? []) {
+      const packRow = await readTopupPack(db, pack.packId);
+      if (packRow === null || !packRow.active) {
+        ignoredPacks.push(pack.packId);
+        continue;
+      }
+      const terms: PackTerms = {
+        priceCents: pack.active ? pack.priceCents : null,
+        creditMicros: packRow.creditMicros,
+        maxQuantity: packRow.maxQuantity,
+      };
+      const covering = await coveringTopupCatalogVersion(db, pack.packId, generatedAt);
+      if (covering !== null && covering.effectiveFrom === generatedAt) {
+        if (!samePackTerms(covering, terms)) return { kind: "conflict" };
+        packVersions[pack.packId] = covering.id;
+        unchanged += 1;
+        continue;
+      }
+      if (covering !== null && samePackTerms(covering, terms)) {
+        packVersions[pack.packId] = covering.id;
+        unchanged += 1;
+        continue;
+      }
+      applied += 1;
+      packVersions[pack.packId] = `${pack.packId}:${generatedAt}`;
+      statements.push(
+        guardedPackInsertStatement(db, pack.packId, generatedAt, terms, nowIso, expected),
+        packSyncFenceStatement(db, pack.packId, generatedAt, terms, nowIso, expected),
+      );
+    }
+
+    const packFields = {
+      ...(Object.keys(packVersions).length > 0 ? { packVersions } : {}),
+      ...(ignoredPacks.length > 0 ? { ignoredPacks } : {}),
+    };
+
     if (applied === 0 && unchanged === 0) {
-      return { kind: "applied", generatedAt, applied: 0, unchanged: 0, ignored, catalogVersions };
+      return {
+        kind: "applied",
+        generatedAt,
+        applied: 0,
+        unchanged: 0,
+        ignored,
+        catalogVersions,
+        ...packFields,
+      };
     }
 
     const casStatement =
@@ -1164,14 +1345,24 @@ export async function applyBillingCatalogSnapshot(
       if (message.includes("billing_catalog_sync_conflict")) return { kind: "conflict" };
       if (
         /UNIQUE constraint failed: billing_catalog_versions\.id/i.test(message) ||
-        /PRIMARY KEY constraint failed: billing_catalog_versions/i.test(message)
+        /PRIMARY KEY constraint failed: billing_catalog_versions/i.test(message) ||
+        /UNIQUE constraint failed: billing_topup_catalog_versions/i.test(message) ||
+        /PRIMARY KEY constraint failed: billing_topup_catalog_versions/i.test(message)
       ) {
         return { kind: "conflict" };
       }
       throw error;
     }
     if (casChanges > 0) {
-      return { kind: "applied", generatedAt, applied, unchanged, ignored, catalogVersions };
+      return {
+        kind: "applied",
+        generatedAt,
+        applied,
+        unchanged,
+        ignored,
+        catalogVersions,
+        ...packFields,
+      };
     }
   }
   throw new Error(

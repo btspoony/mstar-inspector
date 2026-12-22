@@ -55,6 +55,23 @@ function world(multiplier: number): TestD1 {
        VALUES (?, 'pro', 'active', ?, ?)`,
     )
     .run(CONSUMER, TS, TS);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES ('cat-pro', 'pro', ?, 2900, 5, 10, 1, 1000000000, 0, 20, 500, ?)`,
+    )
+    .run(TS, TS);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots (
+         id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+         sequence, catalog_version_id, source_ref, created_at
+       ) VALUES ('lot-relay', ?, 'comp', 9007199254740991, 9007199254740991, NULL, 1, NULL, NULL, ?)`,
+    )
+    .run(CONSUMER, TS);
   return db;
 }
 

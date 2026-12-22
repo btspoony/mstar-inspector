@@ -1,13 +1,20 @@
 import type { BotScope } from "../dashboard/apps-store";
 import type { DashboardD1 } from "../dashboard/users";
-import { decodeWorkspacePlanRows, workspacePlanStatement, type PlanLimits } from "../dashboard/entitlement";
+import {
+  decodeWorkspacePlanRows,
+  UNLIMITED_PLAN_ID,
+  workspacePlanStatement,
+  type PlanLimits,
+} from "../dashboard/entitlement";
 import type { ReviewTargetRow } from "../dashboard/targets-store";
+import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
+import { resolveEffectiveCreditPosition } from "../store/billing-credits";
+import { listCoveringCatalogVersions } from "../store/billing-catalog";
 import {
   decodeWorkspaceQuotaProfileWithPlans,
   planMonthlyRp,
   QUOTA_PROFILES_EMPTY_ERROR,
   quotaMonth,
-  quotaSpent,
   rpFor,
   workspaceQuotaProfileWithPlansStatement,
   type QuotaProfile,
@@ -88,12 +95,29 @@ export async function readChain(
 /** Everything a shared-bot candidate is judged against, read once per delivery. */
 type SharedBotReads = {
   profile: QuotaProfile;
-  monthlyRp: number | null;
   /** Present (possibly with a NULL ceiling) only for bots that carry an override. */
   overrides: ReadonlyMap<string, number | null>;
   botUsage: ReadonlyMap<string, number>;
-  sharedUsed: number;
+  /** The commercial covering snapshot's rp_per_credit; null when unreadable or non-commercial. */
+  rpPerCredit: number | null;
+  /** balanceMicros - reservedMicros from the zero-write Credit position read. */
+  spendableMicros: number;
 };
+
+function roundHalfUp(numerator: bigint, denominator: bigint): bigint {
+  return (2n * numerator + denominator) / (2n * denominator);
+}
+
+/** Candidate shared-bot Credit price; null when the price is invalid or unrepresentable. */
+function sharedCreditPriceMicros(rp: number, rpPerCredit: number): number | null {
+  if (!Number.isSafeInteger(rpPerCredit) || rpPerCredit <= 0) return null;
+  const micros = roundHalfUp(
+    BigInt(rp) * BigInt(CREDIT_MICROS_PER_CREDIT),
+    BigInt(rpPerCredit),
+  );
+  const value = Number(micros);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
 
 /**
  * The workspace's plan, read once when the walk first meets a shared candidate
@@ -107,12 +131,13 @@ async function readSharedBotPlan(db: DashboardD1, workspaceId: string, now: Date
 }
 
 /**
- * The workspace-level quota facts every shared-bot candidate is judged against:
- * its pinned profile and that plan's ceiling, each chain bot's override and
- * month usage, and the month's shared RP. ONE batch plus one statement, read
- * lazily on the first ELIGIBLE shared candidate — the Own-bot (D15) and
- * `self-hosted` paths return before this is ever called, and a plan without the
- * shared-bot capability never reaches it.
+ * The workspace-level facts every shared-bot candidate is judged against:
+ * its pinned profile, each chain bot's override and month usage, and (for
+ * commercial plans) the covering catalog snapshot's rp_per_credit plus the
+ * zero-write spendable Credit position. Read lazily on the first ELIGIBLE
+ * shared candidate — the Own-bot (D15) and `self-hosted` paths return before
+ * this is ever called, and a plan without the shared-bot capability never
+ * reaches it.
  */
 async function readSharedBotReads(
   db: DashboardD1,
@@ -120,6 +145,7 @@ async function readSharedBotReads(
   month: { month: string; startIso: string; endIso: string },
   botIds: readonly string[],
   at: string,
+  now: Date,
   plan: PlanLimits,
 ): Promise<SharedBotReads> {
   // One JSON parameter carries the chain, so these statements bind at most four
@@ -157,13 +183,26 @@ async function readSharedBotReads(
     botUsage.set(row.bot_id, Number(row.total));
   }
 
+  let rpPerCredit: number | null = null;
+  let spendableMicros = 0;
+  if (plan.id !== UNLIMITED_PLAN_ID) {
+    const [catalogVersions, position] = await Promise.all([
+      listCoveringCatalogVersions(db, now.toISOString()),
+      resolveEffectiveCreditPosition(db, workspaceId, plan.id, now),
+    ]);
+    rpPerCredit = catalogVersions.find((version) => version.planId === plan.id)?.rpPerCredit ?? null;
+    spendableMicros = position.balanceMicros - position.reservedMicros;
+  }
+
+  // Kept as a configuration check: a profile that omits the plan's ceiling is a defect.
+  planMonthlyRp(decoded.profile.id, decoded.monthlyRpByPlan, plan.id);
+
   return {
     profile: decoded.profile,
-    monthlyRp: planMonthlyRp(decoded.profile.id, decoded.monthlyRpByPlan, plan.id),
     overrides,
     botUsage,
-    // The whole workspace's month, not the chain's: its own statement.
-    sharedUsed: await sharedMonthlyRp(db, workspaceId, month),
+    rpPerCredit,
+    spendableMicros,
   };
 }
 
@@ -173,20 +212,23 @@ async function readSharedBotReads(
  * ceiling produced it.
  *
  * THE OWN-BOT SHORTCUT (D15) is a ZERO-READ path, not a passing branch: an own
- * bot returns before the profile read, the month sum, the ceiling read and the
- * entitlement call. A test asserts that by statement counting — "it happened to
- * pass because the workspace had room" is not the shortcut.
+ * bot returns before the profile read, the Credit/catalog read, the ceiling
+ * read and the entitlement call. A test asserts that by statement counting —
+ * "it happened to pass because the workspace had room" is not the shortcut.
  *
- * A shared bot runs plan capability → plan month (shared RP only) → this bot's
- * month. A bot whose owner stopped sharing is SKIPPED, not refused: it stays in
+ * A shared bot runs plan capability → Credit admission (commercial covering
+ * snapshot price vs spendable Credits) → this bot's month. Unlimited is
+ * non-commercial and skips Credit admission. A bot whose owner stopped sharing
+ * is SKIPPED, not refused: it stays in
  * the chain as an unavailable row (D29), and skip-on-unavailable is what makes
  * an own bot further down reachable.
  *
  * A chain's shared candidates are judged against ONE snapshot
- * ({@link readSharedBotReads}): the profile, ceilings and month sums do not
- * vary by candidate, so re-reading them per bot was pure round-trip cost. The
- * plan capability is checked first, once, so a plan without it refuses (or
- * falls through to an own bot) without issuing any quota read.
+ * ({@link readSharedBotReads}): the profile, ceilings, covering catalog rate
+ * and spendable Credit position do not vary by candidate, so re-reading them
+ * per bot was pure round-trip cost. The plan capability is checked first,
+ * once, so a plan without it refuses (or falls through to an own bot) without
+ * issuing any quota read.
  */
 export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> {
   const { db, mode, target, now, level } = input;
@@ -228,14 +270,25 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
       month,
       sharedBotIds,
       now.toISOString(),
+      now,
       plan,
     );
 
     const cost = rpFor(level, bot.multiplier, reads.profile);
     if (cost === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-    if (quotaSpent(reads.sharedUsed, reads.monthlyRp, cost)) {
-      planBlocked = true;
-      continue;
+    // Unlimited is the non-commercial tier: no Credit admission read or price.
+    if (plan.id !== UNLIMITED_PLAN_ID) {
+      if (reads.rpPerCredit === null) {
+        return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
+      }
+      const priceMicros = sharedCreditPriceMicros(cost, reads.rpPerCredit);
+      if (priceMicros === null) {
+        return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
+      }
+      if (reads.spendableMicros < priceMicros) {
+        planBlocked = true;
+        continue;
+      }
     }
 
     const ceiling = reads.overrides.has(bot.botId) ? reads.overrides.get(bot.botId)! : bot.monthlyRp;
@@ -252,19 +305,4 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
   if (botBlocked !== null) return { kind: "refused", refusal: { kind: "quota-bot", botId: botBlocked } };
   if (capabilityBlocked) return { kind: "refused", refusal: { kind: "shared-bot-not-included" } };
   return { kind: "refused", refusal: { kind: "no-review-bot" } };
-}
-
-async function sharedMonthlyRp(
-  db: DashboardD1,
-  workspaceId: string,
-  month: { startIso: string; endIso: string },
-): Promise<number> {
-  const row = await db
-    .prepare(
-      `SELECT COALESCE(SUM(rp), 0) AS total FROM usage_events
-        WHERE workspace_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3 AND source = 'shared'`,
-    )
-    .bind(workspaceId, month.startIso, month.endIso)
-    .first<{ total: number }>();
-  return Number(row?.total ?? 0);
 }

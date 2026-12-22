@@ -92,7 +92,7 @@ export const MAINTENANCE_DEFERRED_STAGE = "maintenance_deferred";
  * figure: the PR author can act on none of them, and the Check is public.
  */
 export const QUOTA_PLAN_SKIP_REASON =
-  "the workspace has used up this month's plan allowance for shared review bots";
+  "the workspace's Credits are exhausted; a workspace admin can top up Credits or manage billing in Mstar Inspector";
 
 /** The per-bot sibling: the bot's OWN month ceiling stopped it (D10). */
 export const QUOTA_BOT_SKIP_REASON =

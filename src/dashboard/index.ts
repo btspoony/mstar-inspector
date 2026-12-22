@@ -11,6 +11,7 @@ import {
   billingPortalRoute,
   billingReadRoute,
 } from "./billing-routes";
+import { billingTopupCheckoutRoute } from "./billing-topup-routes";
 import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine/review-qc";
 import { deploymentModeOf, type DeploymentMode, type Env } from "../worker/env";
 import {
@@ -9091,6 +9092,12 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
     method: "post",
     path: "/api/billing/subscription/cancel",
     handler: billingCancelRoute,
+    access: "write",
+  },
+  {
+    method: "post",
+    path: "/api/billing/top-up/checkout",
+    handler: billingTopupCheckoutRoute,
     access: "write",
   },
   { method: "get", path: "/api/members/invites", handler: inviteListRoute, access: "write" },

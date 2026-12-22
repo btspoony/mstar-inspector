@@ -183,6 +183,8 @@ import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage
 import { WORKSPACE_SLUG_PATTERN, listWorkspaces, readOfficialWorkspace, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
 import { applyOperatorCreditGrant } from "../store/billing-events";
 import { listQuotaVersions, runQuotaPreview, runQuotaPublish } from "./quota-versions";
+import { runTopupPackCreate, runTopupPackUpdate } from "./topup-packs";
+import { listTopupCatalogVersions, listTopupPacks } from "../store/billing-topup-packs";
 import {
   appendD1BookmarkCookie,
   readD1Bookmark,
@@ -1473,6 +1475,47 @@ async function previewQuotaVersion(c: AdminContext): Promise<Response> {
   return outcome.ok ? c.json(outcome.value) : c.json({ error: outcome.error }, outcome.status);
 }
 
+async function readTopupPacks(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = c.env.DB;
+  if (!db) return c.notFound();
+  const [packs, catalog] = await Promise.all([listTopupPacks(db), listTopupCatalogVersions(db)]);
+  return c.json({ packs, catalog });
+}
+
+async function createTopupPackRoute(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = adminMutationDb(c);
+  if (!db) return c.notFound();
+  let parsed: unknown = {};
+  try {
+    parsed = await c.req.json();
+  } catch {
+  }
+  const outcome = await runTopupPackCreate(db, parsed, login, new Date().toISOString());
+  if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status);
+  return c.json(outcome.value, 201);
+}
+
+async function updateTopupPackRoute(c: AdminContext): Promise<Response> {
+  const login = await operatorLogin(c);
+  if (!login) return c.notFound();
+  const db = adminMutationDb(c);
+  if (!db) return c.notFound();
+  const packId = c.req.param("id");
+  if (!packId) return c.notFound();
+  let parsed: unknown = {};
+  try {
+    parsed = await c.req.json();
+  } catch {
+  }
+  const outcome = await runTopupPackUpdate(db, packId, parsed, login, new Date().toISOString());
+  if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status);
+  return c.json(outcome.value);
+}
+
 async function publishQuotaVersion(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
   if (!login) return c.notFound();
@@ -1881,6 +1924,9 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   { method: "get", path: "/api/quota-versions", handler: readQuotaVersions },
   { method: "post", path: "/api/quota-versions/preview", handler: previewQuotaVersion },
   { method: "post", path: "/api/quota-versions", handler: publishQuotaVersion },
+  { method: "get", path: "/api/topup-packs", handler: readTopupPacks },
+  { method: "post", path: "/api/topup-packs", handler: createTopupPackRoute },
+  { method: "patch", path: "/api/topup-packs/:id", handler: updateTopupPackRoute },
   { method: "get", path: "/api/workspaces/:id/billing", handler: readWorkspaceBilling },
   { method: "patch", path: "/api/workspaces/:id/plan", handler: assignPlan },
   { method: "post", path: "/api/workspaces/:id/credit-grants", handler: grantCredits },

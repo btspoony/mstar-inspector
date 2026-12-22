@@ -11,6 +11,7 @@ import {
   buildBillingHandoffPayload,
   parseBillingEvent,
 } from "../../src/contracts/billing-wire";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
 import { signBillingHandoffPayload, signBillingRequest } from "../../src/worker/billing-gateway";
 
 const enc = new TextEncoder();
@@ -92,10 +93,21 @@ describe("the shared billing wire fixture", () => {
       version: number;
       generatedAt: string;
       plans: Array<Record<string, unknown>>;
+      packs: Array<Record<string, unknown>>;
     };
     expect(parsed.version).toBe(1);
     expect(parsed.generatedAt).toBe("2026-12-01T00:00:00.000Z");
     expect(parsed.plans.map((plan) => plan.planId)).toEqual(["pro", "scale"]);
+    expect(parsed.packs).toEqual([
+      {
+        packId: "topup_100",
+        sku: "topup_100",
+        priceCents: 1000,
+        currency: "USD",
+        billingPeriod: "one_time",
+        active: true,
+      },
+    ]);
 
     const body = fixture.catalogResponse.body;
     expect(fixture.catalogResponse.status).toBe(200);
@@ -104,12 +116,15 @@ describe("the shared billing wire fixture", () => {
     expect(body).toEqual({
       ok: true,
       generatedAt: "2026-12-01T00:00:00.000Z",
-      applied: 2,
+      applied: 3,
       unchanged: 0,
       ignored: [],
       catalogVersions: {
         pro: "pro:2026-12-01T00:00:00.000Z",
         scale: "scale:2026-12-01T00:00:00.000Z",
+      },
+      packVersions: {
+        topup_100: "topup_100:2026-12-01T00:00:00.000Z",
       },
     });
   });
@@ -119,15 +134,19 @@ describe("the shared billing wire fixture", () => {
       JSON.parse(fixture.catalogRequest.rawBody) as unknown,
     );
     expect(catalogRequest.plans.map((plan) => plan.planId)).toEqual(["pro", "scale"]);
+    expect(catalogRequest.packs?.map((pack) => pack.packId)).toEqual(["topup_100"]);
     expect(BillingCatalogResponseSchema.parse(fixture.catalogResponse.body)).toEqual({
       ok: true,
       generatedAt: "2026-12-01T00:00:00.000Z",
-      applied: 2,
+      applied: 3,
       unchanged: 0,
       ignored: [],
       catalogVersions: {
         pro: "pro:2026-12-01T00:00:00.000Z",
         scale: "scale:2026-12-01T00:00:00.000Z",
+      },
+      packVersions: {
+        topup_100: "topup_100:2026-12-01T00:00:00.000Z",
       },
     });
 
@@ -181,6 +200,31 @@ describe("the shared billing wire fixture", () => {
       kind: "subscription.cancel",
       atPeriodEnd: true,
     });
+    expect(fixture.handoffPayloads.topupCheckout).toMatchObject({
+      version: 1,
+      commandId: "ws_1:credit.top_up_checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      workspaceId: "ws_1",
+      kind: "credit.top_up_checkout",
+      packId: "topup_100",
+      packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+      quantity: 2,
+    });
+    expect("priceCents" in fixture.handoffPayloads.topupCheckout).toBe(false);
+    expect("creditMicros" in fixture.handoffPayloads.topupCheckout).toBe(false);
+    expect(Object.keys(fixture.handoffPayloads.topupCheckout).sort()).toEqual(
+      [
+        "version",
+        "commandId",
+        "workspaceId",
+        "kind",
+        "packId",
+        "packVersionId",
+        "quantity",
+        "returnUrl",
+        "iat",
+        "exp",
+      ].sort(),
+    );
 
     const form = BillingHandoffFormSchema.parse(
       Object.fromEntries(new URLSearchParams(fixture.handoffRequest.formBody)),
@@ -248,6 +292,62 @@ describe("the shared billing wire fixture", () => {
     }
   });
 
+  test("the catalog request accepts optional one-time packs and the response carries optional pack fields", () => {
+    const raw = JSON.parse(fixture.catalogRequest.rawBody) as Record<string, unknown>;
+    const withPacks = {
+      ...raw,
+      packs: [
+        {
+          packId: "topup_100",
+          sku: "topup_100",
+          priceCents: 1000,
+          currency: "USD" as const,
+          billingPeriod: "one_time" as const,
+          active: true,
+        },
+      ],
+    };
+    const parsed = BillingCatalogRequestSchema.parse(withPacks);
+    expect(parsed.packs).toEqual(withPacks.packs);
+
+    for (const bad of [
+      { ...withPacks, packs: [{ ...withPacks.packs[0], billingPeriod: "month" }] },
+      { ...withPacks, packs: [{ ...withPacks.packs[0], active: true, priceCents: null }] },
+      { ...withPacks, packs: [{ ...withPacks.packs[0], currency: "EUR" }] },
+      {
+        ...withPacks,
+        packs: [withPacks.packs[0], withPacks.packs[0]],
+      },
+      // The frozen snapshot column is `price_cents IS NULL OR price_cents > 0`.
+      { ...withPacks, packs: [{ ...withPacks.packs[0], active: true, priceCents: 0 }] },
+      { ...withPacks, packs: [{ ...withPacks.packs[0], active: false, priceCents: 0 }] },
+    ]) {
+      expect(BillingCatalogRequestSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+    }
+    const inactiveNull = {
+      ...withPacks,
+      packs: [{ ...withPacks.packs[0], active: false, priceCents: null }],
+    };
+    expect(BillingCatalogRequestSchema.safeParse(inactiveNull).success).toBe(true);
+
+    const body = { ...fixture.catalogResponse.body, ok: true as const };
+    expect(BillingCatalogResponseSchema.parse(body)).toEqual(body);
+    expect(
+      BillingCatalogResponseSchema.safeParse({
+        ...body,
+        packVersions: { topup_100: "topup_100:2026-12-01T00:00:00.000Z" },
+        ignoredPacks: ["ghost"],
+      }).success,
+    ).toBe(true);
+    expect(
+      BillingCatalogResponseSchema.safeParse({ ...body, packVersions: { topup_100: 1 } })
+        .success,
+    ).toBe(false);
+    expect(
+      BillingCatalogResponseSchema.safeParse({ ...body, ignoredPacks: null }).success,
+    ).toBe(false);
+  });
+
   test("handoff payloads accept an optional livemode on every branch and the builder stamps only when passed", () => {
     const base = {
       commandId: "ws_1:subscription.checkout:fixture-intent",
@@ -264,6 +364,12 @@ describe("the shared billing wire fixture", () => {
       },
       { kind: "subscription.portal" },
       { kind: "subscription.cancel", atPeriodEnd: true },
+      {
+        kind: "credit.top_up_checkout",
+        packId: "topup_100",
+        packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+        quantity: 2,
+      },
     ];
     for (const command of commands) {
       const unstamped = buildBillingHandoffPayload({ ...base, command });
@@ -287,5 +393,213 @@ describe("the shared billing wire fixture", () => {
         false,
       );
     }
+  });
+});
+
+describe("the Top-Up checkout handoff wire", () => {
+  const base = {
+    commandId: "ws_1:credit.top_up_checkout:fixture-intent",
+    workspaceId: "ws_1",
+    command: {
+      kind: "credit.top_up_checkout" as const,
+      packId: "topup_100",
+      packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+      quantity: 2,
+    },
+    returnUrl: "https://inspector.test/dashboard/ws_ref/settings",
+    iat: 1800000000,
+    exp: 1800000300,
+  };
+
+  test("the builder emits packId, packVersionId and quantity in canonical key order", () => {
+    const payload = buildBillingHandoffPayload(base);
+    expect(payload).toEqual({
+      version: 1,
+      commandId: base.commandId,
+      workspaceId: "ws_1",
+      kind: "credit.top_up_checkout",
+      packId: "topup_100",
+      packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+      quantity: 2,
+      returnUrl: base.returnUrl,
+      iat: 1800000000,
+      exp: 1800000300,
+    });
+    expect(BillingHandoffPayloadSchema.parse(payload)).toEqual(payload);
+    expect(JSON.stringify(BillingHandoffPayloadSchema.parse(payload))).toBe(JSON.stringify(payload));
+  });
+
+  test("the schema refuses a missing identity, a non-positive quantity and any client price or Credit field", () => {
+    const valid = buildBillingHandoffPayload(base);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, packId: "" }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, packVersionId: undefined }).success).toBe(
+      false,
+    );
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, quantity: 0 }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, quantity: 1.5 }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, priceCents: 1000 }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, creditMicros: 100_000_000 }).success).toBe(
+      false,
+    );
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, amountCents: 1000 }).success).toBe(false);
+  });
+});
+
+describe("the Top-Up purchase and refund event wires", () => {
+  const AT = "2026-12-05T00:00:00.000Z";
+
+  function topupEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      version: BILLING_EVENT_VERSION,
+      source: "gateway",
+      sourceEventId: "evt-topup-1",
+      workspaceId: "ws-1",
+      sequence: 1,
+      type: "credit.top_up_purchased",
+      occurredAt: AT,
+      effectiveAt: AT,
+      payload: {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId: `topup_100:${AT}`,
+        quantity: 2,
+        amountCents: 2000,
+      },
+      ...overrides,
+    };
+  }
+
+  function topupRefundEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      version: BILLING_EVENT_VERSION,
+      source: "gateway",
+      sourceEventId: "evt-topup-refund-1",
+      workspaceId: "ws-1",
+      sequence: 2,
+      type: "credit.top_up_refunded",
+      occurredAt: AT,
+      effectiveAt: AT,
+      payload: {
+        purchaseRef: "buy-1",
+        refundId: "refund-1",
+        kind: "partial",
+        amountCents: 1000,
+        cumulativeAmountCents: 400,
+      },
+      ...overrides,
+    };
+  }
+
+  test("a gateway Top-Up purchase parses with its canonical payload key order", async () => {
+    const reordered = await parseBillingEvent(
+      topupEvent({
+        payload: {
+          amountCents: 2000,
+          quantity: 2,
+          packVersionId: `topup_100:${AT}`,
+          packId: "topup_100",
+          purchaseRef: "buy-1",
+        },
+      }),
+    );
+    const original = await parseBillingEvent(topupEvent());
+    expect(reordered.ok).toBe(true);
+    expect(original.ok).toBe(true);
+    if (!reordered.ok || !original.ok) return;
+    expect(Object.keys(reordered.event.payload)).toEqual([
+      "purchaseRef",
+      "packId",
+      "packVersionId",
+      "quantity",
+      "amountCents",
+    ]);
+    expect(reordered.payloadHash).toBe(original.payloadHash);
+  });
+
+  test("a gateway Top-Up refund accepts amountCents as the original purchase total and fixes key order", async () => {
+    const reordered = await parseBillingEvent(
+      topupRefundEvent({
+        payload: {
+          cumulativeAmountCents: 400,
+          amountCents: 1000,
+          kind: "partial",
+          refundId: "refund-1",
+          purchaseRef: "buy-1",
+        },
+      }),
+    );
+    expect(reordered.ok).toBe(true);
+    if (!reordered.ok) return;
+    if (reordered.event.type !== "credit.top_up_refunded") {
+      throw new Error(`expected credit.top_up_refunded, got ${reordered.event.type}`);
+    }
+    expect(Object.keys(reordered.event.payload)).toEqual([
+      "purchaseRef",
+      "refundId",
+      "kind",
+      "amountCents",
+      "cumulativeAmountCents",
+    ]);
+    expect(reordered.event.payload.amountCents).toBe(1000);
+    expect(reordered.event.payload.cumulativeAmountCents).toBe(400);
+  });
+
+  test("non-gateway Top-Up purchases and refunds are rejected at validation", async () => {
+    for (const source of ["operator", "system"]) {
+      expect(await parseBillingEvent(topupEvent({ source }))).toEqual({
+        ok: false,
+        code: "source",
+        field: "source",
+      });
+      expect(await parseBillingEvent(topupRefundEvent({ source }))).toEqual({
+        ok: false,
+        code: "source",
+        field: "source",
+      });
+    }
+  });
+
+  test("invalid quantities and money are refused before hashing", async () => {
+    for (const quantity of [0, 1.5]) {
+      expect(
+        await parseBillingEvent(
+          topupEvent({
+            payload: {
+              purchaseRef: "buy-1",
+              packId: "topup_100",
+              packVersionId: `topup_100:${AT}`,
+              quantity,
+              amountCents: 2000,
+            },
+          }),
+        ),
+      ).toEqual({ ok: false, code: "payload", field: "quantity" });
+    }
+    expect(
+      await parseBillingEvent(
+        topupEvent({
+          payload: {
+            purchaseRef: "buy-1",
+            packId: "topup_100",
+            packVersionId: `topup_100:${AT}`,
+            quantity: 2,
+            amountCents: Number.MAX_SAFE_INTEGER + 1,
+          },
+        }),
+      ),
+    ).toEqual({ ok: false, code: "money", field: "amountCents" });
+    expect(
+      await parseBillingEvent(
+        topupRefundEvent({
+          payload: {
+            purchaseRef: "buy-1",
+            refundId: "refund-1",
+            kind: "partial",
+            amountCents: 1000,
+            cumulativeAmountCents: 0,
+          },
+        }),
+      ),
+    ).toEqual({ ok: false, code: "money", field: "cumulativeAmountCents" });
   });
 });

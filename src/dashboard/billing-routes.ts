@@ -22,6 +22,7 @@ import { buildBillingHandoffPayload } from "../contracts/billing-wire";
 import { isFlagEnabled } from "../admin/flags";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { quoteBillingCatalog, quoteBillingPlan } from "../store/billing-catalog";
+import { quoteTopupPacks } from "../store/billing-topup-packs";
 import { resolveEffectiveCreditPosition } from "../store/billing-credits";
 import { readWorkspaceBillingProjection } from "../store/billing-projection";
 import { readD1Bookmark, sessionForRead } from "../store/d1-session";
@@ -530,7 +531,10 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
   }
 
   const now = new Date();
-  const quotes = await quoteBillingCatalog(member.db, now.toISOString());
+  const [quotes, packs] = await Promise.all([
+    quoteBillingCatalog(member.db, now.toISOString()),
+    quoteTopupPacks(member.db, now.toISOString()),
+  ]);
   // Pro's App capability is the live operator setting admission enforces; the
   // frozen catalogue column is deliberately not what this plan sells today.
   const proApps = quotes.some((quote) => quote.planId === PRO_PLAN_ID)
@@ -547,6 +551,15 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
       includedMembers: catalogVersion.includedMembers,
       appsPerWorkspace: effectiveAppCap(planId, catalogVersion.appsPerWorkspace, proApps),
       sharedBotAllowed: catalogVersion.sharedBotAllowed,
+    })),
+    packs: packs.map(({ packId, name, priceCents, creditMicros, maxQuantity, sortOrder, packVersionId }) => ({
+      id: packId,
+      name,
+      priceCents,
+      creditMicros,
+      maxQuantity,
+      sortOrder,
+      packVersionId,
     })),
   });
 }
@@ -598,14 +611,15 @@ async function digestOf(request: string): Promise<string> {
  * quoting again. Nothing here writes to the subscription: the gateway's
  * canonical events own that state.
  */
-async function dispatchCommand(
+export async function dispatchCommand(
   c: DashboardContext,
   db: D1Like,
   workspaceId: string,
   kind: BillingGatewayCommandPayload["kind"],
   intentKey: string,
   intentPayload: unknown,
-  quote: () => Promise<BillingGatewayCommandPayload | null>,
+  quote: () => Promise<BillingGatewayCommandPayload | null | Response>,
+  options: { returnPath?: string; notSellableError?: string } = {},
 ): Promise<Response> {
   const config = billingHandoffConfig(c.env);
   if (config === null) return c.json({ error: "billing_gateway_unconfigured" }, 503);
@@ -624,7 +638,10 @@ async function dispatchCommand(
   }
   if (claim === null) {
     const quoted = await quote();
-    if (quoted === null) return c.json({ error: "billing_plan_not_sellable" }, 409);
+    if (quoted instanceof Response) return quoted;
+    if (quoted === null) {
+      return c.json({ error: options.notSellableError ?? "billing_plan_not_sellable" }, 409);
+    }
     await db
       .prepare(
         `INSERT INTO billing_gateway_commands
@@ -646,7 +663,7 @@ async function dispatchCommand(
   const pinned = JSON.parse(claim.request) as BillingGatewayCommandPayload;
   const origin = new URL(c.req.url).origin;
   const workspaceRef = c.get("tenant")?.ref ?? workspaceId;
-  const returnUrl = `${origin}/dashboard/${encodeURIComponent(workspaceRef)}/settings`;
+  const returnUrl = `${origin}${options.returnPath ?? `/dashboard/${encodeURIComponent(workspaceRef)}/settings`}`;
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + 300;
 
@@ -676,7 +693,7 @@ async function dispatchCommand(
  * point of the identity is that the CLIENT owns it, so a request that names
  * none cannot be retried safely.
  */
-function intentKeyOf(body: unknown): string | null {
+export function intentKeyOf(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null;
   const key = (body as { intentKey?: unknown }).intentKey;
   return typeof key === "string" && INTENT_KEY_PATTERN.test(key) ? key : null;

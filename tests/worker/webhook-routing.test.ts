@@ -3223,24 +3223,45 @@ describe("POST /webhook/:workspaceId/:appId — the monthly RP ceiling", () => {
     db.raw.prepare("UPDATE quota_profile_plans SET monthly_rp = ? WHERE profile_id = 'quota-v1' AND plan_id = 'pro'").run(monthlyRp);
   }
 
-  test("a review that exactly fills the month's remaining headroom is admitted; one RP over refuses it", async () => {
-    // The shared bot's deep review costs ceil(6 × 10) = 60 RP under the v1
-    // profile and a ceiling of 120. The enqueue's own comparison is
-    // `used + cost > limit`, so 59 RP used admits (59 + 60 = 119) and 60 used
-    // refuses (60 + 60 = 120 > 120 is false — the exact boundary is 61).
-    for (const [usedRp, expected] of [
-      [60, "enqueued"],
-      [61, "refused"],
+  function seedCoveringCatalog(db: TestD1): void {
+    db.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+         ) VALUES ('cat-pro', 'pro', ?, 2900, 5, 10, 1, 1000000000, 0, 20, 500, ?)`,
+      )
+      .run("2026-10-24T00:00:00.000Z", "2026-10-24T00:00:00.000Z");
+  }
+
+  function seedCredits(db: TestD1, micros: number): void {
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('lot-topup', 'default', 'top_up', ?, ?, NULL, 1, NULL, NULL, '2026-10-24T00:00:00.000Z')`,
+      )
+      .run(micros, micros);
+  }
+
+  test("past the monthly RP ceiling, spendable Credits admit the shared bot; exhausted Credits refuse quota-plan", async () => {
+    for (const [creditsMicros, expected] of [
+      [3_000_000, "enqueued"],
+      [0, "refused"],
     ] as const) {
       const db = createMigratedTestD1();
       seedPro(db);
+      seedCoveringCatalog(db);
       setCeiling(db, 120);
       const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
-      // A shared bot the workspace does not own: the plan month only applies to
-      // one of those (D15 bypasses an own bot).
+      // A shared bot the workspace does not own: the monthly RP ceiling does not
+      // refuse a shared candidate; Credits do.
       await mountExternalSharedBot(db, appRow.id, "default");
       db.raw.prepare("UPDATE review_targets SET review_level = 'deep' WHERE id = ?").run(appRow.targetId);
-      seedUsage(db, "prior", usedRp);
+      seedUsage(db, "prior", 200);
+      if (creditsMicros > 0) seedCredits(db, creditsMicros);
       const { queue, sent } = makeQueue();
       const env = makeEnv(db, { REVIEW_QUEUE: queue as never, DEPLOYMENT_MODE: "saas" });
       const body = JSON.stringify(PR_PAYLOAD);
@@ -3278,6 +3299,8 @@ describe("POST /webhook/:workspaceId/:appId — the monthly RP ceiling", () => {
   test("a target inheriting workspace default depth deep selects the deep-capable bot", async () => {
     const db = createMigratedTestD1();
     seedPro(db);
+    seedCoveringCatalog(db);
+    seedCredits(db, 3_000_000);
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x" });
     // Base deep 6 × multiplier 10 = 60 RP: the first bot's 30 RP ceiling admits
     // a standard review (20 RP) but not a deep one.
@@ -3419,12 +3442,11 @@ describe("POST /webhook/:workspaceId/:appId — the monthly RP ceiling", () => {
     expect(delivery).toEqual({ outcome: "skipped", reason: SHARED_BOT_ENTITLEMENT_SKIP_REASON });
   });
 
-  test("a plan month that is BOTH spent and capability-allowed records the quota stage", async () => {
+  test("a workspace that is BOTH out of Credits and capability-allowed records the quota stage", async () => {
     // The quota-only case, kept separate from the capability-first one above.
     const db = createMigratedTestD1();
     seedPro(db);
-    setCeiling(db, 1);
-    seedUsage(db, "prior", 1000);
+    seedCoveringCatalog(db);
     const appRow = await seedApp(db, { slug: "app-x", secret: "secret-x", scope: "shared" });
     await mountExternalSharedBot(db, appRow.id, "default");
     const { queue, sent } = makeQueue();

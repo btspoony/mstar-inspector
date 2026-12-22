@@ -2,7 +2,7 @@
 
 Status: implemented — `GET /api/billing` derives the same effective Credit position preflight authorizes through `resolveEffectiveCreditPosition` and `planFreeMonthlyGrant`, without writing on read, and the low-balance warning threshold is a platform runtime setting
 Date: 2026-12-17
-Spec: docs/specs/architecture/billing-and-credits.md § Tenant API, docs/specs/architecture/billing-and-credits.md § Billing projection, docs/specs/architecture/billing-and-credits.md § Invariants, docs/specs/architecture/operator-admin-surface.md § 3.8 Billing settings and Credits grants
+Spec: docs/specs/architecture/billing-and-credits.md § Tenant API, docs/specs/architecture/billing-and-credits.md § Billing projection, docs/specs/architecture/billing-and-credits.md § Invariants, docs/specs/architecture/operator-admin-surface.md § 3.8 Billing settings and Credits grants, docs/specs/architecture/entitlement-and-deployment-modes.md § RP metering and the monthly ceiling
 
 ## Problem
 
@@ -100,9 +100,11 @@ too.
 - **Ship the Phase 2 bounded completion cushion, debt or overdraft in this
   change.** A cushion adds ledger debt accounting, abuse controls and new money
   rules beyond the parity defect. Whether tail-dust refusals justify it is a
-  post-release measurement question (the Phase 2 Falsifier), so Phase 1 ships
-  no cushion, debt, top-up writer or ledger schema change. Rejected for this
-  phase.
+  post-release measurement question (the Phase 2 Falsifier), so the parity fix
+  ships no cushion, debt or ledger schema change. Rejected here. Top-Up writers
+  are a separate decision that postdates this one: a purchased, non-expiring
+  `top_up` lot granted by a canonical event, not a debt instrument (billing and
+  Credits § Top-Up purchase and refund).
 - **Keep the warning threshold as a source constant or workspace setting.**
   A constant would require a deploy to tune and could not be audited per
   deployment; a workspace setting would add a tenant control for a platform
@@ -140,9 +142,14 @@ too.
 - The Plan & Usage page renders pending Free allowance, included versus extra
   composition, the threshold warning and the Free exhausted notice with no
   client-side grant computation.
-- Phase 2 bounded completion cushion, debt, top-up writers and ledger schema
-  changes remain out of scope until post-release D1 measurements clear the
-  Falsifier.
+- Phase 2 bounded completion cushion, debt and overdraft remain out of scope
+  until post-release D1 measurements clear the Falsifier. Top-Up writers exist:
+  a purchase mints a non-expiring `top_up` lot through the canonical inbox, and
+  the same zero-write position read (`resolveEffectiveCreditPosition`) also
+  prices shared-bot admission at enqueue — spendable Credits are
+  `balanceMicros - reservedMicros` whether they came from an included, comp or
+  purchased lot (entitlement and deployment modes § RP metering and the monthly
+  ceiling).
 - Verification anchors: `tests/store/billing-credits.test.ts`,
   `tests/dashboard/billing-effective-credits.test.ts`,
   `tests/store/review-credits.test.ts`,

@@ -134,10 +134,13 @@ describe("the billing wire fixture checker", () => {
 
   test("the handoff examples have distinct kind-scoped command ids", async () => {
     const fixture = JSON.parse(await readFile(TRACKED_FIXTURE, "utf8")) as {
-      handoffPayloads: Record<"checkout" | "portal" | "cancel", { commandId: string; kind: string }>;
+      handoffPayloads: Record<
+        "checkout" | "portal" | "cancel" | "topupCheckout",
+        { commandId: string; kind: string }
+      >;
     };
     const ids = Object.values(fixture.handoffPayloads).map((payload) => payload.commandId);
-    expect(new Set(ids).size).toBe(3);
+    expect(new Set(ids).size).toBe(4);
     for (const payload of Object.values(fixture.handoffPayloads)) {
       expect(payload.commandId.startsWith(`ws_1:${payload.kind}:`)).toBe(true);
     }

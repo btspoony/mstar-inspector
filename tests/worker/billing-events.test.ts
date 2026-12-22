@@ -689,3 +689,145 @@ describe("the livemode admission gate", () => {
     expect(touched).toBe(0);
   });
 });
+
+describe("the signed intake applies Top-Up purchase and refund exactly once", () => {
+  function seedPackVersion(database: TestD1, effectiveFrom: string, id: string): string {
+    database.raw
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?, 'topup_100', ?, 1000, 100000000, 10, ?)`,
+      )
+      .run(id, effectiveFrom, effectiveFrom);
+    return id;
+  }
+
+  function topupPurchaseEvent(
+    packVersionId: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      version: BILLING_EVENT_VERSION,
+      source: "gateway",
+      sourceEventId: "evt-topup-purchase-1",
+      workspaceId: WORKSPACE,
+      sequence: 10,
+      type: "credit.top_up_purchased",
+      occurredAt: AT,
+      effectiveAt: AT,
+      payload: {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId,
+        quantity: 2,
+        amountCents: 2000,
+      },
+      ...overrides,
+    };
+  }
+
+  function topupRefundEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      version: BILLING_EVENT_VERSION,
+      source: "gateway",
+      sourceEventId: "evt-topup-refund-1",
+      workspaceId: WORKSPACE,
+      sequence: 11,
+      type: "credit.top_up_refunded",
+      occurredAt: AT,
+      effectiveAt: AT,
+      payload: {
+        purchaseRef: "buy-1",
+        refundId: "refund-1",
+        kind: "partial",
+        amountCents: 2000,
+        cumulativeAmountCents: 500,
+      },
+      ...overrides,
+    };
+  }
+
+  test("a signed Top-Up purchase mints one lot and replay/conflict keep the receipts", async () => {
+    const database = db();
+    const versionId = seedPackVersion(database, "2025-01-01T00:00:00.000Z", "topup_100:v1");
+    const body = JSON.stringify(topupPurchaseEvent(versionId));
+
+    const applied = await signedPost(body, { env: saasEnv(database) });
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({ outcome: "applied", sequence: 10 });
+
+    const replay = await signedPost(body, { env: saasEnv(database) });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 10 });
+
+    const conflict = await signedPost(
+      JSON.stringify(topupPurchaseEvent(versionId, { payload: {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId: versionId,
+        quantity: 1,
+        amountCents: 1000,
+      } })),
+      { env: saasEnv(database) },
+    );
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ outcome: "conflict" });
+
+    expect(
+      database.raw.prepare("SELECT COUNT(*) AS n FROM billing_credit_lots WHERE source = 'top_up'").get(),
+    ).toEqual({ n: 1 });
+    expect(database.raw.prepare("SELECT COUNT(*) AS n FROM billing_topup_purchases").get()).toEqual({
+      n: 1,
+    });
+  });
+
+  test("signed Top-Up refunds apply, ignore a lower cumulative and duplicate on replay", async () => {
+    const database = db();
+    const versionId = seedPackVersion(database, "2025-01-01T00:00:00.000Z", "topup_100:v1");
+    await signedPost(JSON.stringify(topupPurchaseEvent(versionId)), { env: saasEnv(database) });
+
+    const partial = JSON.stringify(topupRefundEvent());
+    const applied = await signedPost(partial, { env: saasEnv(database) });
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({ outcome: "applied", sequence: 11 });
+
+    const lower = await signedPost(
+      JSON.stringify(topupRefundEvent({ sourceEventId: "evt-topup-refund-stale", sequence: 12, payload: {
+        purchaseRef: "buy-1",
+        refundId: "refund-2",
+        kind: "partial",
+        amountCents: 2000,
+        cumulativeAmountCents: 300,
+      } })),
+      { env: saasEnv(database) },
+    );
+    expect(lower.status).toBe(200);
+    expect(await lower.json()).toEqual({ outcome: "ignored_stale", sequence: 12 });
+
+    const replay = await signedPost(partial, { env: saasEnv(database) });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 11 });
+
+    expect(
+      database.raw
+        .prepare("SELECT remaining_micros FROM billing_credit_lots WHERE id = 'top_up:default:buy-1'")
+        .get(),
+    ).toEqual({ remaining_micros: 150_000_000 });
+  });
+
+  test("the signed intake refuses an internal source claiming a Top-Up event", async () => {
+    const database = db();
+    const versionId = seedPackVersion(database, "2025-01-01T00:00:00.000Z", "topup_100:v1");
+    for (const source of ["operator", "system"]) {
+      const response = await signedPost(
+        JSON.stringify(topupPurchaseEvent(versionId, { source })),
+        { env: saasEnv(database) },
+      );
+      expect(response.status, source).toBe(400);
+      expect(await response.json()).toEqual({ outcome: "rejected", code: "source", field: "source" });
+    }
+    expect(database.raw.prepare("SELECT COUNT(*) AS n FROM billing_topup_purchases").get()).toEqual({
+      n: 0,
+    });
+  });
+});
