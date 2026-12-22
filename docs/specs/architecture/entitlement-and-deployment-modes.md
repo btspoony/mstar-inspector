@@ -366,11 +366,22 @@ common to both.
   `roundHalfUp(rpFor(level, multiplier, profile) × 1_000_000 ÷
   coveringCatalogVersion.rp_per_credit)`, where the rate is the workspace
   plan's covering `billing_catalog_versions` row at the delivery instant
-  (`listCoveringCatalogVersions`), never the live quota profile's. Spendable
-  Credits equal to the price are admitted; anything below is refused. The plan
-  month (`quota_profile_plans.monthly_rp`) does not gate enqueue — it stays a
-  configuration-presence check (`planMonthlyRp` refuses a profile that omits
-  the plan's ceiling) and its `usage_events` rows stay metering. On top
+  (`listCoveringCatalogVersions`), never the live quota profile's. That
+  delivery-time rate is deliberately not the rate the review is later charged
+  at: `authorizeReviewExecution` and settlement price from the subscription
+  period's pinned `catalog_version_id` (for a Free workspace, its lot's
+  version, else its covering snapshot), and the hold keeps that price. A rate
+  published between the two instants is therefore read differently by each —
+  admission may refuse a review the pinned rate would have afforded, and a
+  review admitted at the delivery-time rate may fail closed at preflight when
+  the pinned rate prices it above the spendable Credits. Both outcomes are
+  intentional: admission is a zero-write estimate at the delivery instant,
+  preflight is the financial authority, and neither shares the other's
+  snapshot. Spendable Credits equal to the price are admitted; anything below
+  is refused. The plan month (`quota_profile_plans.monthly_rp`) does not gate
+  enqueue — it stays a configuration-presence check (`planMonthlyRp` refuses a
+  profile that omits the plan's ceiling) and its `usage_events` rows stay
+  metering. On top
   of Credit admission sits the bot's own ceiling, still in RP:
   `bot_quota_overrides.monthly_rp` for that workspace when present, else
   `review_bots.monthly_rp`, else none. `null` is unlimited at that level.
@@ -542,7 +553,9 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   shared-bot admission (`selectReviewBot` in `src/worker/select-review-bot.ts`)
   compares spendable Credits with the candidate's price and writes nothing; it
   runs on the webhook delivery, before any queue claim, and its refusal lands
-  on the `quota` stage with no hold, lot, entry or binding row. The operator
+  on the `quota` stage with no hold, lot, entry or binding row, at the
+  delivery-time covering catalog rate rather than the period-pinned rate
+  preflight charges at (RP metering and the monthly ceiling). The operator
   `unlimited` tier skips it and reads no Credit table; `self-hosted` never
   reaches it; an own bot, once the walk reaches it, never reads it. A Top-Up or
   comp lot therefore admits a shared bot exactly like an included one, because
