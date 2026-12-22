@@ -1380,10 +1380,11 @@ The commercial surfaces share the existing vocabulary and add no tokens:
 - **Workspace-targeted subscription copy** — every subscription action and
   return notice on Plan & Usage names the workspace it acts on when the
   membership name is known (`Manage {workspace} subscription`,
-  `Upgrade {workspace} to {plan} · {price}`,
+  `Upgrade {workspace} to {plan} ({price})`,
   `Cancel {workspace} subscription at period end`, and the four return
   notices), and falls back to the plain wording only when no name is
-  available. A reader with several workspaces never has to infer which
+  available. `{price}` includes the localized monthly suffix (`/mo` in en,
+  `/月` in zh-CN). A reader with several workspaces never has to infer which
   subscription a button changes.
 
 ## Voice & content

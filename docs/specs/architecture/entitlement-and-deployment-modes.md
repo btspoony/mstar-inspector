@@ -151,8 +151,13 @@ every `popstate`, accepts only a value inside the allowed set and falls back to
 key, so a deep link, a back/forward return and a shared address open the same
 tab. Tabs are lazy through `useActivatedTabs`: a tab mounts the first time it
 is selected and stays mounted afterwards, so opening the page runs none of the
-unvisited tabs' reads — no `/api/billing*` request leaves before Billing is
-selected, and self-hosted issues none at all.
+unvisited tabs' reads. Which `/api/billing*` requests leave therefore follows
+the mounted tabs: on SaaS, a Free or metered Plan & Usage mount reads
+`GET /api/billing` and `GET /api/billing/catalog`, so opening Settings on that
+default tab issues both (the mode table above); only the Billing tab's
+`GET /api/billing/lots` and `GET /api/billing/ledger` wait for the first
+Billing selection; a `?tab=configuration` deep link mounts Configuration alone
+and sends no `/api/billing*` request at all; self-hosted sends none.
 
 Rationale for keeping the payload field: the same endpoint and the same
 `WorkspaceSummary` shape serve both modes; branching the wire shape would double
