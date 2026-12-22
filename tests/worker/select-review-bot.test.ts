@@ -5,6 +5,88 @@ import type { D1StatementLike } from "../../src/store/types";
 import { readChain, selectReviewBot, type RelayInput } from "../../src/worker/select-review-bot";
 
 const TS = "2026-10-24T00:00:00.000Z";
+const PRO_CATALOG_ID = `pro:${TS}`;
+
+function seedProSubscription(db: TestD1): void {
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+       VALUES ('default', 'pro', 'active', ?, ?)`,
+    )
+    .run(TS, TS);
+}
+
+function seedProCatalog(db: TestD1, rpPerCredit = 20): void {
+  db.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES (?, 'pro', ?, 2900, 5, 10, 1, 1000000000, 0, ?, 500, ?)`,
+    )
+    .run(PRO_CATALOG_ID, TS, rpPerCredit, TS);
+}
+
+function seedProBilling(db: TestD1, rpPerCredit = 20): void {
+  seedProSubscription(db);
+  seedProCatalog(db, rpPerCredit);
+}
+
+function seedCreditLot(
+  db: TestD1,
+  input: { id?: string; source?: "top_up" | "comp"; micros: number; remaining?: number; expiresAt?: string | null },
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots (
+         id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+         sequence, catalog_version_id, source_ref, created_at
+       ) VALUES (?, 'default', ?, ?, ?, ?, 1, NULL, NULL, ?)`,
+    )
+    .run(
+      input.id ?? `lot-${crypto.randomUUID()}`,
+      input.source ?? "top_up",
+      input.micros,
+      input.remaining ?? input.micros,
+      input.expiresAt ?? null,
+      TS,
+    );
+}
+
+function seedActiveHold(db: TestD1, amountMicros: number): void {
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_holds (
+         execution_token, workspace_id, amount_micros, status, catalog_version_id,
+         review_id, quota_profile_id, level, source, multiplier, created_at, expires_at, resolved_at
+       ) VALUES (?, 'default', ?, 'active', ?, NULL, 'quota-v1', 'deep', 'shared', 10, ?, '2999-01-01T00:00:00.000Z', NULL)`,
+    )
+    .run(`hold-${crypto.randomUUID()}`, amountMicros, PRO_CATALOG_ID, TS);
+}
+
+function seedSharedUsage(db: TestD1, reviewId: string, rp: number): void {
+  db.raw
+    .prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source)
+       VALUES (?, 1, ?, 'default', ?, ?, 'shared')`,
+    )
+    .run(reviewId, `token-${reviewId}`, new Date().toISOString(), rp);
+}
+
+function billingCounts(db: TestD1): Record<string, number> {
+  const count = (table: string): number => {
+    const row = db.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
+    return Number(row.n);
+  };
+  return {
+    versions: count("billing_catalog_versions"),
+    lots: count("billing_credit_lots"),
+    entries: count("billing_credit_entries"),
+    holds: count("billing_credit_holds"),
+    projection: count("workspace_billing_projection"),
+  };
+}
 
 function seedWorkspace(db: TestD1, id: string): void {
   db.raw
@@ -109,7 +191,8 @@ function countingDb(db: TestD1): { d1: DashboardD1; statements: () => string[] }
   return { d1, statements: () => log };
 }
 
-const QUOTA_TABLE = /quota_profile|usage_events|workspace_quota_binding|bot_quota_overrides|workspace_subscriptions|plans/i;
+const QUOTA_TABLE =
+  /quota_profile|usage_events|workspace_quota_binding|bot_quota_overrides|workspace_subscriptions|plans|billing_credit_lots|billing_credit_holds|billing_catalog_versions/i;
 
 describe("selectReviewBot — the decision table", () => {
   test("[shared with room, own] selects the SHARED bot", async () => {
@@ -119,13 +202,9 @@ describe("selectReviewBot — the decision table", () => {
     seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
     seedBot(db, { id: "bot-own", workspaceId: "default", scope: "owned" });
     mountChain(db, "app-1", "default", ["bot-shared", "bot-own"]);
-    // A plan that includes shared bots, with room to spare.
-    db.raw
-      .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', ?, ?)`,
-      )
-      .run(TS, TS);
+    // A plan that includes shared bots, with spendable Credits to spare.
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 3_000_000 });
 
     expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
       kind: "selected",
@@ -142,12 +221,8 @@ describe("selectReviewBot — the decision table", () => {
     seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared", multiplier: 10, monthlyRp: 1 });
     seedBot(db, { id: "bot-own", workspaceId: "default", scope: "owned" });
     mountChain(db, "app-1", "default", ["bot-shared", "bot-own"]);
-    db.raw
-      .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', ?, ?)`,
-      )
-      .run(TS, TS);
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 3_000_000 });
 
     expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
       kind: "selected",
@@ -163,12 +238,8 @@ describe("selectReviewBot — the decision table", () => {
     seedBot(db, { id: "bot-a", workspaceId: "provider", scope: "shared", multiplier: 10, monthlyRp: 1 });
     seedBot(db, { id: "bot-b", workspaceId: "provider", scope: "shared", multiplier: 10, monthlyRp: 1 });
     mountChain(db, "app-1", "default", ["bot-a", "bot-b"]);
-    db.raw
-      .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', ?, ?)`,
-      )
-      .run(TS, TS);
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 3_000_000 });
 
     // One refusal for the whole delivery, and it names the LOWEST-position bot.
     expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
@@ -241,12 +312,8 @@ describe("selectReviewBot — the own-bot shortcut issues ZERO quota queries", (
     seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared", multiplier: 10, monthlyRp: 1 });
     seedBot(db, { id: "bot-own", workspaceId: "default", scope: "owned" });
     mountChain(db, "app-1", "default", ["bot-shared", "bot-own"]);
-    db.raw
-      .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', ?, ?)`,
-      )
-      .run(TS, TS);
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 3_000_000 });
 
     const { d1, statements } = countingDb(db);
     expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
@@ -371,12 +438,8 @@ describe("selectReviewBot — a shared-bot saas chain reads the workspace snapsh
     seedBot(db, { id: "bot-a", workspaceId: "provider", scope: "shared", multiplier: 10, monthlyRp: 1 });
     seedBot(db, { id: "bot-b", workspaceId: "provider", scope: "shared", multiplier: 10 });
     mountChain(db, "app-1", "default", ["bot-a", "bot-b"]);
-    db.raw
-      .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', ?, ?)`,
-      )
-      .run(TS, TS);
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 3_000_000 });
 
     const { d1, trips } = roundTripDb(db);
     expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
@@ -385,8 +448,8 @@ describe("selectReviewBot — a shared-bot saas chain reads the workspace snapsh
     });
 
     const issued = trips();
-    // CHAIN_SQL + one hoisted batch + the workspace's shared-RP statement.
-    expect(issued.length).toBeLessThanOrEqual(4);
+    // CHAIN_SQL + plan + one hoisted quota batch + covering catalog + Credit position.
+    expect(issued.length).toBeLessThanOrEqual(5);
     expect(issued[0]).toHaveLength(1);
     expect(issued[0]![0]).toContain("app_install_bots");
     // The chain statement projects review_bots only: no quota table, and in
@@ -453,12 +516,8 @@ describe("selectReviewBot — chain size does not bind one parameter per bot", (
     const botIds = Array.from({ length: 98 }, (_, index) => `bot-${index.toString().padStart(2, "0")}`);
     for (const id of botIds) seedBot(db, { id, workspaceId: "provider", scope: "shared" });
     mountChain(db, "app-1", "default", botIds);
-    db.raw
-      .prepare(
-        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
-         VALUES ('default', 'pro', 'active', ?, ?)`,
-      )
-      .run(TS, TS);
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 3_000_000 });
 
     const { d1, maxBinds } = bindCountingDb(db);
     expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
@@ -504,3 +563,157 @@ function bindCountingDb(db: TestD1): { d1: DashboardD1; maxBinds: () => number }
   } as unknown as DashboardD1;
   return { d1, maxBinds: () => max };
 }
+
+describe("selectReviewBot — Credit-native shared-bot admission", () => {
+  function proSharedChain(db: TestD1, shared?: { multiplier?: number; monthlyRp?: number | null }): void {
+    seedWorkspace(db, "provider");
+    seedApp(db, "app-1");
+    seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared", ...shared });
+    mountChain(db, "app-1", "default", ["bot-shared"]);
+  }
+
+  for (const source of ["top_up", "comp"] as const) {
+    test(`past the monthly RP ceiling, a ${source} lot covering the review price still selects the shared bot`, async () => {
+      const db = createMigratedTestD1();
+      proSharedChain(db);
+      seedProBilling(db);
+      seedSharedUsage(db, "prior", 1_000_000);
+      // deep: base 6 × multiplier 10 = 60 RP; at 20 RP per Credit = 3 Credits = 3_000_000 micros.
+      seedCreditLot(db, { source, micros: 3_000_000 });
+
+      expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
+        kind: "selected",
+        botId: "bot-shared",
+      });
+      db.raw.close();
+    });
+  }
+
+  test("spendable Credits below the candidate price refuse quota-plan without writing billing rows", async () => {
+    const db = createMigratedTestD1();
+    proSharedChain(db);
+    seedProBilling(db);
+    seedSharedUsage(db, "prior", 1_000_000);
+    seedCreditLot(db, { micros: 4_000_000 });
+    seedActiveHold(db, 1_500_001); // 2_499_999 spendable < 3_000_000
+
+    const before = billingCounts(db);
+    expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
+      kind: "refused",
+      refusal: { kind: "quota-plan" },
+    });
+    expect(billingCounts(db)).toEqual(before);
+    db.raw.close();
+  });
+
+  test("spendable Credits exactly equal to the candidate price are admitted", async () => {
+    const db = createMigratedTestD1();
+    proSharedChain(db);
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 4_000_000 });
+    seedActiveHold(db, 1_000_000);
+
+    expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
+      kind: "selected",
+      botId: "bot-shared",
+    });
+    db.raw.close();
+  });
+
+  test("the covering catalog version's rp_per_credit prices the candidate, not the live quota profile", async () => {
+    const db = createMigratedTestD1();
+    proSharedChain(db);
+    // quota-v1 has rp_per_credit 20; the covering snapshot says 40, so the deep
+    // bot price is 60 RP / 40 = 1.5 -> 1_500_000 micros.
+    seedProBilling(db, 40);
+    seedCreditLot(db, { micros: 1_499_999 });
+    expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
+      kind: "refused",
+      refusal: { kind: "quota-plan" },
+    });
+
+    const db2 = createMigratedTestD1();
+    proSharedChain(db2);
+    seedProBilling(db2, 40);
+    seedCreditLot(db2, { micros: 1_500_000 });
+    expect(await selectReviewBot(relayInput(db2, "app-1"))).toEqual({
+      kind: "selected",
+      botId: "bot-shared",
+    });
+    db.raw.close();
+    db2.raw.close();
+  });
+
+  test("an invalid covering rp_per_credit or unrepresentable price fails closed without writing", async () => {
+    const db = createMigratedTestD1();
+    proSharedChain(db);
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 3_000_000 });
+    // Immutability blocks UPDATE, so seed a malformed snapshot on a fresh DB.
+    db.raw.close();
+
+    const invalid = createMigratedTestD1();
+    proSharedChain(invalid);
+    seedProSubscription(invalid);
+    invalid.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+        ) VALUES (?, 'pro', ?, 2900, 5, 10, 1, 1000000000, 0, ?, 500, ?)`,
+      )
+      .run(PRO_CATALOG_ID, TS, 9007199254740992, TS);
+    seedCreditLot(invalid, { micros: 3_000_000 });
+    const before = billingCounts(invalid);
+    expect(await selectReviewBot(relayInput(invalid, "app-1"))).toEqual({
+      kind: "refused",
+      refusal: { kind: "entitlement-unreadable" },
+    });
+    expect(billingCounts(invalid)).toEqual(before);
+    invalid.raw.close();
+  });
+
+  test("Unlimited passes without reading Credit tables", async () => {
+    const db = createMigratedTestD1();
+    proSharedChain(db);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'unlimited', 'active', ?, ?)`,
+      )
+      .run(TS, TS);
+    const { d1, statements } = countingDb(db);
+    expect(await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 })).toEqual({
+      kind: "selected",
+      botId: "bot-shared",
+    });
+    const issued = statements();
+    expect(issued.filter((sql) => /billing_credit_lots|billing_credit_holds|billing_catalog_versions/i.test(sql))).toEqual([]);
+    db.raw.close();
+  });
+
+  test("per-bot monthly_rp and bot_quota_overrides still refuse quota-bot with sufficient Credits", async () => {
+    const db = createMigratedTestD1();
+    proSharedChain(db, { monthlyRp: 1 });
+    seedProBilling(db);
+    seedCreditLot(db, { micros: 300_000_000 });
+    expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
+      kind: "refused",
+      refusal: { kind: "quota-bot", botId: "bot-shared" },
+    });
+
+    db.raw
+      .prepare(
+        `INSERT INTO bot_quota_overrides (bot_id, workspace_id, monthly_rp, updated_at)
+         VALUES ('bot-shared', 'default', 1, ?)`,
+      )
+      .run(TS);
+    db.raw.prepare("UPDATE review_bots SET monthly_rp = NULL WHERE id = 'bot-shared'").run();
+    expect(await selectReviewBot(relayInput(db, "app-1"))).toEqual({
+      kind: "refused",
+      refusal: { kind: "quota-bot", botId: "bot-shared" },
+    });
+    db.raw.close();
+  });
+});

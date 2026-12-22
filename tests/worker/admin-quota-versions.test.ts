@@ -943,9 +943,29 @@ describe("the impact preview agrees with the enqueue", () => {
     seedWorkspace(db, "ws-over");
     seedSubscription(db, "ws-over", "pro");
     seedUsage(db, "ws-over", 21, "shared");
+    // Credit-native admission: the over-ceiling workspace has a covering
+    // catalog and no Credits, so the enqueue refuses quota-plan.
+    seed(
+      db,
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES ('cat-pro', 'pro', ?, 2900, 5, 10, 1, 1000000000, 0, 20, 500, ?)`,
+      "2026-10-24T00:00:00.000Z",
+      "2026-10-24T00:00:00.000Z",
+    );
     seedWorkspace(db, "ws-under");
     seedSubscription(db, "ws-under", "pro");
     seedUsage(db, "ws-under", 18, "byok");
+    seed(
+      db,
+      `INSERT INTO billing_credit_lots (
+         id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+         sequence, catalog_version_id, source_ref, created_at
+       ) VALUES ('lot-under', 'ws-under', 'top_up', 3000000, 3000000, NULL, 1, NULL, NULL, ?)`,
+      "2026-10-24T00:00:00.000Z",
+    );
     const over = await seedDelivery(db, "ws-over", "app-over", "secret-over", 7001);
     const under = await seedDelivery(db, "ws-under", "app-under", "secret-under", 7002);
 
