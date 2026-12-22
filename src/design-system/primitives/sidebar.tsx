@@ -3,10 +3,6 @@
 // transition properties unchanged; hover recipe — menu-button
 // hover faces dim to sidebar-accent/40 + text brighten, press/active/open
 // fills stay full strength; 018 copy-in supersede — do not regen over).
-// motion-token sweep — every duration/easing consumes --duration-*/--ease-*,
-// transition properties unchanged; hover recipe — menu-button
-// hover faces dim to sidebar-accent/40 + text brighten, press/active/open
-// fills stay full strength; 018 copy-in supersede — do not regen over).
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 import { PanelLeftIcon } from "lucide-react"
