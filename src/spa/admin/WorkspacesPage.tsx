@@ -36,7 +36,7 @@ import {
 import { ConsolePath, Screen } from "./screen";
 import { TableSearch } from "./TableSearch";
 import { WorkspacePicker } from "./WorkspacePicker";
-import { WorkspaceBillingDialog } from "./WorkspaceBillingDialog";
+import { WorkspaceBillingSheet } from "./WorkspaceBillingSheet";
 import { WorkspaceCreditGrantDialog } from "./WorkspaceCreditGrantDialog";
 
 const PLAN_IDS = ["free", "pro", "unlimited"] as const;
@@ -385,6 +385,15 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     setBillingTarget(row);
   }, []);
 
+  const closeBilling = useCallback((): void => {
+    setBillingTarget(null);
+  }, []);
+
+  const billingGranted = useCallback((): void => {
+    setGrantNotice(t(locale, "admin.workspaces.billingGrantSaved"));
+    reload();
+  }, [locale, reload]);
+
   const openGrant = useCallback((row: WorkspaceRow): void => {
     setGrantNotice(null);
     setGrantTarget(row);
@@ -521,12 +530,12 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
         ) : null}
       </Dialog>
       {billingTarget !== null ? (
-        <WorkspaceBillingDialog
+        <WorkspaceBillingSheet
           key={billingTarget.id}
           locale={locale}
-          workspaceId={billingTarget.id}
-          workspaceName={billingTarget.name}
-          onClose={() => setBillingTarget(null)}
+          workspace={{ id: billingTarget.id, name: billingTarget.name, slug: billingTarget.slug }}
+          onClose={closeBilling}
+          onGranted={billingGranted}
         />
       ) : null}
       {grantTarget !== null ? (

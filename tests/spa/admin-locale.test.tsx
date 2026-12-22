@@ -82,6 +82,49 @@ describe("admin App locale plumbing", () => {
     expect(t("zh_CN", "admin.workspaces.grantDialogDescription").length).toBeGreaterThan(0);
   });
 
+  test("billing Sheet labels exist atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.billingLotsHeading")).toBe("Credit lots");
+    expect(t("zh_CN", "admin.workspaces.billingLotsHeading")).toBe("额度批次");
+    expect(t("en", "admin.workspaces.billingPaymentGraceLabel")).toBe("Payment / grace");
+    expect(t("zh_CN", "admin.workspaces.billingPaymentGraceLabel")).toBe("付款状态 / 宽限");
+    for (const key of [
+      "admin.workspaces.billingSummaryRegion",
+      "admin.workspaces.billingProjectionLabel",
+      "admin.workspaces.billingTabsLabel",
+      "admin.workspaces.billingSourceColumn",
+      "admin.workspaces.billingStatusColumn",
+      "admin.workspaces.billingRemainingGrantedColumn",
+      "admin.workspaces.billingExpiresAtColumn",
+      "admin.workspaces.billingCreatedAtColumn",
+      "admin.workspaces.billingLotIdColumn",
+      "admin.workspaces.billingKindColumn",
+      "admin.workspaces.billingAmountColumn",
+      "admin.workspaces.billingLotColumn",
+      "admin.workspaces.billingEntryIdColumn",
+      "admin.workspaces.billingLotPagerLabel",
+      "admin.workspaces.billingLedgerPagerLabel",
+      "admin.workspaces.billingCopyId",
+      "admin.workspaces.billingCopyLotId",
+      "admin.workspaces.billingCopyEntryId",
+      "admin.workspaces.billingLotStatusActive",
+      "admin.workspaces.billingLotStatusDepleted",
+      "admin.workspaces.billingLotStatusExpired",
+      "admin.workspaces.billingLotSourceSubscription",
+      "admin.workspaces.billingLotSourceComp",
+      "admin.workspaces.billingLotSourceFree",
+      "admin.workspaces.billingKindGrant",
+      "admin.workspaces.billingKindUsage",
+      "admin.workspaces.billingKindExpire",
+      "admin.workspaces.billingKindClawback",
+      "admin.workspaces.billingKindAdjustment",
+    ] as const) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key).length).toBeGreaterThan(0);
+      expect(t("en", key)).not.toBe(key);
+      expect(t("zh_CN", key)).not.toBe(key);
+    }
+  });
+
   test("admin save labels use the shared verb-only copy in both locales", () => {
     for (const key of [
       "admin.runtime.reconcileSave",

@@ -1,0 +1,488 @@
+import { useEffect, useState } from "react";
+import {
+  Button,
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+  StatusBadge,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  type StatusTone,
+} from "@design-system";
+import { Copy, X } from "lucide-react";
+import { t, type DictionaryKey, type Locale } from "../../i18n";
+import { formatCreditMicros, formatSignedCreditMicros } from "../pages/data";
+import { PageNotice } from "../pages/PageNotice";
+import { DataTable, type DataTableColumn } from "../components/DataTable";
+import { LongListPagination } from "../components/LongListPagination";
+import {
+  errorDetail,
+  readWorkspaceBilling,
+  type WorkspaceBillingView,
+} from "./api";
+import { WorkspaceCreditGrantDialog } from "./WorkspaceCreditGrantDialog";
+
+const PAGE_SIZE = 10;
+
+const LOT_SOURCE_KEYS: Record<string, DictionaryKey> = {
+  subscription: "admin.workspaces.billingLotSourceSubscription",
+  comp: "admin.workspaces.billingLotSourceComp",
+  free: "admin.workspaces.billingLotSourceFree",
+};
+
+const ENTRY_KIND_KEYS: Record<string, DictionaryKey> = {
+  grant: "admin.workspaces.billingKindGrant",
+  usage: "admin.workspaces.billingKindUsage",
+  expire: "admin.workspaces.billingKindExpire",
+  clawback: "admin.workspaces.billingKindClawback",
+  adjustment: "admin.workspaces.billingKindAdjustment",
+};
+
+function lotSourceLabel(locale: Locale, source: string): string {
+  const key = LOT_SOURCE_KEYS[source];
+  return key === undefined ? source : t(locale, key);
+}
+
+function entryKindLabel(locale: Locale, kind: string): string {
+  const key = ENTRY_KIND_KEYS[kind];
+  return key === undefined ? kind : t(locale, key);
+}
+
+function lotStatus(locale: Locale, lot: { remainingMicros: number; expiresAt: string | null }): { label: string; tone: StatusTone } {
+  if (lot.expiresAt !== null && Date.parse(lot.expiresAt) <= Date.now()) {
+    return { label: t(locale, "admin.workspaces.billingLotStatusExpired"), tone: "warn" };
+  }
+  if (lot.remainingMicros <= 0) {
+    return { label: t(locale, "admin.workspaces.billingLotStatusDepleted"), tone: "neutral" };
+  }
+  return { label: t(locale, "admin.workspaces.billingLotStatusActive"), tone: "success" };
+}
+
+function subscriptionTone(status: string): StatusTone {
+  if (status === "active") return "success";
+  if (status === "past_due") return "warn";
+  if (status === "canceled" || status === "cancelled") return "danger";
+  return "neutral";
+}
+
+function formatUtcTimestamp(iso: string): string {
+  return iso.length >= 16 ? `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC` : iso;
+}
+
+async function copyText(value: string): Promise<void> {
+  try {
+    await navigator.clipboard?.writeText(value);
+  } catch {
+    // Clipboard permission may be denied; the full value stays visible in title and selectable text.
+  }
+}
+
+function CopyableId({
+  value,
+  label,
+  prefix,
+  full = false,
+}: {
+  value: string;
+  label: string;
+  prefix?: string;
+  full?: boolean;
+}) {
+  const display = full || value.length <= 14 ? value : `${value.slice(0, 12)}…`;
+  return (
+    <span className="inline-flex max-w-full items-center gap-1 text-xs text-muted-foreground">
+      {prefix === undefined ? null : <span>{prefix}</span>}
+      <code className="font-mono break-all" title={value}>
+        {display}
+      </code>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        aria-label={label}
+        onClick={() => void copyText(value)}
+      >
+        <Copy />
+      </Button>
+    </span>
+  );
+}
+
+export function WorkspaceBillingSheet({
+  locale,
+  workspace,
+  onClose,
+  onGranted,
+}: {
+  locale: Locale;
+  workspace: { id: string; name: string; slug: string };
+  onClose: () => void;
+  onGranted?: () => void;
+}) {
+  const [tab, setTab] = useState<"lots" | "ledger">("lots");
+  const [lotsPage, setLotsPage] = useState(1);
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [view, setView] = useState<WorkspaceBillingView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [grantOpen, setGrantOpen] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    setLoading(true);
+    readWorkspaceBilling(workspace.id, {
+      lotsPage,
+      ledgerPage,
+      limit: PAGE_SIZE,
+    }).then(
+      (data) => {
+        if (!live) return;
+        setView(data);
+        setError(null);
+        setLoading(false);
+      },
+      (cause: unknown) => {
+        if (!live) return;
+        setError(errorDetail(cause));
+        setLoading(false);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [workspace.id, lotsPage, ledgerPage, reloadTick]);
+
+  const retry = (): void => setReloadTick((previous) => previous + 1);
+  const none = t(locale, "admin.workspaces.billingNoValue");
+
+  const lotColumns: DataTableColumn<WorkspaceBillingView["lots"][number]>[] = [
+    {
+      header: t(locale, "admin.workspaces.billingSourceColumn"),
+      cell: (lot) => <strong className="text-sm font-medium">{lotSourceLabel(locale, lot.source)}</strong>,
+    },
+    {
+      header: t(locale, "admin.workspaces.billingStatusColumn"),
+      cell: (lot) => {
+        const status = lotStatus(locale, lot);
+        return <StatusBadge tone={status.tone}>{status.label}</StatusBadge>;
+      },
+    },
+    {
+      header: t(locale, "admin.workspaces.billingRemainingGrantedColumn"),
+      align: "right",
+      cell: (lot) => (
+        <span className="whitespace-nowrap text-sm tabular-nums">
+          <strong>{formatCreditMicros(lot.remainingMicros)}</strong>{" "}
+          <span className="text-muted-foreground">/ {formatCreditMicros(lot.grantedMicros)}</span>
+        </span>
+      ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingExpiresAtColumn"),
+      cell: (lot) =>
+        lot.expiresAt === null ? (
+          <span className="text-muted-foreground">{none}</span>
+        ) : (
+          <time
+            dateTime={lot.expiresAt}
+            title={lot.expiresAt}
+            className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+          >
+            {formatUtcTimestamp(lot.expiresAt)}
+          </time>
+        ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingCreatedAtColumn"),
+      cell: (lot) => (
+        <time
+          dateTime={lot.createdAt}
+          title={lot.createdAt}
+          className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+        >
+          {formatUtcTimestamp(lot.createdAt)}
+        </time>
+      ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingLotIdColumn"),
+      cell: (lot) => (
+        <CopyableId value={lot.id} label={t(locale, "admin.workspaces.billingCopyLotId")} />
+      ),
+    },
+  ];
+
+  const ledgerColumns: DataTableColumn<WorkspaceBillingView["ledger"][number]>[] = [
+    {
+      header: t(locale, "admin.workspaces.billingKindColumn"),
+      cell: (row) => <strong className="text-sm font-medium">{entryKindLabel(locale, row.kind)}</strong>,
+    },
+    {
+      header: t(locale, "admin.workspaces.billingAmountColumn"),
+      align: "right",
+      cell: (row) => (
+        <span
+          className={`whitespace-nowrap text-sm font-medium tabular-nums ${row.amountMicros < 0 ? "" : "text-(--tone-success-fg)"}`}
+        >
+          {formatSignedCreditMicros(row.amountMicros)}
+        </span>
+      ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingLotColumn"),
+      cell: (row) =>
+        row.lotSource === null && row.lotId === null ? (
+          <span className="text-muted-foreground">{none}</span>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {row.lotSource === null ? null : (
+              <span>{lotSourceLabel(locale, row.lotSource)}</span>
+            )}
+            {row.lotId === null ? null : (
+              <code className="font-mono text-muted-foreground" title={row.lotId}>
+                {row.lotId.length <= 14 ? row.lotId : `${row.lotId.slice(0, 10)}…`}
+              </code>
+            )}
+          </div>
+        ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingCreatedAtColumn"),
+      cell: (row) => (
+        <time
+          dateTime={row.createdAt}
+          title={row.createdAt}
+          className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+        >
+          {formatUtcTimestamp(row.createdAt)}
+        </time>
+      ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingEntryIdColumn"),
+      cell: (row) => (
+        <CopyableId value={row.id} label={t(locale, "admin.workspaces.billingCopyEntryId")} />
+      ),
+    },
+  ];
+
+  return (
+    <Sheet open onOpenChange={(open) => (open ? undefined : onClose())}>
+      <SheetContent
+        side="right"
+        showCloseButton={false}
+        aria-modal="true"
+        className="w-full max-w-full gap-0 sm:max-w-4xl"
+      >
+        <SheetHeader className="flex-row flex-wrap items-start justify-between gap-4 border-b border-(--border-default) p-4 sm:flex-nowrap sm:p-6">
+          <div className="flex min-w-0 flex-col gap-2">
+            <SheetTitle>
+              {t(locale, "admin.workspaces.billingDialogTitle", { name: workspace.name })}
+            </SheetTitle>
+            <SheetDescription>
+              {t(locale, "admin.workspaces.billingDialogDescription")}
+            </SheetDescription>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="rounded-sm border border-(--border-default) px-2 py-0.5 font-mono text-xs">
+                slug: {workspace.slug}
+              </code>
+              <CopyableId
+                value={workspace.id}
+                label={t(locale, "admin.workspaces.billingCopyId")}
+                prefix="id: "
+                full
+              />
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button type="button" size="sm" onClick={() => setGrantOpen(true)}>
+              {t(locale, "admin.workspaces.grantAction")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label={t(locale, "admin.workspaces.billingClose")}
+              onClick={onClose}
+            >
+              <X />
+            </Button>
+          </div>
+        </SheetHeader>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          {view === null ? (
+            <div className="flex flex-col items-start gap-3">
+              {error === null ? (
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.workspaces.billingLoading")}
+                </p>
+              ) : (
+                <>
+                  <PageNotice
+                    kind="error"
+                    message={`${t(locale, "admin.workspaces.billingLoadFailed")} ${error}`}
+                  />
+                  <Button type="button" variant="outline" size="sm" onClick={retry}>
+                    {t(locale, "admin.workspaces.billingRetry")}
+                  </Button>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-4">
+              <section
+                data-slot="billing-summary"
+                aria-label={t(locale, "admin.workspaces.billingSummaryRegion")}
+                className="grid grid-cols-1 gap-px overflow-hidden rounded-md border border-(--border-default) bg-(--border-default) sm:grid-cols-2 lg:grid-cols-5"
+              >
+                <div className="flex min-w-0 flex-col gap-1 bg-background p-3">
+                  <span className="text-xs text-muted-foreground">
+                    {t(locale, "admin.workspaces.billingPlanLabel")}
+                  </span>
+                  <span className="text-sm font-semibold">{`${view.plan.name} (${view.plan.id})`}</span>
+                </div>
+                <div className="flex min-w-0 flex-col gap-1 bg-background p-3">
+                  <span className="text-xs text-muted-foreground">
+                    {t(locale, "admin.workspaces.billingStatusLabel")}
+                  </span>
+                  <span>
+                    <StatusBadge tone={subscriptionTone(view.subscription.status)}>
+                      {view.subscription.status}
+                    </StatusBadge>
+                  </span>
+                </div>
+                <div className="flex min-w-0 flex-col gap-1 bg-background p-3">
+                  <span className="text-xs text-muted-foreground">
+                    {t(locale, "admin.workspaces.billingPaymentGraceLabel")}
+                  </span>
+                  <span className="flex flex-wrap items-center gap-2">
+                    <StatusBadge tone={view.subscription.paymentStatus === "current" ? "success" : "neutral"}>
+                      {view.subscription.paymentStatus}
+                    </StatusBadge>
+                    <span className="text-xs font-semibold text-muted-foreground tabular-nums">
+                      {view.subscription.graceUntil?.slice(0, 10) ?? none}
+                    </span>
+                  </span>
+                </div>
+                <div className="flex min-w-0 flex-col gap-1 bg-background p-3">
+                  <span className="text-xs text-muted-foreground">
+                    {t(locale, "admin.workspaces.billingPeriodLabel")}
+                  </span>
+                  <span className="text-sm font-semibold tabular-nums">
+                    {view.subscription.currentPeriodStart === null || view.subscription.currentPeriodEnd === null
+                      ? none
+                      : `${view.subscription.currentPeriodStart.slice(0, 10)} — ${view.subscription.currentPeriodEnd.slice(0, 10)}`}
+                  </span>
+                </div>
+                <div className="flex min-w-0 flex-col gap-1 bg-background p-3">
+                  <span className="text-xs text-muted-foreground">
+                    {t(locale, "admin.workspaces.billingProjectionLabel")}
+                  </span>
+                  <span className="text-sm font-semibold tabular-nums">
+                    {view.projection === null
+                      ? none
+                      : `${formatCreditMicros(view.projection.balanceMicros)} / ${formatCreditMicros(view.projection.reservedMicros)} / ${formatCreditMicros(view.projection.includedRemainingMicros)}`}
+                  </span>
+                </div>
+              </section>
+
+              <Tabs
+                value={tab}
+                onValueChange={(value) => setTab(value === "ledger" ? "ledger" : "lots")}
+                className="min-w-0 gap-4"
+              >
+                <TabsList
+                  variant="line"
+                  aria-label={t(locale, "admin.workspaces.billingTabsLabel")}
+                  className="max-w-full overflow-x-auto"
+                >
+                  <TabsTrigger value="lots">
+                    {`${t(locale, "admin.workspaces.billingLotsHeading")} (${view.totals.lots})`}
+                  </TabsTrigger>
+                  <TabsTrigger value="ledger">
+                    {`${t(locale, "admin.workspaces.billingLedgerHeading")} (${view.totals.ledger})`}
+                  </TabsTrigger>
+                </TabsList>
+                <TabsContent value="lots" className="min-w-0">
+                  <LongListPagination
+                    mode="paged"
+                    items={view.lots.length === 0 ? [] : [view.lots]}
+                    getItemKey={() => "billing-lots-table"}
+                    renderItem={(rows) => (
+                      <DataTable
+                        columns={lotColumns}
+                        rows={rows}
+                        rowKey={(lot) => lot.id}
+                        scrollable
+                      />
+                    )}
+                    loading={loading}
+                    error={error}
+                    onRetry={retry}
+                    emptyState={
+                      <p className="text-sm text-muted-foreground">
+                        {t(locale, "admin.workspaces.billingLotsEmpty")}
+                      </p>
+                    }
+                    ariaLabel={t(locale, "admin.workspaces.billingLotPagerLabel")}
+                    loadedCount={view.lots.length}
+                    page={lotsPage}
+                    pageSize={view.pagination.lots.limit || PAGE_SIZE}
+                    total={view.totals.lots}
+                    onPageChange={setLotsPage}
+                  />
+                </TabsContent>
+                <TabsContent value="ledger" className="min-w-0">
+                  <LongListPagination
+                    mode="paged"
+                    items={view.ledger.length === 0 ? [] : [view.ledger]}
+                    getItemKey={() => "billing-ledger-table"}
+                    renderItem={(rows) => (
+                      <DataTable
+                        columns={ledgerColumns}
+                        rows={rows}
+                        rowKey={(row) => row.id}
+                        scrollable
+                      />
+                    )}
+                    loading={loading}
+                    error={error}
+                    onRetry={retry}
+                    emptyState={
+                      <p className="text-sm text-muted-foreground">
+                        {t(locale, "admin.workspaces.billingLedgerEmpty")}
+                      </p>
+                    }
+                    ariaLabel={t(locale, "admin.workspaces.billingLedgerPagerLabel")}
+                    loadedCount={view.ledger.length}
+                    page={ledgerPage}
+                    pageSize={view.pagination.ledger.limit || PAGE_SIZE}
+                    total={view.totals.ledger}
+                    onPageChange={setLedgerPage}
+                  />
+                </TabsContent>
+              </Tabs>
+            </div>
+          )}
+        </div>
+      </SheetContent>
+      {grantOpen ? (
+        <WorkspaceCreditGrantDialog
+          locale={locale}
+          workspace={{ id: workspace.id, name: workspace.name, slug: workspace.slug }}
+          onClose={() => setGrantOpen(false)}
+          onGranted={() => {
+            setReloadTick((previous) => previous + 1);
+            onGranted?.();
+          }}
+        />
+      ) : null}
+    </Sheet>
+  );
+}
