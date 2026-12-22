@@ -151,6 +151,47 @@ async function mountPage(
   };
 }
 
+async function mountCanonicalSpy(
+  search: string,
+  options: { boot?: Partial<SpaBoot>; calls?: string[]; hash?: string } = {},
+) {
+  const { win, cleanup } = installDom(`http://localhost${PATH}${search}${options.hash ?? ""}`);
+  const realFetch = stubPageFetch(options.calls);
+  let replaced = 0;
+  let pushed = 0;
+  let popstates = 0;
+  const realReplace = win.history.replaceState.bind(win.history);
+  const realPush = win.history.pushState.bind(win.history);
+  win.history.replaceState = (...args: Parameters<typeof realReplace>) => {
+    replaced += 1;
+    realReplace(...args);
+  };
+  win.history.pushState = (...args: Parameters<typeof realPush>) => {
+    pushed += 1;
+    realPush(...args);
+  };
+  win.addEventListener("popstate", () => {
+    popstates += 1;
+  });
+  const activeBoot: SpaBoot = { ...boot, ...options.boot };
+  (win as unknown as { __BOOT__: SpaBoot }).__BOOT__ = activeBoot;
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot: activeBoot })));
+  await flush();
+  return {
+    win,
+    container: container as unknown as DomElement,
+    counts: () => ({ replaced, pushed, popstates }),
+    async close() {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    },
+  };
+}
+
 const tabLabels = (locale: SpaBoot["locale"]) => ({
   planUsage: t(locale, "workspace.tabPlanUsage"),
   reviewUsage: t(locale, "workspace.usageHeading"),
@@ -247,13 +288,193 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("default and invalid tabs open plan-usage without rewriting the URL on mount", async () => {
-    for (const search of ["", "?tab=invalid", "?tab=quota"]) {
-      const page = await mountPage("en", { search });
+  test("missing tab stays missing while invalid tab values canonicalize on mount", async () => {
+    for (const search of ["", "?tab=plan-usage"]) {
+      const page = await mountCanonicalSpy(search, { hash: "#top" });
+      try {
+        expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
+        expect(page.win.location.search).toBe(search);
+        expect(page.win.location.hash).toBe("#top");
+        expect(page.counts()).toEqual({ replaced: 0, pushed: 0, popstates: 0 });
+      } finally {
+        await page.close();
+      }
+    }
+    for (const search of ["?tab=invalid", "?tab=quota", "?tab="]) {
+      const page = await mountCanonicalSpy(search, { hash: "#top" });
+      try {
+        expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
+        expect(page.container.querySelector('[data-slot="plan-usage"]')).not.toBeNull();
+        expect(page.win.location.pathname).toBe(PATH);
+        expect(page.win.location.search).toBe("?tab=plan-usage");
+        expect(page.win.location.hash).toBe("#top");
+        expect(page.counts()).toEqual({ replaced: 1, pushed: 0, popstates: 0 });
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("popstate canonicalizes unavailable tabs preserving unrelated params and keeps missing tab missing", async () => {
+    const calls: string[] = [];
+    const page = await mountCanonicalSpy("", {
+      boot: { memberships: [membership({ plan: "Unlimited", planId: "unlimited" })] },
+      calls,
+      hash: "#top",
+    });
+    try {
+      await act(async () => {
+        page.win.history.pushState(null, "", `${PATH}?foo=keep&tab=billing#top`);
+        page.win.dispatchEvent(new page.win.PopStateEvent("popstate"));
+      });
+      await flush();
+      expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
+      expect(page.win.location.pathname).toBe(PATH);
+      expect(page.win.location.search).toBe("?foo=keep&tab=plan-usage");
+      expect(page.win.location.hash).toBe("#top");
+      expect(page.counts()).toEqual({ replaced: 1, pushed: 1, popstates: 1 });
+
+      await act(async () => {
+        page.win.history.pushState(null, "", `${PATH}?foo=keep#top`);
+        page.win.dispatchEvent(new page.win.PopStateEvent("popstate"));
+      });
+      await flush();
+      expect(page.win.location.search).toBe("?foo=keep");
+      expect(page.win.location.hash).toBe("#top");
+      expect(page.counts()).toEqual({ replaced: 1, pushed: 2, popstates: 2 });
+      expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("valid billing/configuration deep links do not rewrite URL or fire history events", async () => {
+    for (const search of ["?tab=billing&foo=keep", "?foo=keep&tab=configuration", "?tab=plan-usage"]) {
+      const page = await mountCanonicalSpy(search, { hash: "#billing" });
+      try {
+        expect(page.win.location.search).toBe(search);
+        expect(page.win.location.hash).toBe("#billing");
+        expect(page.counts()).toEqual({ replaced: 0, pushed: 0, popstates: 0 });
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("memo-003: unavailable tab URLs canonicalize while keeping Billing unmounted and unfetched", async () => {
+    const cases: Array<{
+      search: string;
+      expectedSearch: string;
+      boot: Partial<SpaBoot>;
+      expectZeroBillingRequests: boolean;
+    }> = [
+      {
+        search: "?tab=billing",
+        expectedSearch: "?tab=plan-usage",
+        boot: { memberships: [membership({ plan: "Unlimited", planId: "unlimited" })] },
+        expectZeroBillingRequests: true,
+      },
+      {
+        search: "?tab=billing",
+        expectedSearch: "?tab=plan-usage",
+        boot: {
+          deploymentMode: "self-hosted",
+          memberships: [membership({ plan: "Pro", planId: "pro" })],
+        },
+        expectZeroBillingRequests: true,
+      },
+      {
+        search: "?tab=billing",
+        expectedSearch: "?tab=plan-usage",
+        boot: { memberships: [] },
+        expectZeroBillingRequests: true,
+      },
+      {
+        search: "?tab=config",
+        expectedSearch: "?tab=plan-usage",
+        boot: { memberships: [membership({ plan: "Free", planId: "free" })] },
+        expectZeroBillingRequests: false,
+      },
+    ];
+
+    for (const item of cases) {
+      const calls: string[] = [];
+      const page = await mountCanonicalSpy(item.search, {
+        boot: item.boot,
+        calls,
+        hash: "#plans",
+      });
+      try {
+        expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
+        expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
+        expect(page.container.querySelector('[data-slot="plan-usage"]')).not.toBeNull();
+        expect(page.win.location.pathname).toBe(PATH);
+        expect(page.win.location.search).toBe(item.expectedSearch);
+        expect(page.win.location.hash).toBe("#plans");
+        expect(page.counts()).toEqual({ replaced: 1, pushed: 0, popstates: 0 });
+        if (item.expectZeroBillingRequests) {
+          expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
+        }
+        expect(calls.filter((url) => url.includes("/api/billing/ledger"))).toEqual([]);
+        await flush();
+        expect(page.counts()).toEqual({ replaced: 1, pushed: 0, popstates: 0 });
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("Free ?tab=billing switched to Unlimited selects plan-usage and canonicalizes ?tab=", async () => {
+    const calls: string[] = [];
+    const memberships = [
+      membership({ plan: "Free", planId: "free" }),
+      membership({
+        id: "ws_unlimited",
+        slug: "unlimited",
+        name: "Unlimited",
+        plan: "Unlimited",
+        planId: "unlimited",
+      }),
+    ];
+    const page = await mountCanonicalSpy("?tab=billing", {
+      boot: { memberships },
+      calls,
+      hash: "#billing",
+    });
+    try {
+      expect(pageTabs(page.container)[1]!.getAttribute("data-state")).toBe("active");
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).not.toBeNull();
+      const billingCallsBefore = calls.filter((url) => url.includes("/api/billing")).length;
+      expect(billingCallsBefore).toBeGreaterThan(0);
+
+      await act(async () => {
+        page.win.history.pushState(
+          null,
+          "",
+          "/dashboard/ws_unlimited/settings?tab=billing#billing",
+        );
+        page.win.dispatchEvent(new page.win.PopStateEvent("popstate"));
+      });
+      await flush();
+
       const tabs = pageTabs(page.container);
+      expect(tabs).toHaveLength(2);
       expect(tabs[0]!.getAttribute("data-state")).toBe("active");
-      expect(page.container.querySelector('[data-slot="plan-usage"]')).not.toBeNull();
-      expect(page.win.location.search).toBe(search);
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
+      expect(page.win.location.pathname).toBe("/dashboard/ws_unlimited/settings");
+      expect(page.win.location.search).toBe("?tab=plan-usage");
+      expect(page.win.location.hash).toBe("#billing");
+      expect(page.counts()).toEqual({ replaced: 1, pushed: 1, popstates: 1 });
+      expect(calls.filter((url) => url.includes("/api/billing"))).toHaveLength(billingCallsBefore);
+
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.PopStateEvent("popstate"));
+      });
+      await flush();
+      expect(page.win.location.search).toBe("?tab=plan-usage");
+      expect(page.counts()).toEqual({ replaced: 1, pushed: 1, popstates: 2 });
+    } finally {
       await page.close();
     }
   });
@@ -412,6 +633,7 @@ describe("workspace settings tabs", () => {
           t("en", "workspace.tabConfiguration"),
         ]);
         expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
+        expect(page.win.location.search).toBe("?tab=plan-usage");
         expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
       } finally {
         await page.close();

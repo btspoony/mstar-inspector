@@ -28,6 +28,17 @@ export function parseWorkspaceSettingsTab(
     : "plan-usage";
 }
 
+function canonicalizeTabSearch(activeTab: WorkspaceSettingsTab): void {
+  const params = new URLSearchParams(window.location.search);
+  if (!params.has("tab") || params.get("tab") === activeTab) return;
+  params.set("tab", activeTab);
+  window.history.replaceState(
+    window.history.state,
+    "",
+    `${window.location.pathname}?${params.toString()}${window.location.hash}`,
+  );
+}
+
 export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   const live = { ...boot, memberships: useLiveMemberships(boot) };
   const ref = workspaceRefOf(usePathname());
@@ -49,11 +60,17 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
 
   useEffect(() => {
     const onPopState = () => {
-      setTab(parseWorkspaceSettingsTab(window.location.search, allowedRef.current));
+      const nextTab = parseWorkspaceSettingsTab(window.location.search, allowedRef.current);
+      canonicalizeTabSearch(nextTab);
+      setTab(nextTab);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
+
+  useEffect(() => {
+    canonicalizeTabSearch(activeTab);
+  });
 
   function selectTab(next: string): void {
     if (!allowedTabs.includes(next as WorkspaceSettingsTab)) return;
