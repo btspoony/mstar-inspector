@@ -76,7 +76,7 @@ function branchKinds(): string[] {
 describe("every kind has exactly one branch", () => {
   test("the switch names the kind union and nothing else", () => {
     const declared = declaredKinds();
-    expect(declared).toEqual(["app-count", "free-workspace-slot", "member-slot", "review-quota", "shared-bot"]);
+    expect(declared).toEqual(["app-count", "free-workspace-slot", "member-slot", "shared-bot"]);
     expect(branchKinds()).toEqual(declared);
   });
 

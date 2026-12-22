@@ -1,6 +1,4 @@
 import type { DeploymentMode } from "../worker/env";
-import type { D1Like } from "../store/types";
-import { quotaSpent, resolveWorkspaceMonthlyQuota } from "../store/quota-store";
 import { getProAppLimit } from "./runtime-config-store";
 import type { WorkspaceStoreD1 } from "./workspace-store";
 import { isPaidRowEntitledAt } from "../contracts/billing";
@@ -281,8 +279,7 @@ export type EntitlementKind =
   | "member-slot"
   | "free-workspace-slot"
   | "shared-bot"
-  | "app-count"
-  | "review-quota";
+  | "app-count";
 
 type Base = { db: WorkspaceStoreD1; mode: DeploymentMode; workspaceId: string };
 
@@ -294,9 +291,9 @@ type FreeSlotCtx = Omit<Base, "workspaceId"> & {
 
 /**
  * One question and the counters it is judged against. Counters are caller
- * inputs because they are read inside the caller's own statements (a seats count
- * in the same batch as the guarded insert, a month sum the enqueue already
- * needs); the plan, and `review-quota`'s ceiling, are this module's reads.
+ * inputs because they are read inside the caller's own statements (a seats
+ * count in the same batch as the guarded insert); the plan is this module's
+ * read.
  *
  * `app-count`'s counter is a thunk: the branch only reads it when the plan HAS a
  * cap, so an uncapped plan — and `self-hosted`, which answers the unlimited
@@ -315,22 +312,14 @@ export type EntitlementCtx =
   | (Base & { kind: "member-slot"; seats: number | null })
   | FreeSlotCtx
   | (Base & { kind: "shared-bot"; botScope: "shared" | "own" })
-  | (Base & { kind: "app-count"; liveAppCount: () => Promise<number> })
-  | (Base & {
-      kind: "review-quota";
-      db: WorkspaceStoreD1 & D1Like;
-      now: Date;
-      usedRp: number;
-      costRp: number;
-    });
+  | (Base & { kind: "app-count"; liveAppCount: () => Promise<number> });
 
 /** Why a kind refused, carrying the numbers its own copy and log line need. */
 export type EntitlementRefusal =
   | { kind: "member-slot"; limit: number; seats: number }
   | { kind: "free-workspace-slot" }
   | { kind: "shared-bot"; planId: string }
-  | { kind: "app-count"; limit: number; count: number }
-  | { kind: "review-quota"; limit: number; used: number; cost: number };
+  | { kind: "app-count"; limit: number; count: number };
 
 /**
  * The verdict. `plan` rides BOTH branches, so an allowed caller that must bind a
@@ -427,18 +416,6 @@ export async function checkEntitlement(
       return count < limits.appsPerWorkspace
         ? { ok: true, plan: limits }
         : { ok: false, plan: limits, refusal: { kind: "app-count", limit: limits.appsPerWorkspace, count } };
-    }
-    case "review-quota": {
-      const limits = await plan(ctx.workspaceId);
-      const { monthlyRp } = await resolveWorkspaceMonthlyQuota(ctx.db, ctx.workspaceId, limits.id, ctx.now);
-      if (monthlyRp !== null && quotaSpent(ctx.usedRp, monthlyRp, ctx.costRp)) {
-        return {
-          ok: false,
-          plan: limits,
-          refusal: { kind: "review-quota", limit: monthlyRp, used: ctx.usedRp, cost: ctx.costRp },
-        };
-      }
-      return { ok: true, plan: limits };
     }
   }
 }

@@ -619,7 +619,7 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 
 ## Where it lives
 
-- `src/dashboard/entitlement.ts`: `checkEntitlement` (the one decision: `member-slot`, `free-workspace-slot`, `shared-bot`, `app-count`, `review-quota`), `resolveWorkspacePlan`, `resolveWorkspacePlans`, `sharedBotAvailability`.
+- `src/dashboard/entitlement.ts`: `checkEntitlement` (the one decision: `member-slot`, `free-workspace-slot`, `shared-bot`, `app-count`), `resolveWorkspacePlan`, `resolveWorkspacePlans`, `sharedBotAvailability`.
 - `src/dashboard/review-usage-store.ts`: `readReviewUsage` (the counts the Plan & Usage view and the console's usage page read) and `readReviewUsageBreakdown` (the UTC window's actual consumed Credits by target bot scope).
 - `src/dashboard/runtime-config-store.ts`: `getProAppLimit` / `setProAppLimit` (the `platform.pro_app_limit` setting behind the Pro App cap, audited as `runtime.pro_app_limit.set`), and the Runtime console's form over them (`src/spa/admin/RuntimePage.tsx`).
 - `src/worker/index.ts` + `src/worker/handlers.ts`: the enqueue refusal (`deliveryOutcomeFromWebhook`, `handleReviewJob`, `DeliveryRefusal`).
