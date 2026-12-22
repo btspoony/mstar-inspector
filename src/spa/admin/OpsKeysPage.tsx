@@ -228,6 +228,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
               </CardContent>
             </SectionCard>
             <DataTable
+              scrollable
               columns={columns}
               rows={keys}
               rowKey={(row) => row.id}
