@@ -439,6 +439,22 @@ export function WorkspaceBillingSheet({
             <PageNotice kind="success" message={grantNotice} />
           </div>
         )}
+        {view === null || error === null ? null : (
+          <div
+            data-slot="billing-refresh-error"
+            className="flex shrink-0 flex-col items-start gap-2 px-4 pt-4 sm:px-6"
+          >
+            <PageNotice
+              kind="error"
+              message={`${t(locale, "admin.workspaces.billingLoadFailed")} ${error.message}`}
+            />
+            <Button type="button" variant="outline" size="sm" disabled={loading} onClick={retry}>
+              {loading
+                ? t(locale, "admin.workspaces.billingLoading")
+                : t(locale, "admin.workspaces.billingRetry")}
+            </Button>
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
           {view === null ? (
             <div className="flex flex-col items-start gap-3">

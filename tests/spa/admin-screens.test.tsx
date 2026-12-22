@@ -3199,6 +3199,31 @@ describe("Workspace billing Sheet (Variant B)", () => {
       sheetContent(surface)?.querySelector(
         '[role="tabpanel"]:not([hidden]) [data-slot="long-list-error"]',
       ) ?? null;
+    const refreshBanner = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]') ?? null;
+    const bannerAlert = () => {
+      const scrollBody = sheetContent(surface)?.querySelector(".overflow-y-auto") ?? null;
+      return (
+        [...(sheetContent(surface)?.querySelectorAll('[role="alert"]') ?? [])].find(
+          (node) => scrollBody !== null && !scrollBody.contains(node),
+        ) ?? null
+      );
+    };
+    const expectBannerOutsideScrollAtTop = () => {
+      const scrollBody = sheetContent(surface)?.querySelector(".overflow-y-auto") ?? null;
+      const alertNode = bannerAlert();
+      expect(scrollBody).not.toBeNull();
+      expect(alertNode).not.toBeNull();
+      expect(scrollBody!.contains(alertNode!)).toBe(false);
+      expect(refreshBanner()?.contains(alertNode!)).toBe(true);
+      // DOM-only test surface has no layout viewport; Element.scrollTop tracks the scroll container offset.
+      const scrollElement = scrollBody as unknown as HTMLElement;
+      expect(scrollElement.scrollTop).toBe(0);
+      expect(alertNode?.textContent).toContain("Could not load this workspace's billing state.");
+      expect(alertNode?.textContent).toContain("HTTP 500");
+      expect(alertNode?.textContent).toContain("billing temporarily unavailable");
+      expect(refreshBanner()?.querySelector('button:not([disabled])')?.textContent).toBe("Retry");
+    };
     try {
       await surface.click(billingRowButton(surface, "Acme", "Billing"));
       expect(billingReads).toBe(1);
@@ -3224,26 +3249,33 @@ describe("Workspace billing Sheet (Variant B)", () => {
       });
       await act(async () => {});
       expect(billingReads).toBe(2);
+      expectBannerOutsideScrollAtTop();
       expect(activeError()?.textContent).toContain("HTTP 500");
       expect(activeError()?.textContent).toContain("billing temporarily unavailable");
       expect(sheetContent(surface)?.querySelector('code[title="lot_000_long_abcdefgh"]')).not.toBeNull();
 
+      await selectSheetTab(surface, "Billing event inbox");
+      expectBannerOutsideScrollAtTop();
+
       await selectSheetTab(surface, "Credit ledger");
+      expectBannerOutsideScrollAtTop();
       expect(activeError()?.textContent).toContain("HTTP 500");
       expect(activeError()?.textContent).toContain("billing temporarily unavailable");
       expect(sheetContent(surface)?.querySelector('code[title="entry_000_zyxwvutsrqp"]')).not.toBeNull();
-      expect(
-        [...(activeError()?.querySelectorAll("button") ?? [])].some((node) => node.textContent === "Retry"),
-      ).toBe(true);
 
+      const bannerRetry = [...(refreshBanner()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Retry",
+      );
       const beforeRetry = surface.sent.length;
       failRefresh = false;
-      await surface.click(activeError()?.querySelector("button") ?? null);
+      await surface.click(bannerRetry ?? null);
       const retryBilling = surface.sent
         .slice(beforeRetry)
         .filter((request) => request.url.includes("/api/workspaces/ws_1/billing"));
       expect(retryBilling).toHaveLength(1);
       expect(new URL(retryBilling[0]!.url, "http://localhost").search).toBe(initialSearch);
+      expect(refreshBanner()).toBeNull();
+      expect(bannerAlert()).toBeNull();
       expect(activeError()).toBeNull();
       expect(sheetContent(surface)?.querySelector('code[title="entry_000_zyxwvutsrqp"]')).not.toBeNull();
     } finally {
