@@ -455,6 +455,120 @@ subscription allowance; a paid plan then refuses commercial review
 authorization until a canonical `subscription.started` or `subscription.renewed`
 event pins a period. The route keeps its existing response and validation.
 
+`GET /_internal_admin/api/workspaces/:id/billing` is the operator billing
+troubleshooting read (`readWorkspaceBilling` in `src/admin/index.ts`,
+`readWorkspaceBillingTroubleshooting` in `src/admin/workspace-billing.ts`).
+`operatorLogin` runs first: a missing session or non-operator receives `404`
+before query validation or billing reads. An unknown or soft-deleted workspace
+also returns `404` (`{ error: "workspace not found" }`), and an invalid query
+returns `400 { error }` before any billing list read. The handler is strictly
+read-only: it issues only `SELECT` statements and writes neither billing state
+nor `platform_audit_events` rows.
+
+Bounded query parameters on that GET:
+- `limit`: optional, default `50` (`WORKSPACE_BILLING_VIEW_LIMIT`), integer in
+  `1..100` (`WORKSPACE_BILLING_VIEW_LIMIT_MAX`). One shared `limit` bounds each
+  list page in the response.
+- `lotsPage`, `ledgerPage`, `inboxPage`: optional, default `1`, positive safe
+  integers. The computed offset `(page - 1) * limit` must also be a safe integer
+  for every section, or the route answers `400` naming the offending field.
+- `inboxOutcome`: optional; when present must be exactly `applied`,
+  `ignored_stale`, or `deferred` (an empty value is `400`). Omitted for `All` / `全部`.
+- `inboxQuery`: optional, trimmed by the route and the SPA fetcher, omitted when
+  empty; longer than `ADMIN_LIST_Q_MAX` (200 characters) answers `400` naming
+  `inboxQuery` before any billing list read. It filters inbox rows by case-insensitive substring across `type`,
+  `source`, `source_event_id`, and textual `sequence` (`CAST(sequence AS TEXT)`)
+  using `instr(lower(column), lower(?)) > 0`, never `LIKE`. It applies to the
+  inbox list and its total, never to `deferred`.
+
+The response keeps `workspace`, `plan`, `subscription`, `projection`, `lots`,
+`ledger`, `inbox`, and `deferred` and adds `pagination` and `totals`:
+- `pagination.lots`, `pagination.ledger`, `pagination.inbox` each carry
+  `{ page, limit, total, pageCount }` with `pageCount = Math.ceil(total / limit)`.
+- `totals` carries `{ lots, ledger, inbox, deferred }`. `totals.lots` and
+  `totals.ledger` are the unfiltered workspace section totals; `totals.inbox`
+  and `pagination.inbox.total` are the inbox count matching the current
+  `inboxOutcome` and `inboxQuery`.
+- Every paginated list query is bounded with `LIMIT ? OFFSET ?` and a deterministic order:
+  lots `sequence DESC`, ledger `created_at DESC, id DESC`, inbox `received_at DESC,
+  source, source_event_id`. `inbox` rows expose `source`, `sourceEventId`,
+  `sequence`, `type`, `occurredAt`, `effectiveAt`, `outcome`, and `receivedAt`.
+- `deferred` is pinned independently of `inboxPage`, `inboxOutcome`, and
+  `inboxQuery`, ordered `due_at ASC, source, source_event_id` and capped with `LIMIT`
+  only (no `OFFSET`) at `WORKSPACE_BILLING_VIEW_LIMIT` (50) rows, with `{ source,
+  sourceEventId, dueAt, appliedAt, supersededAt }` per row. `totals.deferred` always
+  counts every deferred row for the workspace even when the `deferred` array is
+  capped at 50.
+
+Workspaces table, standalone Credit grant, and wide billing Sheet UX:
+- On `WorkspacesPage`, line 1 shows the workspace name plus one mono slug
+  (`slug === id` deduplicates it; raw `id` is shown only in the tooltip when
+  `slug !== id`) and line 2 shows only `编辑 slug` / `Edit slug`, `账单` / `Billing`,
+  and `额度赠予` / `Grant Credits`.
+- `额度赠予` opens the standalone `WorkspaceCreditGrantDialog` (`sm:max-w-lg`)
+  showing name, slug, and raw id. It issues zero `GET .../billing` requests on
+  open, parses up to six decimal Credit places, requires a non-empty reason, and
+  preserves the draft and `intentKey` across failures so retrying unchanged
+  facts reuses the idempotency key. Success closes the dialog, surfaces a saved
+  notice, and refreshes the workspace list; the only write is the audited
+  `POST /_internal_admin/api/workspaces/:id/credit-grants` above.
+- `账单` opens `WorkspaceBillingSheet` (`src/spa/admin/WorkspaceBillingSheet.tsx`)
+  as a wide right-side `Sheet` (`side="right"`, `w-full sm:max-w-4xl`, `aria-modal="true"`)
+  without resetting the table's search text, page, deferred query, or scroll
+  position on open or on close-button/Escape dismissal. The header shows the
+  workspace name, mono `slug`, copyable full `id` (`title` tooltip), a quick
+  `额度赠予` button that opens the same standalone grant dialog over the Sheet
+  with zero extra history reads (a completed grant re-reads the Sheet's current
+  pages), and a close button. A five-cell summary strip shows plan, subscription
+  status, payment/grace, current period, and projection balance/reserved/included
+  remaining.
+- Three `Tabs` (`lots`, `ledger`, `inbox`) label their triggers with live
+  `view.totals` counts; inactive `TabsContent` panels stay natively `hidden`
+  (never `forceMount`). Each tab owns independent `lotsPage` / `ledgerPage` /
+  `inboxPage` state with `limit = 10` and `LongListPagination mode="paged"`, and
+  renders a scrollable `DataTable` with mono truncated ids (`title` full value
+  plus copy button) and UTC `<time>` timestamps. The inbox tab (`计费事件收件箱` /
+  `Billing event inbox`) has five columns — event type, outcome `StatusBadge`,
+  `source · #sequence`, single-line truncated mono `sourceEventId` with full
+  `title` and localized copy button, and received UTC — plus a `role="group"`
+  outcome filter (`全部` / `All`, `applied`, `ignored_stale`, `deferred`) and a
+  `type="search"` input. Changing the outcome filter or the search text resets
+  `inboxPage` to `1` and passes `inboxOutcome` (when not All) and trimmed
+  `inboxQuery` (when non-empty) through `readWorkspaceBilling`.
+- Inside the inbox tab, when `view.deferred` is non-empty a pinned deferred
+  panel renders above the inbox table, independent of inbox page, outcome, and
+  search changes. When `deferred.length < totals.deferred`, the panel states
+  explicitly that it is showing only the first `{shown}` (50) of `{total}`
+  deferred events rather than implying the capped list is complete; no deferred
+  panel renders when `deferred` is empty.
+- After an initial successful load, a failed page or filter read never clears
+  `view`: previously loaded rows and the pinned deferred panel stay mounted.
+  The only post-load error and Retry surface is the persistent
+  `billing-refresh-error` banner (`PageNotice` plus Retry) rendered outside the
+  scroll body above the tabs; each `LongListPagination` receives `error={null}`
+  and renders no inline `long-list-error`. Every pager keeps naming the loaded
+  page from `view.pagination.*.page` and receives `loading={loading}` plus
+  `navigationDisabled` when its tab's active error is non-null, so prev/next
+  stay disabled while that tab's read is failed without forcing `aria-busy`,
+  Loading status, or list loading state (a same-facts failure disables all
+  three pagers because banner Retry is the single recovery action). Focus moves
+  once to the banner Retry button when the active tab's error transitions from
+  null to non-null unless the active element is an input, textarea, or select
+  or sits inside another `[role="dialog"]` outside the sheet. Moving focus
+  remembers the prior element and restores focus on recovery banner unmount if
+  that element is still connected and focus has not moved elsewhere; banner Retry
+  re-issues the identical
+  `{ lotsPage, ledgerPage, inboxPage, limit: 10, inboxOutcome, inboxQuery }`
+  request, clearing the banner and re-enabling valid navigation on success. A
+  tab-specific page or filter failure stays scoped to the tab whose facts differ
+  from the loaded view; a whole-response refresh failure whose request facts
+  equal the loaded request (for example a grant-triggered reload or retry of
+  identical facts) renders on every tab while `view` stays stale. Initial-load
+  failure renders `PageNotice` plus Retry inside the body instead; Retry
+  is disabled and shows the loading label while the retry is in flight. Stale
+  responses from superseded requests are ignored. The inbox search input routes
+  its value through `useDeferredValue` before the request effect.
+
 ### 3.9 Scheduling runtime settings
 
 Concurrency admission and multi-push scheduling are platform-owned runtime
@@ -794,7 +908,10 @@ string — the mode is a separate conjunct.
 - `wrangler.jsonc`: `/api/ops/*` in both `assets.run_worker_first` lists and the production route.
 - `src/store/billing-catalog.ts`: `planCatalogMaterializationForQuota`, `materializeCatalogForActiveQuota`, `listCoveringCatalogVersions`, `readBillingCatalogSync` and the `quotaTermsForCeiling` calculator behind §3.7 publication.
 - `src/spa/admin/QuotaVersionsPage.tsx`: the Credits-first quota version form and details (§3.7).
-- `src/admin/index.ts` billing branches: the `billingPastDueGraceHours` and `billingLowBalanceWarnPercent` runtime settings and the `POST /api/workspaces/:id/credit-grants` comp-grant writer.
+- `src/admin/index.ts` billing branches: the `billingPastDueGraceHours` and `billingLowBalanceWarnPercent` runtime settings, the `GET /api/workspaces/:id/billing` query parser/handler, and the `POST /api/workspaces/:id/credit-grants` comp-grant writer.
+- `src/admin/workspace-billing.ts`: `readWorkspaceBillingTroubleshooting`, `WORKSPACE_BILLING_VIEW_LIMIT` (50), and `WORKSPACE_BILLING_VIEW_LIMIT_MAX` (100) behind the §3.8 bounded troubleshooting read and pinned deferred cap.
+- `src/spa/admin/WorkspaceBillingSheet.tsx`: the wide right-side billing Sheet, lots/ledger/inbox tabs, pinned deferred panel, and quick-grant integration (§3.8).
+- `src/spa/admin/WorkspaceCreditGrantDialog.tsx`: the standalone `sm:max-w-lg` comp-grant dialog opened from the row or Sheet header without a billing-history fetch (§3.8).
 - `src/admin/index.ts` runtime branches: the `workspaceConcurrency` and `multiPush` GET/PATCH groups (§3.9).
 - `src/pipeline/concurrency-reader.ts` and `src/pipeline/multi-push-settings-reader.ts`: the admission readers over the platform scheduling keys.
 - `src/spa/admin/RuntimePage.tsx`: the Runtime console workspace-default concurrency and multi-push cards (§3.9) and the low-balance warning card (§3.8).

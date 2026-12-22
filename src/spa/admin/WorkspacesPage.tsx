@@ -16,6 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@design-system";
+import { Copy } from "lucide-react";
 import { t, type DictionaryKey } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -23,6 +24,7 @@ import { LongListPagination } from "../components/LongListPagination";
 import { PageHeader } from "../components/PageHeader";
 import { SectionCard, SectionCardTitle } from "../components/SectionCard";
 import { EmptyState } from "../components/state/EmptyState";
+import { formatSignedCreditMicros } from "../pages/data";
 import { PageNotice } from "../pages/PageNotice";
 import {
   AdminWriteError,
@@ -36,7 +38,8 @@ import {
 import { ConsolePath, Screen } from "./screen";
 import { TableSearch } from "./TableSearch";
 import { WorkspacePicker } from "./WorkspacePicker";
-import { WorkspaceBillingDialog } from "./WorkspaceBillingDialog";
+import { WorkspaceBillingSheet } from "./WorkspaceBillingSheet";
+import { WorkspaceCreditGrantDialog } from "./WorkspaceCreditGrantDialog";
 
 const PLAN_IDS = ["free", "pro", "unlimited"] as const;
 
@@ -63,6 +66,14 @@ function planOptions(row: WorkspaceRow, locale: Locale): readonly { id: string; 
 
 function seatHeadroom(row: WorkspaceRow): string {
   return row.includedMembers === null ? "—" : `${row.memberCount} / ${row.includedMembers}`;
+}
+
+async function copyWorkspaceId(value: string): Promise<void> {
+  try {
+    await navigator.clipboard?.writeText(value);
+  } catch {
+    // Clipboard permission may be denied; the full value stays in the row tooltip.
+  }
 }
 
 function workspacesEmptyState(locale: Locale, query: string) {
@@ -208,6 +219,7 @@ export const WorkspacesTable = memo(function WorkspacesTable({
   onPlanChange,
   onEditSlug,
   onOpenBilling,
+  onOpenGrant,
 }: {
   locale: Locale;
   rows: readonly WorkspaceRow[];
@@ -216,16 +228,34 @@ export const WorkspacesTable = memo(function WorkspacesTable({
   onPlanChange: (row: WorkspaceRow, planId: string) => void;
   onEditSlug: (row: WorkspaceRow) => void;
   onOpenBilling?: (row: WorkspaceRow) => void;
+  onOpenGrant: (row: WorkspaceRow) => void;
 }) {
   const columns: DataTableColumn<WorkspaceRow>[] = [
     {
       header: t(locale, "admin.workspaces.workspaceColumn"),
       cell: (row) => (
         <div className="flex flex-col gap-1">
-          <span className="text-sm font-medium">{row.name}</span>
-          <div className="flex flex-wrap items-center gap-2">
-            <code className="text-xs text-muted-foreground">{row.slug}</code>
-            <span className="text-xs text-muted-foreground">{row.id}</span>
+          <div data-slot="workspace-identity" className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium">{row.name}</span>
+            <span
+              data-slot="workspace-slug-tag"
+              className="inline-flex max-w-60 items-center gap-1 rounded-md border border-(--border-subtle) bg-(--surface-inset) py-0.5 pl-2 pr-1 font-mono text-xs text-muted-foreground"
+              title={`slug: ${row.slug}\nid: ${row.id}`}
+            >
+              <code className="truncate">{row.slug}</code>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="size-5 shrink-0"
+                aria-label={t(locale, "admin.workspaces.copyWorkspaceId", { id: row.id })}
+                onClick={() => void copyWorkspaceId(row.id)}
+              >
+                <Copy />
+              </Button>
+            </span>
+          </div>
+          <div data-slot="workspace-actions" className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="ghost"
@@ -237,17 +267,31 @@ export const WorkspacesTable = memo(function WorkspacesTable({
               {t(locale, "admin.workspaces.slugAction")}
             </Button>
             {onOpenBilling !== undefined ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                disabled={busy}
-                aria-label={t(locale, "admin.workspaces.billingAria", { name: row.name })}
-                onClick={() => onOpenBilling(row)}
-              >
-                {t(locale, "admin.workspaces.billingAction")}
-              </Button>
+              <>
+                <span aria-hidden="true" className="select-none text-xs text-muted-foreground">·</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={busy}
+                  aria-label={t(locale, "admin.workspaces.billingAria", { name: row.name })}
+                  onClick={() => onOpenBilling(row)}
+                >
+                  {t(locale, "admin.workspaces.billingAction")}
+                </Button>
+              </>
             ) : null}
+            <span aria-hidden="true" className="select-none text-xs text-muted-foreground">·</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={busy}
+              aria-label={t(locale, "admin.workspaces.grantAria", { name: row.name })}
+              onClick={() => onOpenGrant(row)}
+            >
+              {t(locale, "admin.workspaces.grantAction")}
+            </Button>
           </div>
         </div>
       ),
@@ -320,6 +364,8 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
   const [slugDraft, setSlugDraft] = useState("");
   const [slugRefusal, setSlugRefusal] = useState<string | null>(null);
   const [billingTarget, setBillingTarget] = useState<WorkspaceRow | null>(null);
+  const [grantTarget, setGrantTarget] = useState<WorkspaceRow | null>(null);
+  const [grantNotice, setGrantNotice] = useState<string | null>(null);
 
   const changePlan = useCallback(
     async (target: WorkspaceRow, planId: string): Promise<void> => {
@@ -362,6 +408,15 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
 
   const openBilling = useCallback((row: WorkspaceRow): void => {
     setBillingTarget(row);
+  }, []);
+
+  const closeBilling = useCallback((): void => {
+    setBillingTarget(null);
+  }, []);
+
+  const openGrant = useCallback((row: WorkspaceRow): void => {
+    setGrantNotice(null);
+    setGrantTarget(row);
   }, []);
 
   async function submitSlug(event: SubmitEvent<HTMLFormElement>) {
@@ -421,6 +476,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
               pending={deferredSearch !== search || loaded.pagination.page !== page}
             />
             {refusal ? <PageNotice kind="error" message={refusal} /> : null}
+            {grantNotice !== null ? <PageNotice kind="success" message={grantNotice} /> : null}
             <LongListPagination
               mode="paged"
               items={loaded.workspaces.length === 0 ? [] : [loaded.workspaces]}
@@ -434,6 +490,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
                   onPlanChange={changePlan}
                   onEditSlug={editSlug}
                   onOpenBilling={openBilling}
+                  onOpenGrant={openGrant}
                 />
               )}
               loading={loaded.pagination.page !== page}
@@ -493,12 +550,29 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
         ) : null}
       </Dialog>
       {billingTarget !== null ? (
-        <WorkspaceBillingDialog
+        <WorkspaceBillingSheet
           key={billingTarget.id}
           locale={locale}
-          workspaceId={billingTarget.id}
-          workspaceName={billingTarget.name}
-          onClose={() => setBillingTarget(null)}
+          workspace={{ id: billingTarget.id, name: billingTarget.name, slug: billingTarget.slug }}
+          onClose={closeBilling}
+          onGranted={reload}
+        />
+      ) : null}
+      {grantTarget !== null ? (
+        <WorkspaceCreditGrantDialog
+          key={grantTarget.id}
+          locale={locale}
+          workspace={{ id: grantTarget.id, name: grantTarget.name, slug: grantTarget.slug }}
+          onClose={() => setGrantTarget(null)}
+          onGranted={(amountMicros) => {
+            setGrantNotice(
+              t(locale, "admin.workspaces.billingGrantSaved", {
+                name: grantTarget.name,
+                amount: formatSignedCreditMicros(amountMicros),
+              }),
+            );
+            reload();
+          }}
         />
       ) : null}
     </section>
