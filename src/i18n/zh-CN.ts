@@ -23,6 +23,9 @@ export const zhCN: WorkspaceDictionary = {
     newWorkspaceBlockedFreeSlot:
       "你已属于一个免费工作区 — 每个账号限一个。请在其工作区设置的「配置」标签页中删除它（只有该工作区的所有者可以执行），或请所有者移除你，然后再创建新的工作区。",
     newWorkspaceBlockedFlag: "平台当前已关闭工作区创建。",
+    planFree: "免费版",
+    planPro: "专业版",
+    planUnlimited: "无限版",
   },
   common: {
     pageTitle: "{page} — {brand}",
@@ -862,6 +865,9 @@ export const zhCN: WorkspaceDictionary = {
     planUsageAccountingButton: "统计说明",
     planUsageAccountingTooltip:
       "额度在审查开始时预留，完成后按实际用量结算。共享机器人与自有密钥审查按各自的费率计算 Credits。",
+    planUsageAccountingTooltipFree:
+      "额度在审查开始时预留，完成后按实际用量结算。免费版不包含共享机器人，自有密钥（BYOK）审查按各自费率计算 Credits。",
+    planUsageCompactNote: "说明：额度批次与近期额度变动已拆至独立「账单」Tab，使本页始终保持紧凑、不随历史增长。",
     planUsageRecordsHeading: "账单与额度记录",
     planUsageMoreActions: "更多订阅操作",
     billingStatusActive: "生效中",
@@ -876,10 +882,12 @@ export const zhCN: WorkspaceDictionary = {
     billingPeriodValue: "{start} — {end}",
     billingPeriodNone: "无计费周期",
     billingManage: "管理订阅",
-    billingSubscribeAction: "订阅 {plan} · {price}",
+    billingSubscribeAction: "订阅 {plan} ({price})",
+    billingMonthlySuffix: "/月",
+    billingReadOnlyHint: "仅所有者或管理员可管理订阅",
     billingCancel: "到期后取消",
     billingManageForWorkspace: "管理「{workspace}」的订阅",
-    billingSubscribeForWorkspace: "为「{workspace}」升级至 {plan} · {price}",
+    billingSubscribeForWorkspace: "为「{workspace}」升级至 {plan} ({price})",
     billingCancelForWorkspace: "周期末取消「{workspace}」订阅",
     billingReturnCheckoutCompleteForWorkspace: "「{workspace}」的订阅已提交。付款服务商确认后，套餐会在此更新。",
     billingReturnPortalReturnForWorkspace: "已从「{workspace}」的订阅管理返回。变更在服务商确认后会显示在这里。",

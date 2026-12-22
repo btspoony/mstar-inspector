@@ -319,7 +319,7 @@ describe("deriveUsageBreakdown", () => {
       usage({ sharedBot: "not-in-plan", usageBreakdown: { sharedCreditsMicros: 9_000_000, ownCreditsMicros: 40_000 } }),
     );
     expect(model.showCredits).toBe(true);
-    expect(model.showTooltip).toBe(false);
+    expect(model.showTooltip).toBe(true);
     expect(model.shared).toEqual({
       status: "not-in-plan",
       available: false,
@@ -375,6 +375,7 @@ describe("deriveUsageBreakdown", () => {
   test("self-hosted carries no shared row and no credits", () => {
     const model = deriveUsageBreakdown({ kind: "self-hosted" }, usage());
     expect(model.showCredits).toBe(false);
+    expect(model.showTooltip).toBe(false);
     expect(model.shared.count).toBeNull();
     expect(model.shared.creditsMicros).toBeNull();
     expect(model.own).toEqual({ count: 3, creditsMicros: null });
@@ -389,19 +390,24 @@ describe("workspace-targeted subscription copy", () => {
       const named = billingActionLabels(locale, "Acme Studio", checkout);
       expect(named.manage).toContain("Acme Studio");
       expect(named.cancel).toContain("Acme Studio");
-      expect(named.checkout).toContain("Acme Studio");
-      expect(named.checkout).toContain("Pro");
-      expect(named.checkout).toContain("$12.00");
+      expect(named.checkout).toBe(
+        locale === "zh_CN"
+          ? "为「Acme Studio」升级至 Pro ($12.00/月)"
+          : "Upgrade Acme Studio to Pro ($12.00/mo)",
+      );
       expect(`${named.manage}${named.cancel}${named.checkout}`).not.toContain("{workspace}");
 
       const generic = billingActionLabels(locale, undefined, checkout);
       expect(generic.manage).toBe(t(locale, "workspace.billingManage"));
       expect(generic.cancel).toBe(t(locale, "workspace.billingCancel"));
       expect(generic.checkout).toBe(
-        t(locale, "workspace.billingSubscribeAction", { plan: "Pro", price: "$12.00" }),
+        locale === "zh_CN" ? "订阅 Pro ($12.00/月)" : "Subscribe to Pro ($12.00/mo)",
       );
       expect(billingActionLabels(locale, undefined, null).checkout).toBeNull();
     }
+    expect(
+      billingActionLabels("zh_CN", "Test Free", { ...checkout, priceCents: 2000 }).checkout,
+    ).toBe("为「Test Free」升级至 Pro ($20.00/月)");
     expect(billingActionLabels("zh_CN", "Acme Studio", checkout).manage).not.toBe(
       billingActionLabels("en", "Acme Studio", checkout).manage,
     );

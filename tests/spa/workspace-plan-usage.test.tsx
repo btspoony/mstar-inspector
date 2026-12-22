@@ -265,7 +265,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain("640");
       expect(text).toContain("32.00 Credits");
       expect(text).not.toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
-      expect(text).not.toContain(t("zh_CN", "workspace.billingLotsHeading"));
+      expect(text).not.toContain(t("zh_CN", "workspace.billingLotsEmpty"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingLedgerHeading"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingManage"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingCancel"));
@@ -414,7 +414,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 3 }));
       expect(text).toContain("1.50 Credits");
       expect(text).not.toContain(t("en", "workspace.planUsageRecordsHeading"));
-      expect(text).not.toContain(t("en", "workspace.billingLotsHeading"));
+      expect(text).not.toContain(t("en", "workspace.billingLotsEmpty"));
       expect(text).not.toContain(t("en", "workspace.billingLedgerHeading"));
       expect(view.node.querySelectorAll('[data-slot="ledger-row"]')).toHaveLength(0);
       expect(text).not.toMatch(/\bRP\b/);
@@ -839,11 +839,9 @@ describe("WorkspacePlanUsage — workspace-named copy", () => {
       try {
         expect(
           free.buttonByText(
-            t(locale, "workspace.billingSubscribeForWorkspace", {
-              workspace: "Acme Studio",
-              plan: "Pro",
-              price: "$12.00",
-            }),
+            locale === "zh_CN"
+              ? "为「Acme Studio」升级至 Pro ($12.00/月)"
+              : "Upgrade Acme Studio to Pro ($12.00/mo)",
           ),
         ).not.toBeNull();
       } finally {
@@ -895,15 +893,7 @@ describe("WorkspacePlanUsage — workspace-named copy", () => {
       respond: freeRespond(),
     });
     try {
-      expect(
-        free.buttonByText(
-          t("zh_CN", "workspace.billingSubscribeForWorkspace", {
-            workspace: "Acme Studio",
-            plan: "Pro",
-            price: "$12.00",
-          }),
-        ),
-      ).toBeNull();
+      expect(free.buttonByText("为「Acme Studio」升级至 Pro ($12.00/月)")).toBeNull();
       expect(free.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
     } finally {
       await free.close();
@@ -1062,7 +1052,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
     lots: [],
   });
   const subscribeLabel = (locale: Locale) =>
-    t(locale, "workspace.billingSubscribeAction", { plan: "Pro", price: "$12.00" });
+    locale === "zh_CN" ? "订阅 Pro ($12.00/月)" : "Subscribe to Pro ($12.00/mo)";
 
   test("Free shows the catalog upgrade CTA and checkout submits a signed handoff", async () => {
     const checkoutCalls: Call[] = [];
@@ -1326,6 +1316,198 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       expect(canceled.buttonByText(subscribeLabel("en"))).toBeNull();
     } finally {
       await canceled.close();
+    }
+  });
+});
+
+describe("WorkspacePlanUsage — p1 parity", () => {
+  const HINT = {
+    en: "Only owners and admins can manage the subscription.",
+    zh_CN: "仅所有者或管理员可管理订阅",
+  } as const;
+  const COMPACT_NOTE = {
+    en: "Credit lots and recent credit activity live in the separate Billing tab, keeping this page compact as history grows.",
+    zh_CN: "说明：额度批次与近期额度变动已拆至独立「账单」Tab，使本页始终保持紧凑、不随历史增长。",
+  } as const;
+
+  const freeRespond = (priceCents = 1200): Handler =>
+    defaultHandler({
+      usage: usagePayload({
+        plan: { id: "free", name: "Free" },
+        sharedBot: "not-in-plan",
+        sharedReviews: 0,
+        usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 1_500_000 },
+      }),
+      billing: billingPayload({
+        plan: { id: "free", name: "Free" },
+        credits: { balanceMicros: 68_500_000, reservedMicros: 0, includedRemainingMicros: 68_500_000 },
+      }),
+      catalog: json({
+        ...catalogPayload(),
+        plans: catalogPayload().plans.map((plan) =>
+          plan.id === "pro" ? { ...plan, priceCents } : plan,
+        ),
+      }),
+    });
+
+  test("Free and Pro members see the localized read-only hero hint in EN and zh-CN, without subscription controls", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const planId of ["free", "pro"]) {
+        const view = await mount({
+          locale,
+          planId,
+          canManage: false,
+          workspaceName: "Acme Studio",
+          respond: freeRespond(),
+        });
+        try {
+          const hero = view.node.querySelector('[data-slot="plan-usage-hero"]');
+          expect(hero?.textContent).toContain(HINT[locale]);
+          expect(view.buttonByText(HINT[locale])).toBeNull();
+          expect(view.buttonByText(t(locale, "workspace.billingManage"))).toBeNull();
+          expect(view.node.querySelector('[data-slot="plan-usage-hero"] [data-slot="dropdown-menu-trigger"]')).toBeNull();
+          expect(view.text()).not.toContain("$12.00");
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("read-only hero hint is absent for managers, Unlimited and self-hosted", async () => {
+    const unlimitedRespond = defaultHandler({
+      usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+    });
+    for (const locale of ["en", "zh_CN"] as const) {
+      const cases: Array<Parameters<typeof mount>[0]> = [
+        { locale, planId: "free", canManage: true, respond: freeRespond() },
+        { locale, planId: "pro", canManage: true },
+        {
+          locale,
+          planId: "unlimited",
+          canManage: false,
+          respond: defaultHandler({
+            usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+          }),
+        },
+        { locale, planId: "unlimited", canManage: true, respond: unlimitedRespond },
+        { locale, deploymentMode: "self-hosted", planId: null, canManage: false },
+      ];
+      for (const options of cases) {
+        const view = await mount(options);
+        try {
+          expect(view.text()).not.toContain(HINT[locale]);
+          expect(view.text()).not.toContain(HINT[locale === "en" ? "zh_CN" : "en"]);
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("Free upgrade CTA uses catalog priceCents with localized monthly suffix and parentheses", async () => {
+    const en = await mount({ locale: "en", planId: "free", workspaceName: "Acme Studio", respond: freeRespond(2000) });
+    try {
+      expect(en.buttonByText("Upgrade Acme Studio to Pro ($20.00/mo)")).not.toBeNull();
+    } finally {
+      await en.close();
+    }
+
+    const zh = await mount({ locale: "zh_CN", planId: "free", workspaceName: "Test Free", respond: freeRespond(2000) });
+    try {
+      expect(zh.buttonByText("为「Test Free」升级至 Pro ($20.00/月)")).not.toBeNull();
+    } finally {
+      await zh.close();
+    }
+  });
+
+  test("Free exposes the accounting tooltip with Free-specific shared-bot copy in EN and zh-CN", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const view = await mount({ locale, planId: "free", respond: freeRespond() });
+      try {
+        const trigger = view.buttonByText(t(locale, "workspace.planUsageAccountingButton"));
+        expect(trigger).not.toBeNull();
+        await click(view.win, trigger);
+        const tooltip = view.win.document.querySelector('[role="tooltip"]');
+        expect(tooltip).not.toBeNull();
+        if (locale === "zh_CN") {
+          expect(tooltip?.textContent).toContain("免费版不包含共享机器人");
+          expect(tooltip?.textContent).not.toContain("0.25");
+        } else {
+          expect(tooltip?.textContent).toContain("reserved");
+          expect(tooltip?.textContent).toMatch(/Free.*not include shared bots|Free excludes shared bots/);
+          expect(tooltip?.textContent).not.toContain("0.25");
+        }
+      } finally {
+        await view.close();
+      }
+    }
+
+    const unlimited = await mount({
+      locale: "en",
+      planId: "unlimited",
+      respond: defaultHandler({
+        usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+      }),
+    });
+    try {
+      expect(unlimited.buttonByText(t("en", "workspace.planUsageAccountingButton"))).toBeNull();
+    } finally {
+      await unlimited.close();
+    }
+
+    const selfHosted = await mount({ locale: "zh_CN", deploymentMode: "self-hosted", planId: null });
+    try {
+      expect(selfHosted.buttonByText(t("zh_CN", "workspace.planUsageAccountingButton"))).toBeNull();
+    } finally {
+      await selfHosted.close();
+    }
+  });
+
+  test("Free and Pro plan tab ends with the explanatory Billing-tab note without mounting Billing or fetching records", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const planId of ["free", "pro"]) {
+        const view = await mount({
+          locale,
+          planId,
+          respond: planId === "free" ? freeRespond() : defaultHandler({ catalog: json(catalogPayload()) }),
+        });
+        try {
+          const root = view.node.querySelector('[data-slot="plan-usage"]');
+          const note = [...(root?.querySelectorAll("p") ?? [])].find(
+            (p) => p.textContent === COMPACT_NOTE[locale],
+          );
+          expect(note).toBeDefined();
+          expect(root?.lastElementChild?.textContent).toBe(COMPACT_NOTE[locale]);
+          expect(note?.querySelectorAll("a, button")).toHaveLength(0);
+          expect(view.node.querySelector("a")).toBeNull();
+          expect(view.text()).not.toContain(t(locale, "workspace.billingLotsEmpty"));
+          expect(view.text()).not.toContain(t(locale, "workspace.billingLedgerHeading"));
+          expect(view.calls.map((call) => call.url).join("\n")).not.toContain("/api/billing/ledger");
+        } finally {
+          await view.close();
+        }
+      }
+
+      const unlimited = await mount({
+        locale,
+        planId: "unlimited",
+        respond: defaultHandler({
+          usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+        }),
+      });
+      try {
+        expect(unlimited.text()).not.toContain(COMPACT_NOTE[locale]);
+      } finally {
+        await unlimited.close();
+      }
+
+      const selfHosted = await mount({ locale, deploymentMode: "self-hosted", planId: null });
+      try {
+        expect(selfHosted.text()).not.toContain(COMPACT_NOTE[locale]);
+      } finally {
+        await selfHosted.close();
+      }
     }
   });
 });

@@ -43,6 +43,9 @@ export const en = {
     newWorkspaceBlockedFreeSlot:
       "You already belong to a free workspace — one per login. Delete it in its workspace settings (Configuration tab), which only that workspace's owner can do, or ask the owner to remove you; then create another.",
     newWorkspaceBlockedFlag: "Workspace creation is closed on this platform right now.",
+    planFree: "Free",
+    planPro: "Pro",
+    planUnlimited: "Unlimited",
   },
   common: {
     pageTitle: "{page} — {brand}",
@@ -918,6 +921,10 @@ export const en = {
     planUsageAccountingButton: "How credits work",
     planUsageAccountingTooltip:
       "Credits are reserved when a review starts and settled at actual usage when it completes. Shared-bot and own-key reviews are charged at their respective rates.",
+    planUsageAccountingTooltipFree:
+      "Credits are reserved when a review starts and settled at actual usage when it completes. Free excludes shared bots, and own-key (BYOK) reviews are charged at their rate.",
+    planUsageCompactNote:
+      "Credit lots and recent credit activity live in the separate Billing tab, keeping this page compact as history grows.",
     planUsageRecordsHeading: "Billing and credit records",
     planUsageMoreActions: "More subscription actions",
     billingStatusActive: "Active",
@@ -935,10 +942,12 @@ export const en = {
     billingPeriodValue: "{start} — {end}",
     billingPeriodNone: "No billing period",
     billingManage: "Manage subscription",
-    billingSubscribeAction: "Subscribe to {plan} · {price}",
+    billingSubscribeAction: "Subscribe to {plan} ({price})",
+    billingMonthlySuffix: "/mo",
+    billingReadOnlyHint: "Only owners and admins can manage the subscription.",
     billingCancel: "Cancel at period end",
     billingManageForWorkspace: "Manage {workspace} subscription",
-    billingSubscribeForWorkspace: "Upgrade {workspace} to {plan} · {price}",
+    billingSubscribeForWorkspace: "Upgrade {workspace} to {plan} ({price})",
     billingCancelForWorkspace: "Cancel {workspace} subscription at period end",
     billingReturnCheckoutCompleteForWorkspace:
       "Subscription for {workspace} started. The plan updates once the payment provider confirms it.",

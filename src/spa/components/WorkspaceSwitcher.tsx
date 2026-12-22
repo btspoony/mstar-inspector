@@ -12,7 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@design-system";
 import type { SpaBoot } from "../boot";
-import { t, type DictionaryKey } from "../../i18n";
+import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { navigate } from "../router";
 import { SPA_POST_FORM_HEADER, SPA_POST_FORM_VALUE } from "../post-form-headers";
 import { replaceWorkspaceRef } from "../routes";
@@ -25,6 +25,17 @@ const BLOCKED_REASON_KEY: Record<BlockedReason, DictionaryKey> = {
   free_slot: "nav.newWorkspaceBlockedFreeSlot",
   flag: "nav.newWorkspaceBlockedFlag",
 };
+
+const PLAN_PILL_LABEL_KEYS: Record<string, DictionaryKey> = {
+  free: "nav.planFree",
+  pro: "nav.planPro",
+  unlimited: "nav.planUnlimited",
+};
+
+function planPillLabel(locale: Locale, planId: string, fallback: string): string {
+  if (!Object.hasOwn(PLAN_PILL_LABEL_KEYS, planId)) return fallback;
+  return t(locale, PLAN_PILL_LABEL_KEYS[planId]!);
+}
 
 let preferenceAbort: AbortController | null = null;
 
@@ -93,6 +104,10 @@ export function WorkspaceSwitcher({
   const locale = boot.locale;
   const current = model.options.find((option) => option.ref === model.currentRef);
   const plan = boot.deploymentMode === "saas" ? model.currentPlan : undefined;
+  const currentMembership =
+    model.currentRef === null
+      ? undefined
+      : boot.memberships?.find((m) => m.id === model.currentRef || m.slug === model.currentRef);
   const blockedReason: BlockedReason | null =
     boot.canCreateWorkspace === false ? (boot.createWorkspaceBlockedReason ?? null) : null;
   return (
@@ -102,7 +117,9 @@ export function WorkspaceSwitcher({
           <Button variant="outline" size="sm" className="max-w-64 justify-start" aria-label={model.label}>
             <span className="truncate">{current?.name ?? model.label}</span>
             {plan === undefined ? null : (
-              <span className="rounded-full border border-primary/40 px-1.5 text-xs text-primary">{plan}</span>
+              <span className="rounded-full border border-primary/40 px-1.5 text-xs text-primary">
+                {planPillLabel(locale, currentMembership?.planId ?? "", plan)}
+              </span>
             )}
             <ChevronDown aria-hidden="true" className="opacity-50" />
           </Button>
@@ -114,19 +131,19 @@ export function WorkspaceSwitcher({
             onValueChange={(ref) => void switchWorkspace(ref, model.target)}
           >
             {model.options.map((option) => {
-              const optionPlan =
+              const optionMembership =
                 boot.deploymentMode === "saas"
-                  ? boot.memberships?.find((m) => m.id === option.ref || m.slug === option.ref)?.plan
+                  ? boot.memberships?.find((m) => m.id === option.ref || m.slug === option.ref)
                   : undefined;
               return (
                 <DropdownMenuRadioItem key={option.ref} value={option.ref}>
                   <span className="truncate">{option.name}</span>
-                  {optionPlan === undefined ? null : (
+                  {optionMembership === undefined ? null : (
                     <span
                       data-slot="workspace-plan-pill"
                       className="ml-auto shrink-0 rounded-full border border-primary/40 px-1.5 text-xs text-primary"
                     >
-                      {optionPlan}
+                      {planPillLabel(locale, optionMembership.planId, optionMembership.plan)}
                     </span>
                   )}
                 </DropdownMenuRadioItem>

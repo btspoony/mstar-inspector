@@ -78,7 +78,7 @@ export function billingActionLabels(
   const name = workspaceName?.trim() ?? "";
   let checkoutLabel: string | null = null;
   if (checkout != null) {
-    const price = `$${(checkout.priceCents / 100).toFixed(2)}`;
+    const price = `$${(checkout.priceCents / 100).toFixed(2)}${t(locale, "workspace.billingMonthlySuffix")}`;
     checkoutLabel =
       name === ""
         ? t(locale, "workspace.billingSubscribeAction", { plan: checkout.planName, price })
@@ -246,7 +246,7 @@ export function deriveUsageBreakdown(
   const metered = view.kind === "metered";
   return {
     showCredits,
-    showTooltip: metered,
+    showTooltip: !selfHosted && !unlimited,
     shared: {
       status: usage.sharedBot,
       available: sharedAvailable,

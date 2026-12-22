@@ -300,4 +300,71 @@ describe("top-bar workspace switcher (mounted)", () => {
       await cleanup();
     }
   });
+
+  test("zh-CN trigger and option pills localize known planIds and keep display text for unknown plans", async () => {
+    const memberships: NonNullable<SpaBoot["memberships"]> = [
+      { id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+      { id: "ws_pro", slug: "pro", name: "Pro ws", role: "member", plan: "Team", planId: "pro" },
+      { id: "ws_unl", slug: "unl", name: "Unl", role: "owner", plan: "Unlimited", planId: "unlimited" },
+      { id: "ws_ent", slug: "ent", name: "Ent", role: "owner", plan: "Enterprise Custom", planId: "enterprise" },
+    ];
+    const { radios, trigger, cleanup } = await openMenu("/dashboard/acme/apps", {
+      locale: "zh_CN",
+      memberships,
+    });
+    try {
+      expect(trigger?.textContent).toBe("Acme免费版");
+      expect(radios.map((row) => row.querySelector('[data-slot="workspace-plan-pill"]')?.textContent)).toEqual([
+        "免费版",
+        "专业版",
+        "无限版",
+        "Enterprise Custom",
+      ]);
+    } finally {
+      await cleanup();
+    }
+
+    const proCurrent = await openMenu("/dashboard/pro/apps", { locale: "zh_CN", memberships });
+    try {
+      expect(proCurrent.trigger?.textContent).toBe("Pro ws专业版");
+    } finally {
+      await proCurrent.cleanup();
+    }
+  });
+
+  test("EN trigger and option pills resolve known labels by planId rather than display name", async () => {
+    const memberships: NonNullable<SpaBoot["memberships"]> = [
+      { id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "免费版", planId: "free" },
+      { id: "ws_pro", slug: "pro", name: "Pro ws", role: "member", plan: "专业版", planId: "pro" },
+      { id: "ws_unl", slug: "unl", name: "Unl", role: "owner", plan: "无限版", planId: "unlimited" },
+    ];
+    const { radios, trigger, cleanup } = await openMenu("/dashboard/acme/apps", {
+      locale: "en",
+      memberships,
+    });
+    try {
+      expect(trigger?.textContent).toBe("AcmeFree");
+      expect(radios.map((row) => row.querySelector('[data-slot="workspace-plan-pill"]')?.textContent)).toEqual([
+        "Free",
+        "Pro",
+        "Unlimited",
+      ]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("zh-CN self-hosted renders neither trigger nor option plan pills", async () => {
+    const { radios, trigger, body, cleanup } = await openMenu("/dashboard/acme/apps", {
+      locale: "zh_CN",
+      deploymentMode: "self-hosted",
+    });
+    try {
+      expect(trigger?.textContent).toBe("Acme");
+      expect(radios.map((row) => row.textContent)).toEqual(["Acme", "Side project"]);
+      expect(body.querySelectorAll('[data-slot="workspace-plan-pill"]')).toHaveLength(0);
+    } finally {
+      await cleanup();
+    }
+  });
 });

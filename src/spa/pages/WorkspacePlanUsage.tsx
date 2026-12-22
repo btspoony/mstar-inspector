@@ -394,7 +394,11 @@ function SaasPlanUsage({
         status={subscription.status}
         subtitle={heroSubtitle}
         actions={
-          actions.portal ? (
+          !canManage ? (
+            <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+              {t(locale, "workspace.billingReadOnlyHint")}
+            </span>
+          ) : actions.portal ? (
             <div className="flex items-center gap-(--spacing-2)">
               <Button
                 type="button"
@@ -473,6 +477,9 @@ function SaasPlanUsage({
       ) : null}
       <AllowanceCard locale={locale} allowance={allowance} />
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />
+      <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+        {t(locale, "workspace.planUsageCompactNote")}
+      </p>
     </div>
   );
 }
@@ -589,7 +596,11 @@ function UsageBreakdownCard({
     <GroupCard data-slot="plan-usage-breakdown">
       <GroupCardHeader
         title={t(locale, "workspace.planUsageBreakdownHeading")}
-        actions={model.showTooltip ? <AccountingTooltip locale={locale} /> : undefined}
+        actions={
+          model.showTooltip ? (
+            <AccountingTooltip locale={locale} free={view.kind === "free"} />
+          ) : undefined
+        }
       />
       <GroupCardBody>
         <div className="flex flex-col gap-(--spacing-3)">
@@ -641,7 +652,7 @@ function UsageBreakdownCard({
   );
 }
 
-function AccountingTooltip({ locale }: { locale: Locale }) {
+function AccountingTooltip({ locale, free }: { locale: Locale; free?: boolean }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -693,7 +704,7 @@ function AccountingTooltip({ locale }: { locale: Locale }) {
           role="tooltip"
           className="absolute top-full right-0 z-10 mt-(--spacing-2) w-[min(20rem,75vw)] rounded-(--radius-control) border border-(--border-default) bg-(--surface-overlay) p-(--spacing-3) text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-primary) shadow-(--shadow-pop)"
         >
-          {t(locale, "workspace.planUsageAccountingTooltip")}
+          {t(locale, free ? "workspace.planUsageAccountingTooltipFree" : "workspace.planUsageAccountingTooltip")}
         </div>
       ) : null}
     </div>
