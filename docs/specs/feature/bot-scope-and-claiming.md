@@ -234,10 +234,15 @@ Credits (`quota-plan`, refused when `balanceMicros - reservedMicros` fall below
 the candidate's price at the plan's covering catalog rate), then the bot's
 month (`quota-bot`), then the capability; an empty chain, or a chain of bots
 whose owners stopped sharing, refuses `no-review-bot`. An own bot is selected
-before any of these reads; `self-hosted` selects before any plan read; the
-operator `unlimited` tier skips the Credit comparison. The `quota-plan`
-sentence is the neutral `QUOTA_PLAN_SKIP_REASON` — Credits, top-up and billing
-recovery, and no workspace, plan or balance figure.
+without any of these reads once the walk reaches it: a capability, Credit or
+bot-ceiling skip moves on to it, but an unreadable workspace — no covering
+catalog snapshot, an out-of-domain stored `rp_per_credit`, an unrepresentable
+price — ends the delivery as `entitlement-unreadable` at the shared bot that
+found it, and the own bot behind it is not reached. `self-hosted` selects
+before any plan read; the operator `unlimited` tier skips the Credit
+comparison. The `quota-plan` sentence is the neutral `QUOTA_PLAN_SKIP_REASON`
+— Credits, top-up and billing recovery, and no workspace, plan or balance
+figure.
 
 ## Invariants
 

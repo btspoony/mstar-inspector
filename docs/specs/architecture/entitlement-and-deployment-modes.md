@@ -397,10 +397,13 @@ common to both.
   commercial batch neither reads nor writes `workspace_quota_binding`: a
   month's binding cannot override the authorization, and an authorization
   cannot pin a month for later reviews.
-- **An own bot is metered but never refused at enqueue.** A bot whose
-  `workspace_id` is the consuming workspace's bypasses Credit admission and the
-  bot ceiling: the relay selects it by ownership alone, BEFORE any profile,
-  Credit or catalog read, month sum, ceiling read or capability check. Its RP
+- **An own bot is metered but never refused at enqueue, once the relay reaches
+  it.** A bot whose `workspace_id` is the consuming workspace's bypasses Credit
+  admission and the bot ceiling: when the walk arrives at it the relay selects
+  it by ownership alone, BEFORE any profile, Credit or catalog read, month sum,
+  ceiling read or capability check on its account. The zero-read guarantee is
+  per arrival, not per chain — a shared bot earlier in the chain may already
+  have read the plan, the covering catalog rate and the Credit position. Its RP
   is still recorded per bot, for display. Metered is not exempt, and a shared
   bot stays fully metered and admitted by its Credit price and bot ceiling.
   This exemption is about the enqueue gate only: a commercial own-bot review
@@ -441,9 +444,16 @@ common to both.
   `quota-bot` (which names the lowest-position blocked bot), which outranks
   `shared-bot-not-included`; an empty chain refuses `no-review-bot`. A bot whose
   owner stopped sharing is SKIPPED before any read rather than refused, which is
-  what keeps an own bot further down the chain reachable. The two quota
-  refusals carry different author-facing sentences, because the author's next
-  step differs: `quota-plan` carries the neutral `QUOTA_PLAN_SKIP_REASON` —
+  what keeps an own bot further down the chain reachable. Every skip works that
+  way: a missing capability, spendable Credits below the price and a bot at its
+  ceiling each move the walk on to the next bot, so an own bot behind them still
+  executes. An unreadable workspace is not a skip — a commercial workspace with
+  no covering catalog snapshot, an out-of-domain stored `rp_per_credit` or an
+  unrepresentable price ends the walk at the shared bot that found it with
+  `entitlement-unreadable`, and the delivery fails closed without reaching a
+  later own bot. The two quota refusals carry different author-facing
+  sentences, because the author's next step differs: `quota-plan` carries the
+  neutral `QUOTA_PLAN_SKIP_REASON` —
   "the workspace's Credits are exhausted; a workspace admin can top up Credits
   or manage billing in Mstar Inspector" — which names no workspace, plan,
   balance figure or plan tier because the Check is public; `quota-bot` names
@@ -458,7 +468,9 @@ common to both.
   and so without a warn, when a commercial workspace has no covering catalog
   snapshot, when its stored `rp_per_credit` is outside the safe-integer
   domain, or when the candidate price cannot be represented; each refuses
-  before any billing write. The ceiling case is the only one an
+  before any billing write and ends the walk where it is, so a later own bot is
+  not reached — only the capability, Credit-shortage and bot-ceiling skips move
+  on. The ceiling case is the only one an
   operator can cause and cannot see on the affected surface, so
   `GET /_internal_admin/api/quota-versions` reports `uncoveredPlanIds` — the
   plan ids the version in force states no ceiling for — and the console's quota
@@ -532,9 +544,9 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   runs on the webhook delivery, before any queue claim, and its refusal lands
   on the `quota` stage with no hold, lot, entry or binding row. The operator
   `unlimited` tier skips it and reads no Credit table; `self-hosted` never
-  reaches it; an own bot never reads it. A Top-Up or comp lot therefore admits
-  a shared bot exactly like an included one, because admission looks only at
-  the spendable total.
+  reaches it; an own bot, once the walk reaches it, never reads it. A Top-Up or
+  comp lot therefore admits a shared bot exactly like an included one, because
+  admission looks only at the spendable total.
 - **The tiers stay distinct.** `self-hosted` is non-commercial: it performs no
   billing read and debits no Credits. The operator `unlimited` tier is the same
   non-commercial answer inside SaaS. A sold plan, including one whose review
@@ -572,10 +584,13 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   `rp_per_credit` — the month's bound profile on the RP-only path, the
   authorization's pinned profile on a commercial settlement. No profile column
   and no key source scales a charge.
-- A workspace's own bot is metered but never refused at enqueue: the relay
-  admits an own bot before any quota, Credit or catalog read. Commercial Credit
-  authorization is a separate gate: a SaaS own-bot review still needs its
-  Credits and is refused when the balance is insufficient.
+- A workspace's own bot is metered but never refused at enqueue: once the walk
+  reaches it the relay admits an own bot before any quota, Credit or catalog
+  read. The skips that keep it reachable are the capability, Credit-shortage
+  and bot-ceiling skips; an unreadable workspace is not a skip and fails the
+  delivery closed. Commercial Credit authorization is a separate gate: a SaaS
+  own-bot review still needs its Credits and is refused when the balance is
+  insufficient.
 - A commercial shared bot is admitted by spendable Credits against the covering
   catalog version's `rp_per_credit`, never by the plan month and never by a
   live quota profile's rate; the admission is zero-write.
