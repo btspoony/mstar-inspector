@@ -16,6 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@design-system";
+import { Copy } from "lucide-react";
 import { t, type DictionaryKey } from "../../i18n";
 import type { Locale } from "../../i18n";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -23,6 +24,7 @@ import { LongListPagination } from "../components/LongListPagination";
 import { PageHeader } from "../components/PageHeader";
 import { SectionCard, SectionCardTitle } from "../components/SectionCard";
 import { EmptyState } from "../components/state/EmptyState";
+import { formatSignedCreditMicros } from "../pages/data";
 import { PageNotice } from "../pages/PageNotice";
 import {
   AdminWriteError,
@@ -227,12 +229,23 @@ export const WorkspacesTable = memo(function WorkspacesTable({
         <div className="flex flex-col gap-1">
           <div data-slot="workspace-identity" className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium">{row.name}</span>
-            <code
-              className="text-xs text-muted-foreground"
-              title={row.slug !== row.id ? row.id : undefined}
+            <span
+              data-slot="workspace-slug-tag"
+              className="inline-flex max-w-60 items-center gap-1 rounded-md border border-(--border-subtle) bg-(--surface-inset) py-0.5 pl-2 pr-1 font-mono text-xs text-muted-foreground"
+              title={`slug: ${row.slug}\nid: ${row.id}`}
             >
-              {row.slug}
-            </code>
+              <code className="truncate">{row.slug}</code>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="size-5 shrink-0"
+                aria-label={t(locale, "admin.workspaces.billingCopyId")}
+                onClick={() => void navigator.clipboard?.writeText(row.id)}
+              >
+                <Copy />
+              </Button>
+            </span>
           </div>
           <div data-slot="workspace-actions" className="flex flex-wrap items-center gap-2">
             <Button
@@ -246,17 +259,21 @@ export const WorkspacesTable = memo(function WorkspacesTable({
               {t(locale, "admin.workspaces.slugAction")}
             </Button>
             {onOpenBilling !== undefined ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                disabled={busy}
-                aria-label={t(locale, "admin.workspaces.billingAria", { name: row.name })}
-                onClick={() => onOpenBilling(row)}
-              >
-                {t(locale, "admin.workspaces.billingAction")}
-              </Button>
+              <>
+                <span aria-hidden="true" className="select-none text-xs text-muted-foreground">·</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={busy}
+                  aria-label={t(locale, "admin.workspaces.billingAria", { name: row.name })}
+                  onClick={() => onOpenBilling(row)}
+                >
+                  {t(locale, "admin.workspaces.billingAction")}
+                </Button>
+              </>
             ) : null}
+            <span aria-hidden="true" className="select-none text-xs text-muted-foreground">·</span>
             <Button
               type="button"
               variant="ghost"
@@ -389,10 +406,20 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     setBillingTarget(null);
   }, []);
 
-  const billingGranted = useCallback((): void => {
-    setGrantNotice(t(locale, "admin.workspaces.billingGrantSaved"));
-    reload();
-  }, [locale, reload]);
+  const billingGranted = useCallback(
+    (amountMicros: number): void => {
+      if (billingTarget !== null) {
+        setGrantNotice(
+          t(locale, "admin.workspaces.billingGrantSaved", {
+            name: billingTarget.name,
+            amount: formatSignedCreditMicros(amountMicros),
+          }),
+        );
+      }
+      reload();
+    },
+    [locale, reload, billingTarget],
+  );
 
   const openGrant = useCallback((row: WorkspaceRow): void => {
     setGrantNotice(null);
@@ -544,8 +571,13 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
           locale={locale}
           workspace={{ id: grantTarget.id, name: grantTarget.name, slug: grantTarget.slug }}
           onClose={() => setGrantTarget(null)}
-          onGranted={() => {
-            setGrantNotice(t(locale, "admin.workspaces.billingGrantSaved"));
+          onGranted={(amountMicros) => {
+            setGrantNotice(
+              t(locale, "admin.workspaces.billingGrantSaved", {
+                name: grantTarget.name,
+                amount: formatSignedCreditMicros(amountMicros),
+              }),
+            );
             reload();
           }}
         />

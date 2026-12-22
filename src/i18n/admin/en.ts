@@ -501,9 +501,11 @@ export const enAdmin = {
       billingGrantExpiryLabel: "Expires on (optional)",
       billingGrantReasonLabel: "Reason",
       billingGrantSubmit: "Grant Credits",
-      billingGrantSaved: "Comp grant applied.",
+      billingGrantRetrySubmit: "Retry Grant Credits",
+      billingGrantSaved: "Granted {amount} to {name}.",
       billingGrantInvalid: "Enter a positive Credit amount and a reason.",
       billingGrantFailed: "Could not grant Credits.",
+      billingGrantRetryHint: "Input retained; retry with idempotency key {key}.",
       grantAction: "Grant Credits",
       grantAria: "Grant Credits to {name}",
       grantDialogDescription:

@@ -1947,7 +1947,7 @@ describe("Workspaces screen", () => {
     const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }));
     const acme = rowContaining(surface, "Acme");
     expect(acme?.textContent).toContain("acme");
-    expect(acme?.querySelector("td code")?.getAttribute("title")).toContain("ws_1");
+    expect(acme?.querySelector('[data-slot="workspace-slug-tag"]')?.getAttribute("title")).toContain("ws_1");
     expect(acme?.textContent).toContain("octocat");
     expect(acme?.textContent).toContain("3");
     expect(acme?.textContent).toContain("1 pending");
@@ -3483,7 +3483,7 @@ describe("Workspaces row identity and standalone Credit grant", () => {
       const diffLine1 = lineOne(surface, "Guild");
       expect(diffLine1.textContent).toContain("guild");
       expect(diffLine1.textContent).not.toContain("ws_raw_7f3a");
-      expect(diffLine1.querySelector("code")?.getAttribute("title")).toContain("ws_raw_7f3a");
+      expect(diffLine1.querySelector('[data-slot="workspace-slug-tag"]')?.getAttribute("title")).toContain("ws_raw_7f3a");
 
       for (const [label, expected] of [
         ["Alpha", ["Edit slug", "Billing", "Grant Credits"]],
@@ -3504,6 +3504,55 @@ describe("Workspaces row identity and standalone Credit grant", () => {
         ).toEqual(["编辑 slug", "账单", "额度赠予"]);
       } finally {
         await zh.close();
+      }
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("row mono tag copies raw id, gives every row a slug+id tooltip, and separates line-2 actions", async () => {
+    const identical = { ...WORKSPACES[0]!, id: "ws_identical_9", slug: "ws_identical_9", name: "Alpha" };
+    const rawId = "ws_raw_7f3a_long_full_identifier";
+    const distinct = { ...WORKSPACES[1]!, id: rawId, slug: "guild", name: "Guild" };
+    const surface = await workspacesScreen(() => json({ workspaces: [identical, distinct] }));
+    const copied: string[] = [];
+    Object.defineProperty(surface.win.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copied.push(value) },
+    });
+    try {
+      const sameLine1 = lineOne(surface, "Alpha");
+      expect(sameLine1.textContent?.split("ws_identical_9")).toHaveLength(2);
+      expect(sameLine1.querySelector('[data-slot="workspace-slug-tag"]')?.getAttribute("title")).toBe(
+        "slug: ws_identical_9\nid: ws_identical_9",
+      );
+
+      const diffLine1 = lineOne(surface, "Guild");
+      const tag = diffLine1.querySelector('[data-slot="workspace-slug-tag"]');
+      expect(tag).not.toBeNull();
+      for (const cls of ["inline-flex", "font-mono", "bg-(--surface-inset)", "border-(--border-subtle)", "max-w-60"]) {
+        expect(tag?.className).toContain(cls);
+      }
+      expect(tag?.querySelector("code")?.className).toContain("truncate");
+      expect(tag?.getAttribute("title")).toBe(`slug: guild\nid: ${rawId}`);
+      expect(diffLine1.textContent).not.toContain(rawId);
+
+      const copyButton = (tag?.querySelector('button[aria-label="Copy ID"]') ?? null) as unknown as DomElement | null;
+      expect(copyButton?.getAttribute("data-variant")).toBe("ghost");
+      await surface.click(copyButton);
+      expect(copied).toEqual([rawId]);
+
+      const actions = lineTwo(surface, "Guild");
+      expect(actions.querySelectorAll("button")).toHaveLength(3);
+      expect([...actions.children].map((node) => node.textContent)).toEqual([
+        "Edit slug",
+        "·",
+        "Billing",
+        "·",
+        "Grant Credits",
+      ]);
+      for (const node of actions.children) {
+        if (node.tagName !== "BUTTON") expect(node.getAttribute("aria-hidden")).toBe("true");
       }
     } finally {
       await surface.close();
@@ -3638,6 +3687,14 @@ describe("Workspaces row identity and standalone Credit grant", () => {
       await surface.type('input[name="expiresOn"]', "2027-03-31");
       await surface.type('input[name="reason"]', "outage compensation");
       await submitDialog(surface);
+      const firstAlert = surface.win.document.querySelector('[role="alert"]')?.textContent ?? "";
+      const firstSentBody = surface.sent.filter((request) => request.method === "POST")[0]?.body as { intentKey: string };
+      const firstIntentKey = firstSentBody.intentKey;
+      expect(firstAlert).toContain("Input retained");
+      expect(firstAlert).toContain(firstIntentKey);
+      const firstRetryLabel = surface.win.document.querySelector('[data-slot="dialog-content"] button[type="submit"]')?.textContent;
+      expect(firstRetryLabel).toBe("Retry Grant Credits");
+
       await submitDialog(surface);
 
       const postsBeforeSuccess = surface.sent.filter((request) => request.method === "POST");
@@ -3688,7 +3745,7 @@ describe("Workspaces row identity and standalone Credit grant", () => {
       expect(pageSurface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
       expect(
         [...pageSurface.container.querySelectorAll('[role="status"]')].some((node) =>
-          node.textContent?.includes("Comp grant applied."),
+          node.textContent?.includes("Granted +2.50 Credits to Acme."),
         ),
       ).toBe(true);
       expect(
@@ -3721,10 +3778,46 @@ describe("Workspaces row identity and standalone Credit grant", () => {
       await standalone.type('input[name="reason"]', "direct grant");
       await submitDialog(standalone);
       expect(onGranted).toHaveBeenCalledTimes(1);
+      expect(onGranted).toHaveBeenCalledWith(1_250_000);
       expect(closed).toBe(1);
       expect(standalone.sent.some((request) => request.url.includes("/billing"))).toBe(false);
     } finally {
       await standalone.close();
+    }
+  });
+
+  test("grant from the billing Sheet notifies inside the Sheet with workspace and formatted amount", async () => {
+    let billingReads = 0;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g-sheet" }, 201);
+      }
+      if (request.url.includes("/api/workspaces/ws_1/billing")) {
+        billingReads += 1;
+        return json(BILLING_VIEW_WITH_PAGINATION);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(rowAction(surface, "Acme", "Billing"));
+      const sheet = () => surface.win.document.querySelector('[data-slot="sheet-content"]');
+      expect(sheet()).not.toBeNull();
+      const grantTrigger = [...(sheet()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Grant Credits",
+      );
+      await surface.click(grantTrigger ?? null);
+      await surface.type('input[name="amountCredits"]', "50");
+      await surface.type('input[name="reason"]', "sheet compensation");
+      await submitDialog(surface);
+
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
+      const sheetStatuses = [...(sheet()?.querySelectorAll('[role="status"]') ?? [])].map(
+        (node) => node.textContent,
+      );
+      expect(sheetStatuses.some((text) => text?.includes("Granted +50.00 Credits to Acme."))).toBe(true);
+      expect(billingReads).toBeGreaterThan(1);
+    } finally {
+      await surface.close();
     }
   });
 });

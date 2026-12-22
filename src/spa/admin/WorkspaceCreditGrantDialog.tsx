@@ -31,12 +31,13 @@ export function WorkspaceCreditGrantDialog({
   locale: Locale;
   workspace: { id: string; name: string; slug: string };
   onClose: () => void;
-  onGranted?: () => void;
+  onGranted?: (amountMicros: number) => void;
 }) {
   const [amount, setAmount] = useState("");
   const [expiresOn, setExpiresOn] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [retryKey, setRetryKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
   const grantIntent = useRef<{ key: string; facts: string } | null>(null);
 
@@ -61,16 +62,18 @@ export function WorkspaceCreditGrantDialog({
         intentKey,
       });
       grantIntent.current = null;
-      onGranted?.();
+      onGranted?.(amountMicros);
       onClose();
     } catch (error) {
       const generic = t(locale, "admin.workspaces.billingGrantFailed");
+      const detail =
+        error instanceof AdminWriteError
+          ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+          : generic;
+      setRetryKey(intentKey);
       setNotice({
         kind: "error",
-        message:
-          error instanceof AdminWriteError
-            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
-            : generic,
+        message: `${detail} ${t(locale, "admin.workspaces.billingGrantRetryHint", { key: intentKey })}`,
       });
     } finally {
       setBusy(false);
@@ -134,7 +137,9 @@ export function WorkspaceCreditGrantDialog({
               {t(locale, "admin.workspaces.cancelAction")}
             </Button>
             <Button type="submit" size="sm" disabled={busy}>
-              {t(locale, "admin.workspaces.billingGrantSubmit")}
+              {retryKey === null
+                ? t(locale, "admin.workspaces.billingGrantSubmit")
+                : t(locale, "admin.workspaces.billingGrantRetrySubmit")}
             </Button>
           </DialogFooter>
         </form>

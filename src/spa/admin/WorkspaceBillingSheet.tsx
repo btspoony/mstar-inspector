@@ -149,7 +149,7 @@ export function WorkspaceBillingSheet({
   locale: Locale;
   workspace: { id: string; name: string; slug: string };
   onClose: () => void;
-  onGranted?: () => void;
+  onGranted?: (amountMicros: number) => void;
 }) {
   const [tab, setTab] = useState<"lots" | "ledger" | "inbox">("lots");
   const [lotsPage, setLotsPage] = useState(1);
@@ -162,6 +162,7 @@ export function WorkspaceBillingSheet({
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [grantOpen, setGrantOpen] = useState(false);
+  const [grantNotice, setGrantNotice] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -392,6 +393,11 @@ export function WorkspaceBillingSheet({
           </div>
         </SheetHeader>
 
+        {grantNotice === null ? null : (
+          <div className="px-4 pt-4 sm:px-6">
+            <PageNotice kind="success" message={grantNotice} />
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
           {view === null ? (
             <div className="flex flex-col items-start gap-3">
@@ -674,9 +680,15 @@ export function WorkspaceBillingSheet({
           locale={locale}
           workspace={{ id: workspace.id, name: workspace.name, slug: workspace.slug }}
           onClose={() => setGrantOpen(false)}
-          onGranted={() => {
+          onGranted={(amountMicros) => {
+            setGrantNotice(
+              t(locale, "admin.workspaces.billingGrantSaved", {
+                name: workspace.name,
+                amount: formatSignedCreditMicros(amountMicros),
+              }),
+            );
             setReloadTick((previous) => previous + 1);
-            onGranted?.();
+            onGranted?.(amountMicros);
           }}
         />
       ) : null}

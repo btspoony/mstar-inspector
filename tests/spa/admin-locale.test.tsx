@@ -82,6 +82,25 @@ describe("admin App locale plumbing", () => {
     expect(t("zh_CN", "admin.workspaces.grantDialogDescription").length).toBeGreaterThan(0);
   });
 
+  test("grant success and retained-key retry copy interpolates atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.billingGrantSaved", { amount: "+50.00 Credits", name: "Acme" })).toBe(
+      "Granted +50.00 Credits to Acme.",
+    );
+    expect(t("zh_CN", "admin.workspaces.billingGrantSaved", { amount: "+50.00 Credits", name: "Acme" })).toContain(
+      "Acme",
+    );
+    expect(t("zh_CN", "admin.workspaces.billingGrantSaved", { amount: "+50.00 Credits", name: "Acme" })).toContain(
+      "+50.00 Credits",
+    );
+    expect(t("en", "admin.workspaces.billingGrantRetrySubmit")).toBe("Retry Grant Credits");
+    expect(t("zh_CN", "admin.workspaces.billingGrantRetrySubmit")).toBe("重试提交赠予");
+    expect(t("en", "admin.workspaces.billingGrantRetryHint", { key: "intent-123" })).toContain("intent-123");
+    expect(t("en", "admin.workspaces.billingGrantRetryHint", { key: "intent-123" })).toContain("Input retained");
+    expect(t("zh_CN", "admin.workspaces.billingGrantRetryHint", { key: "intent-123" })).toBe(
+      "已保留输入与幂等键 intent-123，可直接重试。",
+    );
+  });
+
   test("billing Sheet labels exist atomically in EN and ZH", () => {
     expect(t("en", "admin.workspaces.billingLotsHeading")).toBe("Credit lots");
     expect(t("zh_CN", "admin.workspaces.billingLotsHeading")).toBe("额度批次");
