@@ -656,6 +656,7 @@ export const enAdmin = {
         "Copy this secret now. It is shown once and cannot be retrieved again after you dismiss it or reload the page.",
       copyAction: "Copy",
       copiedAction: "Copied",
+      copyFailed: "Copy failed. Select the secret and copy it manually.",
       dismissAction: "Dismiss",
       labelColumn: "Label",
       fingerprintColumn: "Fingerprint",

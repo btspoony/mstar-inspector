@@ -8,7 +8,7 @@ import { t, type DictionaryKey } from "../../src/i18n";
 import { enAdmin } from "../../src/i18n/admin/en";
 import { zhCNAdmin } from "../../src/i18n/admin/zh-CN";
 import { ADMIN_PAGES } from "../../src/spa/admin/pages";
-import { OpsKeysPage } from "../../src/spa/admin/OpsKeysPage";
+import { OpsKeysPage, applyOptimisticRevoke } from "../../src/spa/admin/OpsKeysPage";
 import { installDom } from "./dom";
 
 const realFetch = globalThis.fetch;
@@ -213,6 +213,37 @@ describe("ops keys page — shown-once creation", () => {
     }
   });
 
+  test("clipboard rejection shows a localized failure notice and never claims Copied", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const surface = await mount((request) => {
+        if (request.method === "POST") return json({ key: KEY_A, secret: SYNTHETIC_SECRET }, 201);
+        return json({ keys: [KEY_A] });
+      }, locale);
+      try {
+        const input = surface.container.querySelector("#ops-key-label") as DomElement | null;
+        await surface.type(input, "staging-primary");
+        await surface.submit(surface.container.querySelector("form"));
+        Object.defineProperty(surface.win.navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async () => {
+              throw new Error("clipboard denied");
+            },
+          },
+        });
+
+        await surface.click(surface.button(t(locale, "admin.opsKeys.copyAction")));
+        await surface.settle();
+
+        expect(surface.text()).toContain(t(locale, "admin.opsKeys.copyFailed"));
+        expect(surface.text()).not.toContain(t(locale, "admin.opsKeys.copiedAction"));
+        expect(surface.button(t(locale, "admin.opsKeys.copyAction"))).not.toBeNull();
+      } finally {
+        await surface.close();
+      }
+    }
+  });
+
   test("dismiss removes the banner and secret from the document", async () => {
     const surface = await mount((request) => {
       if (request.method === "POST") return json({ key: KEY_A, secret: SYNTHETIC_SECRET }, 201);
@@ -265,6 +296,16 @@ describe("ops keys page — shown-once creation", () => {
 });
 
 describe("ops keys page — revoke confirmation and in-flight protection", () => {
+  test("optimistic revoke never fabricates revokedBy from createdBy", () => {
+    const revokedAt = "2026-12-22T10:00:00.000Z";
+    const optimistic = applyOptimisticRevoke(KEY_A, revokedAt);
+    expect(optimistic.revokedAt).toBe(revokedAt);
+    expect(optimistic.revokedBy).toBeNull();
+    expect(optimistic.revokedBy).not.toBe(KEY_A.createdBy);
+    expect(applyOptimisticRevoke({ ...KEY_A, revokedBy: "ops-other" }, revokedAt).revokedBy).toBe(
+      "ops-other",
+    );
+  });
   test("revoke opens an alertdialog, cancellation sends nothing, confirmation disables in flight then reloads", async () => {
     let keys: unknown[] = [KEY_A, KEY_B];
     const gate = Promise.withResolvers<void>();

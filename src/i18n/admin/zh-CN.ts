@@ -631,6 +631,7 @@ export const zhCNAdmin: AdminDictionary = {
       secretWarning: "请立即复制此密钥。它仅显示一次，关闭提示或刷新页面后将无法再次查看。",
       copyAction: "复制",
       copiedAction: "已复制",
+      copyFailed: "复制失败。请手动选择密钥并复制。",
       dismissAction: "关闭",
       labelColumn: "标签",
       fingerprintColumn: "指纹",

@@ -34,11 +34,16 @@ function windowStamp(iso: string): string {
 
 type ShownSecret = { label: string; secret: string };
 
+export function applyOptimisticRevoke(row: OpsKeyRow, revokedAt: string): OpsKeyRow {
+  return { ...row, revokedAt };
+}
+
 export function OpsKeysPage({ locale }: { locale: Locale }) {
   const { state, reload, update } = useLoaded(readOpsKeys);
   const [label, setLabel] = useState("");
   const [creating, setCreating] = useState(false);
   const [shown, setShown] = useState<ShownSecret | null>(null);
+  const [copyError, setCopyError] = useState(false);
   const [copied, setCopied] = useState(false);
   const [pendingRevoke, setPendingRevoke] = useState<OpsKeyRow | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -52,6 +57,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
       const created = await createOpsKey(label.trim());
       setLabel("");
       setShown({ label: created.key.label, secret: created.secret });
+      setCopyError(false);
       setCopied(false);
       reload();
     } catch (error) {
@@ -69,8 +75,10 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
   async function copySecret(secret: string) {
     try {
       await navigator.clipboard.writeText(secret);
+      setCopyError(false);
       setCopied(true);
     } catch {
+      setCopyError(true);
       setCopied(false);
     }
   }
@@ -82,9 +90,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
     try {
       const revokedAt = await revokeOpsKey(row.id);
       update((keys) =>
-        keys.map((item) =>
-          item.id === row.id ? { ...item, revokedAt, revokedBy: item.createdBy } : item,
-        ),
+        keys.map((item) => (item.id === row.id ? applyOptimisticRevoke(item, revokedAt) : item)),
       );
       reload();
     } catch (error) {
@@ -161,6 +167,9 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
                 </CardHeader>
                 <CardContent className="flex flex-col gap-4">
                   <PageNotice kind="warn" message={t(locale, "admin.opsKeys.secretWarning")} />
+                  {copyError ? (
+                    <PageNotice kind="error" message={t(locale, "admin.opsKeys.copyFailed")} />
+                  ) : null}
                   <div className="flex flex-wrap items-center gap-2">
                     <code
                       data-slot="ops-key-secret-value"
@@ -185,6 +194,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
                       size="sm"
                       onClick={() => {
                         setShown(null);
+                        setCopyError(false);
                         setCopied(false);
                       }}
                     >
