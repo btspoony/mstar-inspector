@@ -47,9 +47,9 @@ message can carry a token verbatim.
 signed machine boundary mounted on the same Worker
 (`app.route("/", opsCommercialApp)`, `src/worker/index.ts`) before the SPA
 dispatch. It never joins the `/_internal_admin` sub-app, never reads the
-session cookie and never widens `isOperatorReadPath`; its admission is the
-signature over the dedicated `OPS_CONTROL_PLANE_SECRET`, not
-`PLATFORM_OPERATORS`.
+session cookie and never widens `isOperatorReadPath`; its admission is an HMAC
+signature verified against every active row of `ops_control_plane_keys` (§ 3.10,
+lifecycle in § 3.11), not `PLATFORM_OPERATORS`.
 
 ### 3. Surfaces
 
@@ -259,9 +259,11 @@ row = default, an invalid value fails loud at the writer, write + audit in one
 batch). The table's name is the honest cost; renaming it later is a mechanical
 migration, not a behaviour change.
 
-The encryption master key is not platform state and no route here reads it:
-`DASHBOARD_ENCRYPTION_KEY` is a deploy-time Worker secret
-(`docs/deploy.md` § Multi-App go-live → *Set DASHBOARD_ENCRYPTION_KEY*). That
+The encryption master key is not platform state and no settings route here
+reads it: `DASHBOARD_ENCRYPTION_KEY` is a deploy-time Worker secret
+(`docs/deploy.md` § Multi-App go-live → *Set DASHBOARD_ENCRYPTION_KEY*). The
+only routes that touch it are the ops-key writes (§ 3.11), which hand it to
+`secretbox` as the encryption key and never store, return or log it. That
 section also states the pre-deploy gate that refuses a malformed key, so an
 operator console whose settings writes answer 500 is debugged against the
 deploy, not against this surface.
@@ -507,10 +509,11 @@ removed; `/api/targets/defaults`, `/repos/all?tab=settings` and
 `opsCommercialApp` (`src/worker/ops-commercial.ts`) is the SaaS-only signed
 machine surface the operations console uses to read commercial state and to preview and
 publish a quota version without a browser session. It is a separate trust
-boundary from the billing Gateway: every request is signed with the dedicated
-Worker secret binding `OPS_CONTROL_PLANE_SECRET` (`src/worker/env.ts`), and
-neither `BILLING_GATEWAY_SECRET` nor `signBillingRequest` is reused. The secret
-is never a `vars` entry. `/api/ops/*` is Worker-first in both Wrangler
+boundary from the billing Gateway: every request is verified against the active
+rows of `ops_control_plane_keys`, credentials an operator mints and revokes at
+`/_internal_admin/ops-keys` (§ 3.11), and neither `BILLING_GATEWAY_SECRET` nor
+`signBillingRequest` is reused. No Worker secret or `vars` entry configures this
+surface. `/api/ops/*` is Worker-first in both Wrangler
 environments and routed in production (`wrangler.jsonc`). Decision record:
 [signed Ops control plane](../../../.agents/adr/implemented/architecture/2026-12-21-signed-ops-control-plane.md).
 
@@ -531,11 +534,18 @@ Request contract:
   actor grammar permits `.`, so a dot-joined string would be ambiguous.
 - The timestamp must be within 300 seconds of the Worker clock on either side;
   the digest is compared in constant time (`timingSafeEqual`).
-- `authorize` runs one order: mode, configuration, query, body, signature,
-  actor. A non-empty query string is refused rather than ignored; a declared or
-  streamed body over 65,536 bytes is refused before the signature is read; the
-  actor grammar is checked only on a signature-valid request; and no store work
-  runs before admission.
+- `authorize` runs one order: mode, key resolution, query, body, signature,
+  actor. Key resolution is
+  `loadActiveOpsControlPlaneSecrets(db, DASHBOARD_ENCRYPTION_KEY)`
+  (`src/store/ops-control-plane-keys.ts`): at most `MAX_ACTIVE_OPS_KEYS` (5)
+  rows with `revoked_at IS NULL`, each decrypted under the AAD
+  `ops_control_plane_keys.secret_enc:<id>`, and the digest is accepted when any
+  one of them matches (`signatureMatchesAny`), so two active keys both
+  authenticate during a rotation and a revoked key stops authenticating on the
+  next request. A non-empty query string is refused rather than ignored; a
+  declared or streamed body over 65,536 bytes is refused before the signature
+  is read; the actor grammar is checked only on a signature-valid request; and
+  no store work runs before admission.
 - Every answer carries `cache-control: no-store`, including an unknown Ops
   path.
 - `ops-console:<actor>` is the exact cross-service audit wire contract: the
@@ -549,11 +559,12 @@ Request contract:
 
 | Condition | Answer |
 |-----------|--------|
-| self-hosted or any other non-SaaS mode | 404, empty body, before any secret or DB read |
-| missing `OPS_CONTROL_PLANE_SECRET` or DB | 503 `ops_control_plane_unconfigured` |
+| self-hosted or any other non-SaaS mode | 404, empty body, from the sub-app middleware before `DB` or any key is read |
+| no `DB`, a missing or malformed `DASHBOARD_ENCRYPTION_KEY`, or zero active rows in `ops_control_plane_keys` | 503 `ops_control_plane_unconfigured` |
+| key resolution fails: DB read fault, malformed envelope, tampered or mis-bound ciphertext, or a different master key | 503 `ops_control_plane_unavailable`; no driver detail |
 | non-empty query string | 400 `ops_query_refused` |
 | body over 65,536 bytes | 413 `payload_too_large` |
-| missing, malformed, stale or mismatched signature | 401 `invalid_signature` |
+| missing, malformed, stale or mismatched signature, or a revoked key | 401 `invalid_signature` |
 | signature-valid actor outside the grammar | 400 `invalid_actor` |
 | invalid body, earlier month date or missing impact | the command's 400 `{ error }` |
 | moved impact, changed rate or duplicate effective date | the command's 409 `{ error }` |
@@ -563,6 +574,58 @@ The state read exposes no workspace row, tenant identifier or secret, and the
 sync watermark exposes no digest. The billing page states what a publish
 materializes (billing and Credits § Automatic quota materialization).
 
+### 3.11 Ops control plane credentials
+
+The signing credentials behind § 3.10 are runtime-managed D1 rows, not a Worker
+secret: this repository's policy for any secret an operator may mint, rotate or
+revoke. Table `ops_control_plane_keys (id TEXT PRIMARY KEY, label TEXT NOT NULL, secret_enc TEXT NOT NULL, fingerprint TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, revoked_by TEXT)` with the index `ops_control_plane_keys_active (revoked_at, created_at)`, created by `migrations/0173_ops_control_plane_keys.sql` with no seed rows: a fresh SaaS deployment answers § 3.10 with `503 ops_control_plane_unconfigured` until an operator generates the first key. The store is `src/store/ops-control-plane-keys.ts`.
+
+- **At rest.** `secret_enc` is a `secretbox` envelope (`createSecretbox`, `src/dashboard/secretbox.ts`) under the deploy-time root key `DASHBOARD_ENCRYPTION_KEY`, bound to its row by the AAD `ops_control_plane_keys.secret_enc:<id>`, so a ciphertext copied to another row fails the GCM tag. The secret is 32 random bytes as 43 base64url characters. `fingerprint` is `sha256:` plus the first 12 hex digits of its digest, so an operator can match a caller's key to a row without seeing it.
+- **Bounded pool.** `mintOpsControlPlaneKey` enforces `MAX_ACTIVE_OPS_KEYS` (5) inside the `INSERT ... SELECT ... WHERE (SELECT COUNT(*) ... revoked_at IS NULL) < 5` statement of the same `db.batch` that appends the audit row, so two concurrent mints cannot both land past the cap. A trimmed `label` of 1..64 characters is the only input; an empty or overlong label is 400 and writes nothing.
+- **Shown once.** `POST` returns the plaintext in its `201` body and nothing else ever does: it is never stored in plaintext, never logged, and the SPA keeps it in component state only.
+- **Metadata only.** `OpsControlPlaneKeyMetadata = { id, label, fingerprint, createdBy, createdAt, revokedAt, revokedBy }` has no ciphertext member. `listOpsControlPlaneKeys` selects those columns only, orders active rows first and then newest, and returns at most `OPS_KEY_LIST_LIMIT` (100) rows.
+- **Revoke is final and immediate.** `revokeOpsControlPlaneKey` updates only a row with `revoked_at IS NULL` and appends its audit row in one `db.batch`; a missing or already-revoked id is `not_found` and writes nothing. § 3.10 reads active rows on every request with no cache, so the revoked key answers `401 invalid_signature` from the next request on. There is no un-revoke and no expiry.
+- **Fail closed.** A missing or malformed `DASHBOARD_ENCRYPTION_KEY` makes the `encryptSecret` call throw `SecretboxKeyError` before any write, so `POST` answers `503 ops_control_plane_unconfigured` and appends no key or audit row. A failed audit insert rolls the key row, or the revocation, back with it.
+
+| Route | Contract |
+|-------|----------|
+| `GET /_internal_admin/api/ops-keys` | `200 { keys: OpsControlPlaneKeyMetadata[] }`. Read-only and unaudited, like every list read. |
+| `POST /_internal_admin/api/ops-keys` | Body `{ label }`; answers `201 { key, secret }`, where `key` is the metadata row and `secret` the plaintext, this once. A non-object body or a label outside 1..64 characters after trimming is `400 { error }`; a sixth active key is `409 ops_key_limit_reached`; an unusable master key is `503 ops_control_plane_unconfigured`. Each success appends `ops_control_plane_key.create`. |
+| `DELETE /_internal_admin/api/ops-keys/:id` | Answers `200 { ok: true, id, revokedAt }`; an id that is not a UUID is `400 { error }` (`isOpsKeyId`), an unknown or already-revoked id is `404 ops_key_not_found`, and neither writes. Each success appends `ops_control_plane_key.revoke`. |
+
+All three sit in the local `ADMIN_ROUTES` table of `src/admin/index.ts` behind
+the operator gate (`operatorLogin`), `sameOriginGuard` and the D1 primary
+session (`adminMutationDb` for both writes); every answer carries
+`cache-control: private, no-store`. Validation lives in
+`src/admin/ops-control-plane-keys.ts`. Self-hosted registers none of them, as
+for every admin route.
+
+The console page is `OpsKeysPage` (`src/spa/admin/OpsKeysPage.tsx`), page id
+`ops-keys` in `ADMIN_PAGES` (`src/spa/admin/pages.ts`, nav label
+`admin.nav.opsKeys`), lazy-loaded by `src/spa/admin/main.tsx` and served at
+`/_internal_admin/ops-keys`. It reads `readOpsKeys` and writes `createOpsKey`
+and `revokeOpsKey` (`src/spa/admin/api.ts`) through the same-origin `write`
+helper, and renders, under the `admin.opsKeys.*` dictionary in EN and ZH:
+
+- a label form whose submit (`admin.opsKeys.generateAction`) is disabled while
+  the create is in flight;
+- a shown-once banner (`admin.opsKeys.secretWarning`) carrying the plaintext, a
+  Copy action (`copyAction` / `copiedAction`, with `copyFailed` when the
+  clipboard refuses) and a Dismiss action (`dismissAction`). The secret lives
+  only in component state: Dismiss, a reload or leaving the page clears it, and
+  nothing is written to local or session storage;
+- the metadata table — label with fingerprint, created by with time, an
+  Active/Revoked status with the revocation time — which never receives the
+  secret or the ciphertext;
+- a revoke confirmation `alertdialog` (`revokeConfirmTitle`,
+  `revokeConfirmDescription`) whose confirm action is disabled while the revoke
+  is in flight and whose initial focus is Cancel.
+
+A refused write renders `admin.opsKeys.createFailed` or
+`admin.opsKeys.revokeFailed` with the server's `{ error }` as
+`admin.refusalDetail`. The copy is complete in `src/i18n/admin/en.ts` and
+`src/i18n/admin/zh-CN.ts`.
+
 ### 4. Platform audit
 
 Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COLLATE NOCASE, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL)` with an index on `(created_at)`.
@@ -570,7 +633,11 @@ Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COL
 Written for: flag toggles, workspace plan changes
 (`workspace.plan.set`, §3.8), quota publication
 (`quota.profile.create`, §3.7 — from the admin console under the signed-in
-operator, from the Ops surface under `ops-console:<actor>`, §3.10), Credits grants
+operator, from the Ops surface under `ops-console:<actor>`, §3.10), the Ops
+credential mint and revoke (`ops_control_plane_key.create` and
+`ops_control_plane_key.revoke`, §3.11 — `target_type` `ops_control_plane_key`,
+`target_id` the key id, `detail_json` `{ label, fingerprint }` and never the
+secret or the ciphertext), Credits grants
 (`workspace.credit.grant`, §3.8), the billing grace and low-balance threshold
 settings (`runtime.billing_past_due_grace.set` and
 `runtime.billing_low_balance_warn_percent.set`, §3.8), the scheduling runtime writes
@@ -661,6 +728,13 @@ string — the mode is a separate conjunct.
   store work runs, and a query string is refused, never ignored.
 - The Ops surface shares the admin quota commands: one parser, one month-start
   guard and one publish path, audited as `ops-console:<actor>`.
+- An Ops credential exists in plaintext only in the `201` answer that minted
+  it: `ops_control_plane_keys` stores a `secretbox` envelope bound to its row id,
+  and no list, audit row, log or error answer carries the secret or the
+  ciphertext.
+- At most five Ops credentials are active at once; a mint past the cap is
+  `409 ops_key_limit_reached` and writes nothing, and a revoke is final and
+  takes effect on the next Ops request.
 
 ## Where it lives
 
@@ -679,8 +753,11 @@ string — the mode is a separate conjunct.
   parsers/readers/writers and the key-domain registry.
 - `src/dashboard/apps-store.ts`: the bot-scope transition and its audit row.
 - `src/admin/quota-versions.ts`: quota version snapshot, impact preview, publication validation and atomic audit write; `createQuotaVersion` with its atomic immediate materialization, and the shared `runQuotaPreview` / `runQuotaPublish` commands both operator surfaces call.
-- `src/worker/ops-commercial.ts`: `opsCommercialApp` — the signed state, preview and publish routes, their canonical string, bounded-body reader and admission order (§3.10).
-- `src/worker/env.ts`: `OPS_CONTROL_PLANE_SECRET`, the dedicated optional Worker secret binding (§3.10).
+- `src/worker/ops-commercial.ts`: `opsCommercialApp` — the signed state, preview and publish routes, their canonical string, bounded-body reader, admission order and verification against every active credential (`signatureMatchesAny`, §3.10).
+- `src/store/ops-control-plane-keys.ts` and `migrations/0173_ops_control_plane_keys.sql`: `ops_control_plane_keys`, its `ops_control_plane_keys_active` index, `MAX_ACTIVE_OPS_KEYS`, `OPS_KEY_LIST_LIMIT`, `OpsControlPlaneKeyMetadata`, `mintOpsControlPlaneKey`, `listOpsControlPlaneKeys`, `revokeOpsControlPlaneKey` and `loadActiveOpsControlPlaneSecrets` (§3.10, §3.11).
+- `src/admin/ops-control-plane-keys.ts`: the ops-key route validation and adapters — `parseOpsKeyLabel`, `isOpsKeyId`, `createOpsKey`, `listOpsKeys`, `revokeOpsKey` (§3.11).
+- `src/spa/admin/OpsKeysPage.tsx`: the Ops credentials console behind page id `ops-keys` (§3.11).
+- `src/dashboard/secretbox.ts`: `createSecretbox` and `SecretboxKeyError`, the at-rest envelope bound to one row id (§3.11).
 - `wrangler.jsonc`: `/api/ops/*` in both `assets.run_worker_first` lists and the production route.
 - `src/store/billing-catalog.ts`: `planCatalogMaterializationForQuota`, `materializeCatalogForActiveQuota`, `listCoveringCatalogVersions`, `readBillingCatalogSync` and the `quotaTermsForCeiling` calculator behind §3.7 publication.
 - `src/spa/admin/QuotaVersionsPage.tsx`: the Credits-first quota version form and details (§3.7).
@@ -700,4 +777,4 @@ string — the mode is a separate conjunct.
 
 ## Change obligations
 
-Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together. A change to the Ops canonical string, its headers, skew window, body cap, admission order or error codes updates § 3.10, the signed Ops control plane decision record and `tests/worker/ops-commercial.test.ts` together.
+Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, or the plan-override path — updates this page and [billing and Credits](billing-and-credits.md) together. A change to the Ops canonical string, its headers, skew window, body cap, admission order or error codes updates § 3.10, the signed Ops control plane decision record and `tests/worker/ops-commercial.test.ts` together. A change to the Ops credential pool — its table, active cap, AAD prefix, list limit, audit actions or failure mapping — updates § 3.11, the same decision record and `tests/store/ops-control-plane-keys.test.ts` together.
