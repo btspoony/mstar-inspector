@@ -6173,6 +6173,113 @@ describe("Wire 2 Top-Up purchase and refund", () => {
     ]);
   });
 
+  test("a distinct delivery reusing a purchaseRef with identical terms conflicts with no second effect", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    const purchase = topupPurchase({ quantity: 2, amountCents: 2000 });
+    expect(await applyOn(database, purchase)).toEqual({
+      kind: "applied",
+      sequence: 1,
+      type: "credit.top_up_purchased",
+    });
+    const before = {
+      lots: factsOf(database).lots(),
+      entries: factsOf(database).entries(),
+      purchases: topupPurchases(database),
+    };
+
+    expect(
+      await applyOn(
+        database,
+        topupPurchase({
+          sourceEventId: "evt-topup-1-reuse",
+          sequence: 2,
+          quantity: 2,
+          amountCents: 2000,
+        }),
+      ),
+    ).toEqual({ kind: "conflict" });
+
+    expect({
+      lots: factsOf(database).lots(),
+      entries: factsOf(database).entries(),
+      purchases: topupPurchases(database),
+    }).toEqual(before);
+    expect(factsOf(database).inbox()).toEqual([
+      { source_event_id: "evt-topup-1", sequence: 1, outcome: "applied" },
+    ]);
+  });
+
+  test("a distinct delivery reusing a purchaseRef with changed terms conflicts with no second effect", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    expect(
+      await applyOn(database, topupPurchase({ quantity: 2, amountCents: 2000 })),
+    ).toEqual({
+      kind: "applied",
+      sequence: 1,
+      type: "credit.top_up_purchased",
+    });
+    const before = {
+      lots: factsOf(database).lots(),
+      entries: factsOf(database).entries(),
+      purchases: topupPurchases(database),
+    };
+
+    expect(
+      await applyOn(
+        database,
+        topupPurchase({
+          sourceEventId: "evt-topup-1-reuse",
+          sequence: 2,
+          quantity: 1,
+          amountCents: 1000,
+        }),
+      ),
+    ).toEqual({ kind: "conflict" });
+
+    expect({
+      lots: factsOf(database).lots(),
+      entries: factsOf(database).entries(),
+      purchases: topupPurchases(database),
+    }).toEqual(before);
+    expect(factsOf(database).inbox()).toEqual([
+      { source_event_id: "evt-topup-1", sequence: 1, outcome: "applied" },
+    ]);
+  });
+
+  test("a concurrent purchase with the same purchaseRef conflicts and leaves one financial effect", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    const winner = topupPurchase({ sourceEventId: "evt-topup-win", sequence: 1, quantity: 2, amountCents: 2000 });
+    const loser = topupPurchase({ sourceEventId: "evt-topup-lose", sequence: 2, quantity: 1, amountCents: 1000 });
+    const racing = raceBeforeBatch(database, () => applyOn(database, winner));
+
+    expect(await applyOn(racing, loser)).toEqual({ kind: "conflict" });
+
+    expect(topupPurchases(database)).toHaveLength(1);
+    expect(topupPurchases(database)[0]).toMatchObject({
+      purchase_ref: "buy-1",
+      lot_id: `top_up:${WORKSPACE}:buy-1`,
+      quantity: 2,
+      amount_cents: 2000,
+    });
+    expect(factsOf(database).lots()).toEqual([
+      { id: `top_up:${WORKSPACE}:buy-1`, source: "top_up", remaining_micros: 200_000_000 },
+    ]);
+    expect(factsOf(database).entries()).toEqual([
+      {
+        id: `grant:top_up:${WORKSPACE}:buy-1`,
+        lot_id: `top_up:${WORKSPACE}:buy-1`,
+        kind: "grant",
+        amount_micros: 200_000_000,
+      },
+    ]);
+    expect(factsOf(database).inbox()).toEqual([
+      { source_event_id: "evt-topup-win", sequence: 1, outcome: "applied" },
+    ]);
+  });
+
   test("refund treats amountCents as the original total and refuses unknown, mismatched and out-of-bounds states", async () => {
     const database = db();
     seedTopupVersion(database);

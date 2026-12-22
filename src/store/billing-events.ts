@@ -332,6 +332,11 @@ function refundRevocationEntryId(event: BillingEventEnvelope, lotId: string): st
   return `${refundRevocationPrefix(event)}${lotId}`;
 }
 
+/** The self-delimiting identity of one delivery, used for ledger fence ids. */
+function deliveryFrame(event: BillingEventEnvelope): string {
+  return `${event.source.length}:${event.source}:${event.sourceEventId.length}:${event.sourceEventId}`;
+}
+
 /** `ceil(unused × amount ÷ remainingValue)`, capped at the unused balance. */
 function proportionalRevoke(
   unusedMicros: number,
@@ -1512,6 +1517,20 @@ async function subscriptionTransitionStatements(
 
     case "credit.top_up_purchased": {
       const { purchaseRef, packId, packVersionId, quantity, amountCents } = event.payload;
+      // A distinct delivery reusing a purchaseRef is a conflicting sale, not a
+      // second grant. The fence aborts the batch when a concurrent writer
+      // recorded this purchase between the pre-read and the write.
+      statements.push(
+        ledgerFence(db, {
+          id: `topup-purchase-precedent:${deliveryFrame(event)}`,
+          workspaceId: event.workspaceId,
+          nowIso,
+          conditionSql: `EXISTS (
+              SELECT 1 FROM billing_topup_purchases
+               WHERE workspace_id = ?1 AND purchase_ref = ?2)`,
+          binds: [event.workspaceId, purchaseRef],
+        }),
+      );
       const version = await readTopupCatalogVersion(db, packVersionId);
       if (version === null) {
         throw new Error(`unknown Top-Up pack version '${packVersionId}'`);
@@ -1629,10 +1648,10 @@ async function subscriptionTransitionStatements(
         kind === "full"
           ? lot.remaining_micros
           : computeTopupRevokeMicros(lot.remaining_micros, deltaCents, remainingValueCents);
-      const deliveryFrame = `${event.source.length}:${event.source}:${event.sourceEventId.length}:${event.sourceEventId}`;
+      const frame = deliveryFrame(event);
       statements.push(
         ledgerFence(db, {
-          id: `topup-refund-precedent:${deliveryFrame}`,
+          id: `topup-refund-precedent:${frame}`,
           workspaceId: event.workspaceId,
           nowIso,
           conditionSql: `NOT EXISTS (
@@ -1689,7 +1708,7 @@ async function subscriptionTransitionStatements(
           purchaseRef,
         ),
         ledgerFence(db, {
-          id: `topup-refund-fence:${deliveryFrame}`,
+          id: `topup-refund-fence:${frame}`,
           workspaceId: event.workspaceId,
           nowIso,
           conditionSql: `(SELECT refunded_cents FROM billing_topup_purchases
@@ -1834,6 +1853,18 @@ export async function applyBillingEvent(
       if (order?.occupied) return { kind: "conflict" };
       return recordStaleReceipt(db, event, parsed.payloadHash, nowIso);
     }
+  }
+
+  if (event.type === "credit.top_up_purchased") {
+    // A distinct delivery for an already-recorded purchaseRef conflicts before
+    // any preparation; the exact same-sourceEventId replay above is a duplicate.
+    const recorded = await db
+      .prepare(
+        `SELECT 1 AS found FROM billing_topup_purchases WHERE workspace_id = ?1 AND purchase_ref = ?2`,
+      )
+      .bind(event.workspaceId, event.payload.purchaseRef)
+      .first<{ found: number }>();
+    if (recorded !== null) return { kind: "conflict" };
   }
 
   type Prepared =
@@ -1993,6 +2024,18 @@ export async function applyBillingEvent(
       // sender retries instead of being told a dropped event succeeded.
       const raced = await classifyInboxRace(db, event, parsed.payloadHash, local);
       if (raced !== null) return raced;
+      if (event.type === "credit.top_up_purchased") {
+        // The purchase fence aborted this batch because a concurrent delivery
+        // recorded the same purchaseRef first: the loser is a conflict, not a
+        // retryable storage fault, and writes no receipt.
+        const recorded = await db
+          .prepare(
+            `SELECT 1 AS found FROM billing_topup_purchases WHERE workspace_id = ?1 AND purchase_ref = ?2`,
+          )
+          .bind(event.workspaceId, event.payload.purchaseRef)
+          .first<{ found: number }>();
+        if (recorded !== null) return { kind: "conflict" };
+      }
       if (!(await workspaceExists(db, event.workspaceId))) {
         return { kind: "refused", reason: `workspace '${event.workspaceId}' is retired` };
       }
