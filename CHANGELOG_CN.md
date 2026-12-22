@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-22
+
+### Added
+
+- **签名 Ops 商业控制面**：新增仅 SaaS 可用的 `GET /api/ops/commercial/state`、`POST /api/ops/commercial/preview` 和 `POST /api/ops/commercial/publish`。operations console 通过覆盖精确请求字节的 HMAC 签名读取配额与目录状态、发布配额版本，签名会对照所有处于活跃状态的 D1 Ops 凭据逐一验证。原先单一的 Worker secret 绑定已彻底移除，也不再新增替代绑定：`DASHBOARD_ENCRYPTION_KEY` 是唯一的根密钥，Ops 的请求头与规范签名字符串保持不变。自托管部署在读取任何数据库或密钥之前返回 404；没有活跃密钥或根密钥缺失/格式错误时返回 503 `ops_control_plane_unconfigured`；密文损坏或数据库读取失败返回 503 `ops_control_plane_unavailable`；所有响应都带 `cache-control: no-store`；查询字符串一律拒绝。发布与 admin 控制台走同一套预览影响、月初和重复校验，审计 actor 记为 `ops-console:<actor>`。
+- **Operator 管理的 Ops 凭据**：operator 无需部署即可在 `/_internal_admin/ops-keys`（或 `GET`/`POST`/`DELETE /_internal_admin/api/ops-keys`）铸造、查看和吊销 Ops 凭据，全程受现有 operator 门禁与同源性校验保护。密钥在 D1 中以绑定行 ID 的 AAD 加密存储；明文（43 字符 base64url）仅在创建时返回一次，并提供复制与关闭控件；列表响应和审计行只记录元数据（`label`、`sha256:` 指纹、创建者与时间戳），绝不包含明文或密文。最多同时存在 5 个活跃凭据——第 6 次铸造返回 409 `ops_key_limit_reached`。轮换采用先铸造再吊销：新密钥铸造后立即生效并与旧密钥并存，吊销旧密钥后下一次请求即不再通过验证。系统不提供自动轮换、过期策略或对已关闭明文的自助找回；明文一旦关闭或遗失，只能铸造新密钥替换。
+- **目录自动物化**：立即生效的配额版本在发布时于同一批次追加对应的不可变 `billing_catalog_versions` 行，报价无需手动推送 Gateway 即可看到新条款。每次 SaaS 定时触发都会幂等地物化到期的配额切换，且不阻塞其他 cron 通道。之后未变化的 Gateway 推送会报告 `unchanged`；物化过程从不读写 Gateway 的 `billing_catalog_sync` 水位。
+- **配额发布响应**：admin 控制台的 `POST /_internal_admin/api/quota-versions` 与 Ops 发布路由现在返回 `materializedPlans`（插入实际改变了状态的 `{ planId, catalogVersionId, effectiveFrom }` 行），接受等于当月第一个 UTC 日的 `effectiveFrom`，并在暂存条款无法表示为 Credits 时返回 400。
+- **Credits 优先的配额版本**：admin 的 Quota Versions 页面以整数 Credits 输入月度额度，内部 RP 上限只作为次要的辅助文本显示。无法换算为整数 Credits 的历史 RP 上限会 fail closed，直到被替换。生效日期文案现在说明：当天生效的版本立即作用于新的 Free 工作区以及新购或续费的付费报价，已经绑定版本的工作区则在下一个 UTC 月界切换。
+
 ## [1.8.2] - 2026-12-21
 
 ### Changed
