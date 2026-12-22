@@ -346,6 +346,19 @@ describe("Ops commercial admission", () => {
     expectNoStore(corrupt);
     expect(await corrupt.json()).toEqual({ error: "ops_control_plane_unavailable" });
 
+    const unknownKeyDb = createMigratedTestD1();
+    await seedActiveKey(unknownKeyDb);
+    const stored = unknownKeyDb.raw.query("SELECT secret_enc FROM ops_control_plane_keys").get() as {
+      secret_enc: string;
+    };
+    const segments = stored.secret_enc.split(".");
+    segments[1] = "secondary";
+    seed(unknownKeyDb, "UPDATE ops_control_plane_keys SET secret_enc = ?", segments.join("."));
+    const unknownKey = await opsFetch({ env: envFor(unknownKeyDb) });
+    expect(unknownKey.status).toBe(503);
+    expectNoStore(unknownKey);
+    expect(await unknownKey.json()).toEqual({ error: "ops_control_plane_unavailable" });
+
     const fault = await opsFetch({ env: envFor(faultDb()) });
     expect(fault.status).toBe(503);
     expectNoStore(fault);
@@ -866,16 +879,38 @@ describe("Ops commercial quota commands", () => {
 
   test("store faults on state, preview and publish return the generic 503", async () => {
     await withSystemTime(NOW, async () => {
-      const db = faultDb();
+      const base = createMigratedTestD1();
+      await seedActiveKey(base);
+      let admissionReads = 0;
+      let handlerFaults = 0;
+      const db = {
+        raw: base.raw,
+        prepare(query: string) {
+          if (query.includes("FROM ops_control_plane_keys")) {
+            admissionReads += 1;
+            return base.prepare(query);
+          }
+          handlerFaults += 1;
+          throw new Error("handler store fault");
+        },
+        batch(statements: Parameters<TestD1["batch"]>[0]) {
+          return base.batch(statements);
+        },
+      } as unknown as TestD1;
+      const env = envFor(db);
       for (const [method, path, body] of [
         ["GET", STATE_PATH, undefined],
         ["POST", PREVIEW_PATH, JSON.stringify(candidate())],
         ["POST", PUBLISH_PATH, JSON.stringify(candidate())],
       ] as const) {
-        const response = await opsFetch({ method, path, body, env: envFor(db) });
+        const admissionBefore = admissionReads;
+        const faultsBefore = handlerFaults;
+        const response = await opsFetch({ method, path, body, env });
         expect(response.status, path).toBe(503);
         expectNoStore(response);
-        expect(await response.json()).toEqual({ error: "ops_control_plane_unavailable" });
+        expect(await response.json(), path).toEqual({ error: "ops_control_plane_unavailable" });
+        expect(admissionReads, path).toBeGreaterThan(admissionBefore);
+        expect(handlerFaults, path).toBeGreaterThan(faultsBefore);
       }
     });
   });

@@ -415,7 +415,7 @@ describe("ops control plane active secret loading", () => {
     expect(await loadActiveOpsControlPlaneSecrets(db, btoa("short"))).toEqual({ kind: "unconfigured" });
   });
 
-  test("maps copied ciphertext, tampered ciphertext, wrong key, malformed envelopes and DB faults to unavailable", async () => {
+  test("maps copied ciphertext, tampered ciphertext, wrong key, unknown keyId, malformed envelopes and DB faults to unavailable", async () => {
     const shared = createMigratedTestD1();
     const first = await mint(shared, "first", NOW);
     const second = await mint(shared, "second", LATER);
@@ -456,6 +456,19 @@ describe("ops control plane active secret loading", () => {
       .prepare("UPDATE ops_control_plane_keys SET secret_enc = 'garbage' WHERE id = ?")
       .run(corrupt.key.id);
     expect(await loadActiveOpsControlPlaneSecrets(malformed, MASTER_KEY)).toEqual({
+      kind: "unavailable",
+    });
+
+    const unknownKey = createMigratedTestD1();
+    const active = await mint(unknownKey, "primary", NOW);
+    if (active.kind !== "ok") throw new Error("expected ok");
+    const activeRow = keyRows(unknownKey)[0]!;
+    const segments = activeRow.secret_enc.split(".");
+    segments[1] = "secondary";
+    unknownKey.raw
+      .prepare("UPDATE ops_control_plane_keys SET secret_enc = ? WHERE id = ?")
+      .run(segments.join("."), active.key.id);
+    expect(await loadActiveOpsControlPlaneSecrets(unknownKey, MASTER_KEY)).toEqual({
       kind: "unavailable",
     });
 

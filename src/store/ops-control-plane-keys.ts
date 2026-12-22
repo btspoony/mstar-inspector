@@ -1,4 +1,4 @@
-import { createSecretbox, SecretboxKeyError } from "../dashboard/secretbox";
+import { createSecretbox, SecretboxKeyError, validateSecretboxKey } from "../dashboard/secretbox";
 import { base64urlEncode } from "../dashboard/session";
 import type { D1Like } from "./types";
 
@@ -169,7 +169,8 @@ export async function revokeOpsControlPlaneKey(
 /**
  * Resolve every active credential for the Ops consumer, at most five rows.
  * A missing/malformed master key or zero active rows is `unconfigured`;
- * corrupt/tampered ciphertext, decrypt failure or DB failure is `unavailable`.
+ * corrupt/tampered ciphertext (including an unknown keyId), decrypt failure
+ * or DB failure is `unavailable`.
  */
 export async function loadActiveOpsControlPlaneSecrets(
   db: D1Like,
@@ -192,13 +193,18 @@ export async function loadActiveOpsControlPlaneSecrets(
     return { kind: "unavailable" };
   }
   if (rows.length === 0) return { kind: "unconfigured" };
+  try {
+    await validateSecretboxKey(masterKey);
+  } catch (err) {
+    if (err instanceof SecretboxKeyError) return { kind: "unconfigured" };
+    return { kind: "unavailable" };
+  }
   const box = createSecretbox(masterKey);
   const secrets: string[] = [];
   for (const row of rows) {
     try {
       secrets.push(await box.decryptSecret(row.secret_enc, `${AAD_PREFIX}${row.id}`));
-    } catch (err) {
-      if (err instanceof SecretboxKeyError) return { kind: "unconfigured" };
+    } catch {
       return { kind: "unavailable" };
     }
   }
