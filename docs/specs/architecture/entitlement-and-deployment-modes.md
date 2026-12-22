@@ -359,11 +359,21 @@ common to both.
   bound. A REPLAY is the exception: a token that already paid is benign even if
   its bot's row has since left the domain, and reporting a refusal would raise a
   failure row for a run that was charged correctly.
-- **Two ceilings, plan first.** The consuming workspace's plan month
-  (`quota_profile_plans.monthly_rp` of its bound profile) counts ONLY
-  `source = 'shared'` rows. On top of it sits the bot's own ceiling:
+- **Credit admission first, then the bot ceiling.** On the commercial SaaS
+  path a shared bot is admitted by spendable Credits, not by the plan month:
+  the relay compares `balanceMicros - reservedMicros` from the zero-write
+  `resolveEffectiveCreditPosition` read with the candidate's Credit price
+  `roundHalfUp(rpFor(level, multiplier, profile) × 1_000_000 ÷
+  coveringCatalogVersion.rp_per_credit)`, where the rate is the workspace
+  plan's covering `billing_catalog_versions` row at the delivery instant
+  (`listCoveringCatalogVersions`), never the live quota profile's. Spendable
+  Credits equal to the price are admitted; anything below is refused. The plan
+  month (`quota_profile_plans.monthly_rp`) does not gate enqueue — it stays a
+  configuration-presence check (`planMonthlyRp` refuses a profile that omits
+  the plan's ceiling) and its `usage_events` rows stay metering. On top
+  of Credit admission sits the bot's own ceiling, still in RP:
   `bot_quota_overrides.monthly_rp` for that workspace when present, else
-  `review_bots.monthly_rp`, else none. `null` is unlimited at either level.
+  `review_bots.monthly_rp`, else none. `null` is unlimited at that level.
 - **The month binding is an RP-only fact.** On a charge with no Credit
   authorization, a workspace's month is pinned to one profile by
   `workspace_quota_binding (workspace_id, month, profile_id)`, primary key
@@ -387,13 +397,15 @@ common to both.
   commercial batch neither reads nor writes `workspace_quota_binding`: a
   month's binding cannot override the authorization, and an authorization
   cannot pin a month for later reviews.
-- **An own bot is metered but never refused for RP quota.** A bot whose
-  `workspace_id` is the consuming workspace's bypasses both ceilings: the relay
-  selects it by ownership alone, BEFORE any profile read, month sum, ceiling
-  read or capability check. Its RP is still recorded per bot, for display.
-  Metered is not exempt, and a shared bot stays fully metered at both levels.
-  This exemption is about the RP ceiling only: a commercial own-bot review still
-  needs its Credit authorization and can be refused for insufficient Credits.
+- **An own bot is metered but never refused at enqueue.** A bot whose
+  `workspace_id` is the consuming workspace's bypasses Credit admission and the
+  bot ceiling: the relay selects it by ownership alone, BEFORE any profile,
+  Credit or catalog read, month sum, ceiling read or capability check. Its RP
+  is still recorded per bot, for display. Metered is not exempt, and a shared
+  bot stays fully metered and admitted by its Credit price and bot ceiling.
+  This exemption is about the enqueue gate only: a commercial own-bot review
+  still needs its Credit authorization and can be refused for insufficient
+  Credits.
 - **`0` is the pre-metering sentinel.** `rpFor` is `>= 1` by construction, so no
   metered row can hold 0: rows written before the column default to 0 and
   contribute nothing to any ceiling, and the column stays non-nullable with no
@@ -411,14 +423,18 @@ common to both.
   AT ENQUEUE, in the shared-bot gate's shape: the Check is still attached and
   settles `neutral` on that gate's skip success path (the same one, and the same
   conditional boundary, § 5 above), one terminal failure row is recorded — under
-  the `quota` stage for either ceiling (`QUOTA_STAGE`, in
+  the `quota` stage for either refusal (`QUOTA_STAGE`, in
   `PAGING_EXCLUDED_STAGES` but not `ATTRIBUTION_EXCLUDED_STAGES`: visible on the
   dashboard, excluded from infrastructure paging), the `entitlement` stage for a
-  capability refusal or an empty chain — and nothing is sent, claimed or
-  started. Both ceilings compare `used + cost > limit`, so a review whose cost
-  exactly fills the remaining headroom is admitted and everything above it is
-  refused — and a month already AT its ceiling refuses every review, because the
-  cheapest one costs 1 RP.
+  capability refusal, an unreadable gate or an empty chain — and nothing is
+  sent, claimed or started. Credit admission refuses when spendable Credits
+  fall below the candidate's price and admits exact equality; the bot ceiling
+  compares `used + cost > limit`, so a review whose cost exactly fills the
+  remaining headroom is admitted and everything above it is refused — and a bot
+  already AT its ceiling refuses every review, because the cheapest one costs
+  1 RP. Credit admission writes nothing: no hold is opened and no lot, entry or
+  binding row is touched; the pre-sandbox `authorizeReviewExecution` remains the
+  only writer of a reservation.
 - **One refusal per delivery, plan before bot before capability.**
   `selectReviewBot` walks the install's chain in position order, takes the first
   bot that passes, and remembers why the rest did not: `quota-plan` outranks
@@ -426,15 +442,23 @@ common to both.
   `shared-bot-not-included`; an empty chain refuses `no-review-bot`. A bot whose
   owner stopped sharing is SKIPPED before any read rather than refused, which is
   what keeps an own bot further down the chain reachable. The two quota
-  refusals carry different author-facing sentences — one names the workspace's
-  plan allowance for shared bots, the other the bot's allowance for this
-  workspace — because the author's next step differs.
+  refusals carry different author-facing sentences, because the author's next
+  step differs: `quota-plan` carries the neutral `QUOTA_PLAN_SKIP_REASON` —
+  "the workspace's Credits are exhausted; a workspace admin can top up Credits
+  or manage billing in Mstar Inspector" — which names no workspace, plan,
+  balance figure or plan tier because the Check is public; `quota-bot` names
+  the bot's own month allowance for this workspace.
 - **A gate that cannot answer refuses, and says so.** Any fault in the enqueue
   decision — a store error, an empty `quota_profiles`, or a plan with no ceiling
   row in the judging profile — is a REFUSAL, not a failed request: the delivery
   is skipped on the `entitlement` stage with the
   `ENTITLEMENT_UNREADABLE_SKIP_REASON` sentence, the route still answers 200,
-  and one structured warn carries the cause. The third case is the only one an
+  and one structured warn carries the cause. The relay returns the same
+  `entitlement-unreadable` refusal, as an ordinary verdict rather than a fault
+  and so without a warn, when a commercial workspace has no covering catalog
+  snapshot, when its stored `rp_per_credit` is outside the safe-integer
+  domain, or when the candidate price cannot be represented; each refuses
+  before any billing write. The ceiling case is the only one an
   operator can cause and cannot see on the affected surface, so
   `GET /_internal_admin/api/quota-versions` reports `uncoveredPlanIds` — the
   plan ids the version in force states no ceiling for — and the console's quota
@@ -502,6 +526,15 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   debit ends the attempt before a runner starts; it is never reported as a
   degraded metering outcome. Those refusals land on the `quota` or `entitlement`
   failure stage, not the non-blocking `usage` catch.
+- **Enqueue Credit admission is a read, not a reservation.** The relay's
+  shared-bot admission (`selectReviewBot` in `src/worker/select-review-bot.ts`)
+  compares spendable Credits with the candidate's price and writes nothing; it
+  runs on the webhook delivery, before any queue claim, and its refusal lands
+  on the `quota` stage with no hold, lot, entry or binding row. The operator
+  `unlimited` tier skips it and reads no Credit table; `self-hosted` never
+  reaches it; an own bot never reads it. A Top-Up or comp lot therefore admits
+  a shared bot exactly like an included one, because admission looks only at
+  the spendable total.
 - **The tiers stay distinct.** `self-hosted` is non-commercial: it performs no
   billing read and debits no Credits. The operator `unlimited` tier is the same
   non-commercial answer inside SaaS. A sold plan, including one whose review
@@ -516,8 +549,9 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 ## Invariants
 
 - Free slots count memberships, not ownership.
-- `usage_events.rp` is the ceiling's input: the ledger is metering AND the
-  evidence the next enqueue is judged on. A row's `rp` is written by the same
+- `usage_events.rp` is the bot ceiling's input: the ledger is metering AND the
+  evidence the per-bot ceiling at enqueue is judged on. A commercial
+  workspace's plan month is metering only. A row's `rp` is written by the same
   statement as its `seq`, and 0 marks a row that predates the column.
 - On the RP-only path, `workspace_quota_binding` has ONE writer: the metering
   batch that appends a workspace's first usage row of the month, which binds
@@ -538,11 +572,13 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   `rp_per_credit` — the month's bound profile on the RP-only path, the
   authorization's pinned profile on a commercial settlement. No profile column
   and no key source scales a charge.
-- A workspace's own bot is metered but never refused by the RP quota gate: the
-  plan month counts `source = 'shared'` rows only, and the relay admits an own
-  bot before any quota read. Commercial Credit authorization is a separate
-  gate: a SaaS own-bot review still needs its Credits and is refused when the
-  balance is insufficient.
+- A workspace's own bot is metered but never refused at enqueue: the relay
+  admits an own bot before any quota, Credit or catalog read. Commercial Credit
+  authorization is a separate gate: a SaaS own-bot review still needs its
+  Credits and is refused when the balance is insufficient.
+- A commercial shared bot is admitted by spendable Credits against the covering
+  catalog version's `rp_per_credit`, never by the plan month and never by a
+  live quota profile's rate; the admission is zero-write.
 - Workspace soft deletion and `PLATFORM_OPERATORS` / `isPlatformOperator` parsing are unchanged.
 - Unlimited means `null`, never a numeric sentinel.
 - Every plan verdict is minted by `checkEntitlement` in
@@ -569,7 +605,7 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 - `src/store/review-credits.ts`: `authorizeReviewExecution` (the pre-start commercial reservation) and `releaseCreditAuthorization`.
 - `src/pipeline/review-attempt-execution.ts`: `preflightPrepareCredit`, `InsufficientCreditsError` and `BillingAuthorizationError` (the financial split from the non-blocking metering boundary).
 - `src/store/quota-store.ts`: `resolveQuotaProfile` (the profile in force), `resolveWorkspaceQuotaProfile` (THE resolver over the binding), `resolveWorkspaceMonthlyQuota`, `readBotMultiplier`, `rpFor`, `quotaMonth`, `quotaSpent`, `quotaStartsOn`.
-- `src/worker/select-review-bot.ts`: `selectReviewBot` (the relay: chain order, own-bot shortcut, plan month then bot month), `readChain`, `readBotCeiling`.
+- `src/worker/select-review-bot.ts`: `selectReviewBot` (the relay: chain order, the own-bot zero-read shortcut, then for a shared bot the plan capability, Credit admission by the covering catalog rate against spendable Credits, and the bot month), `readChain`, `RelayRefusal`, `RelayOutcome`.
 - `src/dashboard/quota-faces.ts`: the tenant quota face's read of the same resolver.
 - `src/admin/quota-versions.ts`: the version list, `uncoveredPlanIds`, `previewQuotaImpact` (which counts only unbound workspaces).
 - `migrations/0031_plans_usage.sql`, `migrations/0032_unlimited_plan.sql`, `migrations/0061_plan_shared_bot_allowed.sql`: catalogue, nullable column, capability.
@@ -581,4 +617,4 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 
 ## Change obligations
 
-Update this page with any catalogue, resolution, guard, wire or mode-rendering change. Shared-bot visibility surfaces read the capability only through `resolveWorkspacePlan(...).sharedBotAllowed` and keep `github_apps.scope = 'shared'` platform Apps outside the gate. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together. Any change to the metering-versus-Credit boundary — which failures block, which are logged, or which tiers are non-commercial — updates this page and [billing and Credits](billing-and-credits.md) together.
+Update this page with any catalogue, resolution, guard, wire or mode-rendering change. Shared-bot visibility surfaces read the capability only through `resolveWorkspacePlan(...).sharedBotAllowed` and keep `github_apps.scope = 'shared'` platform Apps outside the gate. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together. Any change to the metering-versus-Credit boundary — which failures block, which are logged, which tiers are non-commercial, or the shared-bot Credit admission rule (its price source, the spendable definition or its refusal stage) — updates this page and [billing and Credits](billing-and-credits.md) together.
