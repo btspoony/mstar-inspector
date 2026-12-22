@@ -17,6 +17,10 @@ import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
 import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
+import type { DashboardD1 } from "../../src/dashboard/users";
+import type { D1Like } from "../../src/store/types";
+import { creditDebitStatements } from "../../src/store/billing-credits";
+import { selectReviewBot, type RelayInput } from "../../src/worker/select-review-bot";
 import {
   BILLING_SIGNATURE_HEADER,
   BILLING_TIMESTAMP_HEADER,
@@ -1284,6 +1288,193 @@ describe("Top-Up purchase and refund cross the signed intake once", () => {
     expect(await refused.json()).toEqual({ outcome: "refused" });
     expect(await count(db, "billing_events")).toBe(0);
     expect(await lotsOf(db)).toEqual([]);
+  });
+});
+
+describe("shared-bot admission spends Top-Up and comp Credits past the monthly RP ceiling", () => {
+  const PACK_VERSION_ID = "topup_100:2025-12-01T00:00:00.000Z";
+  const BOT_WORKSPACE = "ws-provider";
+  const SHARED_APP = "app-shared";
+  const SHARED_BOT = "bot-shared";
+  // deep: base 6 × multiplier 10 = 60 RP; at 20 RP per Credit = 3 Credits.
+  const REVIEW_MICROS = 3_000_000;
+
+  async function seedSharedBot(db: D1Database): Promise<void> {
+    const at = new Date().toISOString();
+    await db
+      .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES (?1, ?1, ?1, ?2)")
+      .bind(BOT_WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO github_apps
+           (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by,
+            status, created_at, updated_at)
+         VALUES (?1, 9101, ?1, 'enc', 'enc', 'fixture', 'active', ?2, ?2)`,
+      )
+      .bind(SHARED_APP, at)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO review_bots (id, workspace_id, name, scope, multiplier, created_at, updated_at)
+         VALUES (?1, ?2, ?1, 'shared', 10, ?3, ?3)`,
+      )
+      .bind(SHARED_BOT, BOT_WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?1, ?2, ?3)",
+      )
+      .bind(SHARED_APP, WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id) VALUES (?1, ?2, 1, ?3)",
+      )
+      .bind(SHARED_APP, WORKSPACE, SHARED_BOT)
+      .run();
+    // Active Pro with a month already past Pro's 20 000 RP ceiling.
+    await db
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES (?1, 'pro', 'active', ?2, ?2)`,
+      )
+      .bind(WORKSPACE, at)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO usage_events
+           (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         VALUES ('review-prior', 1, 'exec-prior', ?1, ?2, 1000000, 'shared', ?3)`,
+      )
+      .bind(WORKSPACE, NOW_ISO, SHARED_BOT)
+      .run();
+  }
+
+  function admission(db: D1Database) {
+    return selectReviewBot({
+      db: db as unknown as DashboardD1,
+      mode: "saas",
+      target: {
+        id: "target-shared",
+        workspace_id: WORKSPACE,
+        app_id: SHARED_APP,
+      } as unknown as RelayInput["target"],
+      now: new Date(),
+      level: "deep",
+    });
+  }
+
+  test("a purchased Top-Up lot admits the shared bot past monthly RP until a full refund refuses quota-plan", async () => {
+    const db = await fixtureDb();
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1000, 100000000, 10, ?2)`,
+      )
+      .bind(PACK_VERSION_ID, SNAPSHOT_FROM)
+      .run();
+    await seedSharedBot(db);
+
+    const purchase = canonicalEvent({
+      type: "credit.top_up_purchased",
+      sourceEventId: "evt-shared-buy-1",
+      sequence: 1,
+      payload: {
+        purchaseRef: "buy-shared-1",
+        packId: "topup_100",
+        packVersionId: PACK_VERSION_ID,
+        quantity: 2,
+        amountCents: 2000,
+      },
+    });
+    const bought = await signedPost(db, purchase);
+    expect(bought.status).toBe(200);
+    expect(await bought.json()).toEqual({ outcome: "applied", sequence: 1 });
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(200_000_000);
+    expect(await admission(db)).toEqual({ kind: "selected", botId: SHARED_BOT });
+
+    const replay = await signedPost(db, purchase);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 1 });
+
+    // The deep review spends 3 Credits from the top-up lot, past the monthly RP ceiling.
+    await db
+      .prepare(
+        `INSERT INTO usage_events
+           (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+         VALUES ('review-topup-spend', 1, 'exec-topup-spend', ?1, ?2, 60, 'shared', ?3)`,
+      )
+      .bind(WORKSPACE, NOW_ISO, SHARED_BOT)
+      .run();
+    const debit = await creditDebitStatements(db as unknown as D1Like, {
+      workspaceId: WORKSPACE,
+      executionToken: "exec-topup-spend",
+      reviewId: "review-topup-spend",
+      seq: 1,
+      amountMicros: REVIEW_MICROS,
+      now: NOW_ISO,
+    });
+    await (db as unknown as D1Like).batch(debit.statements);
+    expect((await lotsOf(db)).find((lot) => lot.source === "top_up")?.remaining_micros).toBe(197_000_000);
+
+    const partial = await signedPost(
+      db,
+      canonicalEvent({
+        type: "credit.top_up_refunded",
+        sourceEventId: "evt-shared-refund-1",
+        sequence: 2,
+        payload: {
+          purchaseRef: "buy-shared-1",
+          refundId: "refund-shared-1",
+          kind: "partial",
+          amountCents: 2000,
+          cumulativeAmountCents: 500,
+        },
+      }),
+    );
+    expect(partial.status).toBe(200);
+    expect(await partial.json()).toEqual({ outcome: "applied", sequence: 2 });
+    // ceil(197 000 000 × 500 / 2000) = 49 250 000 revoked.
+    expect((await lotsOf(db)).find((lot) => lot.source === "top_up")?.remaining_micros).toBe(147_750_000);
+    expect(await admission(db)).toEqual({ kind: "selected", botId: SHARED_BOT });
+
+    const full = await signedPost(
+      db,
+      canonicalEvent({
+        type: "credit.top_up_refunded",
+        sourceEventId: "evt-shared-refund-2",
+        sequence: 3,
+        payload: {
+          purchaseRef: "buy-shared-1",
+          refundId: "refund-shared-2",
+          kind: "full",
+          amountCents: 2000,
+          cumulativeAmountCents: 2000,
+        },
+      }),
+    );
+    expect(full.status).toBe(200);
+    expect(await full.json()).toEqual({ outcome: "applied", sequence: 3 });
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(0);
+    expect(await admission(db)).toEqual({ kind: "refused", refusal: { kind: "quota-plan" } });
+  });
+
+  test("a comp lot admits the shared bot past monthly RP", async () => {
+    const db = await fixtureDb();
+    await seedSharedBot(db);
+    const granted = await applyOperatorCreditGrant(db as unknown as D1Like, {
+      workspaceId: WORKSPACE,
+      amountMicros: 5_000_000,
+      expiresAt: null,
+      reason: "courtesy",
+      actorLogin: "support",
+      now: NOW_ISO,
+      intentKey: "comp-shared-bot",
+    });
+    expect(granted.status).toBe("applied");
+    expect(await admission(db)).toEqual({ kind: "selected", botId: SHARED_BOT });
   });
 });
 
