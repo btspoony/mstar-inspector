@@ -131,12 +131,13 @@ async function readSharedBotPlan(db: DashboardD1, workspaceId: string, now: Date
 }
 
 /**
- * The workspace-level quota facts every shared-bot candidate is judged against:
- * its pinned profile and that plan's ceiling, each chain bot's override and
- * month usage, and the month's shared RP. ONE batch plus one statement, read
- * lazily on the first ELIGIBLE shared candidate — the Own-bot (D15) and
- * `self-hosted` paths return before this is ever called, and a plan without the
- * shared-bot capability never reaches it.
+ * The workspace-level facts every shared-bot candidate is judged against:
+ * its pinned profile, each chain bot's override and month usage, and (for
+ * commercial plans) the covering catalog snapshot's rp_per_credit plus the
+ * zero-write spendable Credit position. Read lazily on the first ELIGIBLE
+ * shared candidate — the Own-bot (D15) and `self-hosted` paths return before
+ * this is ever called, and a plan without the shared-bot capability never
+ * reaches it.
  */
 async function readSharedBotReads(
   db: DashboardD1,
@@ -211,9 +212,9 @@ async function readSharedBotReads(
  * ceiling produced it.
  *
  * THE OWN-BOT SHORTCUT (D15) is a ZERO-READ path, not a passing branch: an own
- * bot returns before the profile read, the month sum, the ceiling read and the
- * entitlement call. A test asserts that by statement counting — "it happened to
- * pass because the workspace had room" is not the shortcut.
+ * bot returns before the profile read, the Credit/catalog read, the ceiling
+ * read and the entitlement call. A test asserts that by statement counting —
+ * "it happened to pass because the workspace had room" is not the shortcut.
  *
  * A shared bot runs plan capability → Credit admission (commercial covering
  * snapshot price vs spendable Credits) → this bot's month. Unlimited is
@@ -223,10 +224,11 @@ async function readSharedBotReads(
  * an own bot further down reachable.
  *
  * A chain's shared candidates are judged against ONE snapshot
- * ({@link readSharedBotReads}): the profile, ceilings and month sums do not
- * vary by candidate, so re-reading them per bot was pure round-trip cost. The
- * plan capability is checked first, once, so a plan without it refuses (or
- * falls through to an own bot) without issuing any quota read.
+ * ({@link readSharedBotReads}): the profile, ceilings, covering catalog rate
+ * and spendable Credit position do not vary by candidate, so re-reading them
+ * per bot was pure round-trip cost. The plan capability is checked first,
+ * once, so a plan without it refuses (or falls through to an own bot) without
+ * issuing any quota read.
  */
 export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> {
   const { db, mode, target, now, level } = input;
