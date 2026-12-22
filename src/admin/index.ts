@@ -148,7 +148,14 @@ import {
 } from "../contracts/duration-report";
 import { readReviewDurationReport } from "./duration-report";
 import { readBotMultipliers } from "./bot-multipliers";
-import { readWorkspaceBillingTroubleshooting } from "./workspace-billing";
+import {
+  WORKSPACE_BILLING_INBOX_OUTCOMES,
+  WORKSPACE_BILLING_VIEW_LIMIT,
+  WORKSPACE_BILLING_VIEW_LIMIT_MAX,
+  readWorkspaceBillingTroubleshooting,
+  type WorkspaceBillingInboxOutcome,
+  type WorkspaceBillingQuery,
+} from "./workspace-billing";
 import {
   findDataUpgrade,
   listDataUpgrades,
@@ -1481,6 +1488,70 @@ async function publishQuotaVersion(c: AdminContext): Promise<Response> {
   return c.json(outcome.value, 201);
 }
 
+type WorkspaceBillingQueryParse =
+  | { ok: true; query: WorkspaceBillingQuery }
+  | { ok: false; error: string };
+
+function parseWorkspaceBillingPage(
+  get: (name: string) => string | undefined,
+  name: "lotsPage" | "ledgerPage" | "inboxPage",
+): number | { error: string } {
+  const raw = get(name);
+  if (raw === undefined) return 1;
+  const error = { error: `${name} must be a positive integer` };
+  if (!/^[0-9]+$/.test(raw)) return error;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) return error;
+  return value;
+}
+
+function parseWorkspaceBillingQuery(get: (name: string) => string | undefined): WorkspaceBillingQueryParse {
+  const lotsPage = parseWorkspaceBillingPage(get, "lotsPage");
+  if (typeof lotsPage !== "number") return { ok: false, ...lotsPage };
+  const ledgerPage = parseWorkspaceBillingPage(get, "ledgerPage");
+  if (typeof ledgerPage !== "number") return { ok: false, ...ledgerPage };
+  const inboxPage = parseWorkspaceBillingPage(get, "inboxPage");
+  if (typeof inboxPage !== "number") return { ok: false, ...inboxPage };
+
+  const rawLimit = get("limit");
+  let limit = WORKSPACE_BILLING_VIEW_LIMIT;
+  if (rawLimit !== undefined) {
+    const invalid = {
+      error: `limit must be an integer in 1..${WORKSPACE_BILLING_VIEW_LIMIT_MAX}`,
+    };
+    if (!/^[0-9]+$/.test(rawLimit)) return { ok: false, ...invalid };
+    const parsed = Number(rawLimit);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > WORKSPACE_BILLING_VIEW_LIMIT_MAX) {
+      return { ok: false, ...invalid };
+    }
+    limit = parsed;
+  }
+
+  const rawOutcome = get("inboxOutcome");
+  let inboxOutcome: WorkspaceBillingInboxOutcome | null = null;
+  if (rawOutcome !== undefined) {
+    if (!WORKSPACE_BILLING_INBOX_OUTCOMES.includes(rawOutcome as WorkspaceBillingInboxOutcome)) {
+      return {
+        ok: false,
+        error: `inboxOutcome must be one of ${WORKSPACE_BILLING_INBOX_OUTCOMES.join(", ")}`,
+      };
+    }
+    inboxOutcome = rawOutcome as WorkspaceBillingInboxOutcome;
+  }
+
+  return {
+    ok: true,
+    query: {
+      lotsPage,
+      ledgerPage,
+      inboxPage,
+      limit,
+      inboxOutcome,
+      inboxQuery: (get("inboxQuery") ?? "").trim(),
+    },
+  };
+}
+
 /** `GET /api/workspaces/:id/billing` — read-only billing troubleshooting view. */
 async function readWorkspaceBilling(c: AdminContext): Promise<Response> {
   const login = await operatorLogin(c);
@@ -1489,7 +1560,9 @@ async function readWorkspaceBilling(c: AdminContext): Promise<Response> {
   if (!db) return c.notFound();
   const workspaceId = c.req.param("id");
   if (!workspaceId) return c.notFound();
-  const view = await readWorkspaceBillingTroubleshooting(db, workspaceId);
+  const parsed = parseWorkspaceBillingQuery((name) => c.req.query(name));
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const view = await readWorkspaceBillingTroubleshooting(db, workspaceId, parsed.query);
   if (view === null) return c.json({ error: "workspace not found" }, 404);
   return c.json(view);
 }
