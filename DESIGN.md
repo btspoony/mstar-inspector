@@ -1081,16 +1081,29 @@ separate admin Runtime cards are specified in
 
 ### Subscription and usage page
 
-Plan 2's one adaptive commercial view: the plan hero/status, allowance progress,
-shared/own breakdown and records grammar (`WorkspacePlanUsage`, see
-[Settings rows and commercial faces](#settings-rows-and-commercial-faces)).
-Metered plans keep the billing records section always visible as a standard
-section card — never a collapsed panel — and long ledger history follows
-[Ledger rows](#ledger-rows) and
-[Long lists and pagination](#long-lists-and-pagination). Copy never exposes
-internal terms (RP, quota versions, raw enum identifiers); Unlimited omits
-Credits, allowance, period, records and subscription controls, and self-hosted
-renders only the own-bot review count.
+The workspace settings page is a tabbed settings-row page whose tab set follows
+the live membership plan: SaaS Free and metered plans get three tabs — Plan &
+Usage, Billing, Configuration — `unlimited` hides Billing, and self-hosted
+shows Review usage and Configuration only. The active tab is URL-synced through
+`?tab=`, and each tab mounts on its first selection, so opening the page runs
+no hidden tab's reads.
+
+- **Plan & Usage** keeps the one adaptive commercial view: plan hero/status,
+  allowance progress, shared/own breakdown and subscription controls
+  (`WorkspacePlanUsage`, see
+  [Settings rows and commercial faces](#settings-rows-and-commercial-faces)).
+  It shows no records.
+- **Billing** (`WorkspaceBillingTab`) is the lazy records tab: exactly two
+  GroupCards — Credit lots, then Credit ledger — each a `LongListPagination`
+  load-more list over a keyset route. Lots carry a status filter and a status
+  `StatusBadge`; ledger rows follow [Ledger rows](#ledger-rows); both follow
+  [Long lists and pagination](#long-lists-and-pagination).
+
+Records are never a collapsed panel, and they live only in the Billing tab of a
+plan that has one. Copy never exposes internal terms (RP, quota versions, raw
+enum identifiers); Unlimited and self-hosted render no Billing tab, Unlimited
+omits Credits, allowance, period and subscription controls, and self-hosted's
+Review usage renders only the own-bot review count.
 
 ### Entity-detail page
 
@@ -1154,8 +1167,9 @@ nothing.
 - **Header outside the list.** The page header and toolbar (filters, search,
   actions) sit outside the list container, never inside the scrolling rows.
 - **Mode choice.** Load-more is for append-oriented activity feeds — the
-  billing ledger — where the user keeps their place in a growing history.
-  Paged previous/next is for navigable server tables with a known total.
+  Credit lots and the Credit ledger — where the user keeps their place in a
+  growing history. Paged previous/next is for navigable server tables with a
+  known total.
   A page picks one mode per list; a mode switch is not a per-row affordance.
 - **One control cluster.** Controls sit in one `nav` below the rows, never
   above them and never duplicated top and bottom. Controls are native
@@ -1269,7 +1283,7 @@ instead of restating them — and the settings/commercial faces live in
 
 ### Ledger rows
 
-The billing ledger ("Plan & Usage") is the first load-more consumer of
+The billing ledger (the Billing tab) is the first load-more consumer of
 `LongListPagination`, and its rows are real projected `billing_credit_entries`
 — never invented events, merged entries or a collapsed-records section.
 
@@ -1296,6 +1310,16 @@ The billing ledger ("Plan & Usage") is the first load-more consumer of
   list states, keyboard, focus and live-region rules are those of
   Long lists and pagination.
 
+Credit lot rows share the same rhythm and list states in the same tab. Each row
+leads with the localized lot source and a status `StatusBadge` — `active` on
+success, `depleted` on neutral, `expired` on warn — then the expiry day (or
+`never` / `永不过期`), then `{remaining} / {granted}` Credits with tabular
+figures, the unit stated once by the amount copy rather than repeated in a
+cell. Source and status resolve through typed dictionary-key maps; a lot is
+never summarised away, and a pending Free grant that is not minted yet is one
+plain row above the list, never a fabricated lot row. The status filter sits
+in the card header as `aria-pressed` buttons.
+
 ### Settings rows and commercial faces
 
 `src/spa/components/SettingsRow.tsx` is the workspace Configuration inline-edit
@@ -1319,18 +1343,48 @@ The commercial surfaces share the existing vocabulary and add no tokens:
   page title reads only accepted members, and shows `count / limit` only for a
   positive SaaS member limit; self-hosted and unlimited plans read as the count
   alone. It never carries a plan badge or review count.
+- **Settings tabs** — the page-level line tab (`heading-16` triggers) carries
+  Plan & Usage, Billing and Configuration; the set follows the live membership
+  plan, never the plan display name. `?tab=` names the active tab, a click
+  replaces the URL without adding a history entry, and a back/forward return
+  re-derives the tab from the URL. An unknown or withheld tab value opens Plan
+  & Usage without rewriting the address. A tab mounts on its first selection
+  and stays mounted.
 - **Plan & Usage** — `WorkspacePlanUsage` is one adaptive view inside the
-  workspace settings tab, not separate card stacks. Group cards carry the plan
-  hero/status, allowance progress, shared/own breakdown and always-visible
-  records (lots plus load-more ledger rows). Exceptions (`past_due`,
+  first settings tab, not separate card stacks. Group cards carry the plan
+  hero/status, allowance progress, shared/own breakdown and the subscription
+  controls; records are the Billing tab's. Exceptions (`past_due`,
   `cancelAtPeriodEnd`, exhausted allowance and reserved Credits) are inline
   Notices or notes that never require expansion; the accounting help is a
   non-modal tooltip opening on hover/focus/click and closing on Escape, blur or
-  outside click. Unlimited omits Credit amounts, allowance/progress, period,
-  records and subscription controls; self-hosted renders only the own-bot
+  outside click. Unlimited omits Credit amounts, allowance/progress, period and
+  subscription controls; self-hosted's Review usage renders only the own-bot
   review count and no billing surface. Copy never exposes RP, quota versions or
   a raw enum value; strategy and status labels resolve through typed
   dictionary-key maps.
+- **Billing** — `WorkspaceBillingTab` is a SaaS tab for every plan except
+  `unlimited`. Two GroupCards in a fixed order: Credit lots (an All / Active /
+  Expired-or-depleted filter as `aria-pressed` header buttons, lot rows per
+  [Ledger rows](#ledger-rows)) and Credit ledger. Each list pages through
+  `LongListPagination` load-more; a failed load keeps its rows, announces the
+  error with a retry that repeats the same cursor, and never refetches on its
+  own. A failed Credit-position read is a `role="alert"` banner with Retry
+  above the cards, never an empty tab.
+- **Workspace plan pills** — the top-bar `WorkspaceSwitcher` trigger chip
+  names the current workspace's plan, and each option in its menu carries a
+  pill with that workspace's own plan (12px text, `border-primary/40`,
+  `text-primary`, pill radius), so a reader compares plans before switching.
+  Both are SaaS-only: self-hosted renders neither. A switch drops the billing
+  return parameters so a stale return banner never follows into another
+  workspace, and keeps `?tab=`.
+- **Workspace-targeted subscription copy** — every subscription action and
+  return notice on Plan & Usage names the workspace it acts on when the
+  membership name is known (`Manage {workspace} subscription`,
+  `Upgrade {workspace} to {plan} · {price}`,
+  `Cancel {workspace} subscription at period end`, and the four return
+  notices), and falls back to the plain wording only when no name is
+  available. A reader with several workspaces never has to infer which
+  subscription a button changes.
 
 ## Voice & content
 

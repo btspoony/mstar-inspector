@@ -1,6 +1,6 @@
 # ADR: Enforce shared-bot visibility by plan and unify the Bots list Credits format
 
-Status: implemented — `resolveWorkspacePlan(...).sharedBotAllowed` gates shared-bot list, setup, detail and chain routes; the SPA hides the shared BotsPage surface and renders the Bots list Credits column under a `本月已用 (Credits)` / `Used this month (Credits)` header with pure `used / ceiling` or `used / ∞` cells and accessible labels.
+Status: implemented — `resolveWorkspacePlan(...).sharedBotAllowed` gates shared-bot list, setup, detail and chain routes; the SPA keeps zero non-owned shared-bot rows on Free and explains the Pro boundary in place instead of hiding the shared BotsPage surface (Addendum of 2026-12-22 below); the Bots list renders its Credits column under a `本月已用 (Credits)` / `Used this month (Credits)` header with pure `used / ceiling` or `used / ∞` cells and accessible labels.
 Date: 2026-12-17
 Spec: docs/specs/architecture/entitlement-and-deployment-modes.md § 5. Shared-bot capability, docs/specs/feature/app-detail-visibility.md § Units
 
@@ -42,6 +42,8 @@ and consults `sharedBotAllowed`; no route checks a plan id directly.
   downgrade keep/removal and re-save of the retained mount working.
 - `BotsPage` hides the shared section and the shared metric when
   `shared_bot_allowed === false`, keeping the owned section and metrics.
+  (The hiding is amended below: the section stays, with a notice and zero
+  shared rows.)
 - `github_apps.scope = 'shared'` platform Apps are not review bots and are never
   filtered or hidden by this gate (`appListResponse` / `listSharedApps` stay
   unchanged).
@@ -106,3 +108,51 @@ standalone ceiling fields are untouched.
   must reference `credits.unbounded` / `credits.unboundedOwn`.
 - The self-hosted mode resolves `sharedBotAllowed: true` before any DB read, so
   its shared-bot surfaces are unchanged.
+
+## Addendum — 2026-12-22: Free discoverability replaces the hidden shared section
+
+The current state lives in `docs/specs/architecture/entitlement-and-deployment-modes.md`
+§ 5. Shared-bot capability (the List-and-setup and SPA bullets).
+
+The decision above stands unchanged on the server: one capability read at the
+dashboard boundary, the same filtered `bots` choices, the same 404 for a
+non-owned shared bot detail, the same store-guarded chain write. What this
+amendment replaces is its SPA consequence — "hides the shared section". A
+hidden section taught a Free reader nothing: that platform-provided shared bots
+exist, that they are a Pro capability, or that own BYOK bots remain fully
+usable. The reader met an empty Bots page and an add-bot dialog with nothing
+to add, and had to infer the plan boundary.
+
+- **Explained, not hidden — and still zero inventory.** `BotsPage` always
+  renders the shared section header (`TableGroupRow`) and, when
+  `shared_bot_allowed === false`, renders one full-width notice row
+  (`data-slot="shared-free-notice"`) under it with a count of `0`. The server
+  list stays filtered, so no non-owned shared bot is listed, named or linked.
+- **Three surfaces, one boundary.** The installation flow's Bots step
+  (`data-slot="install-free-callout"` in `InstallationFlowView`), the App
+  detail add-bot dialog (`data-slot="add-bot-free-note"` in `AddBotDialog`)
+  and the Bots page state the same fact through the `bots.sharedFree.*`
+  dictionary keys: Free excludes platform-provided shared bots, own key-based
+  bots stay usable, and the installation can finish without upgrading. A
+  workspace manager gets an in-place `Upgrade to Pro` link to the addressed
+  workspace's `settings?tab=plan-usage`; a member gets the hint that an owner
+  or admin upgrades the plan. None of the three blocks Bot selection, creation
+  or install confirmation.
+- **The flag reaches the setup route.** `appInstallationSetupRoute` returns
+  `shared_bot_allowed` from the plan it has already resolved
+  (`plan.sharedBotAllowed`) — no second plan read — and
+  `parseAppInstallationSetup` requires it as a boolean, exactly as
+  `parseUsableBots` does for the list.
+- **One entitlement authority, unchanged.** Every surface reads the same
+  `resolveWorkspacePlan(...).sharedBotAllowed` the routes already gate on. The
+  SPA renders copy from that answer and decides nothing from it; a second plan
+  check in the SPA would be the defect this record exists to prevent.
+
+Weighed for this amendment: keeping the section hidden (it cost discoverability
+and still needed the boundary explained somewhere); listing shared bots in a
+disabled state (it advertises inventory the workspace cannot mount and
+contradicts the server's filtered list); routing Free readers to a separate
+upgrade page (it pulls them out of the installation and Bot creation they were
+in the middle of). The explanation is therefore non-blocking copy inside the
+surfaces the reader is already on, and the "hide vs show disabled" alternative
+above resolves as: neither — explain without listing.

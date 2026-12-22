@@ -52,7 +52,7 @@ the rule, and `LIST_PAGE_ROOTS` (`src/design-system/ux-rules.ts:65-70`) pins the
 four list roots the gate checks.
 
 **Uniform Credits units lift into the header or heading; cells show pure
-values.** `DESIGN.md:1056-1059` and `DESIGN.md:1282-1284` state the unit rule and
+values.** `DESIGN.md:1056-1059` and `DESIGN.md:1296-1298` state the unit rule and
 the ledger rule. `credits.usedThisMonthColumn` (`本月已用 (Credits)` /
 `Used this month (Credits)`, `src/i18n/zh-CN.ts:219`, `src/i18n/en.ts:246`) heads
 both the Bots list and the App detail chain (`src/spa/pages/BotsPage.tsx:259`,
@@ -71,11 +71,12 @@ ceiling render pure numbers through `creditAmount`
 unbounded or owned. `workspace.billingLotAmounts` states the unit once
 (`{remaining} / {granted} Credits`, `src/i18n/zh-CN.ts:879`,
 `src/i18n/en.ts:937`, called with `creditNumber` at
-`src/spa/pages/WorkspacePlanUsage.tsx:721-723`); `workspace.billingLedgerHeading`
+`src/spa/pages/WorkspaceBillingTab.tsx:247-250`); `workspace.billingLedgerHeading`
 carries `(Credits)` once (`src/i18n/zh-CN.ts:882`, `src/i18n/en.ts:940`, rendered
-at `src/spa/pages/WorkspacePlanUsage.tsx:736`) and each ledger row renders a pure
-signed amount with an accessible `"<signed> Credits"` `aria-label`
-(`src/spa/pages/WorkspacePlanUsage.tsx:796-819`). The `BotDetailPage` standalone
+at `src/spa/pages/WorkspaceBillingTab.tsx:323`) and each ledger row renders a pure
+signed amount with an accessible `"<signed> Credits"` label (`aria-hidden` figure,
+`sr-only` unit)
+(`src/spa/pages/WorkspaceBillingTab.tsx:333-352`). The `BotDetailPage` standalone
 ceiling and metric surfaces and the installed-face metric band are unchanged.
 Accessibility is preserved through the unit-headed column/heading plus
 `title`, `sr-only` and `aria-label`, so RP still never renders.
