@@ -129,7 +129,7 @@ switch. Invalid or unset values throw — do not add a default.
 |---------|--------|---------------|
 | Members seat chip | accepted-member count; `memberCount / memberLimit` when `/api/members` reports a positive integer limit | accepted-member count only, no ratio and no plan badge |
 | Top-bar plan pills (`WorkspaceSwitcher`) | the trigger chip names the current workspace's plan, and each option in its menu carries a pill with that workspace's own plan (`workspace-plan-pill`, from its `boot.memberships` row; no pill when no row matches) | suppressed — no trigger chip and no option pill |
-| Plan & Usage tab (`plan-usage`) | adaptive commercial view (`Free`, metered, or `Unlimited`) decided by the live membership `planId` and `/api/settings/review-usage`; a Free or metered plan adds `/api/billing` and `/api/billing/catalog`. Renders the plan hero/status, allowance, shared/own breakdown and the subscription controls, and no lots and no ledger; Unlimited renders no Credits amount, allowance, period or subscription control | titled `审查用量` / `Review usage`; shows the own-bot published-review count only; no plan hero/pill, billing, Credits, ledger, subscription or shared-bot row |
+| Plan & Usage tab (`plan-usage`) | adaptive commercial view (`Free`, metered, or `Unlimited`) decided by the live membership `planId` and `/api/settings/review-usage`; a Free or metered plan always adds `/api/billing`, and `/api/billing/catalog` only when that read reports `billingConfigured` true. Renders the plan hero/status, allowance, shared/own breakdown and the subscription controls, and no lots and no ledger; Unlimited renders no Credits amount, allowance, period or subscription control | titled `审查用量` / `Review usage`; shows the own-bot published-review count only; no plan hero/pill, billing, Credits, ledger, subscription or shared-bot row |
 | Billing tab (`billing`) | present for `free` and every metered plan; hidden for `unlimited` and for a missing membership. Lazy — mounted on first selection only, then `GET /api/billing`, `GET /api/billing/lots` and `GET /api/billing/ledger` ([billing and Credits](billing-and-credits.md)) | absent; zero `/api/billing*` requests |
 | Configuration tab (`configuration`) | present | present |
 | Seat cap | plan-driven | unlimited (all workspaces `unlimited`) |
@@ -152,9 +152,10 @@ key, so a deep link, a back/forward return and a shared address open the same
 tab. Tabs are lazy through `useActivatedTabs`: a tab mounts the first time it
 is selected and stays mounted afterwards, so opening the page runs none of the
 unvisited tabs' reads. Which `/api/billing*` requests leave therefore follows
-the mounted tabs: on SaaS, a Free or metered Plan & Usage mount reads
-`GET /api/billing` and `GET /api/billing/catalog`, so opening Settings on that
-default tab issues both (the mode table above); only the Billing tab's
+the mounted tabs: on SaaS, a Free or metered Plan & Usage mount always reads
+`GET /api/billing`, so opening Settings on that default tab issues it, and
+reads `GET /api/billing/catalog` only when that read reports
+`billingConfigured` true (the mode table above); only the Billing tab's
 `GET /api/billing/lots` and `GET /api/billing/ledger` wait for the first
 Billing selection; a `?tab=configuration` deep link mounts Configuration alone
 and sends no `/api/billing*` request at all; self-hosted sends none.
