@@ -12,6 +12,7 @@ import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { useLiveMemberships } from "../workspace-memberships";
 import { WorkspacePlanUsage } from "./WorkspacePlanUsage";
+import { WorkspaceBillingTab } from "./WorkspaceBillingTab";
 import { WorkspaceNameCard } from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 
@@ -101,7 +102,14 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
         </TabsContent>
         {allowedTabs.includes("billing") ? (
           <TabsContent value="billing" forceMount>
-            {isActivated("billing") ? <div data-slot="workspace-billing-placeholder" /> : null}
+            {isActivated("billing") ? (
+              <WorkspaceBillingTab
+                key={ref ?? ""}
+                locale={boot.locale}
+                deploymentMode={boot.deploymentMode}
+                planId={membership?.planId ?? null}
+              />
+            ) : null}
           </TabsContent>
         ) : null}
         <TabsContent value="configuration" forceMount>

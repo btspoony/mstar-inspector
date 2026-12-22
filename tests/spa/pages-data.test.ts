@@ -5,6 +5,8 @@ import {
   canInviteMembers,
   configuredKeySlot,
   DEFAULT_CHAIN_NAME,
+  formatCreditMicros,
+  formatSignedCreditMicros,
   hasTargetFacts,
   insightsRepoFromSelect,
   insightsRepoOptions,
@@ -661,6 +663,14 @@ describe("members/apps/settings parsers", () => {
 
     test("parseBillingRead accepts the served shape", () => {
       expect(parseBillingRead(billing)).not.toBeNull();
+    });
+
+    test("frozen Credit formatters keep their micro-Credit scale and explicit signs", () => {
+      expect(formatCreditMicros(0)).toBe("0.00 Credits");
+      expect(formatCreditMicros(1_250_000)).toBe("1.25 Credits");
+      expect(formatSignedCreditMicros(2_500_000)).toBe("+2.50 Credits");
+      expect(formatSignedCreditMicros(-1_250_000)).toBe("-1.25 Credits");
+      expect(formatSignedCreditMicros(0)).toBe("+0.00 Credits");
     });
 
     test.each([true, false])("parseBillingRead preserves billingConfigured: %s", (billingConfigured) => {

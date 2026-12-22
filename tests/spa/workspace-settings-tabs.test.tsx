@@ -95,7 +95,7 @@ function stubPageFetch(calls?: string[]): typeof fetch {
     if (url.endsWith("/api/billing")) {
       return json(billing(url.startsWith("/dashboard/ws_beta/")));
     }
-    if (url.includes("/api/billing/ledger")) {
+    if (url.includes("/api/billing/ledger") || url.includes("/api/billing/lots")) {
       return json({ items: [], nextCursor: null });
     }
     return json({ grants: [] });
@@ -134,6 +134,7 @@ async function mountPage(
   const { win, cleanup } = installDom(`http://localhost${PATH}${options.search ?? ""}`);
   const realFetch = stubPageFetch(options.calls);
   const activeBoot: SpaBoot = { ...boot, ...options.boot, locale };
+  (win as unknown as { __BOOT__: SpaBoot }).__BOOT__ = activeBoot;
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
@@ -264,7 +265,7 @@ describe("workspace settings tabs", () => {
       const tabs = pageTabs(page.container);
       expect(tabs[2]!.getAttribute("data-state")).toBe("active");
       expect(page.container.querySelector('[data-slot="plan-usage"]')).toBeNull();
-      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
       expect(page.container.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
       expect(calls.filter((url) => url.includes("/api/settings/review-usage"))).toEqual([]);
       expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
@@ -273,12 +274,14 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("?tab=billing deep link selects the lazy Billing placeholder without mounting records in plan tab", async () => {
+  test("?tab=billing deep link mounts the lazy Billing child without mounting records in plan tab", async () => {
     const page = await mountPage("en", { search: "?tab=billing" });
     try {
       const tabs = pageTabs(page.container);
       expect(tabs[1]!.getAttribute("data-state")).toBe("active");
-      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).not.toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).not.toBeNull();
+      expect(page.container.querySelectorAll('[data-slot="group-card"]')).toHaveLength(2);
       expect(page.container.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
       expect(page.container.querySelector('[data-slot="ledger-row"]')).toBeNull();
     } finally {
@@ -403,7 +406,7 @@ describe("workspace settings tabs", () => {
         calls,
       });
       try {
-        expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+        expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
         expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual([
           t("en", "workspace.tabPlanUsage"),
           t("en", "workspace.tabConfiguration"),
@@ -447,7 +450,7 @@ describe("workspace settings tabs", () => {
         t("en", "workspace.planUsageUsedOfTotal", { used: "16.50", total: "100.00" }),
       );
       expect(page.container.querySelector('[data-slot="plan-usage-records"]')).toBeNull();
-      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
       expect(page.container.textContent).not.toContain(t("en", "workspace.defaultPolicyHeading"));
 
       const configurationTab = pageTabs(page.container)[2]!;
@@ -457,13 +460,13 @@ describe("workspace settings tabs", () => {
       expect(configuration?.className).toContain("gap-(--spacing-4)");
       expect(configuration?.className).not.toContain("gap-6");
       expect(page.container.querySelector('[data-slot="plan-usage"]')).not.toBeNull();
-      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
 
       await click(page.win, pageTabs(page.container)[1]);
-      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).not.toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).not.toBeNull();
       await click(page.win, configurationTab);
       expect(page.container.querySelector('[data-slot="workspace-configuration"]')).not.toBeNull();
-      expect(page.container.querySelector('[data-slot="workspace-billing-placeholder"]')).not.toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).not.toBeNull();
 
       const tabsRoot = page.container.querySelector('[data-slot="tabs"]');
       expect(tabsRoot?.className).toContain("gap-(--spacing-4)");
