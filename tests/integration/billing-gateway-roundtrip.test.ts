@@ -942,7 +942,7 @@ describe("the shared synthetic wire fixture", () => {
 
     // A changed value is a different vector, stated field by field.
     const changedValue = structuredClone(fixture) as WireFixture;
-    changedValue.catalogResponse.body.applied = 3;
+    changedValue.catalogResponse.body.applied = fixture.catalogResponse.body.applied + 1;
     expect(semanticView(changedValue)).not.toEqual(semanticView(fixture as WireFixture));
 
     // Arrays are ordered facts: the same members in another order differ.
@@ -1024,16 +1024,20 @@ describe("the shared synthetic wire fixture", () => {
 
     const replay = await signedCatalogPost(db, fixture.catalogRequest.rawBody);
     expect(replay.status).toBe(200);
+    const fixtureCatalog = fixture.catalogResponse.body;
     expect(await replay.json()).toEqual({
       ok: true,
-      generatedAt: fixture.catalogResponse.body.generatedAt,
+      generatedAt: fixtureCatalog.generatedAt,
       applied: 0,
-      unchanged: 2,
+      unchanged: fixtureCatalog.applied + fixtureCatalog.unchanged,
       ignored: [],
       catalogVersions: {
-        pro: `pro:${fixture.catalogResponse.body.generatedAt}`,
-        scale: `scale:${fixture.catalogResponse.body.generatedAt}`,
+        pro: `pro:${fixtureCatalog.generatedAt}`,
+        scale: `scale:${fixtureCatalog.generatedAt}`,
       },
+      ...(fixtureCatalog.packVersions === undefined
+        ? {}
+        : { packVersions: fixtureCatalog.packVersions }),
     });
   });
 });
