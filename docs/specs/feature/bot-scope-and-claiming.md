@@ -224,13 +224,20 @@ the capability and never reads the column.
 
 A second enqueue refusal sits beside it, produced by the relay
 ([entitlement](../architecture/entitlement-and-deployment-modes.md) § RP metering
-and the monthly ceiling): a shared bot that no ceiling admits. It has the SAME
-shape and sends nothing — the attached Check settles `neutral` on the same skip
-success path and one terminal failure is recorded — under the `quota` stage,
-because the cause is consumption rather than capability. A delivery records at
-most one refusal, and the relay's precedence is the workspace's plan month,
-then the bot's month, then the capability; an empty chain, or a chain of bots
-whose owners stopped sharing, refuses `no-review-bot`.
+and the monthly ceiling): a shared bot that is neither admitted by the
+workspace's spendable Credits nor inside the bot's own month ceiling. It has the
+SAME shape and sends nothing — the attached Check settles `neutral` on the same
+skip success path and one terminal failure is recorded — under the `quota`
+stage, because the cause is consumption rather than capability. A delivery
+records at most one refusal, and the relay's precedence is the workspace's
+Credits (`quota-plan`, refused when `balanceMicros - reservedMicros` fall below
+the candidate's price at the plan's covering catalog rate), then the bot's
+month (`quota-bot`), then the capability; an empty chain, or a chain of bots
+whose owners stopped sharing, refuses `no-review-bot`. An own bot is selected
+before any of these reads; `self-hosted` selects before any plan read; the
+operator `unlimited` tier skips the Credit comparison. The `quota-plan`
+sentence is the neutral `QUOTA_PLAN_SKIP_REASON` — Credits, top-up and billing
+recovery, and no workspace, plan or balance figure.
 
 ## Invariants
 
@@ -277,7 +284,7 @@ keeps passing the write fallback — and the section keeps its call.
 
 ## Change obligations
 
-Any change to scope authority, the bind write, the App credentials, the target write, the resolution guards or the admission predicate updates this page. A chooser for non-operator workspaces, a Blocked state after a designation change, and quota live in later phases and must record their own contract here.
+Any change to scope authority, the bind write, the App credentials, the target write, the resolution guards, the relay's admission order (plan capability, Credit admission, bot month) or the admission predicate updates this page. A chooser for non-operator workspaces, a Blocked state after a designation change, and quota live in later phases and must record their own contract here.
 
 ### Resolving a target for a workspace
 
@@ -393,7 +400,7 @@ Three counters exist and the surfaces never present them as one number:
 
 | Counter | Read by | What it counts |
 |---|---|---|
-| `usage_events.rp` | the enqueue's ceiling; internal metering | Integer RP charged per **started** review, priced by the profile judging the month. RP stays internal and is never rendered by a tenant surface. |
+| `usage_events.rp` | the per-bot ceiling at enqueue and the quota preview's impact projection; internal metering | Integer RP charged per **started** review, priced by the profile judging the month. RP stays internal and is never rendered by a tenant surface. |
 | `usage_events` rows | no tenant surface; metering history | Started review **attempts**. One review can contribute several rows (a retry after a runner failure mints the next `seq`). |
 | `reviews` | the Plan & Usage view's shared/own review counts; `/_internal_admin/usage` | **Published** reviews — a row exists only once a review finished and was stored. |
 
@@ -408,7 +415,7 @@ the Credits speak credits, and RP, quota-version and started-vs-published terms
 never reach a tenant-visible string.
 
 Counters are not unified, and no report may substitute one for another: a
-workspace at its ceiling is refused by the RP ceiling (the credits it counts),
+commercial workspace out of spendable Credits is refused by Credit admission,
 not by the published-review count.
 
 #### Credits and the RP ceiling
@@ -434,13 +441,17 @@ as current only for workspaces with no binding); a workspace with no binding for
 the month reads the version in force now, so a newly created workspace adopts
 the latest at its first review.
 
-At or past the ceiling (`usedRp >= monthlyRp`) the next review is refused, a
-review that already started still finishes, and an operator moving the
-workspace to a larger plan restores it sooner. The enqueue's own comparison is
-`used + cost > monthlyRp`; because a charged review costs at least 1 RP it
-refuses exactly the months at or past the ceiling, plus the ones one review
-would tip over. `self-hosted` resolves no ceiling and renders no credit/quota
-surface at all.
+On the commercial SaaS path the enqueue admits a shared bot by spendable
+Credits, not by the plan month: the relay compares `balanceMicros -
+reservedMicros` with the candidate's price at the plan's covering catalog
+rate, refuses `quota-plan` below it and admits exact equality; a review that
+already started still finishes, and a Top-Up or comp lot restores admission as
+soon as it lands. The per-bot ceiling keeps the enqueue's RP comparison
+`used + cost > monthlyRp` over the bot's own month; because a charged review
+costs at least 1 RP it refuses exactly the months at or past that ceiling, plus
+the ones one review would tip over. The plan month (`usedRp >= monthlyRp`) is
+metering and the quota preview's impact projection, not an admission rule.
+`self-hosted` resolves no ceiling and renders no credit/quota surface at all.
 
 `usage_events.source` records which category paid at charge time, written in the
 same statement that records the price (migration `0065_usage_events_source.sql`);
@@ -453,15 +464,17 @@ number of live `saas` workspaces with no binding for the current month whose
 month's RP has already reached the candidate ceiling for their plan. It is a
 **tightness check, not an eviction forecast** — a bound workspace keeps its
 month's version and meets the candidate at its next month's first metering, and
-every month the candidate judges starts at 0 RP. The count comes from the same month sum the
-enqueue reads (`readMonthlyRp`, which `sumMonthlyRp` also answers from) and the
-same predicate (`quotaSpent`), so at equal usage it cannot disagree with a
-refusal — with one deliberate difference: the preview passes no cost, so it
-answers "would even the cheapest review (1 RP) be refused?", while the enqueue
-passes the review's own cost and can refuse a workspace the preview does not
-count yet. That gap is exactly one review wide and it closes as usage grows; the
-preview is a tightness check, not a per-review oracle. It can and will also
-differ a month later, because usage moves. A publish echoes the preview it was shown and is
+every month the candidate judges starts at 0 RP. The count comes from the
+month sum `readMonthlyRpByWorkspace` answers (`readMonthlyRp`, which
+`sumMonthlyRp` also builds on) and the `quotaSpent` predicate with no cost, so
+it answers "has this workspace's month already reached the candidate
+ceiling?". It is an impact projection against the published RP ceilings, not an
+admission forecast: the relay admits a commercial shared bot by spendable
+Credits against the plan's covering catalog rate and never by the plan month,
+so a workspace the preview counts is still reviewed while its Credits last,
+and a workspace under every ceiling is still refused once its Credits are
+spent. The preview is a tightness check, not a per-review oracle; it also
+differs a month later, because usage moves. A publish echoes the preview it was shown and is
 refused without one, or when the numbers moved since — a stale count is worse
 than none.
 
