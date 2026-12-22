@@ -344,7 +344,7 @@ describe("creation lives in the lower section only", () => {
   test("a Free workspace shows one centered Pro upgrade line with no redundant created-empty line or manifest action", async () => {
     const html = render(payload([card()]), { canCreate: false, createBlock: "plan" });
     expect(html).toContain(t("en", "apps.createdUpgradeNotice"));
-    expect(html).toContain("platform operator");
+    expect(html).not.toContain("platform operator");
     expect(html).not.toContain('data-slot="created-empty"');
     expect(html).not.toContain(t("en", "apps.createdEmpty"));
     expect(html).not.toContain("/manifest/start");
@@ -354,6 +354,8 @@ describe("creation lives in the lower section only", () => {
     await withMarkup(html, (container) => {
       const notice = container.querySelector('[data-slot="upgrade-notice"]');
       expect(notice).not.toBeNull();
+      expect(notice?.textContent).toContain("Pro");
+      expect(notice?.textContent).not.toContain("platform operator");
       expect(notice?.className).toContain("text-center");
       expect(notice?.querySelectorAll("p")).toHaveLength(1);
     });

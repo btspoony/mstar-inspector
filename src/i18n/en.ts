@@ -43,6 +43,9 @@ export const en = {
     newWorkspaceBlockedFreeSlot:
       "You already belong to a free workspace — one per login. Delete it in its workspace settings (Configuration tab), which only that workspace's owner can do, or ask the owner to remove you; then create another.",
     newWorkspaceBlockedFlag: "Workspace creation is closed on this platform right now.",
+    planFree: "Free",
+    planPro: "Pro",
+    planUnlimited: "Unlimited",
   },
   common: {
     pageTitle: "{page} — {brand}",
@@ -160,6 +163,14 @@ export const en = {
       metricBots: "Bots",
       metricOwned: "Created by me",
       metricShared: "Shared with me",
+    },
+    sharedFree: {
+      title: "Free does not include platform-provided shared bots",
+      body: "You can still create and use your own key-based (BYOK) bots and finish installation without upgrading. Upgrade to Pro to use platform-provided shared bots.",
+      upgradeBody:
+        "Upgrade to Pro to use platform-provided bots without maintaining keys or model providers yourself.",
+      upgradeAction: "Upgrade to Pro",
+      memberHint: "A workspace owner or admin can upgrade the plan.",
     },
     create: {
       open: "Create bot",
@@ -660,7 +671,7 @@ export const en = {
     availableEmpty: "This platform shares no App with this workspace yet.",
     createdTitle: "My created Apps",
     createdEmpty: "No App created by this workspace yet.",
-    createdUpgradeNotice: "Upgrade to Pro to create your own Apps — contact the platform operator.",
+    createdUpgradeNotice: "Upgrade this workspace to Pro to create your own Apps.",
     createFormHint: "Opens GitHub to register a new App.",
     bots: {
       columnOwner: "Provided by",
@@ -882,6 +893,7 @@ export const en = {
     inviteAcceptFailed: "Could not accept the invitation — try again.",
     settingsOwnerOnly: "Only workspace owners and admins can change these settings.",
     tabPlanUsage: "Plan & Usage",
+    tabBilling: "Billing",
     tabConfiguration: "Configuration",
     usageHeading: "Review usage",
     usageWindow: "Reviews · {month} (UTC)",
@@ -909,6 +921,10 @@ export const en = {
     planUsageAccountingButton: "How credits work",
     planUsageAccountingTooltip:
       "Credits are reserved when a review starts and settled at actual usage when it completes. Shared-bot and own-key reviews are charged at their respective rates.",
+    planUsageAccountingTooltipFree:
+      "Credits are reserved when a review starts and settled at actual usage when it completes. Free excludes shared bots, and own-key (BYOK) reviews are charged at their rate.",
+    planUsageCompactNote:
+      "Credit lots and recent credit activity live in the separate Billing tab, keeping this page compact as history grows.",
     planUsageRecordsHeading: "Billing and credit records",
     planUsageMoreActions: "More subscription actions",
     billingStatusActive: "Active",
@@ -926,8 +942,20 @@ export const en = {
     billingPeriodValue: "{start} — {end}",
     billingPeriodNone: "No billing period",
     billingManage: "Manage subscription",
-    billingSubscribeAction: "Subscribe to {plan} · {price}",
+    billingSubscribeAction: "Subscribe to {plan} ({price})",
+    billingMonthlySuffix: "/mo",
+    billingReadOnlyHint: "Only owners and admins can manage the subscription.",
     billingCancel: "Cancel at period end",
+    billingManageForWorkspace: "Manage {workspace} subscription",
+    billingSubscribeForWorkspace: "Upgrade {workspace} to {plan} ({price})",
+    billingCancelForWorkspace: "Cancel {workspace} subscription at period end",
+    billingReturnCheckoutCompleteForWorkspace:
+      "Subscription for {workspace} started. The plan updates once the payment provider confirms it.",
+    billingReturnPortalReturnForWorkspace:
+      "Returned from subscription management for {workspace}. Changes appear here once the provider confirms them.",
+    billingReturnCancelScheduledForWorkspace:
+      "Cancellation requested for {workspace}. The plan stays active until the end of the current period.",
+    billingReturnErrorForWorkspace: "The billing action for {workspace} did not complete — try again.",
     billingReturnCheckoutComplete: "Subscription started. Your plan updates once the payment provider confirms it.",
     billingReturnPortalReturn: "Returned from subscription management. Changes appear here once the provider confirms them.",
     billingReturnCancelScheduled: "Cancellation requested. Your plan stays active until the end of the current period.",
@@ -944,6 +972,14 @@ export const en = {
     billingLotAmounts: "{remaining} / {granted} Credits",
     billingLotExpires: "Expires",
     billingLotNever: "never",
+    billingLotsFilterLabel: "Filter Credit lots by status",
+    billingLotsFilterAll: "All",
+    billingLotsFilterActive: "Active",
+    billingLotsFilterInactive: "Expired or depleted",
+    billingLotStatusActive: "Active",
+    billingLotStatusDepleted: "Depleted",
+    billingLotStatusExpired: "Expired",
+    billingLotsNavLabel: "Credit lots pagination",
     billingLedgerHeading: "Recent Credit activity (Credits)",
     billingLedgerEmpty: "No Credit activity yet.",
     billingLedgerKindGrant: "Granted",
@@ -951,6 +987,8 @@ export const en = {
     billingLedgerKindExpire: "Expired",
     billingLedgerKindRevoke: "Revoked",
     billingLedgerKindAdjust: "Adjusted",
+    billingLedgerLotSource: "Lot source: {source}",
+    billingLedgerNavLabel: "Credit ledger pagination",
     nameHeading: "Workspace name",
     nameDescription: "Changing it does not change the workspace URL.",
     nameSaved: "Workspace name updated.",

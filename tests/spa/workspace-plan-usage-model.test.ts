@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "../../src/spa/pages/data";
+import { t } from "../../src/i18n";
 import {
+  billingActionLabels,
   deriveAllowanceSummary,
   deriveBillingActions,
+  deriveBillingReturnNotice,
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
@@ -47,37 +50,42 @@ describe("derivePlanUsageView", () => {
     expect(
       derivePlanUsageView({
         deploymentMode: "self-hosted",
+        planId: "pro",
         usage: usage({ plan: { id: "pro", name: "Pro" } }),
         billing: billing(),
       }),
     ).toEqual({ kind: "self-hosted" });
   });
 
-  test("SaaS branches on the live plan id, never the display name", () => {
+  test("SaaS branches on live membership planId, never display name or usage payload plan id", () => {
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
-        usage: usage({ plan: { id: "free", name: "Free" } }),
+        planId: "free",
+        usage: usage({ plan: { id: "pro", name: "Pro" } }),
         billing: null,
-      }),
-    ).toEqual({ kind: "free", planName: "Free" });
+      }).kind,
+    ).toBe("free");
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
-        usage: usage({ plan: { id: "unlimited", name: "Unlimited" } }),
-        billing: null,
-      }),
-    ).toEqual({ kind: "unlimited", planName: "Unlimited" });
-    expect(
-      derivePlanUsageView({
-        deploymentMode: "saas",
+        planId: "unlimited",
         usage: usage({ plan: { id: "pro", name: "Pro" } }),
         billing: null,
       }),
-    ).toEqual({ kind: "metered", planName: "Pro" });
+    ).toEqual({ kind: "unlimited", planName: "Pro" });
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
+        planId: "pro",
+        usage: usage({ plan: { id: "free", name: "Free" } }),
+        billing: null,
+      }),
+    ).toEqual({ kind: "metered", planName: "Free" });
+    expect(
+      derivePlanUsageView({
+        deploymentMode: "saas",
+        planId: "studio",
         usage: usage({ plan: { id: "studio", name: "Free" } }),
         billing: null,
       }),
@@ -85,10 +93,24 @@ describe("derivePlanUsageView", () => {
     expect(
       derivePlanUsageView({
         deploymentMode: "saas",
+        planId: "custom",
         usage: usage({ plan: { id: "custom", name: "Unlimited" } }),
         billing: null,
       }),
     ).toEqual({ kind: "metered", planName: "Unlimited" });
+  });
+
+  test("missing/null membership planId fails closed to non-commercial view, never free or paid", () => {
+    for (const planId of [null, undefined]) {
+      expect(
+        derivePlanUsageView({
+          deploymentMode: "saas",
+          planId,
+          usage: usage({ plan: { id: "pro", name: "Pro" } }),
+          billing: null,
+        }),
+      ).toEqual({ kind: "self-hosted" });
+    }
   });
 });
 
@@ -297,7 +319,7 @@ describe("deriveUsageBreakdown", () => {
       usage({ sharedBot: "not-in-plan", usageBreakdown: { sharedCreditsMicros: 9_000_000, ownCreditsMicros: 40_000 } }),
     );
     expect(model.showCredits).toBe(true);
-    expect(model.showTooltip).toBe(false);
+    expect(model.showTooltip).toBe(true);
     expect(model.shared).toEqual({
       status: "not-in-plan",
       available: false,
@@ -353,9 +375,63 @@ describe("deriveUsageBreakdown", () => {
   test("self-hosted carries no shared row and no credits", () => {
     const model = deriveUsageBreakdown({ kind: "self-hosted" }, usage());
     expect(model.showCredits).toBe(false);
+    expect(model.showTooltip).toBe(false);
     expect(model.shared.count).toBeNull();
     expect(model.shared.creditsMicros).toBeNull();
     expect(model.own).toEqual({ count: 3, creditsMicros: null });
+  });
+});
+
+describe("workspace-targeted subscription copy", () => {
+  const checkout = { planId: "pro", planName: "Pro", priceCents: 1200 };
+
+  test("manage, cancel and checkout labels name the workspace when given and fall back otherwise", () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const named = billingActionLabels(locale, "Acme Studio", checkout);
+      expect(named.manage).toContain("Acme Studio");
+      expect(named.cancel).toContain("Acme Studio");
+      expect(named.checkout).toBe(
+        locale === "zh_CN"
+          ? "为「Acme Studio」升级至 Pro ($12.00/月)"
+          : "Upgrade Acme Studio to Pro ($12.00/mo)",
+      );
+      expect(`${named.manage}${named.cancel}${named.checkout}`).not.toContain("{workspace}");
+
+      const generic = billingActionLabels(locale, undefined, checkout);
+      expect(generic.manage).toBe(t(locale, "workspace.billingManage"));
+      expect(generic.cancel).toBe(t(locale, "workspace.billingCancel"));
+      expect(generic.checkout).toBe(
+        locale === "zh_CN" ? "订阅 Pro ($12.00/月)" : "Subscribe to Pro ($12.00/mo)",
+      );
+      expect(billingActionLabels(locale, undefined, null).checkout).toBeNull();
+    }
+    expect(
+      billingActionLabels("zh_CN", "Test Free", { ...checkout, priceCents: 2000 }).checkout,
+    ).toBe("为「Test Free」升级至 Pro ($20.00/月)");
+    expect(billingActionLabels("zh_CN", "Acme Studio", checkout).manage).not.toBe(
+      billingActionLabels("en", "Acme Studio", checkout).manage,
+    );
+  });
+
+  test("billing return notices name the workspace for every return state and fall back cleanly", () => {
+    const cases = [
+      ["checkout_complete", "workspace.billingReturnCheckoutComplete"],
+      ["portal_return", "workspace.billingReturnPortalReturn"],
+      ["cancel_scheduled", "workspace.billingReturnCancelScheduled"],
+      ["error", "workspace.billingReturnError"],
+    ] as const;
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const [value, fallbackKey] of cases) {
+        const notice = deriveBillingReturnNotice(locale, value, "Acme Studio");
+        expect(notice).not.toBeNull();
+        expect(notice?.message).toContain("Acme Studio");
+        expect(notice?.message).not.toContain("{workspace}");
+        expect(notice?.kind).toBe(value === "error" ? "error" : "success");
+        expect(deriveBillingReturnNotice(locale, value)?.message).toBe(t(locale, fallbackKey));
+      }
+      expect(deriveBillingReturnNotice(locale, null, "Acme Studio")).toBeNull();
+      expect(deriveBillingReturnNotice(locale, "__proto__", "Acme Studio")).toBeNull();
+    }
   });
 });
 

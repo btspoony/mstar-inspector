@@ -23,7 +23,7 @@ prevented these copy, unit and structural patterns from returning.
 
 ## Decision
 
-**Descriptions are Default-Omit.** `DESIGN.md:1044-1052` (`### List page`) states
+**Descriptions are Default-Omit.** `DESIGN.md` § `List page` states
 that a `description`, `subtitle` or `emptyDescription` is omitted unless it
 states one of five non-obvious facts — irreversible consequence,
 permission/read-only boundary, inheritance/activation rule, timezone/unit scope,
@@ -33,7 +33,7 @@ retired controls or out-of-plan capabilities. Self-explanatory `PageHeader`,
 callers across Bots, Apps, Repositories, Bot settings, Settings, Members, pull
 requests, insights and delivery. The five boundary categories remain intact:
 `workspace.deleteDescription`, `support.readOnly`,
-`workspace.defaultPolicyDescription` / `workspace.billingPendingFreeGrantHint`,
+`workspace.defaultPolicyDescription`,
 `workspace.usageWindow` / `botDetail.usage.utcHint`, and the
 `workspace.nameDescription` URL clause with `settings.providersCopy`. Corrected
 contradictory strings include `targets.addDialog.sharedBotNotInPlan`,
@@ -41,60 +41,57 @@ contradictory strings include `targets.addDialog.sharedBotNotInPlan`,
 and `en` keep key parity.
 
 **Group counts sit inline beside the group title.** `TableGroupRow`
-(`src/spa/components/TableGroupRow.tsx:8-35`) renders one `TableRow`/`TableCell`
+(`src/spa/components/TableGroupRow.tsx`) renders one `TableRow`/`TableCell`
 band (`data-slot="table-group-row"`) whose title and count share an
-`inline-flex` row, with an optional hint beneath. The Bots table uses it for
-both groups (`src/spa/pages/BotsPage.tsx:168`), replacing the `colSpan` header
+`inline-flex` row, with an optional hint beneath. The `BotsPage` table renders
+one per group inside its `groups.map`, replacing the `colSpan` header
 with a trailing `justify-between` count and removing `botMetrics` and
 `MetricBand`. `TargetsPage` also drops its `MetricBand`; detail pages keep their
-metric bands where a summary is the surface's job. `DESIGN.md:1054-1059` states
-the rule, and `LIST_PAGE_ROOTS` (`src/design-system/ux-rules.ts:65-70`) pins the
-four list roots the gate checks.
+metric bands where a summary is the surface's job. `DESIGN.md` § `List page`
+states the rule, and `LIST_PAGE_ROOTS` (`src/design-system/ux-rules.ts`) pins
+the four list roots the gate checks.
 
 **Uniform Credits units lift into the header or heading; cells show pure
-values.** `DESIGN.md:1056-1059` and `DESIGN.md:1282-1284` state the unit rule and
+values.** `DESIGN.md` § `List page` and § `Ledger rows` state the unit rule and
 the ledger rule. `credits.usedThisMonthColumn` (`本月已用 (Credits)` /
-`Used this month (Credits)`, `src/i18n/zh-CN.ts:219`, `src/i18n/en.ts:246`) heads
-both the Bots list and the App detail chain (`src/spa/pages/BotsPage.tsx:259`,
-`src/spa/pages/AppDetailPage.tsx:428`). `usageCeilingDisplay`
-(`src/spa/pages/credits.ts:25-48`) returns the pure capped ratio
-`{used} / {ceiling}` or the unlimited form `{used} / ∞`; the unlimited cell
-keeps an `aria-hidden` Infinity icon inside a wrapper whose `title` and
-`sr-only` label carry `credits.unbounded` (`不限` / `no ceiling`) or
-`credits.unboundedOwn` (`不限（自有机器人）` / `unlimited (own bot)`)
-(`src/spa/pages/BotsPage.tsx:273-277`). The chain row's spend cell and capped
-ceiling render pure numbers through `creditAmount`
-(`src/spa/pages/AppDetailPage.tsx:439,465`), and the disclosure label
+`Used this month (Credits)`, `src/i18n/zh-CN.ts` and `src/i18n/en.ts`) heads
+both the `BotsPage` list column and the `AppDetailPage` chain header.
+`usageCeilingDisplay` (`src/spa/pages/credits.ts`) returns the pure capped
+ratio `{used} / {ceiling}` or the unlimited form `{used} / ∞`; the unlimited
+`BotsPage` cell keeps an `aria-hidden` Infinity icon inside a wrapper whose
+`title` and `sr-only` label carry `credits.unbounded` (`不限` / `no ceiling`) or
+`credits.unboundedOwn` (`不限（自有机器人）` / `unlimited (own bot)`). The
+`AppDetailPage` chain row's spend cell and capped ceiling render pure numbers
+through `creditAmount` (`src/spa/pages/credits.ts`), and the disclosure label
 `apps.chain.detailCeiling` reads `每月上限 (Credits)` / `Monthly cap (Credits)`
-(`src/i18n/zh-CN.ts:654`, `src/i18n/en.ts:700`, rendered at
-`src/spa/pages/AppDetailPage.tsx:525`) with the same unlimited labels when
-unbounded or owned. `workspace.billingLotAmounts` states the unit once
-(`{remaining} / {granted} Credits`, `src/i18n/zh-CN.ts:879`,
-`src/i18n/en.ts:937`, called with `creditNumber` at
-`src/spa/pages/WorkspacePlanUsage.tsx:721-723`); `workspace.billingLedgerHeading`
-carries `(Credits)` once (`src/i18n/zh-CN.ts:882`, `src/i18n/en.ts:940`, rendered
-at `src/spa/pages/WorkspacePlanUsage.tsx:736`) and each ledger row renders a pure
-signed amount with an accessible `"<signed> Credits"` `aria-label`
-(`src/spa/pages/WorkspacePlanUsage.tsx:796-819`). The `BotDetailPage` standalone
-ceiling and metric surfaces and the installed-face metric band are unchanged.
-Accessibility is preserved through the unit-headed column/heading plus
-`title`, `sr-only` and `aria-label`, so RP still never renders.
+with the same unlimited labels when unbounded or owned.
+`workspace.billingLotAmounts` states the unit once (`{remaining} / {granted}
+Credits`; the `LotsGroupCard` lot row in `src/spa/pages/WorkspaceBillingTab.tsx`
+fills both figures through `creditNumber`); `workspace.billingLedgerHeading`
+carries `(Credits)` once as the `LedgerGroupCard` heading, and each
+`data-slot="ledger-row"` row renders a pure signed amount with an accessible
+`"<signed> Credits"` label (`aria-hidden` figure, `sr-only` unit). The
+`BotDetailPage` standalone ceiling and metric surfaces and the installed-face
+metric band are unchanged. Accessibility is preserved through the unit-headed
+column/heading plus `title`, `sr-only` and `aria-label`, so RP still never
+renders.
 
 **The grammar is enforced by pure static rules.** `src/design-system/ux-rules.ts`
 adds the `RuleId` values `table-group-count`, `unit-in-cell`,
-`list-page-metric-band` and `stale-tenant-copy` (`src/design-system/ux-rules.ts:13-16`).
-It exports pure scanners `scanTableGroupCounts` (`:849`), `scanUnitInCells`
-(`:919`), `scanListPageMetricBand` (`:954`) and `scanStaleTenantCopy` (`:978`),
-plus `LIST_PAGE_ROOTS` (`:65-70`) and the narrow
-`BANNED_TENANT_COPY_PATTERNS` (`:78-88`). The unit-in-cell rule derives its
-unit-headed keys from top-level dictionary values containing `(Credits)` and
-skips metric-band summary figures and unit-stripped formatter results.
-`scripts/design-system-check.ts:760-766` runs all four scanners alongside the
-existing rules with sorted, deduplicated findings, and
-`buildDriftReport` (`src/design-system/ux-rules.ts:1001-1011`) folds them into
-the hard drift findings. `scripts/design-system-check.test.ts:418-720` carries
-positive and clean-negative fixtures for each rule plus determinism and drift
-wiring checks.
+`list-page-metric-band` and `stale-tenant-copy`. It exports pure scanners
+`scanTableGroupCounts`, `scanUnitInCells`, `scanListPageMetricBand` and
+`scanStaleTenantCopy`, plus `LIST_PAGE_ROOTS` and the narrow
+`BANNED_TENANT_COPY_PATTERNS`. The unit-in-cell rule derives its unit-headed
+keys through `unitHeadedKeys` from top-level dictionary values containing
+`(Credits)` and skips metric-band summary figures and unit-stripped formatter
+results. `scripts/design-system-check.ts` runs all four scanners alongside the
+existing rules with sorted, deduplicated findings, and `buildDriftReport`
+(`src/design-system/ux-rules.ts`) folds them into the hard drift findings.
+`scripts/design-system-check.test.ts` carries positive and clean-negative
+fixtures for each rule under the `table group count rule`, `unit in cell rule`,
+`list page metric band rule` and `stale tenant copy rule` suites, plus
+determinism and drift wiring checks under `new ux rules determinism and drift
+wiring`.
 
 ## Alternatives considered
 
@@ -134,8 +131,8 @@ wiring checks.
   stability) are preserved.
 - Generic `Bot` prose lint is intentionally omitted; any future banned-copy
   token must be proved not to match legitimate tenant copy before it is added to
-  `BANNED_TENANT_COPY_PATTERNS`, and `src/design-system/ux-rules.ts:73-77`
-  records why the token set is narrow.
+  `BANNED_TENANT_COPY_PATTERNS`, and the comment above it records why the
+  token set is narrow.
 - The falsifier outcome is recorded: the pre-fix snapshot run produced 10
   intended findings and 0 unintended matches — a 0% baseline false-positive rate
   against the `<= 20%` threshold (target 0) — after narrowing

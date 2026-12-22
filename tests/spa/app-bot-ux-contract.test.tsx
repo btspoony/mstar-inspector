@@ -964,23 +964,88 @@ describe("7. the bots list", () => {
     expect(member.includes(t("en", "bots.create.open"))).toBe(false);
   });
 
-  test("shared_bot_allowed false hides the shared band, keeping the owned group inline", async () => {
+  test("shared_bot_allowed false keeps the shared band with one Free notice row and zero shared rows", async () => {
+    for (const canCreate of [true, false]) {
+      const markup = renderToStaticMarkup(
+        createElement(BotsView, {
+          locale: "en",
+          base: "/dashboard/acme",
+          state: { kind: "ok", payload: { ...botsPayload(), shared_bot_allowed: false } },
+          canCreate,
+          onCreated: () => {},
+        }),
+      );
+      expect(markup).toContain(t("en", "bots.list.ownedSection"));
+      expect(markup).toContain(t("en", "bots.list.sharedSection"));
+      expect(markup).not.toContain('data-slot="metric-band"');
+      expect(markup).not.toContain("Their Bot");
+      expect(markup).not.toContain("Platform Retired Bot");
+      expect(markup).not.toMatch(NO_RP);
+      await withMarkup(markup, (container) => {
+        const groupRows = [...container.querySelectorAll('[data-slot="table-group-row"]')];
+        expect(groupRows.map((row) => row.textContent)).toEqual([
+          `${t("en", "bots.list.ownedSection")}2`,
+          `${t("en", "bots.list.sharedSection")}0`,
+        ]);
+        const notices = container.querySelectorAll('[data-slot="shared-free-notice"]');
+        expect(notices).toHaveLength(1);
+        const notice = notices[0]!;
+        expect(notice.textContent).toContain(t("en", "bots.sharedFree.upgradeBody"));
+        if (canCreate) {
+          expect(notice.querySelector("a")?.getAttribute("href")).toBe(
+            "/dashboard/acme/settings?tab=plan-usage",
+          );
+        } else {
+          expect(notice.querySelector("a")).toBeNull();
+          expect(notice.textContent).toContain(t("en", "bots.sharedFree.memberHint"));
+        }
+        // Zero-leak guard: any shared data row after the shared band breaks this.
+        const rows: Element[] = [...(container.querySelector("tbody")?.querySelectorAll("tr") ?? [])];
+        const bandIndex = rows.indexOf(groupRows[1]!);
+        expect(rows.length).toBe(bandIndex + 2);
+        expect(rows[bandIndex + 1]).toBe(notice);
+      });
+    }
+  });
+
+  test("shared_bot_allowed true keeps shared rows and omits the Free notice row", () => {
     const markup = renderToStaticMarkup(
       createElement(BotsView, {
         locale: "en",
         base: "/dashboard/acme",
-        state: { kind: "ok", payload: { ...botsPayload(), shared_bot_allowed: false } },
+        state: { kind: "ok", payload: botsPayload() },
         canCreate: true,
         onCreated: () => {},
       }),
     );
-    expect(markup).toContain(t("en", "bots.list.ownedSection"));
-    expect(markup).not.toContain(t("en", "bots.list.sharedSection"));
-    expect(markup).not.toContain('data-slot="metric-band"');
-    await withMarkup(markup, (container) => {
-      const groupRows = [...container.querySelectorAll('[data-slot="table-group-row"]')];
-      expect(groupRows.map((row) => row.textContent)).toEqual([`${t("en", "bots.list.ownedSection")}2`]);
-    });
+    expect(markup).toContain("Their Bot");
+    expect(markup).toContain("Platform Retired Bot");
+    expect(markup).not.toContain('data-slot="shared-free-notice"');
+    expect(markup).not.toContain(t("en", "bots.sharedFree.upgradeBody"));
+  });
+
+  test("Free shared-bot keys and corrected createdUpgradeNotice render in EN and zh_CN", () => {
+    const keys = [
+      "bots.sharedFree.title",
+      "bots.sharedFree.body",
+      "bots.sharedFree.upgradeBody",
+      "bots.sharedFree.upgradeAction",
+      "bots.sharedFree.memberHint",
+    ] as const;
+    for (const key of keys) {
+      const en = t("en", key);
+      const zh = t("zh_CN", key);
+      expect(en).not.toBe(key);
+      expect(zh).not.toBe(key);
+      expect(en.trim()).not.toBe("");
+      expect(zh.trim()).not.toBe("");
+      expect(zh).not.toBe(en);
+    }
+    expect(t("en", "apps.createdUpgradeNotice")).toContain("Pro");
+    expect(t("en", "apps.createdUpgradeNotice")).not.toMatch(/contact the (platform )?operator/i);
+    expect(t("zh_CN", "apps.createdUpgradeNotice")).toContain("Pro");
+    expect(t("zh_CN", "apps.createdUpgradeNotice")).not.toContain("请联系平台");
+    expect(t("zh_CN", "apps.createdUpgradeNotice")).not.toContain("运维");
   });
 
   test("rows carry the name, the description and the Credits spend", async () => {

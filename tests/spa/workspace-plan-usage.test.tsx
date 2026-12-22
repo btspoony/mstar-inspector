@@ -84,60 +84,13 @@ const catalogPayload = () => ({
   ],
 });
 
-const LEDGER_PAGE_1 = {
-  items: [
-    {
-      id: "e1",
-      lotId: "lot-1",
-      lotSource: "subscription",
-      kind: "consume",
-      amountMicros: -1_250_000,
-      createdAt: "2026-11-16T08:00:00.000Z",
-    },
-    {
-      id: "e2",
-      lotId: null,
-      lotSource: null,
-      kind: "grant",
-      amountMicros: 10_000_000,
-      createdAt: "2026-11-15T00:00:00.000Z",
-    },
-  ],
-  nextCursor: "v1.cursor-1",
-};
-
-const LEDGER_PAGE_2 = {
-  items: [
-    {
-      id: "e3",
-      lotId: "lot-1",
-      lotSource: "subscription",
-      kind: "consume",
-      amountMicros: -50_000,
-      createdAt: "2026-11-14T00:00:00.000Z",
-    },
-  ],
-  nextCursor: null,
-};
-
-function expectLedgerAmount(container: DomElement, visible: string): void {
-  const row = [...container.querySelectorAll('[data-slot="ledger-row"]')].find(
-    (item) => item.querySelector('[aria-hidden="true"]')?.textContent === visible,
-  );
-  expect(row, visible).toBeDefined();
-  expect(row?.querySelector('[aria-hidden="true"]')?.textContent).toBe(visible);
-  expect(row?.querySelector(".sr-only")?.textContent).toBe(`${visible} Credits`);
-}
-
 function defaultHandler(
   options: {
     usage?: Record<string, unknown>;
     billing?: Record<string, unknown>;
     catalog?: Response;
-    ledger?: (call: Call, count: number) => Response | undefined;
   } = {},
 ): (call: Call) => Response | undefined {
-  let ledgerCalls = 0;
   return (call) => {
     if (call.url.endsWith("/api/settings/review-usage")) {
       return json(options.usage ?? usagePayload());
@@ -147,12 +100,6 @@ function defaultHandler(
     }
     if (call.url.endsWith("/api/billing/catalog")) {
       return options.catalog ?? json({ error: "billing_catalog_unavailable" }, 503);
-    }
-    if (call.url.includes("/api/billing/ledger")) {
-      ledgerCalls += 1;
-      const custom = options.ledger?.(call, ledgerCalls);
-      if (custom !== undefined) return custom;
-      return json(LEDGER_PAGE_1);
     }
     return undefined;
   };
@@ -193,7 +140,9 @@ const handoffJson = (overrides: Record<string, unknown> = {}): Response =>
 async function mount(options: {
   locale?: Locale;
   deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
   canManage?: boolean;
+  workspaceName?: string;
   respond?: Handler;
   url?: string;
 }) {
@@ -254,7 +203,9 @@ async function mount(options: {
       createElement(WorkspacePlanUsage, {
         locale,
         deploymentMode,
+        planId: options.planId === undefined ? "pro" : options.planId,
         canManage: options.canManage ?? true,
+        workspaceName: options.workspaceName,
       }),
     ),
   );
@@ -282,9 +233,10 @@ async function mount(options: {
 }
 
 describe("WorkspacePlanUsage — commercial states", () => {
-  test("Free shows plan/reset/allowance, shared-bot guidance, own-key credits and visible records", async () => {
+  test("Free shows plan/reset/allowance, shared-bot guidance and own-key credits without records", async () => {
     const view = await mount({
       locale: "zh_CN",
+      planId: "free",
       respond: defaultHandler({
         usage: usagePayload({
           plan: { id: "free", name: "Free" },
@@ -296,18 +248,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
         billing: billingPayload({
           plan: { id: "free", name: "Free" },
           credits: { balanceMicros: 68_000_000, reservedMicros: 0, includedRemainingMicros: 68_000_000 },
-          lots: [
-            {
-              id: "free-lot",
-              source: "free",
-              grantedMicros: 100_000_000,
-              remainingMicros: 68_000_000,
-              expiresAt: "2026-12-01T00:00:00.000Z",
-              createdAt: "2026-11-01T00:00:00.000Z",
-            },
-          ],
         }),
-        ledger: () => json({ items: LEDGER_PAGE_1.items.slice(0, 1), nextCursor: null }),
       }),
     });
     try {
@@ -320,36 +261,29 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("zh_CN", "workspace.planUsageUsedOfTotal", { used: "32.00", total: "100.00" }));
       expect(text).toContain(t("zh_CN", "workspace.usageNotInPlan"));
       expect(text).toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
-      expect(text).not.toContain("请使用本工作区自有的 GitHub App");
-      expect(t("zh_CN", "workspace.usageNotInPlanHint")).toBe(
-        "此工作区的套餐不包含共享机器人。迁移到包含共享机器人的套餐后，其共享机器人会显示在这里。",
-      );
-      expect(t("zh_CN", "workspace.usageNotInPlanHint")).not.toContain("GitHub App");
-      expect(t("en", "workspace.usageNotInPlanHint")).toBe(
-        "This workspace's plan does not include the shared bot. Move to a plan that includes it to see it here.",
-      );
-      expect(t("en", "workspace.usageNotInPlanHint")).not.toContain("GitHub App");
       expect(text).toContain(t("zh_CN", "workspace.planUsageOwnLabel"));
       expect(text).toContain("640");
       expect(text).toContain("32.00 Credits");
-      expect(text).toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
-      expect(text).toContain(t("zh_CN", "workspace.billingLotSourceFree"));
-      expect(text).toContain(t("zh_CN", "workspace.billingLedgerKindConsume"));
-      expect(text).toContain("-1.25");
-      expectLedgerAmount(view.node, "-1.25");
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
+      expect(text).not.toContain(t("zh_CN", "workspace.billingLotsEmpty"));
+      expect(text).not.toContain(t("zh_CN", "workspace.billingLedgerHeading"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingManage"));
       expect(text).not.toContain(t("zh_CN", "workspace.billingCancel"));
       expect(text).not.toMatch(/\bRP\b/);
       expect(view.node.querySelector("details")).toBeNull();
-      expect(view.calls.some((call) => call.url === `${BASE}/api/billing/ledger`)).toBe(true);
+      expect(view.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+      expect(view.node.querySelector('[data-slot="plan-usage-allowance"]')).not.toBeNull();
+      expect(view.node.querySelector('[data-slot="plan-usage-breakdown"]')).not.toBeNull();
+      expect(view.calls.some((call) => call.url.includes("/api/billing/ledger"))).toBe(false);
     } finally {
       await view.close();
     }
   });
 
-  test("Free pending allowance replaces empty lots with amount, expiry and auto-activation copy", async () => {
+  test("Free pending grant and lot rows stay out of the compact plan tab", async () => {
     const view = await mount({
       locale: "zh_CN",
+      planId: "free",
       respond: defaultHandler({
         usage: usagePayload({
           plan: { id: "free", name: "Free" },
@@ -375,16 +309,14 @@ describe("WorkspacePlanUsage — commercial states", () => {
     });
     try {
       const text = view.text();
-      expect(text).toContain(t("zh_CN", "workspace.billingPendingFreeGrant"));
+      expect(text).not.toContain(t("zh_CN", "workspace.billingPendingFreeGrant"));
+      expect(text).not.toContain(t("zh_CN", "workspace.billingLotExpires"));
       expect(text).toContain("100.00 Credits");
-      expect(text).toContain(t("zh_CN", "workspace.billingLotExpires"));
-      expect(text).toContain("2026-12-01");
-      expect(text).toContain(t("zh_CN", "workspace.billingPendingFreeGrantHint"));
-      expect(text).not.toContain(t("zh_CN", "workspace.billingLotsEmpty"));
-      expect(text).not.toContain(t("zh_CN", "workspace.planUsageComposition"));
+      expect(text).not.toContain(t("zh_CN", "workspace.planUsageRecordsHeading"));
       expect(text).not.toContain(t("zh_CN", "workspace.planUsageLowBalance"));
       expect(text).not.toContain(t("zh_CN", "workspace.planUsageExhausted"));
       expect(text).not.toMatch(/\bRP\b/);
+      expect(view.calls.some((call) => call.url.includes("/api/billing/ledger"))).toBe(false);
     } finally {
       await view.close();
     }
@@ -433,6 +365,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
   test("Free exhausted shows the error notice and suppresses the low-balance warning", async () => {
     const view = await mount({
       locale: "en",
+      planId: "free",
       respond: defaultHandler({
         usage: usagePayload({
           plan: { id: "free", name: "Free" },
@@ -459,7 +392,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
     }
   });
 
-  test("Pro shows plan/status/period, manage + overflow, allowance, reserved note, both usage rows and records", async () => {
+  test("Pro shows plan/status/period, manage + overflow, allowance, reserved note and usage rows without records", async () => {
     const view = await mount({ locale: "en" });
     try {
       const text = view.text();
@@ -480,29 +413,15 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain("15.00 Credits");
       expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 3 }));
       expect(text).toContain("1.50 Credits");
-      expect(text).toContain(t("en", "workspace.planUsageRecordsHeading"));
-      expect(text).toContain(t("en", "workspace.billingLotSourceSubscription"));
-      expect(text).toContain(
-        t("en", "workspace.billingLotAmounts", { remaining: "83.50", granted: "100.00" }),
-      );
-      expect(text).toContain("83.50 / 100.00 Credits");
-      expect(text).toContain(t("en", "workspace.billingLedgerHeading"));
-      expect(text).toContain("(Credits)");
-      expect(text).toContain(t("en", "workspace.billingLedgerKindConsume"));
-      expect(text).toContain(t("en", "workspace.billingLedgerKindGrant"));
-      expect(text).toContain("2026-11-16 08:00 UTC");
-      expect(text).toContain("-1.25");
-      expect(text).toContain("+10.00");
-      expectLedgerAmount(view.node, "-1.25");
-      expectLedgerAmount(view.node, "+10.00");
-      for (const row of view.node.querySelectorAll('[data-slot="ledger-row"]')) {
-        expect(row.querySelector('[aria-hidden="true"]')?.textContent).not.toContain("Credits");
-        expect(row.querySelector(".sr-only")?.textContent).toContain(" Credits");
-      }
+      expect(text).not.toContain(t("en", "workspace.planUsageRecordsHeading"));
+      expect(text).not.toContain(t("en", "workspace.billingLotsEmpty"));
+      expect(text).not.toContain(t("en", "workspace.billingLedgerHeading"));
+      expect(view.node.querySelectorAll('[data-slot="ledger-row"]')).toHaveLength(0);
       expect(text).not.toMatch(/\bRP\b/);
       expect(text).not.toMatch(/quota version|v2/i);
       expect(text).not.toMatch(/started reviews|published reviews/i);
       expect(view.node.querySelector("details")).toBeNull();
+      expect(view.calls.some((call) => call.url.includes("/api/billing/ledger"))).toBe(false);
     } finally {
       await view.close();
     }
@@ -573,23 +492,22 @@ describe("WorkspacePlanUsage — commercial states", () => {
     }
   });
 
-  test("Unlimited shows counts and status only — no Credits, allowance, period, controls or records", async () => {
+  test("Unlimited shows counts only — no Credits, allowance, period, controls or billing requests", async () => {
     const view = await mount({
       locale: "en",
+      planId: "unlimited",
       respond: defaultHandler({
         usage: usagePayload({
-          plan: { id: "unlimited", name: "Unlimited" },
+          plan: { id: "pro", name: "Pro" },
           sharedReviews: 12,
           ownReviews: 3,
           usageBreakdown: { sharedCreditsMicros: 15_000_000, ownCreditsMicros: 1_500_000 },
         }),
-        billing: billingPayload({ plan: { id: "unlimited", name: "Unlimited" } }),
       }),
     });
     try {
       const text = view.text();
-      expect(text).toContain("Unlimited");
-      expect(text).toContain(t("en", "workspace.billingStatusActive"));
+      expect(text).toContain("Pro");
       expect(text).toContain(t("en", "workspace.planUsageNoLimit"));
       expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 12 }));
       expect(text).toContain(t("en", "workspace.planUsageReviewCount", { count: 3 }));
@@ -601,9 +519,32 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).not.toContain(t("en", "workspace.billingManage"));
       expect(view.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
       expect(view.node.querySelector('[role="progressbar"]')).toBeNull();
-      expect(view.calls.some((call) => call.url.includes("/api/billing/ledger"))).toBe(false);
+      expect(view.calls.map((call) => call.url)).toEqual([`${BASE}/api/settings/review-usage`]);
     } finally {
       await view.close();
+    }
+  });
+
+  test("live membership planId beats usage payload plan id for Free, and null fails closed without billing reads", async () => {
+    const liveFree = await mount({
+      locale: "en",
+      planId: "free",
+      respond: defaultHandler({ usage: usagePayload({ plan: { id: "pro", name: "Pro" } }) }),
+    });
+    try {
+      expect(liveFree.text()).toContain(t("en", "workspace.planUsageResetOn", { date: "2026-12-01" }));
+      expect(liveFree.node.querySelector('[data-slot="plan-usage-allowance"]')).not.toBeNull();
+    } finally {
+      await liveFree.close();
+    }
+
+    const missing = await mount({ locale: "en", planId: null });
+    try {
+      expect(missing.calls.some((call) => call.url.includes("/api/billing"))).toBe(false);
+      expect(missing.text()).not.toContain("Credits");
+      expect(missing.node.querySelector('[data-slot="plan-usage-allowance"]')).toBeNull();
+    } finally {
+      await missing.close();
     }
   });
 
@@ -636,7 +577,7 @@ describe("WorkspacePlanUsage — commercial states", () => {
   });
 });
 
-describe("WorkspacePlanUsage — tooltip and ledger", () => {
+describe("WorkspacePlanUsage — accounting tooltip", () => {
   test("the accounting tooltip opens on hover/focus/click, closes on Escape/blur/outside and avoids banned terms", async () => {
     const view = await mount({ locale: "en" });
     try {
@@ -685,73 +626,6 @@ describe("WorkspacePlanUsage — tooltip and ledger", () => {
     }
   });
 
-  test("load-more appends the next ledger page, and a failure keeps rows and retries the same cursor", async () => {
-    let ledgerCalls = 0;
-    const view = await mount({
-      locale: "en",
-      respond: defaultHandler({
-        ledger: (call) => {
-          ledgerCalls += 1;
-          if (call.url === `${BASE}/api/billing/ledger`) return json(LEDGER_PAGE_1);
-          if (ledgerCalls === 2) return json({ error: "boom" }, 500);
-          return json(LEDGER_PAGE_2);
-        },
-      }),
-    });
-    try {
-      expect(view.text()).toContain("-1.25");
-      expect(view.text()).toContain("+10.00");
-      expectLedgerAmount(view.node, "-1.25");
-      expectLedgerAmount(view.node, "+10.00");
-      const loadMore = () => view.buttonByText(t("en", "common.longList.loadMore"));
-      await click(view.win, loadMore());
-      await flush();
-      expect(ledgerCalls).toBe(2);
-      expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
-        `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
-      );
-      expect(view.text()).toContain("-1.25");
-      expect(view.text()).toContain(t("en", "common.loadFailed"));
-
-      const retry = () => view.buttonByText(t("en", "common.retry"));
-      await click(view.win, retry());
-      await flush();
-      expect(ledgerCalls).toBe(3);
-      expect(view.calls.filter((call) => call.url.includes("/api/billing/ledger")).at(-1)?.url).toBe(
-        `${BASE}/api/billing/ledger?cursor=v1.cursor-1`,
-      );
-      expect(view.text()).toContain("-0.05");
-      expectLedgerAmount(view.node, "-0.05");
-      expect(view.text()).toContain(t("en", "common.longList.noMore"));
-      expect(loadMore()).toBeNull();
-      expect(view.text()).not.toContain(t("en", "common.loadFailed"));
-    } finally {
-      await view.close();
-    }
-  });
-
-  test("initial ledger failure retries, and an empty ledger shows its empty state", async () => {
-    let attempts = 0;
-    const failing = await mount({
-      locale: "en",
-      respond: defaultHandler({
-        ledger: () => {
-          attempts += 1;
-          return attempts === 1
-            ? json({ error: "boom" }, 500)
-            : json({ items: [], nextCursor: null });
-        },
-      }),
-    });
-    try {
-      expect(failing.text()).toContain(t("en", "common.loadFailed"));
-      await click(failing.win, failing.buttonByText(t("en", "common.retry")));
-      await flush();
-      expect(failing.text()).toContain(t("en", "workspace.billingLedgerEmpty"));
-    } finally {
-      await failing.close();
-    }
-  });
 });
 
 describe("WorkspacePlanUsage — billing return banner", () => {
@@ -769,7 +643,7 @@ describe("WorkspacePlanUsage — billing return banner", () => {
       const respond = defaultHandler();
       const view = await mount({
         locale: "zh_CN",
-        url: `${PATH}?session_id=sess_provider_1&sig=provider_signature&keep=1&billing=${billing}&code=provider_code&tab=usage#records`,
+        url: `${PATH}?session_id=sess_provider_1&sig=provider_signature&keep=1&billing=${billing}&code=provider_code&tab=plan-usage#records`,
         respond: (call) => {
           if (call.url.endsWith("/api/settings/review-usage")) {
             searchDuringUsage = window.location.search;
@@ -779,15 +653,15 @@ describe("WorkspacePlanUsage — billing return banner", () => {
         },
       });
       try {
-        expect(searchDuringUsage).toBe(`?billing=${billing}&code=provider_code`);
+        expect(searchDuringUsage).toBe(`?billing=${billing}&code=provider_code&tab=plan-usage`);
         expect(hashDuringUsage).toBe("#records");
         expect(view.text()).toContain(t("zh_CN", key));
-        expect(view.win.location.search).toBe("");
+        expect(view.win.location.search).toBe("?tab=plan-usage");
         expect(view.win.location.hash).toBe("#records");
         expect(view.win.location.pathname).toBe("/dashboard/ws_acme/settings");
         expect(view.history.replaced).toEqual([
-          `/dashboard/ws_acme/settings?billing=${billing}&code=provider_code#records`,
-          "/dashboard/ws_acme/settings#records",
+          `/dashboard/ws_acme/settings?billing=${billing}&code=provider_code&tab=plan-usage#records`,
+          "/dashboard/ws_acme/settings?tab=plan-usage#records",
         ]);
         expect(view.history.pushed).toBe(0);
         expect(view.text()).not.toContain("sess_provider_1");
@@ -909,6 +783,120 @@ describe("WorkspacePlanUsage — billing return banner", () => {
       } finally {
         await view.close();
       }
+    }
+  });
+});
+
+describe("WorkspacePlanUsage — workspace-named copy", () => {
+  const freeUsage = usagePayload({
+    plan: { id: "free", name: "Free" },
+    sharedBot: "not-in-plan",
+    sharedReviews: 0,
+    ownReviews: 0,
+    usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+  });
+  const freeBilling = billingPayload({
+    plan: { id: "free", name: "Free" },
+    credits: { balanceMicros: 50_000_000, reservedMicros: 0, includedRemainingMicros: 50_000_000 },
+  });
+  const freeRespond = () =>
+    defaultHandler({ usage: freeUsage, billing: freeBilling, catalog: json(catalogPayload()) });
+
+  test("PlanHero manage, cancel and checkout labels include the active workspace in EN and zh-CN", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const paid = await mount({
+        locale,
+        workspaceName: "Acme Studio",
+        respond: defaultHandler({ catalog: json(catalogPayload()) }),
+      });
+      try {
+        expect(
+          paid.buttonByText(t(locale, "workspace.billingManageForWorkspace", { workspace: "Acme Studio" })),
+        ).not.toBeNull();
+        expect(paid.buttonByText(t(locale, "workspace.billingManage"))).toBeNull();
+
+        const trigger = paid.node.querySelector('[data-slot="dropdown-menu-trigger"]') as DomElement;
+        await act(async () => {
+          trigger.dispatchEvent(
+            new paid.win.PointerEvent("pointerdown", {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              pointerType: "mouse",
+            }) as never,
+          );
+        });
+        const cancelLabel = t(locale, "workspace.billingCancelForWorkspace", { workspace: "Acme Studio" });
+        const item = [...paid.win.document.querySelectorAll('[data-slot="dropdown-menu-item"]')].find(
+          (node) => node.textContent?.trim() === cancelLabel,
+        );
+        expect(item).toBeDefined();
+      } finally {
+        await paid.close();
+      }
+
+      const free = await mount({ locale, planId: "free", workspaceName: "Acme Studio", respond: freeRespond() });
+      try {
+        expect(
+          free.buttonByText(
+            locale === "zh_CN"
+              ? "为「Acme Studio」升级至 Pro ($12.00/月)"
+              : "Upgrade Acme Studio to Pro ($12.00/mo)",
+          ),
+        ).not.toBeNull();
+      } finally {
+        await free.close();
+      }
+    }
+  });
+
+  test("billing return notices include the active workspace in EN and zh-CN", async () => {
+    const cases = [
+      ["checkout_complete", "workspace.billingReturnCheckoutCompleteForWorkspace"],
+      ["portal_return", "workspace.billingReturnPortalReturnForWorkspace"],
+      ["cancel_scheduled", "workspace.billingReturnCancelScheduledForWorkspace"],
+      ["error", "workspace.billingReturnErrorForWorkspace"],
+    ] as const;
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const [value, key] of cases) {
+        const view = await mount({
+          locale,
+          workspaceName: "Acme Studio",
+          url: `${PATH}?billing=${value}`,
+        });
+        try {
+          expect(view.text()).toContain(t(locale, key, { workspace: "Acme Studio" }));
+          expect(view.text()).not.toContain("{workspace}");
+          expect(view.win.location.search).toBe("");
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("member behavior stays read-only when workspaceName is provided", async () => {
+    const pro = await mount({ locale: "en", canManage: false, workspaceName: "Acme Studio" });
+    try {
+      expect(pro.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+      expect(pro.text()).not.toContain("Manage");
+      expect(pro.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+    } finally {
+      await pro.close();
+    }
+
+    const free = await mount({
+      locale: "zh_CN",
+      planId: "free",
+      canManage: false,
+      workspaceName: "Acme Studio",
+      respond: freeRespond(),
+    });
+    try {
+      expect(free.buttonByText("为「Acme Studio」升级至 Pro ($12.00/月)")).toBeNull();
+      expect(free.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+    } finally {
+      await free.close();
     }
   });
 });
@@ -1064,12 +1052,13 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
     lots: [],
   });
   const subscribeLabel = (locale: Locale) =>
-    t(locale, "workspace.billingSubscribeAction", { plan: "Pro", price: "$12.00" });
+    locale === "zh_CN" ? "订阅 Pro ($12.00/月)" : "Subscribe to Pro ($12.00/mo)";
 
   test("Free shows the catalog upgrade CTA and checkout submits a signed handoff", async () => {
     const checkoutCalls: Call[] = [];
     const view = await mount({
       locale: "en",
+      planId: "free",
       respond: (call) => {
         if (call.url.endsWith("/api/billing/subscription/checkout")) {
           checkoutCalls.push(call);
@@ -1110,6 +1099,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
   test("unconfigured billing skips the catalog and hides checkout", async () => {
     const view = await mount({
       locale: "en",
+      planId: "free",
       respond: defaultHandler({
         usage: freeUsage,
         billing: { ...freeBilling, billingConfigured: false },
@@ -1127,6 +1117,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
   test("configured billing requests the catalog once", async () => {
     const view = await mount({
       locale: "en",
+      planId: "free",
       respond: defaultHandler({
         usage: freeUsage,
         billing: { ...freeBilling, billingConfigured: true },
@@ -1143,6 +1134,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
   test("legacy billing without billingConfigured requests the catalog once", async () => {
     const view = await mount({
       locale: "en",
+      planId: "free",
       respond: defaultHandler({ usage: freeUsage, billing: freeBilling, catalog: json(catalogPayload()) }),
     });
     try {
@@ -1170,7 +1162,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       if (call.url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
       return undefined;
     };
-    const view = await mount({ locale: "en", respond });
+    const view = await mount({ locale: "en", planId: "free", respond });
     try {
       const cta = () => view.buttonByText(subscribeLabel("en"));
       await click(view.win, cta());
@@ -1190,6 +1182,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
   test("closed checkout hides the upgrade CTA while paid portal and cancel stay available", async () => {
     const free = await mount({
       locale: "en",
+      planId: "free",
       respond: defaultHandler({
         usage: freeUsage,
         billing: freeBilling,
@@ -1250,6 +1243,7 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
     ]) {
       const view = await mount({
         locale: "en",
+        planId: "free",
         respond: defaultHandler({ usage: freeUsage, billing: freeBilling, catalog }),
       });
       try {
@@ -1322,6 +1316,198 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
       expect(canceled.buttonByText(subscribeLabel("en"))).toBeNull();
     } finally {
       await canceled.close();
+    }
+  });
+});
+
+describe("WorkspacePlanUsage — p1 parity", () => {
+  const HINT = {
+    en: "Only owners and admins can manage the subscription.",
+    zh_CN: "仅所有者或管理员可管理订阅",
+  } as const;
+  const COMPACT_NOTE = {
+    en: "Credit lots and recent credit activity live in the separate Billing tab, keeping this page compact as history grows.",
+    zh_CN: "说明：额度批次与近期额度变动已拆至独立「账单」Tab，使本页始终保持紧凑、不随历史增长。",
+  } as const;
+
+  const freeRespond = (priceCents = 1200): Handler =>
+    defaultHandler({
+      usage: usagePayload({
+        plan: { id: "free", name: "Free" },
+        sharedBot: "not-in-plan",
+        sharedReviews: 0,
+        usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 1_500_000 },
+      }),
+      billing: billingPayload({
+        plan: { id: "free", name: "Free" },
+        credits: { balanceMicros: 68_500_000, reservedMicros: 0, includedRemainingMicros: 68_500_000 },
+      }),
+      catalog: json({
+        ...catalogPayload(),
+        plans: catalogPayload().plans.map((plan) =>
+          plan.id === "pro" ? { ...plan, priceCents } : plan,
+        ),
+      }),
+    });
+
+  test("Free and Pro members see the localized read-only hero hint in EN and zh-CN, without subscription controls", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const planId of ["free", "pro"]) {
+        const view = await mount({
+          locale,
+          planId,
+          canManage: false,
+          workspaceName: "Acme Studio",
+          respond: freeRespond(),
+        });
+        try {
+          const hero = view.node.querySelector('[data-slot="plan-usage-hero"]');
+          expect(hero?.textContent).toContain(HINT[locale]);
+          expect(view.buttonByText(HINT[locale])).toBeNull();
+          expect(view.buttonByText(t(locale, "workspace.billingManage"))).toBeNull();
+          expect(view.node.querySelector('[data-slot="plan-usage-hero"] [data-slot="dropdown-menu-trigger"]')).toBeNull();
+          expect(view.text()).not.toContain("$12.00");
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("read-only hero hint is absent for managers, Unlimited and self-hosted", async () => {
+    const unlimitedRespond = defaultHandler({
+      usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+    });
+    for (const locale of ["en", "zh_CN"] as const) {
+      const cases: Array<Parameters<typeof mount>[0]> = [
+        { locale, planId: "free", canManage: true, respond: freeRespond() },
+        { locale, planId: "pro", canManage: true },
+        {
+          locale,
+          planId: "unlimited",
+          canManage: false,
+          respond: defaultHandler({
+            usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+          }),
+        },
+        { locale, planId: "unlimited", canManage: true, respond: unlimitedRespond },
+        { locale, deploymentMode: "self-hosted", planId: null, canManage: false },
+      ];
+      for (const options of cases) {
+        const view = await mount(options);
+        try {
+          expect(view.text()).not.toContain(HINT[locale]);
+          expect(view.text()).not.toContain(HINT[locale === "en" ? "zh_CN" : "en"]);
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("Free upgrade CTA uses catalog priceCents with localized monthly suffix and parentheses", async () => {
+    const en = await mount({ locale: "en", planId: "free", workspaceName: "Acme Studio", respond: freeRespond(2000) });
+    try {
+      expect(en.buttonByText("Upgrade Acme Studio to Pro ($20.00/mo)")).not.toBeNull();
+    } finally {
+      await en.close();
+    }
+
+    const zh = await mount({ locale: "zh_CN", planId: "free", workspaceName: "Test Free", respond: freeRespond(2000) });
+    try {
+      expect(zh.buttonByText("为「Test Free」升级至 Pro ($20.00/月)")).not.toBeNull();
+    } finally {
+      await zh.close();
+    }
+  });
+
+  test("Free exposes the accounting tooltip with Free-specific shared-bot copy in EN and zh-CN", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const view = await mount({ locale, planId: "free", respond: freeRespond() });
+      try {
+        const trigger = view.buttonByText(t(locale, "workspace.planUsageAccountingButton"));
+        expect(trigger).not.toBeNull();
+        await click(view.win, trigger);
+        const tooltip = view.win.document.querySelector('[role="tooltip"]');
+        expect(tooltip).not.toBeNull();
+        if (locale === "zh_CN") {
+          expect(tooltip?.textContent).toContain("免费版不包含共享机器人");
+          expect(tooltip?.textContent).not.toContain("0.25");
+        } else {
+          expect(tooltip?.textContent).toContain("reserved");
+          expect(tooltip?.textContent).toMatch(/Free.*not include shared bots|Free excludes shared bots/);
+          expect(tooltip?.textContent).not.toContain("0.25");
+        }
+      } finally {
+        await view.close();
+      }
+    }
+
+    const unlimited = await mount({
+      locale: "en",
+      planId: "unlimited",
+      respond: defaultHandler({
+        usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+      }),
+    });
+    try {
+      expect(unlimited.buttonByText(t("en", "workspace.planUsageAccountingButton"))).toBeNull();
+    } finally {
+      await unlimited.close();
+    }
+
+    const selfHosted = await mount({ locale: "zh_CN", deploymentMode: "self-hosted", planId: null });
+    try {
+      expect(selfHosted.buttonByText(t("zh_CN", "workspace.planUsageAccountingButton"))).toBeNull();
+    } finally {
+      await selfHosted.close();
+    }
+  });
+
+  test("Free and Pro plan tab ends with the explanatory Billing-tab note without mounting Billing or fetching records", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const planId of ["free", "pro"]) {
+        const view = await mount({
+          locale,
+          planId,
+          respond: planId === "free" ? freeRespond() : defaultHandler({ catalog: json(catalogPayload()) }),
+        });
+        try {
+          const root = view.node.querySelector('[data-slot="plan-usage"]');
+          const note = [...(root?.querySelectorAll("p") ?? [])].find(
+            (p) => p.textContent === COMPACT_NOTE[locale],
+          );
+          expect(note).toBeDefined();
+          expect(root?.lastElementChild?.textContent).toBe(COMPACT_NOTE[locale]);
+          expect(note?.querySelectorAll("a, button")).toHaveLength(0);
+          expect(view.node.querySelector("a")).toBeNull();
+          expect(view.text()).not.toContain(t(locale, "workspace.billingLotsEmpty"));
+          expect(view.text()).not.toContain(t(locale, "workspace.billingLedgerHeading"));
+          expect(view.calls.map((call) => call.url).join("\n")).not.toContain("/api/billing/ledger");
+        } finally {
+          await view.close();
+        }
+      }
+
+      const unlimited = await mount({
+        locale,
+        planId: "unlimited",
+        respond: defaultHandler({
+          usage: usagePayload({ plan: { id: "unlimited", name: "Unlimited" } }),
+        }),
+      });
+      try {
+        expect(unlimited.text()).not.toContain(COMPACT_NOTE[locale]);
+      } finally {
+        await unlimited.close();
+      }
+
+      const selfHosted = await mount({ locale, deploymentMode: "self-hosted", planId: null });
+      try {
+        expect(selfHosted.text()).not.toContain(COMPACT_NOTE[locale]);
+      } finally {
+        await selfHosted.close();
+      }
     }
   });
 });

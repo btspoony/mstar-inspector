@@ -68,11 +68,15 @@ const payload = (bots: UsableBotsPayload["bots"] = [OWNED, SHARED]): UsableBotsP
   bots,
 });
 
-const render = (bots: UsableBotsPayload, canCreate = true): string =>
+const render = (
+  bots: UsableBotsPayload,
+  canCreate = true,
+  locale: "en" | "zh_CN" = "en",
+): string =>
   withLocation("/dashboard/acme/bots", () =>
     renderToStaticMarkup(
       createElement(BotsView, {
-        locale: "en",
+        locale,
         base: "/dashboard/acme",
         state: { kind: "ok", payload: bots } as BotsReadState,
         canCreate,
@@ -129,14 +133,82 @@ describe("two sections, not a filter", () => {
     expect(html.indexOf(SHARED.name)).toBeGreaterThan(sharedAt);
   });
 
-  test("shared_bot_allowed false hides the shared section, keeping the owned group count inline", () => {
-    const html = render({ ...payload([OWNED, SHARED]), shared_bot_allowed: false });
-    expect(html).toContain(t("en", "bots.list.ownedSection"));
-    expect(html).toContain(OWNED.name);
-    expect(html).not.toContain(t("en", "bots.list.sharedSection"));
+  test("shared_bot_allowed false keeps the shared header and one Free notice row with zero shared rows", async () => {
+    const secondShared = { ...SHARED, id: "bot-shared-2", name: "Legacy Shared Scanner" };
+    const free = { ...payload([OWNED, SHARED, secondShared]), shared_bot_allowed: false };
+
+    const managerHtml = render(free, true);
+    expect(managerHtml).toContain(OWNED.name);
+    expect(managerHtml).toContain(OWNED.description);
+    expect(managerHtml).not.toContain(SHARED.name);
+    expect(managerHtml).not.toContain(SHARED.id);
+    expect(managerHtml).not.toContain(secondShared.name);
+    expect(managerHtml).not.toContain('data-slot="metric-band"');
+    expect(managerHtml).toContain(t("en", "credits.usedThisMonthColumn"));
+    await withMarkup(managerHtml, (container) => {
+      const table = container.querySelector('[data-slot="table"]');
+      expect(table).not.toBeNull();
+      const groups = [...table!.querySelectorAll('[data-slot="table-group-row"]')];
+      expect(groups.map((row) => row.textContent)).toEqual([
+        `${t("en", "bots.list.ownedSection")}1`,
+        `${t("en", "bots.list.sharedSection")}0`,
+      ]);
+      const sharedHeader = groups[1]!;
+      const noticeRows = table!.querySelectorAll('[data-slot="shared-free-notice"]');
+      expect(noticeRows).toHaveLength(1);
+      const notice = noticeRows[0]!;
+      expect(notice.querySelector("td")?.getAttribute("colspan")).toBe("5");
+      expect(notice.textContent).toContain(t("en", "bots.sharedFree.upgradeBody"));
+      expect(notice.textContent).toContain(t("en", "bots.sharedFree.upgradeAction"));
+      expect(notice.textContent).not.toContain(t("en", "bots.sharedFree.memberHint"));
+      const link = notice.querySelector("a");
+      expect(link?.getAttribute("href")).toBe("/dashboard/acme/settings?tab=plan-usage");
+      // The notice row sits inside the shared group, right after its band.
+      expect(sharedHeader.nextElementSibling).toBe(notice);
+      // Zero-leak: after the shared band the only row is the Free notice, and
+      // no bot-detail link survives anywhere outside the owned group.
+      const sharedSectionRows: Element[] = [];
+      let cursor = sharedHeader.nextElementSibling;
+      while (cursor !== null) {
+        sharedSectionRows.push(cursor);
+        cursor = cursor.nextElementSibling;
+      }
+      expect(sharedSectionRows).toHaveLength(1);
+      expect(sharedSectionRows[0]).toBe(notice);
+      expect(sharedSectionRows[0]!.querySelectorAll('a[href*="/bots/"]')).toHaveLength(0);
+      expect(table!.querySelectorAll('a[href="/dashboard/acme/bots/bot-shared"]')).toHaveLength(0);
+      expect(table!.querySelectorAll('a[href="/dashboard/acme/bots/bot-owned"]')).toHaveLength(1);
+      expect(notice.textContent).not.toContain(t("en", "apps.bots.emptySharedTitle"));
+    });
+
+    const memberHtml = render(free, false);
+    await withMarkup(memberHtml, (container) => {
+      expect(container.querySelectorAll('[data-slot="table-group-row"]')).toHaveLength(2);
+      expect(container.querySelectorAll('[data-slot="shared-free-notice"]')).toHaveLength(1);
+      const notice = container.querySelector('[data-slot="shared-free-notice"]');
+      expect(notice?.textContent).toContain(t("en", "bots.sharedFree.memberHint"));
+      expect(notice?.querySelector("a")).toBeNull();
+      expect(container.querySelector("tbody")?.textContent).not.toContain(SHARED.name);
+      expect(memberHtml).not.toContain(SHARED.name);
+    });
+  });
+
+  test("shared_bot_allowed false with no owned bots still renders the one Free notice row", async () => {
+    const html = render({ ...payload([SHARED]), shared_bot_allowed: false });
+    await withMarkup(html, (container) => {
+      const ownedBand = container.querySelectorAll('[data-slot="table-group-row"]')[0]!;
+      expect(ownedBand.textContent).toBe(`${t("en", "bots.list.ownedSection")}0`);
+      expect(container.querySelectorAll('[data-slot="shared-free-notice"]')).toHaveLength(1);
+      expect(container.textContent).not.toContain(SHARED.name);
+    });
+  });
+
+  test("shared_bot_allowed false renders zh_CN shared header and notice copy", async () => {
+    const html = render({ ...payload([OWNED, SHARED]), shared_bot_allowed: false }, false, "zh_CN");
+    expect(html).toContain(t("zh_CN", "bots.list.sharedSection"));
+    expect(html).toContain(t("zh_CN", "bots.sharedFree.upgradeBody"));
+    expect(html).toContain(t("zh_CN", "bots.sharedFree.memberHint"));
     expect(html).not.toContain(SHARED.name);
-    expect(html).not.toContain('data-slot="metric-band"');
-    expect(html).toContain(t("en", "credits.usedThisMonthColumn"));
   });
 });
 

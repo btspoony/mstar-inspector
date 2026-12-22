@@ -199,6 +199,227 @@ export async function billingLedgerReadRoute(c: DashboardContext): Promise<Respo
   return c.json(await listBillingLedgerPage(readDb, member.scope.workspaceId, query));
 }
 
+/** Default and maximum `limit` of the keyset-paginated tenant lots. */
+export const BILLING_LOTS_DEFAULT_LIMIT = 25;
+export const BILLING_LOTS_MAX_LIMIT = 100;
+
+const LOTS_PAGE_COLUMNS = `id, source, granted_micros, remaining_micros, expires_at, created_at, sequence`;
+
+/**
+ * First page of the tenant's Credit lots, newest allocated first. Exported with
+ * the cursor variant so the index-shape test explains the exact statement the
+ * route runs.
+ */
+export const BILLING_LOTS_PAGE_SQL = `SELECT ${LOTS_PAGE_COLUMNS}
+           FROM billing_credit_lots
+          WHERE workspace_id = ?1
+          ORDER BY sequence DESC
+          LIMIT ?2`;
+
+/** One page after a sequence cursor: the keyset predicate replaces OFFSET. */
+export const BILLING_LOTS_PAGE_CURSOR_SQL = `SELECT ${LOTS_PAGE_COLUMNS}
+           FROM billing_credit_lots
+          WHERE workspace_id = ?1
+            AND sequence < ?2
+          ORDER BY sequence DESC
+          LIMIT ?3`;
+
+export type BillingLotsCursor = { sequence: number };
+export type BillingLotsStatusFilter = "all" | "active" | "inactive";
+export type BillingLotStatus = "active" | "depleted" | "expired";
+export type BillingLotsQuery = {
+  limit: number;
+  cursor: BillingLotsCursor | null;
+  status: BillingLotsStatusFilter;
+};
+export type BillingLotPageRow = {
+  id: string;
+  source: BillingLotSource;
+  grantedMicros: number;
+  remainingMicros: number;
+  expiresAt: string | null;
+  createdAt: string;
+  status: BillingLotStatus;
+};
+export type BillingLotPage = {
+  items: BillingLotPageRow[];
+  nextCursor: string | null;
+};
+
+type LotsPageDbRow = {
+  id: string;
+  source: BillingLotSource;
+  granted_micros: number;
+  remaining_micros: number;
+  expires_at: string | null;
+  created_at: string;
+  sequence: number;
+};
+
+function encodeBillingLotsCursor(cursor: BillingLotsCursor): string {
+  return `v1.${base64urlEncode(textEncoder.encode(JSON.stringify(cursor)))}`;
+}
+
+/** `v1.base64url({sequence})` with a positive safe integer sequence, or null. */
+function decodeBillingLotsCursor(value: string): BillingLotsCursor | null {
+  if (!value.startsWith("v1.")) return null;
+  const bytes = base64urlDecode(value.slice(3));
+  if (bytes === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(textDecoder.decode(bytes));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const { sequence, ...rest } = parsed as Record<string, unknown>;
+  if (Object.keys(rest).length !== 0) return null;
+  if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence <= 0) return null;
+  return { sequence };
+}
+
+type LotsQueryResult =
+  | {
+      ok: true;
+      limit: number;
+      cursor: BillingLotsCursor | null;
+      status: BillingLotsStatusFilter;
+    }
+  | {
+      ok: false;
+      error: "unknown_query" | "invalid_query" | "invalid_limit" | "invalid_status" | "invalid_cursor";
+    };
+
+function isBillingLotsStatusFilter(value: string): value is BillingLotsStatusFilter {
+  return value === "all" || value === "active" || value === "inactive";
+}
+
+function parseBillingLotsQuery(url: URL): LotsQueryResult {
+  let limit = BILLING_LOTS_DEFAULT_LIMIT;
+  let cursor: BillingLotsCursor | null = null;
+  let status: BillingLotsStatusFilter = "all";
+  const seen = new Set<string>();
+  for (const [key, value] of url.searchParams) {
+    if (key !== "cursor" && key !== "limit" && key !== "status") {
+      return { ok: false, error: "unknown_query" };
+    }
+    if (seen.has(key)) return { ok: false, error: "invalid_query" };
+    seen.add(key);
+    if (key === "limit") {
+      if (!/^\d+$/.test(value)) return { ok: false, error: "invalid_limit" };
+      const parsed = Number(value);
+      if (parsed < 1 || parsed > BILLING_LOTS_MAX_LIMIT) {
+        return { ok: false, error: "invalid_limit" };
+      }
+      limit = parsed;
+    } else if (key === "status") {
+      if (!isBillingLotsStatusFilter(value)) return { ok: false, error: "invalid_status" };
+      status = value;
+    } else {
+      const parsed = decodeBillingLotsCursor(value);
+      if (parsed === null) return { ok: false, error: "invalid_cursor" };
+      cursor = parsed;
+    }
+  }
+  return { ok: true, limit, cursor, status };
+}
+
+function filteredLotsSql(
+  status: Exclude<BillingLotsStatusFilter, "all">,
+  hasCursor: boolean,
+  nowParam: number,
+): string {
+  const predicate =
+    status === "active"
+      ? `remaining_micros > 0 AND (expires_at IS NULL OR expires_at > ?${nowParam})`
+      : `(remaining_micros <= 0 OR (expires_at IS NOT NULL AND expires_at <= ?${nowParam}))`;
+  const limitParam = nowParam + 1;
+  return hasCursor
+    ? `SELECT ${LOTS_PAGE_COLUMNS}
+           FROM billing_credit_lots
+          WHERE workspace_id = ?1
+            AND sequence < ?2
+            AND ${predicate}
+          ORDER BY sequence DESC
+          LIMIT ?${limitParam}`
+    : `SELECT ${LOTS_PAGE_COLUMNS}
+           FROM billing_credit_lots
+          WHERE workspace_id = ?1
+            AND ${predicate}
+          ORDER BY sequence DESC
+          LIMIT ?${limitParam}`;
+}
+
+function billingLotStatus(
+  row: Pick<LotsPageDbRow, "expires_at" | "remaining_micros">,
+  nowIso: string,
+): BillingLotStatus {
+  if (row.expires_at !== null && row.expires_at <= nowIso) return "expired";
+  return row.remaining_micros <= 0 ? "depleted" : "active";
+}
+
+/**
+ * One bounded keyset page of the tenant's Credit lots. Fetches `limit + 1` rows
+ * so `nextCursor` reflects only a real following row, and returns no total.
+ */
+export async function listBillingLotsPage(
+  db: D1Like,
+  workspaceId: string,
+  query: BillingLotsQuery,
+  now: Date = new Date(),
+): Promise<BillingLotPage> {
+  const fetchLimit = query.limit + 1;
+  const nowIso = now.toISOString();
+  let sql: string;
+  let binds: Array<string | number>;
+  if (query.status === "all") {
+    if (query.cursor === null) {
+      sql = BILLING_LOTS_PAGE_SQL;
+      binds = [workspaceId, fetchLimit];
+    } else {
+      sql = BILLING_LOTS_PAGE_CURSOR_SQL;
+      binds = [workspaceId, query.cursor.sequence, fetchLimit];
+    }
+  } else {
+    sql = filteredLotsSql(query.status, query.cursor !== null, query.cursor === null ? 2 : 3);
+    binds =
+      query.cursor === null
+        ? [workspaceId, nowIso, fetchLimit]
+        : [workspaceId, query.cursor.sequence, nowIso, fetchLimit];
+  }
+  const { results } = await db.prepare(sql).bind(...binds).all<LotsPageDbRow>();
+  const rows = results.slice(0, query.limit);
+  const items = rows.map((row) => ({
+    id: row.id,
+    source: row.source,
+    grantedMicros: row.granted_micros,
+    remainingMicros: row.remaining_micros,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    status: billingLotStatus(row, nowIso),
+  }));
+  const last = rows.at(-1);
+  const nextCursor =
+    results.length > query.limit && last !== undefined
+      ? encodeBillingLotsCursor({ sequence: last.sequence })
+      : null;
+  return { items, nextCursor };
+}
+
+/**
+ * The tenant's paginated Credit lots page. Same member and SaaS-only guards as
+ * `/api/billing`, with malformed query input refused before any read.
+ */
+export async function billingLotsReadRoute(c: DashboardContext): Promise<Response> {
+  if (deploymentModeOf(c.env.DEPLOYMENT_MODE) !== "saas") return await tenantNotFound(c);
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const query = parseBillingLotsQuery(new URL(c.req.url));
+  if (!query.ok) return c.json({ error: query.error }, 400);
+  const readDb = sessionForRead(member.db, readD1Bookmark(c));
+  return c.json(await listBillingLotsPage(readDb, member.scope.workspaceId, query));
+}
+
 type LotSummaryRow = {
   id: string;
   source: string;

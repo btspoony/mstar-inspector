@@ -1,3 +1,5 @@
+import { isFreeTierPlan } from "../../dashboard/entitlement";
+import { t, type DictionaryKey, type Locale } from "../../i18n";
 import type { SpaBoot } from "../boot";
 import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "./data";
 
@@ -10,13 +12,14 @@ export type CommercialView =
 
 export function derivePlanUsageView(input: {
   deploymentMode: SpaBoot["deploymentMode"];
+  planId: string | null | undefined;
   usage: ReviewUsage;
   billing: BillingRead | null;
 }): CommercialView {
-  const { deploymentMode, usage } = input;
-  if (deploymentMode === "self-hosted") return { kind: "self-hosted" };
-  if (usage.plan.id === "unlimited") return { kind: "unlimited", planName: usage.plan.name };
-  if (usage.plan.id === "free") return { kind: "free", planName: usage.plan.name };
+  const { deploymentMode, planId, usage } = input;
+  if (deploymentMode === "self-hosted" || planId == null) return { kind: "self-hosted" };
+  if (planId === "unlimited") return { kind: "unlimited", planName: usage.plan.name };
+  if (isFreeTierPlan(planId)) return { kind: "free", planName: usage.plan.name };
   return { kind: "metered", planName: usage.plan.name };
 }
 
@@ -64,6 +67,90 @@ export function deriveBillingActions(input: {
       input.checkoutOpen && target !== null
         ? { planId: target.id, planName: target.name, priceCents: target.priceCents }
         : null,
+  };
+}
+
+export function billingActionLabels(
+  locale: Locale,
+  workspaceName?: string,
+  checkout?: CheckoutTarget | null,
+): { manage: string; cancel: string; checkout: string | null } {
+  const name = workspaceName?.trim() ?? "";
+  let checkoutLabel: string | null = null;
+  if (checkout != null) {
+    const price = `$${(checkout.priceCents / 100).toFixed(2)}${t(locale, "workspace.billingMonthlySuffix")}`;
+    checkoutLabel =
+      name === ""
+        ? t(locale, "workspace.billingSubscribeAction", { plan: checkout.planName, price })
+        : t(locale, "workspace.billingSubscribeForWorkspace", {
+            workspace: name,
+            plan: checkout.planName,
+            price,
+          });
+  }
+  return {
+    manage:
+      name === ""
+        ? t(locale, "workspace.billingManage")
+        : t(locale, "workspace.billingManageForWorkspace", { workspace: name }),
+    cancel:
+      name === ""
+        ? t(locale, "workspace.billingCancel")
+        : t(locale, "workspace.billingCancelForWorkspace", { workspace: name }),
+    checkout: checkoutLabel,
+  };
+}
+
+const BILLING_RETURN_COPY = new Map<
+  string,
+  { kind: "success" | "error"; key: DictionaryKey; workspaceKey: DictionaryKey }
+>([
+  [
+    "checkout_complete",
+    {
+      kind: "success",
+      key: "workspace.billingReturnCheckoutComplete",
+      workspaceKey: "workspace.billingReturnCheckoutCompleteForWorkspace",
+    },
+  ],
+  [
+    "portal_return",
+    {
+      kind: "success",
+      key: "workspace.billingReturnPortalReturn",
+      workspaceKey: "workspace.billingReturnPortalReturnForWorkspace",
+    },
+  ],
+  [
+    "cancel_scheduled",
+    {
+      kind: "success",
+      key: "workspace.billingReturnCancelScheduled",
+      workspaceKey: "workspace.billingReturnCancelScheduledForWorkspace",
+    },
+  ],
+  [
+    "error",
+    {
+      kind: "error",
+      key: "workspace.billingReturnError",
+      workspaceKey: "workspace.billingReturnErrorForWorkspace",
+    },
+  ],
+]);
+
+export function deriveBillingReturnNotice(
+  locale: Locale,
+  billing: string | null,
+  workspaceName?: string,
+): { kind: "success" | "error"; message: string } | null {
+  if (billing === null) return null;
+  const entry = BILLING_RETURN_COPY.get(billing);
+  if (entry === undefined) return null;
+  const name = workspaceName?.trim() ?? "";
+  return {
+    kind: entry.kind,
+    message: name === "" ? t(locale, entry.key) : t(locale, entry.workspaceKey, { workspace: name }),
   };
 }
 
@@ -159,7 +246,7 @@ export function deriveUsageBreakdown(
   const metered = view.kind === "metered";
   return {
     showCredits,
-    showTooltip: metered,
+    showTooltip: !selfHosted && !unlimited,
     shared: {
       status: usage.sharedBot,
       available: sharedAvailable,

@@ -262,6 +262,7 @@ export type AppInstallationSetupPayload = {
   connect_available: boolean;
   /** The retained secret-less org-admin bind is the App's install path. */
   legacy_bind_available: boolean;
+  shared_bot_allowed: boolean;
   selected_bot_ids: string[];
   bots: InstallationBotChoice[];
   /** Selected bots absent from `bots`; kept for display/confirm but never addable. */
@@ -290,6 +291,7 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
   if (!isRecord(data) || !isAvailableAppCard(data.app) || typeof data.can_manage !== "boolean" ||
       typeof data.connect_available !== "boolean" ||
       typeof data.legacy_bind_available !== "boolean" ||
+      typeof data.shared_bot_allowed !== "boolean" ||
       !Array.isArray(data.selected_bot_ids) || !data.selected_bot_ids.every(isNonblankId) ||
       new Set(data.selected_bot_ids).size !== data.selected_bot_ids.length ||
       !Array.isArray(data.bots) || !data.bots.every(isInstallationBotChoice) ||
@@ -316,6 +318,7 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
     can_manage: data.can_manage,
     connect_available: data.connect_available,
     legacy_bind_available: data.legacy_bind_available,
+    shared_bot_allowed: data.shared_bot_allowed,
     selected_bot_ids: data.selected_bot_ids,
     bots: data.bots,
     retained_bots: retainedBots,
@@ -3516,6 +3519,58 @@ export function parseBillingLedgerPage(data: unknown): BillingLedgerPage | null 
   const items: BillingLedgerPageRow[] = [];
   for (const entry of data.items) {
     const row = parseBillingLedgerPageRow(entry);
+    if (row === null) return null;
+    items.push(row);
+  }
+  return { items, nextCursor };
+}
+export type BillingLotPageStatus = "active" | "depleted" | "expired";
+export type BillingLotPageRow = {
+  id: string;
+  source: (typeof BILLING_LOT_SOURCES)[number];
+  grantedMicros: number;
+  remainingMicros: number;
+  expiresAt: string | null;
+  createdAt: string;
+  status: BillingLotPageStatus;
+};
+export type BillingLotPage = {
+  items: BillingLotPageRow[];
+  nextCursor: string | null;
+};
+const BILLING_LOT_PAGE_STATUSES: readonly BillingLotPageStatus[] = ["active", "depleted", "expired"];
+function parseBillingLotsPageRow(value: unknown): BillingLotPageRow | null {
+  if (!isRecord(value)) return null;
+  if (
+    !hasExactKeys(value, [
+      "id",
+      "source",
+      "grantedMicros",
+      "remainingMicros",
+      "expiresAt",
+      "createdAt",
+      "status",
+    ])
+  ) {
+    return null;
+  }
+  const { id, source, grantedMicros, remainingMicros, expiresAt, createdAt, status } = value;
+  if (typeof id !== "string" || id.length === 0) return null;
+  if (!isOneOf(BILLING_LOT_SOURCES, source)) return null;
+  if (!isCreditMicros(grantedMicros) || !isCreditMicros(remainingMicros)) return null;
+  if (!isNullableString(expiresAt) || typeof createdAt !== "string") return null;
+  if (!isOneOf(BILLING_LOT_PAGE_STATUSES, status)) return null;
+  return { id, source, grantedMicros, remainingMicros, expiresAt, createdAt, status };
+}
+export function parseBillingLotsPage(data: unknown): BillingLotPage | null {
+  if (!isRecord(data) || hasRpKey(data)) return null;
+  if (!hasExactKeys(data, ["items", "nextCursor"])) return null;
+  if (!Array.isArray(data.items)) return null;
+  const nextCursor = data.nextCursor;
+  if (nextCursor !== null && (typeof nextCursor !== "string" || nextCursor.length === 0)) return null;
+  const items: BillingLotPageRow[] = [];
+  for (const entry of data.items) {
+    const row = parseBillingLotsPageRow(entry);
     if (row === null) return null;
     items.push(row);
   }

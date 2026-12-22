@@ -106,6 +106,21 @@ async function setupPayload(env: Env, githubId: number, login = "manager") {
   return body!;
 }
 
+function capturing(db: TestD1, captured: string[]): TestD1 {
+  return new Proxy(db, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (query: string) => {
+          captured.push(query);
+          return target.prepare(query);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as TestD1;
+}
+
 describe("GET App installation setup", () => {
   test("shared Apps are member-readable before install-state; GET is pure and never contacts providers", async () => {
     const { db, env } = await world();
@@ -122,6 +137,7 @@ describe("GET App installation setup", () => {
         expect(body.app).toMatchObject({ id: "platform", github_app_id: 9101, is_platform: true,
           installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 } });
         expect(body.can_manage).toBe(login === "manager");
+        expect(body.shared_bot_allowed).toBe(true);
         expect(body.selected_bot_ids).toEqual([]);
         expect(body.bots.map((row) => row.id).sort()).toEqual(["archived", "draft", "shared-ready", "shared-unready"]);
         expect(body.bots.find((row) => row.id === "draft")).toEqual({ id: "draft", name: "draft", description: null,
@@ -143,6 +159,20 @@ describe("GET App installation setup", () => {
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ key: "apps.installation.appUnavailable" });
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+  });
+
+  test("setup reports shared_bot_allowed from the resolved plan with no extra plan read", async () => {
+    const { db, env } = await world();
+    app(db, "own-flag", 9301, "default");
+    bot(db, "ready-flag");
+    const captured: string[] = [];
+    const capturedEnv = { ...env, DB: capturing(db, captured) } as unknown as Env;
+    const body = await setupPayload(capturedEnv, 9301);
+    expect(body.shared_bot_allowed).toBe(true);
+    // resolveDefaultApp and the route's own plan resolution already read the plan;
+    // exposing the flag must not add a third plan query.
+    const planReads = captured.filter((sql) => /FROM\s+(?:workspace_subscriptions|plans)\b/.test(sql));
+    expect(planReads).toHaveLength(2);
   });
 
   test("the legacy bind recovery is offered for every secret-less App the route admits", async () => {

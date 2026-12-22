@@ -325,7 +325,7 @@ describe("item 13 — one ceiling presentation on /bots", () => {
     },
   );
 
-  test("shared_bot_allowed false hides the shared section, keeping the owned group", () => {
+  test("shared_bot_allowed false keeps the shared header with a Free notice row, keeping the owned group", () => {
     const shared = bot({
       id: "bot-shared",
       name: "Hidden shared",
@@ -336,9 +336,14 @@ describe("item 13 — one ceiling presentation on /bots", () => {
     });
     const html = renderBots([bot({ name: "Owned team bot" }), shared], 100000, { sharedBotAllowed: false });
     expect(html).toContain("Owned team bot");
-    expect(html).toContain('data-slot="table-group-row"');
+    const groupRows = html.split("<tr ").filter((part) => part.includes('data-slot="table-group-row"'));
+    expect(groupRows).toHaveLength(2);
+    const sharedHeader = groupRows.find((part) => part.includes(t("en", "bots.list.sharedSection"))) ?? "";
+    expect(sharedHeader).toContain('data-slot="table-group-row"');
+    expect(sharedHeader).toContain(">0</span>");
+    expect(html.split('data-slot="shared-free-notice"')).toHaveLength(2);
+    expect(html).toContain(t("en", "bots.sharedFree.upgradeBody"));
     expect(html).not.toContain("Hidden shared");
-    expect(html).not.toContain(t("en", "bots.list.sharedSection"));
     expect(html).not.toContain('data-slot="metric-band"');
   });
 
