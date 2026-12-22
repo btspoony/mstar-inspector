@@ -18,6 +18,7 @@ import {
   parseAppInstallationSetup,
   parseAppChainSave,
   parseBillingHandoff,
+  parseBillingLotsPage,
   parseBillingRead,
   parseInsights,
   parseInvites,
@@ -750,6 +751,67 @@ describe("members/apps/settings parsers", () => {
         parseBillingRead({ ...billing, lots: [{ ...lot, remainingMicros: 0.5 }] }),
       ).toBeNull();
       expect(parseBillingRead({ ...billing, lots: [{ ...lot, grantedMicros: -1 }] })).toBeNull();
+    });
+
+    describe("parseBillingLotsPage", () => {
+      const row = {
+        id: "lot-1",
+        source: "comp" as const,
+        grantedMicros: 1_000_000,
+        remainingMicros: 250_000,
+        expiresAt: null as string | null,
+        createdAt: "2026-10-01T00:00:00.000Z",
+        status: "active" as const,
+      };
+      const page = { items: [row], nextCursor: "v1.eyJzZXF1ZW5jZSI6MX0" };
+
+      test("accepts the served shape for every status and nullable expiry", () => {
+        expect(parseBillingLotsPage(page)).toEqual(page);
+        const allStatuses = {
+          items: [
+            row,
+            { ...row, id: "lot-2", remainingMicros: 0, status: "depleted" as const },
+            { ...row, id: "lot-3", expiresAt: "2026-01-01T00:00:00.000Z", status: "expired" as const },
+          ],
+          nextCursor: null,
+        };
+        expect(parseBillingLotsPage(allStatuses)).toEqual(allStatuses);
+      });
+
+      test("rejects malformed payloads, row keys and RP fields", () => {
+        const invalid: unknown[] = [
+          null,
+          { items: "nope", nextCursor: null },
+          { items: [row] },
+          { items: [row], nextCursor: "" },
+          { items: [row], nextCursor: 5 },
+          { items: [row], nextCursor: null, total: 1 },
+          { items: [row], nextCursor: null, rpBalanceMicros: 1 },
+          { items: [row], nextCursor: null, balanceRP: 1 },
+          { items: [{}], nextCursor: null },
+          { items: [{ ...row, id: "" }], nextCursor: null },
+          { items: [{ ...row, id: 5 }], nextCursor: null },
+          { items: [{ ...row, source: "invented" }], nextCursor: null },
+          { items: [{ ...row, source: undefined }], nextCursor: null },
+          { items: [{ ...row, grantedMicros: -1 }], nextCursor: null },
+          { items: [{ ...row, grantedMicros: 1.5 }], nextCursor: null },
+          { items: [{ ...row, grantedMicros: 2 ** 53 }], nextCursor: null },
+          { items: [{ ...row, remainingMicros: -1 }], nextCursor: null },
+          { items: [{ ...row, remainingMicros: 0.5 }], nextCursor: null },
+          { items: [{ ...row, expiresAt: 5 }], nextCursor: null },
+          { items: [{ ...row, expiresAt: undefined }], nextCursor: null },
+          { items: [{ ...row, createdAt: 5 }], nextCursor: null },
+          { items: [{ ...row, createdAt: undefined }], nextCursor: null },
+          { items: [{ ...row, status: "inactive" }], nextCursor: null },
+          { items: [{ ...row, status: undefined }], nextCursor: null },
+          { items: [{ ...row, sequence: 1 }], nextCursor: null },
+          { items: [{ ...row, remaining_rp_micros: 1 }], nextCursor: null },
+          { items: [row], nextCursor: null, credits: { balanceMicros: 1, balanceRP: 2 } },
+        ];
+        for (const payload of invalid) {
+          expect(parseBillingLotsPage(payload), JSON.stringify(payload)).toBeNull();
+        }
+      });
     });
 
     test("parseBillingHandoff accepts only a strict signed HTTPS handoff", () => {
@@ -1558,7 +1620,7 @@ describe("installation setup and saved chain parsers", () => {
   const setup: AppInstallationSetupPayload = { app: { id: "app", github_app_id: 1001, name: "App", slug: null, avatar_url: null,
     description: null, owner_workspace_name: null, owned: true, is_platform: false,
     installation: installed, }, can_manage: true,
-    connect_available: true, legacy_bind_available: false,
+    connect_available: true, legacy_bind_available: false, shared_bot_allowed: true,
     selected_bot_ids: [bot.id], bots: [bot], retained_bots: [], };
   const chainRow: AppChainEntry = { position: 1, bot_id: bot.id, name: bot.name, description: null, provider_workspace: "Mine",
     owned: true, available: true, multiplier: 1, month_used_rp: 0, effective_monthly_rp: null,
@@ -1602,6 +1664,19 @@ describe("installation setup and saved chain parsers", () => {
     ]) expect(parseAppInstallationSetup({ ...retained, ...patch })).toBeNull();
   });
 
+  test("setup parser requires a boolean shared_bot_allowed", () => {
+    expect(parseAppInstallationSetup(setup)?.shared_bot_allowed).toBe(true);
+    expect(parseAppInstallationSetup({ ...setup, shared_bot_allowed: false })?.shared_bot_allowed).toBe(false);
+    const { shared_bot_allowed: _omitted, ...withoutFlag } = setup;
+    expect(parseAppInstallationSetup(withoutFlag)).toBeNull();
+    for (const bogus of ["true", 1, 0, null, undefined, [], {}]) {
+      expect(
+        parseAppInstallationSetup({ ...setup, shared_bot_allowed: bogus }),
+        String(bogus),
+      ).toBeNull();
+    }
+  });
+
   test("setup rejects missing, malformed or inconsistent blocks instead of filtering", () => {
     for (const key of Object.keys(setup)) {
       if (key === "retained_bots") continue;
@@ -1610,6 +1685,7 @@ describe("installation setup and saved chain parsers", () => {
     }
     for (const patch of [
       { app: { ...setup.app, slug: undefined } }, { app: { ...setup.app, github_app_id: "1001" } },
+      { shared_bot_allowed: "true" }, { shared_bot_allowed: 1 }, { shared_bot_allowed: null },
       { can_manage: 1 }, { selected_bot_ids: [""] }, { selected_bot_ids: ["  "] },
       { selected_bot_ids: [bot.id, bot.id] }, { selected_bot_ids: [] },
       { bots: null }, { bots: [bot, {}] }, { bots: [bot, bot] }, { bots: [{ ...bot, description: undefined }] },
