@@ -112,7 +112,7 @@ export function BotsView({
         <ErrorState locale={locale} message={state.message} onRetry={onRetry} />
       ) : null}
       {state.kind === "ok" ? (
-        <BotsSections locale={locale} base={base} payload={state.payload} />
+        <BotsSections locale={locale} base={base} payload={state.payload} canCreate={canCreate} />
       ) : null}
     </div>
   );
@@ -121,10 +121,12 @@ function BotsSections({
   locale,
   base,
   payload,
+  canCreate,
 }: {
   locale: SpaBoot["locale"];
   base: string;
   payload: UsableBotsPayload;
+  canCreate: boolean;
 }) {
   const columns = botColumns(locale, base, payload);
   const groups = [
@@ -134,16 +136,12 @@ function BotsSections({
       emptyTitle: t(locale, "apps.bots.emptyMineTitle"),
       rows: payload.bots.filter((bot) => bot.owned),
     },
-    ...(payload.shared_bot_allowed
-      ? [
-          {
-            key: "shared",
-            title: t(locale, "bots.list.sharedSection"),
-            emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
-            rows: payload.bots.filter((bot) => !bot.owned),
-          },
-        ]
-      : []),
+    {
+      key: "shared",
+      title: t(locale, "bots.list.sharedSection"),
+      emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
+      rows: payload.shared_bot_allowed ? payload.bots.filter((bot) => !bot.owned) : [],
+    },
   ];
   return (
     <div className="overflow-hidden rounded-md border border-(--border-default)">
@@ -166,7 +164,30 @@ function BotsSections({
           {groups.map((group) => (
             <Fragment key={group.key}>
               <TableGroupRow colSpan={columns.length} title={group.title} count={group.rows.length} />
-              {group.rows.length === 0 ? (
+              {group.key === "shared" && !payload.shared_bot_allowed ? (
+                <TableRow data-slot="shared-free-notice" className="hover:bg-inherit">
+                  <TableCell colSpan={columns.length} className="py-3 whitespace-normal">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <span className="text-sm text-muted-foreground">
+                        {t(locale, "bots.sharedFree.upgradeBody")}
+                      </span>
+                      {canCreate ? (
+                        <a
+                          href={`${base}/settings?tab=plan-usage`}
+                          onClick={(event) => spaClick(`${base}/settings?tab=plan-usage`, event)}
+                          className="text-sm font-medium text-primary hover:underline"
+                        >
+                          {t(locale, "bots.sharedFree.upgradeAction")}
+                        </a>
+                      ) : (
+                        <span className="text-sm text-muted-foreground">
+                          {t(locale, "bots.sharedFree.memberHint")}
+                        </span>
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ) : group.rows.length === 0 ? (
                 <TableRow className="hover:bg-inherit">
                   <TableCell
                     colSpan={columns.length}

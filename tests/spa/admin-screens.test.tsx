@@ -10,7 +10,9 @@ import { SupportGrantsPage } from "../../src/spa/admin/SupportGrantsPage";
 import { UsagePage } from "../../src/spa/admin/UsagePage";
 import { UsersPage } from "../../src/spa/admin/UsersPage";
 import { WorkspacesPage, WorkspacesTable } from "../../src/spa/admin/WorkspacesPage";
-import type { WorkspaceRow } from "../../src/spa/admin/api";
+import { WorkspaceBillingSheet } from "../../src/spa/admin/WorkspaceBillingSheet";
+import { WorkspaceCreditGrantDialog } from "../../src/spa/admin/WorkspaceCreditGrantDialog";
+import { readWorkspaceBilling, type WorkspaceRow } from "../../src/spa/admin/api";
 import { installDom } from "./dom";
 
 const realFetch = globalThis.fetch;
@@ -20,6 +22,7 @@ type Respond = (request: Sent) => Response | Promise<Response>;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
 
 const LIST_KEYS = ["workspaces", "users", "bots"] as const;
 
@@ -1943,7 +1946,8 @@ describe("Workspaces screen", () => {
   test("rows show owner, counts, seat headroom, plan name and creation date", async () => {
     const surface = await workspacesScreen(() => json({ workspaces: WORKSPACES }));
     const acme = rowContaining(surface, "Acme");
-    expect(acme?.textContent).toContain("ws_1");
+    expect(acme?.textContent).toContain("acme");
+    expect(acme?.querySelector('[data-slot="workspace-slug-tag"]')?.getAttribute("title")).toContain("ws_1");
     expect(acme?.textContent).toContain("octocat");
     expect(acme?.textContent).toContain("3");
     expect(acme?.textContent).toContain("1 pending");
@@ -2398,6 +2402,7 @@ describe("Workspaces screen", () => {
           busy: false,
           onPlanChange: noop,
           onEditSlug: noop,
+          onOpenGrant: noop,
         }),
       );
     try {
@@ -2696,8 +2701,1229 @@ describe("Workspaces screen — official workspace card", () => {
 });
 
 
-describe("Workspaces screen — billing troubleshooting dialog", () => {
-  const BILLING_VIEW = {
+describe("Workspace billing Sheet (Variant B)", () => {
+  const LOT_PAGE_SIZE = 10;
+  const LOT_TOTAL = 25;
+  const LEDGER_TOTAL = 32;
+
+  const lotFixture = (index: number) => ({
+    id: index === 0 ? "lot_000_long_abcdefgh" : `lot_${String(index).padStart(3, "0")}_abcdefghijk`,
+    source: ["comp", "subscription", "free", "top_up"][index % 4]!,
+    grantedMicros: 100_000_000,
+    remainingMicros: index === 1 ? 0 : 75_000_000,
+    expiresAt: index === 2 ? "2020-01-01T00:00:00.000Z" : null,
+    createdAt: "2026-11-15T00:00:00.000Z",
+  });
+
+  const entryFixture = (index: number) => {
+    const kind = ["grant", "consume", "expire", "revoke", "adjust"][index % 5]!;
+    return {
+      id: `entry_${String(index).padStart(3, "0")}_zyxwvutsrqp`,
+      lotId: index % 2 === 0 ? "lot_000_long_abcdefgh" : null,
+      lotSource: index % 2 === 0 ? "comp" : null,
+      kind,
+      amountMicros:
+        kind === "grant"
+          ? 100_000_000
+          : kind === "consume"
+            ? -25_000_000
+            : kind === "adjust"
+              ? 5_000_000
+              : -10_000_000,
+      createdAt: "2026-11-16T12:34:56.000Z",
+    };
+  };
+
+  const billingFixture = (lotsPage = 1, ledgerPage = 1, limit = LOT_PAGE_SIZE) => {
+    const lotStart = (lotsPage - 1) * limit;
+    const ledgerStart = (ledgerPage - 1) * limit;
+    return {
+      workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+      plan: { id: "pro", name: "Pro" },
+      subscription: {
+        status: "active",
+        paymentStatus: "current",
+        currentPeriodStart: "2026-11-15T00:00:00.000Z",
+        currentPeriodEnd: "2026-12-15T00:00:00.000Z",
+        cancelAtPeriodEnd: false,
+        graceUntil: "2026-12-20T00:00:00.000Z",
+        catalogVersionId: null,
+      },
+      projection: {
+        balanceMicros: 75_000_000,
+        reservedMicros: 12_500_000,
+        includedRemainingMicros: 62_500_000,
+        updatedAt: "2026-11-16T00:00:00.000Z",
+      },
+      lots: Array.from({ length: Math.min(limit, Math.max(0, LOT_TOTAL - lotStart)) }, (_, i) =>
+        lotFixture(lotStart + i),
+      ),
+      ledger: Array.from({ length: Math.min(limit, Math.max(0, LEDGER_TOTAL - ledgerStart)) }, (_, i) =>
+        entryFixture(ledgerStart + i),
+      ),
+      inbox: [],
+      deferred: [],
+      pagination: {
+        lots: { page: lotsPage, limit, total: LOT_TOTAL, pageCount: Math.ceil(LOT_TOTAL / limit) },
+        ledger: {
+          page: ledgerPage,
+          limit,
+          total: LEDGER_TOTAL,
+          pageCount: Math.ceil(LEDGER_TOTAL / limit),
+        },
+        inbox: { page: 1, limit, total: 0, pageCount: 0 },
+      },
+      totals: { lots: LOT_TOTAL, ledger: LEDGER_TOTAL, inbox: 0, deferred: 0 },
+    };
+  };
+
+  const defaultBillingRespond = (request: Sent): Response => {
+    const url = new URL(request.url, "http://localhost");
+    return json(
+      billingFixture(
+        Number(url.searchParams.get("lotsPage") ?? "1"),
+        Number(url.searchParams.get("ledgerPage") ?? "1"),
+        Number(url.searchParams.get("limit") ?? String(LOT_PAGE_SIZE)),
+      ),
+    );
+  };
+
+  const sheetContent = (surface: Surface): DomElement | null =>
+    surface.win.document.querySelector('[data-slot="sheet-content"]');
+
+  const billingRowButton = (surface: Surface, rowLabel: string, action: string): DomElement | null =>
+    [...(rowContaining(surface, rowLabel)?.querySelectorAll("button") ?? [])].find(
+      (node) => node.textContent === action,
+    ) ?? null;
+
+  async function selectSheetTab(surface: Surface, prefix: string): Promise<void> {
+    const trigger = [...surface.win.document.querySelectorAll('[data-slot="tabs-trigger"]')].find(
+      (node) => node.textContent?.startsWith(prefix),
+    );
+    await act(async () => {
+      trigger?.dispatchEvent(
+        new surface.win.MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }),
+      );
+    });
+    await act(async () => {});
+  }
+
+  async function pressEscape(surface: Surface): Promise<void> {
+    await act(async () => {
+      surface.win.document.dispatchEvent(
+        new surface.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    await act(async () => {});
+  }
+
+  test("opens a wide right-side Sheet with identity/copy, summary strip, live counts and structured lots columns", async () => {
+    const copied: string[] = [];
+    const surface = await workspacesScreen((request) =>
+      request.url.includes("/api/workspaces/ws_1/billing")
+        ? defaultBillingRespond(request)
+        : json({ workspaces: WORKSPACES }),
+    );
+    Object.defineProperty(surface.win.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copied.push(value) },
+    });
+    surface.win.document.documentElement.setAttribute("data-surface", "ops");
+    try {
+      await surface.click(billingRowButton(surface, "Acme", "Billing"));
+      const sheet = sheetContent(surface);
+      expect(sheet).not.toBeNull();
+      expect(sheet?.getAttribute("role")).toBe("dialog");
+      expect(sheet?.getAttribute("aria-modal")).toBe("true");
+      expect(sheet?.className).toContain("right-0");
+      expect(sheet?.className).toContain("sm:max-w-4xl");
+      expect(sheet?.className).toContain("w-full");
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
+      expect(sheet?.closest('[data-surface="ops"]')).not.toBeNull();
+
+      expect(sheet?.textContent).toContain("Acme");
+      expect(sheet?.textContent).toContain("acme");
+      expect(sheet?.textContent).toContain("ws_1");
+      await surface.click(sheet?.querySelector('button[aria-label="Copy ID"]') ?? null);
+      expect(copied).toContain("ws_1");
+
+      const summary = sheet?.querySelector('[data-slot="billing-summary"]');
+      expect(summary).not.toBeNull();
+      for (const expected of [
+        "Pro",
+        "active",
+        "current",
+        "2026-12-20",
+        "2026-11-15",
+        "2026-12-15",
+        "75.00 Credits",
+        "12.50 Credits",
+        "62.50 Credits",
+      ]) {
+        expect(summary?.textContent).toContain(expected);
+      }
+
+      const triggers = [...(sheet?.querySelectorAll('[role="tab"]') ?? [])];
+      expect(triggers.map((node) => node.textContent)).toEqual([
+        "Credit lots (25)",
+        "Credit ledger (32)",
+        "Billing event inbox (0)",
+      ]);
+      expect(triggers[0]?.getAttribute("aria-selected")).toBe("true");
+      expect(sheet?.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
+      for (const inactive of sheet?.querySelectorAll('[role="tabpanel"][data-state="inactive"]') ?? []) {
+        expect(inactive.hasAttribute("hidden")).toBe(true);
+      }
+
+      const panel = sheet?.querySelector('[role="tabpanel"]:not([hidden])');
+      expect(panel?.getAttribute("data-state")).toBe("active");
+      const headers = [...(panel?.querySelectorAll("th") ?? [])].map((node) => node.textContent);
+      expect(headers).toEqual([
+        "Source",
+        "Status",
+        "Remaining / granted (Credits)",
+        "Expires (UTC)",
+        "Created (UTC)",
+        "Lot ID",
+      ]);
+      expect(panel?.textContent).toContain("Comp grant");
+      expect(panel?.textContent).toContain("75.00 Credits / 100.00 Credits");
+      expect(panel?.textContent).toContain("2026-11-15");
+      expect(panel?.textContent).toContain("UTC");
+      expect(panel?.textContent).not.toContain("Entry ID");
+
+      const badges = [...(panel?.querySelectorAll('[data-slot="status-badge"]') ?? [])].map(
+        (node) => node.textContent,
+      );
+      for (const label of ["Active", "Depleted", "Expired"]) expect(badges).toContain(label);
+
+      const lotIdCode = panel?.querySelector('code[title="lot_000_long_abcdefgh"]');
+      expect(lotIdCode).not.toBeNull();
+      expect(lotIdCode?.textContent?.length).toBeLessThan("lot_000_long_abcdefgh".length);
+      await surface.click(panel?.querySelector('button[aria-label="Copy lot ID"]') ?? null);
+      expect(copied).toContain("lot_000_long_abcdefgh");
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("lots and ledger tabs paginate independently with LongListPagination, keep inactive panels hidden, and retain rows on failed page retry", async () => {
+    const failPages = new Set(["ledger:2"]);
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        const lotsPage = url.searchParams.get("lotsPage") ?? "1";
+        const ledgerPage = url.searchParams.get("ledgerPage") ?? "1";
+        if (failPages.has(`lots:${lotsPage}`)) return json({ error: "lots unavailable" }, 503);
+        if (failPages.has(`ledger:${ledgerPage}`)) return json({ error: "ledger unavailable" }, 503);
+        return defaultBillingRespond(request);
+      },
+    );
+    const activePanel = () =>
+      sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const activePagerDisabled = () =>
+      [...(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button') ?? [])].map(
+        (button) => (button as unknown as HTMLButtonElement).disabled,
+      );
+    const bannerRetry = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
+    try {
+      const hasRow = (id: string) =>
+        sheetContent(surface)?.querySelector(`code[title="${id}"]`) != null;
+      expect(
+        sheetContent(surface)?.querySelectorAll('[data-slot="long-list-pagination"][data-mode="paged"]'),
+      ).toHaveLength(1);
+      expect(hasRow("lot_000_long_abcdefgh")).toBe(true);
+
+      await selectSheetTab(surface, "Credit ledger");
+      let sheet = sheetContent(surface)!;
+      expect(sheet.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
+      for (const inactive of sheet.querySelectorAll('[role="tabpanel"][data-state="inactive"]')) {
+        expect(inactive.hasAttribute("hidden")).toBe(true);
+      }
+      expect(sheet.querySelector('[role="tabpanel"]:not([hidden])')?.getAttribute("data-state")).toBe("active");
+      const ledgerHeaders = [...sheet.querySelectorAll("th")].map((node) => node.textContent);
+      expect(ledgerHeaders).toEqual([
+        "Type",
+        "Amount (Credits)",
+        "Source lot",
+        "Created (UTC)",
+        "Entry ID",
+      ]);
+      expect(sheet.textContent).toContain("+100.00 Credits");
+      expect(sheet.textContent).toContain("-25.00 Credits");
+      expect(sheet.textContent).toContain("2026-11-16");
+
+      // Ledger page 2 fails: page 1 rows stay mounted and banner retry re-requests ledgerPage=2.
+      await surface.click(sheet.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      sheet = sheetContent(surface)!;
+      expect(sheet.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(sheet.querySelector('[data-slot="billing-refresh-error"]')).not.toBeNull();
+      expect(hasRow("entry_000_zyxwvutsrqp")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 1 of 4");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      const failedPager = activePanel()?.querySelector('[data-slot="long-list-pagination"]');
+      expect(failedPager?.getAttribute("aria-busy")).not.toBe("true");
+      expect(failedPager?.querySelector("nav")?.getAttribute("aria-busy")).not.toBe("true");
+      expect(failedPager?.querySelector('[data-slot="long-list-status"]')?.textContent).not.toContain(
+        "Loading",
+      );
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
+      const beforeLedgerRetry = surface.sent.length;
+      failPages.delete("ledger:2");
+      await surface.click(bannerRetry());
+      const ledgerRetryUrls = surface.sent
+        .slice(beforeLedgerRetry)
+        .map((request) => new URL(request.url, "http://localhost"));
+      expect(ledgerRetryUrls).toHaveLength(1);
+      expect(ledgerRetryUrls[0]?.searchParams.get("ledgerPage")).toBe("2");
+      expect(hasRow("entry_010_zyxwvutsrqp")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 4");
+      expect(activePagerDisabled()).toEqual([false, false]);
+
+      // Lots page is still at 1 independently, then reaches page 2.
+      await selectSheetTab(surface, "Credit lots");
+      sheet = sheetContent(surface)!;
+      expect(sheet.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("1");
+      await surface.click(sheet.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(hasRow("lot_010_abcdefghijk")).toBe(true);
+      expect(sheetContent(surface)?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("2");
+
+      // Switching to ledger and back preserves lots page 2; a failed lots page 3 keeps page 2 rows and retries page 3.
+      await selectSheetTab(surface, "Credit ledger");
+      expect(sheetContent(surface)?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("2");
+      expect(hasRow("entry_010_zyxwvutsrqp")).toBe(true);
+      await selectSheetTab(surface, "Credit lots");
+      failPages.add("lots:3");
+      await surface.click(sheetContent(surface)?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(sheetContent(surface)?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).not.toBeNull();
+      expect(hasRow("lot_010_abcdefghijk")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
+      const beforeLotsRetry = surface.sent.length;
+      failPages.delete("lots:3");
+      await surface.click(bannerRetry());
+      const lotsRetryUrl = new URL(surface.sent[beforeLotsRetry]!.url, "http://localhost");
+      expect(lotsRetryUrl.searchParams.get("lotsPage")).toBe("3");
+      expect(hasRow("lot_020_abcdefghijk")).toBe(true);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 3 of 3");
+      expect(activePagerDisabled()).toEqual([false, true]);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("a failed lots page renders the banner and names the loaded page", async () => {
+    let failLotsPage3 = true;
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        if (failLotsPage3 && url.searchParams.get("lotsPage") === "3") {
+          return json({ error: "lots unavailable" }, 503);
+        }
+        return defaultBillingRespond(request);
+      },
+    );
+    const activePanel = () =>
+      sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const activePagerDisabled = () =>
+      [...(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button') ?? [])].map(
+        (button) => (button as unknown as HTMLButtonElement).disabled,
+      );
+    const bannerRetry = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
+    try {
+      await surface.click(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
+
+      await surface.click(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).not.toBeNull();
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
+      const failedPager = activePanel()?.querySelector('[data-slot="long-list-pagination"]');
+      expect(failedPager?.getAttribute("aria-busy")).not.toBe("true");
+      expect(failedPager?.querySelector('[data-slot="long-list-status"]')?.textContent).not.toContain(
+        "Loading",
+      );
+
+      await selectSheetTab(surface, "Credit ledger");
+      expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 1 of 4");
+      expect(activePagerDisabled()).toEqual([true, false]);
+
+      await selectSheetTab(surface, "Credit lots");
+      expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 2 of 3");
+      expect(activePagerDisabled()).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
+      const beforeRetry = surface.sent.length;
+      failLotsPage3 = false;
+      await surface.click(bannerRetry());
+      const retryUrl = new URL(surface.sent[beforeRetry]!.url, "http://localhost");
+      expect(retryUrl.searchParams.get("lotsPage")).toBe("3");
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).toBeNull();
+      expect(sheetContent(surface)?.querySelector('code[title="lot_020_abcdefghijk"]')).not.toBeNull();
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 3 of 3");
+      expect(activePagerDisabled()).toEqual([false, true]);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("failed pager stays idle in aria-busy and restores prior connected focus after banner recovery", async () => {
+    let failLotsPage3 = true;
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        if (failLotsPage3 && url.searchParams.get("lotsPage") === "3") {
+          return json({ error: "lots unavailable" }, 503);
+        }
+        return defaultBillingRespond(request);
+      },
+    );
+    const activePanel = () =>
+      sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const navButton = (index: number) =>
+      activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button')[index] ?? null;
+    const bannerRetry = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
+    try {
+      await surface.click(navButton(1));
+      expect(activePanel()?.querySelector('[data-slot="long-list-page"]')?.textContent).toContain(
+        "Page 2 of 3",
+      );
+
+      const previous = navButton(0);
+      await act(async () => {
+        (previous as unknown as HTMLElement).focus();
+      });
+      await surface.click(navButton(1));
+
+      const pager = activePanel()?.querySelector('[data-slot="long-list-pagination"]');
+      expect(pager?.getAttribute("aria-busy")).not.toBe("true");
+      expect(pager?.querySelector("nav")?.getAttribute("aria-busy")).not.toBe("true");
+      expect(pager?.getAttribute("data-state")).toBe("ready");
+      expect(pager?.querySelector('[data-slot="long-list-status"]')?.textContent).not.toContain(
+        "Loading",
+      );
+      expect(activePanel()?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(
+        [...(activePanel()?.querySelectorAll('[data-slot="long-list-nav"] button') ?? [])].map(
+          (button) => (button as unknown as HTMLButtonElement).disabled,
+        ),
+      ).toEqual([true, true]);
+      expect(surface.win.document.activeElement === bannerRetry()).toBe(true);
+
+      failLotsPage3 = false;
+      await surface.click(bannerRetry());
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).toBeNull();
+      expect(surface.win.document.activeElement === previous).toBe(true);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("billing banner failure and re-render keep inbox search focus, and Retry clears the banner", async () => {
+    let failInboxSearch = true;
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        if (failInboxSearch && (url.searchParams.get("inboxQuery") ?? "") !== "") {
+          return json({ error: "inbox search unavailable" }, 503);
+        }
+        return defaultBillingRespond(request);
+      },
+    );
+    const activePanel = () =>
+      sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])') ?? null;
+    const refreshBanner = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]') ?? null;
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      const search = activePanel()?.querySelector('input[type="search"]') ?? null;
+      expect(search).not.toBeNull();
+      await act(async () => {
+        (search as unknown as HTMLElement).focus();
+      });
+      await surface.type(search, "refund");
+      expect(refreshBanner()).not.toBeNull();
+      expect(surface.win.document.activeElement === search).toBe(true);
+
+      await surface.type(search, "refunds");
+      expect(refreshBanner()).not.toBeNull();
+      expect(surface.win.document.activeElement === search).toBe(true);
+
+      failInboxSearch = false;
+      await surface.click(refreshBanner()?.querySelector("button") ?? null);
+      expect(refreshBanner()).toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("billing banner Retry does not steal focus from an open grant dialog", async () => {
+    const pageTwoGate = Promise.withResolvers<Response>();
+    let holdPageTwo = false;
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      (request) => {
+        const url = new URL(request.url, "http://localhost");
+        if (holdPageTwo && url.searchParams.get("lotsPage") === "2") return pageTwoGate.promise;
+        return defaultBillingRespond(request);
+      },
+    );
+    try {
+      holdPageTwo = true;
+      const nextButton =
+        sheetContent(surface)?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null;
+      await surface.click(nextButton);
+      const grantTrigger = [...(sheetContent(surface)?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Grant Credits",
+      );
+      await surface.click(grantTrigger ?? null);
+      const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      const cancelButton =
+        [...(dialog?.querySelectorAll("button") ?? [])].find((node) => node.textContent === "Cancel") ??
+        null;
+      expect(cancelButton).not.toBeNull();
+      await act(async () => {
+        (cancelButton as unknown as HTMLElement).focus();
+      });
+      expect(cancelButton?.closest('[role="dialog"]')).not.toBeNull();
+
+      holdPageTwo = false;
+      await act(async () => {
+        pageTwoGate.resolve(json({ error: "lots unavailable" }, 503));
+      });
+      await act(async () => {});
+      await act(async () => {});
+      const bannerRetry =
+        sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null;
+      expect(bannerRetry).not.toBeNull();
+      expect(surface.win.document.activeElement === cancelButton).toBe(true);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("initial-load Retry disables and shows the loading label while a retry is in flight", async () => {
+    const gates: Array<ReturnType<typeof Promise.withResolvers<Response>>> = [];
+    const surface = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      () => {
+        const gate = Promise.withResolvers<Response>();
+        gates.push(gate);
+        return gate.promise;
+      },
+    );
+    const retryButton = () =>
+      [...(sheetContent(surface)?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Retry" || node.textContent === "Loading billing state…",
+      ) ?? null;
+    try {
+      expect(gates).toHaveLength(1);
+      await act(async () => {
+        gates[0]!.resolve(json({ error: "billing unavailable" }, 503));
+      });
+      await act(async () => {});
+      expect(retryButton()?.textContent).toBe("Retry");
+      expect((retryButton() as unknown as HTMLButtonElement).disabled).toBe(false);
+
+      await surface.click(retryButton());
+      expect(gates).toHaveLength(2);
+      expect(retryButton()?.textContent).toBe("Loading billing state…");
+      expect((retryButton() as unknown as HTMLButtonElement).disabled).toBe(true);
+
+      await act(async () => {
+        gates[1]!.resolve(json(billingFixture()));
+      });
+      await act(async () => {});
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-summary"]')).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("billing Sheet preserves Workspaces search, page and scroll across close-button and Escape dismissal", async () => {
+    const allRows = Array.from({ length: 6 }, (_, i) => ({
+      ...WORKSPACES[0]!,
+      id: `ws_search_${i + 1}`,
+      name: `Acme ${i + 1}`,
+      slug: `acme-${i + 1}`,
+    }));
+    const surface = await workspacesScreen((request) => {
+      const url = new URL(request.url, "http://localhost");
+      if (url.pathname.endsWith("/billing")) return defaultBillingRespond(request);
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const q = url.searchParams.get("q") ?? "";
+      const filtered = allRows.filter((row) => row.name.toLowerCase().includes(q.toLowerCase()));
+      return json({
+        workspaces: filtered.slice((page - 1) * 2, page * 2),
+        pagination: { page, limit: 2, total: filtered.length, totalPages: Math.ceil(filtered.length / 2) },
+      });
+    });
+    try {
+      await surface.type(listSearch(surface), "ac");
+      const outerNav = [...surface.container.querySelectorAll('[data-slot="long-list-nav"]')].at(-1);
+      await surface.click(outerNav?.querySelectorAll("button")[1] ?? null);
+      expect(surface.container.textContent).toContain("Acme 3");
+      surface.win.scrollTo(0, 240);
+
+      await surface.click(billingRowButton(surface, "Acme 3", "Billing"));
+      expect(sheetContent(surface)).not.toBeNull();
+      await surface.click(sheetContent(surface)?.querySelector('button[aria-label="Close"]') ?? null);
+      expect(sheetContent(surface)).toBeNull();
+      expect((listSearch(surface) as unknown as HTMLInputElement).value).toBe("ac");
+      expect(surface.container.textContent).toContain("Acme 3");
+      expect([...surface.container.querySelectorAll('[data-slot="long-list-page"]')].at(-1)?.textContent).toContain("2");
+      expect(surface.win.scrollY).toBe(240);
+
+      await surface.click(billingRowButton(surface, "Acme 3", "Billing"));
+      expect(sheetContent(surface)).not.toBeNull();
+      await pressEscape(surface);
+      expect(sheetContent(surface)).toBeNull();
+      expect((listSearch(surface) as unknown as HTMLInputElement).value).toBe("ac");
+      expect(surface.container.textContent).toContain("Acme 3");
+      expect([...surface.container.querySelectorAll('[data-slot="long-list-page"]')].at(-1)?.textContent).toContain("2");
+      expect(surface.win.scrollY).toBe(240);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("Sheet quick Grant Credits opens standalone dialog and refreshes current Sheet pages after success", async () => {
+    let billingReads = 0;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g-sheet" }, 201);
+      }
+      if (request.url.includes("/api/workspaces/ws_1/billing")) {
+        billingReads += 1;
+        return defaultBillingRespond(request);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(billingRowButton(surface, "Acme", "Billing"));
+      expect(billingReads).toBe(1);
+      await surface.click(sheetContent(surface)?.querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(billingReads).toBe(2);
+
+      const quickGrant = [...(sheetContent(surface)?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Grant Credits",
+      );
+      await surface.click(quickGrant ?? null);
+      const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.className).toContain("sm:max-w-lg");
+      expect(sheetContent(surface)).not.toBeNull();
+      expect(billingReads).toBe(2);
+
+      await surface.type('input[name="amountCredits"]', "3.5");
+      await surface.type('input[name="reason"]', "sheet quick grant");
+      await act(async () => {
+        dialog
+          ?.querySelector("form")
+          ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await act(async () => {});
+
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
+      expect(sheetContent(surface)).not.toBeNull();
+      expect(billingReads).toBeGreaterThan(2);
+      const refreshUrl = new URL(
+        surface.sent.filter((r) => r.url.includes("/billing")).at(-1)!.url,
+        "http://localhost",
+      );
+      expect(refreshUrl.searchParams.get("lotsPage")).toBe("2");
+      expect(surface.sent.filter((r) => r.method === "POST").at(-1)?.body).toMatchObject({
+        amountMicros: 3_500_000,
+        reason: "sheet quick grant",
+      });
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("a same-facts refresh error survives tab switches, keeps stale rows, and retries the identical request", async () => {
+    let billingReads = 0;
+    let failRefresh = false;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g-refresh" }, 201);
+      }
+      if (request.url.includes("/api/workspaces/ws_1/billing")) {
+        billingReads += 1;
+        if (failRefresh) return json({ error: "billing temporarily unavailable" }, 500);
+        return defaultBillingRespond(request);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    const refreshBanner = () =>
+      sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]') ?? null;
+    const activePage = () =>
+      sheetContent(surface)
+        ?.querySelector('[role="tabpanel"]:not([hidden]) [data-slot="long-list-page"]')
+        ?.textContent ?? null;
+    const expectSingleBannerOutsideScroll = () => {
+      const scrollBody = sheetContent(surface)?.querySelector(".overflow-y-auto") ?? null;
+      const alerts = [...(sheetContent(surface)?.querySelectorAll('[role="alert"]') ?? [])];
+      const alertNode = alerts[0] ?? null;
+      expect(scrollBody).not.toBeNull();
+      expect(alerts).toHaveLength(1);
+      expect(scrollBody!.contains(alertNode!)).toBe(false);
+      expect(refreshBanner()?.contains(alertNode!)).toBe(true);
+      expect(sheetContent(surface)?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      const pagerButtons = [
+        ...(sheetContent(surface)?.querySelectorAll(
+          '[role="tabpanel"]:not([hidden]) [data-slot="long-list-nav"] button',
+        ) ?? []),
+      ];
+      expect(pagerButtons.every((button) => (button as unknown as HTMLButtonElement).disabled)).toBe(true);
+      // Persistent banner sits outside the scroll body so it stays visible above scrolling rows.
+      expect(alertNode?.textContent).toContain("Could not load this workspace's billing state.");
+      expect(alertNode?.textContent).toContain("HTTP 500");
+      expect(alertNode?.textContent).toContain("billing temporarily unavailable");
+      const enabledRetries = [...(sheetContent(surface)?.querySelectorAll("button") ?? [])].filter(
+        (node) => node.textContent === "Retry" && !node.disabled,
+      );
+      expect(enabledRetries).toHaveLength(1);
+      expect(refreshBanner()?.contains(enabledRetries[0]!)).toBe(true);
+    };
+    try {
+      await surface.click(billingRowButton(surface, "Acme", "Billing"));
+      expect(billingReads).toBe(1);
+      expect(sheetContent(surface)?.querySelector('code[title="lot_000_long_abcdefgh"]')).not.toBeNull();
+      const initialSearch = new URL(
+        surface.sent.find((request) => request.url.includes("/api/workspaces/ws_1/billing"))!.url,
+        "http://localhost",
+      ).search;
+
+      const quickGrant = [...(sheetContent(surface)?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Grant Credits",
+      );
+      await surface.click(quickGrant ?? null);
+      const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      await surface.type('input[name="amountCredits"]', "1");
+      await surface.type('input[name="reason"]', "refresh fails");
+      failRefresh = true;
+      await act(async () => {
+        dialog
+          ?.querySelector("form")
+          ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await act(async () => {});
+      expect(billingReads).toBe(2);
+      expectSingleBannerOutsideScroll();
+      const focusedRetry = [...(refreshBanner()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Retry",
+      );
+      expect(surface.win.document.activeElement === focusedRetry).toBe(true);
+      expect(activePage()).toContain("Page 1 of");
+      expect(sheetContent(surface)?.querySelector('code[title="lot_000_long_abcdefgh"]')).not.toBeNull();
+
+      await selectSheetTab(surface, "Billing event inbox");
+      expectSingleBannerOutsideScroll();
+
+      await selectSheetTab(surface, "Credit ledger");
+      expectSingleBannerOutsideScroll();
+      expect(activePage()).toContain("Page 1 of");
+      expect(sheetContent(surface)?.querySelector('code[title="entry_000_zyxwvutsrqp"]')).not.toBeNull();
+
+      const bannerRetry = [...(refreshBanner()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Retry",
+      );
+      const beforeRetry = surface.sent.length;
+      failRefresh = false;
+      await surface.click(bannerRetry ?? null);
+      const retryBilling = surface.sent
+        .slice(beforeRetry)
+        .filter((request) => request.url.includes("/api/workspaces/ws_1/billing"));
+      expect(retryBilling).toHaveLength(1);
+      expect(new URL(retryBilling[0]!.url, "http://localhost").search).toBe(initialSearch);
+      expect(refreshBanner()).toBeNull();
+      expect(sheetContent(surface)?.querySelector('[role="alert"]')).toBeNull();
+      expect(sheetContent(surface)?.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(sheetContent(surface)?.querySelector('code[title="entry_000_zyxwvutsrqp"]')).not.toBeNull();
+      const recoveredPager = [
+        ...(sheetContent(surface)?.querySelectorAll(
+          '[role="tabpanel"]:not([hidden]) [data-slot="long-list-nav"] button',
+        ) ?? []),
+      ].map((button) => (button as unknown as HTMLButtonElement).disabled);
+      expect(recoveredPager).toEqual([true, false]);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("Sheet exposes EN/ZH labels for tabs and columns", async () => {
+    const zh = await mount(
+      createElement(WorkspaceBillingSheet, {
+        locale: "zh_CN" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      defaultBillingRespond,
+    );
+    try {
+      const sheet = zh.win.document.querySelector('[data-slot="sheet-content"]');
+      expect(sheet?.textContent).toContain("额度赠予");
+      expect(sheet?.textContent).toContain("额度批次 (25)");
+      expect(sheet?.textContent).toContain("额度账本 (32)");
+      expect([...sheet!.querySelectorAll("th")].map((node) => node.textContent)).toEqual([
+        "来源",
+        "状态",
+        "剩余 / 发放 (Credits)",
+        "到期时间 (UTC)",
+        "创建时间 (UTC)",
+        "批次 ID",
+      ]);
+    } finally {
+      await zh.close();
+    }
+  });
+
+  test("renders every shipped ledger entry kind and top_up lot source in EN and ZH", async () => {
+    for (const [locale, expected] of [
+      [
+        "en",
+        {
+          lotsTab: "Credit lots",
+          ledgerTab: "Credit ledger",
+          kinds: ["Granted", "Consumed", "Expired", "Revoked", "Adjusted"],
+          topUp: "Top-up",
+        },
+      ],
+      [
+        "zh_CN",
+        {
+          lotsTab: "额度批次",
+          ledgerTab: "额度账本",
+          kinds: ["发放", "消耗", "过期", "扣回", "调整"],
+          topUp: "充值",
+        },
+      ],
+    ] as const) {
+      const surface = await mount(
+        createElement(WorkspaceBillingSheet, {
+          locale,
+          workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+          onClose: () => {},
+        }),
+        defaultBillingRespond,
+      );
+      try {
+        const activeText = () =>
+          sheetContent(surface)?.querySelector('[role="tabpanel"]:not([hidden])')?.textContent ?? "";
+        expect(activeText()).toContain(expected.topUp);
+        expect(activeText()).not.toContain("top_up");
+        await selectSheetTab(surface, expected.ledgerTab);
+        for (const label of expected.kinds) expect(activeText()).toContain(label);
+        for (const raw of ["consume", "revoke", "adjust"]) expect(activeText()).not.toContain(raw);
+      } finally {
+        await surface.close();
+      }
+    }
+  });
+
+  const INBOX_TOTAL = 125;
+  const DEFERRED_TOTAL = 73;
+
+  const ALL_INBOX_ROWS = Array.from({ length: INBOX_TOTAL }, (_, i) => ({
+    source: i % 2 === 0 ? "stripe" : "billing",
+    sourceEventId: `evt_${String(i).padStart(3, "0")}_abcdefghijklmno`,
+    sequence: 1000 + i,
+    type: i % 3 === 0 ? "subscription.renewed" : i % 3 === 1 ? "credit.top_up" : "workspace.custom",
+    occurredAt: "2026-11-16T12:00:00.000Z",
+    effectiveAt: "2026-11-16T12:00:00.000Z",
+    outcome: (["applied", "ignored_stale", "deferred"] as const)[i % 3]!,
+    receivedAt: `2026-11-16T13:${String(i % 60).padStart(2, "0")}:00.000Z`,
+  }));
+
+  const inboxBillingRespond = (request: Sent, deferredTotal = DEFERRED_TOTAL): Response => {
+    const url = new URL(request.url, "http://localhost");
+    const limit = Number(url.searchParams.get("limit") ?? String(LOT_PAGE_SIZE));
+    const inboxPage = Number(url.searchParams.get("inboxPage") ?? "1");
+    const outcome = url.searchParams.get("inboxOutcome");
+    const query = (url.searchParams.get("inboxQuery") ?? "").trim().toLowerCase();
+    const base = billingFixture(
+      Number(url.searchParams.get("lotsPage") ?? "1"),
+      Number(url.searchParams.get("ledgerPage") ?? "1"),
+      limit,
+    );
+    const filtered = ALL_INBOX_ROWS.filter(
+      (row) =>
+        (outcome === null || row.outcome === outcome) &&
+        (query === "" ||
+          row.type.toLowerCase().includes(query) ||
+          row.source.toLowerCase().includes(query) ||
+          row.sourceEventId.toLowerCase().includes(query) ||
+          String(row.sequence).includes(query)),
+    );
+    const deferred = Array.from({ length: Math.min(50, deferredTotal) }, (_, i) => ({
+      source: "stripe",
+      sourceEventId: `evt_def_${String(i).padStart(3, "0")}_zyxwvutsrqponml`,
+      dueAt: "2026-11-20T00:00:00.000Z",
+      appliedAt: null,
+      supersededAt: null,
+    }));
+    return json({
+      ...base,
+      inbox: filtered.slice((inboxPage - 1) * limit, inboxPage * limit),
+      deferred,
+      pagination: {
+        ...base.pagination,
+        inbox: {
+          page: inboxPage,
+          limit,
+          total: filtered.length,
+          pageCount: Math.ceil(filtered.length / limit),
+        },
+      },
+      totals: { lots: LOT_TOTAL, ledger: LEDGER_TOTAL, inbox: filtered.length, deferred: deferredTotal },
+    });
+  };
+
+  const mountInboxSheet = async (
+    respond: Respond = inboxBillingRespond,
+    locale: "en" | "zh_CN" = "en",
+  ): Promise<Surface> =>
+    mount(
+      createElement(WorkspaceBillingSheet, {
+        locale,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      respond,
+    );
+
+  const activePanel = (surface: Surface): DomElement =>
+    sheetContent(surface)!.querySelector('[role="tabpanel"]:not([hidden])')!;
+
+  const lastBillingUrl = (surface: Surface): URL =>
+    new URL(
+      surface.sent.filter((request) => request.url.includes("/billing")).at(-1)!.url,
+      "http://localhost",
+    );
+
+  test("third inbox tab shows live totals, structured columns, outcome StatusBadge, copyable single-line event id, and hidden inactive panels", async () => {
+    const copied: string[] = [];
+    const surface = await mountInboxSheet(inboxBillingRespond);
+    Object.defineProperty(surface.win.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copied.push(value) },
+    });
+    try {
+      expect(
+        [...sheetContent(surface)!.querySelectorAll('[role="tab"]')].map((node) => node.textContent),
+      ).toEqual(["Credit lots (25)", "Credit ledger (32)", "Billing event inbox (125)"]);
+      expect(activePanel(surface).querySelector('[data-slot="billing-deferred-panel"]')).toBeNull();
+
+      await selectSheetTab(surface, "Billing event inbox");
+      const panel = activePanel(surface);
+      for (const inactive of sheetContent(surface)!.querySelectorAll('[role="tabpanel"][data-state="inactive"]')) {
+        expect(inactive.hasAttribute("hidden")).toBe(true);
+      }
+      expect(
+        [...panel.querySelectorAll("th")].map((node) => node.textContent),
+      ).toEqual(["Event type", "Outcome", "Source / sequence", "Event ID", "Received (UTC)"]);
+
+      const badges = [...panel.querySelectorAll('[data-slot="status-badge"]')].map(
+        (node) => node.textContent,
+      );
+      for (const outcome of ["applied", "ignored_stale", "deferred"]) {
+        expect(badges).toContain(outcome);
+      }
+
+      const first = ALL_INBOX_ROWS[0]!;
+      const code = panel.querySelector(`code[title="${first.sourceEventId}"]`);
+      expect(code).not.toBeNull();
+      expect(code?.textContent?.length).toBeLessThan(first.sourceEventId.length);
+      expect(panel.textContent).toContain(`${first.source} · #${first.sequence}`);
+      expect(panel.querySelector(`time[datetime="${first.receivedAt}"]`)?.textContent).toContain("UTC");
+
+      const idCell = code!.closest("td")!;
+      const copyButton = [...idCell.querySelectorAll("button")].find(
+        (node) => node.getAttribute("aria-label") === "Copy event ID",
+      );
+      await surface.click(copyButton ?? null);
+      expect(copied).toContain(first.sourceEventId);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("inbox outcome filter and case-insensitive search reset to page 1, paginate to page 2, and leave lots/ledger pages independent", async () => {
+    const surface = await mountInboxSheet();
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+
+      // Reach inbox page 2 unfiltered, then apply outcome filter to reset back to page 1.
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[10]!.sourceEventId}"]`)).not.toBeNull();
+
+      const group = sheetContent(surface)!.querySelector('[role="group"][aria-label="Outcome filter"]')!;
+      const appliedButton = [...group.querySelectorAll("button")].find((node) => node.textContent === "applied")!;
+      await surface.click(appliedButton);
+      expect(appliedButton.getAttribute("aria-pressed")).toBe("true");
+      const afterOutcome = lastBillingUrl(surface);
+      expect(afterOutcome.searchParams.get("inboxPage")).toBe("1");
+      expect(afterOutcome.searchParams.get("inboxOutcome")).toBe("applied");
+      expect(sheetContent(surface)!.textContent).toContain("Billing event inbox (42)");
+
+      // Search with mixed case on page 2: query is forwarded, page resets to 1, and matching rows render.
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      await surface.type('input[aria-label="Search billing events"]', "ReNeWeD");
+      const afterSearch = lastBillingUrl(surface);
+      expect(afterSearch.searchParams.get("inboxPage")).toBe("1");
+      expect(afterSearch.searchParams.get("inboxOutcome")).toBe("applied");
+      expect(afterSearch.searchParams.get("inboxQuery")).toBe("ReNeWeD");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[0]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[1]!.sourceEventId}"]`)).toBeNull();
+
+      // Search results still reach page 2 and lots/ledger page state stays independent at page 1.
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[30]!.sourceEventId}"]`)).not.toBeNull();
+      await selectSheetTab(surface, "Credit lots");
+      expect(lastBillingUrl(surface).searchParams.get("lotsPage")).toBe("1");
+      expect(sheetContent(surface)!.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("1");
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("inbox search reaches an event by its numeric sequence", async () => {
+    const surface = await mountInboxSheet();
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      await surface.type('input[aria-label="Search billing events"]', "1007");
+      expect(lastBillingUrl(surface).searchParams.get("inboxQuery")).toBe("1007");
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("1");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[7]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[8]!.sourceEventId}"]`)).toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("pinned deferred panel stays above the inbox table across page/filter changes and discloses 50-of-total truncation truthfully", async () => {
+    const surface = await mountInboxSheet();
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      const panel = activePanel(surface);
+      const deferredPanel = panel.querySelector('[data-slot="billing-deferred-panel"]');
+      expect(deferredPanel).not.toBeNull();
+      expect(deferredPanel?.textContent).toContain("73");
+      expect(deferredPanel?.textContent).toContain("Showing the first 50 of 73 deferred events.");
+      expect(deferredPanel?.querySelector('code[title="evt_def_000_zyxwvutsrqponml"]')).not.toBeNull();
+
+      const ordered = [...panel.querySelectorAll('[data-slot="billing-deferred-panel"], table')];
+      expect(ordered[0] ?? null).toBe(deferredPanel);
+      expect(ordered[1]?.tagName.toLowerCase()).toBe("table");
+
+      // Changing inbox filter and reaching page 2 never filters or unpins the deferred panel.
+      const group = panel.querySelector('[role="group"][aria-label="Outcome filter"]')!;
+      const deferredFilter = [...group.querySelectorAll("button")].find((node) => node.textContent === "deferred")!;
+      await surface.click(deferredFilter);
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      expect(lastBillingUrl(surface).searchParams.get("inboxOutcome")).toBe("deferred");
+      const pinned = activePanel(surface).querySelector('[data-slot="billing-deferred-panel"]');
+      expect(pinned?.textContent).toContain("Showing the first 50 of 73 deferred events.");
+      expect(pinned?.querySelector('code[title="evt_def_000_zyxwvutsrqponml"]')).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+
+    const bounded = await mountInboxSheet((request) => inboxBillingRespond(request, 12));
+    try {
+      await selectSheetTab(bounded, "Billing event inbox");
+      const panel = activePanel(bounded).querySelector('[data-slot="billing-deferred-panel"]');
+      expect(panel).not.toBeNull();
+      expect(panel?.textContent).toContain("12");
+      expect(panel?.textContent).not.toContain("Showing the first");
+    } finally {
+      await bounded.close();
+    }
+
+    const empty = await mountInboxSheet((request) => inboxBillingRespond(request, 0));
+    try {
+      await selectSheetTab(empty, "Billing event inbox");
+      expect(activePanel(empty).querySelector('[data-slot="billing-deferred-panel"]')).toBeNull();
+    } finally {
+      await empty.close();
+    }
+  });
+
+  test("failed inbox page keeps loaded rows and pinned deferred list and retries the exact page, outcome, and search facts", async () => {
+    let failInboxPage2 = true;
+    const surface = await mountInboxSheet((request) => {
+      const url = new URL(request.url, "http://localhost");
+      if (failInboxPage2 && url.searchParams.get("inboxPage") === "2") {
+        return json({ error: "inbox unavailable" }, 503);
+      }
+      return inboxBillingRespond(request);
+    });
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      const group = activePanel(surface).querySelector('[role="group"][aria-label="Outcome filter"]')!;
+      const appliedButton = [...group.querySelectorAll("button")].find((node) => node.textContent === "applied")!;
+      await surface.click(appliedButton);
+      await surface.type('input[aria-label="Search billing events"]', "ReNeWeD");
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("1");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[0]!.sourceEventId}"]`)).not.toBeNull();
+
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(activePanel(surface).querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).not.toBeNull();
+      expect(activePanel(surface).querySelector('[data-slot="long-list-page"]')?.textContent).toContain("Page 1 of 5");
+      // Loaded page 1 rows and pinned deferred list remain mounted on the failed page 2 request.
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[0]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[3]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector('[data-slot="billing-deferred-panel"]')).not.toBeNull();
+
+      const beforeRetry = surface.sent.length;
+      failInboxPage2 = false;
+      await surface.click(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"] button') ?? null);
+      const retryBilling = surface.sent
+        .slice(beforeRetry)
+        .filter((request) => request.url.includes("/billing"));
+      expect(retryBilling).toHaveLength(1);
+      const retryUrl = new URL(retryBilling[0]!.url, "http://localhost");
+      expect(retryUrl.searchParams.get("inboxPage")).toBe("2");
+      expect(retryUrl.searchParams.get("inboxOutcome")).toBe("applied");
+      expect(retryUrl.searchParams.get("inboxQuery")).toBe("ReNeWeD");
+      expect(sheetContent(surface)?.querySelector('[data-slot="billing-refresh-error"]')).toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[30]!.sourceEventId}"]`)).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("inbox tab and deferred panel expose Chinese labels and atomically paired filter/search copy", async () => {
+    const surface = await mountInboxSheet(inboxBillingRespond, "zh_CN");
+    try {
+      expect(
+        [...sheetContent(surface)!.querySelectorAll('[role="tab"]')].map((node) => node.textContent),
+      ).toEqual(["额度批次 (25)", "额度账本 (32)", "计费事件收件箱 (125)"]);
+      await selectSheetTab(surface, "计费事件收件箱");
+      const panel = activePanel(surface);
+      expect([...panel.querySelectorAll("th")].map((node) => node.textContent)).toEqual([
+        "事件类型",
+        "结果",
+        "来源 / 序列号",
+        "事件 ID",
+        "接收时间 (UTC)",
+      ]);
+      const group = panel.querySelector('[role="group"][aria-label="事件结果筛选"]');
+      expect(group).not.toBeNull();
+      expect([...group!.querySelectorAll("button")].map((node) => node.textContent)).toEqual([
+        "全部",
+        "applied",
+        "ignored_stale",
+        "deferred",
+      ]);
+      expect(panel.querySelector('input[aria-label="搜索计费事件"]')).not.toBeNull();
+      const deferredPanel = panel.querySelector('[data-slot="billing-deferred-panel"]');
+      expect(deferredPanel?.textContent).toContain("延迟事件");
+      expect(deferredPanel?.textContent).toContain("仅显示前 50");
+      expect(deferredPanel?.textContent).toContain("73");
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("deferred status labels render localized applied, superseded, and pending copy in EN and ZH", async () => {
+    const deferredRows = [
+      {
+        source: "stripe",
+        sourceEventId: "evt_def_applied_abc",
+        dueAt: "2026-11-20T00:00:00.000Z",
+        appliedAt: "2026-11-21T00:00:00.000Z",
+        supersededAt: null,
+      },
+      {
+        source: "stripe",
+        sourceEventId: "evt_def_superseded_def",
+        dueAt: "2026-11-20T00:00:00.000Z",
+        appliedAt: null,
+        supersededAt: "2026-11-22T00:00:00.000Z",
+      },
+      {
+        source: "stripe",
+        sourceEventId: "evt_def_pending_ghi",
+        dueAt: "2026-11-20T00:00:00.000Z",
+        appliedAt: null,
+        supersededAt: null,
+      },
+    ];
+    const respond: Respond = async (request) => {
+      const body = (await inboxBillingRespond(request).json()) as Record<string, unknown>;
+      const totals = body.totals as Record<string, number>;
+      return json({ ...body, deferred: deferredRows, totals: { ...totals, deferred: deferredRows.length } });
+    };
+    for (const [locale, expected] of [
+      ["en", ["applied", "superseded", "pending"]],
+      ["zh_CN", ["已应用", "已取代", "待处理"]],
+    ] as const) {
+      const surface = await mountInboxSheet(respond, locale);
+      try {
+        await selectSheetTab(
+          surface,
+          locale === "en" ? "Billing event inbox" : "计费事件收件箱",
+        );
+        const badges = [
+          ...(activePanel(surface).querySelectorAll(
+            '[data-slot="billing-deferred-panel"] [data-slot="status-badge"]',
+          ) ?? []),
+        ].map((node) => node.textContent);
+        expect(badges).toEqual([...expected]);
+      } finally {
+        await surface.close();
+      }
+    }
+  });
+});
+
+describe("Workspaces row identity and standalone Credit grant", () => {
+  const BILLING_VIEW_WITH_PAGINATION = {
     workspace: { id: "ws_1", name: "Acme", slug: "acme" },
     plan: { id: "pro", name: "Pro" },
     subscription: {
@@ -2709,100 +3935,473 @@ describe("Workspaces screen — billing troubleshooting dialog", () => {
       graceUntil: null,
       catalogVersionId: null,
     },
-    projection: {
-      balanceMicros: 75_000_000,
-      reservedMicros: 0,
-      includedRemainingMicros: 75_000_000,
-      updatedAt: "2026-11-16T00:00:00.000Z",
-    },
-    lots: [
-      {
-        id: "lot-1",
-        source: "comp",
-        grantedMicros: 100_000_000,
-        remainingMicros: 75_000_000,
-        expiresAt: null,
-        createdAt: "2026-11-15T00:00:00.000Z",
-      },
-    ],
-    ledger: [
-      {
-        id: "entry-1",
-        lotId: "lot-1",
-        lotSource: "comp",
-        kind: "grant",
-        amountMicros: 100_000_000,
-        createdAt: "2026-11-15T00:00:00.000Z",
-      },
-    ],
-    inbox: [
-      {
-        source: "operator",
-        sourceEventId: "evt-1",
-        sequence: 1,
-        type: "credit.comp_granted",
-        occurredAt: "2026-11-15T00:00:00.000Z",
-        effectiveAt: "2026-11-15T00:00:00.000Z",
-        outcome: "applied",
-        receivedAt: "2026-11-15T00:00:00.000Z",
-      },
-    ],
+    projection: null,
+    lots: [],
+    ledger: [],
+    inbox: [],
     deferred: [],
+    pagination: {
+      lots: { page: 1, limit: 50, total: 1, pageCount: 1 },
+      ledger: { page: 1, limit: 50, total: 1, pageCount: 1 },
+      inbox: { page: 1, limit: 50, total: 1, pageCount: 1 },
+    },
+    totals: { lots: 1, ledger: 1, inbox: 1, deferred: 0 },
   };
 
-  test("opens the read-only billing view and submits a comp Credit grant in micro-Credits", async () => {
+  const rowAction = (surface: Surface, rowLabel: string, actionLabel: string): DomElement | null =>
+    [...(rowContaining(surface, rowLabel)?.querySelectorAll("button") ?? [])].find(
+      (node) => node.textContent === actionLabel,
+    ) ?? null;
+
+  const lineOne = (surface: Surface, rowLabel: string): HTMLElement => {
+    const line1 = rowContaining(surface, rowLabel)?.querySelector('[data-slot="workspace-identity"]');
+    if (!(line1 instanceof HTMLElement)) throw new Error("workspace line 1 missing");
+    return line1;
+  };
+
+  const lineTwo = (surface: Surface, rowLabel: string): HTMLElement => {
+    const line2 = rowContaining(surface, rowLabel)?.querySelector('[data-slot="workspace-actions"]');
+    if (!(line2 instanceof HTMLElement)) throw new Error("workspace line 2 missing");
+    return line2;
+  };
+
+  const submitDialog = async (surface: Surface): Promise<void> => {
+    await act(async () => {
+      surface.win.document
+        .querySelector('[data-slot="dialog-content"] form')
+        ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {});
+  };
+
+  test("line 1 deduplicates slug === id, keeps raw id off line 1 in a tooltip when slug !== id, and line 2 has only ghost xs actions", async () => {
+    const identical = { ...WORKSPACES[0]!, id: "ws_identical_9", slug: "ws_identical_9", name: "Alpha" };
+    const distinct = { ...WORKSPACES[1]!, id: "ws_raw_7f3a", slug: "guild", name: "Guild" };
+    const surface = await workspacesScreen(() => json({ workspaces: [identical, distinct] }));
+    try {
+      const sameLine1 = lineOne(surface, "Alpha");
+      expect(sameLine1.textContent).toContain("ws_identical_9");
+      expect(sameLine1.textContent?.split("ws_identical_9")).toHaveLength(2);
+
+      const diffLine1 = lineOne(surface, "Guild");
+      expect(diffLine1.textContent).toContain("guild");
+      expect(diffLine1.textContent).not.toContain("ws_raw_7f3a");
+      expect(diffLine1.querySelector('[data-slot="workspace-slug-tag"]')?.getAttribute("title")).toContain("ws_raw_7f3a");
+
+      for (const [label, expected] of [
+        ["Alpha", ["Edit slug", "Billing", "Grant Credits"]],
+        ["Guild", ["Edit slug", "Billing", "Grant Credits"]],
+      ] as const) {
+        const buttons = [...lineTwo(surface, label).querySelectorAll("button")];
+        expect(buttons.map((node) => node.textContent)).toEqual([...expected]);
+      }
+
+      const zh = await workspacesScreen(() => json({ workspaces: [distinct] }), "zh_CN");
+      try {
+        expect(
+          [...lineTwo(zh, "Guild").querySelectorAll("button")].map((node) => node.textContent),
+        ).toEqual(["编辑 slug", "账单", "额度赠予"]);
+      } finally {
+        await zh.close();
+      }
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("row mono tag copies raw id, gives every row a slug+id tooltip, and separates line-2 actions", async () => {
+    const identical = { ...WORKSPACES[0]!, id: "ws_identical_9", slug: "ws_identical_9", name: "Alpha" };
+    const rawId = "ws_raw_7f3a_long_full_identifier";
+    const distinct = { ...WORKSPACES[1]!, id: rawId, slug: "guild", name: "Guild" };
+    const surface = await workspacesScreen(() => json({ workspaces: [identical, distinct] }));
+    const copied: string[] = [];
+    Object.defineProperty(surface.win.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copied.push(value) },
+    });
+    try {
+      const sameLine1 = lineOne(surface, "Alpha");
+      expect(sameLine1.textContent?.split("ws_identical_9")).toHaveLength(2);
+      expect(sameLine1.querySelector('[data-slot="workspace-slug-tag"]')?.getAttribute("title")).toBe(
+        "slug: ws_identical_9\nid: ws_identical_9",
+      );
+
+      const diffLine1 = lineOne(surface, "Guild");
+      const tag = diffLine1.querySelector('[data-slot="workspace-slug-tag"]');
+      expect(tag).not.toBeNull();
+      expect(tag?.getAttribute("title")).toBe(`slug: guild\nid: ${rawId}`);
+      expect(diffLine1.textContent).not.toContain(rawId);
+
+      const copyButton = (tag?.querySelector(`button[aria-label="Copy ID ${rawId}"]`) ?? null) as unknown as DomElement | null;
+      await surface.click(copyButton);
+      expect(copied).toEqual([rawId]);
+
+      Object.defineProperty(surface.win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async () => Promise.reject(new Error("denied")) },
+      });
+      await surface.click(copyButton);
+      expect(diffLine1.textContent).not.toContain(rawId);
+
+      const actions = lineTwo(surface, "Guild");
+      expect(actions.querySelectorAll("button")).toHaveLength(3);
+      expect([...actions.children].map((node) => node.textContent)).toEqual([
+        "Edit slug",
+        "·",
+        "Billing",
+        "·",
+        "Grant Credits",
+      ]);
+      for (const node of actions.children) {
+        if (node.tagName !== "BUTTON") expect(node.getAttribute("aria-hidden")).toBe("true");
+      }
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("readWorkspaceBilling serializes query parameters and parses pagination and totals", async () => {
+    const { cleanup } = installDom("http://localhost/_internal_admin");
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return json(BILLING_VIEW_WITH_PAGINATION);
+    }) as typeof fetch;
+    try {
+      const view = await readWorkspaceBilling("ws_1", {
+        lotsPage: 2,
+        ledgerPage: 3,
+        inboxPage: 4,
+        limit: 25,
+        inboxOutcome: "deferred",
+        inboxQuery: "evt-1",
+      });
+      expect(view.pagination.lots).toEqual({ page: 1, limit: 50, total: 1, pageCount: 1 });
+      expect(view.totals).toEqual({ lots: 1, ledger: 1, inbox: 1, deferred: 0 });
+      const url = new URL(urls[0]!, "http://localhost");
+      expect(url.pathname).toBe("/_internal_admin/api/workspaces/ws_1/billing");
+      expect(url.searchParams.get("lotsPage")).toBe("2");
+      expect(url.searchParams.get("ledgerPage")).toBe("3");
+      expect(url.searchParams.get("inboxPage")).toBe("4");
+      expect(url.searchParams.get("limit")).toBe("25");
+      expect(url.searchParams.get("inboxOutcome")).toBe("deferred");
+      expect(url.searchParams.get("inboxQuery")).toBe("evt-1");
+
+      await readWorkspaceBilling("ws_1");
+      expect(urls[1]).toBe("/_internal_admin/api/workspaces/ws_1/billing");
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("row Grant Credits opens a sm:max-w-lg dialog with name/slug/id and issues zero billing-history fetches", async () => {
     const surface = await workspacesScreen((request) => {
-      if (request.url.includes("/api/workspaces/ws_1/billing")) return json(BILLING_VIEW);
-      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
-        return json({ grantId: "grant-1", workspaceId: "ws_1", amountMicros: 2_500_000 }, 201);
+      if (request.url.includes("/api/workspaces/ws_1/billing")) {
+        return json(BILLING_VIEW_WITH_PAGINATION);
       }
       return json({ workspaces: WORKSPACES });
     });
     try {
-      const billing = [...rowContaining(surface, "Acme")!.querySelectorAll("button")].find(
-        (node) => node.textContent === "Billing",
-      );
-      await surface.click(billing ?? null);
-      await act(async () => {});
-
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
       const dialog = surface.win.document.querySelector('[data-slot="dialog-content"]');
       expect(dialog).not.toBeNull();
-      expect(dialog?.textContent).toContain("Billing — Acme");
-      expect(dialog?.textContent).toContain("Pro (pro)");
-      expect(dialog?.textContent).toContain("75.00 Credits / 100.00 Credits");
-      expect(dialog?.textContent).toContain("+100.00 Credits");
-      expect(dialog?.textContent).toContain("credit.comp_granted · applied · operator/evt-1");
+      expect(dialog?.className).toContain("sm:max-w-lg");
+      expect(dialog?.textContent).toContain("Acme");
+      expect(dialog?.textContent).toContain("acme");
+      expect(dialog?.textContent).toContain("ws_1");
       expect(
-        surface.sent.some(
-          (request) => request.method === "GET" && request.url.endsWith("/api/workspaces/ws_1/billing"),
+        surface.sent.filter(
+          (request) => request.method === "GET" && request.url.includes("/api/workspaces/ws_1/billing"),
         ),
-      ).toBe(true);
+      ).toHaveLength(0);
+    } finally {
+      await surface.close();
+    }
+  });
 
-      await surface.type(
-        '[data-slot="dialog-content"] input[name="amountCredits"]',
-        "2.5",
-      );
-      await surface.type('[data-slot="dialog-content"] input[name="reason"]', "manual correction");
-      await act(async () => {
-        dialog
-          ?.querySelector("form")
-          ?.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
-      });
-      await act(async () => {});
+  test("grant amount parses up to six decimals, rejects non-positive or 7+ decimals, keeps expiry optional and reason required", async () => {
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g1" }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      const dialog = () => surface.win.document.querySelector('[data-slot="dialog-content"]')!;
 
-      const posts = surface.sent.filter((request) => request.method === "POST");
+      await surface.type('input[name="amountCredits"]', "0");
+      await surface.type('input[name="reason"]', "round down");
+      await submitDialog(surface);
+      await surface.type('input[name="amountCredits"]', "1.1234567");
+      await submitDialog(surface);
+      await surface.type('input[name="amountCredits"]', "1e2");
+      await submitDialog(surface);
+      expect(surface.sent.filter((request) => request.method === "POST")).toHaveLength(0);
+      expect(dialog().textContent).toContain("Enter a positive Credit amount and a reason.");
+
+      await surface.type('input[name="amountCredits"]', " 12.345678 ");
+      await surface.type('input[name="reason"]', "   ");
+      await submitDialog(surface);
+      expect(surface.sent.filter((request) => request.method === "POST")).toHaveLength(0);
+
+      await surface.type('input[name="reason"]', "  fractional grant  ");
+      await submitDialog(surface);
+      let posts = surface.sent.filter((request) => request.method === "POST");
       expect(posts).toHaveLength(1);
-      expect(posts[0]?.url).toBe("/_internal_admin/api/workspaces/ws_1/credit-grants");
-      const grantBody = posts[0]?.body as {
-        amountMicros: number;
-        reason: string;
+      expect(posts[0]?.body).toMatchObject({ amountMicros: 12_345_678, reason: "fractional grant" });
+      expect("expiresAt" in (posts[0]?.body as object)).toBe(false);
+
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      await surface.type('input[name="amountCredits"]', "0.000001");
+      await surface.type('input[name="expiresOn"]', "2027-03-31");
+      await surface.type('input[name="reason"]', "one micro");
+      await submitDialog(surface);
+      posts = surface.sent.filter((request) => request.method === "POST");
+      expect(posts).toHaveLength(2);
+      expect(posts[1]?.body).toMatchObject({
+        amountMicros: 1,
+        expiresAt: "2027-03-31T23:59:59.000Z",
+        reason: "one micro",
+      });
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("failed grant keeps the draft and retries unchanged facts with the same intentKey", async () => {
+    let failures = 3;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        if (failures > 0) {
+          failures -= 1;
+          return json({ error: "temporary refusal" }, 503);
+        }
+        return json({ grantId: "g-ok" }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      await surface.type('input[name="amountCredits"]', "50.25");
+      await surface.type('input[name="expiresOn"]', "2027-03-31");
+      await surface.type('input[name="reason"]', "outage compensation");
+      await submitDialog(surface);
+      const firstAlert = surface.win.document.querySelector('[role="alert"]')?.textContent ?? "";
+      const firstSentBody = surface.sent.filter((request) => request.method === "POST")[0]?.body as { intentKey: string };
+      const firstIntentKey = firstSentBody.intentKey;
+      expect(firstAlert).toContain("Input retained");
+      expect(firstAlert).toContain(firstIntentKey);
+      expect(firstAlert).toContain("Could not grant Credits. Server: temporary refusal. Input retained");
+      const firstRetryLabel = surface.win.document.querySelector('[data-slot="dialog-content"] button[type="submit"]')?.textContent;
+      expect(firstRetryLabel).toBe("Retry Grant Credits");
+
+      await submitDialog(surface);
+
+      const postsBeforeSuccess = surface.sent.filter((request) => request.method === "POST");
+      expect(postsBeforeSuccess).toHaveLength(2);
+      const firstBody = postsBeforeSuccess[0]?.body as { intentKey: string };
+      const secondBody = postsBeforeSuccess[1]?.body as { intentKey: string };
+      expect(firstBody.intentKey).toBeTruthy();
+      expect(secondBody.intentKey).toBe(firstBody.intentKey);
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).not.toBeNull();
+      expect(surface.win.document.querySelector('[role="alert"]')?.textContent).toContain("Could not grant Credits.");
+      expect(
+        (surface.win.document.querySelector('input[name="amountCredits"]') as unknown as HTMLInputElement).value,
+      ).toBe("50.25");
+      expect(
+        (surface.win.document.querySelector('input[name="expiresOn"]') as unknown as HTMLInputElement).value,
+      ).toBe("2027-03-31");
+      expect(
+        (surface.win.document.querySelector('input[name="reason"]') as unknown as HTMLInputElement).value,
+      ).toBe("outage compensation");
+
+      await surface.type('input[name="reason"]', "changed reason");
+      await submitDialog(surface);
+      const thirdPost = surface.sent.filter((request) => request.method === "POST")[2]?.body as {
         intentKey: string;
       };
-      expect(grantBody).toMatchObject({ amountMicros: 2_500_000, reason: "manual correction" });
-      expect(typeof grantBody.intentKey).toBe("string");
-      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')?.textContent).toContain(
-        "Comp grant applied.",
+      expect(thirdPost.intentKey).not.toBe(firstBody.intentKey);
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("a pending grant cannot be dismissed and same-mount retry reuses its intentKey", async () => {
+    const gate = Promise.withResolvers<Response>();
+    let posts = 0;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        posts += 1;
+        if (posts === 1) return gate.promise;
+        return json({ grantId: "g-same-mount" }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    const dialog = () => surface.win.document.querySelector('[data-slot="dialog-content"]');
+    try {
+      await surface.click(rowAction(surface, "Acme", "Grant Credits"));
+      await surface.type('input[name="amountCredits"]', "7");
+      await surface.type('input[name="reason"]', "pending grant");
+      await submitDialog(surface);
+      expect(dialog()).not.toBeNull();
+
+      const cancel = [...(dialog()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Cancel",
       );
+      expect((cancel as unknown as HTMLButtonElement | undefined)?.disabled).toBe(true);
+      await surface.click(cancel ?? null);
+      expect(dialog()).not.toBeNull();
+
+      await act(async () => {
+        surface.win.document.dispatchEvent(
+          new surface.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        );
+      });
+      await act(async () => {});
+      expect(dialog()).not.toBeNull();
+
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const overlay = surface.win.document.querySelector('[data-slot="dialog-overlay"]');
+      await act(async () => {
+        overlay?.dispatchEvent(
+          new surface.win.PointerEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            pointerType: "mouse",
+          }),
+        );
+        overlay?.dispatchEvent(
+          new surface.win.MouseEvent("pointerup", { bubbles: true, cancelable: true, button: 0 }),
+        );
+        overlay?.dispatchEvent(
+          new surface.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(dialog()).not.toBeNull();
+
+      const firstKey = (surface.sent.filter((request) => request.method === "POST")[0]?.body as {
+        intentKey: string;
+      }).intentKey;
+      expect(firstKey).toBeTruthy();
+      await act(async () => {
+        gate.resolve(json({ error: "temporary refusal" }, 503));
+      });
+      await act(async () => {});
+      expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain("temporary refusal");
+
+      await submitDialog(surface);
+      const postsAfter = surface.sent.filter((request) => request.method === "POST");
+      expect(postsAfter).toHaveLength(2);
+      expect((postsAfter[1]?.body as { intentKey: string }).intentKey).toBe(firstKey);
+      expect(dialog()).toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("successful grant closes the dialog, notifies the page, and refreshes via onGranted", async () => {
+    const pageSurface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g-1" }, 201);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      const readsBefore = pageSurface.sent.filter(
+        (request) => request.method === "GET" && request.url.startsWith("/_internal_admin/api/workspaces"),
+      ).length;
+      await pageSurface.click(rowAction(pageSurface, "Acme", "Grant Credits"));
+      await pageSurface.type('input[name="amountCredits"]', "2.5");
+      await pageSurface.type('input[name="reason"]', "manual correction");
+      await submitDialog(pageSurface);
+      expect(pageSurface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
+      expect(
+        [...pageSurface.container.querySelectorAll('[role="status"]')].some((node) =>
+          node.textContent?.includes("Granted +2.50 Credits to Acme."),
+        ),
+      ).toBe(true);
+      expect(
+        pageSurface.sent.filter(
+          (request) => request.method === "GET" && request.url.startsWith("/_internal_admin/api/workspaces"),
+        ).length,
+      ).toBeGreaterThan(readsBefore);
+    } finally {
+      await pageSurface.close();
+    }
+
+    const onGranted = jest.fn();
+    let closed = 0;
+    const standalone = await mount(
+      createElement(WorkspaceCreditGrantDialog, {
+        locale: "en" as const,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {
+          closed += 1;
+        },
+        onGranted,
+      }),
+      (request) =>
+        request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")
+          ? json({ grantId: "g-direct" }, 201)
+          : json({ workspaces: WORKSPACES }),
+    );
+    try {
+      await standalone.type('input[name="amountCredits"]', "1.25");
+      await standalone.type('input[name="reason"]', "direct grant");
+      await submitDialog(standalone);
+      expect(onGranted).toHaveBeenCalledTimes(1);
+      expect(onGranted).toHaveBeenCalledWith(1_250_000);
+      expect(closed).toBe(1);
+      expect(standalone.sent.some((request) => request.url.includes("/billing"))).toBe(false);
+    } finally {
+      await standalone.close();
+    }
+  });
+
+  test("grant from the billing Sheet notifies inside the Sheet with workspace and formatted amount", async () => {
+    let billingReads = 0;
+    const surface = await workspacesScreen((request) => {
+      if (request.method === "POST" && request.url.endsWith("/api/workspaces/ws_1/credit-grants")) {
+        return json({ grantId: "g-sheet" }, 201);
+      }
+      if (request.url.includes("/api/workspaces/ws_1/billing")) {
+        billingReads += 1;
+        return json(BILLING_VIEW_WITH_PAGINATION);
+      }
+      return json({ workspaces: WORKSPACES });
+    });
+    try {
+      await surface.click(rowAction(surface, "Acme", "Billing"));
+      const sheet = () => surface.win.document.querySelector('[data-slot="sheet-content"]');
+      expect(sheet()).not.toBeNull();
+      const grantTrigger = [...(sheet()?.querySelectorAll("button") ?? [])].find(
+        (node) => node.textContent === "Grant Credits",
+      );
+      await surface.click(grantTrigger ?? null);
+      await surface.type('input[name="amountCredits"]', "50");
+      await surface.type('input[name="reason"]', "sheet compensation");
+      await submitDialog(surface);
+
+      expect(surface.win.document.querySelector('[data-slot="dialog-content"]')).toBeNull();
+      const sheetStatuses = [...(sheet()?.querySelectorAll('[role="status"]') ?? [])].map(
+        (node) => node.textContent,
+      );
+      expect(sheetStatuses.some((text) => text?.includes("Granted +50.00 Credits to Acme."))).toBe(true);
+      const savedNotices = [...surface.win.document.querySelectorAll('[role="status"]')].filter((node) =>
+        node.textContent?.includes("Granted +50.00 Credits to Acme."),
+      );
+      expect(savedNotices).toHaveLength(1);
+      expect(savedNotices[0] !== undefined && sheet()?.contains(savedNotices[0]) === true).toBe(true);
+      expect(billingReads).toBeGreaterThan(1);
     } finally {
       await surface.close();
     }

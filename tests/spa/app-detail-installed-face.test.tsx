@@ -14,6 +14,7 @@ import {
 } from "../../src/spa/pages/data";
 import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
 import { AppInstallationsSection } from "../../src/spa/pages/SettingsPage";
+import { apiBase } from "../../src/spa/workspace-base";
 import { installDom, withMarkup } from "./dom";
 
 const WORKSPACE_ID = "ws_0123456789abcdefghijkl";
@@ -771,6 +772,9 @@ describe("the installed chain's write path", () => {
     chain?: AppChainEntry[];
     usableBots?: Array<{ id: string; name: string; provider: string }>;
     usableBotsStatus?: "loading" | "ok" | "error";
+    sharedBotAllowed?: boolean;
+    canManage?: boolean;
+    locale?: "en" | "zh_CN";
     onRetryUsableBots?: () => void;
     pendingPatches?: boolean;
   }) {
@@ -798,10 +802,12 @@ describe("the installed chain's write path", () => {
     await act(async () => {
       root.render(
         createElement(InstalledChainSection, {
-          locale: "en" as const,
+          locale: input.locale ?? ("en" as const),
           appId: "app-1",
           chain: input.chain ?? EDITOR_CHAIN,
           canEditChain: input.canEditChain,
+          sharedBotAllowed: input.sharedBotAllowed,
+          canManage: input.canManage,
           // The page passes the COMPLETE usable inventory; mounted ids are
           // disabled inside the add dialog, not subtracted by the parent.
           usableBots: input.usableBots ?? [],
@@ -960,6 +966,89 @@ describe("the installed chain's write path", () => {
       botIds: ["bot-a", "bot-b", "bot-c"],
     });
     expect(surface.reloads()).toBe(1);
+    await surface.close();
+  });
+
+  test("Free AddBotDialog shows the manager footer note and preserves combobox and write behavior", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      canManage: true,
+      sharedBotAllowed: false,
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    await surface.openAdd();
+    const dialog = surface.dialog();
+    expect(dialog).not.toBeNull();
+    const note = dialog?.querySelector('[data-slot="add-bot-free-note"]');
+    expect(note).not.toBeNull();
+    expect(note?.textContent).toContain(t("en", "bots.sharedFree.upgradeBody"));
+    const link = note?.querySelector("a");
+    expect(link?.textContent).toBe(t("en", "bots.sharedFree.upgradeAction"));
+    expect(link?.getAttribute("href")).toBe(`${apiBase()}/settings?tab=plan-usage`);
+    expect(note?.textContent).not.toContain(t("en", "bots.sharedFree.memberHint"));
+    // The footer note sits right above the dialog footer, inside the dialog.
+    expect(note?.nextElementSibling?.getAttribute("data-slot")).toBe("dialog-footer");
+
+    // Combobox keyboard selection and Escape behavior stay unchanged.
+    await surface.press("Escape", surface.dialog());
+    expect(surface.dialog()).not.toBeNull();
+    expect(surface.dialog()?.querySelector('[data-slot="bot-combobox-popover"]')).toBeNull();
+    await surface.press("Escape", surface.dialog());
+    expect(surface.dialog()).toBeNull();
+
+    await surface.openAdd();
+    await surface.press("ArrowDown");
+    await surface.press("Enter");
+    expect(surface.option("bot-c")?.getAttribute("aria-selected")).toBe("true");
+    const addButton = surface.buttonByText(t("en", "appDetail.installed.confirmAdd"));
+    expect(addButton?.hasAttribute("disabled")).toBe(false);
+    await surface.click(addButton);
+    expect(surface.sent.find((request) => request.method === "PATCH")?.body).toEqual({
+      botIds: ["bot-a", "bot-b", "bot-c"],
+    });
+    await surface.close();
+  });
+
+  test("Free AddBotDialog member variant is read-only and Pro/default omit the note", async () => {
+    const member = await mountEditor({
+      canEditChain: true,
+      canManage: false,
+      sharedBotAllowed: false,
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    await member.openAdd();
+    const note = member.dialog()?.querySelector('[data-slot="add-bot-free-note"]');
+    expect(note).not.toBeNull();
+    expect(note?.textContent).toContain(t("en", "bots.sharedFree.memberHint"));
+    expect(note?.textContent).toContain(t("en", "bots.sharedFree.upgradeBody"));
+    expect(note?.querySelector("a")).toBeNull();
+    await member.close();
+
+    for (const flag of [true, undefined]) {
+      const pro = await mountEditor({
+        canEditChain: true,
+        sharedBotAllowed: flag,
+        usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+      });
+      await pro.openAdd();
+      expect(pro.dialog()?.querySelector('[data-slot="add-bot-free-note"]')).toBeNull();
+      expect(pro.dialog()?.textContent).not.toContain(t("en", "bots.sharedFree.upgradeBody"));
+      await pro.close();
+    }
+  });
+
+  test("Free AddBotDialog renders zh_CN footer copy", async () => {
+    const surface = await mountEditor({
+      canEditChain: true,
+      canManage: true,
+      sharedBotAllowed: false,
+      locale: "zh_CN",
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    await surface.openAdd();
+    const note = surface.dialog()?.querySelector('[data-slot="add-bot-free-note"]');
+    expect(note?.textContent).toContain(t("zh_CN", "bots.sharedFree.upgradeBody"));
+    expect(note?.textContent).toContain(t("zh_CN", "bots.sharedFree.upgradeAction"));
     await surface.close();
   });
 
@@ -1347,6 +1436,12 @@ describe("installed face — the usable inventory read", () => {
       expect(dialog?.textContent).toContain("Extra Bot");
       expect(dialog?.querySelector('[data-slot="bot-option"][data-bot-id="bot-extra"]')).not.toBeNull();
       expect(dialog?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
+      const note = dialog?.querySelector('[data-slot="add-bot-free-note"]');
+      expect(note).not.toBeNull();
+      expect(note?.textContent).toContain(t("en", "bots.sharedFree.upgradeBody"));
+      expect(note?.querySelector("a")?.getAttribute("href")).toBe(
+        `${apiBase()}/settings?tab=plan-usage`,
+      );
     } finally {
       await owned.close();
     }
@@ -1356,8 +1451,18 @@ describe("installed face — the usable inventory read", () => {
       const dialog = empty.win.document.querySelector('[data-slot="dialog-content"]');
       expect(dialog?.textContent).toContain(t("en", "appDetail.installed.noMountable"));
       expect(dialog?.textContent).not.toContain(t("en", "appDetail.installed.mountableFailed"));
+      expect(dialog?.querySelector('[data-slot="add-bot-free-note"]')).not.toBeNull();
     } finally {
       await empty.close();
+    }
+
+    const pro = await openInventory(MOUNTABLE_PAYLOAD);
+    try {
+      const dialog = pro.win.document.querySelector('[data-slot="dialog-content"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.querySelector('[data-slot="add-bot-free-note"]')).toBeNull();
+    } finally {
+      await pro.close();
     }
   });
 });

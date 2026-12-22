@@ -219,22 +219,31 @@ describe("visible-bot list and payload", () => {
 
 describe("installation setup bot choices", () => {
   test.each([
-    ["free", "saas", undefined, ["own-bot"]],
-    ["pro", "saas", "pro", ["own-bot", "shared-bot"]],
-    ["self-hosted", "self-hosted", undefined, ["own-bot", "shared-bot"]],
-  ] as const)("%s filters only non-owned shared bots", async (_name, mode, plan, ids) => {
-    const { db, env } = await world(mode);
-    seedApp(db, OWN_APP, OWN_APP_GH, "default");
-    seedBot(db, "own-bot", "default", "owned");
-    seedBot(db, "shared-bot", "ws-provider", "shared");
-    if (plan !== undefined) setPlan(db, plan);
+    ["free", "saas", undefined, false, ["own-bot"]],
+    ["pro", "saas", "pro", true, ["own-bot", "shared-bot"]],
+    ["self-hosted", "self-hosted", undefined, true, ["own-bot", "shared-bot"]],
+  ] as const)(
+    "%s exposes shared_bot_allowed and filters only non-owned shared bots",
+    async (_name, mode, plan, allowed, ids) => {
+      const { db, env } = await world(mode);
+      seedApp(db, OWN_APP, OWN_APP_GH, "default");
+      seedBot(db, "own-bot", "default", "owned");
+      seedBot(db, "shared-bot", "ws-provider", "shared");
+      if (plan !== undefined) setPlan(db, plan);
 
-    const res = await get(env, setupPath(OWN_APP_GH));
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { bots: Array<{ id: string; owned: boolean }> };
-    expect(body.bots.map((bot) => bot.id)).toEqual([...ids]);
-    expect(body.bots.find((bot) => bot.id === "own-bot")?.owned).toBe(true);
-  });
+      const res = await get(env, setupPath(OWN_APP_GH));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        shared_bot_allowed: boolean;
+        bots: Array<{ id: string; owned: boolean }>;
+      };
+      expect(body.shared_bot_allowed).toBe(allowed);
+      expect(body.bots.map((bot) => bot.id)).toEqual([...ids]);
+      expect(body.bots.find((bot) => bot.id === "own-bot")?.owned).toBe(true);
+      if (!allowed) expect(body.bots.some((bot) => !bot.owned)).toBe(false);
+      expect(parseAppInstallationSetup(body)?.shared_bot_allowed).toBe(allowed);
+    },
+  );
 
   test("a downgraded workspace parses retained shared bots and keeps or removes them", async () => {
     const { db, env } = await world();
@@ -268,6 +277,7 @@ describe("installation setup bot choices", () => {
     expect(body.app.installation.ready_bot_count).toBe(2);
     const parsed = parseAppInstallationSetup(body);
     expect(parsed).not.toBeNull();
+    expect(parsed?.shared_bot_allowed).toBe(false);
     expect(parsed?.bots.map((bot) => bot.id)).toEqual(["own-bot"]);
     expect(parsed?.retained_bots.map((bot) => bot.id)).toEqual(["shared-bot"]);
 

@@ -34,7 +34,7 @@ import {
   type SettingsManagePayload,
 } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
-import { installDom } from "./dom";
+import { installDom, withMarkup } from "./dom";
 
 const GITHUB_ID = 4242;
 const APP_ROW_ID = "app-row-1";
@@ -91,11 +91,16 @@ const unreadyChoice = (id: string, reason: InstallationBotChoice["readiness"]["r
 
 /** A served setup payload, parsed through the frozen C4 parser. */
 function servedSetup(raw: unknown): AppInstallationSetupPayload {
-  // Every fixture states both recovery flags; the shared default keeps the
+  // Every fixture states both recovery flags; the shared defaults keep the
   // claim-era fixtures readable.
   const withCredentials =
     typeof raw === "object" && raw !== null
-      ? { connect_available: false, legacy_bind_available: false, ...(raw as Record<string, unknown>) }
+      ? {
+          connect_available: false,
+          legacy_bind_available: false,
+          shared_bot_allowed: true,
+          ...(raw as Record<string, unknown>),
+        }
       : raw;
   const parsed = parseAppInstallationSetup(withCredentials);
   if (parsed === null) throw new Error("fixture does not satisfy parseAppInstallationSetup");
@@ -486,6 +491,120 @@ describe("the three steps", () => {
 
 
 
+});
+
+describe("the Bots step Free shared-bot callout", () => {
+  const renderView = (
+    payload: AppInstallationSetupPayload,
+    locale: "en" | "zh_CN" = "en",
+  ): string =>
+    withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale,
+          payload,
+          draft: payload.selected_bot_ids,
+          busy: false,
+          notice: null,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+
+  const freePayload = (input: { canManage: boolean; owned: boolean; allowed?: boolean }) =>
+    servedSetup({
+      app: card({
+        installation: {
+          state: "pending",
+          next_step: "bots",
+          confirmed: false,
+          ready_bot_count: input.owned ? 1 : 0,
+        },
+      }),
+      can_manage: input.canManage,
+      shared_bot_allowed: input.allowed ?? false,
+      selected_bot_ids: input.owned ? ["ready-bot"] : [],
+      bots: input.owned ? [readyChoice("ready-bot", { can_manage: input.canManage })] : [],
+    });
+
+  test("Free with zero owned bots shows the manager callout and keeps in-place Bot creation open", async () => {
+    const html = renderView(freePayload({ canManage: true, owned: false }));
+    await withMarkup(html, (container) => {
+      const step = container.querySelector('[data-step="bots"]');
+      expect(step).not.toBeNull();
+      const callout = step?.querySelector('[data-slot="install-free-callout"]');
+      expect(callout).not.toBeNull();
+      expect(callout?.textContent).toContain(t("en", "bots.sharedFree.title"));
+      expect(callout?.textContent).toContain(t("en", "bots.sharedFree.body"));
+      const link = callout?.querySelector("a");
+      expect(link?.getAttribute("href")).toBe("/dashboard/acme/settings?tab=plan-usage");
+      expect(link?.textContent).toBe(t("en", "bots.sharedFree.upgradeAction"));
+      expect(callout?.textContent).not.toContain(t("en", "bots.sharedFree.memberHint"));
+      expect(step?.querySelector('[data-slot="install-create-bot"]')).not.toBeNull();
+    });
+  });
+
+  test("Free with owned bots still shows the callout without blocking selection or confirm", async () => {
+    const html = renderView(freePayload({ canManage: true, owned: true }));
+    await withMarkup(html, (container) => {
+      const step = container.querySelector('[data-step="bots"]');
+      const callout = step?.querySelector('[data-slot="install-free-callout"]');
+      expect(callout).not.toBeNull();
+      expect(step?.querySelectorAll('[data-slot="install-draft-row"]')).toHaveLength(1);
+      expect(step?.querySelector('[data-slot="install-create-bot"]')).toBeNull();
+      const confirm = [...(container.querySelectorAll("button") as unknown as HTMLButtonElement[])].find(
+        (button) => button.textContent === t("en", "apps.installFlow.confirm"),
+      );
+      expect(confirm).toBeDefined();
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+    });
+  });
+
+  test("Free members get read-only callout text with no upgrade link, with or without owned bots", async () => {
+    for (const owned of [false, true]) {
+      const html = renderView(freePayload({ canManage: false, owned }));
+      await withMarkup(html, (container) => {
+        const step = container.querySelector('[data-step="bots"]');
+        const callout = step?.querySelector('[data-slot="install-free-callout"]');
+        expect(callout).not.toBeNull();
+        expect(callout?.querySelector("a, button")).toBeNull();
+        expect(callout?.textContent).toContain(t("en", "bots.sharedFree.body"));
+        expect(callout?.textContent).toContain(t("en", "bots.sharedFree.memberHint"));
+      });
+    }
+  });
+
+  test("Pro install flow renders no Free callout for manager or member", async () => {
+    for (const canManage of [true, false]) {
+      for (const owned of [false, true]) {
+        const html = renderView(freePayload({ canManage, owned, allowed: true }));
+        await withMarkup(html, (container) => {
+          expect(container.querySelector('[data-step="bots"]')).not.toBeNull();
+          expect(container.querySelector('[data-slot="install-free-callout"]')).toBeNull();
+        });
+      }
+    }
+  });
+
+  test("the Free callout renders its zh_CN copy", async () => {
+    const managerHtml = renderView(freePayload({ canManage: true, owned: false }), "zh_CN");
+    await withMarkup(managerHtml, (container) => {
+      const callout = container.querySelector('[data-step="bots"] [data-slot="install-free-callout"]');
+      expect(callout?.textContent).toContain(t("zh_CN", "bots.sharedFree.title"));
+      expect(callout?.textContent).toContain(t("zh_CN", "bots.sharedFree.body"));
+      expect(callout?.textContent).toContain(t("zh_CN", "bots.sharedFree.upgradeAction"));
+      expect(callout?.textContent).not.toContain(t("en", "bots.sharedFree.title"));
+    });
+    const memberHtml = renderView(freePayload({ canManage: false, owned: true }), "zh_CN");
+    expect(memberHtml).toContain(t("zh_CN", "bots.sharedFree.memberHint"));
+    expect(memberHtml).not.toContain(t("en", "bots.sharedFree.body"));
+  });
 });
 
 // -------------------------------------------------------------- the draft

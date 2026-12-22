@@ -107,6 +107,33 @@ describe("workspace switcher — URL-only switch", () => {
     expect(rec.pushed).toEqual(["/dashboard/ws_7d41/apps/thing?tab=insights#runs"]);
   });
 
+  test("clears billing and provider return params while preserving tab, hash and preference POST", () => {
+    const rec = withBrowser(
+      "/dashboard/acme/settings",
+      "?tab=billing&billing=checkout_complete&code=provider_code&session_id=sess_1&sig=foreign_sig",
+      () => {
+        expect(switchWorkspace("ws_7d41")).toBe(true);
+      },
+      "#plan-hero",
+    );
+    expect(rec.pushed).toEqual(["/dashboard/ws_7d41/settings?tab=billing#plan-hero"]);
+    expect(rec.requests).toHaveLength(1);
+    expect(rec.requests[0]?.url).toBe("/dashboard/ws_7d41/api/workspace-preference");
+    expect(rec.requests[0]?.init?.method).toBe("POST");
+  });
+
+  test("omits the question mark when only billing return keys were in the query", () => {
+    const rec = withBrowser(
+      "/dashboard/acme/settings",
+      "?billing=portal_return&code=provider_code",
+      () => {
+        expect(switchWorkspace("ws_7d41")).toBe(true);
+      },
+      "#plan-hero",
+    );
+    expect(rec.pushed).toEqual(["/dashboard/ws_7d41/settings#plan-hero"]);
+  });
+
   test("persists workspace preference via best-effort POST without reload or document.cookie write", () => {
     const rec = withBrowser("/dashboard/acme/members", "", () => {
       switchWorkspace("ws_7d41");

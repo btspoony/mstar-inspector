@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { LEDGER_HISTORY_SQL } from "../../src/dashboard/billing-routes";
+import {
+  BILLING_LOTS_PAGE_CURSOR_SQL,
+  BILLING_LOTS_PAGE_SQL,
+  LEDGER_HISTORY_SQL,
+} from "../../src/dashboard/billing-routes";
 import { applyDueBillingEvents } from "../../src/store/billing-events";
 import {
   creditDebitStatements,
@@ -185,6 +189,37 @@ describe("0146 billing scan indexes", () => {
     const recentPlan = explain(db, LEDGER_HISTORY_SQL, [WORKSPACE, 50]);
     expect(recentPlan).toContain("billing_credit_entries_workspace_recent");
     expect(recentPlan).not.toContain("TEMP B-TREE");
+  });
+});
+
+describe("0174 billing credit lots workspace sequence index", () => {
+  test("adds the non-unique (workspace_id, sequence DESC) index", () => {
+    const db = createMigratedTestD1();
+    const row = indexRow(db, "billing_credit_lots_workspace_sequence");
+    expect(row?.tbl_name).toBe("billing_credit_lots");
+    expect(row?.sql).toContain("(workspace_id, sequence DESC)");
+    const listed = db.raw
+      .query("PRAGMA index_list(billing_credit_lots)")
+      .all() as Array<{ name: string; unique: number }>;
+    expect(listed.find((index) => index.name === "billing_credit_lots_workspace_sequence")?.unique).toBe(0);
+    expect(indexColumns(db, "billing_credit_lots_workspace_sequence")).toEqual([
+      "workspace_id",
+      "sequence",
+    ]);
+  });
+
+  test("serves the first and cursor keyset lot pages without a temp B-tree", () => {
+    const db = createMigratedTestD1();
+    seedLots(db);
+    db.raw.run("ANALYZE");
+
+    const first = explain(db, BILLING_LOTS_PAGE_SQL, [WORKSPACE, 26]);
+    expect(first).toContain("billing_credit_lots_workspace_sequence");
+    expect(first).not.toContain("TEMP B-TREE");
+
+    const next = explain(db, BILLING_LOTS_PAGE_CURSOR_SQL, [WORKSPACE, 300, 26]);
+    expect(next).toContain("billing_credit_lots_workspace_sequence");
+    expect(next).not.toContain("TEMP B-TREE");
   });
 });
 

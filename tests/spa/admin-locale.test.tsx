@@ -73,6 +73,128 @@ describe("admin App locale plumbing", () => {
     await cleanup();
   });
 
+  test("standalone credit grant row and dialog labels exist atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.grantAction")).toBe("Grant Credits");
+    expect(t("zh_CN", "admin.workspaces.grantAction")).toBe("额度赠予");
+    expect(t("en", "admin.workspaces.grantAria", { name: "Acme" })).toBe("Grant Credits to Acme");
+    expect(t("zh_CN", "admin.workspaces.grantAria", { name: "Acme" })).toBe("为 Acme 赠予额度");
+    expect(t("en", "admin.workspaces.grantDialogDescription")).not.toBe("admin.workspaces.grantDialogDescription");
+    expect(t("zh_CN", "admin.workspaces.grantDialogDescription")).not.toBe("admin.workspaces.grantDialogDescription");
+  });
+
+  test("grant success and retained-key retry copy interpolates atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.billingGrantSaved", { amount: "+50.00 Credits", name: "Acme" })).toBe(
+      "Granted +50.00 Credits to Acme.",
+    );
+    expect(t("zh_CN", "admin.workspaces.billingGrantSaved", { amount: "+50.00 Credits", name: "Acme" })).toContain(
+      "Acme",
+    );
+    expect(t("zh_CN", "admin.workspaces.billingGrantSaved", { amount: "+50.00 Credits", name: "Acme" })).toContain(
+      "+50.00 Credits",
+    );
+    expect(t("en", "admin.workspaces.billingGrantRetrySubmit")).toBe("Retry Grant Credits");
+    expect(t("zh_CN", "admin.workspaces.billingGrantRetrySubmit")).toBe("重试提交赠予");
+    expect(t("en", "admin.workspaces.billingGrantRetryHint", { key: "intent-123" })).toContain("intent-123");
+    expect(t("en", "admin.workspaces.billingGrantRetryHint", { key: "intent-123" })).toContain("Input retained");
+    expect(t("zh_CN", "admin.workspaces.billingGrantRetryHint", { key: "intent-123" })).toBe(
+      "已保留输入与幂等键 intent-123，可直接重试。",
+    );
+    expect(t("en", "admin.workspaces.copyWorkspaceId", { id: "ws_1" })).toBe("Copy ID ws_1");
+    expect(t("zh_CN", "admin.workspaces.copyWorkspaceId", { id: "ws_1" })).toBe("复制 ID ws_1");
+  });
+
+  test("billing Sheet labels exist atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.billingLotsHeading")).toBe("Credit lots");
+    expect(t("zh_CN", "admin.workspaces.billingLotsHeading")).toBe("额度批次");
+    expect(t("en", "admin.workspaces.billingPaymentGraceLabel")).toBe("Payment / grace");
+    expect(t("zh_CN", "admin.workspaces.billingPaymentGraceLabel")).toBe("付款状态 / 宽限");
+    for (const key of [
+      "admin.workspaces.billingSummaryRegion",
+      "admin.workspaces.billingProjectionLabel",
+      "admin.workspaces.billingTabsLabel",
+      "admin.workspaces.billingSourceColumn",
+      "admin.workspaces.billingStatusColumn",
+      "admin.workspaces.billingRemainingGrantedColumn",
+      "admin.workspaces.billingExpiresAtColumn",
+      "admin.workspaces.billingCreatedAtColumn",
+      "admin.workspaces.billingLotIdColumn",
+      "admin.workspaces.billingKindColumn",
+      "admin.workspaces.billingAmountColumn",
+      "admin.workspaces.billingLotColumn",
+      "admin.workspaces.billingEntryIdColumn",
+      "admin.workspaces.billingLotPagerLabel",
+      "admin.workspaces.billingLedgerPagerLabel",
+      "admin.workspaces.billingCopyId",
+      "admin.workspaces.billingCopyLotId",
+      "admin.workspaces.billingCopyEntryId",
+      "admin.workspaces.billingLotStatusActive",
+      "admin.workspaces.billingLotStatusDepleted",
+      "admin.workspaces.billingLotStatusExpired",
+      "admin.workspaces.billingLotSourceSubscription",
+      "admin.workspaces.billingLotSourceComp",
+      "admin.workspaces.billingLotSourceFree",
+      "admin.workspaces.billingLotSourceTopUp",
+      "admin.workspaces.billingKindGrant",
+      "admin.workspaces.billingKindConsume",
+      "admin.workspaces.billingKindExpire",
+      "admin.workspaces.billingKindRevoke",
+      "admin.workspaces.billingKindAdjust",
+    ] as const) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key).length).toBeGreaterThan(0);
+      expect(t("en", key)).not.toBe(key);
+      expect(t("zh_CN", key)).not.toBe(key);
+    }
+    for (const [key, en, zh] of [
+      ["admin.workspaces.billingLotSourceTopUp", "Top-up", "充值"],
+      ["admin.workspaces.billingKindGrant", "Granted", "发放"],
+      ["admin.workspaces.billingKindConsume", "Consumed", "消耗"],
+      ["admin.workspaces.billingKindExpire", "Expired", "过期"],
+      ["admin.workspaces.billingKindRevoke", "Revoked", "扣回"],
+      ["admin.workspaces.billingKindAdjust", "Adjusted", "调整"],
+    ] as const) {
+      expect(t("en", key)).toBe(en);
+      expect(t("zh_CN", key)).toBe(zh);
+    }
+  });
+
+  test("billing inbox and deferred labels exist atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.billingInboxHeading")).toBe("Billing event inbox");
+    expect(t("zh_CN", "admin.workspaces.billingInboxHeading")).toBe("计费事件收件箱");
+    expect(t("en", "admin.workspaces.billingOutcomeAll")).toBe("All");
+    expect(t("zh_CN", "admin.workspaces.billingOutcomeAll")).toBe("全部");
+    expect(t("en", "admin.workspaces.billingDeferredHeading")).toBe("Deferred events");
+    expect(t("zh_CN", "admin.workspaces.billingDeferredHeading")).toBe("延迟事件");
+    for (const key of [
+      "admin.workspaces.billingOutcomeFilterLabel",
+      "admin.workspaces.billingInboxSearchLabel",
+      "admin.workspaces.billingInboxSearchPlaceholder",
+      "admin.workspaces.billingEventTypeColumn",
+      "admin.workspaces.billingOutcomeColumn",
+      "admin.workspaces.billingSourceSequenceColumn",
+      "admin.workspaces.billingEventIdColumn",
+      "admin.workspaces.billingReceivedAtColumn",
+      "admin.workspaces.billingInboxPagerLabel",
+      "admin.workspaces.billingCopyEventId",
+      "admin.workspaces.billingDeferredTruncated",
+    ] as const) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key).length).toBeGreaterThan(0);
+      expect(t("en", key)).not.toBe(key);
+      expect(t("zh_CN", key)).not.toBe(key);
+    }
+    const enTruncated = t("en", "admin.workspaces.billingDeferredTruncated", { shown: 50, total: 73 });
+    expect(enTruncated).toContain("first 50");
+    expect(enTruncated).toContain("73");
+    const zhTruncated = t("zh_CN", "admin.workspaces.billingDeferredTruncated", { shown: 50, total: 73 });
+    expect(zhTruncated).toContain("50");
+    expect(zhTruncated).toContain("73");
+    expect(t("en", "admin.workspaces.billingDeferredStatusApplied")).toBe("applied");
+    expect(t("zh_CN", "admin.workspaces.billingDeferredStatusApplied")).toBe("已应用");
+    expect(t("en", "admin.workspaces.billingDeferredStatusSuperseded")).toBe("superseded");
+    expect(t("zh_CN", "admin.workspaces.billingDeferredStatusSuperseded")).toBe("已取代");
+  });
+
   test("admin save labels use the shared verb-only copy in both locales", () => {
     for (const key of [
       "admin.runtime.reconcileSave",

@@ -13,28 +13,25 @@ import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { fetchJson, postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
-import { LongListPagination } from "../components/LongListPagination";
 import { ErrorState } from "../components/state/ErrorState";
 import { apiBase } from "../workspace-base";
 import {
   formatCreditMicros,
-  formatSignedCreditMicros,
   parseBillingCatalog,
   parseBillingHandoff,
-  parseBillingLedgerPage,
   parseBillingRead,
   parseReviewUsage,
   type BillingCatalogPlan,
   type BillingHandoffResponse,
-  type BillingLedgerPageRow,
-  type BillingLotRow,
   type BillingRead,
   type ReviewUsage,
 } from "./data";
 import { LoadingNotice, NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
 import {
+  billingActionLabels,
   deriveAllowanceSummary,
   deriveBillingActions,
+  deriveBillingReturnNotice,
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
@@ -43,21 +40,6 @@ import {
 } from "./workspace-plan-usage-model";
 
 type BillingAction = "portal" | "cancel" | "checkout";
-
-const BILLING_RETURN_NOTICES = new Map<string, { kind: "success" | "error"; key: DictionaryKey }>([
-  ["checkout_complete", { kind: "success", key: "workspace.billingReturnCheckoutComplete" }],
-  ["portal_return", { kind: "success", key: "workspace.billingReturnPortalReturn" }],
-  ["cancel_scheduled", { kind: "success", key: "workspace.billingReturnCancelScheduled" }],
-  ["error", { kind: "error", key: "workspace.billingReturnError" }],
-]);
-
-function billingReturnNotice(locale: Locale): OpNotice | null {
-  const billing = new URLSearchParams(window.location.search).get("billing");
-  if (billing === null) return null;
-  const entry = BILLING_RETURN_NOTICES.get(billing);
-  if (entry === undefined) return null;
-  return { kind: entry.kind, message: t(locale, entry.key) };
-}
 
 function rewriteReturnQuery(keep: readonly string[]): void {
   const { pathname, search, hash } = window.location;
@@ -73,11 +55,11 @@ function rewriteReturnQuery(keep: readonly string[]): void {
 }
 
 function stripBillingReturnQuery(): void {
-  rewriteReturnQuery([]);
+  rewriteReturnQuery(["tab"]);
 }
 
 function stripForeignReturnQuery(): void {
-  rewriteReturnQuery(["billing", "code"]);
+  rewriteReturnQuery(["billing", "code", "tab"]);
 }
 
 function submitBillingHandoff(handoff: BillingHandoffResponse): void {
@@ -125,45 +107,33 @@ const SHARED_STATUS_COPY: Record<
   },
 };
 
-const LOT_SOURCE_COPY: Record<BillingLotRow["source"], DictionaryKey> = {
-  free: "workspace.billingLotSourceFree",
-  subscription: "workspace.billingLotSourceSubscription",
-  comp: "workspace.billingLotSourceComp",
-  top_up: "workspace.billingLotSourceTopUp",
-};
-
-const LEDGER_KIND_COPY: Record<BillingLedgerPageRow["kind"], DictionaryKey> = {
-  grant: "workspace.billingLedgerKindGrant",
-  consume: "workspace.billingLedgerKindConsume",
-  expire: "workspace.billingLedgerKindExpire",
-  revoke: "workspace.billingLedgerKindRevoke",
-  adjust: "workspace.billingLedgerKindAdjust",
-};
-
 const day = (stamp: string | null): string | null => (stamp === null ? null : stamp.slice(0, 10));
 
 const creditNumber = (micros: number): string => formatCreditMicros(micros).replace(/ Credits$/, "");
 
-function formatAbsoluteUtc(stamp: string): string {
-  const normalized = stamp.includes("T") ? stamp : `${stamp.replace(" ", "T")}Z`;
-  const parsed = new Date(normalized);
-  if (Number.isNaN(parsed.getTime())) return stamp;
-  return `${parsed.toISOString().slice(0, 16).replace("T", " ")} UTC`;
-}
-
 export function WorkspacePlanUsage({
   locale,
   deploymentMode,
+  planId,
   canManage,
+  workspaceName,
 }: {
   locale: Locale;
   deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
   canManage: boolean;
+  workspaceName?: string;
 }) {
   const [usage, setUsage] = useState<ReviewUsage | null>(null);
   const [usageFailed, setUsageFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [initialNotice] = useState<OpNotice | null>(() => billingReturnNotice(locale));
+  const [initialNotice] = useState<OpNotice | null>(() =>
+    deriveBillingReturnNotice(
+      locale,
+      new URLSearchParams(window.location.search).get("billing"),
+      workspaceName,
+    ),
+  );
 
   useEffect(() => {
     if (deploymentMode === "self-hosted") {
@@ -206,13 +176,31 @@ export function WorkspacePlanUsage({
     );
   }
   if (usage === null) return <LoadingNotice locale={locale} />;
-  if (deploymentMode === "self-hosted") return <SelfHostedUsage locale={locale} usage={usage} />;
+  if (deploymentMode === "self-hosted" || planId == null) {
+    return <SelfHostedUsage locale={locale} usage={usage} />;
+  }
+  if (planId === "unlimited") {
+    const view = derivePlanUsageView({ deploymentMode, planId, usage, billing: null });
+    if (view.kind !== "unlimited") return <SelfHostedUsage locale={locale} usage={usage} />;
+    return (
+      <div data-slot="plan-usage" className="flex flex-col gap-(--spacing-4)">
+        <PlanHero
+          locale={locale}
+          planName={view.planName}
+          subtitle={t(locale, "workspace.planUsageNoLimit")}
+        />
+        <UsageBreakdownCard locale={locale} usage={usage} view={view} />
+      </div>
+    );
+  }
   return (
     <SaasPlanUsage
       locale={locale}
+      planId={planId}
       usage={usage}
       canManage={canManage}
       initialNotice={initialNotice}
+      workspaceName={workspaceName}
     />
   );
 }
@@ -242,14 +230,18 @@ function SelfHostedUsage({ locale, usage }: { locale: Locale; usage: ReviewUsage
 
 function SaasPlanUsage({
   locale,
+  planId,
   usage,
   canManage,
   initialNotice,
+  workspaceName,
 }: {
   locale: Locale;
+  planId: string;
   usage: ReviewUsage;
   canManage: boolean;
   initialNotice: OpNotice | null;
+  workspaceName?: string;
 }) {
   const [billing, setBilling] = useState<BillingRead | null>(null);
   const [readFailed, setReadFailed] = useState(false);
@@ -374,31 +366,19 @@ function SaasPlanUsage({
     );
   }
 
-  const view = derivePlanUsageView({ deploymentMode: "saas", usage, billing });
+  const view = derivePlanUsageView({ deploymentMode: "saas", planId, usage, billing });
   const subscription = billing.subscription;
   const periodStart = day(subscription.currentPeriodStart);
   const periodEnd = day(subscription.currentPeriodEnd);
   const graceUntil = day(subscription.graceUntil);
 
-  if (view.kind === "self-hosted") return null;
-  if (view.kind === "unlimited") {
-    return (
-      <div data-slot="plan-usage" className="flex flex-col gap-(--spacing-4)">
-        <PlanHero
-          locale={locale}
-          planName={view.planName}
-          status={subscription.status}
-          subtitle={t(locale, "workspace.planUsageNoLimit")}
-        />
-        <UsageBreakdownCard locale={locale} usage={usage} view={view} />
-      </div>
-    );
-  }
+  if (view.kind !== "free" && view.kind !== "metered") return null;
 
   const allowance = deriveAllowanceSummary(usage, billing);
   const metered = view.kind === "metered";
   const actions = deriveBillingActions({ view, subscription, catalog, canManage, checkoutOpen });
   const checkout = actions.checkout;
+  const labels = billingActionLabels(locale, workspaceName, checkout);
   const heroSubtitle =
     view.kind === "free"
       ? t(locale, "workspace.planUsageResetOn", { date: nextUtcMonthStart(usage.month) })
@@ -414,7 +394,11 @@ function SaasPlanUsage({
         status={subscription.status}
         subtitle={heroSubtitle}
         actions={
-          actions.portal ? (
+          !canManage ? (
+            <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+              {t(locale, "workspace.billingReadOnlyHint")}
+            </span>
+          ) : actions.portal ? (
             <div className="flex items-center gap-(--spacing-2)">
               <Button
                 type="button"
@@ -423,7 +407,7 @@ function SaasPlanUsage({
                 disabled={busy !== null}
                 onClick={() => void send("portal")}
               >
-                {t(locale, "workspace.billingManage")}
+                {labels.manage}
               </Button>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -442,7 +426,7 @@ function SaasPlanUsage({
                     disabled={busy !== null || !actions.cancel}
                     onSelect={() => void send("cancel")}
                   >
-                    {t(locale, "workspace.billingCancel")}
+                    {labels.cancel}
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -455,10 +439,7 @@ function SaasPlanUsage({
               disabled={busy !== null}
               onClick={() => void send("checkout", checkout.planId)}
             >
-              {t(locale, "workspace.billingSubscribeAction", {
-                plan: checkout.planName,
-                price: `$${(checkout.priceCents / 100).toFixed(2)}`,
-              })}
+              {labels.checkout}
             </Button>
           ) : undefined
         }
@@ -496,7 +477,9 @@ function SaasPlanUsage({
       ) : null}
       <AllowanceCard locale={locale} allowance={allowance} />
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />
-      <RecordsCard locale={locale} billing={billing} />
+      <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+        {t(locale, "workspace.planUsageCompactNote")}
+      </p>
     </div>
   );
 }
@@ -510,19 +493,21 @@ function PlanHero({
 }: {
   locale: Locale;
   planName: string;
-  status: BillingRead["subscription"]["status"];
+  status?: BillingRead["subscription"]["status"];
   subtitle: string;
   actions?: ReactNode;
 }) {
-  const face = STATUS_FACE[status];
+  const face = status === undefined ? null : STATUS_FACE[status];
   return (
     <GroupCard data-slot="plan-usage-hero">
       <GroupCardHeader
         title={planName}
         badge={
-          <StatusBadge tone={face.tone} strength="soft">
-            {t(locale, face.copy)}
-          </StatusBadge>
+          face !== null ? (
+            <StatusBadge tone={face.tone} strength="soft">
+              {t(locale, face.copy)}
+            </StatusBadge>
+          ) : undefined
         }
         summary={subtitle}
         actions={actions}
@@ -611,7 +596,11 @@ function UsageBreakdownCard({
     <GroupCard data-slot="plan-usage-breakdown">
       <GroupCardHeader
         title={t(locale, "workspace.planUsageBreakdownHeading")}
-        actions={model.showTooltip ? <AccountingTooltip locale={locale} /> : undefined}
+        actions={
+          model.showTooltip ? (
+            <AccountingTooltip locale={locale} free={view.kind === "free"} />
+          ) : undefined
+        }
       />
       <GroupCardBody>
         <div className="flex flex-col gap-(--spacing-3)">
@@ -663,7 +652,7 @@ function UsageBreakdownCard({
   );
 }
 
-function AccountingTooltip({ locale }: { locale: Locale }) {
+function AccountingTooltip({ locale, free }: { locale: Locale; free?: boolean }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -715,187 +704,9 @@ function AccountingTooltip({ locale }: { locale: Locale }) {
           role="tooltip"
           className="absolute top-full right-0 z-10 mt-(--spacing-2) w-[min(20rem,75vw)] rounded-(--radius-control) border border-(--border-default) bg-(--surface-overlay) p-(--spacing-3) text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-primary) shadow-(--shadow-pop)"
         >
-          {t(locale, "workspace.planUsageAccountingTooltip")}
+          {t(locale, free ? "workspace.planUsageAccountingTooltipFree" : "workspace.planUsageAccountingTooltip")}
         </div>
       ) : null}
     </div>
-  );
-}
-
-function RecordsCard({ locale, billing }: { locale: Locale; billing: BillingRead }) {
-  const pending = billing.pendingFreeGrant;
-  return (
-    <GroupCard data-slot="plan-usage-records">
-      <GroupCardHeader title={t(locale, "workspace.planUsageRecordsHeading")} />
-      <GroupCardBody>
-        <div className="flex flex-col gap-(--spacing-4)">
-          <div className="flex flex-col gap-(--spacing-2)">
-            <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
-              {t(locale, "workspace.billingLotsHeading")}
-            </p>
-            {billing.lots.length === 0 && pending === null ? (
-              <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)">
-                {t(locale, "workspace.billingLotsEmpty")}
-              </p>
-            ) : (
-              <ul className="m-0 flex list-none flex-col p-0">
-                {pending !== null ? (
-                  <li
-                    data-slot="pending-free-grant"
-                    className="flex flex-col gap-(--spacing-1) border-b border-(--border-subtle) py-(--spacing-3) last:border-b-0"
-                  >
-                    <div className="flex flex-wrap items-baseline gap-(--spacing-3)">
-                      <span className="text-sm text-(--text-primary)">
-                        {t(locale, "workspace.billingPendingFreeGrant")}
-                      </span>
-                      <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
-                        {formatCreditMicros(pending.amountMicros)}
-                      </span>
-                      <span className="ml-auto text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
-                        {`${t(locale, "workspace.billingLotExpires")} ${day(pending.expiresAt) ?? pending.expiresAt}`}
-                      </span>
-                    </div>
-                    <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
-                      {t(locale, "workspace.billingPendingFreeGrantHint")}
-                    </p>
-                  </li>
-                ) : null}
-                {billing.lots.map((lot) => (
-                  <li
-                    key={lot.id}
-                    className="flex flex-wrap items-baseline gap-(--spacing-3) border-b border-(--border-subtle) py-(--spacing-3) last:border-b-0"
-                  >
-                    <span className="text-sm text-(--text-primary)">
-                      {t(locale, LOT_SOURCE_COPY[lot.source])}
-                    </span>
-                    <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
-                      {t(locale, "workspace.billingLotAmounts", {
-                        remaining: creditNumber(lot.remainingMicros),
-                        granted: creditNumber(lot.grantedMicros),
-                      })}
-                    </span>
-                    <span className="ml-auto text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)">
-                      {`${t(locale, "workspace.billingLotExpires")} ${day(lot.expiresAt) ?? t(locale, "workspace.billingLotNever")}`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-          <div className="flex flex-col gap-(--spacing-2)">
-            <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
-              {t(locale, "workspace.billingLedgerHeading")}
-            </p>
-            <LedgerList locale={locale} />
-          </div>
-        </div>
-      </GroupCardBody>
-    </GroupCard>
-  );
-}
-
-function LedgerList({ locale }: { locale: Locale }) {
-  const [items, setItems] = useState<BillingLedgerPageRow[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const retryRef = useRef<{ cursor: string | null; append: boolean } | null>(null);
-  const generation = useRef(0);
-
-  async function fetchPage(cursor: string | null, append: boolean): Promise<void> {
-    const mine = ++generation.current;
-    retryRef.current = { cursor, append };
-    setError(null);
-    if (append) setLoadingMore(true);
-    else setLoading(true);
-    try {
-      const query = cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
-      const data = await fetchJson(`${apiBase()}/api/billing/ledger${query}`);
-      const parsed = parseBillingLedgerPage(data);
-      if (parsed === null) throw new Error("invalid ledger page");
-      if (mine !== generation.current) return;
-      setItems((previous) => (append ? [...previous, ...parsed.items] : parsed.items));
-      setNextCursor(parsed.nextCursor);
-    } catch {
-      if (mine !== generation.current) return;
-      setError(t(locale, "common.loadFailed"));
-    } finally {
-      if (mine === generation.current) {
-        setLoading(false);
-        setLoadingMore(false);
-      }
-    }
-  }
-
-  useEffect(() => {
-    void fetchPage(null, false);
-    return () => {
-      generation.current += 1;
-    };
-  }, []);
-
-  return (
-    <LongListPagination<BillingLedgerPageRow>
-      mode="load-more"
-      items={items}
-      getItemKey={(row) => row.id}
-      renderItem={(row) => {
-        const typeLabel = t(locale, LEDGER_KIND_COPY[row.kind]);
-        const lotLabel =
-          row.lotSource === null ? null : t(locale, LOT_SOURCE_COPY[row.lotSource]);
-        const signedLabel = formatSignedCreditMicros(row.amountMicros);
-        const signedAmount = signedLabel.slice(0, -" Credits".length);
-        return (
-          <div
-            data-slot="ledger-row"
-            className="flex flex-wrap items-baseline gap-(--spacing-3) border-b border-(--border-subtle) py-(--spacing-3) last:border-b-0"
-          >
-            <span
-              className="min-w-0 flex-1 truncate text-sm text-(--text-primary)"
-              title={typeLabel}
-            >
-              {typeLabel}
-            </span>
-            <time
-              dateTime={row.createdAt}
-              className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)"
-            >
-              {formatAbsoluteUtc(row.createdAt)}
-            </time>
-            <span className="w-28 text-right text-sm font-medium tabular-nums text-(--text-primary)">
-              <span aria-hidden="true">{signedAmount}</span>
-              <span className="sr-only">{signedLabel}</span>
-            </span>
-            {lotLabel !== null ? (
-              <span
-                className="basis-full truncate text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)"
-                title={lotLabel}
-              >
-                {lotLabel}
-              </span>
-            ) : null}
-          </div>
-        );
-      }}
-      loading={loading}
-      loadingMore={loadingMore}
-      hasMore={nextCursor !== null}
-      onLoadMore={() => {
-        if (loading || loadingMore || nextCursor === null) return;
-        void fetchPage(nextCursor, true);
-      }}
-      error={error}
-      onRetry={() => {
-        const retry = retryRef.current;
-        if (retry !== null) void fetchPage(retry.cursor, retry.append);
-      }}
-      emptyState={
-        <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)">
-          {t(locale, "workspace.billingLedgerEmpty")}
-        </p>
-      }
-      ariaLabel={t(locale, "common.longList.navLabel")}
-    />
   );
 }

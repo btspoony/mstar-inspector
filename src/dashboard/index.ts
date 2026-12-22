@@ -7,6 +7,7 @@ import {
   billingCatalogRoute,
   billingCheckoutRoute,
   billingLedgerReadRoute,
+  billingLotsReadRoute,
   billingPortalRoute,
   billingReadRoute,
 } from "./billing-routes";
@@ -2592,6 +2593,7 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
     return c.json({
       app,
       can_manage: manages,
+      shared_bot_allowed: plan.sharedBotAllowed,
       connect_available: connectAvailable,
       legacy_bind_available: legacyBindAvailable,
       selected_bot_ids: appFacts.botIds,
@@ -9071,6 +9073,7 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/failures", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "failures"), access: "write" },
   { method: "get", path: "/api/members", handler: memberListRoute, access: "read" },
   { method: "get", path: "/api/billing", handler: billingReadRoute, access: "read" },
+  { method: "get", path: "/api/billing/lots", handler: billingLotsReadRoute, access: "read" },
   { method: "get", path: "/api/billing/ledger", handler: billingLedgerReadRoute, access: "read" },
   { method: "get", path: "/api/billing/catalog", handler: billingCatalogRoute, access: "read" },
   {

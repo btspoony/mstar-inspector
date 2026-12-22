@@ -1,4 +1,4 @@
-// shortcut: Locally revised shadcn/ui copy-in (v0.3 restyle; removal tracked in tests/spa/tokens.test.ts.
+// Locally revised shadcn/ui copy-in (v0.3 restyle;
 // padding raise — TableHead/TableCell horizontal padding steps up to px-3
 // (cell vertical stays py-2) so bordered tables breathe; 018 copy-in
 // supersede — do not regen over).

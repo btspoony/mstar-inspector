@@ -128,13 +128,41 @@ switch. Invalid or unset values throw — do not add a default.
 | Surface | `saas` | `self-hosted` |
 |---------|--------|---------------|
 | Members seat chip | accepted-member count; `memberCount / memberLimit` when `/api/members` reports a positive integer limit | accepted-member count only, no ratio and no plan badge |
-| Top-bar plan pill (`WorkspaceSwitcher`) | shown | suppressed |
-| Plan & Usage tab | adaptive commercial view (`Free`, `Pro`/metered, or `Unlimited`) from the live plan, `/api/settings/review-usage`, `/api/billing` and `/api/billing/ledger`; Unlimited renders no Credits amount, allowance, period, records, ledger or subscription control | tab `审查用量` / `Review usage` shows the own-bot published-review count only; no plan hero/pill, billing, Credits, ledger, subscription or shared-bot row, and no `/api/billing` or `/api/billing/ledger` request |
+| Top-bar plan pills (`WorkspaceSwitcher`) | the trigger chip names the current workspace's plan, and each option in its menu carries a pill with that workspace's own plan (`workspace-plan-pill`, from its `boot.memberships` row; no pill when no row matches) | suppressed — no trigger chip and no option pill |
+| Plan & Usage tab (`plan-usage`) | adaptive commercial view (`Free`, metered, or `Unlimited`) decided by the live membership `planId` and `/api/settings/review-usage`; a Free or metered plan always adds `/api/billing`, and `/api/billing/catalog` only when that read reports `billingConfigured` true. Renders the plan hero/status, allowance, shared/own breakdown and the subscription controls, and no lots and no ledger; Unlimited renders no Credits amount, allowance, period or subscription control | titled `审查用量` / `Review usage`; shows the own-bot published-review count only; no plan hero/pill, billing, Credits, ledger, subscription or shared-bot row |
+| Billing tab (`billing`) | present for `free` and every metered plan; hidden for `unlimited` and for a missing membership. Lazy — mounted on first selection only, then `GET /api/billing`, `GET /api/billing/lots` and `GET /api/billing/ledger` ([billing and Credits](billing-and-credits.md)) | absent; zero `/api/billing*` requests |
+| Configuration tab (`configuration`) | present | present |
 | Seat cap | plan-driven | unlimited (all workspaces `unlimited`) |
 | Invite refusal for seat cap | possible | unreachable |
 | "New workspace" menu item | disabled at the free-slot cap, or when the `workspace_creation_open` flag is off ([operator admin](operator-admin-surface.md), server flags); the reason under the label names which | always allowed |
 | Operator Admin (menu + routes) | present for a listed operator | absent; routes not registered |
 | `GET /api/members` `plan` field | present | still present in the payload (single data model), never rendered on Members; the top-bar `WorkspaceSwitcher` owns the plan pill |
+
+Workspace settings tabs. `WorkspaceSettingsPage` (`src/spa/pages/WorkspaceSettingsPage.tsx`)
+owns one tab set, `WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration"`.
+The allowed set follows the live membership, never the plan display name or a
+usage payload: `billing` is allowed exactly when the deployment is not
+`self-hosted`, the addressed membership resolves and its `planId` is not
+`unlimited`; otherwise the set is `plan-usage` and `configuration`. The active
+tab lives in the URL: `parseWorkspaceSettingsTab` reads `?tab=` on mount and on
+every `popstate`, accepts only a value inside the allowed set and falls back to
+`plan-usage` otherwise. Selecting a tab rewrites `?tab=` with
+`history.replaceState`, keeping the pathname, the hash and every other query
+key. The page applies the same rewrite to an invalid or unavailable value — on
+mount, on every `popstate` and after a plan or workspace change makes the
+current tab unavailable — so `?tab=` is rewritten to the fallback that was
+selected, while an address with no `tab` key keeps it missing; a valid deep
+link, a back/forward return and a shared address still open the same tab. Tabs
+are lazy through `useActivatedTabs`: a tab mounts the first time it
+is selected and stays mounted afterwards, so opening the page runs none of the
+unvisited tabs' reads. Which `/api/billing*` requests leave therefore follows
+the mounted tabs: on SaaS, a Free or metered Plan & Usage mount always reads
+`GET /api/billing`, so opening Settings on that default tab issues it, and
+reads `GET /api/billing/catalog` only when that read reports
+`billingConfigured` true (the mode table above); only the Billing tab's
+`GET /api/billing/lots` and `GET /api/billing/ledger` wait for the first
+Billing selection; a `?tab=configuration` deep link mounts Configuration alone
+and sends no `/api/billing*` request at all; self-hosted sends none.
 
 Rationale for keeping the payload field: the same endpoint and the same
 `WorkspaceSummary` shape serve both modes; branching the wire shape would double
@@ -237,7 +265,11 @@ mounts, with no second plan check:
   the plan with the request mode and, when the capability is absent, drop every
   row whose `workspace_id` is not the calling workspace. The list response
   carries `shared_bot_allowed` (the resolved boolean), which the SPA parser
-  requires as a boolean. A workspace's own bots stay listed either way.
+  requires as a boolean. The setup response carries the same
+  `shared_bot_allowed` key, taken from the plan that route has already
+  resolved (`plan.sharedBotAllowed`) with no extra plan read, and
+  `parseAppInstallationSetup` requires it as a boolean too. A workspace's own
+  bots stay listed either way.
 - **Bot detail.** `appBotRoute` (`GET /api/review-bots/:botId/bot`) answers the
   same `404 { error: "unknown app" }` as an absent bot for a non-owned
   `scope = 'shared'` bot when the capability is absent; an owned bot is never
@@ -249,10 +281,22 @@ mounts, with no second plan check:
   a concurrent write cannot bypass the plan. An already-mounted shared bot
   (mounted before a downgrade) stays admitted in both, so the chain can still be
   read, kept or reduced to remove it; owned bots keep their existing rules.
-- **SPA.** `BotsPage` hides the shared section and the shared metric when
-  `shared_bot_allowed === false` and shows them only when `true`; with `false`
-  the owned section and metrics remain. The App detail add-bot dialog reads the
-  filtered list endpoint, so a Free workspace sees only its own bots.
+- **SPA.** No Free surface lists a non-owned shared bot: `BotsPage`, the App
+  detail add-bot dialog and the installation flow read the filtered endpoints
+  above, so with `shared_bot_allowed === false` the shared group holds zero
+  non-owned rows and the owned section stays. The boundary is explained, not
+  hidden. `BotsPage` always renders the shared section header (count `0` on
+  Free) and renders one full-width notice row (`shared-free-notice`) in it;
+  the installation flow's Bots step renders a `role="note"` callout
+  (`install-free-callout`) above the step body; the App detail add-bot dialog
+  renders a footer note (`add-bot-free-note`). Each states that Free excludes
+  platform-provided shared bots while own BYOK bots stay usable and the
+  installation can finish without upgrading. A workspace manager gets an
+  in-place `Upgrade to Pro` link to the addressed workspace's
+  `settings?tab=plan-usage`; a member gets the hint that an owner or admin
+  upgrades the plan. None of the three blocks Bot selection, creation or
+  install confirmation. The record and its amendment live in
+  `.agents/adr/implemented/feature/2026-12-17-shared-bot-visibility-and-credits-format.md`.
 - **Platform Apps stay independent.** `github_apps.scope = 'shared'` platform
   Apps are not review bots and are never filtered or hidden by this gate: a Free
   workspace still sees and installs them through `appListResponse` /
@@ -272,9 +316,11 @@ exactly as both move `checkEntitlement`'s `shared-bot` branch; `self-hosted` ren
 shared-bot row at all, because the console that designates one is not
 registered in that mode — the absence is a property of the deployment, not a
 fourth state of the workspace. The view's commercial face is derived first
-from `boot.deploymentMode` and then from the live plan id in
-`GET /api/settings/review-usage` (`unlimited`, `free`, else metered); the same
-response adds `plan: { id, name }` and `usageBreakdown: { sharedCreditsMicros,
+from `boot.deploymentMode` and then from the live membership `planId` — a
+missing `planId` renders the non-commercial review-usage face, `unlimited` its
+own face, `isFreeTierPlan` the Free face and anything else the metered face —
+never from the plan display name or the usage payload. `GET /api/settings/review-usage`
+still adds `plan: { id, name }` and `usageBreakdown: { sharedCreditsMicros,
 ownCreditsMicros }`, the sum of actual `billing_credit_entries.consume` debits in
 the UTC review window attributed by target bot scope (non-negative safe-integer
 micro-Credits, never count × illustrative rate). Legacy `quota`, counts and
@@ -614,8 +660,11 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   `assertSharedBotAllowed` are its internals and have no caller outside that
   module. A second decision spelling in a route, a store or the SPA is a defect.
   `resolveWorkspacePlan` keeps its display and audit readers (switcher plan
-  pill, Plan & Usage view, review-usage plan, operator audit detail) — the
-  invariant is one decision site, not one caller.
+  pills, Plan & Usage tab, review-usage plan, operator audit detail) — the
+  invariant is one decision site, not one caller. The SPA renders copy from
+  that answer and decides nothing from it: the settings tab set, the
+  `derivePlanUsageView` face and every Free shared-bot note read the same
+  `planId` / `shared_bot_allowed` the server resolved.
 
 ## Where it lives
 
@@ -626,8 +675,11 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 - `src/dashboard/invite-store.ts`: `createInvite`, `acceptInvite`, seat/free-slot SQL guards.
 - `src/dashboard/workspace-store.ts`: `createWorkspace` and subscription writes.
 - `src/dashboard/index.ts`: members/invite routes, the target creation refusal (`targetCreateRoute`) and plan rendering.
-- `src/spa/pages/WorkspacePlanUsage.tsx` and `src/spa/pages/workspace-plan-usage-model.ts`: the adaptive Plan & Usage view and its pure commercial-state discriminator.
+- `src/spa/pages/WorkspacePlanUsage.tsx` and `src/spa/pages/workspace-plan-usage-model.ts`: the adaptive Plan & Usage tab (plan hero, allowance, usage breakdown, subscription controls and the workspace-targeted `billingActionLabels` / `deriveBillingReturnNotice`) and its pure commercial-state discriminator `derivePlanUsageView`.
+- `src/spa/pages/WorkspaceSettingsPage.tsx`: the URL-synced tab matrix (`WorkspaceSettingsTab`, `parseWorkspaceSettingsTab`).
 - `src/spa/components/SettingsRow.tsx` and `src/spa/pages/WorkspaceSettingsPage.tsx`: the shared inline-edit configuration row, the read-only default-policy row, and the separate danger section.
+- `src/spa/components/WorkspaceSwitcher.tsx`: the top-bar plan chip and the per-workspace option pills; `switchWorkspace` drops the billing return keys on a switch and keeps `tab`.
+- `src/spa/pages/BotsPage.tsx`, `src/spa/pages/AppInstallationFlow.tsx` and `src/spa/pages/AppDetailPage.tsx`: the Free shared-bot explanatory notes (`bots.sharedFree.*`) over the filtered lists.
 - `src/worker/env.ts`: `deploymentModeOf`.
 - `src/store/usage-store.ts`: `chargeUsage` (the one batch: the month's binding plus the priced row), `sumMonthlyRp` (a month's RP, whole or per bot), `readMonthlyRp` and `readMonthlyRpByWorkspace` (the month aggregate and its shared/own split).
 - `src/store/review-credits.ts`: `authorizeReviewExecution` (the pre-start commercial reservation) and `releaseCreditAuthorization`.
@@ -645,4 +697,4 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 
 ## Change obligations
 
-Update this page with any catalogue, resolution, guard, wire or mode-rendering change. Shared-bot visibility surfaces read the capability only through `resolveWorkspacePlan(...).sharedBotAllowed` and keep `github_apps.scope = 'shared'` platform Apps outside the gate. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together. Any change to the metering-versus-Credit boundary — which failures block, which are logged, which tiers are non-commercial, or the shared-bot Credit admission rule (its price source, the spendable definition or its refusal stage) — updates this page and [billing and Credits](billing-and-credits.md) together.
+Update this page with any catalogue, resolution, guard, wire or mode-rendering change — including the workspace settings tab set, its `?tab=` handling, the per-workspace plan pills and the Free shared-bot explanatory notes. Shared-bot visibility surfaces read the capability only through `resolveWorkspacePlan(...).sharedBotAllowed` and keep `github_apps.scope = 'shared'` platform Apps outside the gate. Numeric guard SQL must retain its semantics; every nullable-limit consumer and its tests must change together. Any change to the metering-versus-Credit boundary — which failures block, which are logged, which tiers are non-commercial, or the shared-bot Credit admission rule (its price source, the spendable definition or its refusal stage) — updates this page and [billing and Credits](billing-and-credits.md) together.

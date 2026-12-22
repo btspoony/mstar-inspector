@@ -214,6 +214,7 @@ describe("route registration", () => {
     const access = (method: string, path: string) =>
       APP_ROUTES.find((row) => row.method === method && row.path === path)?.access;
     expect(access("get", "/api/billing")).toBe("read");
+    expect(access("get", "/api/billing/lots")).toBe("read");
     expect(access("get", "/api/billing/catalog")).toBe("read");
     expect(access("post", "/api/billing/subscription/checkout")).toBe("write");
     expect(access("post", "/api/billing/subscription/portal")).toBe("write");
