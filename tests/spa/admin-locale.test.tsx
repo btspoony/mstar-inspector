@@ -125,6 +125,39 @@ describe("admin App locale plumbing", () => {
     }
   });
 
+  test("billing inbox and deferred labels exist atomically in EN and ZH", () => {
+    expect(t("en", "admin.workspaces.billingInboxHeading")).toBe("Billing event inbox");
+    expect(t("zh_CN", "admin.workspaces.billingInboxHeading")).toBe("计费事件收件箱");
+    expect(t("en", "admin.workspaces.billingOutcomeAll")).toBe("All");
+    expect(t("zh_CN", "admin.workspaces.billingOutcomeAll")).toBe("全部");
+    expect(t("en", "admin.workspaces.billingDeferredHeading")).toBe("Deferred events");
+    expect(t("zh_CN", "admin.workspaces.billingDeferredHeading")).toBe("延迟事件");
+    for (const key of [
+      "admin.workspaces.billingOutcomeFilterLabel",
+      "admin.workspaces.billingInboxSearchLabel",
+      "admin.workspaces.billingInboxSearchPlaceholder",
+      "admin.workspaces.billingEventTypeColumn",
+      "admin.workspaces.billingOutcomeColumn",
+      "admin.workspaces.billingSourceSequenceColumn",
+      "admin.workspaces.billingEventIdColumn",
+      "admin.workspaces.billingReceivedAtColumn",
+      "admin.workspaces.billingInboxPagerLabel",
+      "admin.workspaces.billingCopyEventId",
+      "admin.workspaces.billingDeferredTruncated",
+    ] as const) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key).length).toBeGreaterThan(0);
+      expect(t("en", key)).not.toBe(key);
+      expect(t("zh_CN", key)).not.toBe(key);
+    }
+    const enTruncated = t("en", "admin.workspaces.billingDeferredTruncated", { shown: 50, total: 73 });
+    expect(enTruncated).toContain("first 50");
+    expect(enTruncated).toContain("73");
+    const zhTruncated = t("zh_CN", "admin.workspaces.billingDeferredTruncated", { shown: 50, total: 73 });
+    expect(zhTruncated).toContain("50");
+    expect(zhTruncated).toContain("73");
+  });
+
   test("admin save labels use the shared verb-only copy in both locales", () => {
     for (const key of [
       "admin.runtime.reconcileSave",

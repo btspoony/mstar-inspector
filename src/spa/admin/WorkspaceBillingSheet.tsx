@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Button,
+  Input,
   Sheet,
   SheetContent,
   SheetDescription,
@@ -14,6 +15,7 @@ import {
   type StatusTone,
 } from "@design-system";
 import { Copy, X } from "lucide-react";
+import { ADMIN_LIST_Q_MAX } from "../../admin/list-page";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { formatCreditMicros, formatSignedCreditMicros } from "../pages/data";
 import { PageNotice } from "../pages/PageNotice";
@@ -22,6 +24,7 @@ import { LongListPagination } from "../components/LongListPagination";
 import {
   errorDetail,
   readWorkspaceBilling,
+  type WorkspaceBillingInboxOutcome,
   type WorkspaceBillingView,
 } from "./api";
 import { WorkspaceCreditGrantDialog } from "./WorkspaceCreditGrantDialog";
@@ -69,6 +72,21 @@ function subscriptionTone(status: string): StatusTone {
   return "neutral";
 }
 
+function inboxOutcomeTone(outcome: string): StatusTone {
+  if (outcome === "applied") return "success";
+  if (outcome === "deferred") return "warn";
+  return "neutral";
+}
+
+function deferredStatus(
+  locale: Locale,
+  row: WorkspaceBillingView["deferred"][number],
+): { label: string; tone: StatusTone } {
+  if (row.supersededAt !== null) return { label: "superseded", tone: "neutral" };
+  if (row.appliedAt !== null) return { label: "applied", tone: "success" };
+  return { label: t(locale, "admin.workspaces.billingDeferredPending"), tone: "warn" };
+}
+
 function formatUtcTimestamp(iso: string): string {
   return iso.length >= 16 ? `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC` : iso;
 }
@@ -86,23 +104,33 @@ function CopyableId({
   label,
   prefix,
   full = false,
+  singleLine = false,
 }: {
   value: string;
   label: string;
   prefix?: string;
   full?: boolean;
+  singleLine?: boolean;
 }) {
   const display = full || value.length <= 14 ? value : `${value.slice(0, 12)}…`;
   return (
     <span className="inline-flex max-w-full items-center gap-1 text-xs text-muted-foreground">
       {prefix === undefined ? null : <span>{prefix}</span>}
-      <code className="font-mono break-all" title={value}>
+      <code
+        className={
+          singleLine
+            ? "max-w-56 truncate font-mono whitespace-nowrap"
+            : "font-mono break-all"
+        }
+        title={value}
+      >
         {display}
       </code>
       <Button
         type="button"
         variant="ghost"
         size="icon-xs"
+        className="shrink-0"
         aria-label={label}
         onClick={() => void copyText(value)}
       >
@@ -123,9 +151,12 @@ export function WorkspaceBillingSheet({
   onClose: () => void;
   onGranted?: () => void;
 }) {
-  const [tab, setTab] = useState<"lots" | "ledger">("lots");
+  const [tab, setTab] = useState<"lots" | "ledger" | "inbox">("lots");
   const [lotsPage, setLotsPage] = useState(1);
   const [ledgerPage, setLedgerPage] = useState(1);
+  const [inboxPage, setInboxPage] = useState(1);
+  const [inboxOutcome, setInboxOutcome] = useState<WorkspaceBillingInboxOutcome | null>(null);
+  const [inboxQuery, setInboxQuery] = useState("");
   const [view, setView] = useState<WorkspaceBillingView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -138,7 +169,10 @@ export function WorkspaceBillingSheet({
     readWorkspaceBilling(workspace.id, {
       lotsPage,
       ledgerPage,
+      inboxPage,
       limit: PAGE_SIZE,
+      inboxOutcome,
+      inboxQuery,
     }).then(
       (data) => {
         if (!live) return;
@@ -155,7 +189,7 @@ export function WorkspaceBillingSheet({
     return () => {
       live = false;
     };
-  }, [workspace.id, lotsPage, ledgerPage, reloadTick]);
+  }, [workspace.id, lotsPage, ledgerPage, inboxPage, inboxOutcome, inboxQuery, reloadTick]);
 
   const retry = (): void => setReloadTick((previous) => previous + 1);
   const none = t(locale, "admin.workspaces.billingNoValue");
@@ -267,6 +301,49 @@ export function WorkspaceBillingSheet({
       header: t(locale, "admin.workspaces.billingEntryIdColumn"),
       cell: (row) => (
         <CopyableId value={row.id} label={t(locale, "admin.workspaces.billingCopyEntryId")} />
+      ),
+    },
+  ];
+
+  const inboxColumns: DataTableColumn<WorkspaceBillingView["inbox"][number]>[] = [
+    {
+      header: t(locale, "admin.workspaces.billingEventTypeColumn"),
+      cell: (row) => <span className="font-mono text-xs">{row.type}</span>,
+    },
+    {
+      header: t(locale, "admin.workspaces.billingOutcomeColumn"),
+      cell: (row) => (
+        <StatusBadge tone={inboxOutcomeTone(row.outcome)}>{row.outcome}</StatusBadge>
+      ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingSourceSequenceColumn"),
+      cell: (row) => (
+        <span className="whitespace-nowrap text-xs tabular-nums">
+          {`${row.source} · #${row.sequence}`}
+        </span>
+      ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingEventIdColumn"),
+      cell: (row) => (
+        <CopyableId
+          value={row.sourceEventId}
+          label={t(locale, "admin.workspaces.billingCopyEventId")}
+          singleLine
+        />
+      ),
+    },
+    {
+      header: t(locale, "admin.workspaces.billingReceivedAtColumn"),
+      cell: (row) => (
+        <time
+          dateTime={row.receivedAt}
+          title={row.receivedAt}
+          className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+        >
+          {formatUtcTimestamp(row.receivedAt)}
+        </time>
       ),
     },
   ];
@@ -394,7 +471,9 @@ export function WorkspaceBillingSheet({
 
               <Tabs
                 value={tab}
-                onValueChange={(value) => setTab(value === "ledger" ? "ledger" : "lots")}
+                onValueChange={(value) =>
+                  setTab(value === "ledger" || value === "inbox" ? value : "lots")
+                }
                 className="min-w-0 gap-4"
               >
                 <TabsList
@@ -407,6 +486,9 @@ export function WorkspaceBillingSheet({
                   </TabsTrigger>
                   <TabsTrigger value="ledger">
                     {`${t(locale, "admin.workspaces.billingLedgerHeading")} (${view.totals.ledger})`}
+                  </TabsTrigger>
+                  <TabsTrigger value="inbox">
+                    {`${t(locale, "admin.workspaces.billingInboxHeading")} (${view.totals.inbox})`}
                   </TabsTrigger>
                 </TabsList>
                 <TabsContent value="lots" className="min-w-0">
@@ -466,6 +548,121 @@ export function WorkspaceBillingSheet({
                     total={view.totals.ledger}
                     onPageChange={setLedgerPage}
                   />
+                </TabsContent>
+                <TabsContent value="inbox" className="min-w-0">
+                  <div className="flex min-w-0 flex-col gap-3">
+                    {view.deferred.length === 0 ? null : (
+                      <section
+                        data-slot="billing-deferred-panel"
+                        aria-label={t(locale, "admin.workspaces.billingDeferredHeading")}
+                        className="flex flex-col gap-3 rounded-md border border-(--border-default) bg-(--surface-raised) p-3"
+                      >
+                        <strong className="text-sm font-medium">
+                          {`${t(locale, "admin.workspaces.billingDeferredHeading")} (${view.totals.deferred})`}
+                        </strong>
+                        {view.deferred.length < view.totals.deferred ? (
+                          <p className="m-0 text-xs text-muted-foreground">
+                            {t(locale, "admin.workspaces.billingDeferredTruncated", {
+                              shown: view.deferred.length,
+                              total: view.totals.deferred,
+                            })}
+                          </p>
+                        ) : null}
+                        <ul className="m-0 flex list-none flex-col gap-2 p-0">
+                          {view.deferred.map((row) => {
+                            const status = deferredStatus(locale, row);
+                            return (
+                              <li
+                                key={`${row.source}:${row.sourceEventId}`}
+                                className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="flex min-w-0 flex-wrap items-center gap-2">
+                                  <span className="font-medium">{row.source}</span>
+                                  <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                                  <CopyableId
+                                    value={row.sourceEventId}
+                                    label={t(locale, "admin.workspaces.billingCopyEventId")}
+                                    singleLine
+                                  />
+                                </span>
+                                <time
+                                  dateTime={row.dueAt}
+                                  title={row.dueAt}
+                                  className="tabular-nums text-muted-foreground"
+                                >
+                                  {formatUtcTimestamp(row.dueAt)}
+                                </time>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </section>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div
+                        role="group"
+                        aria-label={t(locale, "admin.workspaces.billingOutcomeFilterLabel")}
+                        className="flex flex-wrap items-center gap-1"
+                      >
+                        {([null, "applied", "ignored_stale", "deferred"] as const).map((value) => (
+                          <Button
+                            key={value ?? "all"}
+                            type="button"
+                            size="sm"
+                            variant={inboxOutcome === value ? "default" : "outline"}
+                            aria-pressed={inboxOutcome === value}
+                            onClick={() => {
+                              setInboxOutcome(value);
+                              setInboxPage(1);
+                            }}
+                          >
+                            {value === null
+                              ? t(locale, "admin.workspaces.billingOutcomeAll")
+                              : value}
+                          </Button>
+                        ))}
+                      </div>
+                      <Input
+                        type="search"
+                        className="max-w-xs"
+                        aria-label={t(locale, "admin.workspaces.billingInboxSearchLabel")}
+                        placeholder={t(locale, "admin.workspaces.billingInboxSearchPlaceholder")}
+                        maxLength={ADMIN_LIST_Q_MAX}
+                        value={inboxQuery}
+                        onChange={(event) => {
+                          setInboxQuery(event.target.value.slice(0, ADMIN_LIST_Q_MAX));
+                          setInboxPage(1);
+                        }}
+                      />
+                    </div>
+                    <LongListPagination
+                      mode="paged"
+                      items={view.inbox.length === 0 ? [] : [view.inbox]}
+                      getItemKey={() => "billing-inbox-table"}
+                      renderItem={(rows) => (
+                        <DataTable
+                          columns={inboxColumns}
+                          rows={rows}
+                          rowKey={(row) => `${row.source}:${row.sourceEventId}`}
+                          scrollable
+                        />
+                      )}
+                      loading={loading}
+                      error={error}
+                      onRetry={retry}
+                      emptyState={
+                        <p className="text-sm text-muted-foreground">
+                          {t(locale, "admin.workspaces.billingInboxEmpty")}
+                        </p>
+                      }
+                      ariaLabel={t(locale, "admin.workspaces.billingInboxPagerLabel")}
+                      loadedCount={view.inbox.length}
+                      page={inboxPage}
+                      pageSize={view.pagination.inbox.limit || PAGE_SIZE}
+                      total={view.totals.inbox}
+                      onPageChange={setInboxPage}
+                    />
+                  </div>
                 </TabsContent>
               </Tabs>
             </div>

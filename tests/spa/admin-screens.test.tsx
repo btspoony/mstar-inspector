@@ -2868,6 +2868,7 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(triggers.map((node) => node.textContent)).toEqual([
         "Credit lots (25)",
         "Credit ledger (32)",
+        "Billing event inbox (0)",
       ]);
       expect(triggers[0]?.getAttribute("aria-selected")).toBe("true");
       expect(sheet?.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
@@ -3119,6 +3120,301 @@ describe("Workspace billing Sheet (Variant B)", () => {
       ]);
     } finally {
       await zh.close();
+    }
+  });
+
+  const INBOX_TOTAL = 125;
+  const DEFERRED_TOTAL = 73;
+
+  const ALL_INBOX_ROWS = Array.from({ length: INBOX_TOTAL }, (_, i) => ({
+    source: i % 2 === 0 ? "stripe" : "billing",
+    sourceEventId: `evt_${String(i).padStart(3, "0")}_abcdefghijklmno`,
+    sequence: 1000 + i,
+    type: i % 3 === 0 ? "subscription.renewed" : i % 3 === 1 ? "credit.top_up" : "workspace.custom",
+    occurredAt: "2026-11-16T12:00:00.000Z",
+    effectiveAt: "2026-11-16T12:00:00.000Z",
+    outcome: (["applied", "ignored_stale", "deferred"] as const)[i % 3]!,
+    receivedAt: `2026-11-16T13:${String(i % 60).padStart(2, "0")}:00.000Z`,
+  }));
+
+  const inboxBillingRespond = (request: Sent, deferredTotal = DEFERRED_TOTAL): Response => {
+    const url = new URL(request.url, "http://localhost");
+    const limit = Number(url.searchParams.get("limit") ?? String(LOT_PAGE_SIZE));
+    const inboxPage = Number(url.searchParams.get("inboxPage") ?? "1");
+    const outcome = url.searchParams.get("inboxOutcome");
+    const query = (url.searchParams.get("inboxQuery") ?? "").trim().toLowerCase();
+    const base = billingFixture(
+      Number(url.searchParams.get("lotsPage") ?? "1"),
+      Number(url.searchParams.get("ledgerPage") ?? "1"),
+      limit,
+    );
+    const filtered = ALL_INBOX_ROWS.filter(
+      (row) =>
+        (outcome === null || row.outcome === outcome) &&
+        (query === "" ||
+          row.type.toLowerCase().includes(query) ||
+          row.source.toLowerCase().includes(query) ||
+          row.sourceEventId.toLowerCase().includes(query)),
+    );
+    const deferred = Array.from({ length: Math.min(50, deferredTotal) }, (_, i) => ({
+      source: "stripe",
+      sourceEventId: `evt_def_${String(i).padStart(3, "0")}_zyxwvutsrqponml`,
+      dueAt: "2026-11-20T00:00:00.000Z",
+      appliedAt: null,
+      supersededAt: null,
+    }));
+    return json({
+      ...base,
+      inbox: filtered.slice((inboxPage - 1) * limit, inboxPage * limit),
+      deferred,
+      pagination: {
+        ...base.pagination,
+        inbox: {
+          page: inboxPage,
+          limit,
+          total: filtered.length,
+          pageCount: Math.ceil(filtered.length / limit),
+        },
+      },
+      totals: { lots: LOT_TOTAL, ledger: LEDGER_TOTAL, inbox: filtered.length, deferred: deferredTotal },
+    });
+  };
+
+  const mountInboxSheet = async (
+    respond: Respond = inboxBillingRespond,
+    locale: "en" | "zh_CN" = "en",
+  ): Promise<Surface> =>
+    mount(
+      createElement(WorkspaceBillingSheet, {
+        locale,
+        workspace: { id: "ws_1", name: "Acme", slug: "acme" },
+        onClose: () => {},
+      }),
+      respond,
+    );
+
+  const activePanel = (surface: Surface): DomElement =>
+    sheetContent(surface)!.querySelector('[role="tabpanel"]:not([hidden])')!;
+
+  const lastBillingUrl = (surface: Surface): URL =>
+    new URL(
+      surface.sent.filter((request) => request.url.includes("/billing")).at(-1)!.url,
+      "http://localhost",
+    );
+
+  test("third inbox tab shows live totals, structured columns, outcome StatusBadge, copyable single-line event id, and hidden inactive panels", async () => {
+    const copied: string[] = [];
+    const surface = await mountInboxSheet(inboxBillingRespond);
+    Object.defineProperty(surface.win.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copied.push(value) },
+    });
+    try {
+      expect(
+        [...sheetContent(surface)!.querySelectorAll('[role="tab"]')].map((node) => node.textContent),
+      ).toEqual(["Credit lots (25)", "Credit ledger (32)", "Billing event inbox (125)"]);
+      expect(activePanel(surface).querySelector('[data-slot="billing-deferred-panel"]')).toBeNull();
+
+      await selectSheetTab(surface, "Billing event inbox");
+      const panel = activePanel(surface);
+      for (const inactive of sheetContent(surface)!.querySelectorAll('[role="tabpanel"][data-state="inactive"]')) {
+        expect(inactive.hasAttribute("hidden")).toBe(true);
+      }
+      expect(
+        [...panel.querySelectorAll("th")].map((node) => node.textContent),
+      ).toEqual(["Event type", "Outcome", "Source / sequence", "Event ID", "Received (UTC)"]);
+
+      const badges = [...panel.querySelectorAll('[data-slot="status-badge"]')].map(
+        (node) => node.textContent,
+      );
+      for (const outcome of ["applied", "ignored_stale", "deferred"]) {
+        expect(badges).toContain(outcome);
+      }
+
+      const first = ALL_INBOX_ROWS[0]!;
+      const code = panel.querySelector(`code[title="${first.sourceEventId}"]`);
+      expect(code).not.toBeNull();
+      expect(code?.className).toContain("font-mono");
+      expect(code?.className).not.toContain("break-all");
+      expect(code?.textContent?.length).toBeLessThan(first.sourceEventId.length);
+      expect(panel.textContent).toContain(`${first.source} · #${first.sequence}`);
+      expect(panel.querySelector(`time[datetime="${first.receivedAt}"]`)?.textContent).toContain("UTC");
+
+      const idCell = code!.closest("td")!;
+      const copyButton = [...idCell.querySelectorAll("button")].find(
+        (node) => node.getAttribute("aria-label") === "Copy event ID",
+      );
+      await surface.click(copyButton ?? null);
+      expect(copied).toContain(first.sourceEventId);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("inbox outcome filter and case-insensitive search reset to page 1, paginate to page 2, and leave lots/ledger pages independent", async () => {
+    const surface = await mountInboxSheet();
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+
+      // Reach inbox page 2 unfiltered, then apply outcome filter to reset back to page 1.
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[10]!.sourceEventId}"]`)).not.toBeNull();
+
+      const group = sheetContent(surface)!.querySelector('[role="group"][aria-label="Outcome filter"]')!;
+      const appliedButton = [...group.querySelectorAll("button")].find((node) => node.textContent === "applied")!;
+      await surface.click(appliedButton);
+      expect(appliedButton.getAttribute("aria-pressed")).toBe("true");
+      const afterOutcome = lastBillingUrl(surface);
+      expect(afterOutcome.searchParams.get("inboxPage")).toBe("1");
+      expect(afterOutcome.searchParams.get("inboxOutcome")).toBe("applied");
+      expect(sheetContent(surface)!.textContent).toContain("Billing event inbox (42)");
+
+      // Search with mixed case on page 2: query is forwarded, page resets to 1, and matching rows render.
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      await surface.type('input[aria-label="Search billing events"]', "ReNeWeD");
+      const afterSearch = lastBillingUrl(surface);
+      expect(afterSearch.searchParams.get("inboxPage")).toBe("1");
+      expect(afterSearch.searchParams.get("inboxOutcome")).toBe("applied");
+      expect(afterSearch.searchParams.get("inboxQuery")).toBe("ReNeWeD");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[0]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[1]!.sourceEventId}"]`)).toBeNull();
+
+      // Search results still reach page 2 and lots/ledger page state stays independent at page 1.
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[30]!.sourceEventId}"]`)).not.toBeNull();
+      await selectSheetTab(surface, "Credit lots");
+      expect(lastBillingUrl(surface).searchParams.get("lotsPage")).toBe("1");
+      expect(sheetContent(surface)!.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("1");
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("pinned deferred panel stays above the inbox table across page/filter changes and discloses 50-of-total truncation truthfully", async () => {
+    const surface = await mountInboxSheet();
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      const panel = activePanel(surface);
+      const deferredPanel = panel.querySelector('[data-slot="billing-deferred-panel"]');
+      expect(deferredPanel).not.toBeNull();
+      expect(deferredPanel?.textContent).toContain("73");
+      expect(deferredPanel?.textContent).toContain("Showing the first 50 of 73 deferred events.");
+      expect(deferredPanel?.querySelector('code[title="evt_def_000_zyxwvutsrqponml"]')).not.toBeNull();
+
+      const ordered = [...panel.querySelectorAll('[data-slot="billing-deferred-panel"], table')];
+      expect(ordered[0]).toBe(deferredPanel);
+      expect(ordered[1]?.tagName.toLowerCase()).toBe("table");
+
+      // Changing inbox filter and reaching page 2 never filters or unpins the deferred panel.
+      const group = panel.querySelector('[role="group"][aria-label="Outcome filter"]')!;
+      const deferredFilter = [...group.querySelectorAll("button")].find((node) => node.textContent === "deferred")!;
+      await surface.click(deferredFilter);
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("2");
+      expect(lastBillingUrl(surface).searchParams.get("inboxOutcome")).toBe("deferred");
+      const pinned = activePanel(surface).querySelector('[data-slot="billing-deferred-panel"]');
+      expect(pinned?.textContent).toContain("Showing the first 50 of 73 deferred events.");
+      expect(pinned?.querySelector('code[title="evt_def_000_zyxwvutsrqponml"]')).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+
+    const bounded = await mountInboxSheet((request) => inboxBillingRespond(request, 12));
+    try {
+      await selectSheetTab(bounded, "Billing event inbox");
+      const panel = activePanel(bounded).querySelector('[data-slot="billing-deferred-panel"]');
+      expect(panel).not.toBeNull();
+      expect(panel?.textContent).toContain("12");
+      expect(panel?.textContent).not.toContain("Showing the first");
+    } finally {
+      await bounded.close();
+    }
+
+    const empty = await mountInboxSheet((request) => inboxBillingRespond(request, 0));
+    try {
+      await selectSheetTab(empty, "Billing event inbox");
+      expect(activePanel(empty).querySelector('[data-slot="billing-deferred-panel"]')).toBeNull();
+    } finally {
+      await empty.close();
+    }
+  });
+
+  test("failed inbox page keeps loaded rows and pinned deferred list and retries the exact page, outcome, and search facts", async () => {
+    let failInboxPage2 = true;
+    const surface = await mountInboxSheet((request) => {
+      const url = new URL(request.url, "http://localhost");
+      if (failInboxPage2 && url.searchParams.get("inboxPage") === "2") {
+        return json({ error: "inbox unavailable" }, 503);
+      }
+      return inboxBillingRespond(request);
+    });
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      const group = activePanel(surface).querySelector('[role="group"][aria-label="Outcome filter"]')!;
+      const appliedButton = [...group.querySelectorAll("button")].find((node) => node.textContent === "applied")!;
+      await surface.click(appliedButton);
+      await surface.type('input[aria-label="Search billing events"]', "ReNeWeD");
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("1");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[0]!.sourceEventId}"]`)).not.toBeNull();
+
+      await surface.click(activePanel(surface).querySelectorAll('[data-slot="long-list-nav"] button')[1] ?? null);
+      expect(activePanel(surface).querySelector('[data-slot="long-list-error"]')).not.toBeNull();
+      // Loaded page 1 rows and pinned deferred list remain mounted on the failed page 2 request.
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[0]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[3]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector('[data-slot="billing-deferred-panel"]')).not.toBeNull();
+
+      const beforeRetry = surface.sent.length;
+      failInboxPage2 = false;
+      await surface.click(activePanel(surface).querySelector('[data-slot="long-list-error"] button') ?? null);
+      const retryBilling = surface.sent
+        .slice(beforeRetry)
+        .filter((request) => request.url.includes("/billing"));
+      expect(retryBilling).toHaveLength(1);
+      const retryUrl = new URL(retryBilling[0]!.url, "http://localhost");
+      expect(retryUrl.searchParams.get("inboxPage")).toBe("2");
+      expect(retryUrl.searchParams.get("inboxOutcome")).toBe("applied");
+      expect(retryUrl.searchParams.get("inboxQuery")).toBe("ReNeWeD");
+      expect(activePanel(surface).querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[30]!.sourceEventId}"]`)).not.toBeNull();
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("inbox tab and deferred panel expose Chinese labels and atomically paired filter/search copy", async () => {
+    const surface = await mountInboxSheet(inboxBillingRespond, "zh_CN");
+    try {
+      expect(
+        [...sheetContent(surface)!.querySelectorAll('[role="tab"]')].map((node) => node.textContent),
+      ).toEqual(["额度批次 (25)", "额度账本 (32)", "计费事件收件箱 (125)"]);
+      await selectSheetTab(surface, "计费事件收件箱");
+      const panel = activePanel(surface);
+      expect([...panel.querySelectorAll("th")].map((node) => node.textContent)).toEqual([
+        "事件类型",
+        "结果",
+        "来源 / 序列号",
+        "事件 ID",
+        "接收时间 (UTC)",
+      ]);
+      const group = panel.querySelector('[role="group"][aria-label="事件结果筛选"]');
+      expect(group).not.toBeNull();
+      expect([...group!.querySelectorAll("button")].map((node) => node.textContent)).toEqual([
+        "全部",
+        "applied",
+        "ignored_stale",
+        "deferred",
+      ]);
+      expect(panel.querySelector('input[aria-label="搜索计费事件"]')).not.toBeNull();
+      const deferredPanel = panel.querySelector('[data-slot="billing-deferred-panel"]');
+      expect(deferredPanel?.textContent).toContain("延迟事件");
+      expect(deferredPanel?.textContent).toContain("仅显示前 50");
+      expect(deferredPanel?.textContent).toContain("73");
+    } finally {
+      await surface.close();
     }
   });
 });
