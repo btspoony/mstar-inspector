@@ -97,8 +97,8 @@ export const BILLING_HOLD_STATUSES = Object.freeze(["active", "consumed", "relea
 export type BillingHoldStatus = (typeof BILLING_HOLD_STATUSES)[number];
 
 /**
- * The closed canonical event vocabulary. Top-up purchase/refund is
- * deliberately absent from Phase 1.
+ * The closed canonical event vocabulary. Top-Up purchase and refund are
+ * gateway-owned financial facts; every other event keeps its own source.
  */
 export const BILLING_EVENT_TYPES = Object.freeze([
   "subscription.started",
@@ -110,6 +110,8 @@ export const BILLING_EVENT_TYPES = Object.freeze([
   "subscription.refunded",
   "credit.comp_granted",
   "operator.plan_override",
+  "credit.top_up_purchased",
+  "credit.top_up_refunded",
 ] as const);
 export type BillingEventType = (typeof BILLING_EVENT_TYPES)[number];
 
@@ -162,6 +164,24 @@ export type BillingEventPayloads = {
     planId: string;
     reason: string;
     expiresAt?: string | null;
+  };
+  "credit.top_up_purchased": {
+    purchaseRef: string;
+    packId: string;
+    packVersionId: string;
+    quantity: number;
+    amountCents: number;
+  };
+  /**
+   * `amountCents` is the ORIGINAL purchase total, not the refunded amount;
+   * `cumulativeAmountCents` is the cumulative refunded total after this event.
+   */
+  "credit.top_up_refunded": {
+    purchaseRef: string;
+    refundId: string;
+    kind: "full" | "partial";
+    amountCents: number;
+    cumulativeAmountCents: number;
   };
 };
 export type BillingEventPayload = BillingEventPayloads[BillingEventType];

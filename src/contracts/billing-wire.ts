@@ -289,6 +289,42 @@ const PlanOverridePayloadSchema = z
     }),
   );
 
+const TopupPurchasedPayloadSchema = z
+  .strictObject({
+    purchaseRef: idString,
+    packId: idString,
+    packVersionId: idString,
+    quantity: moneyAtLeast(1),
+    amountCents: moneyAtLeast(1),
+  })
+  .transform(
+    (payload): BillingEventPayloads["credit.top_up_purchased"] => ({
+      purchaseRef: payload.purchaseRef,
+      packId: payload.packId,
+      packVersionId: payload.packVersionId,
+      quantity: payload.quantity,
+      amountCents: payload.amountCents,
+    }),
+  );
+
+const TopupRefundedPayloadSchema = z
+  .strictObject({
+    purchaseRef: idString,
+    refundId: idString,
+    kind: z.enum(["full", "partial"]),
+    amountCents: moneyAtLeast(1),
+    cumulativeAmountCents: moneyAtLeast(1),
+  })
+  .transform(
+    (payload): BillingEventPayloads["credit.top_up_refunded"] => ({
+      purchaseRef: payload.purchaseRef,
+      refundId: payload.refundId,
+      kind: payload.kind,
+      amountCents: payload.amountCents,
+      cumulativeAmountCents: payload.cumulativeAmountCents,
+    }),
+  );
+
 /**
  * One schema per event type. Typed as a complete mapped record over the closed
  * vocabulary, so adding an event type without its payload schema is a compile
@@ -305,6 +341,8 @@ const PAYLOAD_SCHEMAS: { [T in BillingEventType]: z.ZodType<BillingEventPayloads
   "subscription.refunded": RefundedPayloadSchema,
   "credit.comp_granted": CompGrantedPayloadSchema,
   "operator.plan_override": PlanOverridePayloadSchema,
+  "credit.top_up_purchased": TopupPurchasedPayloadSchema,
+  "credit.top_up_refunded": TopupRefundedPayloadSchema,
 };
 
 const eventVersion = z.union([z.literal(1), z.literal(2)]);
@@ -352,6 +390,8 @@ const BillingEventTypedShape = z.discriminatedUnion("type", [
   envelopeBranch("subscription.refunded", PAYLOAD_SCHEMAS["subscription.refunded"]),
   envelopeBranch("credit.comp_granted", PAYLOAD_SCHEMAS["credit.comp_granted"]),
   envelopeBranch("operator.plan_override", PAYLOAD_SCHEMAS["operator.plan_override"]),
+  envelopeBranch("credit.top_up_purchased", PAYLOAD_SCHEMAS["credit.top_up_purchased"]),
+  envelopeBranch("credit.top_up_refunded", PAYLOAD_SCHEMAS["credit.top_up_refunded"]),
 ]).superRefine((event, ctx) => {
   const operatorOnly =
     event.type === "credit.comp_granted" || event.type === "operator.plan_override";
@@ -360,6 +400,15 @@ const BillingEventTypedShape = z.discriminatedUnion("type", [
       code: "custom",
       path: ["source"],
       message: "only an operator event may mint Credits or override a plan",
+    });
+  }
+  const gatewayOnly =
+    event.type === "credit.top_up_purchased" || event.type === "credit.top_up_refunded";
+  if (gatewayOnly && event.source !== "gateway") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["source"],
+      message: "only a gateway event may record a Top-Up purchase or refund",
     });
   }
   if (

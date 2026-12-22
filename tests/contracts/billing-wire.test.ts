@@ -11,6 +11,7 @@ import {
   buildBillingHandoffPayload,
   parseBillingEvent,
 } from "../../src/contracts/billing-wire";
+import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
 import { signBillingHandoffPayload, signBillingRequest } from "../../src/worker/billing-gateway";
 
 const enc = new TextEncoder();
@@ -361,5 +362,161 @@ describe("the shared billing wire fixture", () => {
         false,
       );
     }
+  });
+});
+
+describe("the Top-Up purchase and refund event wires", () => {
+  const AT = "2026-12-05T00:00:00.000Z";
+
+  function topupEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      version: BILLING_EVENT_VERSION,
+      source: "gateway",
+      sourceEventId: "evt-topup-1",
+      workspaceId: "ws-1",
+      sequence: 1,
+      type: "credit.top_up_purchased",
+      occurredAt: AT,
+      effectiveAt: AT,
+      payload: {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId: `topup_100:${AT}`,
+        quantity: 2,
+        amountCents: 2000,
+      },
+      ...overrides,
+    };
+  }
+
+  function topupRefundEvent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      version: BILLING_EVENT_VERSION,
+      source: "gateway",
+      sourceEventId: "evt-topup-refund-1",
+      workspaceId: "ws-1",
+      sequence: 2,
+      type: "credit.top_up_refunded",
+      occurredAt: AT,
+      effectiveAt: AT,
+      payload: {
+        purchaseRef: "buy-1",
+        refundId: "refund-1",
+        kind: "partial",
+        amountCents: 1000,
+        cumulativeAmountCents: 400,
+      },
+      ...overrides,
+    };
+  }
+
+  test("a gateway Top-Up purchase parses with its canonical payload key order", async () => {
+    const reordered = await parseBillingEvent(
+      topupEvent({
+        payload: {
+          amountCents: 2000,
+          quantity: 2,
+          packVersionId: `topup_100:${AT}`,
+          packId: "topup_100",
+          purchaseRef: "buy-1",
+        },
+      }),
+    );
+    const original = await parseBillingEvent(topupEvent());
+    expect(reordered.ok).toBe(true);
+    expect(original.ok).toBe(true);
+    if (!reordered.ok || !original.ok) return;
+    expect(Object.keys(reordered.event.payload)).toEqual([
+      "purchaseRef",
+      "packId",
+      "packVersionId",
+      "quantity",
+      "amountCents",
+    ]);
+    expect(reordered.payloadHash).toBe(original.payloadHash);
+  });
+
+  test("a gateway Top-Up refund accepts amountCents as the original purchase total and fixes key order", async () => {
+    const reordered = await parseBillingEvent(
+      topupRefundEvent({
+        payload: {
+          cumulativeAmountCents: 400,
+          amountCents: 1000,
+          kind: "partial",
+          refundId: "refund-1",
+          purchaseRef: "buy-1",
+        },
+      }),
+    );
+    expect(reordered.ok).toBe(true);
+    if (!reordered.ok) return;
+    expect(Object.keys(reordered.event.payload)).toEqual([
+      "purchaseRef",
+      "refundId",
+      "kind",
+      "amountCents",
+      "cumulativeAmountCents",
+    ]);
+    expect(reordered.event.payload.amountCents).toBe(1000);
+    expect(reordered.event.payload.cumulativeAmountCents).toBe(400);
+  });
+
+  test("non-gateway Top-Up purchases and refunds are rejected at validation", async () => {
+    for (const source of ["operator", "system"]) {
+      expect(await parseBillingEvent(topupEvent({ source }))).toEqual({
+        ok: false,
+        code: "source",
+        field: "source",
+      });
+      expect(await parseBillingEvent(topupRefundEvent({ source }))).toEqual({
+        ok: false,
+        code: "source",
+        field: "source",
+      });
+    }
+  });
+
+  test("invalid quantities and money are refused before hashing", async () => {
+    for (const quantity of [0, 1.5]) {
+      expect(
+        await parseBillingEvent(
+          topupEvent({
+            payload: {
+              purchaseRef: "buy-1",
+              packId: "topup_100",
+              packVersionId: `topup_100:${AT}`,
+              quantity,
+              amountCents: 2000,
+            },
+          }),
+        ),
+      ).toEqual({ ok: false, code: "payload", field: "quantity" });
+    }
+    expect(
+      await parseBillingEvent(
+        topupEvent({
+          payload: {
+            purchaseRef: "buy-1",
+            packId: "topup_100",
+            packVersionId: `topup_100:${AT}`,
+            quantity: 2,
+            amountCents: Number.MAX_SAFE_INTEGER + 1,
+          },
+        }),
+      ),
+    ).toEqual({ ok: false, code: "money", field: "amountCents" });
+    expect(
+      await parseBillingEvent(
+        topupRefundEvent({
+          payload: {
+            purchaseRef: "buy-1",
+            refundId: "refund-1",
+            kind: "partial",
+            amountCents: 1000,
+            cumulativeAmountCents: 0,
+          },
+        }),
+      ),
+    ).toEqual({ ok: false, code: "money", field: "cumulativeAmountCents" });
   });
 });

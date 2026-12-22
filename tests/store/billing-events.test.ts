@@ -5849,3 +5849,676 @@ describe("concurrent and reordered deliveries stay idempotent", () => {
     });
   });
 });
+
+function seedTopupVersion(
+  database: TestD1,
+  input: {
+    packId?: string;
+    effectiveFrom?: string;
+    priceCents?: number | null;
+    creditMicros?: number;
+    maxQuantity?: number;
+  } = {},
+): string {
+  const packId = input.packId ?? "topup_100";
+  const effectiveFrom = input.effectiveFrom ?? AT;
+  const id = `${packId}:${effectiveFrom}`;
+  database.raw
+    .prepare(
+      `INSERT INTO billing_topup_catalog_versions (
+         id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      id,
+      packId,
+      effectiveFrom,
+      input.priceCents === undefined ? 1000 : input.priceCents,
+      input.creditMicros ?? 100_000_000,
+      input.maxQuantity ?? 10,
+      effectiveFrom,
+    );
+  return id;
+}
+
+function topupPurchase(
+  overrides: {
+    sourceEventId?: string;
+    sequence?: number;
+    workspaceId?: string;
+    purchaseRef?: string;
+    packId?: string;
+    packVersionId?: string;
+    quantity?: number;
+    amountCents?: number;
+    effectiveAt?: string;
+  } = {},
+): Record<string, unknown> {
+  return {
+    version: BILLING_EVENT_VERSION,
+    source: "gateway",
+    sourceEventId: overrides.sourceEventId ?? "evt-topup-1",
+    workspaceId: overrides.workspaceId ?? WORKSPACE,
+    sequence: overrides.sequence ?? 1,
+    type: "credit.top_up_purchased",
+    occurredAt: overrides.effectiveAt ?? AT,
+    effectiveAt: overrides.effectiveAt ?? AT,
+    payload: {
+      purchaseRef: overrides.purchaseRef ?? "buy-1",
+      packId: overrides.packId ?? "topup_100",
+      packVersionId: overrides.packVersionId ?? `topup_100:${AT}`,
+      quantity: overrides.quantity ?? 1,
+      amountCents: overrides.amountCents ?? 1000,
+    },
+  };
+}
+
+function topupRefund(
+  overrides: {
+    sourceEventId?: string;
+    sequence?: number;
+    workspaceId?: string;
+    purchaseRef?: string;
+    refundId?: string;
+    kind?: "full" | "partial";
+    amountCents?: number;
+    cumulativeAmountCents?: number;
+  } = {},
+): Record<string, unknown> {
+  return {
+    version: BILLING_EVENT_VERSION,
+    source: "gateway",
+    sourceEventId: overrides.sourceEventId ?? "evt-topup-refund-1",
+    workspaceId: overrides.workspaceId ?? WORKSPACE,
+    sequence: overrides.sequence ?? 2,
+    type: "credit.top_up_refunded",
+    occurredAt: AT,
+    effectiveAt: AT,
+    payload: {
+      purchaseRef: overrides.purchaseRef ?? "buy-1",
+      refundId: overrides.refundId ?? "refund-1",
+      kind: overrides.kind ?? "full",
+      amountCents: overrides.amountCents ?? 1000,
+      cumulativeAmountCents: overrides.cumulativeAmountCents ?? 1000,
+    },
+  };
+}
+
+type TopupLotFacts = {
+  id: string;
+  workspace_id: string;
+  source: string;
+  granted_micros: number;
+  remaining_micros: number;
+  expires_at: string | null;
+  catalog_version_id: string | null;
+  source_ref: string | null;
+  created_at: string;
+};
+
+type TopupPurchaseFacts = {
+  workspace_id: string;
+  purchase_ref: string;
+  lot_id: string;
+  pack_id: string;
+  pack_version_id: string;
+  quantity: number;
+  amount_cents: number;
+  refunded_cents: number;
+  purchased_at: string;
+  created_at: string;
+  updated_at: string;
+};
+
+function topupLot(database: TestD1, lotId: string): TopupLotFacts | null {
+  return (
+    database.raw
+      .query<TopupLotFacts, [string]>(
+        `SELECT id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+                catalog_version_id, source_ref, created_at
+           FROM billing_credit_lots WHERE id = ?`,
+      )
+      .get(lotId) ?? null
+  );
+}
+
+function topupPurchases(database: TestD1): TopupPurchaseFacts[] {
+  return database.raw
+    .query<TopupPurchaseFacts, []>(
+      `SELECT workspace_id, purchase_ref, lot_id, pack_id, pack_version_id, quantity,
+              amount_cents, refunded_cents, purchased_at, created_at, updated_at
+         FROM billing_topup_purchases ORDER BY purchase_ref`,
+    )
+    .all();
+}
+
+function topupRevocations(database: TestD1): EntryFacts[] {
+  return database.raw
+    .query<EntryFacts, []>(
+      `SELECT id, lot_id, kind, amount_micros FROM billing_credit_entries
+        WHERE kind = 'revoke' ORDER BY id`,
+    )
+    .all();
+}
+
+function expectNoTopupEffect(database: TestD1): void {
+  expect(factsOf(database).lots()).toEqual([]);
+  expect(factsOf(database).entries()).toEqual([]);
+  expect(topupPurchases(database)).toEqual([]);
+  expect(factsOf(database).inbox()).toEqual([]);
+}
+
+describe("Wire 2 Top-Up purchase and refund", () => {
+  test("a purchase mints one non-expiring top-up lot, its grant entry, a purchase row and a projection", async () => {
+    const database = db();
+    seedTopupVersion(database);
+
+    expect(await applyOn(database, topupPurchase({ quantity: 2, amountCents: 2000 }))).toEqual({
+      kind: "applied",
+      sequence: 1,
+      type: "credit.top_up_purchased",
+    });
+    const lotId = `top_up:${WORKSPACE}:buy-1`;
+    expect(topupLot(database, lotId)).toEqual({
+      id: lotId,
+      workspace_id: WORKSPACE,
+      source: "top_up",
+      granted_micros: 200_000_000,
+      remaining_micros: 200_000_000,
+      expires_at: null,
+      catalog_version_id: null,
+      source_ref: "buy-1",
+      created_at: AT,
+    });
+    expect(factsOf(database).entries()).toEqual([
+      { id: `grant:${lotId}`, lot_id: lotId, kind: "grant", amount_micros: 200_000_000 },
+    ]);
+    expect(topupPurchases(database)).toEqual([
+      {
+        workspace_id: WORKSPACE,
+        purchase_ref: "buy-1",
+        lot_id: lotId,
+        pack_id: "topup_100",
+        pack_version_id: `topup_100:${AT}`,
+        quantity: 2,
+        amount_cents: 2000,
+        refunded_cents: 0,
+        purchased_at: AT,
+        created_at: AT,
+        updated_at: AT,
+      },
+    ]);
+    expect(factsOf(database).inbox()).toEqual([
+      { source_event_id: "evt-topup-1", sequence: 1, outcome: "applied" },
+    ]);
+    expect(await liveBalance(database)).toEqual({
+      balanceMicros: 200_000_000,
+      includedRemainingMicros: 0,
+    });
+  });
+
+  test("purchase refuses unknown, mismatched, unpriced, future and oversize pack terms with no financial effect", async () => {
+    {
+      const database = db();
+      seedTopupVersion(database);
+      expect(
+        await applyOn(
+          database,
+          topupPurchase({ packVersionId: `topup_100:2027-01-01T00:00:00.000Z` }),
+        ),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("unknown") });
+      expectNoTopupEffect(database);
+    }
+    {
+      const database = db();
+      database.raw
+        .prepare(
+          `INSERT INTO billing_topup_packs (
+             id, name, credit_micros, max_quantity, sort_order, active, created_at, updated_at
+           ) VALUES ('topup_other', 'Other', 100000000, 10, 20, 1, ?, ?)`,
+        )
+        .run(AT, AT);
+      const otherVersion = seedTopupVersion(database, { packId: "topup_other" });
+      expect(
+        await applyOn(database, topupPurchase({ packId: "topup_100", packVersionId: otherVersion })),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("does not belong") });
+      expectNoTopupEffect(database);
+    }
+    {
+      const database = db();
+      seedTopupVersion(database, { priceCents: null });
+      expect(await applyOn(database, topupPurchase())).toMatchObject({
+        kind: "refused",
+        reason: expect.stringContaining("unpriced"),
+      });
+      expectNoTopupEffect(database);
+    }
+    {
+      const database = db();
+      const future = "2027-03-01T00:00:00.000Z";
+      const version = seedTopupVersion(database, { effectiveFrom: future });
+      expect(await applyOn(database, topupPurchase({ packVersionId: version }))).toMatchObject({
+        kind: "refused",
+        reason: expect.stringContaining("not yet effective"),
+      });
+      expectNoTopupEffect(database);
+    }
+    {
+      const database = db();
+      seedTopupVersion(database);
+      expect(
+        await applyOn(database, topupPurchase({ quantity: 11, amountCents: 11000 })),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("quantity") });
+      expectNoTopupEffect(database);
+    }
+    {
+      const database = db();
+      seedTopupVersion(database, {
+        creditMicros: Number.MAX_SAFE_INTEGER,
+        maxQuantity: 2,
+        priceCents: 1,
+      });
+      expect(
+        await applyOn(database, topupPurchase({ quantity: 2, amountCents: 2 })),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("safe integer") });
+      expectNoTopupEffect(database);
+    }
+    {
+      const database = db();
+      seedTopupVersion(database);
+      expect(
+        await applyOn(database, topupPurchase({ quantity: 2, amountCents: 1999 })),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("amountCents") });
+      expectNoTopupEffect(database);
+    }
+    {
+      const database = db();
+      seedTopupVersion(database);
+      for (const quantity of [0, 1.5]) {
+        expect(
+          await applyOn(database, topupPurchase({ quantity, amountCents: 1000 })),
+        ).toEqual({ kind: "rejected", code: "payload", field: "quantity" });
+        expectNoTopupEffect(database);
+      }
+    }
+  });
+
+  test("identical replay is duplicate and changed payload conflicts without a second financial effect", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    const purchase = topupPurchase({ quantity: 2, amountCents: 2000 });
+    expect(await applyOn(database, purchase)).toEqual({
+      kind: "applied",
+      sequence: 1,
+      type: "credit.top_up_purchased",
+    });
+    const before = {
+      lots: factsOf(database).lots(),
+      entries: factsOf(database).entries(),
+      purchases: topupPurchases(database),
+    };
+
+    expect(await applyOn(database, purchase)).toEqual({ kind: "duplicate", sequence: 1 });
+    expect(await applyOn(database, topupPurchase({ quantity: 1, amountCents: 1000 }))).toEqual({
+      kind: "conflict",
+    });
+
+    expect({
+      lots: factsOf(database).lots(),
+      entries: factsOf(database).entries(),
+      purchases: topupPurchases(database),
+    }).toEqual(before);
+    expect(factsOf(database).inbox()).toEqual([
+      { source_event_id: "evt-topup-1", sequence: 1, outcome: "applied" },
+    ]);
+  });
+
+  test("refund treats amountCents as the original total and refuses unknown, mismatched and out-of-bounds states", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    await applyOn(database, topupPurchase({ quantity: 2, amountCents: 2000 }));
+    const lotId = `top_up:${WORKSPACE}:buy-1`;
+
+    const cases = [
+      topupRefund({
+        purchaseRef: "missing",
+        sequence: 2,
+        kind: "full",
+        amountCents: 2000,
+        cumulativeAmountCents: 2000,
+      }),
+      topupRefund({
+        sequence: 2,
+        kind: "partial",
+        amountCents: 1500,
+        cumulativeAmountCents: 500,
+      }),
+      topupRefund({
+        sequence: 2,
+        kind: "partial",
+        amountCents: 2000,
+        cumulativeAmountCents: 2001,
+      }),
+      topupRefund({
+        sequence: 2,
+        kind: "full",
+        amountCents: 2000,
+        cumulativeAmountCents: 1000,
+      }),
+    ];
+    for (const event of cases) {
+      expect(await applyOn(database, event)).toMatchObject({ kind: "refused" });
+    }
+
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(0);
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(200_000_000);
+    expect(topupRevocations(database)).toEqual([]);
+    expect(factsOf(database).inbox()).toEqual([
+      { source_event_id: "evt-topup-1", sequence: 1, outcome: "applied" },
+    ]);
+  });
+
+  test("partial and full refunds revoke exact cumulative shares of the purchased lot and stale cumulative is ignored", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    await applyOn(database, topupPurchase({ quantity: 2, amountCents: 2000 }));
+    const lotId = `top_up:${WORKSPACE}:buy-1`;
+
+    expect(
+      await applyOn(
+        database,
+        topupRefund({
+          sourceEventId: "evt-topup-refund-1",
+          sequence: 2,
+          kind: "partial",
+          amountCents: 2000,
+          cumulativeAmountCents: 500,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 2, type: "credit.top_up_refunded" });
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(150_000_000);
+    expect(topupRevocations(database)).toEqual([
+      {
+        id: revocationId("gateway", "evt-topup-refund-1", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -50_000_000,
+      },
+    ]);
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(500);
+    expect(await liveBalance(database)).toEqual({
+      balanceMicros: 150_000_000,
+      includedRemainingMicros: 0,
+    });
+
+    expect(
+      await applyOn(
+        database,
+        topupRefund({
+          sourceEventId: "evt-topup-refund-2",
+          sequence: 3,
+          kind: "partial",
+          amountCents: 2000,
+          cumulativeAmountCents: 1500,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 3, type: "credit.top_up_refunded" });
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(50_000_000);
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(1500);
+
+    expect(
+      await applyOn(
+        database,
+        topupRefund({
+          sourceEventId: "evt-topup-refund-stale",
+          sequence: 4,
+          kind: "partial",
+          amountCents: 2000,
+          cumulativeAmountCents: 1000,
+        }),
+      ),
+    ).toEqual({ kind: "ignored_stale", sequence: 4 });
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(50_000_000);
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(1500);
+    expect(topupRevocations(database)).toHaveLength(2);
+
+    expect(
+      await applyOn(
+        database,
+        topupRefund({
+          sourceEventId: "evt-topup-refund-full",
+          sequence: 5,
+          kind: "full",
+          amountCents: 2000,
+          cumulativeAmountCents: 2000,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 5, type: "credit.top_up_refunded" });
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(0);
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(2000);
+    expect(topupRevocations(database)).toEqual([
+      {
+        id: revocationId("gateway", "evt-topup-refund-1", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -50_000_000,
+      },
+      {
+        id: revocationId("gateway", "evt-topup-refund-2", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -100_000_000,
+      },
+      {
+        id: revocationId("gateway", "evt-topup-refund-full", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -50_000_000,
+      },
+    ]);
+    expect(await liveBalance(database)).toEqual({
+      balanceMicros: 0,
+      includedRemainingMicros: 0,
+    });
+
+    expect(
+      await applyOn(
+        database,
+        topupRefund({
+          sourceEventId: "evt-topup-refund-full",
+          sequence: 5,
+          kind: "full",
+          amountCents: 2000,
+          cumulativeAmountCents: 2000,
+        }),
+      ),
+    ).toEqual({ kind: "duplicate", sequence: 5 });
+    expect(topupRevocations(database)).toHaveLength(3);
+  });
+
+  test("a refund touches no free, comp or other top-up lot and never drives the balance negative", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('free:default:2026-12', ?, 'free', 100000000, 100000000,
+                   '2027-01-01T00:00:00.000Z', 1, NULL, NULL, ?)`,
+      )
+      .run(WORKSPACE, AT);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('comp:g-1', ?, 'comp', 50000000, 50000000, NULL, 2, NULL, 'goodwill', ?)`,
+      )
+      .run(WORKSPACE, AT);
+    await applyOn(
+      database,
+      topupPurchase({
+        sourceEventId: "evt-topup-buy-2",
+        sequence: 1,
+        purchaseRef: "buy-2",
+        quantity: 1,
+        amountCents: 1000,
+      }),
+    );
+    await applyOn(
+      database,
+      topupPurchase({
+        sourceEventId: "evt-topup-buy-1",
+        sequence: 2,
+        purchaseRef: "buy-1",
+        quantity: 1,
+        amountCents: 1000,
+      }),
+    );
+
+    expect(
+      await applyOn(
+        database,
+        topupRefund({
+          sourceEventId: "evt-topup-refund-full",
+          sequence: 3,
+          kind: "full",
+          purchaseRef: "buy-1",
+          amountCents: 1000,
+          cumulativeAmountCents: 1000,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 3, type: "credit.top_up_refunded" });
+    expect(topupLot(database, `top_up:${WORKSPACE}:buy-1`)?.remaining_micros).toBe(0);
+    expect(topupLot(database, `top_up:${WORKSPACE}:buy-2`)?.remaining_micros).toBe(100_000_000);
+    expect(topupLot(database, "free:default:2026-12")?.remaining_micros).toBe(100_000_000);
+    expect(topupLot(database, "comp:g-1")?.remaining_micros).toBe(50_000_000);
+    expect(await liveBalance(database)).toEqual({
+      balanceMicros: 250_000_000,
+      includedRemainingMicros: 100_000_000,
+    });
+  });
+
+  test("a full refund after consumption revokes only the remaining top-up micros and never goes negative", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    await applyOn(database, topupPurchase({ quantity: 2, amountCents: 2000 }));
+    const lotId = `top_up:${WORKSPACE}:buy-1`;
+    await consume(database, 150_000_000);
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(50_000_000);
+
+    expect(
+      await applyOn(
+        database,
+        topupRefund({
+          sequence: 2,
+          kind: "full",
+          amountCents: 2000,
+          cumulativeAmountCents: 2000,
+        }),
+      ),
+    ).toEqual({ kind: "applied", sequence: 2, type: "credit.top_up_refunded" });
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(0);
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(2000);
+    expect(topupRevocations(database)).toEqual([
+      {
+        id: revocationId("gateway", "evt-topup-refund-1", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -50_000_000,
+      },
+    ]);
+    expect((await liveBalance(database)).balanceMicros).toBe(0);
+  });
+
+  test("a debit that moves the purchased lot before the refund batch aborts it and the retry revokes the live remainder", async () => {
+    const database = db();
+    const facts = factsOf(database);
+    seedTopupVersion(database);
+    await applyOn(database, topupPurchase({ quantity: 1, amountCents: 1000 }));
+    const lotId = `top_up:${WORKSPACE}:buy-1`;
+    const partial = topupRefund({
+      sourceEventId: "evt-topup-refund-race",
+      sequence: 2,
+      kind: "partial",
+      amountCents: 1000,
+      cumulativeAmountCents: 500,
+    });
+    const racing = raceBeforeBatch(database, () => consume(database, 60_000_000));
+
+    await expect(applyOn(racing, partial)).rejects.toThrow(
+      /NOT NULL constraint failed: billing_credit_entries\.amount_micros/,
+    );
+    expect(facts.inbox().map((row) => row.source_event_id)).toEqual(["evt-topup-1"]);
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(0);
+    expect(topupRevocations(database)).toEqual([]);
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(40_000_000);
+
+    expect(await applyOn(database, partial)).toEqual({
+      kind: "applied",
+      sequence: 2,
+      type: "credit.top_up_refunded",
+    });
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(20_000_000);
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(500);
+    expect(topupRevocations(database)).toEqual([
+      {
+        id: revocationId("gateway", "evt-topup-refund-race", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -20_000_000,
+      },
+    ]);
+  });
+
+  test("a concurrent higher cumulative refund aborts the stale batch and its retry applies only the remaining delta", async () => {
+    const database = db();
+    seedTopupVersion(database);
+    await applyOn(database, topupPurchase({ quantity: 1, amountCents: 1000 }));
+    const lotId = `top_up:${WORKSPACE}:buy-1`;
+    const loser = topupRefund({
+      sourceEventId: "evt-topup-refund-a",
+      sequence: 3,
+      kind: "partial",
+      amountCents: 1000,
+      cumulativeAmountCents: 800,
+    });
+    const winner = topupRefund({
+      sourceEventId: "evt-topup-refund-b",
+      sequence: 2,
+      kind: "partial",
+      amountCents: 1000,
+      cumulativeAmountCents: 500,
+    });
+    const racing = raceBeforeBatch(database, () => applyOn(database, winner));
+
+    await expect(applyOn(racing, loser)).rejects.toThrow(
+      /NOT NULL constraint failed: billing_credit_entries\.amount_micros/,
+    );
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(500);
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(50_000_000);
+    expect(topupRevocations(database)).toEqual([
+      {
+        id: revocationId("gateway", "evt-topup-refund-b", lotId),
+        lot_id: lotId,
+        kind: "revoke",
+        amount_micros: -50_000_000,
+      },
+    ]);
+
+    expect(await applyOn(database, loser)).toEqual({
+      kind: "applied",
+      sequence: 3,
+      type: "credit.top_up_refunded",
+    });
+    expect(topupPurchases(database)[0]?.refunded_cents).toBe(800);
+    expect(topupLot(database, lotId)?.remaining_micros).toBe(20_000_000);
+    expect(topupRevocations(database)).toContainEqual({
+      id: revocationId("gateway", "evt-topup-refund-a", lotId),
+      lot_id: lotId,
+      kind: "revoke",
+      amount_micros: -30_000_000,
+    });
+  });
+});

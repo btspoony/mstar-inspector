@@ -1042,6 +1042,143 @@ describe("the shared synthetic wire fixture", () => {
   });
 });
 
+describe("Top-Up purchase and refund cross the signed intake once", () => {
+  const PACK_VERSION_ID = "topup_100:2025-12-01T00:00:00.000Z";
+
+  async function seedTopupPackVersion(db: D1Database): Promise<void> {
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1000, 100000000, 10, ?2)`,
+      )
+      .bind(PACK_VERSION_ID, SNAPSHOT_FROM)
+      .run();
+  }
+
+  function topupPurchaseEvent(overrides: EventOverrides = {}): Record<string, unknown> {
+    return canonicalEvent({
+      type: "credit.top_up_purchased",
+      sequence: overrides.sequence ?? 1,
+      sourceEventId: overrides.sourceEventId ?? "evt-topup-buy-1",
+      payload: overrides.payload ?? {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId: PACK_VERSION_ID,
+        quantity: 2,
+        amountCents: 2000,
+      },
+    });
+  }
+
+  function topupRefundEvent(
+    overrides: EventOverrides & { kind?: "full" | "partial"; cumulative?: number } = {},
+  ): Record<string, unknown> {
+    return canonicalEvent({
+      type: "credit.top_up_refunded",
+      sequence: overrides.sequence ?? 2,
+      sourceEventId: overrides.sourceEventId ?? "evt-topup-refund-1",
+      payload: overrides.payload ?? {
+        purchaseRef: "buy-1",
+        refundId: overrides.sourceEventId ?? "evt-topup-refund-1",
+        kind: overrides.kind ?? "partial",
+        amountCents: 2000,
+        cumulativeAmountCents: overrides.cumulative ?? 500,
+      },
+    });
+  }
+
+  test("purchase, partial refund, full refund, replay and conflict stay lot-scoped", async () => {
+    const db = await fixtureDb();
+    await seedTopupPackVersion(db);
+
+    const purchase = topupPurchaseEvent();
+    const applied = await signedPost(db, purchase);
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({ outcome: "applied", sequence: 1 });
+    expect(await lotsOf(db)).toEqual([
+      {
+        id: `top_up:${WORKSPACE}:buy-1`,
+        source: "top_up",
+        granted_micros: 200_000_000,
+        remaining_micros: 200_000_000,
+        expires_at: null,
+        catalog_version_id: null,
+      },
+    ]);
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(200_000_000);
+
+    const replay = await signedPost(db, purchase);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ outcome: "duplicate", sequence: 1 });
+    const conflict = await signedPost(db, topupPurchaseEvent({
+      payload: {
+        purchaseRef: "buy-1",
+        packId: "topup_100",
+        packVersionId: PACK_VERSION_ID,
+        quantity: 1,
+        amountCents: 1000,
+      },
+    }));
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ outcome: "conflict" });
+
+    const partial = await signedPost(db, topupRefundEvent({ kind: "partial", cumulative: 500 }));
+    expect(partial.status).toBe(200);
+    expect(await partial.json()).toEqual({ outcome: "applied", sequence: 2 });
+    expect((await lotsOf(db))[0]?.remaining_micros).toBe(150_000_000);
+
+    const stale = await signedPost(
+      db,
+      topupRefundEvent({
+        sourceEventId: "evt-topup-refund-stale",
+        sequence: 3,
+        kind: "partial",
+        cumulative: 300,
+      }),
+    );
+    expect(stale.status).toBe(200);
+    expect(await stale.json()).toEqual({ outcome: "ignored_stale", sequence: 3 });
+
+    const full = await signedPost(
+      db,
+      topupRefundEvent({
+        sourceEventId: "evt-topup-refund-full",
+        sequence: 4,
+        kind: "full",
+        cumulative: 2000,
+      }),
+    );
+    expect(full.status).toBe(200);
+    expect(await full.json()).toEqual({ outcome: "applied", sequence: 4 });
+    expect((await lotsOf(db))[0]?.remaining_micros).toBe(0);
+    expect((await readWorkspaceBillingProjection(db, WORKSPACE))?.balanceMicros).toBe(0);
+    expect(await count(db, "billing_credit_entries")).toBe(3);
+  });
+
+  test("a signed refund for an unknown purchase is a 500 refusal that writes no receipt", async () => {
+    const db = await fixtureDb();
+    await seedTopupPackVersion(db);
+    const refused = await signedPost(
+      db,
+      topupRefundEvent({
+        sourceEventId: "evt-topup-refund-unknown",
+        payload: {
+          purchaseRef: "missing",
+          refundId: "refund-missing",
+          kind: "full",
+          amountCents: 1000,
+          cumulativeAmountCents: 1000,
+        },
+      }),
+    );
+    expect(refused.status).toBe(500);
+    expect(await refused.json()).toEqual({ outcome: "refused" });
+    expect(await count(db, "billing_events")).toBe(0);
+    expect(await lotsOf(db)).toEqual([]);
+  });
+});
+
 describe("optional paired proof", () => {
   const privateRoot = process.env.PRIVATE_ROOT ?? "";
 

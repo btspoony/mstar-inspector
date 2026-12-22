@@ -158,6 +158,30 @@ const GOLDEN_PAYLOAD_HASHES: ReadonlyArray<{
     },
     hash: "89bca26458fe98866d5ab2ada44bbd37d765326d9b75fbc69981d2341f64638d",
   },
+  {
+    type: "credit.top_up_purchased",
+    source: "gateway",
+    payload: {
+      purchaseRef: "buy-1",
+      packId: "topup_100",
+      packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+      quantity: 2,
+      amountCents: 2000,
+    },
+    hash: "6f062bb4a500aaa2a6b36c4b7f0e85325e1ed28a8bedd45498123fd32e3a650c",
+  },
+  {
+    type: "credit.top_up_refunded",
+    source: "gateway",
+    payload: {
+      purchaseRef: "buy-1",
+      refundId: "refund-1",
+      kind: "partial",
+      amountCents: 2000,
+      cumulativeAmountCents: 500,
+    },
+    hash: "5a554ab8ae5cf83b445d6f0bc7b99cbee34e0908e2e95dd9e9d4cb9e173eabc6",
+  },
 ];
 
 describe("billing contract constants", () => {

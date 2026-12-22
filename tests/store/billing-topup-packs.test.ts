@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, type TestD1 } from "./helpers";
 import {
   computeTopupGrantMicros,
+  computeTopupRevokeMicros,
   createTopupPack,
   listTopupCatalogVersions,
   listTopupPacks,
@@ -257,5 +258,15 @@ describe("the runtime Top-Up pack store", () => {
     expect(() => computeTopupGrantMicros(100_000_000, 0)).toThrow(/quantity/i);
     expect(() => computeTopupGrantMicros(100_000_000, 1.5)).toThrow(/quantity/i);
     expect(() => computeTopupGrantMicros(0, 1)).toThrow(/creditMicros/i);
+  });
+
+  test("computeTopupRevokeMicros rounds up proportionally, caps at remaining and refuses invalid inputs", () => {
+    expect(computeTopupRevokeMicros(200_000_000, 500, 2000)).toBe(50_000_000);
+    expect(computeTopupRevokeMicros(100, 1, 3)).toBe(34);
+    expect(computeTopupRevokeMicros(100, 5, 1)).toBe(100);
+    expect(computeTopupRevokeMicros(0, 1, 1)).toBe(0);
+    expect(() => computeTopupRevokeMicros(-1, 1, 1)).toThrow(/remainingMicros/i);
+    expect(() => computeTopupRevokeMicros(100, 0, 1)).toThrow(/deltaCents/i);
+    expect(() => computeTopupRevokeMicros(100, 1, 0)).toThrow(/remainingValueCents/i);
   });
 });

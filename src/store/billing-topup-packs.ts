@@ -380,3 +380,32 @@ export function computeTopupGrantMicros(creditMicros: number, quantity: number):
   }
   return Number(micros);
 }
+
+/**
+ * The micro-Credits a refund revokes from one Top-Up lot:
+ * `ceil(remainingMicros × deltaCents ÷ remainingValueCents)`, capped at the
+ * remaining balance. Exact BigInt arithmetic keeps the boundary trustworthy.
+ */
+export function computeTopupRevokeMicros(
+  remainingMicros: number,
+  deltaCents: number,
+  remainingValueCents: number,
+): number {
+  if (!Number.isSafeInteger(remainingMicros) || remainingMicros < 0) {
+    throw new Error(`remainingMicros must be a non-negative safe integer, got ${remainingMicros}`);
+  }
+  if (!Number.isSafeInteger(deltaCents) || deltaCents <= 0) {
+    throw new Error(`deltaCents must be a positive safe integer, got ${deltaCents}`);
+  }
+  if (!Number.isSafeInteger(remainingValueCents) || remainingValueCents <= 0) {
+    throw new Error(
+      `remainingValueCents must be a positive safe integer, got ${remainingValueCents}`,
+    );
+  }
+  if (remainingMicros === 0) return 0;
+  const numerator = BigInt(remainingMicros) * BigInt(deltaCents);
+  const denominator = BigInt(remainingValueCents);
+  const rounded = (numerator + denominator - 1n) / denominator;
+  const remaining = BigInt(remainingMicros);
+  return Number(rounded > remaining ? remaining : rounded);
+}
