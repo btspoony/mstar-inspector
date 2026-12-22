@@ -487,15 +487,16 @@ The response keeps `workspace`, `plan`, `subscription`, `projection`, `lots`,
   `totals.ledger` are the unfiltered workspace section totals; `totals.inbox`
   and `pagination.inbox.total` are the inbox count matching the current
   `inboxOutcome` and `inboxQuery`.
-- Every list query is bounded with `LIMIT ? OFFSET ?` and a deterministic order:
+- Every paginated list query is bounded with `LIMIT ? OFFSET ?` and a deterministic order:
   lots `sequence DESC`, ledger `created_at DESC, id DESC`, inbox `received_at DESC,
   source, source_event_id`. `inbox` rows expose `source`, `sourceEventId`,
   `sequence`, `type`, `occurredAt`, `effectiveAt`, `outcome`, and `receivedAt`.
 - `deferred` is pinned independently of `inboxPage`, `inboxOutcome`, and
-  `inboxQuery`, ordered `due_at ASC, source, source_event_id` and capped at
-  `WORKSPACE_BILLING_VIEW_LIMIT` (50) rows, with `{ source, sourceEventId, dueAt,
-  appliedAt, supersededAt }` per row. `totals.deferred` always counts every
-  deferred row for the workspace even when the `deferred` array is capped at 50.
+  `inboxQuery`, ordered `due_at ASC, source, source_event_id` and capped with `LIMIT`
+  only (no `OFFSET`) at `WORKSPACE_BILLING_VIEW_LIMIT` (50) rows, with `{ source,
+  sourceEventId, dueAt, appliedAt, supersededAt }` per row. `totals.deferred` always
+  counts every deferred row for the workspace even when the `deferred` array is
+  capped at 50.
 
 Workspaces table, standalone Credit grant, and wide billing Sheet UX:
 - On `WorkspacesPage`, line 1 shows the workspace name plus one mono slug
