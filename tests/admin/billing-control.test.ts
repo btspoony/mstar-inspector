@@ -421,35 +421,6 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
     );
     expect(blank.status).toBe(200);
     expect(((await blank.json()) as PagedBillingBody).pagination.inbox.total).toBe(125);
-
-    const literalPercent = await adminRequest(
-      db,
-      "/api/workspaces/ws-paged/billing?inboxQuery=%25&limit=50",
-      { method: "GET" },
-    );
-    expect(literalPercent.status).toBe(200);
-    const literalPercentBody = (await literalPercent.json()) as PagedBillingBody;
-    expect(literalPercentBody.inbox).toEqual([]);
-    expect(literalPercentBody.pagination.inbox).toEqual({ page: 1, limit: 50, total: 0, pageCount: 0 });
-    expect(literalPercentBody.totals.inbox).toBe(0);
-
-    const literalUnderscore = await adminRequest(
-      db,
-      "/api/workspaces/ws-paged/billing?inboxQuery=_&limit=50",
-      { method: "GET" },
-    );
-    expect(literalUnderscore.status).toBe(200);
-    const literalUnderscoreBody = (await literalUnderscore.json()) as PagedBillingBody;
-    expect(literalUnderscoreBody.inbox).toHaveLength(25);
-    expect(
-      literalUnderscoreBody.inbox.every((row) => row.type === "credit.comp_granted"),
-    ).toBe(true);
-    expect(literalUnderscoreBody.pagination.inbox).toEqual({
-      page: 1,
-      limit: 50,
-      total: 25,
-      pageCount: 1,
-    });
   });
 
   test("treats percent and underscore in inbox search as literal characters", async () => {
