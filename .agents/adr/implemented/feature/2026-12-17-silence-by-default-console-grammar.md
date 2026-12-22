@@ -62,7 +62,7 @@ both the Bots list and the App detail chain (`src/spa/pages/BotsPage.tsx:280`,
 keeps an `aria-hidden` Infinity icon inside a wrapper whose `title` and
 `sr-only` label carry `credits.unbounded` (`不限` / `no ceiling`) or
 `credits.unboundedOwn` (`不限（自有机器人）` / `unlimited (own bot)`)
-(`src/spa/pages/BotsPage.tsx:283-296`). The chain row's spend cell and capped
+(`src/spa/pages/BotsPage.tsx:283-299`). The chain row's spend cell and capped
 ceiling render pure numbers through `creditAmount`
 (`src/spa/pages/AppDetailPage.tsx:447,474`), and the disclosure label
 `apps.chain.detailCeiling` reads `每月上限 (Credits)` / `Monthly cap (Credits)`
