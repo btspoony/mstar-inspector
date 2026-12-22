@@ -10,7 +10,7 @@ import type { D1Like } from "../store/types";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LABEL_MAX_LENGTH = 64;
 
-export type ParseOpsKeyLabel = { ok: true; label: string } | { ok: false; error: string };
+type ParseOpsKeyLabel = { ok: true; label: string } | { ok: false; error: string };
 
 /** Validate the POST body shape before any store or encryption work. */
 export function parseOpsKeyLabel(body: unknown): ParseOpsKeyLabel {
@@ -36,7 +36,7 @@ export function isOpsKeyId(value: string): boolean {
   return UUID_PATTERN.test(value);
 }
 
-export type CreateOpsKeyOutcome =
+type CreateOpsKeyOutcome =
   | { kind: "ok"; key: OpsControlPlaneKeyMetadata; secret: string }
   | { kind: "limit_reached" }
   | { kind: "unconfigured" };
@@ -62,7 +62,7 @@ export function listOpsKeys(db: D1Like): Promise<OpsControlPlaneKeyMetadata[]> {
   return listOpsControlPlaneKeys(db);
 }
 
-export type RevokeOpsKeyOutcome =
+type RevokeOpsKeyOutcome =
   | { kind: "ok"; revokedAt: string }
   | { kind: "not_found" };
 
