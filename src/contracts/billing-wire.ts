@@ -651,6 +651,19 @@ export const BillingHandoffPayloadSchema = z.union([
     exp: moneyAtLeast(0),
     livemode: z.boolean().optional(),
   }),
+  z.strictObject({
+    version: z.literal(1),
+    commandId: nonEmptyString,
+    workspaceId: nonEmptyString,
+    kind: z.literal("credit.top_up_checkout"),
+    packId: nonEmptyString,
+    packVersionId: nonEmptyString,
+    quantity: moneyAtLeast(1),
+    returnUrl: nonEmptyString,
+    iat: moneyAtLeast(0),
+    exp: moneyAtLeast(0),
+    livemode: z.boolean().optional(),
+  }),
 ]);
 export type BillingHandoffPayload = z.infer<typeof BillingHandoffPayloadSchema>;
 
@@ -697,6 +710,20 @@ export function buildBillingHandoffPayload(input: {
         workspaceId,
         kind: "subscription.cancel",
         atPeriodEnd: true,
+        returnUrl,
+        iat,
+        exp,
+        ...livemodeStamp,
+      };
+    case "credit.top_up_checkout":
+      return {
+        version: 1,
+        commandId,
+        workspaceId,
+        kind: "credit.top_up_checkout",
+        packId: command.packId,
+        packVersionId: command.packVersionId,
+        quantity: command.quantity,
         returnUrl,
         iat,
         exp,

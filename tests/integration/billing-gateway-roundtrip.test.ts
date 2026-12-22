@@ -277,6 +277,26 @@ async function tenantCommand(
   return worker.fetch(await tenantRequest(path, body, origin), saasEnv(db));
 }
 
+async function topupCheckout(
+  db: D1Database,
+  body: Record<string, unknown>,
+  origin = "https://worker.local",
+): Promise<Response> {
+  const cookie = await createSessionValue("dana", null, SESSION_SECRET);
+  return worker.fetch(
+    new Request(`${origin}/dashboard/${WORKSPACE}/api/billing/top-up/checkout`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "content-type": "application/json",
+        Cookie: `${SESSION_COOKIE}=${cookie}`,
+      },
+      body: JSON.stringify(body),
+    }),
+    saasEnv(db),
+  );
+}
+
 type HandoffBody = {
   commandId: string;
   handoffUrl: string;
@@ -484,6 +504,94 @@ describe("tenant commands answer signed browser handoffs and write no entitlemen
     // A command records intent; only a canonical event changes entitlement.
     expect(await subscriptionRow(db)).toBeNull();
     expect(await count(db, "billing_credit_lots")).toBe(0);
+  });
+});
+
+describe("tenant Top-Up checkout pins the pack version across the real Worker", () => {
+  const PACK_VERSION_ID = "topup_100:2025-12-01T00:00:00.000Z";
+
+  test("catalog lists the active pack, checkout signs a pinned handoff, retry reuses it and a change conflicts", async () => {
+    const db = await fixtureDb();
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1000, 100000000, 10, ?2)`,
+      )
+      .bind(PACK_VERSION_ID, SNAPSHOT_FROM)
+      .run();
+
+    const cookie = await createSessionValue("dana", null, SESSION_SECRET);
+    const catalogRes = await worker.fetch(
+      new Request(`https://worker.local/dashboard/${WORKSPACE}/api/billing/catalog`, {
+        headers: { Accept: "application/json", Cookie: `${SESSION_COOKIE}=${cookie}` },
+      }),
+      saasEnv(db),
+    );
+    expect(catalogRes.status).toBe(200);
+    const catalog = (await catalogRes.json()) as { packs: Array<Record<string, unknown>> };
+    expect(catalog.packs).toEqual([
+      {
+        id: "topup_100",
+        name: "100 Credits",
+        priceCents: 1000,
+        creditMicros: 100_000_000,
+        maxQuantity: 10,
+        sortOrder: 10,
+        packVersionId: PACK_VERSION_ID,
+      },
+    ]);
+
+    const body = {
+      packId: "topup_100",
+      quantity: 2,
+      intentKey: "intent-roundtrip-topup-1",
+      priceCents: 1,
+      creditMicros: 999_999_999,
+    };
+    const first = await topupCheckout(db, body);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("cache-control")).toBe("no-store");
+    const firstBody = (await first.json()) as HandoffBody;
+    expect(firstBody.commandId).toBe(`${WORKSPACE}:credit.top_up_checkout:intent-roundtrip-topup-1`);
+    expect(firstBody.signature).toBe(await oracleSignature(SECRET, firstBody.payload));
+    const decoded = decodeHandoff(firstBody);
+    expect(BillingHandoffPayloadSchema.parse(decoded)).toEqual(decoded);
+    expect(decoded).toMatchObject({
+      version: 1,
+      kind: "credit.top_up_checkout",
+      workspaceId: WORKSPACE,
+      packId: "topup_100",
+      packVersionId: PACK_VERSION_ID,
+      quantity: 2,
+      returnUrl: `https://worker.local/dashboard/${WORKSPACE}/settings`,
+      livemode: false,
+    });
+    expect(JSON.stringify(decoded)).not.toContain("priceCents");
+    expect(JSON.stringify(decoded)).not.toContain("creditMicros");
+
+    const later = new Date(NOW + 60_000).toISOString();
+    await db
+      .prepare(
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES (?1, 'topup_100', ?2, 1200, 100000000, 10, ?2)`,
+      )
+      .bind(`topup_100:${later}`, later)
+      .run();
+
+    const retry = await topupCheckout(db, body);
+    expect(retry.status).toBe(200);
+    const retryBody = (await retry.json()) as HandoffBody;
+    expect(retryBody.commandId).toBe(firstBody.commandId);
+    expect(decodeHandoff(retryBody)).toMatchObject({ packVersionId: PACK_VERSION_ID, quantity: 2 });
+
+    const conflict = await topupCheckout(db, { ...body, quantity: 3 });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({
+      error: "billing_intent_conflict",
+      commandId: firstBody.commandId,
+    });
   });
 });
 

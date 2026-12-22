@@ -182,6 +182,7 @@ export type WireFixture = {
     checkout: BillingHandoffPayload;
     portal: BillingHandoffPayload;
     cancel: BillingHandoffPayload;
+    topupCheckout: BillingHandoffPayload;
   };
 };
 
@@ -250,6 +251,18 @@ export async function buildWireFixture(): Promise<WireFixture> {
         ...HANDOFF,
         commandId: handoffCommandId("subscription.cancel"),
         command: { kind: "subscription.cancel", atPeriodEnd: true },
+      }),
+    ),
+    topupCheckout: BillingHandoffPayloadSchema.parse(
+      buildBillingHandoffPayload({
+        ...HANDOFF,
+        commandId: handoffCommandId("credit.top_up_checkout"),
+        command: {
+          kind: "credit.top_up_checkout",
+          packId: "topup_100",
+          packVersionId: `topup_100:${GENERATED_AT}`,
+          quantity: 2,
+        },
       }),
     ),
   };

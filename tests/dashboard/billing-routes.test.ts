@@ -45,6 +45,44 @@ function seedUser(db: TestD1, login: string): string {
   return id;
 }
 
+function seedPack(
+  db: TestD1,
+  id: string,
+  name: string,
+  creditMicros: number,
+  maxQuantity: number,
+  sortOrder: number,
+  active: 0 | 1,
+  effectiveFrom: string,
+  priceCents: number | null,
+): void {
+  seed(
+    db,
+    "INSERT OR IGNORE INTO billing_topup_packs (id, name, credit_micros, max_quantity, sort_order, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    id,
+    name,
+    creditMicros,
+    maxQuantity,
+    sortOrder,
+    active,
+    TS,
+    TS,
+  );
+  seed(
+    db,
+    `INSERT INTO billing_topup_catalog_versions (
+       id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `${id}:${effectiveFrom}`,
+    id,
+    effectiveFrom,
+    priceCents,
+    creditMicros,
+    maxQuantity,
+    effectiveFrom,
+  );
+}
+
 function seedWorkspace(db: TestD1, id: string, slug: string): void {
   seed(
     db,
@@ -180,6 +218,7 @@ describe("route registration", () => {
     expect(access("post", "/api/billing/subscription/checkout")).toBe("write");
     expect(access("post", "/api/billing/subscription/portal")).toBe("write");
     expect(access("post", "/api/billing/subscription/cancel")).toBe("write");
+    expect(access("post", "/api/billing/top-up/checkout")).toBe("write");
   });
 });
 
@@ -278,6 +317,52 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     }
     expect(JSON.stringify(body)).not.toContain("rp");
     expect(JSON.stringify(body)).not.toContain("unlimited");
+  });
+
+  test("the catalog returns active priced packs in sort order with no RP keys", async () => {
+    const db = fixture();
+    await publishPlan(db, "pro", 2900);
+    seedPack(db, "topup_550", "550 Credits", 550_000_000, 10, 20, 1, "2026-01-01T00:00:00.000Z", 4900);
+    seedPack(db, "topup_100", "100 Credits", 100_000_000, 10, 10, 1, "2026-01-01T00:00:00.000Z", 1000);
+    seedPack(db, "topup_hidden", "Hidden", 100_000_000, 10, 5, 0, "2026-01-01T00:00:00.000Z", 1000);
+    seedPack(db, "topup_free", "Unpriced", 100_000_000, 10, 15, 1, "2026-01-01T00:00:00.000Z", null);
+
+    const res = await call(db, "/ws-acme/api/billing/catalog", {
+      login: "frank",
+      env: commandEnv(),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      checkoutOpen: boolean;
+      plans: unknown[];
+      packs: Array<Record<string, unknown>>;
+    };
+    expect(body.checkoutOpen).toBe(true);
+    expect(body.plans).toHaveLength(1);
+    expect(body.packs).toEqual([
+      {
+        id: "topup_100",
+        name: "100 Credits",
+        priceCents: 1000,
+        creditMicros: 100_000_000,
+        maxQuantity: 10,
+        sortOrder: 10,
+        packVersionId: "topup_100:2026-01-01T00:00:00.000Z",
+      },
+      {
+        id: "topup_550",
+        name: "550 Credits",
+        priceCents: 4900,
+        creditMicros: 550_000_000,
+        maxQuantity: 10,
+        sortOrder: 20,
+        packVersionId: "topup_550:2026-01-01T00:00:00.000Z",
+      },
+    ]);
+    for (const pack of body.packs) {
+      for (const key of Object.keys(pack)) expect(key.toLowerCase()).not.toContain("rp");
+    }
+    expect(JSON.stringify(body.packs)).not.toMatch(/rp_per|rpPer|monthlyRp/i);
   });
 
   test("the catalog reports checkout closed when the kill-switch is off", async () => {

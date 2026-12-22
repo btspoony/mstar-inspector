@@ -200,6 +200,31 @@ describe("the shared billing wire fixture", () => {
       kind: "subscription.cancel",
       atPeriodEnd: true,
     });
+    expect(fixture.handoffPayloads.topupCheckout).toMatchObject({
+      version: 1,
+      commandId: "ws_1:credit.top_up_checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      workspaceId: "ws_1",
+      kind: "credit.top_up_checkout",
+      packId: "topup_100",
+      packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+      quantity: 2,
+    });
+    expect("priceCents" in fixture.handoffPayloads.topupCheckout).toBe(false);
+    expect("creditMicros" in fixture.handoffPayloads.topupCheckout).toBe(false);
+    expect(Object.keys(fixture.handoffPayloads.topupCheckout).sort()).toEqual(
+      [
+        "version",
+        "commandId",
+        "workspaceId",
+        "kind",
+        "packId",
+        "packVersionId",
+        "quantity",
+        "returnUrl",
+        "iat",
+        "exp",
+      ].sort(),
+    );
 
     const form = BillingHandoffFormSchema.parse(
       Object.fromEntries(new URLSearchParams(fixture.handoffRequest.formBody)),
@@ -339,6 +364,12 @@ describe("the shared billing wire fixture", () => {
       },
       { kind: "subscription.portal" },
       { kind: "subscription.cancel", atPeriodEnd: true },
+      {
+        kind: "credit.top_up_checkout",
+        packId: "topup_100",
+        packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+        quantity: 2,
+      },
     ];
     for (const command of commands) {
       const unstamped = buildBillingHandoffPayload({ ...base, command });
@@ -362,6 +393,55 @@ describe("the shared billing wire fixture", () => {
         false,
       );
     }
+  });
+});
+
+describe("the Top-Up checkout handoff wire", () => {
+  const base = {
+    commandId: "ws_1:credit.top_up_checkout:fixture-intent",
+    workspaceId: "ws_1",
+    command: {
+      kind: "credit.top_up_checkout" as const,
+      packId: "topup_100",
+      packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+      quantity: 2,
+    },
+    returnUrl: "https://inspector.test/dashboard/ws_ref/settings",
+    iat: 1800000000,
+    exp: 1800000300,
+  };
+
+  test("the builder emits packId, packVersionId and quantity in canonical key order", () => {
+    const payload = buildBillingHandoffPayload(base);
+    expect(payload).toEqual({
+      version: 1,
+      commandId: base.commandId,
+      workspaceId: "ws_1",
+      kind: "credit.top_up_checkout",
+      packId: "topup_100",
+      packVersionId: "topup_100:2026-12-01T00:00:00.000Z",
+      quantity: 2,
+      returnUrl: base.returnUrl,
+      iat: 1800000000,
+      exp: 1800000300,
+    });
+    expect(BillingHandoffPayloadSchema.parse(payload)).toEqual(payload);
+    expect(JSON.stringify(BillingHandoffPayloadSchema.parse(payload))).toBe(JSON.stringify(payload));
+  });
+
+  test("the schema refuses a missing identity, a non-positive quantity and any client price or Credit field", () => {
+    const valid = buildBillingHandoffPayload(base);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, packId: "" }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, packVersionId: undefined }).success).toBe(
+      false,
+    );
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, quantity: 0 }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, quantity: 1.5 }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, priceCents: 1000 }).success).toBe(false);
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, creditMicros: 100_000_000 }).success).toBe(
+      false,
+    );
+    expect(BillingHandoffPayloadSchema.safeParse({ ...valid, amountCents: 1000 }).success).toBe(false);
   });
 });
 

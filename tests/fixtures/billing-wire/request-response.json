@@ -159,6 +159,18 @@
       "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
       "iat": 1800000000,
       "exp": 1800000300
+    },
+    "topupCheckout": {
+      "version": 1,
+      "commandId": "ws_1:credit.top_up_checkout:8f14e45f-ceea-467f-a7ba-2d1c6d2c0a11",
+      "workspaceId": "ws_1",
+      "kind": "credit.top_up_checkout",
+      "packId": "topup_100",
+      "packVersionId": "topup_100:2026-12-01T00:00:00.000Z",
+      "quantity": 2,
+      "returnUrl": "https://inspector.test/dashboard/ws_ref/settings",
+      "iat": 1800000000,
+      "exp": 1800000300
     }
   }
 }

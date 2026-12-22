@@ -254,12 +254,19 @@ export const BILLING_COMMAND_KINDS = Object.freeze([
   "subscription.checkout",
   "subscription.portal",
   "subscription.cancel",
+  "credit.top_up_checkout",
 ] as const);
 
 export type BillingGatewayCommandPayload =
   | { kind: "subscription.checkout"; planId: string; catalogVersionId: string }
   | { kind: "subscription.portal" }
-  | { kind: "subscription.cancel"; atPeriodEnd: true };
+  | { kind: "subscription.cancel"; atPeriodEnd: true }
+  | {
+      kind: "credit.top_up_checkout";
+      packId: string;
+      packVersionId: string;
+      quantity: number;
+    };
 
 export type BillingGatewayCommandStatus = "pending" | "sent" | "failed";
 
