@@ -349,6 +349,29 @@ describe("workspace settings tabs", () => {
     }
   });
 
+  test("default-policy navigation keeps destination tab=settings without Settings replaceState", async () => {
+    const destination = "/dashboard/ws_acme/repos/all?tab=settings";
+    const page = await mountCanonicalSpy("?tab=configuration");
+    try {
+      const link = page.container.querySelector(`a[href="${destination}"]`);
+      expect(link).not.toBeNull();
+      const scope = globalThis as unknown as Record<string, unknown>;
+      const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+      scope.PopStateEvent = page.win.PopStateEvent;
+      try {
+        await click(page.win, link);
+      } finally {
+        if (prevPopState === undefined) delete scope.PopStateEvent;
+        else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+      }
+      await flush();
+      expect(`${page.win.location.pathname}${page.win.location.search}`).toBe(destination);
+      expect(page.counts()).toEqual({ replaced: 0, pushed: 1, popstates: 1 });
+    } finally {
+      await page.close();
+    }
+  });
+
   test("valid billing/configuration deep links do not rewrite URL or fire history events", async () => {
     for (const search of ["?tab=billing&foo=keep", "?foo=keep&tab=configuration", "?tab=plan-usage"]) {
       const page = await mountCanonicalSpy(search, { hash: "#billing" });

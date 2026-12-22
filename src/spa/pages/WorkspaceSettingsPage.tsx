@@ -6,7 +6,7 @@ import type { SpaBoot } from "../boot";
 import { SettingsRow } from "../components/SettingsRow";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
-import { workspaceRefOf } from "../routes";
+import { matchSpaRoute, workspaceRefOf } from "../routes";
 import { workspaceMembershipForRef } from "../shell";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
@@ -60,6 +60,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
 
   useEffect(() => {
     const onPopState = () => {
+      if (matchSpaRoute(window.location.pathname)?.page !== "settings") return;
       const nextTab = parseWorkspaceSettingsTab(window.location.search, allowedRef.current);
       canonicalizeTabSearch(nextTab);
       setTab(nextTab);
@@ -70,6 +71,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
 
   // Plan or membership changes can make the current tab unavailable after render.
   useEffect(() => {
+    if (matchSpaRoute(window.location.pathname)?.page !== "settings") return;
     canonicalizeTabSearch(activeTab);
   });
 
