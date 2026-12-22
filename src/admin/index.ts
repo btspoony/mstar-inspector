@@ -1527,6 +1527,16 @@ function parseWorkspaceBillingQuery(get: (name: string) => string | undefined): 
     limit = parsed;
   }
 
+  for (const [name, page] of [
+    ["lotsPage", lotsPage],
+    ["ledgerPage", ledgerPage],
+    ["inboxPage", inboxPage],
+  ] as const) {
+    if (!Number.isSafeInteger((page - 1) * limit)) {
+      return { ok: false, error: `${name} is out of range for limit ${limit}` };
+    }
+  }
+
   const rawOutcome = get("inboxOutcome");
   let inboxOutcome: WorkspaceBillingInboxOutcome | null = null;
   if (rawOutcome !== undefined) {

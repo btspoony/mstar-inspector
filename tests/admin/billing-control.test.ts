@@ -446,8 +446,11 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
       ["lotsPage=abc", "lotsPage must be a positive integer"],
       ["lotsPage=1.5", "lotsPage must be a positive integer"],
       ["lotsPage=9007199254740992", "lotsPage must be a positive integer"],
+      ["lotsPage=9007199254740991&limit=100", "lotsPage is out of range for limit 100"],
       ["ledgerPage=0", "ledgerPage must be a positive integer"],
+      ["ledgerPage=9007199254740991&limit=100", "ledgerPage is out of range for limit 100"],
       ["inboxPage=0", "inboxPage must be a positive integer"],
+      ["inboxPage=9007199254740991&limit=100", "inboxPage is out of range for limit 100"],
       ["inboxOutcome=unknown", "inboxOutcome must be one of applied, ignored_stale, deferred"],
       ["inboxOutcome=", "inboxOutcome must be one of applied, ignored_stale, deferred"],
     ];
