@@ -861,6 +861,7 @@ describe("Ops commercial Top-Up packs", () => {
         },
       });
 
+      jest.setSystemTime(new Date("2026-12-21T12:01:00.000Z"));
       const updated = await opsFetch({
         env: envFor(db),
         method: "POST",
@@ -880,7 +881,7 @@ describe("Ops commercial Top-Up packs", () => {
           sortOrder: 20,
           active: false,
           createdAt: NOW,
-          updatedAt: NOW,
+          updatedAt: "2026-12-21T12:01:00.000Z",
         },
       });
 
@@ -956,6 +957,43 @@ describe("Ops commercial Top-Up packs", () => {
       ).toEqual([
         { actor_login: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}`, action: "topup_pack.update" },
       ]);
+    });
+  });
+
+  test("a same-millisecond second upsert returns 409 and writes no second audit or snapshot", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      await seedActiveKey(db);
+      seed(
+        db,
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES ('topup_100:2026-12-01T00:00:00.000Z', 'topup_100', ?, 1000, 100000000, 10, ?)`,
+        "2026-12-01T00:00:00.000Z",
+        "2026-12-01T00:00:00.000Z",
+      );
+      const first = await opsFetch({
+        env: envFor(db),
+        method: "POST",
+        path: TOPUP_PACKS_PATH,
+        body: JSON.stringify({ id: "topup_100", creditMicros: 150_000_000 }),
+      });
+      expect(first.status).toBe(200);
+      const second = await opsFetch({
+        env: envFor(db),
+        method: "POST",
+        path: TOPUP_PACKS_PATH,
+        body: JSON.stringify({ id: "topup_100", maxQuantity: 5 }),
+      });
+      expect(second.status).toBe(409);
+      expectNoStore(second);
+      const audit = db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get() as {
+        n: number;
+      };
+      const versions = db.raw
+        .query("SELECT COUNT(*) AS n FROM billing_topup_catalog_versions")
+        .get() as { n: number };
+      expect({ audit: audit.n, versions: versions.n }).toEqual({ audit: 1, versions: 2 });
     });
   });
 

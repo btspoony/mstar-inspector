@@ -8,6 +8,7 @@ import type { DashboardD1 } from "../dashboard/users";
 import {
   createTopupPack,
   readTopupPack,
+  TopupPackConflictError,
   updateTopupPack,
   type BillingTopupPack,
   type UpdateBillingTopupPackInput,
@@ -185,9 +186,18 @@ export async function runTopupPackUpdate(
 ): Promise<TopupPackCommandResult<BillingTopupPack>> {
   const parsed = parsePatchBody(body);
   if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
-  const pack = await updateTopupPack(db, packId, parsed.value, nowIso, actorLogin);
-  if (pack === null) return { ok: false, status: 404, error: `pack ${JSON.stringify(packId)} not found` };
-  return { ok: true, value: pack };
+  try {
+    const pack = await updateTopupPack(db, packId, parsed.value, nowIso, actorLogin);
+    if (pack === null) {
+      return { ok: false, status: 404, error: `pack ${JSON.stringify(packId)} not found` };
+    }
+    return { ok: true, value: pack };
+  } catch (err) {
+    if (err instanceof TopupPackConflictError) {
+      return { ok: false, status: 409, error: err.message };
+    }
+    throw err;
+  }
 }
 
 export type TopupPackUpsertOutcome = {
@@ -226,7 +236,14 @@ export async function runTopupPackUpsert(
   }
   const parsed = parsePatchFields(mutable);
   if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
-  const pack = await updateTopupPack(db, id, parsed.value, nowIso, actorLogin);
-  if (pack === null) return { ok: false, status: 404, error: `pack ${JSON.stringify(id)} not found` };
-  return { ok: true, value: { created: false, pack } };
+  try {
+    const pack = await updateTopupPack(db, id, parsed.value, nowIso, actorLogin);
+    if (pack === null) return { ok: false, status: 404, error: `pack ${JSON.stringify(id)} not found` };
+    return { ok: true, value: { created: false, pack } };
+  } catch (err) {
+    if (err instanceof TopupPackConflictError) {
+      return { ok: false, status: 409, error: err.message };
+    }
+    throw err;
+  }
 }

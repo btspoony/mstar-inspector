@@ -10,6 +10,7 @@ import {
   quoteTopupPacks,
   readTopupCatalogVersion,
   readTopupPack,
+  TopupPackConflictError,
   updateTopupPack,
 } from "../../src/store/billing-topup-packs";
 
@@ -254,6 +255,83 @@ describe("the runtime Top-Up pack store", () => {
     expect(updated?.creditMicros).toBe(150_000_000);
     expect(versionRows(database)).toHaveLength(1);
     expect(await updateTopupPack(database, "ghost", { name: "x" }, LATER, ACTOR)).toBeNull();
+  });
+
+  test("a stale-read race throws a conflict and writes neither snapshot nor audit", async () => {
+    const database = db();
+    insertVersion(database, { effectiveFrom: AT, priceCents: 1000 });
+    let raced = false;
+    const racingDb = {
+      prepare: database.prepare.bind(database),
+      async batch(statements: Parameters<TestD1["batch"]>[0]) {
+        if (!raced) {
+          raced = true;
+          await updateTopupPack(
+            database,
+            "topup_100",
+            { creditMicros: 130_000_000 },
+            MARCH,
+            "winner",
+          );
+        }
+        return database.batch(statements);
+      },
+    };
+    await expect(
+      updateTopupPack(
+        racingDb,
+        "topup_100",
+        { creditMicros: 120_000_000 },
+        LATER,
+        "loser",
+      ),
+    ).rejects.toBeInstanceOf(TopupPackConflictError);
+
+    expect(await readTopupPack(database, "topup_100")).toMatchObject({
+      creditMicros: 130_000_000,
+      updatedAt: MARCH,
+    });
+    expect(versionRows(database)).toEqual([
+      {
+        id: `topup_100:${AT}`,
+        pack_id: "topup_100",
+        effective_from: AT,
+        price_cents: 1000,
+        credit_micros: 100_000_000,
+        max_quantity: 10,
+      },
+      {
+        id: `topup_100:${MARCH}`,
+        pack_id: "topup_100",
+        effective_from: MARCH,
+        price_cents: 1000,
+        credit_micros: 130_000_000,
+        max_quantity: 10,
+      },
+    ]);
+    expect(
+      database.raw
+        .query("SELECT actor_login, action, target_id FROM platform_audit_events")
+        .all(),
+    ).toEqual([{ actor_login: "winner", action: "topup_pack.update", target_id: "topup_100" }]);
+  });
+
+  test("a second update at the same instant throws a conflict without writing", async () => {
+    const database = db();
+    insertVersion(database, { effectiveFrom: AT, priceCents: 1000 });
+    await updateTopupPack(database, "topup_100", { creditMicros: 120_000_000 }, LATER, ACTOR);
+    await expect(
+      updateTopupPack(database, "topup_100", { maxQuantity: 5 }, LATER, ACTOR),
+    ).rejects.toBeInstanceOf(TopupPackConflictError);
+    expect(versionRows(database)).toHaveLength(2);
+    expect(
+      (database.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get() as { n: number }).n,
+    ).toBe(1);
+    expect(await readTopupPack(database, "topup_100")).toMatchObject({
+      creditMicros: 120_000_000,
+      maxQuantity: 10,
+      updatedAt: LATER,
+    });
   });
 
   test("updating terms with a historical purchase keeps prior snapshot and purchase untouched", async () => {

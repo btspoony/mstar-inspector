@@ -255,10 +255,25 @@ export async function quoteTopupPack(
   };
 }
 
+/** A pack update lost a race against a concurrent writer or snapshot conflict. */
+export class TopupPackConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TopupPackConflictError";
+  }
+}
+
 const AUDIT_INSERT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
   VALUES (?1, ?2, ?3, 'topup_pack', ?4, ?5, ?6)`;
+
+/** Update-path audit insert: skipped when the preceding pack UPDATE changed zero rows. */
+const AUDIT_INSERT_IF_UPDATED_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  SELECT ?1, ?2, ?3, 'topup_pack', ?4, ?5, ?6
+  WHERE changes() > 0`;
 
 function packAuditDetail(
   before: BillingTopupPack | null,
@@ -339,6 +354,11 @@ export async function updateTopupPack(
 ): Promise<BillingTopupPack | null> {
   const existing = await readTopupPack(db, packId);
   if (existing === null) return null;
+  if (existing.updatedAt === nowIso) {
+    throw new TopupPackConflictError(
+      `pack ${JSON.stringify(packId)} was already written at ${nowIso}`,
+    );
+  }
   const next = {
     name: patch.name ?? existing.name,
     creditMicros: patch.creditMicros ?? existing.creditMicros,
@@ -350,12 +370,25 @@ export async function updateTopupPack(
     db
       .prepare(
         `UPDATE billing_topup_packs
-            SET name = ?2, credit_micros = ?3, max_quantity = ?4, sort_order = ?5,
-                active = ?6, updated_at = ?7
-          WHERE id = ?1`,
+            SET name = ?8, credit_micros = ?9, max_quantity = ?10, sort_order = ?11,
+                active = ?12, updated_at = ?13
+          WHERE id = ?1
+            AND updated_at = ?2
+            AND name = ?3
+            AND credit_micros = ?4
+            AND max_quantity = ?5
+            AND sort_order = ?6
+            AND active = ?7
+            AND updated_at <> ?13`,
       )
       .bind(
         packId,
+        existing.updatedAt,
+        existing.name,
+        existing.creditMicros,
+        existing.maxQuantity,
+        existing.sortOrder,
+        existing.active ? 1 : 0,
         next.name,
         next.creditMicros,
         next.maxQuantity,
@@ -374,7 +407,9 @@ export async function updateTopupPack(
           .prepare(
             `INSERT INTO billing_topup_catalog_versions (
                id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+             )
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             WHERE changes() > 0`,
           )
           .bind(
             `${packId}:${nowIso}`,
@@ -400,7 +435,7 @@ export async function updateTopupPack(
   };
   statements.push(
     db
-      .prepare(AUDIT_INSERT_SQL)
+      .prepare(AUDIT_INSERT_IF_UPDATED_SQL)
       .bind(
         crypto.randomUUID(),
         auditActor,
@@ -410,7 +445,18 @@ export async function updateTopupPack(
         nowIso,
       ),
   );
-  await db.batch(statements);
+  let results;
+  try {
+    results = await db.batch(statements);
+  } catch (err) {
+    if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+      throw new TopupPackConflictError(`pack ${JSON.stringify(packId)} snapshot already exists at ${nowIso}`);
+    }
+    throw err;
+  }
+  if ((results[0]?.meta.changes ?? 0) === 0) {
+    throw new TopupPackConflictError(`pack ${JSON.stringify(packId)} was updated concurrently`);
+  }
   return updated;
 }
 

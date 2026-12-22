@@ -281,6 +281,33 @@ describe("Admin Top-Up pack routes", () => {
     });
   });
 
+  test("a same-millisecond second PATCH returns 409 with no second audit or snapshot", async () => {
+    await withSystemTime("2026-12-22T12:30:00.000Z", async () => {
+      const db = fixture();
+      insertVersion(db, AT, 1000);
+      const first = await adminRequest(db, `${PACK_PATH}/topup_100`, {
+        method: "PATCH",
+        body: { creditMicros: 120_000_000 },
+      });
+      expect(first.status).toBe(200);
+      const before = { audit: auditRows(db).length, versions: versionRows(db).length };
+      expect(before).toEqual({ audit: 1, versions: 2 });
+
+      const second = await adminRequest(db, `${PACK_PATH}/topup_100`, {
+        method: "PATCH",
+        body: { maxQuantity: 5 },
+      });
+      expect(second.status).toBe(409);
+      expect(await second.json()).toEqual({ error: expect.stringContaining("already written") });
+      expect({ audit: auditRows(db).length, versions: versionRows(db).length }).toEqual(before);
+      expect(versionRows(db).at(-1)).toMatchObject({
+        effective_from: "2026-12-22T12:30:00.000Z",
+        credit_micros: 120_000_000,
+        max_quantity: 10,
+      });
+    });
+  });
+
   test("PATCH refuses id in the body and writes nothing", async () => {
     const db = fixture();
     const res = await adminRequest(db, `${PACK_PATH}/topup_100`, {
