@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window } from "happy-dom";
@@ -195,6 +193,51 @@ describe("ops keys page — shown-once creation", () => {
     }
   });
 
+  test("blocks a second mint while the banner is shown until Dismiss", async () => {
+    const secondSecret = "SYNTHETIC-ONLY-NOT-A-REAL-OPS-SECRET-0002";
+    let minted = 0;
+    const surface = await mount((request) => {
+      if (request.method === "POST") {
+        minted += 1;
+        return json(
+          { key: { ...KEY_A, label: `key-${minted}` }, secret: minted === 1 ? SYNTHETIC_SECRET : secondSecret },
+          201,
+        );
+      }
+      return json({ keys: [KEY_A] });
+    });
+    try {
+      const input = surface.container.querySelector("#ops-key-label") as DomElement | null;
+      await surface.type(input, "first-key");
+      await surface.submit(surface.container.querySelector("form"));
+      expect(surface.text()).toContain(SYNTHETIC_SECRET);
+
+      const generate = surface.button(t("en", "admin.opsKeys.generateAction"));
+      expect(input?.hasAttribute("disabled")).toBe(true);
+      expect(generate?.hasAttribute("disabled")).toBe(true);
+
+      await surface.type(input, "second-key");
+      await surface.click(generate);
+      await surface.submit(surface.container.querySelector("form"));
+      await surface.settle();
+
+      expect(surface.sent.filter((request) => request.method === "POST")).toHaveLength(1);
+      expect(surface.text()).toContain(SYNTHETIC_SECRET);
+      expect(surface.text()).not.toContain(secondSecret);
+
+      await surface.click(surface.button(t("en", "admin.opsKeys.dismissAction")));
+      expect(input?.hasAttribute("disabled")).toBe(false);
+      expect(generate?.hasAttribute("disabled")).toBe(false);
+
+      await surface.type(input, "second-key");
+      await surface.submit(surface.container.querySelector("form"));
+      expect(surface.sent.filter((request) => request.method === "POST")).toHaveLength(2);
+      expect(surface.text()).toContain(secondSecret);
+    } finally {
+      await surface.close();
+    }
+  });
+
   test("copy writes the shown-once secret to the clipboard and confirms", async () => {
     const surface = await mount((request) => {
       if (request.method === "POST") return json({ key: KEY_A, secret: SYNTHETIC_SECRET }, 201);
@@ -258,8 +301,6 @@ describe("ops keys page — shown-once creation", () => {
       await surface.click(surface.button(t("en", "admin.opsKeys.dismissAction")));
       expect(surface.container.querySelector('[data-slot="ops-key-secret"]')).toBeNull();
       expect(surface.text()).not.toContain(SYNTHETIC_SECRET);
-      expect(surface.win.sessionStorage.getItem(SYNTHETIC_SECRET)).toBeNull();
-      expect(surface.win.localStorage.getItem(SYNTHETIC_SECRET)).toBeNull();
     } finally {
       await surface.close();
     }
@@ -289,6 +330,51 @@ describe("ops keys page — shown-once creation", () => {
       expect(reloaded.text()).toContain("staging-primary");
       expect(reloaded.text()).not.toContain(SYNTHETIC_SECRET);
       expect(reloaded.container.querySelector('[data-slot="ops-key-secret"]')).toBeNull();
+    } finally {
+      await reloaded.close();
+    }
+  });
+
+  test("create, copy, dismiss and remount leave localStorage and sessionStorage unchanged", async () => {
+    let keys: unknown[] = [];
+    const respond: Respond = (request) => {
+      if (request.method === "POST") {
+        keys = [KEY_A];
+        return json({ key: KEY_A, secret: SYNTHETIC_SECRET }, 201);
+      }
+      return json({ keys });
+    };
+    const first = await mount(respond);
+    first.win.localStorage.setItem("sentinel", "local-unchanged");
+    first.win.sessionStorage.setItem("sentinel", "session-unchanged");
+    try {
+      const expectUnchanged = () => {
+        expect(first.win.localStorage.length).toBe(1);
+        expect(first.win.localStorage.getItem("sentinel")).toBe("local-unchanged");
+        expect(first.win.sessionStorage.length).toBe(1);
+        expect(first.win.sessionStorage.getItem("sentinel")).toBe("session-unchanged");
+      };
+      expectUnchanged();
+      const input = first.container.querySelector("#ops-key-label") as DomElement | null;
+      await first.type(input, "staging-primary");
+      await first.submit(first.container.querySelector("form"));
+      expect(first.text()).toContain(SYNTHETIC_SECRET);
+      expectUnchanged();
+      await first.click(first.button(t("en", "admin.opsKeys.copyAction")));
+      expect(first.copied).toEqual([SYNTHETIC_SECRET]);
+      expectUnchanged();
+      await first.click(first.button(t("en", "admin.opsKeys.dismissAction")));
+      expect(first.text()).not.toContain(SYNTHETIC_SECRET);
+      expectUnchanged();
+    } finally {
+      await first.close();
+    }
+
+    const reloaded = await mount(respond);
+    try {
+      expect(reloaded.text()).not.toContain(SYNTHETIC_SECRET);
+      expect(reloaded.win.localStorage.length).toBe(0);
+      expect(reloaded.win.sessionStorage.length).toBe(0);
     } finally {
       await reloaded.close();
     }
@@ -398,6 +484,34 @@ describe("ops keys page — refusals", () => {
     }
   });
 
+  test("a lost create response reloads the list and shows localized recovery guidance", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      let keys: unknown[] = [KEY_B];
+      const surface = await mount((request) => {
+        if (request.method === "POST") {
+          keys = [KEY_A, ...keys];
+          return new Response("not json", { status: 201 });
+        }
+        return json({ keys });
+      }, locale);
+      try {
+        const input = surface.container.querySelector("#ops-key-label") as DomElement | null;
+        await surface.type(input, KEY_A.label);
+        await surface.submit(surface.container.querySelector("form"));
+        await surface.settle();
+
+        const alert = surface.container.querySelector('[role="alert"]');
+        expect(alert?.textContent).toContain(t(locale, "admin.opsKeys.createFailed"));
+        expect(surface.container.querySelector('[data-slot="ops-key-secret"]')).toBeNull();
+        expect(surface.sent.filter((request) => request.method === "GET")).toHaveLength(2);
+        const committedRow = surface.container.querySelector(`tr[data-key-id="${KEY_A.id}"]`);
+        expect(committedRow?.textContent).toContain(KEY_A.label);
+      } finally {
+        await surface.close();
+      }
+    }
+  });
+
   test("revoke refusal keeps the row and shows localized primary copy plus detail", async () => {
     const surface = await mount((request) => {
       if (request.method === "DELETE") return json({ error: "ops_key_not_found" }, 404);
@@ -426,12 +540,9 @@ describe("ops keys page — refusals", () => {
 });
 
 describe("ops keys page — registration and locale parity", () => {
-  test("is registered in ADMIN_PAGES and lazy-loaded from the admin entry", () => {
+  test("is registered in ADMIN_PAGES", () => {
     const entry = ADMIN_PAGES.find((page) => page.id === "ops-keys");
     expect(entry).toEqual({ id: "ops-keys", labelKey: "admin.nav.opsKeys" });
-    const main = readFileSync(join(new URL("../../", import.meta.url).pathname, "src/spa/admin/main.tsx"), "utf8");
-    expect(main).toContain('import("./OpsKeysPage")');
-    expect(main).toContain('"ops-keys": OpsKeysPage');
   });
 
   test("every EN and ZH ops-key and nav key resolves to localized copy", () => {

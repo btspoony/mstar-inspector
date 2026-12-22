@@ -200,7 +200,7 @@ describe("ops control plane key mint", () => {
     expect((await mint(db, "sixth", "2026-12-22T10:10:00.000Z")).kind).toBe("ok");
   });
 
-  test("concurrent mint attempts never exceed the active cap", async () => {
+  test("sequential mint attempts never exceed the active cap", async () => {
     const db = createMigratedTestD1();
     const results = await Promise.all(
       Array.from({ length: 6 }, (_, index) =>

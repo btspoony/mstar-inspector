@@ -51,6 +51,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (creating || shown !== null) return;
     setRefusal(null);
     setCreating(true);
     try {
@@ -61,6 +62,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
       setCopied(false);
       reload();
     } catch (error) {
+      reload();
       const generic = t(locale, "admin.opsKeys.createFailed");
       setRefusal(
         error instanceof AdminWriteError
@@ -219,9 +221,15 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
                       onChange={(event) => setLabel(event.target.value)}
                       placeholder={t(locale, "admin.opsKeys.labelPlaceholder")}
                       required
+                      disabled={shown !== null}
                     />
                   </label>
-                  <Button type="submit" size="sm" disabled={creating} status={creating ? "loading" : undefined}>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={creating || shown !== null}
+                    status={creating ? "loading" : undefined}
+                  >
                     {t(locale, "admin.opsKeys.generateAction")}
                   </Button>
                 </form>
