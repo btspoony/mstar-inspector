@@ -3305,7 +3305,7 @@ describe("Workspace billing Sheet (Variant B)", () => {
       expect(deferredPanel?.querySelector('code[title="evt_def_000_zyxwvutsrqponml"]')).not.toBeNull();
 
       const ordered = [...panel.querySelectorAll('[data-slot="billing-deferred-panel"], table')];
-      expect(ordered[0]).toBe(deferredPanel);
+      expect(ordered[0] ?? null).toBe(deferredPanel);
       expect(ordered[1]?.tagName.toLowerCase()).toBe("table");
 
       // Changing inbox filter and reaching page 2 never filters or unpins the deferred panel.
