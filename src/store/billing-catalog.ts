@@ -25,7 +25,11 @@ import type { BillingCatalogVersion } from "../contracts/billing";
 import { CREDIT_MICROS_PER_CREDIT } from "../contracts/billing";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FREE_PLAN_ID } from "../dashboard/entitlement";
-import { coveringTopupCatalogVersion, readTopupPack } from "./billing-topup-packs";
+import {
+  coveringTopupCatalogVersion,
+  readTopupPack,
+  type BillingTopupCatalogVersion,
+} from "./billing-topup-packs";
 import { planMonthlyRp, resolveQuotaProfile } from "./quota-store";
 import type { D1Like, D1StatementLike } from "./types";
 
@@ -916,23 +920,11 @@ type PackTerms = {
   maxQuantity: number;
 };
 
-type TopupVersionRow = {
-  id: string;
-  pack_id: string;
-  effective_from: string;
-  price_cents: number | null;
-  credit_micros: number;
-  max_quantity: number;
-  created_at: string;
-};
-
-const TOPUP_VERSION_COLUMNS = `id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at`;
-
-function samePackTerms(row: TopupVersionRow, terms: PackTerms): boolean {
+function samePackTerms(row: BillingTopupCatalogVersion, terms: PackTerms): boolean {
   return (
-    row.price_cents === terms.priceCents &&
-    row.credit_micros === terms.creditMicros &&
-    row.max_quantity === terms.maxQuantity
+    row.priceCents === terms.priceCents &&
+    row.creditMicros === terms.creditMicros &&
+    row.maxQuantity === terms.maxQuantity
   );
 }
 
@@ -1003,21 +995,6 @@ function packSyncFenceStatement(
       terms.maxQuantity,
       ...guard.binds,
     );
-}
-
-async function coveringPackSnapshot(
-  db: D1Like,
-  packId: string,
-  instant: string,
-): Promise<TopupVersionRow | null> {
-  return db
-    .prepare(
-      `SELECT ${TOPUP_VERSION_COLUMNS} FROM billing_topup_catalog_versions
-        WHERE pack_id = ?1 AND effective_from <= ?2
-        ORDER BY effective_from DESC LIMIT 1`,
-    )
-    .bind(packId, instant)
-    .first<TopupVersionRow>();
 }
 
 function sameCatalogTerms(row: CatalogRow, terms: CatalogTerms): boolean {
@@ -1209,7 +1186,7 @@ export async function applyBillingCatalogSnapshot(
             ignoredPacks.push(pack.packId);
             continue;
           }
-          const covering = await coveringPackSnapshot(db, pack.packId, generatedAt);
+          const covering = await coveringTopupCatalogVersion(db, pack.packId, generatedAt);
           packVersions[pack.packId] = covering?.id ?? `${pack.packId}:${generatedAt}`;
           unchanged += 1;
         }
@@ -1303,8 +1280,8 @@ export async function applyBillingCatalogSnapshot(
         creditMicros: packRow.creditMicros,
         maxQuantity: packRow.maxQuantity,
       };
-      const covering = await coveringPackSnapshot(db, pack.packId, generatedAt);
-      if (covering !== null && covering.effective_from === generatedAt) {
+      const covering = await coveringTopupCatalogVersion(db, pack.packId, generatedAt);
+      if (covering !== null && covering.effectiveFrom === generatedAt) {
         if (!samePackTerms(covering, terms)) return { kind: "conflict" };
         packVersions[pack.packId] = covering.id;
         unchanged += 1;
