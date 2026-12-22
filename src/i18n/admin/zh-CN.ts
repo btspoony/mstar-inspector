@@ -467,7 +467,7 @@ export const zhCNAdmin: AdminDictionary = {
       billingOutcomeFilterLabel: "事件结果筛选",
       billingOutcomeAll: "全部",
       billingInboxSearchLabel: "搜索计费事件",
-      billingInboxSearchPlaceholder: "搜索事件类型、来源或事件 ID…",
+      billingInboxSearchPlaceholder: "搜索事件类型、来源、事件 ID 或序列号…",
       billingEventTypeColumn: "事件类型",
       billingOutcomeColumn: "结果",
       billingSourceSequenceColumn: "来源 / 序列号",

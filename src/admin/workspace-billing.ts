@@ -133,7 +133,8 @@ function inboxWhere(workspaceId: string, query: WorkspaceBillingQuery): { sql: s
     clauses.push(
       `(instr(lower(type), lower(${placeholder})) > 0` +
         ` OR instr(lower(source), lower(${placeholder})) > 0` +
-        ` OR instr(lower(source_event_id), lower(${placeholder})) > 0)`,
+        ` OR instr(lower(source_event_id), lower(${placeholder})) > 0` +
+        ` OR instr(lower(CAST(sequence AS TEXT)), lower(${placeholder})) > 0)`,
     );
   }
   return { sql: clauses.join(" AND "), params };

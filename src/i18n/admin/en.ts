@@ -485,7 +485,7 @@ export const enAdmin = {
       billingOutcomeFilterLabel: "Outcome filter",
       billingOutcomeAll: "All",
       billingInboxSearchLabel: "Search billing events",
-      billingInboxSearchPlaceholder: "Search event type, source, or event ID…",
+      billingInboxSearchPlaceholder: "Search event type, source, event ID, or sequence…",
       billingEventTypeColumn: "Event type",
       billingOutcomeColumn: "Outcome",
       billingSourceSequenceColumn: "Source / sequence",

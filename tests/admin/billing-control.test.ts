@@ -433,6 +433,71 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
     expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
   });
 
+  test("searches inbox by sequence substring while preserving opaque event ID lookup", async () => {
+    const db = createMigratedTestD1();
+    insertUser(db, OPERATOR);
+    const ts = "2026-11-15T00:00:00.000Z";
+    db.raw
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES ('ws-opaque', 'opaque', 'Opaque', NULL, ?, NULL)",
+      )
+      .run(ts);
+    db.raw
+      .prepare(
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at) VALUES ('ws-opaque', 'pro', 'active', ?, ?)",
+      )
+      .run(ts, ts);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_events
+           (source, source_event_id, workspace_id, sequence, type, occurred_at, effective_at, payload, payload_hash, outcome, received_at)
+         VALUES ('gateway', 'evt-9f3a1c', 'ws-opaque', 121, 'subscription.paid', ?, ?, '{}', 'hash-opaque', 'applied', ?)`,
+      )
+      .run(ts, ts, ts);
+
+    const bySequence = await adminRequest(
+      db,
+      "/api/workspaces/ws-opaque/billing?inboxQuery=121&limit=100",
+      { method: "GET" },
+    );
+    expect(bySequence.status).toBe(200);
+    const bySequenceBody = (await bySequence.json()) as PagedBillingBody;
+    expect(bySequenceBody.inbox.map((row) => row.sourceEventId)).toEqual(["evt-9f3a1c"]);
+    expect(bySequenceBody.inbox[0]!.sequence).toBe(121);
+    expect(bySequenceBody.pagination.inbox.total).toBe(1);
+
+    const byEventId = await adminRequest(
+      db,
+      "/api/workspaces/ws-opaque/billing?inboxQuery=evt-9f3a1c&limit=100",
+      { method: "GET" },
+    );
+    expect(byEventId.status).toBe(200);
+    const byEventIdBody = (await byEventId.json()) as PagedBillingBody;
+    expect(byEventIdBody.inbox.map((row) => row.sourceEventId)).toEqual(["evt-9f3a1c"]);
+    expect(byEventIdBody.pagination.inbox.total).toBe(1);
+
+    const bySubstring = await adminRequest(
+      db,
+      "/api/workspaces/ws-opaque/billing?inboxQuery=21&limit=100",
+      { method: "GET" },
+    );
+    expect(bySubstring.status).toBe(200);
+    const bySubstringBody = (await bySubstring.json()) as PagedBillingBody;
+    expect(bySubstringBody.inbox.map((row) => row.sourceEventId)).toEqual(["evt-9f3a1c"]);
+    expect(bySubstringBody.pagination.inbox.total).toBe(1);
+
+    const captured = capturingDb(db);
+    const capturedRes = await adminRequest(
+      captured.db,
+      "/api/workspaces/ws-opaque/billing?inboxQuery=121&limit=100",
+      { method: "GET" },
+    );
+    expect(capturedRes.status).toBe(200);
+    expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
+    expect(captured.sqls.some((sql) => /CAST\(sequence AS TEXT\)/i.test(sql))).toBe(true);
+    expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
+  });
+
   test("invalid paging and filters answer 400 before any billing list read", async () => {
     const db = seedPagedBilling();
     const invalid: Array<[string, string]> = [

@@ -476,8 +476,9 @@ Bounded query parameters on that GET:
   `ignored_stale`, or `deferred` (an empty value is `400`). Omitted for `All` / `全部`.
 - `inboxQuery`: optional, trimmed by the route and the SPA fetcher, omitted when
   empty. It filters inbox rows by case-insensitive substring across `type`,
-  `source`, and `source_event_id` using `instr(lower(column), lower(?)) > 0`,
-  never `LIKE`. It applies to the inbox list and its total, never to `deferred`.
+  `source`, `source_event_id`, and textual `sequence` (`CAST(sequence AS TEXT)`)
+  using `instr(lower(column), lower(?)) > 0`, never `LIKE`. It applies to the
+  inbox list and its total, never to `deferred`.
 
 The response keeps `workspace`, `plan`, `subscription`, `projection`, `lots`,
 `ledger`, `inbox`, and `deferred` and adds `pagination` and `totals`:

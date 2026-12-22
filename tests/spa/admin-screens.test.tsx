@@ -3154,7 +3154,8 @@ describe("Workspace billing Sheet (Variant B)", () => {
         (query === "" ||
           row.type.toLowerCase().includes(query) ||
           row.source.toLowerCase().includes(query) ||
-          row.sourceEventId.toLowerCase().includes(query)),
+          row.sourceEventId.toLowerCase().includes(query) ||
+          String(row.sequence).includes(query)),
     );
     const deferred = Array.from({ length: Math.min(50, deferredTotal) }, (_, i) => ({
       source: "stripe",
@@ -3288,6 +3289,20 @@ describe("Workspace billing Sheet (Variant B)", () => {
       await selectSheetTab(surface, "Credit lots");
       expect(lastBillingUrl(surface).searchParams.get("lotsPage")).toBe("1");
       expect(sheetContent(surface)!.querySelector('[data-slot="long-list-page"]')?.textContent).toContain("1");
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("inbox search reaches an event by its numeric sequence", async () => {
+    const surface = await mountInboxSheet();
+    try {
+      await selectSheetTab(surface, "Billing event inbox");
+      await surface.type('input[aria-label="Search billing events"]', "1007");
+      expect(lastBillingUrl(surface).searchParams.get("inboxQuery")).toBe("1007");
+      expect(lastBillingUrl(surface).searchParams.get("inboxPage")).toBe("1");
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[7]!.sourceEventId}"]`)).not.toBeNull();
+      expect(activePanel(surface).querySelector(`code[title="${ALL_INBOX_ROWS[8]!.sourceEventId}"]`)).toBeNull();
     } finally {
       await surface.close();
     }
