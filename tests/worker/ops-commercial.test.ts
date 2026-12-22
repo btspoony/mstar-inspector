@@ -20,6 +20,7 @@ const EXPECTED_OPS_ACTOR_PREFIX = "ops-console";
 const STATE_PATH = "/api/ops/commercial/state";
 const PREVIEW_PATH = "/api/ops/commercial/preview";
 const PUBLISH_PATH = "/api/ops/commercial/publish";
+const TOPUP_PACKS_PATH = "/api/ops/commercial/topup-packs";
 const NOW = "2026-12-21T12:00:00.000Z";
 const BODY_LIMIT = 65_536;
 const encoder = new TextEncoder();
@@ -707,6 +708,19 @@ describe("Ops commercial state", () => {
         receivedAt: "2026-12-20T00:00:01.000Z",
       });
       expect(Object.keys(billingCatalogSync ?? {}).sort()).toEqual(["generatedAt", "receivedAt"]);
+      expect(body.topupPacks).toEqual([
+        {
+          id: "topup_100",
+          name: "100 Credits",
+          creditMicros: 100_000_000,
+          maxQuantity: 10,
+          sortOrder: 10,
+          active: true,
+          createdAt: "2026-12-22T00:00:00.000Z",
+          updatedAt: "2026-12-22T00:00:00.000Z",
+        },
+      ]);
+      expect(body.topupCatalog).toEqual([]);
       expect(body.catalog).toEqual([
         {
           planId: "free",
@@ -737,6 +751,240 @@ describe("Ops commercial state", () => {
       const absentBody = (await absent.json()) as { billingCatalogSync: unknown };
       expect(absentBody.billingCatalogSync).toBeNull();
     });
+  });
+
+  test("state includes topupPacks and topupCatalog snapshot versions", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      await seedActiveKey(db);
+      seed(
+        db,
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES ('topup_100:2026-12-01T00:00:00.000Z', 'topup_100', ?, 1000, 100000000, 10, ?)`,
+        "2026-12-01T00:00:00.000Z",
+        "2026-12-01T00:00:00.000Z",
+      );
+      const response = await opsFetch({ env: envFor(db) });
+      expect(response.status).toBe(200);
+      expectNoStore(response);
+      const body = (await response.json()) as {
+        topupPacks: Array<{ id: string }>;
+        topupCatalog: Array<Record<string, unknown>>;
+      };
+      expect(body.topupPacks.map((pack) => pack.id)).toEqual(["topup_100"]);
+      expect(body.topupCatalog).toEqual([
+        {
+          id: "topup_100:2026-12-01T00:00:00.000Z",
+          packId: "topup_100",
+          effectiveFrom: "2026-12-01T00:00:00.000Z",
+          priceCents: 1000,
+          creditMicros: 100_000_000,
+          maxQuantity: 10,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ]);
+    });
+  });
+});
+
+describe("Ops commercial Top-Up packs", () => {
+  test("self-hosted refuses topup-packs before DB or key reads", async () => {
+    const env = {
+      DEPLOYMENT_MODE: "self-hosted",
+      get DASHBOARD_ENCRYPTION_KEY() {
+        throw new Error("the master key must not be read");
+      },
+      get DB() {
+        throw new Error("the Ops store must not be read");
+      },
+    } as unknown as Env;
+    const response = await opsFetch({
+      env,
+      method: "POST",
+      path: TOPUP_PACKS_PATH,
+      body: JSON.stringify({ id: "topup_250", name: "250 Credits", creditMicros: 250_000_000, maxQuantity: 5 }),
+    });
+    expect(response.status).toBe(404);
+    expectNoStore(response);
+    expect(await response.text()).toBe("");
+  });
+
+  test("an unsigned upsert is 401 and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    await seedActiveKey(db);
+    const response = await opsFetch({
+      env: envFor(db),
+      method: "POST",
+      path: TOPUP_PACKS_PATH,
+      body: JSON.stringify({ id: "topup_250", name: "250 Credits", creditMicros: 250_000_000, maxQuantity: 5 }),
+      signature: "0".repeat(64),
+    });
+    expect(response.status).toBe(401);
+    expectNoStore(response);
+    expect(await response.json()).toEqual({ error: "invalid_signature" });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_topup_packs").get()).toEqual({ n: 1 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
+  });
+
+  test("upsert creates then updates with exact audit actor ops-console:<actor>", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      await seedActiveKey(db);
+      const createBody = {
+        id: "topup_250",
+        name: "250 Credits",
+        creditMicros: 250_000_000,
+        maxQuantity: 5,
+        sortOrder: 20,
+      };
+      const created = await opsFetch({
+        env: envFor(db),
+        method: "POST",
+        path: TOPUP_PACKS_PATH,
+        body: JSON.stringify(createBody),
+      });
+      expect(created.status).toBe(200);
+      expectNoStore(created);
+      expect(await created.json()).toEqual({
+        ok: true,
+        created: true,
+        pack: {
+          id: "topup_250",
+          name: "250 Credits",
+          creditMicros: 250_000_000,
+          maxQuantity: 5,
+          sortOrder: 20,
+          active: true,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      });
+
+      const updated = await opsFetch({
+        env: envFor(db),
+        method: "POST",
+        path: TOPUP_PACKS_PATH,
+        body: JSON.stringify({ id: "topup_250", name: "250 Credits Promo", active: false }),
+      });
+      expect(updated.status).toBe(200);
+      expectNoStore(updated);
+      expect(await updated.json()).toEqual({
+        ok: true,
+        created: false,
+        pack: {
+          id: "topup_250",
+          name: "250 Credits Promo",
+          creditMicros: 250_000_000,
+          maxQuantity: 5,
+          sortOrder: 20,
+          active: false,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      });
+
+      expect(
+        db.raw
+          .query(
+            "SELECT actor_login, action, target_type, target_id FROM platform_audit_events ORDER BY rowid",
+          )
+          .all(),
+      ).toEqual([
+        {
+          actor_login: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}`,
+          action: "topup_pack.create",
+          target_type: "topup_pack",
+          target_id: "topup_250",
+        },
+        {
+          actor_login: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}`,
+          action: "topup_pack.update",
+          target_type: "topup_pack",
+          target_id: "topup_250",
+        },
+      ]);
+    });
+  });
+
+  test("an upsert changing creditMicros appends an immutable priced snapshot at the prior price", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      await seedActiveKey(db);
+      seed(
+        db,
+        `INSERT INTO billing_topup_catalog_versions (
+           id, pack_id, effective_from, price_cents, credit_micros, max_quantity, created_at
+         ) VALUES ('topup_100:2026-12-01T00:00:00.000Z', 'topup_100', ?, 1000, 100000000, 10, ?)`,
+        "2026-12-01T00:00:00.000Z",
+        "2026-12-01T00:00:00.000Z",
+      );
+      const response = await opsFetch({
+        env: envFor(db),
+        method: "POST",
+        path: TOPUP_PACKS_PATH,
+        body: JSON.stringify({ id: "topup_100", creditMicros: 150_000_000 }),
+      });
+      expect(response.status).toBe(200);
+      expectNoStore(response);
+      expect(
+        db.raw
+          .query(
+            "SELECT id, pack_id, effective_from, price_cents, credit_micros, max_quantity FROM billing_topup_catalog_versions ORDER BY effective_from",
+          )
+          .all(),
+      ).toEqual([
+        {
+          id: "topup_100:2026-12-01T00:00:00.000Z",
+          pack_id: "topup_100",
+          effective_from: "2026-12-01T00:00:00.000Z",
+          price_cents: 1000,
+          credit_micros: 100_000_000,
+          max_quantity: 10,
+        },
+        {
+          id: `topup_100:${NOW}`,
+          pack_id: "topup_100",
+          effective_from: NOW,
+          price_cents: 1000,
+          credit_micros: 150_000_000,
+          max_quantity: 10,
+        },
+      ]);
+      expect(
+        db.raw.query("SELECT actor_login, action FROM platform_audit_events").all(),
+      ).toEqual([
+        { actor_login: `${EXPECTED_OPS_ACTOR_PREFIX}:${ACTOR}`, action: "topup_pack.update" },
+      ]);
+    });
+  });
+
+  test("invalid upsert bodies return 400 and write nothing", async () => {
+    const db = createMigratedTestD1();
+    await seedActiveKey(db);
+    for (const body of [
+      {},
+      { id: "", name: "x" },
+      { id: "bad id!", name: "x" },
+      { id: "topup_x", name: "", creditMicros: 1_000_000, maxQuantity: 1 },
+      { id: "topup_x", name: "x", creditMicros: 0 },
+      { id: "topup_x", name: "x", maxQuantity: 101 },
+      { id: "topup_x", name: "x", sortOrder: 1.5 },
+      { id: "topup_x", name: "x", active: "yes" },
+      { id: "topup_x", name: "x", priceCents: 500 },
+      { id: "topup_100", name: "x", priceCents: 500 },
+    ]) {
+      const response = await opsFetch({
+        env: envFor(db),
+        method: "POST",
+        path: TOPUP_PACKS_PATH,
+        body: JSON.stringify(body),
+      });
+      expect(response.status, JSON.stringify(body)).toBe(400);
+      expectNoStore(response);
+    }
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_topup_packs").get()).toEqual({ n: 1 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get()).toEqual({ n: 0 });
   });
 });
 

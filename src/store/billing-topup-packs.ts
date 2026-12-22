@@ -255,31 +255,35 @@ export async function quoteTopupPack(
   };
 }
 
+const AUDIT_INSERT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, ?3, 'topup_pack', ?4, ?5, ?6)`;
+
+function packAuditDetail(
+  before: BillingTopupPack | null,
+  after: BillingTopupPack,
+): string {
+  const snapshot = (pack: BillingTopupPack) => ({
+    id: pack.id,
+    name: pack.name,
+    creditMicros: pack.creditMicros,
+    maxQuantity: pack.maxQuantity,
+    sortOrder: pack.sortOrder,
+    active: pack.active,
+  });
+  return JSON.stringify({ before: before === null ? null : snapshot(before), after: snapshot(after) });
+}
+
 export async function createTopupPack(
   db: D1Like,
   input: CreateBillingTopupPackInput,
   nowIso: string,
+  auditActor?: string,
 ): Promise<BillingTopupPack> {
   const sortOrder = input.sortOrder ?? 0;
   const active = input.active ?? true;
-  await db
-    .prepare(
-      `INSERT INTO billing_topup_packs (
-         id, name, credit_micros, max_quantity, sort_order, active, created_at, updated_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
-    )
-    .bind(
-      input.id,
-      input.name,
-      input.creditMicros,
-      input.maxQuantity,
-      sortOrder,
-      active ? 1 : 0,
-      nowIso,
-      nowIso,
-    )
-    .run();
-  return {
+  const pack: BillingTopupPack = {
     id: input.id,
     name: input.name,
     creditMicros: input.creditMicros,
@@ -289,6 +293,40 @@ export async function createTopupPack(
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+  const statements = [
+    db
+      .prepare(
+        `INSERT INTO billing_topup_packs (
+           id, name, credit_micros, max_quantity, sort_order, active, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+      )
+      .bind(
+        input.id,
+        input.name,
+        input.creditMicros,
+        input.maxQuantity,
+        sortOrder,
+        active ? 1 : 0,
+        nowIso,
+        nowIso,
+      ),
+  ];
+  if (auditActor !== undefined) {
+    statements.push(
+      db
+        .prepare(AUDIT_INSERT_SQL)
+        .bind(
+          crypto.randomUUID(),
+          auditActor,
+          "topup_pack.create",
+          input.id,
+          packAuditDetail(null, pack),
+          nowIso,
+        ),
+    );
+  }
+  await db.batch(statements);
+  return pack;
 }
 
 /**
@@ -301,6 +339,7 @@ export async function updateTopupPack(
   packId: string,
   patch: UpdateBillingTopupPackInput,
   nowIso: string,
+  auditActor?: string,
 ): Promise<BillingTopupPack | null> {
   const existing = await readTopupPack(db, packId);
   if (existing === null) return null;
@@ -353,8 +392,7 @@ export async function updateTopupPack(
       );
     }
   }
-  await db.batch(statements);
-  return {
+  const updated: BillingTopupPack = {
     id: packId,
     name: next.name,
     creditMicros: next.creditMicros,
@@ -364,6 +402,22 @@ export async function updateTopupPack(
     createdAt: existing.createdAt,
     updatedAt: nowIso,
   };
+  if (auditActor !== undefined) {
+    statements.push(
+      db
+        .prepare(AUDIT_INSERT_SQL)
+        .bind(
+          crypto.randomUUID(),
+          auditActor,
+          "topup_pack.update",
+          packId,
+          packAuditDetail(existing, updated),
+          nowIso,
+        ),
+    );
+  }
+  await db.batch(statements);
+  return updated;
 }
 
 /** Server-side grant amount: `creditMicros × quantity` with exact BigInt arithmetic. */

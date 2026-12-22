@@ -13,6 +13,8 @@ import {
   runQuotaPreview,
   runQuotaPublish,
 } from "../admin/quota-versions";
+import { runTopupPackUpsert } from "../admin/topup-packs";
+import { listTopupCatalogVersions, listTopupPacks } from "../store/billing-topup-packs";
 import { BYOK_RATE_MAX_BPS } from "../contracts/billing";
 import { QUOTA_BASE_MAX, RP_CEILING_MAX, RP_PER_CREDIT_MAX } from "../contracts/rp-limits";
 import { timingSafeEqual } from "../dashboard/session";
@@ -201,12 +203,18 @@ opsCommercialApp.get("/api/ops/commercial/state", async (c) => {
   if (!auth.ok) return auth.response;
   const now = new Date();
   try {
-    const [quota, catalog, billingCatalogSync] = await Promise.all([
+    const [quota, catalog, billingCatalogSync, topupPacks, topupCatalog] = await Promise.all([
       listQuotaVersions(auth.db, now),
       listCoveringCatalogVersions(auth.db, now.toISOString()),
       readBillingCatalogSync(auth.db),
+      listTopupPacks(auth.db),
+      listTopupCatalogVersions(auth.db),
     ]);
-    return c.json({ version: 1, ...quota, catalog, billingCatalogSync, limits: OPS_LIMITS }, 200, NO_STORE);
+    return c.json(
+      { version: 1, ...quota, catalog, billingCatalogSync, topupPacks, topupCatalog, limits: OPS_LIMITS },
+      200,
+      NO_STORE,
+    );
   } catch {
     return c.json({ error: "ops_control_plane_unavailable" }, 503, NO_STORE);
   }
@@ -234,6 +242,23 @@ opsCommercialApp.post("/api/ops/commercial/publish", async (c) => {
       parseBody(auth.rawBody),
       new Date(),
       `${OPS_ACTOR_PREFIX}:${auth.actor}`,
+    );
+    if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status, NO_STORE);
+    return c.json({ ok: true, ...outcome.value }, 200, NO_STORE);
+  } catch {
+    return c.json({ error: "ops_control_plane_unavailable" }, 503, NO_STORE);
+  }
+});
+
+opsCommercialApp.post("/api/ops/commercial/topup-packs", async (c) => {
+  const auth = await authorize(c, true);
+  if (!auth.ok) return auth.response;
+  try {
+    const outcome = await runTopupPackUpsert(
+      auth.db,
+      parseBody(auth.rawBody),
+      `${OPS_ACTOR_PREFIX}:${auth.actor}`,
+      new Date().toISOString(),
     );
     if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status, NO_STORE);
     return c.json({ ok: true, ...outcome.value }, 200, NO_STORE);

@@ -250,6 +250,47 @@ describe("the runtime Top-Up pack store", () => {
     expect(await updateTopupPack(database, "ghost", { name: "x" }, LATER)).toBeNull();
   });
 
+  test("updating terms with a historical purchase keeps prior snapshot and purchase untouched", async () => {
+    const database = db();
+    insertVersion(database, { effectiveFrom: AT, priceCents: 1000 });
+    database.raw
+      .prepare(
+        "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES ('ws-1', 'ws-1', 'WS', NULL, ?, NULL)",
+      )
+      .run(AT);
+    database.raw
+      .prepare(
+         `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('top_up:ws-1:purchase-1', 'ws-1', 'top_up', 100000000, 100000000, NULL, 1, NULL, 'purchase-1', ?)`,
+      )
+      .run(AT);
+    database.raw
+      .prepare(
+        `INSERT INTO billing_topup_purchases (
+           workspace_id, purchase_ref, lot_id, pack_id, pack_version_id, quantity,
+           amount_cents, refunded_cents, purchased_at, created_at, updated_at
+         ) VALUES ('ws-1', 'purchase-1', 'top_up:ws-1:purchase-1', 'topup_100', ?, 1, 1000, 0, ?, ?, ?)`,
+      )
+      .run(`topup_100:${AT}`, AT, AT, AT);
+    const versionsBefore = versionRows(database);
+    const purchaseBefore = database.raw.query("SELECT * FROM billing_topup_purchases").all();
+
+    await updateTopupPack(database, "topup_100", { maxQuantity: 5 }, LATER);
+
+    expect(database.raw.query("SELECT * FROM billing_topup_purchases").all()).toEqual(purchaseBefore);
+    expect(versionRows(database).slice(0, versionsBefore.length)).toEqual(versionsBefore);
+    expect(versionRows(database).at(-1)).toEqual({
+      id: `topup_100:${LATER}`,
+      pack_id: "topup_100",
+      effective_from: LATER,
+      price_cents: 1000,
+      credit_micros: 100_000_000,
+      max_quantity: 5,
+    });
+  });
+
   test("computeTopupGrantMicros multiplies exactly and refuses unsafe values", () => {
     expect(computeTopupGrantMicros(100_000_000, 3)).toBe(300_000_000);
     expect(() => computeTopupGrantMicros(Number.MAX_SAFE_INTEGER, 2)).toThrow(
