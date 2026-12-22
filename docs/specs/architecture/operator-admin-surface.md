@@ -605,8 +605,9 @@ cookie is checked per handler, and a missing session or a non-operator gets
 the same 404 as every admin route. `sameOriginGuard`
 (`src/dashboard/request-origin.ts`) is a mutation guard — it rejects only
 `POST`, `PUT`, `PATCH` and `DELETE` whose `Sec-Fetch-Site` is cross-site or
-whose `Origin` is not the request origin (`403 { error: "cross_origin_request"
-}`), so here it covers the `POST` mint and the `DELETE` revoke, and the D1
+same-site — anything but `same-origin` and `none` — or whose `Origin` is not
+the request origin (`403 { error: "cross_origin_request" }`), so here it
+covers the `POST` mint and the `DELETE` revoke, and the D1
 primary session (`adminMutationDb`) is opened for those same two methods. The
 `GET` list passes through it untouched — `sameOriginMutation` answers `pass`
 for every non-mutating method — so the guard is not what protects it: the
@@ -624,8 +625,10 @@ The console page is `OpsKeysPage` (`src/spa/admin/OpsKeysPage.tsx`), page id
 and `revokeOpsKey` (`src/spa/admin/api.ts`) through the same-origin `write`
 helper, and renders, under the `admin.opsKeys.*` dictionary in EN and ZH:
 
-- a label form whose submit (`admin.opsKeys.generateAction`) is disabled while
-  the create is in flight;
+- a label form whose label input and submit (`admin.opsKeys.generateAction`)
+  are disabled while the create is in flight, and again from the moment the
+  shown-once banner appears until Dismiss, so no second mint can replace a
+  secret the operator has not yet copied;
 - a shown-once banner (`admin.opsKeys.secretWarning`) carrying the plaintext, a
   Copy action (`copyAction` / `copiedAction`, with `copyFailed` when the
   clipboard refuses) and a Dismiss action (`dismissAction`). The secret lives
@@ -644,8 +647,12 @@ helper, and renders, under the `admin.opsKeys.*` dictionary in EN and ZH:
 
 A refused write renders `admin.opsKeys.createFailed` or
 `admin.opsKeys.revokeFailed` with the server's `{ error }` as
-`admin.refusalDetail`. The copy is complete in `src/i18n/admin/en.ts` and
-`src/i18n/admin/zh-CN.ts`.
+`admin.refusalDetail`. A failed create — refused, or with its response lost
+after the mint landed — reloads the list before showing anything, so a key
+that was minted without its `201` reaching the operator still appears in the
+table; the `createFailed` copy, in both locales, names that recovery: check
+the list and revoke any new key for which no secret was received. The copy is
+complete in `src/i18n/admin/en.ts` and `src/i18n/admin/zh-CN.ts`.
 
 ### 4. Platform audit
 
