@@ -625,10 +625,10 @@ The console page is `OpsKeysPage` (`src/spa/admin/OpsKeysPage.tsx`), page id
 and `revokeOpsKey` (`src/spa/admin/api.ts`) through the same-origin `write`
 helper, and renders, under the `admin.opsKeys.*` dictionary in EN and ZH:
 
-- a label form whose label input and submit (`admin.opsKeys.generateAction`)
-  are disabled while the create is in flight, and again from the moment the
-  shown-once banner appears until Dismiss, so no second mint can replace a
-  secret the operator has not yet copied;
+- a label form whose submit (`admin.opsKeys.generateAction`) is disabled
+  while the create is in flight, and whose label input and submit are
+  disabled from the moment the shown-once banner appears until Dismiss, so
+  no second mint can replace a secret the operator has not yet copied;
 - a shown-once banner (`admin.opsKeys.secretWarning`) carrying the plaintext, a
   Copy action (`copyAction` / `copiedAction`, with `copyFailed` when the
   clipboard refuses) and a Dismiss action (`dismissAction`). The secret lives
