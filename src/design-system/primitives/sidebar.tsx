@@ -3,10 +3,6 @@
 // transition properties unchanged; hover recipe — menu-button
 // hover faces dim to sidebar-accent/40 + text brighten, press/active/open
 // fills stay full strength; 018 copy-in supersede — do not regen over).
-// motion-token sweep — every duration/easing consumes --duration-*/--ease-*,
-// transition properties unchanged; hover recipe — menu-button
-// hover faces dim to sidebar-accent/40 + text brighten, press/active/open
-// fills stay full strength; 018 copy-in supersede — do not regen over).
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 import { PanelLeftIcon } from "lucide-react"
@@ -217,7 +213,7 @@ function Sidebar({
       <div
         data-slot="sidebar-gap"
         className={cn(
-          "relative w-(--sidebar-width) bg-transparent transition-[width] duration-(--duration-base) ease-(--ease-in-out)",
+          "relative h-(--sidebar-width) w-full bg-transparent transition-[width] duration-(--duration-base) ease-(--ease-in-out)",
           "group-data-[collapsible=offcanvas]:w-0",
           "group-data-[side=right]:rotate-180",
           variant === "floating" || variant === "inset"
@@ -282,7 +278,6 @@ function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
 
   return (
     <button
-      data-sidebar="rail"
       data-slot="sidebar-rail"
       aria-label="Toggle Sidebar"
       tabIndex={-1}
