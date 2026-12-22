@@ -68,6 +68,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
+  // Plan or membership changes can make the current tab unavailable after render.
   useEffect(() => {
     canonicalizeTabSearch(activeTab);
   });

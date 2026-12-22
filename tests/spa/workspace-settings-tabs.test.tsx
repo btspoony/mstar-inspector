@@ -362,7 +362,7 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("memo-003: unavailable tab URLs canonicalize while keeping Billing unmounted and unfetched", async () => {
+  test("unavailable tab URLs canonicalize while keeping Billing unmounted and unfetched", async () => {
     const cases: Array<{
       search: string;
       expectedSearch: string;
