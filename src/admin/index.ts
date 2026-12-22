@@ -178,7 +178,7 @@ import {
   revokeOpsKey as revokeOpsKeyRecord,
 } from "./ops-control-plane-keys";
 import { listUsers } from "./users";
-import { adminPaginationOf, parseAdminListQuery } from "./list-page";
+import { ADMIN_LIST_Q_MAX, adminPaginationOf, parseAdminListQuery } from "./list-page";
 import { readReviewUsagePage, reviewUsageMonth } from "../dashboard/review-usage-store";
 import { WORKSPACE_SLUG_PATTERN, listWorkspaces, readOfficialWorkspace, setWorkspacePlan, setWorkspaceSlug } from "./workspaces";
 import { applyOperatorCreditGrant } from "../store/billing-events";
@@ -1549,6 +1549,11 @@ function parseWorkspaceBillingQuery(get: (name: string) => string | undefined): 
     inboxOutcome = rawOutcome as WorkspaceBillingInboxOutcome;
   }
 
+  const inboxQuery = (get("inboxQuery") ?? "").trim();
+  if (inboxQuery.length > ADMIN_LIST_Q_MAX) {
+    return { ok: false, error: `inboxQuery must be ${ADMIN_LIST_Q_MAX} characters or fewer` };
+  }
+
   return {
     ok: true,
     query: {
@@ -1557,7 +1562,7 @@ function parseWorkspaceBillingQuery(get: (name: string) => string | undefined): 
       inboxPage,
       limit,
       inboxOutcome,
-      inboxQuery: (get("inboxQuery") ?? "").trim(),
+      inboxQuery,
     },
   };
 }

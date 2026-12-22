@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useDeferredValue, useEffect, useState } from "react";
 import {
   Button,
   Input,
@@ -16,6 +16,7 @@ import {
 } from "@design-system";
 import { Copy, X } from "lucide-react";
 import { ADMIN_LIST_Q_MAX } from "../../admin/list-page";
+import type { BillingEntryKind, BillingLotSource } from "../../contracts/billing";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { formatCreditMicros, formatSignedCreditMicros } from "../pages/data";
 import { PageNotice } from "../pages/PageNotice";
@@ -31,28 +32,41 @@ import { WorkspaceCreditGrantDialog } from "./WorkspaceCreditGrantDialog";
 
 const PAGE_SIZE = 10;
 
-const LOT_SOURCE_KEYS: Record<string, DictionaryKey> = {
+type BillingRequestFacts = {
+  lotsPage: number;
+  ledgerPage: number;
+  inboxPage: number;
+  inboxOutcome: WorkspaceBillingInboxOutcome | null;
+  inboxQuery: string;
+};
+
+const LOT_SOURCE_KEYS: Record<BillingLotSource, DictionaryKey> = {
+  free: "admin.workspaces.billingLotSourceFree",
   subscription: "admin.workspaces.billingLotSourceSubscription",
   comp: "admin.workspaces.billingLotSourceComp",
-  free: "admin.workspaces.billingLotSourceFree",
+  top_up: "admin.workspaces.billingLotSourceTopUp",
 };
 
-const ENTRY_KIND_KEYS: Record<string, DictionaryKey> = {
+const ENTRY_KIND_KEYS: Record<BillingEntryKind, DictionaryKey> = {
   grant: "admin.workspaces.billingKindGrant",
-  usage: "admin.workspaces.billingKindUsage",
+  consume: "admin.workspaces.billingKindConsume",
   expire: "admin.workspaces.billingKindExpire",
-  clawback: "admin.workspaces.billingKindClawback",
-  adjustment: "admin.workspaces.billingKindAdjustment",
+  revoke: "admin.workspaces.billingKindRevoke",
+  adjust: "admin.workspaces.billingKindAdjust",
 };
+
+const INBOX_OUTCOMES = ["applied", "ignored_stale", "deferred"] as const satisfies readonly WorkspaceBillingInboxOutcome[];
 
 function lotSourceLabel(locale: Locale, source: string): string {
-  const key = LOT_SOURCE_KEYS[source];
-  return key === undefined ? source : t(locale, key);
+  return Object.hasOwn(LOT_SOURCE_KEYS, source)
+    ? t(locale, LOT_SOURCE_KEYS[source as BillingLotSource])
+    : source;
 }
 
 function entryKindLabel(locale: Locale, kind: string): string {
-  const key = ENTRY_KIND_KEYS[kind];
-  return key === undefined ? kind : t(locale, key);
+  return Object.hasOwn(ENTRY_KIND_KEYS, kind)
+    ? t(locale, ENTRY_KIND_KEYS[kind as BillingEntryKind])
+    : kind;
 }
 
 function lotStatus(locale: Locale, lot: { remainingMicros: number; expiresAt: string | null }): { label: string; tone: StatusTone } {
@@ -157,9 +171,11 @@ export function WorkspaceBillingSheet({
   const [inboxPage, setInboxPage] = useState(1);
   const [inboxOutcome, setInboxOutcome] = useState<WorkspaceBillingInboxOutcome | null>(null);
   const [inboxQuery, setInboxQuery] = useState("");
+  const deferredInboxQuery = useDeferredValue(inboxQuery);
   const [view, setView] = useState<WorkspaceBillingView | null>(null);
+  const [loadedRequest, setLoadedRequest] = useState<BillingRequestFacts | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; request: BillingRequestFacts } | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [grantOpen, setGrantOpen] = useState(false);
   const [grantNotice, setGrantNotice] = useState<string | null>(null);
@@ -167,32 +183,53 @@ export function WorkspaceBillingSheet({
   useEffect(() => {
     let live = true;
     setLoading(true);
-    readWorkspaceBilling(workspace.id, {
+    const request: BillingRequestFacts = {
       lotsPage,
       ledgerPage,
       inboxPage,
-      limit: PAGE_SIZE,
       inboxOutcome,
-      inboxQuery,
-    }).then(
+      inboxQuery: deferredInboxQuery,
+    };
+    readWorkspaceBilling(workspace.id, { ...request, limit: PAGE_SIZE }).then(
       (data) => {
         if (!live) return;
         setView(data);
+        setLoadedRequest(request);
         setError(null);
         setLoading(false);
       },
       (cause: unknown) => {
         if (!live) return;
-        setError(errorDetail(cause));
+        setError({ message: errorDetail(cause), request });
         setLoading(false);
       },
     );
     return () => {
       live = false;
     };
-  }, [workspace.id, lotsPage, ledgerPage, inboxPage, inboxOutcome, inboxQuery, reloadTick]);
+  }, [workspace.id, lotsPage, ledgerPage, inboxPage, inboxOutcome, deferredInboxQuery, reloadTick]);
 
   const retry = (): void => setReloadTick((previous) => previous + 1);
+  // A failed request describes only the tab whose facts differ from the loaded view.
+  const errorFor = (tabName: "lots" | "ledger" | "inbox"): string | null => {
+    if (error === null || loadedRequest === null) return null;
+    const sameFacts =
+      error.request.lotsPage === loadedRequest.lotsPage &&
+      error.request.ledgerPage === loadedRequest.ledgerPage &&
+      error.request.inboxPage === loadedRequest.inboxPage &&
+      error.request.inboxOutcome === loadedRequest.inboxOutcome &&
+      error.request.inboxQuery === loadedRequest.inboxQuery;
+    if (sameFacts) return tabName === tab ? error.message : null;
+    if (tabName === "inbox") {
+      return error.request.inboxPage !== loadedRequest.inboxPage ||
+        error.request.inboxOutcome !== loadedRequest.inboxOutcome ||
+        error.request.inboxQuery !== loadedRequest.inboxQuery
+        ? error.message
+        : null;
+    }
+    const pageKey = tabName === "lots" ? "lotsPage" : "ledgerPage";
+    return error.request[pageKey] !== loadedRequest[pageKey] ? error.message : null;
+  };
   const none = t(locale, "admin.workspaces.billingNoValue");
 
   const lotColumns: DataTableColumn<WorkspaceBillingView["lots"][number]>[] = [
@@ -409,10 +446,12 @@ export function WorkspaceBillingSheet({
                 <>
                   <PageNotice
                     kind="error"
-                    message={`${t(locale, "admin.workspaces.billingLoadFailed")} ${error}`}
+                    message={`${t(locale, "admin.workspaces.billingLoadFailed")} ${error?.message ?? ""}`}
                   />
-                  <Button type="button" variant="outline" size="sm" onClick={retry}>
-                    {t(locale, "admin.workspaces.billingRetry")}
+                  <Button type="button" variant="outline" size="sm" disabled={loading} onClick={retry}>
+                    {loading
+                      ? t(locale, "admin.workspaces.billingLoading")
+                      : t(locale, "admin.workspaces.billingRetry")}
                   </Button>
                 </>
               )}
@@ -511,7 +550,7 @@ export function WorkspaceBillingSheet({
                       />
                     )}
                     loading={loading}
-                    error={error}
+                    error={errorFor("lots")}
                     onRetry={retry}
                     emptyState={
                       <p className="text-sm text-muted-foreground">
@@ -520,7 +559,7 @@ export function WorkspaceBillingSheet({
                     }
                     ariaLabel={t(locale, "admin.workspaces.billingLotPagerLabel")}
                     loadedCount={view.lots.length}
-                    page={lotsPage}
+                    page={errorFor("lots") !== null ? view.pagination.lots.page : lotsPage}
                     pageSize={view.pagination.lots.limit || PAGE_SIZE}
                     total={view.totals.lots}
                     onPageChange={setLotsPage}
@@ -540,7 +579,7 @@ export function WorkspaceBillingSheet({
                       />
                     )}
                     loading={loading}
-                    error={error}
+                    error={errorFor("ledger")}
                     onRetry={retry}
                     emptyState={
                       <p className="text-sm text-muted-foreground">
@@ -549,7 +588,7 @@ export function WorkspaceBillingSheet({
                     }
                     ariaLabel={t(locale, "admin.workspaces.billingLedgerPagerLabel")}
                     loadedCount={view.ledger.length}
-                    page={ledgerPage}
+                    page={errorFor("ledger") !== null ? view.pagination.ledger.page : ledgerPage}
                     pageSize={view.pagination.ledger.limit || PAGE_SIZE}
                     total={view.totals.ledger}
                     onPageChange={setLedgerPage}
@@ -610,7 +649,7 @@ export function WorkspaceBillingSheet({
                         aria-label={t(locale, "admin.workspaces.billingOutcomeFilterLabel")}
                         className="flex flex-wrap items-center gap-1"
                       >
-                        {([null, "applied", "ignored_stale", "deferred"] as const).map((value) => (
+                        {([null, ...INBOX_OUTCOMES] as const).map((value) => (
                           <Button
                             key={value ?? "all"}
                             type="button"
@@ -654,7 +693,7 @@ export function WorkspaceBillingSheet({
                         />
                       )}
                       loading={loading}
-                      error={error}
+                      error={errorFor("inbox")}
                       onRetry={retry}
                       emptyState={
                         <p className="text-sm text-muted-foreground">
@@ -663,7 +702,7 @@ export function WorkspaceBillingSheet({
                       }
                       ariaLabel={t(locale, "admin.workspaces.billingInboxPagerLabel")}
                       loadedCount={view.inbox.length}
-                      page={inboxPage}
+                      page={errorFor("inbox") !== null ? view.pagination.inbox.page : inboxPage}
                       pageSize={view.pagination.inbox.limit || PAGE_SIZE}
                       total={view.totals.inbox}
                       onPageChange={setInboxPage}

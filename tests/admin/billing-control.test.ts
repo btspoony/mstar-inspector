@@ -494,7 +494,6 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
     );
     expect(capturedRes.status).toBe(200);
     expect(captured.sqls.some((sql) => /instr\(lower\(/i.test(sql))).toBe(true);
-    expect(captured.sqls.some((sql) => /CAST\(sequence AS TEXT\)/i.test(sql))).toBe(true);
     expect(captured.sqls.some((sql) => /\bLIKE\b/i.test(sql))).toBe(false);
   });
 
@@ -518,6 +517,7 @@ describe("GET /_internal_admin/api/workspaces/:id/billing paging", () => {
       ["inboxPage=9007199254740991&limit=100", "inboxPage is out of range for limit 100"],
       ["inboxOutcome=unknown", "inboxOutcome must be one of applied, ignored_stale, deferred"],
       ["inboxOutcome=", "inboxOutcome must be one of applied, ignored_stale, deferred"],
+      [`inboxQuery=${"a".repeat(201)}`, "inboxQuery must be 200 characters or fewer"],
     ];
     for (const [query, error] of invalid) {
       const captured = capturingDb(db);

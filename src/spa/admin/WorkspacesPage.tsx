@@ -414,21 +414,6 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
     setBillingTarget(null);
   }, []);
 
-  const billingGranted = useCallback(
-    (amountMicros: number): void => {
-      if (billingTarget !== null) {
-        setGrantNotice(
-          t(locale, "admin.workspaces.billingGrantSaved", {
-            name: billingTarget.name,
-            amount: formatSignedCreditMicros(amountMicros),
-          }),
-        );
-      }
-      reload();
-    },
-    [locale, reload, billingTarget],
-  );
-
   const openGrant = useCallback((row: WorkspaceRow): void => {
     setGrantNotice(null);
     setGrantTarget(row);
@@ -570,7 +555,7 @@ export function WorkspacesPage({ locale }: { locale: Locale }) {
           locale={locale}
           workspace={{ id: billingTarget.id, name: billingTarget.name, slug: billingTarget.slug }}
           onClose={closeBilling}
-          onGranted={billingGranted}
+          onGranted={reload}
         />
       ) : null}
       {grantTarget !== null ? (

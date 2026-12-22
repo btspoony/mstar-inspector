@@ -70,10 +70,11 @@ export function WorkspaceCreditGrantDialog({
         error instanceof AdminWriteError
           ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
           : generic;
+      const sentenceBreak = locale === "en" && !/[.!?]$/.test(detail) ? "." : "";
       setRetryKey(intentKey);
       setNotice({
         kind: "error",
-        message: `${detail} ${t(locale, "admin.workspaces.billingGrantRetryHint", { key: intentKey })}`,
+        message: `${detail}${sentenceBreak} ${t(locale, "admin.workspaces.billingGrantRetryHint", { key: intentKey })}`,
       });
     } finally {
       setBusy(false);
@@ -81,7 +82,7 @@ export function WorkspaceCreditGrantDialog({
   }
 
   return (
-    <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+    <Dialog open onOpenChange={(open) => (open || busy ? undefined : onClose())}>
       <DialogContent className="sm:max-w-lg" showCloseButton={false}>
         <form className="flex flex-col gap-4" onSubmit={(event) => void submitGrant(event)}>
           <DialogHeader>
@@ -133,7 +134,7 @@ export function WorkspaceCreditGrantDialog({
           </label>
           {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
           <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>
               {t(locale, "admin.workspaces.cancelAction")}
             </Button>
             <Button type="submit" size="sm" disabled={busy}>

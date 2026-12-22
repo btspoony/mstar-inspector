@@ -133,16 +133,28 @@ describe("admin App locale plumbing", () => {
       "admin.workspaces.billingLotSourceSubscription",
       "admin.workspaces.billingLotSourceComp",
       "admin.workspaces.billingLotSourceFree",
+      "admin.workspaces.billingLotSourceTopUp",
       "admin.workspaces.billingKindGrant",
-      "admin.workspaces.billingKindUsage",
+      "admin.workspaces.billingKindConsume",
       "admin.workspaces.billingKindExpire",
-      "admin.workspaces.billingKindClawback",
-      "admin.workspaces.billingKindAdjustment",
+      "admin.workspaces.billingKindRevoke",
+      "admin.workspaces.billingKindAdjust",
     ] as const) {
       expect(t("en", key).length).toBeGreaterThan(0);
       expect(t("zh_CN", key).length).toBeGreaterThan(0);
       expect(t("en", key)).not.toBe(key);
       expect(t("zh_CN", key)).not.toBe(key);
+    }
+    for (const [key, en, zh] of [
+      ["admin.workspaces.billingLotSourceTopUp", "Top-up", "充值"],
+      ["admin.workspaces.billingKindGrant", "Granted", "发放"],
+      ["admin.workspaces.billingKindConsume", "Consumed", "消耗"],
+      ["admin.workspaces.billingKindExpire", "Expired", "过期"],
+      ["admin.workspaces.billingKindRevoke", "Revoked", "扣回"],
+      ["admin.workspaces.billingKindAdjust", "Adjusted", "调整"],
+    ] as const) {
+      expect(t("en", key)).toBe(en);
+      expect(t("zh_CN", key)).toBe(zh);
     }
   });
 

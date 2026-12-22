@@ -475,7 +475,8 @@ Bounded query parameters on that GET:
 - `inboxOutcome`: optional; when present must be exactly `applied`,
   `ignored_stale`, or `deferred` (an empty value is `400`). Omitted for `All` / `全部`.
 - `inboxQuery`: optional, trimmed by the route and the SPA fetcher, omitted when
-  empty. It filters inbox rows by case-insensitive substring across `type`,
+  empty; longer than `ADMIN_LIST_Q_MAX` (200 characters) answers `400` naming
+  `inboxQuery` before any billing list read. It filters inbox rows by case-insensitive substring across `type`,
   `source`, `source_event_id`, and textual `sequence` (`CAST(sequence AS TEXT)`)
   using `instr(lower(column), lower(?)) > 0`, never `LIKE`. It applies to the
   inbox list and its total, never to `deferred`.
@@ -542,10 +543,14 @@ Workspaces table, standalone Credit grant, and wide billing Sheet UX:
   panel renders when `deferred` is empty.
 - After an initial successful load, a failed page or filter read never clears
   `view`: previously loaded rows and the pinned deferred panel stay mounted,
-  the error and Retry action render inside `LongListPagination`, and Retry
-  re-issues the identical `{ lotsPage, ledgerPage, inboxPage, limit: 10,
-  inboxOutcome, inboxQuery }` request. Initial-load failure renders `PageNotice`
-  plus Retry instead. Stale responses from superseded requests are ignored.
+  the error and Retry action render inside the active tab's
+  `LongListPagination`, its pager names the loaded page from
+  `view.pagination.*.page`, and Retry re-issues the identical
+  `{ lotsPage, ledgerPage, inboxPage, limit: 10, inboxOutcome, inboxQuery }`
+  request. Initial-load failure renders `PageNotice` plus Retry instead; Retry
+  is disabled and shows the loading label while the retry is in flight. Stale
+  responses from superseded requests are ignored. The inbox search input routes
+  its value through `useDeferredValue` before the request effect.
 
 ### 3.9 Scheduling runtime settings
 
