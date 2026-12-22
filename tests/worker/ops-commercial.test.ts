@@ -3,10 +3,18 @@ import worker from "../../src/worker/index";
 import type { Env } from "../../src/worker/env";
 import { BYOK_RATE_MAX_BPS } from "../../src/contracts/billing";
 import { QUOTA_BASE_MAX, RP_CEILING_MAX, RP_PER_CREDIT_MAX } from "../../src/contracts/rp-limits";
+import { createSecretbox } from "../../src/dashboard/secretbox";
+import {
+  mintOpsControlPlaneKey,
+  revokeOpsControlPlaneKey,
+} from "../../src/store/ops-control-plane-keys";
 import { quotaMonth } from "../../src/store/quota-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 const SECRET = ["ops", "control", "plane", "secret", "32-bytes"].join("-");
+const MASTER_KEY = btoa("0123456789abcdef0123456789abcdef");
+const OTHER_MASTER_KEY = btoa("fedcba9876543210fedcba9876543210");
+const AAD_PREFIX = "ops_control_plane_keys.secret_enc:";
 const ACTOR = "ops.console@example";
 const EXPECTED_OPS_ACTOR_PREFIX = "ops-console";
 const STATE_PATH = "/api/ops/commercial/state";
@@ -26,6 +34,7 @@ type OpsFetchOptions = {
   body?: string | Uint8Array;
   stream?: ReadableStream<Uint8Array>;
   headers?: Record<string, string>;
+  secret?: string;
 };
 
 type BillingCatalogSyncBody = {
@@ -38,7 +47,7 @@ function envFor(db: TestD1 | undefined, extra: Partial<Env> = {}): Env {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
     DEPLOYMENT_MODE: "saas",
-    OPS_CONTROL_PLANE_SECRET: SECRET,
+    DASHBOARD_ENCRYPTION_KEY: MASTER_KEY,
     DB: db,
     ...extra,
   } as unknown as Env;
@@ -68,6 +77,27 @@ async function signCanonical(
   return signPrefix(secret, `${timestamp}\n${method.toUpperCase()}\n${pathname}\n${actor}\n`, body);
 }
 
+async function seedActiveKey(
+  db: TestD1,
+  options: { secret?: string; label?: string; createdAt?: string; id?: string } = {},
+): Promise<{ id: string; secret: string }> {
+  const id = options.id ?? crypto.randomUUID();
+  const secret = options.secret ?? SECRET;
+  const secretEnc = await createSecretbox(MASTER_KEY).encryptSecret(secret, `${AAD_PREFIX}${id}`);
+  seed(
+    db,
+    `INSERT INTO ops_control_plane_keys
+       (id, label, secret_enc, fingerprint, created_by, created_at, revoked_at, revoked_by)
+     VALUES (?, ?, ?, ?, 'tester', ?, NULL, NULL)`,
+    id,
+    options.label ?? "primary",
+    secretEnc,
+    "sha256:fixture",
+    options.createdAt ?? NOW,
+  );
+  return { id, secret };
+}
+
 async function opsFetch(options: OpsFetchOptions = {}): Promise<Response> {
   const method = options.method ?? "GET";
   const path = options.path ?? STATE_PATH;
@@ -81,7 +111,7 @@ async function opsFetch(options: OpsFetchOptions = {}): Promise<Response> {
         : options.body;
   const signature =
     options.signature === undefined
-      ? await signCanonical(SECRET, timestamp, method, path, actor ?? "", rawBody)
+      ? await signCanonical(options.secret ?? SECRET, timestamp, method, path, actor ?? "", rawBody)
       : options.signature;
   const headers: Record<string, string> = {
     "x-ops-timestamp": timestamp,
@@ -92,13 +122,19 @@ async function opsFetch(options: OpsFetchOptions = {}): Promise<Response> {
   if (method !== "GET" && (options.body !== undefined || options.stream !== undefined)) {
     headers["content-type"] = "application/json";
   }
+  let env = options.env;
+  if (!env) {
+    const db = createMigratedTestD1();
+    await seedActiveKey(db);
+    env = envFor(db);
+  }
   return worker.fetch(
     new Request(`https://worker.local${path}`, {
       method,
       headers,
       body: method === "GET" ? undefined : (options.stream ?? options.body),
     }),
-    options.env ?? envFor(createMigratedTestD1()),
+    env,
   );
 }
 
@@ -223,14 +259,14 @@ function auditCount(db: TestD1): number {
 }
 
 describe("Ops commercial admission", () => {
-  test("self-hosted returns an empty 404 before secret or DB reads", async () => {
-    let secretReads = 0;
+  test("self-hosted returns an empty 404 before DB or key reads", async () => {
+    let keyReads = 0;
     let dbReads = 0;
     const env = {
       DEPLOYMENT_MODE: "self-hosted",
-      get OPS_CONTROL_PLANE_SECRET() {
-        secretReads += 1;
-        throw new Error("the Ops secret must not be read");
+      get DASHBOARD_ENCRYPTION_KEY() {
+        keyReads += 1;
+        throw new Error("the master key must not be read");
       },
       get DB() {
         dbReads += 1;
@@ -248,7 +284,7 @@ describe("Ops commercial admission", () => {
       expectNoStore(response);
       expect(await response.text()).toBe("");
     }
-    expect(secretReads).toBe(0);
+    expect(keyReads).toBe(0);
     expect(dbReads).toBe(0);
   });
 
@@ -261,14 +297,21 @@ describe("Ops commercial admission", () => {
     }
   });
 
-  test("SaaS without the dedicated secret or DB returns the generic 503", async () => {
-    for (const extra of [
-      { OPS_CONTROL_PLANE_SECRET: undefined },
-      { OPS_CONTROL_PLANE_SECRET: "" },
-      { DB: undefined },
-    ] as Array<Partial<Env>>) {
-      const response = await opsFetch({ env: envFor(createMigratedTestD1(), extra) });
-      expect(response.status, JSON.stringify(extra)).toBe(503);
+  test("SaaS without a DB, zero active keys or a missing/malformed master key returns unconfigured", async () => {
+    const emptyDb = createMigratedTestD1();
+    const seededDb = createMigratedTestD1();
+    await seedActiveKey(seededDb);
+    const cases: Array<{ label: string; env: Env }> = [
+      { label: "missing DB", env: envFor(undefined) },
+      { label: "zero active keys", env: envFor(emptyDb) },
+      { label: "missing master key", env: envFor(seededDb, { DASHBOARD_ENCRYPTION_KEY: undefined }) },
+      { label: "empty master key", env: envFor(seededDb, { DASHBOARD_ENCRYPTION_KEY: "" }) },
+      { label: "malformed master key", env: envFor(seededDb, { DASHBOARD_ENCRYPTION_KEY: "not-base64!!!" }) },
+      { label: "short master key", env: envFor(seededDb, { DASHBOARD_ENCRYPTION_KEY: btoa("short") }) },
+    ];
+    for (const { label, env } of cases) {
+      const response = await opsFetch({ env });
+      expect(response.status, label).toBe(503);
       expectNoStore(response);
       expect(await response.json()).toEqual({ error: "ops_control_plane_unconfigured" });
     }
@@ -278,7 +321,6 @@ describe("Ops commercial admission", () => {
     const response = await opsFetch({
       env: envFor(createMigratedTestD1(), {
         BILLING_GATEWAY_SECRET: ["gateway", "only", "secret"].join("-"),
-        OPS_CONTROL_PLANE_SECRET: undefined,
       }),
     });
     expect(response.status).toBe(503);
@@ -286,16 +328,146 @@ describe("Ops commercial admission", () => {
     expect(await response.json()).toEqual({ error: "ops_control_plane_unconfigured" });
   });
 
+  test("corrupt ciphertext, a wrong master key and DB faults return unavailable", async () => {
+    const wrongKeyDb = createMigratedTestD1();
+    await seedActiveKey(wrongKeyDb);
+    const wrongKey = await opsFetch({
+      env: envFor(wrongKeyDb, { DASHBOARD_ENCRYPTION_KEY: OTHER_MASTER_KEY }),
+    });
+    expect(wrongKey.status).toBe(503);
+    expectNoStore(wrongKey);
+    expect(await wrongKey.json()).toEqual({ error: "ops_control_plane_unavailable" });
+
+    const corruptDb = createMigratedTestD1();
+    await seedActiveKey(corruptDb);
+    seed(corruptDb, "UPDATE ops_control_plane_keys SET secret_enc = 'garbage'");
+    const corrupt = await opsFetch({ env: envFor(corruptDb) });
+    expect(corrupt.status).toBe(503);
+    expectNoStore(corrupt);
+    expect(await corrupt.json()).toEqual({ error: "ops_control_plane_unavailable" });
+
+    const fault = await opsFetch({ env: envFor(faultDb()) });
+    expect(fault.status).toBe(503);
+    expectNoStore(fault);
+    expect(await fault.json()).toEqual({ error: "ops_control_plane_unavailable" });
+  });
+
   test("unknown Ops paths still carry no-store", async () => {
     const response = await opsFetch({ path: "/api/ops/commercial/unknown" });
     expect(response.status).toBe(404);
     expectNoStore(response);
+  });
+
+  test("admission keeps 503 before query, body cap, signature and actor", async () => {
+    const seededDb = createMigratedTestD1();
+    await seedActiveKey(seededDb);
+    const env = envFor(seededDb);
+    const badSignature = "0".repeat(64);
+    const overCap = String(BODY_LIMIT + 1);
+
+    const queryPrecedence: Array<{ label: string; env: Env }> = [
+      { label: "DB fault", env: envFor(faultDb()) },
+      { label: "zero keys", env: envFor(createMigratedTestD1()) },
+      {
+        label: "missing master key",
+        env: envFor(seededDb, { DASHBOARD_ENCRYPTION_KEY: undefined }),
+      },
+    ];
+    for (const { label, env: failingEnv } of queryPrecedence) {
+      const response = await opsFetch({
+        env: failingEnv,
+        path: `${STATE_PATH}?actor=someone-else`,
+      });
+      expect(response.status, label).toBe(503);
+      expectNoStore(response);
+      expect(await response.json(), label).toEqual({
+        error: label === "DB fault" ? "ops_control_plane_unavailable" : "ops_control_plane_unconfigured",
+      });
+    }
+
+    const queryBeforeBodyAndSignature = await opsFetch({
+      method: "POST",
+      path: `${PREVIEW_PATH}?actor=someone-else`,
+      body: "{}",
+      headers: { "content-length": overCap },
+      signature: badSignature,
+      actor: "bad actor",
+      env,
+    });
+    expect(queryBeforeBodyAndSignature.status).toBe(400);
+    expectNoStore(queryBeforeBodyAndSignature);
+    expect(await queryBeforeBodyAndSignature.json()).toEqual({ error: "ops_query_refused" });
+
+    const bodyBeforeSignature = await opsFetch({
+      method: "POST",
+      path: PREVIEW_PATH,
+      body: "{}",
+      headers: { "content-length": overCap },
+      signature: badSignature,
+      actor: "bad actor",
+      env,
+    });
+    expect(bodyBeforeSignature.status).toBe(413);
+    expectNoStore(bodyBeforeSignature);
+    expect(await bodyBeforeSignature.json()).toEqual({ error: "payload_too_large" });
+
+    const signatureBeforeActor = await opsFetch({
+      actor: "bad actor",
+      signature: badSignature,
+      env,
+    });
+    expect(signatureBeforeActor.status).toBe(401);
+    expectNoStore(signatureBeforeActor);
+    expect(await signatureBeforeActor.json()).toEqual({ error: "invalid_signature" });
+  });
+
+  test("two active keys both authenticate and a revoked key stops authenticating", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      const first = await mintOpsControlPlaneKey(db, {
+        label: "first",
+        createdBy: "alice",
+        now: NOW,
+        masterKey: MASTER_KEY,
+      });
+      const second = await mintOpsControlPlaneKey(db, {
+        label: "second",
+        createdBy: "alice",
+        now: "2026-12-21T12:01:00.000Z",
+        masterKey: MASTER_KEY,
+      });
+      if (first.kind !== "ok" || second.kind !== "ok") throw new Error("expected ok");
+      const env = envFor(db);
+
+      for (const secret of [first.secret, second.secret]) {
+        const response = await opsFetch({ env, secret });
+        expect(response.status).toBe(200);
+        expectNoStore(response);
+      }
+
+      await revokeOpsControlPlaneKey(db, {
+        id: first.key.id,
+        revokedBy: "bob",
+        now: "2026-12-21T12:02:00.000Z",
+      });
+      const revoked = await opsFetch({ env, secret: first.secret });
+      expect(revoked.status).toBe(401);
+      expectNoStore(revoked);
+      expect(await revoked.json()).toEqual({ error: "invalid_signature" });
+
+      const remaining = await opsFetch({ env, secret: second.secret });
+      expect(remaining.status).toBe(200);
+      expectNoStore(remaining);
+    });
   });
 });
 
 describe("Ops commercial signature boundary", () => {
   test("missing, malformed, stale and mismatched signatures share one 401", async () => {
     await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      await seedActiveKey(db);
+      const env = envFor(db);
       const nowSec = Math.floor(Date.now() / 1000);
       const cases: OpsFetchOptions[] = [
         { signature: null },
@@ -308,7 +480,7 @@ describe("Ops commercial signature boundary", () => {
         { timestamp: nowSec - 301 },
       ];
       for (const options of cases) {
-        const response = await opsFetch({ ...options, env: envFor(faultDb()) });
+        const response = await opsFetch({ ...options, env });
         expect(response.status, JSON.stringify(options)).toBe(401);
         expectNoStore(response);
         expect(await response.json()).toEqual({ error: "invalid_signature" });
@@ -318,7 +490,7 @@ describe("Ops commercial signature boundary", () => {
         new Request(`https://worker.local${STATE_PATH}`, {
           headers: { "x-ops-actor": ACTOR, "x-ops-signature": "0".repeat(64) },
         }),
-        envFor(faultDb()),
+        env,
       );
       expect(missingTimestamp.status).toBe(401);
       expectNoStore(missingTimestamp);
@@ -377,8 +549,14 @@ describe("Ops commercial signature boundary", () => {
     });
   });
 
-  test("a non-empty query is refused before signature or store work", async () => {
-    const response = await opsFetch({ path: `${STATE_PATH}?actor=someone-else`, env: envFor(faultDb()) });
+  test("a non-empty query is refused before signature or handler work", async () => {
+    const db = createMigratedTestD1();
+    await seedActiveKey(db);
+    const response = await opsFetch({
+      path: `${STATE_PATH}?actor=someone-else`,
+      signature: "0".repeat(64),
+      env: envFor(db),
+    });
     expect(response.status).toBe(400);
     expectNoStore(response);
     expect(await response.json()).toEqual({ error: "ops_query_refused" });
@@ -386,20 +564,27 @@ describe("Ops commercial signature boundary", () => {
 
   test("actor validation happens only after a valid signature", async () => {
     await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      await seedActiveKey(db);
+      const env = envFor(db);
       for (const actor of ["", "bad actor", "bad#actor", "a".repeat(97), null]) {
-        const response = await opsFetch({ actor, env: envFor(faultDb()) });
+        const response = await opsFetch({ actor, env });
         expect(response.status, String(actor)).toBe(400);
         expectNoStore(response);
         expect(await response.json()).toEqual({ error: "invalid_actor" });
       }
 
-      const invalidActorBadSignature = await opsFetch({ actor: "bad actor", signature: "0".repeat(64) });
+      const invalidActorBadSignature = await opsFetch({
+        actor: "bad actor",
+        signature: "0".repeat(64),
+        env,
+      });
       expect(invalidActorBadSignature.status).toBe(401);
       expectNoStore(invalidActorBadSignature);
       expect(await invalidActorBadSignature.json()).toEqual({ error: "invalid_signature" });
 
       const maxActor = "a".repeat(96);
-      const valid = await opsFetch({ actor: maxActor });
+      const valid = await opsFetch({ actor: maxActor, env });
       expect(valid.status).toBe(200);
       expectNoStore(valid);
     });
@@ -454,6 +639,7 @@ describe("Ops commercial state", () => {
   test("state includes covering null-price rows, sync state and domain limits", async () => {
     await withSystemTime(NOW, async () => {
       const db = createMigratedTestD1();
+      await seedActiveKey(db);
       seedCatalogVersion(db, {
         planId: "free",
         effectiveFrom: "2026-10-01T00:00:00.000Z",
@@ -545,6 +731,7 @@ describe("Ops commercial quota commands", () => {
   test("preview and publish share the impact contract and audit the Ops actor", async () => {
     await withSystemTime(NOW, async () => {
       const db = createMigratedTestD1();
+      await seedActiveKey(db);
       seedWorkspace(db, "ws-over");
       seedSubscription(db, "ws-over", "free");
       seedUsage(db, "ws-over", 2001);
@@ -605,6 +792,7 @@ describe("Ops commercial quota commands", () => {
   test("an immediate publish returns materialized plans without moving Gateway sync state", async () => {
     await withSystemTime("2026-12-01T00:00:00.000Z", async () => {
       const db = createMigratedTestD1();
+      await seedActiveKey(db);
       for (const [planId, priceCents, includedCreditMicros] of [
         ["free", 0, 100_000_000],
         ["pro", 2000, 1_000_000_000],
@@ -651,6 +839,7 @@ describe("Ops commercial quota commands", () => {
   test("a moved impact is a 409 and writes nothing", async () => {
     await withSystemTime(NOW, async () => {
       const db = createMigratedTestD1();
+      await seedActiveKey(db);
       seedWorkspace(db, "ws-moving");
       seedSubscription(db, "ws-moving", "free");
       const body = candidate();
