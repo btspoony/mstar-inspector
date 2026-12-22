@@ -281,6 +281,88 @@ describe("workspace settings tabs", () => {
     }
   });
 
+  test("PlanHero actions name the active workspace across switches in EN/ZH and stay read-only for members", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const { win, cleanup } = installDom(`http://localhost${PATH}`);
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.endsWith("/api/settings/review-usage")) return json(usage());
+        if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
+        if (url.endsWith("/api/billing")) return json(billing());
+        if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+        return json({ grants: [] });
+      }) as unknown as typeof fetch;
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      const manageLabel = (name: string) =>
+        t(locale, "workspace.billingManageForWorkspace", { workspace: name });
+      const manageButton = (name: string) =>
+        [...container.querySelectorAll("button")].find((node) => node.textContent?.trim() === manageLabel(name));
+      try {
+        const memberships = [
+          boot.memberships![0]!,
+          { id: "ws_beta", slug: "beta", name: "Beta", role: "owner" as const, plan: "Pro", planId: "pro" },
+        ];
+        await act(async () =>
+          root.render(createElement(WorkspaceSettingsPage, { boot: { ...boot, locale, memberships } })),
+        );
+        await flush();
+        expect(manageButton("Acme")).toBeDefined();
+        expect(manageButton("Beta")).toBeUndefined();
+
+        await act(async () => {
+          win.history.pushState(null, "", "/dashboard/ws_beta/settings");
+          win.dispatchEvent(new win.Event("popstate"));
+        });
+        await flush();
+        expect(manageButton("Beta")).toBeDefined();
+        expect(manageButton("Acme")).toBeUndefined();
+
+      } finally {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      }
+
+      const memberDom = installDom(`http://localhost${PATH}`);
+      const memberFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.endsWith("/api/settings/review-usage")) return json(usage());
+        if (url.endsWith("/api/billing/catalog")) return json({ plans: [] });
+        if (url.endsWith("/api/billing")) return json(billing());
+        if (url.includes("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+        return json({ grants: [] });
+      }) as unknown as typeof fetch;
+      const memberContainer = memberDom.win.document.createElement("div");
+      memberDom.win.document.body.appendChild(memberContainer);
+      const memberRoot = createRoot(memberContainer as unknown as Element);
+      try {
+        await act(async () =>
+          memberRoot.render(
+            createElement(WorkspaceSettingsPage, {
+              boot: {
+                ...boot,
+                locale,
+                memberships: [{ ...boot.memberships![0]!, role: "member" }],
+              },
+            }),
+          ),
+        );
+        await flush();
+        const labels = [...memberContainer.querySelectorAll("button")].map((node) => node.textContent?.trim());
+        expect(labels).not.toContain(manageLabel("Acme"));
+        expect(memberContainer.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+      } finally {
+        await act(async () => memberRoot.unmount());
+        globalThis.fetch = memberFetch;
+        memberDom.cleanup();
+      }
+    }
+  });
+
   test("the plan usage face rides the quota tab only in SaaS, and self-hosted starts no billing read", async () => {
     for (const [deploymentMode, present] of [
       ["saas", true],

@@ -33,8 +33,10 @@ import {
 } from "./data";
 import { LoadingNotice, NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
 import {
+  billingActionLabels,
   deriveAllowanceSummary,
   deriveBillingActions,
+  deriveBillingReturnNotice,
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
@@ -43,21 +45,6 @@ import {
 } from "./workspace-plan-usage-model";
 
 type BillingAction = "portal" | "cancel" | "checkout";
-
-const BILLING_RETURN_NOTICES = new Map<string, { kind: "success" | "error"; key: DictionaryKey }>([
-  ["checkout_complete", { kind: "success", key: "workspace.billingReturnCheckoutComplete" }],
-  ["portal_return", { kind: "success", key: "workspace.billingReturnPortalReturn" }],
-  ["cancel_scheduled", { kind: "success", key: "workspace.billingReturnCancelScheduled" }],
-  ["error", { kind: "error", key: "workspace.billingReturnError" }],
-]);
-
-function billingReturnNotice(locale: Locale): OpNotice | null {
-  const billing = new URLSearchParams(window.location.search).get("billing");
-  if (billing === null) return null;
-  const entry = BILLING_RETURN_NOTICES.get(billing);
-  if (entry === undefined) return null;
-  return { kind: entry.kind, message: t(locale, entry.key) };
-}
 
 function rewriteReturnQuery(keep: readonly string[]): void {
   const { pathname, search, hash } = window.location;
@@ -155,15 +142,23 @@ export function WorkspacePlanUsage({
   locale,
   deploymentMode,
   canManage,
+  workspaceName,
 }: {
   locale: Locale;
   deploymentMode?: SpaBoot["deploymentMode"];
   canManage: boolean;
+  workspaceName?: string;
 }) {
   const [usage, setUsage] = useState<ReviewUsage | null>(null);
   const [usageFailed, setUsageFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [initialNotice] = useState<OpNotice | null>(() => billingReturnNotice(locale));
+  const [initialNotice] = useState<OpNotice | null>(() =>
+    deriveBillingReturnNotice(
+      locale,
+      new URLSearchParams(window.location.search).get("billing"),
+      workspaceName,
+    ),
+  );
 
   useEffect(() => {
     if (deploymentMode === "self-hosted") {
@@ -213,6 +208,7 @@ export function WorkspacePlanUsage({
       usage={usage}
       canManage={canManage}
       initialNotice={initialNotice}
+      workspaceName={workspaceName}
     />
   );
 }
@@ -245,11 +241,13 @@ function SaasPlanUsage({
   usage,
   canManage,
   initialNotice,
+  workspaceName,
 }: {
   locale: Locale;
   usage: ReviewUsage;
   canManage: boolean;
   initialNotice: OpNotice | null;
+  workspaceName?: string;
 }) {
   const [billing, setBilling] = useState<BillingRead | null>(null);
   const [readFailed, setReadFailed] = useState(false);
@@ -399,6 +397,7 @@ function SaasPlanUsage({
   const metered = view.kind === "metered";
   const actions = deriveBillingActions({ view, subscription, catalog, canManage, checkoutOpen });
   const checkout = actions.checkout;
+  const labels = billingActionLabels(locale, workspaceName, checkout);
   const heroSubtitle =
     view.kind === "free"
       ? t(locale, "workspace.planUsageResetOn", { date: nextUtcMonthStart(usage.month) })
@@ -423,7 +422,7 @@ function SaasPlanUsage({
                 disabled={busy !== null}
                 onClick={() => void send("portal")}
               >
-                {t(locale, "workspace.billingManage")}
+                {labels.manage}
               </Button>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -442,7 +441,7 @@ function SaasPlanUsage({
                     disabled={busy !== null || !actions.cancel}
                     onSelect={() => void send("cancel")}
                   >
-                    {t(locale, "workspace.billingCancel")}
+                    {labels.cancel}
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -455,10 +454,7 @@ function SaasPlanUsage({
               disabled={busy !== null}
               onClick={() => void send("checkout", checkout.planId)}
             >
-              {t(locale, "workspace.billingSubscribeAction", {
-                plan: checkout.planName,
-                price: `$${(checkout.priceCents / 100).toFixed(2)}`,
-              })}
+              {labels.checkout}
             </Button>
           ) : undefined
         }

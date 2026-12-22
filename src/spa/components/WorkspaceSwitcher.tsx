@@ -52,9 +52,12 @@ function persistWorkspacePreference(nextRef: string): void {
  * rewrite the current path's workspace segment, or — on a path that names no
  * workspace — open that workspace's repository overview, the dashboard
  * default. Also persists the chosen workspace via a best-effort POST so later
- * `/dashboard` visits return to it. False when a rewrite was asked for and the
- * pathname names no workspace to rewrite.
+ * `/dashboard` visits return to it. Billing return parameters are dropped so
+ * a stale return banner never follows into another workspace. False when a
+ * rewrite was asked for and the pathname names no workspace to rewrite.
  */
+const BILLING_RETURN_QUERY_KEYS = ["billing", "code", "session_id", "sig"] as const;
+
 export function switchWorkspace(
   nextRef: string,
   target: WorkspaceSwitcherModel["target"] = "replace",
@@ -69,8 +72,12 @@ export function switchWorkspace(
   }
   const path = replaceWorkspaceRef(pathname, nextRef);
   if (path === null) return false;
+  const params = new URLSearchParams(search);
+  for (const key of BILLING_RETURN_QUERY_KEYS) params.delete(key);
+  const query = params.toString();
+  const nextSearch = query === "" ? "" : `?${query}`;
   persistWorkspacePreference(nextRef);
-  navigate(`${path}${search}${hash}`);
+  navigate(`${path}${nextSearch}${hash}`);
   return true;
 }
 
@@ -106,11 +113,25 @@ export function WorkspaceSwitcher({
             value={model.currentRef ?? ""}
             onValueChange={(ref) => void switchWorkspace(ref, model.target)}
           >
-            {model.options.map((option) => (
-              <DropdownMenuRadioItem key={option.ref} value={option.ref}>
-                <span className="truncate">{option.name}</span>
-              </DropdownMenuRadioItem>
-            ))}
+            {model.options.map((option) => {
+              const optionPlan =
+                boot.deploymentMode === "saas"
+                  ? boot.memberships?.find((m) => m.id === option.ref || m.slug === option.ref)?.plan
+                  : undefined;
+              return (
+                <DropdownMenuRadioItem key={option.ref} value={option.ref}>
+                  <span className="truncate">{option.name}</span>
+                  {optionPlan === undefined ? null : (
+                    <span
+                      data-slot="workspace-plan-pill"
+                      className="ml-auto shrink-0 rounded-full border border-primary/40 px-1.5 text-xs text-primary"
+                    >
+                      {optionPlan}
+                    </span>
+                  )}
+                </DropdownMenuRadioItem>
+              );
+            })}
           </DropdownMenuRadioGroup>
           <DropdownMenuSeparator />
           <DropdownMenuItem disabled={boot.canCreateWorkspace === false} onSelect={() => setCreating(true)}>

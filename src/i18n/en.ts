@@ -936,6 +936,16 @@ export const en = {
     billingManage: "Manage subscription",
     billingSubscribeAction: "Subscribe to {plan} · {price}",
     billingCancel: "Cancel at period end",
+    billingManageForWorkspace: "Manage {workspace} subscription",
+    billingSubscribeForWorkspace: "Upgrade {workspace} to {plan} · {price}",
+    billingCancelForWorkspace: "Cancel {workspace} subscription at period end",
+    billingReturnCheckoutCompleteForWorkspace:
+      "Subscription for {workspace} started. The plan updates once the payment provider confirms it.",
+    billingReturnPortalReturnForWorkspace:
+      "Returned from subscription management for {workspace}. Changes appear here once the provider confirms them.",
+    billingReturnCancelScheduledForWorkspace:
+      "Cancellation requested for {workspace}. The plan stays active until the end of the current period.",
+    billingReturnErrorForWorkspace: "The billing action for {workspace} did not complete — try again.",
     billingReturnCheckoutComplete: "Subscription started. Your plan updates once the payment provider confirms it.",
     billingReturnPortalReturn: "Returned from subscription management. Changes appear here once the provider confirms them.",
     billingReturnCancelScheduled: "Cancellation requested. Your plan stays active until the end of the current period.",

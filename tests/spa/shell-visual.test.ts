@@ -238,7 +238,11 @@ describe("top-bar workspace switcher (mounted)", () => {
   test("the menu lists every membership, marks the current row, and ends with the new-workspace item", async () => {
     const { radios, newWorkspaceItem, body, cleanup } = await openMenu("/dashboard/acme/apps");
     try {
-      expect(radios.map((row) => row.textContent)).toEqual(["Acme", "Side project"]);
+      expect(radios.map((row) => row.textContent)).toEqual(["AcmeFree", "Side projectUnlimited"]);
+      expect(radios.map((row) => row.querySelector('[data-slot="workspace-plan-pill"]')?.textContent)).toEqual([
+        "Free",
+        "Unlimited",
+      ]);
       expect(radios[0]?.getAttribute("aria-checked")).toBe("true");
       expect(radios[1]?.getAttribute("aria-checked")).toBe("false");
       expect(newWorkspaceItem?.textContent).toBe("New workspace");
@@ -246,6 +250,28 @@ describe("top-bar workspace switcher (mounted)", () => {
       expect(body.textContent).toContain("Free");
     } finally {
       await cleanup();
+    }
+  });
+
+  test("dropdown options show each membership's plan pill in SaaS and suppress all pills in self-hosted", async () => {
+    const saas = await openMenu("/dashboard/acme/apps");
+    try {
+      expect(saas.radios.map((row) => row.querySelector('[data-slot="workspace-plan-pill"]')?.textContent)).toEqual([
+        "Free",
+        "Unlimited",
+      ]);
+    } finally {
+      await saas.cleanup();
+    }
+
+    const selfHosted = await openMenu("/dashboard/acme/apps", { deploymentMode: "self-hosted" });
+    try {
+      expect(selfHosted.radios.map((row) => row.textContent)).toEqual(["Acme", "Side project"]);
+      expect(selfHosted.body.querySelectorAll('[data-slot="workspace-plan-pill"]')).toHaveLength(0);
+      expect(selfHosted.body.textContent).not.toContain("Unlimited");
+      expect(selfHosted.body.textContent).not.toContain("Free");
+    } finally {
+      await selfHosted.cleanup();
     }
   });
 

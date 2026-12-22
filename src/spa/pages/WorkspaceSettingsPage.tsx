@@ -50,6 +50,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
             locale={boot.locale}
             deploymentMode={boot.deploymentMode}
             canManage={canManage}
+            workspaceName={membership?.name}
           />
         </TabsContent>
         <TabsContent value="configuration" forceMount>

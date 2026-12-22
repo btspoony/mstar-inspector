@@ -194,6 +194,7 @@ async function mount(options: {
   locale?: Locale;
   deploymentMode?: SpaBoot["deploymentMode"];
   canManage?: boolean;
+  workspaceName?: string;
   respond?: Handler;
   url?: string;
 }) {
@@ -255,6 +256,7 @@ async function mount(options: {
         locale,
         deploymentMode,
         canManage: options.canManage ?? true,
+        workspaceName: options.workspaceName,
       }),
     ),
   );
@@ -909,6 +911,129 @@ describe("WorkspacePlanUsage — billing return banner", () => {
       } finally {
         await view.close();
       }
+    }
+  });
+});
+
+describe("WorkspacePlanUsage — workspace-named copy", () => {
+  const freeUsage = usagePayload({
+    plan: { id: "free", name: "Free" },
+    sharedBot: "not-in-plan",
+    sharedReviews: 0,
+    ownReviews: 0,
+    usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+  });
+  const freeBilling = billingPayload({
+    plan: { id: "free", name: "Free" },
+    credits: { balanceMicros: 50_000_000, reservedMicros: 0, includedRemainingMicros: 50_000_000 },
+  });
+  const freeRespond = () =>
+    defaultHandler({ usage: freeUsage, billing: freeBilling, catalog: json(catalogPayload()) });
+
+  test("PlanHero manage, cancel and checkout labels include the active workspace in EN and zh-CN", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const paid = await mount({
+        locale,
+        workspaceName: "Acme Studio",
+        respond: defaultHandler({ catalog: json(catalogPayload()) }),
+      });
+      try {
+        expect(
+          paid.buttonByText(t(locale, "workspace.billingManageForWorkspace", { workspace: "Acme Studio" })),
+        ).not.toBeNull();
+        expect(paid.buttonByText(t(locale, "workspace.billingManage"))).toBeNull();
+
+        const trigger = paid.node.querySelector('[data-slot="dropdown-menu-trigger"]') as DomElement;
+        await act(async () => {
+          trigger.dispatchEvent(
+            new paid.win.PointerEvent("pointerdown", {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+              pointerType: "mouse",
+            }) as never,
+          );
+        });
+        const cancelLabel = t(locale, "workspace.billingCancelForWorkspace", { workspace: "Acme Studio" });
+        const item = [...paid.win.document.querySelectorAll('[data-slot="dropdown-menu-item"]')].find(
+          (node) => node.textContent?.trim() === cancelLabel,
+        );
+        expect(item).toBeDefined();
+      } finally {
+        await paid.close();
+      }
+
+      const free = await mount({ locale, workspaceName: "Acme Studio", respond: freeRespond() });
+      try {
+        expect(
+          free.buttonByText(
+            t(locale, "workspace.billingSubscribeForWorkspace", {
+              workspace: "Acme Studio",
+              plan: "Pro",
+              price: "$12.00",
+            }),
+          ),
+        ).not.toBeNull();
+      } finally {
+        await free.close();
+      }
+    }
+  });
+
+  test("billing return notices include the active workspace in EN and zh-CN", async () => {
+    const cases = [
+      ["checkout_complete", "workspace.billingReturnCheckoutCompleteForWorkspace"],
+      ["portal_return", "workspace.billingReturnPortalReturnForWorkspace"],
+      ["cancel_scheduled", "workspace.billingReturnCancelScheduledForWorkspace"],
+      ["error", "workspace.billingReturnErrorForWorkspace"],
+    ] as const;
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const [value, key] of cases) {
+        const view = await mount({
+          locale,
+          workspaceName: "Acme Studio",
+          url: `${PATH}?billing=${value}`,
+        });
+        try {
+          expect(view.text()).toContain(t(locale, key, { workspace: "Acme Studio" }));
+          expect(view.text()).not.toContain("{workspace}");
+          expect(view.win.location.search).toBe("");
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("member behavior stays read-only when workspaceName is provided", async () => {
+    const pro = await mount({ locale: "en", canManage: false, workspaceName: "Acme Studio" });
+    try {
+      expect(pro.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+      expect(pro.text()).not.toContain("Manage");
+      expect(pro.node.querySelector('[data-slot="dropdown-menu-trigger"]')).toBeNull();
+    } finally {
+      await pro.close();
+    }
+
+    const free = await mount({
+      locale: "zh_CN",
+      canManage: false,
+      workspaceName: "Acme Studio",
+      respond: freeRespond(),
+    });
+    try {
+      expect(
+        free.buttonByText(
+          t("zh_CN", "workspace.billingSubscribeForWorkspace", {
+            workspace: "Acme Studio",
+            plan: "Pro",
+            price: "$12.00",
+          }),
+        ),
+      ).toBeNull();
+      expect(free.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+    } finally {
+      await free.close();
     }
   });
 });

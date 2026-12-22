@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "../../src/spa/pages/data";
+import { t } from "../../src/i18n";
 import {
+  billingActionLabels,
   deriveAllowanceSummary,
   deriveBillingActions,
+  deriveBillingReturnNotice,
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
@@ -356,6 +359,54 @@ describe("deriveUsageBreakdown", () => {
     expect(model.shared.count).toBeNull();
     expect(model.shared.creditsMicros).toBeNull();
     expect(model.own).toEqual({ count: 3, creditsMicros: null });
+  });
+});
+
+describe("workspace-targeted subscription copy", () => {
+  const checkout = { planId: "pro", planName: "Pro", priceCents: 1200 };
+
+  test("manage, cancel and checkout labels name the workspace when given and fall back otherwise", () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const named = billingActionLabels(locale, "Acme Studio", checkout);
+      expect(named.manage).toContain("Acme Studio");
+      expect(named.cancel).toContain("Acme Studio");
+      expect(named.checkout).toContain("Acme Studio");
+      expect(named.checkout).toContain("Pro");
+      expect(named.checkout).toContain("$12.00");
+      expect(`${named.manage}${named.cancel}${named.checkout}`).not.toContain("{workspace}");
+
+      const generic = billingActionLabels(locale, undefined, checkout);
+      expect(generic.manage).toBe(t(locale, "workspace.billingManage"));
+      expect(generic.cancel).toBe(t(locale, "workspace.billingCancel"));
+      expect(generic.checkout).toBe(
+        t(locale, "workspace.billingSubscribeAction", { plan: "Pro", price: "$12.00" }),
+      );
+      expect(billingActionLabels(locale, undefined, null).checkout).toBeNull();
+    }
+    expect(billingActionLabels("zh_CN", "Acme Studio", checkout).manage).not.toBe(
+      billingActionLabels("en", "Acme Studio", checkout).manage,
+    );
+  });
+
+  test("billing return notices name the workspace for every return state and fall back cleanly", () => {
+    const cases = [
+      ["checkout_complete", "workspace.billingReturnCheckoutComplete"],
+      ["portal_return", "workspace.billingReturnPortalReturn"],
+      ["cancel_scheduled", "workspace.billingReturnCancelScheduled"],
+      ["error", "workspace.billingReturnError"],
+    ] as const;
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const [value, fallbackKey] of cases) {
+        const notice = deriveBillingReturnNotice(locale, value, "Acme Studio");
+        expect(notice).not.toBeNull();
+        expect(notice?.message).toContain("Acme Studio");
+        expect(notice?.message).not.toContain("{workspace}");
+        expect(notice?.kind).toBe(value === "error" ? "error" : "success");
+        expect(deriveBillingReturnNotice(locale, value)?.message).toBe(t(locale, fallbackKey));
+      }
+      expect(deriveBillingReturnNotice(locale, null, "Acme Studio")).toBeNull();
+      expect(deriveBillingReturnNotice(locale, "__proto__", "Acme Studio")).toBeNull();
+    }
   });
 });
 
