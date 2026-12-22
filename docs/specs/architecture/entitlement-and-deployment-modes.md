@@ -146,10 +146,14 @@ usage payload: `billing` is allowed exactly when the deployment is not
 `unlimited`; otherwise the set is `plan-usage` and `configuration`. The active
 tab lives in the URL: `parseWorkspaceSettingsTab` reads `?tab=` on mount and on
 every `popstate`, accepts only a value inside the allowed set and falls back to
-`plan-usage` otherwise; selecting a tab rewrites `?tab=` with
+`plan-usage` otherwise. Selecting a tab rewrites `?tab=` with
 `history.replaceState`, keeping the pathname, the hash and every other query
-key, so a deep link, a back/forward return and a shared address open the same
-tab. Tabs are lazy through `useActivatedTabs`: a tab mounts the first time it
+key. The page applies the same rewrite to an invalid or unavailable value — on
+mount, on every `popstate` and after a plan or workspace change makes the
+current tab unavailable — so `?tab=` is rewritten to the fallback that was
+selected, while an address with no `tab` key keeps it missing; a valid deep
+link, a back/forward return and a shared address still open the same tab. Tabs
+are lazy through `useActivatedTabs`: a tab mounts the first time it
 is selected and stays mounted afterwards, so opening the page runs none of the
 unvisited tabs' reads. Which `/api/billing*` requests leave therefore follows
 the mounted tabs: on SaaS, a Free or metered Plan & Usage mount always reads

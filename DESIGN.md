@@ -1345,11 +1345,13 @@ The commercial surfaces share the existing vocabulary and add no tokens:
   alone. It never carries a plan badge or review count.
 - **Settings tabs** — the page-level line tab (`heading-16` triggers) carries
   Plan & Usage, Billing and Configuration; the set follows the live membership
-  plan, never the plan display name. `?tab=` names the active tab, a click
-  replaces the URL without adding a history entry, and a back/forward return
-  re-derives the tab from the URL. An unknown or withheld tab value opens Plan
-  & Usage without rewriting the address. A tab mounts on its first selection
-  and stays mounted.
+  plan, never the plan display name. `?tab=` names the active tab; a click
+  rewrites it with `history.replaceState`, so the URL changes without adding a
+  history entry. An invalid or unavailable tab value selects Plan & Usage, the
+  canonical fallback, and rewrites `?tab=` to that selected id; an address with
+  no `tab` key keeps it missing. A valid deep link and a back/forward return
+  therefore always open the tab the address names. A tab mounts on its first
+  selection and stays mounted.
 - **Plan & Usage** — `WorkspacePlanUsage` is one adaptive view inside the
   first settings tab, not separate card stacks. Group cards carry the plan
   hero/status, allowance progress, shared/own breakdown and the subscription
