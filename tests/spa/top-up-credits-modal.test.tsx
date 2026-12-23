@@ -295,7 +295,7 @@ const per100Label = (pack: PackInput): string =>
 
 describe("TopUpCreditsModal runtime catalog rendering", () => {
   test("renders sorted active runtime packs with per-100 rate and baseline savings, never a fixed pack list", async () => {
-    const shuffled = [SYNTH_PACKS[2]!, { ...SYNTH_PACKS[0]!, sortOrder: 35 }, SYNTH_PACKS[1]!];
+    const shuffled = [SYNTH_PACKS[2]!, { ...SYNTH_PACKS[0]!, sortOrder: 15 }, SYNTH_PACKS[1]!];
     const view = await mountModalScenario({ locale: "en", packs: shuffled });
     try {
       await view.openModal();

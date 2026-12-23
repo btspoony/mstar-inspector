@@ -8,6 +8,7 @@ import { NAV_ITEMS } from "../../../src/i18n/nav";
 import { buildSidebarModel, type SidebarModel } from "../../../src/spa/shell";
 import { clearQueryCache } from "../../../src/spa/query-cache";
 import { t } from "../../../src/i18n";
+import type { SpaBoot } from "../../../src/spa/boot";
 import { installDom } from "../dom";
 
 const model: SidebarModel = { brand: "Brand", brandHref: "/dashboard", navLabel: "Nav", items: [] };
@@ -133,7 +134,7 @@ describe("AppSidebar Top-Up ambient pill placement", () => {
     for (const locale of ["en", "zh_CN"] as const) {
       const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/repos/1");
       clearQueryCache();
-      const boot = {
+      const boot: SpaBoot = {
         locale,
         login: "synthetic-sidebar",
         name: "Synthetic Sidebar",

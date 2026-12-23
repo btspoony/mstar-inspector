@@ -3,6 +3,7 @@ import { act, createElement, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
+import type { SpaBoot } from "../../src/spa/boot";
 import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
 import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src/spa/pages/PullRequestDetail";
 import { cachedApiJson } from "../../src/spa/query-cache";
@@ -1647,10 +1648,10 @@ describe("PullRequestDetail Top-Up quota failure rescue", () => {
           ledger: [],
         });
       }
-      return stub.fetch(input, init);
+      return stub.fetch(input as Parameters<typeof globalThis.fetch>[0], init);
     }) as typeof globalThis.fetch;
 
-    const boot = {
+    const boot: SpaBoot = {
       locale,
       login: "synthetic-rescue",
       name: "Synthetic Rescue",
@@ -1700,7 +1701,7 @@ describe("PullRequestDetail Top-Up quota failure rescue", () => {
     };
   }
 
-  function winSubmitStub(win: { HTMLFormElement: { prototype: HTMLFormElement } }): void {
+  function winSubmitStub(win: { HTMLFormElement: { prototype: { submit: () => void } } }): void {
     win.HTMLFormElement.prototype.submit = function noopSubmit() {} as () => void;
   }
 
@@ -1719,7 +1720,7 @@ describe("PullRequestDetail Top-Up quota failure rescue", () => {
       workspaceRef: "ws_acme",
       deploymentMode: "saas",
       memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", planId: "pro", plan: "Pro" }],
-    };
+    } as SpaBoot;
     const tabProps = {
       locale: "en",
       scope: { kind: "target", targetId: "1" },
@@ -1767,7 +1768,7 @@ describe("PullRequestDetail Top-Up quota failure rescue", () => {
         /checkout/i.test(button.textContent ?? ""),
       );
       expect(checkoutButton).toBeTruthy();
-      await press(view.win, checkoutButton);
+      await press(view.win, checkoutButton as unknown as Element);
       for (let i = 0; i < 8; i += 1) await act(async () => {});
 
       expect(view.checkoutBodies.length).toBeGreaterThanOrEqual(1);

@@ -1621,7 +1621,7 @@ describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
   test("clicking AllowanceCard Top-Up CTA opens TopUpCreditsModal with runtime packs", async () => {
     const { WorkspaceBillingProvider } = await import("../../src/spa/workspace-billing");
     const { TopUpCreditsModal } = await import("../../src/spa/components/TopUpCreditsModal");
-    const boot = {
+    const boot: SpaBoot = {
       locale: "en" as const,
       login: "synthetic-owner",
       name: "Synthetic Owner",
