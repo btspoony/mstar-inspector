@@ -8,8 +8,8 @@
  * from https://models.dev/api.json; the `api` field carries the base URL)
  * + the omp-facing override table in the generator (labels / env-name
  * contract / workers-ai template) + the vendored omp provider snapshot
- * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.8.9,
- * extracted 2026-12-22). Runtime is fully static: zero network,
+ * `scripts/provider-catalog/generated/omp-api-key-providers.json` (omp 19.8.10,
+ * extracted 2026-12-23). Runtime is fully static: zero network,
  * zero ai-sdk runtime dependencies — the Worker, the dashboard, and the
  * sandbox image only import this module. PURE DATA + pure derivations:
  * zero imports of any kind.
@@ -57,16 +57,16 @@
  *   - catalog-only omp rows (6) — the vendor's native protocols are
  *     outside the custom-declaration set, so the row is discoverable but never materializable:
  *     google, openrouter, cloudflare-ai-gateway, liquid, ollama-cloud, azure
- * omp provider union (omp 19.8.9, vendored 2026-12-22 — every omp
- * API-key provider id names its rule; 118 providers → 59 template rows):
+ * omp provider union (omp 19.8.10, vendored 2026-12-23 — every omp
+ * API-key provider id names its rule; 119 providers → 59 template rows):
  *   - (a) already in the catalog (builtin or template) (9): zai-coding-plan, neuralwatt, perplexity, modal, siliconflow, siliconflow-cn, cloudflare-workers-ai, amazon-bedrock, google-vertex
  *   - (b) naming alias of an existing catalog row, including the builtin's runtime id
  *     (14): zhipu-coding-plan → zhipuai-coding-plan, moonshot → moonshotai, abliteration → abliteration-ai, minimax-code → minimax-coding-plan, minimax-code-cn → minimax-cn-coding-plan, fireworks → fireworks-ai, charm-hyper → hyper, together → togetherai, novita → novita-ai, nanogpt → nano-gpt, vercel-ai-gateway → vercel, opencode-zen → opencode, lm-studio → lmstudio, gmi-cloud → gmicloud
  *   - (c) non-model — no API-key env, search or local-inference surface (17):
  *     arkanecloud, litellm, bifrost, tavily, kagi, exa, parallel, nace, ollama, llama.cpp, vllm, singularityapi-dev, singularityapi-tech, apple, bedrock-mantle, local, web
  *   - (d) not materializable — id grammar, protocol outside the custom-provider set, or a
- *     non-{account_id} URL placeholder (19):
- *     stencil (oauth/device-code login), google-ai-ultra (oauth/device-code login), openai-codex (oauth/device-code login), openai-codex-device (oauth/device-code login), anthropic-long-lived (oauth/device-code login), kimi-code-global (oauth/device-code login), kimi-code (oauth/device-code login), cursor (oauth/device-code login), devin (oauth/device-code login), devin-cli (oauth/device-code login), devin-windsurf (oauth/device-code login), antigravity-cli (oauth/device-code login), xai-oauth (oauth/device-code login), kiro (oauth/device-code login), gitlab-duo (oauth/device-code login), gitlab-duo-agent (oauth/device-code login), muse-code (oauth/device-code login), snowflake (oauth/device-code login), otari (oauth/device-code login)
+ *     non-{account_id} URL placeholder (20):
+ *     stencil (oauth/device-code login), google-ai-ultra (oauth/device-code login), openai-codex (oauth/device-code login), openai-codex-device (oauth/device-code login), anthropic-long-lived (oauth/device-code login), kimi-code-global (oauth/device-code login), kimi-code (oauth/device-code login), cursor (oauth/device-code login), devin (oauth/device-code login), devin-cli (oauth/device-code login), devin-windsurf (oauth/device-code login), antigravity-cli (oauth/device-code login), xai-oauth (oauth/device-code login), kiro (oauth/device-code login), gitlab-duo (oauth/device-code login), gitlab-duo-agent (oauth/device-code login), fireworks-nexus (oauth/device-code login), muse-code (oauth/device-code login), snowflake (oauth/device-code login), otari (oauth/device-code login)
  *   - union rows are `template` tier with a null envName; prefill is the omp seed
  *     vocabulary verbatim (empty when omp ships none)
  *   - a mixed-protocol omp provider ships ONE row under its provider id, whose
@@ -15570,8 +15570,6 @@ export const PROVIDER_CATALOG: Record<string, ProviderCatalogEntry> = {
     "api": "ollama-chat",
     "models": [
       "beam",
-      "clef-2:35b-a3b",
-      "clef:27b",
       "cogito-2.1:671b",
       "deepseek-v3.1:671b",
       "deepseek-v3.2",

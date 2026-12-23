@@ -1,8 +1,8 @@
 {
   "source": {
     "package": "@oh-my-pi/pi-catalog",
-    "version": "19.8.9",
-    "extracted": "2026-12-22",
+    "version": "19.8.10",
+    "extracted": "2026-12-23",
     "upstream": [
       "src/compat/rules.json — `providers.<id>` seed rows (model ids, api, baseUrl) and `auth.providers` (login kind, display name, env keys)",
       "src/compat/rules/providers/<id>.kdl — authored provider contract (discovery label, seed api/base-url, default model)",
@@ -2745,8 +2745,6 @@
       "api": "ollama-chat",
       "models": [
         "beam",
-        "clef-2:35b-a3b",
-        "clef:27b",
         "cogito-2.1:671b",
         "deepseek-v3.1:671b",
         "deepseek-v3.2",
@@ -4615,6 +4613,7 @@
     "xiaomi-token-plan-cn",
     "firepass",
     "fireworks",
+    "fireworks-nexus",
     "cline-pass",
     "commandcode",
     "charm-hyper",
@@ -4783,6 +4782,7 @@
       "devin",
       "devin-cli",
       "devin-windsurf",
+      "fireworks-nexus",
       "gitlab-duo",
       "gitlab-duo-agent",
       "google-ai-ultra",
@@ -4815,6 +4815,7 @@
       "opencode-go-gemini": "protocol google-generative-ai",
       "nace": "protocol nace-systemone",
       "subq-subq-systemone": "protocol subq-systemone",
+      "ollama-cloud-ollama-systemone": "protocol ollama-systemone",
       "bedrock-mantle": "url placeholder region",
       "openai-openai-decisions": "protocol openai-decisions",
       "openai-openai-embeddings": "protocol openai-embeddings",
