@@ -147,8 +147,8 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
-  test("an over-bound capture is context-incomplete, never a fabricated no-evidence per row", async () => {
-    h.sandbox.diffStdout = "b".repeat(DIFF_PREFETCH_MAX_BYTES + 1);
+  test("an over-bound capture with a valid retained prefix stays context-incomplete, never a fabricated no-evidence per row", async () => {
+    h.sandbox.diffStdout = `${VALID_DIFF}\n${" ".repeat(DIFF_PREFETCH_MAX_BYTES)}`;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
     await seedPriorPublication(db);

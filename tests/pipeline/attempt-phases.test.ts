@@ -55,9 +55,11 @@ import {
   claimReviewAttempt,
   claimReviewLaunch,
   freezeAttemptIdentity,
+  parseBoundedRead,
   readReviewLaunch,
   recordReviewFailureStatement,
 } from "../../src/pipeline/review-attempt";
+import * as reviewAttemptModule from "../../src/pipeline/review-attempt";
 import { IDEM_SUPERSEDED, kvClaimKey } from "../../src/contracts/idem";
 import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
 import {
@@ -12199,6 +12201,34 @@ describe("the review-attempt log · fix 2 regressions", () => {
   });
 });
 
+describe("bounded read prefix retention", () => {
+  const content = [
+    "diff --git a/src/auth.ts b/src/auth.ts",
+    "--- a/src/auth.ts",
+    "+++ b/src/auth.ts",
+    "@@ -1,1 +1,2 @@",
+    " const a = 1;",
+    "+const b = 2;",
+  ].join("\n");
+
+  test("fit output returns the captured content before the bounded-read flag", () => {
+    const stdout = `${content}\n0\n`;
+    expect(parseBoundedRead(stdout)).toEqual({ text: content, failure: null });
+    expect(reviewAttemptModule.boundedReadPrefix(stdout)).toBe(content);
+  });
+
+  test("overflow output retains the captured prefix while parseBoundedRead still reports overflow", () => {
+    const stdout = `${content}\n1\n`;
+    expect(parseBoundedRead(stdout)).toEqual({ text: null, failure: "overflow" });
+    expect(reviewAttemptModule.boundedReadPrefix(stdout)).toBe(content);
+  });
+
+  test("malformed bounded-read output has no prefix", () => {
+    expect(reviewAttemptModule.boundedReadPrefix(content)).toBe("");
+    expect(reviewAttemptModule.boundedReadPrefix("")).toBe("");
+  });
+});
+
 describe("the adoption-input inspection and its typed refusal", () => {
   type Prepared = Awaited<ReturnType<typeof prepareAttempt>>;
 
@@ -12328,6 +12358,43 @@ describe("the adoption-input inspection and its typed refusal", () => {
     });
     if (failure === null) throw new Error("the typed refusal produced no record");
     expect(FAILURE_SUMMARIES[failureCodeOf(failure)]).toContain("Nothing was charged");
+  });
+
+  test("the snapshot accepts an optional line-comment diff prefix and old snapshots without it", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const expectSnapshot = {
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      deadlineMs: ref.deadlineMs,
+      reviewedHeadSha: prepared.headSha,
+    };
+    const legacy = JSON.parse(snapshotJson(ref, prepared)) as { prepared: Record<string, unknown> };
+    delete legacy.prepared.lineCommentDiffPrefix;
+    const legacyDecoded = decodeWorkflowInput(JSON.stringify(legacy), expectSnapshot);
+    if (legacyDecoded === null) throw new Error("the legacy snapshot did not decode");
+    expect(legacyDecoded.prepared.lineCommentDiffPrefix).toBeUndefined();
+
+    const prefix = "@@ -18,4 +18,6 @@\n const header = req.headers;";
+    const withPrefix: PreparedAttempt = { ...prepared, lineCommentDiffPrefix: prefix };
+    const decoded = decodeWorkflowInput(snapshotJson(ref, withPrefix), expectSnapshot);
+    if (decoded === null) throw new Error("the prefix-bearing snapshot was refused");
+    expect(decoded.prepared.lineCommentDiffPrefix).toBe(prefix);
+  });
+
+  test("the snapshot refuses a non-string line-comment diff prefix", async () => {
+    const { ref, prepared } = await preparedAttempt();
+    const expectSnapshot = {
+      attemptId: ref.attemptId,
+      payload: ref.payload,
+      deadlineMs: ref.deadlineMs,
+      reviewedHeadSha: prepared.headSha,
+    };
+    const base = snapshotJson(ref, prepared);
+    for (const invalid of [42, null, true, ["@@"], { prefix: "@@" }]) {
+      const mutated = JSON.parse(base) as { prepared: Record<string, unknown> };
+      mutated.prepared.lineCommentDiffPrefix = invalid;
+      expect(decodeWorkflowInput(JSON.stringify(mutated), expectSnapshot)).toBeNull();
+    }
   });
 
   /** A prepared attempt on a db that owns its handoff and its admitted artifact. */
