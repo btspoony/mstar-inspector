@@ -182,6 +182,7 @@ import {
   chainHeadSelector,
   effectiveModelChain,
   mintSandboxReadToken,
+  boundedReadPrefix,
   parseBoundedRead,
   prepareReviewAttempt,
   readReviewLaunch,
@@ -2865,6 +2866,8 @@ export type PreparedAttempt = {
   prContext: PrContext | undefined;
   sinceSha: string | null;
   diffText: string;
+  /** Bounded diff prefix retained on overflow; proves only the hunks it contains. */
+  lineCommentDiffPrefix?: string;
   targets: RecheckTarget[];
   totalOpen: number;
   captureFailed: boolean;
@@ -4736,6 +4739,8 @@ async function preparePhase(
   }
   const diffRead = parseBoundedRead(diffStdout);
   const diffText = diffRead.text ?? "";
+  const lineCommentDiffPrefix =
+    diffRead.failure === "overflow" ? boundedReadPrefix(diffStdout) : undefined;
   let diffFileState: "empty" | "captured" | "overflow" | "unreadable" =
     diffRead.failure ?? (diffRead.text === "" ? "empty" : "captured");
 
@@ -5222,6 +5227,7 @@ async function preparePhase(
       prContext,
       sinceSha,
       diffText,
+      lineCommentDiffPrefix,
       targets,
       totalOpen,
       captureFailed,
@@ -6029,6 +6035,7 @@ async function collectPhase(
     pendingApplyFailed,
     sinceSha,
     diffText,
+    lineCommentDiffPrefix,
     discussion,
     askedDiscussion,
     recheckInput,
@@ -6448,9 +6455,10 @@ async function collectPhase(
     return { rowId, findingId, original: projectOriginalFinding(finding) };
   });
 
+  const lineDiff = diffText !== "" ? diffText : lineCommentDiffPrefix;
   const qualifying = filterLineCommentFindings(
     output.findings,
-    diffText !== "" ? diffText : undefined,
+    lineDiff === "" ? undefined : lineDiff,
   );
   const lineIntents: LineIntent[] = [];
   for (const { finding, lineStart } of qualifying) {
@@ -8861,6 +8869,9 @@ export function decodeWorkflowInput(
   // HERE, never discovered halfway through building a publication.
   const prepared = candidate.prepared;
   if (typeof prepared.diffText !== "string") return null;
+  if (prepared.lineCommentDiffPrefix !== undefined && typeof prepared.lineCommentDiffPrefix !== "string") {
+    return null;
+  }
   if (!Array.isArray(prepared.targets)) return null;
   if (!Array.isArray(prepared.catalogExcluded)) return null;
   if (!Array.isArray(prepared.budgetExcluded)) return null;

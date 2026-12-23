@@ -2016,11 +2016,9 @@ export function parseDiffHunkRanges(diff: string): Map<string, Array<[number, nu
  *     `line_start` ONLY when it is a positive line strictly before `line_end`
  *     AND inside that SAME hunk; anything else yields `lineStart: null` so
  *     the poster never invents a multi-line anchor.
- * With `diff` undefined (prefetch failed) the base layer alone decides —
- * and because no diff can verify the range, NONE is published: every result
- * carries `lineStart: null` and only the single-line anchor at
- * `line_end` rides the wire (a 422 on a guessed range takes the whole
- * batch down).
+ * With `diff` undefined (prefetch failed) no diff can prove any coordinate,
+ * so the filter fails closed and returns no anchors: an unverified line
+ * number would reject the whole atomic `createReview` batch with a 422.
  *
  * Each result pairs the finding with the range start it may publish, and the
  * finding object is returned UNTOUCHED: the consumer keys its row ids by the
@@ -2036,6 +2034,7 @@ export function filterLineCommentFindings(
   findings: ReviewFinding[],
   diff?: string,
 ): LineCommentAnchor[] {
+  if (diff === undefined) return [];
   const base = findings.filter(
     (finding) =>
       typeof finding.file_path === "string" &&
@@ -2043,9 +2042,6 @@ export function filterLineCommentFindings(
       typeof finding.line_end === "number" &&
       finding.line_end >= 1,
   );
-  if (diff === undefined) {
-    return base.map((finding) => ({ finding, lineStart: null }));
-  }
   const hunksByPath = parseDiffHunkRanges(diff);
   const qualified: LineCommentAnchor[] = [];
   for (const finding of base) {
