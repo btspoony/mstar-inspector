@@ -45,7 +45,7 @@ const billingPayload = (pastDue: boolean, balanceMicros: number) => ({
     currentPeriodStart: "2026-12-01T00:00:00.000Z",
     currentPeriodEnd: "2027-01-01T00:00:00.000Z",
     cancelAtPeriodEnd: false,
-    graceUntil: pastDue ? "2026-12-25T00:00:00.000Z" : null,
+    graceUntil: pastDue ? "2026-01-01T00:00:00.000Z" : null,
   },
   credits: { balanceMicros, reservedMicros: 0, includedRemainingMicros: balanceMicros },
   lowBalanceWarningPercent: 22,
