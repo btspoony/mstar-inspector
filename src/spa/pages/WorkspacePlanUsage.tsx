@@ -500,7 +500,7 @@ function PlanHero({
         title={planName}
         badge={
           pastDue ? (
-            <StatusBadge tone="warn" strength="soft">
+            <StatusBadge tone="danger" strength="soft">
               {t(locale, "workspace.billingStatusPastDue")}
             </StatusBadge>
           ) : face !== null ? (

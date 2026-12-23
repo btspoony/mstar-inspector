@@ -169,7 +169,7 @@ describe("CP1 Past Due badge and blocked modal face", () => {
         expect(hero).not.toBeNull();
         const badge = hero!.querySelector('[data-slot="status-badge"]');
         expect(badge?.textContent?.trim()).toBe(t(locale, "workspace.billingStatusPastDue"));
-        expect(badge?.getAttribute("data-tone")).toBe("warn");
+        expect(badge?.getAttribute("data-tone")).toBe("danger");
         expect(badge?.textContent).not.toContain(t(locale, "workspace.billingStatusActive"));
 
         await click(
