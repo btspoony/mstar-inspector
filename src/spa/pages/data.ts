@@ -3568,7 +3568,7 @@ export function parseBillingReturnFrom(
     const query = beforeHash.slice(queryIndex + 1);
     for (const [, value] of new URLSearchParams(query)) {
       const trimmed = value.trim();
-      if (trimmed.startsWith("/") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return null;
+      if (trimmed.startsWith("//") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return null;
     }
   }
   return raw;

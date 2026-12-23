@@ -544,6 +544,11 @@ export const en = {
     reviewDurationMinutes: "{minutes}m {seconds}s",
     reviewDurationLabel: "Round run time",
     failures: "Failures",
+    quotaRescueTitle: "Review skipped due to insufficient Credits",
+    quotaRescueAdminBody:
+      "This workspace does not have enough available Credits to run a shared-bot review. Top up Credits to restore reviews.",
+    quotaRescueMemberBody:
+      "Ask a workspace owner or admin to top up Credits before re-running this review.",
     noFailures: "No failures for this pull request.",
     failureScope: "Failure scope",
     failureScopeHead: "Current head",
@@ -914,6 +919,8 @@ export const en = {
     planUsageLowBalance:
       "Credits are running low. New reviews will pause once available Credits reach zero.",
     topUpCta: "Top up Credits",
+    topUpPillLowAction: "Low",
+    topUpPillTopUpAction: "Top up",
     topUpAdminOnlyHint: "Only owners and admins can top up Credits.",
     topUpModalTitle: "Top up Credits",
     topUpBlockedTitle: "Top-up temporarily blocked",

@@ -3,7 +3,7 @@ import { Menu, Moon, Sun } from "lucide-react";
 import { Button, Sheet, SheetTrigger, SidebarInset, SidebarProvider } from "@design-system";
 import { t } from "../i18n";
 import type { SpaBoot } from "./boot";
-import { AppSidebar, AppSidebarSheet } from "./components/AppSidebar";
+import { AppSidebar, AppSidebarSheet, MobileTopUpStrip } from "./components/AppSidebar";
 import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
 import { SupportNotice } from "./components/SupportNotice";
 import { TopUpCreditsModal } from "./components/TopUpCreditsModal";
@@ -160,6 +160,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                 ) : null}
               </div>
             </header>
+            <MobileTopUpStrip />
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 md:p-6 print:overflow-visible">
               <div
                 id="content"

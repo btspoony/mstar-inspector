@@ -1,5 +1,10 @@
 import type { MouseEvent } from "react";
 import { Bot, FolderGit2, LayoutGrid, Settings, ShieldCheck, Users } from "lucide-react";
+import { t } from "../../i18n";
+import { formatCreditMicros } from "../pages/data";
+import { deriveAllowanceSummary } from "../pages/workspace-plan-usage-model";
+import { useOptionalWorkspaceBilling } from "../workspace-billing";
+import { apiBase } from "../workspace-base";
 import {
   SheetContent,
   SheetDescription,
@@ -67,7 +72,105 @@ function closeOnNavigate(event: MouseEvent, onNavigate?: () => void): void {
   }
 }
 
+type BalanceTier = "healthy" | "low" | "exhausted";
+type TopUpPillModel = {
+  tier: BalanceTier;
+  label: string;
+  actionLabel: string | null;
+  onActivate: () => void;
+};
+
+const PILL_TONE: Record<BalanceTier, { box: string; dot: string }> = {
+  healthy: {
+    box: "border border-(--tone-neutral-border) bg-(--surface-inset) text-(--text-secondary)",
+    dot: "bg-(--tone-neutral-solid)",
+  },
+  low: {
+    box: "border border-(--tone-warn-border) bg-(--tone-warn-bg) text-(--tone-warn-fg)",
+    dot: "bg-(--tone-warn-solid)",
+  },
+  exhausted: {
+    box: "border border-(--tone-danger-border) bg-(--tone-danger-bg) text-(--tone-danger-fg)",
+    dot: "bg-(--tone-danger-solid)",
+  },
+};
+
+function useTopUpPillModel(onAfter?: () => void): TopUpPillModel | null {
+  const billing = useOptionalWorkspaceBilling();
+  if (
+    billing === null ||
+    !billing.usageEnabled ||
+    billing.deploymentMode === "self-hosted" ||
+    billing.billing === null ||
+    billing.usage === null
+  ) {
+    return null;
+  }
+  const allowance = deriveAllowanceSummary(billing.usage, billing.billing);
+  const tier: BalanceTier = allowance.exhausted ? "exhausted" : allowance.warning ? "low" : "healthy";
+  const actionLabel =
+    tier === "exhausted"
+      ? billing.canManage
+        ? t(billing.locale, "workspace.topUpPillTopUpAction")
+        : null
+      : tier === "low"
+        ? t(billing.locale, "workspace.topUpPillLowAction")
+        : null;
+  return {
+    tier,
+    label: formatCreditMicros(allowance.availableMicros),
+    actionLabel,
+    onActivate: () => {
+      onAfter?.();
+      if (tier === "exhausted" && billing.canManage) {
+        billing.openModal();
+        return;
+      }
+      const href = `${apiBase()}/settings?tab=plan-usage`;
+      window.history.pushState(null, "", href);
+      window.dispatchEvent(new window.PopStateEvent("popstate"));
+    },
+  };
+}
+
+function TopUpPillInner({ model }: { model: TopUpPillModel }) {
+  return (
+    <>
+      <span className="inline-flex min-w-0 items-center gap-(--spacing-2)">
+        <span aria-hidden="true" className={`size-2 shrink-0 rounded-(--radius-pill) ${PILL_TONE[model.tier].dot}`} />
+        <span className="truncate tabular-nums">{model.label}</span>
+      </span>
+      {model.actionLabel !== null ? (
+        <span className="shrink-0 font-semibold">{model.actionLabel}</span>
+      ) : null}
+    </>
+  );
+}
+
+/** Mobile balance strip rendered directly after the shell `<header>`. */
+export function MobileTopUpStrip() {
+  const model = useTopUpPillModel();
+  if (model === null) return null;
+  return (
+    <button
+      type="button"
+      data-slot="mobile-top-up-strip"
+      data-balance-tier={model.tier}
+      aria-label={model.actionLabel !== null ? `${model.label} · ${model.actionLabel}` : model.label}
+      onClick={model.onActivate}
+      className="flex w-full shrink-0 border-b border-(--border-subtle) bg-(--surface-shell) px-(--spacing-3) py-(--spacing-2) outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--focus-ring) md:hidden"
+    >
+      <span
+        className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-1.5 text-left text-(length:--typo-label-12-size) font-medium ${PILL_TONE[model.tier].box}`}
+      >
+        <TopUpPillInner model={model} />
+      </span>
+    </button>
+  );
+}
+
 function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate?: () => void }) {
+  const pillModel = useTopUpPillModel(onNavigate);
   return (
     <>
       <SidebarHeader className="border-b border-sidebar-border p-3">
@@ -115,21 +218,39 @@ function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate
           </SidebarGroupContent>
         </SidebarGroup>
       </SidebarContent>
-      {model.operatorLink ? (
+      {pillModel !== null || model.operatorLink ? (
         <SidebarFooter className="border-t border-sidebar-border p-3">
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton asChild tooltip={model.operatorLink.label}>
-                <a
-                  href={model.operatorLink.href}
-                  onClick={(event) => closeOnNavigate(event, onNavigate)}
-                >
-                  <ShieldCheck />
-                  <span>{model.operatorLink.label}</span>
-                </a>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
+          {pillModel !== null ? (
+            <button
+              type="button"
+              data-slot="top-up-pill"
+              data-balance-tier={pillModel.tier}
+              aria-label={
+                pillModel.actionLabel !== null
+                  ? `${pillModel.label} · ${pillModel.actionLabel}`
+                  : pillModel.label
+              }
+              onClick={pillModel.onActivate}
+              className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-2 text-left text-(length:--typo-label-12-size) font-medium outline-none transition-colors duration-(--duration-fast) ease-(--ease-in-out) focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${PILL_TONE[pillModel.tier].box}`}
+            >
+              <TopUpPillInner model={pillModel} />
+            </button>
+          ) : null}
+          {model.operatorLink ? (
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton asChild tooltip={model.operatorLink.label}>
+                  <a
+                    href={model.operatorLink.href}
+                    onClick={(event) => closeOnNavigate(event, onNavigate)}
+                  >
+                    <ShieldCheck />
+                    <span>{model.operatorLink.label}</span>
+                  </a>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            </SidebarMenu>
+          ) : null}
         </SidebarFooter>
       ) : null}
     </>

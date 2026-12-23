@@ -500,6 +500,11 @@ export const zhCN: WorkspaceDictionary = {
     reviewDurationMinutes: "{minutes} 分 {seconds} 秒",
     reviewDurationLabel: "本轮运行耗时",
     failures: "失败",
+    quotaRescueTitle: "评审因额度不足已跳过",
+    quotaRescueAdminBody:
+      "当前工作区可用 Credits 不足，无法执行共享机器人评审。补充 Credits 后即可恢复评审。",
+    quotaRescueMemberBody:
+      "请联系工作区所有者或管理员补充 Credits 后，再重新触发此次评审。",
     noFailures: "此拉取请求没有失败记录。",
     failureScope: "失败范围",
     failureScopeHead: "当前头部",
@@ -858,6 +863,8 @@ export const zhCN: WorkspaceDictionary = {
     planUsageExhausted: "可用额度已用尽。需要额度的新审查已暂停。",
     planUsageLowBalance: "额度即将用尽。可用额度归零后，需要额度的新审查将暂停。",
     topUpCta: "补充 Credits",
+    topUpPillLowAction: "偏低",
+    topUpPillTopUpAction: "补充",
     topUpAdminOnlyHint: "仅所有者或管理员可补充 Credits",
     topUpModalTitle: "补充 Credits",
     topUpBlockedTitle: "暂无法购买补充 Credits",

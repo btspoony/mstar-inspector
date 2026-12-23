@@ -95,11 +95,19 @@ export function AppPullRequestsTab({
   scope,
   search,
   onSearch,
+  deploymentMode,
+  planId,
+  canManage,
+  onOpenTopUp,
 }: {
   locale: SpaBoot["locale"];
   scope: ReadScope;
   search: AppDetailSearch;
   onSearch: (next: AppDetailSearch) => void;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
+  canManage?: boolean;
+  onOpenTopUp?: (options?: { returnPath?: string }) => void;
 }) {
   const scopeKey = readScopeKey(scope);
   const initialUrl = scopedPullRequestsUrl(apiBase(), scope);
@@ -214,6 +222,10 @@ export function AppPullRequestsTab({
         prKey={search.pr}
         prRef={ref}
         onBack={closePr}
+        deploymentMode={deploymentMode}
+        planId={planId}
+        canManage={canManage}
+        onOpenTopUp={onOpenTopUp}
       />
     );
   }

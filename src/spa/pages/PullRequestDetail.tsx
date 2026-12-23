@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight, Copy, ExternalLink } from "lucide-react";
 import { MUST_FIX_SEVERITY } from "../../contracts/finding-severity";
+import { QUOTA_BOT_SKIP_REASON, QUOTA_STAGE } from "../../contracts/failure-stages";
 import { t } from "../../i18n";
 import {
   Button,
@@ -25,6 +26,7 @@ import { apiBase } from "../workspace-base";
 import { LongListPagination } from "../components/LongListPagination";
 import { MetricBand, type Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
+import { useOptionalWorkspaceBilling } from "../workspace-billing";
 import { PageNotice } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
@@ -218,12 +220,20 @@ export function PullRequestDetail({
   prKey,
   prRef,
   onBack,
+  deploymentMode,
+  planId,
+  canManage,
+  onOpenTopUp,
 }: {
   locale: SpaBoot["locale"];
   scope: ReadScope;
   prKey: string;
   prRef: PullRequestRef;
   onBack: () => void;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
+  canManage?: boolean;
+  onOpenTopUp?: (options?: { returnPath?: string }) => void;
 }) {
   const { owner, repo, number } = prRef;
   const scopeKey = readScopeKey(scope);
@@ -340,6 +350,10 @@ export function PullRequestDetail({
             records={records}
             onEnsureSection={ensureSection}
             onLoadPage={loadPage}
+            deploymentMode={deploymentMode}
+            planId={planId}
+            canManage={canManage}
+            onOpenTopUp={onOpenTopUp}
           />
         ) : current !== null && current.kind === "error" ? (
           <ErrorState locale={locale} onRetry={retry} />
@@ -387,13 +401,26 @@ export function PullRequestDetailView({
   records,
   onEnsureSection,
   onLoadPage,
+  deploymentMode,
+  planId,
+  canManage,
+  onOpenTopUp,
 }: {
   locale: SpaBoot["locale"];
   detail: PullRequestDetail;
   records: RecordSections;
   onEnsureSection: (section: RecordSection) => void;
   onLoadPage: (section: RecordSection, page: Partial<PageRequest>) => void;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
+  canManage?: boolean;
+  onOpenTopUp?: (options?: { returnPath?: string }) => void;
 }) {
+  const billingContext = useOptionalWorkspaceBilling();
+  const rescueDeploymentMode = deploymentMode ?? billingContext?.deploymentMode;
+  const rescuePlanId = planId !== undefined ? planId : (billingContext?.billing?.plan.id ?? null);
+  const rescueCanManage = canManage ?? billingContext?.canManage ?? false;
+  const openTopUpModal = onOpenTopUp ?? billingContext?.openModal;
   const pr = detail.pull_request;
   const counts = detail.counts;
   const pill = pullRequestStatePill(locale, pr.state);
@@ -1215,6 +1242,45 @@ export function PullRequestDetailView({
                               {copyOutcomeLabel(locale, outcome)}
                             </Button>
                           </div>
+                          {failure.stage === QUOTA_STAGE &&
+                          !failure.error.includes(QUOTA_BOT_SKIP_REASON) &&
+                          rescueDeploymentMode === "saas" &&
+                          rescuePlanId !== null &&
+                          rescuePlanId !== "" &&
+                          rescuePlanId !== "unlimited" ? (
+                            <div
+                              data-slot="quota-rescue-card"
+                              className="flex flex-wrap items-center justify-between gap-(--spacing-3) rounded-(--radius-control) border border-(--tone-danger-border) bg-(--surface-card) p-(--spacing-3)"
+                            >
+                              <div className="flex min-w-0 flex-1 basis-64 flex-col gap-1">
+                                <p className="m-0 text-sm font-medium text-(--text-primary)">
+                                  {t(locale, "pullRequests.quotaRescueTitle")}
+                                </p>
+                                <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-secondary)">
+                                  {t(
+                                    locale,
+                                    rescueCanManage
+                                      ? "pullRequests.quotaRescueAdminBody"
+                                      : "pullRequests.quotaRescueMemberBody",
+                                  )}
+                                </p>
+                              </div>
+                              {rescueCanManage ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  onClick={() => {
+                                    const prPath = `${window.location.pathname}${window.location.search}`;
+                                    openTopUpModal?.({
+                                      returnPath: `${apiBase()}/settings?tab=plan-usage&from=${encodeURIComponent(prPath)}`,
+                                    });
+                                  }}
+                                >
+                                  {t(locale, "workspace.topUpCta")}
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : null}
                         </li>
                       );
                     })}
