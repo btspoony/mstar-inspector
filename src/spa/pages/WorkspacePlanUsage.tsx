@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { MoreHorizontal } from "lucide-react";
 import {
   Button,
@@ -10,18 +10,22 @@ import {
   type StatusTone,
 } from "@design-system";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
-import { fetchJson, postJson } from "../api";
+import { postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
 import { ErrorState } from "../components/state/ErrorState";
+import { workspaceRefOf } from "../routes";
 import { apiBase } from "../workspace-base";
 import {
+  useOptionalWorkspaceBilling,
+  useWorkspaceBillingResources,
+} from "../workspace-billing";
+import {
   formatCreditMicros,
-  parseBillingCatalog,
+  formatSignedCreditMicros,
   parseBillingHandoff,
-  parseBillingRead,
-  parseReviewUsage,
-  type BillingCatalogPlan,
+  parseBillingReturnFrom,
+  type BillingCatalogSnapshot,
   type BillingHandoffResponse,
   type BillingRead,
   type ReviewUsage,
@@ -35,6 +39,10 @@ import {
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
+  readTopUpBaselineSnapshot,
+  TOP_UP_POLL_INTERVAL_MS,
+  TOP_UP_POLL_TIMEOUT_MS,
+  topUpReturnPrNumber,
   type AllowanceSummary,
   type CommercialView,
 } from "./workspace-plan-usage-model";
@@ -55,11 +63,11 @@ function rewriteReturnQuery(keep: readonly string[]): void {
 }
 
 function stripBillingReturnQuery(): void {
-  rewriteReturnQuery(["tab"]);
+  rewriteReturnQuery(["tab", "from"]);
 }
 
 function stripForeignReturnQuery(): void {
-  rewriteReturnQuery(["billing", "code", "tab"]);
+  rewriteReturnQuery(["billing", "code", "tab", "from"]);
 }
 
 function submitBillingHandoff(handoff: BillingHandoffResponse): void {
@@ -117,16 +125,31 @@ export function WorkspacePlanUsage({
   planId,
   canManage,
   workspaceName,
+  workspaceRef,
 }: {
   locale: Locale;
   deploymentMode?: SpaBoot["deploymentMode"];
   planId?: string | null;
   canManage: boolean;
   workspaceName?: string;
+  workspaceRef?: string | null;
 }) {
-  const [usage, setUsage] = useState<ReviewUsage | null>(null);
-  const [usageFailed, setUsageFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
+  const shared = useOptionalWorkspaceBilling();
+  const basePath = apiBase();
+  const commercial =
+    deploymentMode !== "self-hosted" && planId != null && planId !== "unlimited";
+  const local = useWorkspaceBillingResources({
+    scopeKey: `page|${basePath}|${workspaceRef ?? ""}|${planId ?? ""}|${deploymentMode ?? ""}|${canManage ? 1 : 0}`,
+    basePath,
+    usageEnabled: shared === null || !shared.usageEnabled,
+    billingEnabled: shared === null && commercial,
+    waitForUsage: true,
+  });
+  const useSharedUsage = shared !== null && shared.usageEnabled;
+  const usage = useSharedUsage ? shared.usage : local.usage;
+  const usageFailed = useSharedUsage ? shared.usageFailed : local.usageFailed;
+  const refreshUsage = useSharedUsage ? shared.refreshUsage : local.refreshUsage;
+  const sharedReads = shared ?? local;
   const [initialNotice] = useState<OpNotice | null>(() =>
     deriveBillingReturnNotice(
       locale,
@@ -134,8 +157,32 @@ export function WorkspacePlanUsage({
       workspaceName,
     ),
   );
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [returnCapture] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return {
+      pathname: window.location.pathname,
+      isTopUpComplete: params.get("billing") === "topup_complete",
+      rawFrom: params.get("from"),
+    };
+  });
 
   useEffect(() => {
+    const onPop = () => setPathname(window.location.pathname);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const topUpReturnActive =
+    returnCapture.isTopUpComplete && returnCapture.pathname === pathname;
+  const currentWorkspaceRef =
+    workspaceRefOf(pathname) ??
+    (pathname === returnCapture.pathname ? (workspaceRef ?? shared?.workspaceRef ?? null) : null);
+  const topUpReturnFrom = topUpReturnActive
+    ? parseBillingReturnFrom(returnCapture.rawFrom, currentWorkspaceRef)
+    : null;
+
+  useLayoutEffect(() => {
     if (deploymentMode === "self-hosted") {
       stripBillingReturnQuery();
       return;
@@ -144,33 +191,12 @@ export function WorkspacePlanUsage({
     if (initialNotice === null) stripBillingReturnQuery();
   }, [initialNotice, deploymentMode]);
 
-  useEffect(() => {
-    let live = true;
-    setUsageFailed(false);
-    fetchJson(`${apiBase()}/api/settings/review-usage`).then(
-      (data) => {
-        if (!live) return;
-        const parsed = parseReviewUsage(data);
-        if (parsed === null) setUsageFailed(true);
-        else setUsage(parsed);
-      },
-      () => {
-        if (live) setUsageFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [attempt]);
-
   if (usageFailed) {
     return (
       <ErrorState
         locale={locale}
         onRetry={() => {
-          setUsage(null);
-          setUsageFailed(false);
-          setAttempt((previous) => previous + 1);
+          void refreshUsage();
         }}
       />
     );
@@ -198,10 +224,130 @@ export function WorkspacePlanUsage({
       locale={locale}
       planId={planId}
       usage={usage}
+      billing={sharedReads.billing}
+      billingFailed={sharedReads.billingFailed}
+      catalogSnapshot={sharedReads.catalog}
+      catalogFailed={sharedReads.catalogFailed}
+      refreshBilling={sharedReads.refreshBilling}
+      refreshCatalog={sharedReads.refreshCatalog}
       canManage={canManage}
       initialNotice={initialNotice}
       workspaceName={workspaceName}
+      onOpenTopUp={() => shared?.openModal()}
+      topUpReturnActive={topUpReturnActive}
+      topUpReturnFrom={topUpReturnFrom}
+      returnWorkspaceRef={currentWorkspaceRef}
     />
+  );
+}
+
+function TopUpReturnNotice({
+  locale,
+  workspaceRef,
+  from,
+  balanceMicros,
+  refreshBilling,
+}: {
+  locale: Locale;
+  workspaceRef: string | null;
+  from: string | null;
+  balanceMicros: number | null;
+  refreshBilling: () => Promise<BillingRead | null>;
+}) {
+  const [phase, setPhase] = useState<"polling" | "arrived" | "pending">("polling");
+  const [deltaMicros, setDeltaMicros] = useState<number | null>(null);
+  const [initialBaseline] = useState(() => readTopUpBaselineSnapshot(workspaceRef));
+  const baselineRef = useRef<number | null>(initialBaseline);
+
+  useEffect(() => {
+    if (phase === "arrived" || balanceMicros === null) return;
+    if (baselineRef.current === null) {
+      baselineRef.current = balanceMicros;
+      return;
+    }
+    if (balanceMicros > baselineRef.current) {
+      setDeltaMicros(balanceMicros - baselineRef.current);
+      setPhase("arrived");
+      void refreshBilling();
+    }
+  }, [balanceMicros, phase, refreshBilling]);
+
+  useEffect(() => {
+    if (phase !== "polling") return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let ticks = 0;
+    const maxTicks = Math.floor(TOP_UP_POLL_TIMEOUT_MS / TOP_UP_POLL_INTERVAL_MS);
+
+    const runTick = () => {
+      if (cancelled) return;
+      if (ticks >= maxTicks) {
+        setPhase("pending");
+        return;
+      }
+      ticks += 1;
+      void refreshBilling().finally(() => {
+        if (!cancelled) timer = window.setTimeout(runTick, TOP_UP_POLL_INTERVAL_MS);
+      });
+    };
+
+    timer = window.setTimeout(runTick, TOP_UP_POLL_INTERVAL_MS);
+    const deadline = window.setTimeout(() => {
+      if (!cancelled) setPhase("pending");
+    }, TOP_UP_POLL_TIMEOUT_MS);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+    };
+  }, [phase, refreshBilling]);
+
+  const prNumber = from === null ? null : topUpReturnPrNumber(from);
+  const action = (
+    <span className="flex flex-wrap items-center gap-(--spacing-2)">
+      {from !== null ? (
+        <Button
+          type="button"
+          size="sm"
+          onClick={() => {
+            window.history.pushState(null, "", from);
+            window.dispatchEvent(new window.PopStateEvent("popstate"));
+          }}
+        >
+          {prNumber !== null
+            ? t(locale, "workspace.topUpReturnToPr", { number: prNumber })
+            : t(locale, "workspace.topUpReturnBack")}
+        </Button>
+      ) : null}
+      {phase === "pending" ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => void refreshBilling()}
+        >
+          {t(locale, "workspace.topUpReturnRefresh")}
+        </Button>
+      ) : null}
+    </span>
+  );
+
+  const message =
+    phase === "arrived"
+      ? t(locale, "workspace.topUpReturnArrived", {
+          credits: formatSignedCreditMicros(deltaMicros ?? 0),
+        })
+      : phase === "pending"
+        ? t(locale, "workspace.topUpReturnPending")
+        : t(locale, "workspace.topUpReturnPolling", {
+            seconds: TOP_UP_POLL_TIMEOUT_MS / 1000,
+          });
+
+  return (
+    <div data-slot="topup-return-notice" data-state={phase}>
+      <PageNotice kind={phase === "arrived" ? "success" : "warn"} message={message} action={action} />
+    </div>
   );
 }
 
@@ -232,72 +378,44 @@ function SaasPlanUsage({
   locale,
   planId,
   usage,
+  billing,
+  billingFailed,
+  catalogSnapshot,
+  catalogFailed,
+  refreshBilling,
+  refreshCatalog,
   canManage,
   initialNotice,
   workspaceName,
+  onOpenTopUp,
+  topUpReturnActive,
+  topUpReturnFrom,
+  returnWorkspaceRef,
 }: {
   locale: Locale;
   planId: string;
   usage: ReviewUsage;
+  billing: BillingRead | null;
+  billingFailed: boolean;
+  catalogSnapshot: BillingCatalogSnapshot | null;
+  catalogFailed: boolean;
+  refreshBilling: () => Promise<BillingRead | null>;
+  refreshCatalog: () => Promise<BillingCatalogSnapshot | null>;
   canManage: boolean;
   initialNotice: OpNotice | null;
   workspaceName?: string;
+  onOpenTopUp: () => void;
+  topUpReturnActive: boolean;
+  topUpReturnFrom: string | null;
+  returnWorkspaceRef: string | null;
 }) {
-  const [billing, setBilling] = useState<BillingRead | null>(null);
-  const [readFailed, setReadFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState<BillingAction | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
-  const [catalog, setCatalog] = useState<BillingCatalogPlan[]>([]);
-  const [checkoutOpen, setCheckoutOpen] = useState(true);
-  const billingConfigured = billing?.billingConfigured;
   const intentKeys = useRef(new Map<string, string>());
 
   useEffect(() => {
     if (initialNotice !== null) stripBillingReturnQuery();
   }, [initialNotice]);
-
-  useEffect(() => {
-    if (billingConfigured === undefined) return;
-    if (!billingConfigured) {
-      setCatalog([]);
-      setCheckoutOpen(false);
-      return;
-    }
-    let live = true;
-    fetchJson(`${apiBase()}/api/billing/catalog`).then(
-      (data) => {
-        if (!live) return;
-        setCatalog(parseBillingCatalog(data) ?? []);
-        setCheckoutOpen((data as { checkoutOpen?: unknown } | null)?.checkoutOpen !== false);
-      },
-      () => {
-        if (live) setCatalog([]);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [billingConfigured]);
-
-  useEffect(() => {
-    let live = true;
-    setReadFailed(false);
-    fetchJson(`${apiBase()}/api/billing`).then(
-      (data) => {
-        if (!live) return;
-        const parsed = parseBillingRead(data);
-        if (parsed === null) setReadFailed(true);
-        else setBilling(parsed);
-      },
-      () => {
-        if (live) setReadFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [attempt]);
 
   async function send(action: BillingAction, planId?: string): Promise<void> {
     if (busy !== null) return;
@@ -342,16 +460,14 @@ function SaasPlanUsage({
     }
   }
 
-  if (readFailed) {
+  if (billingFailed) {
     return (
       <div className="flex flex-col gap-(--spacing-4)">
         <NoticeRegion notice={notice} />
         <ErrorState
           locale={locale}
           onRetry={() => {
-            setBilling(null);
-            setReadFailed(false);
-            setAttempt((previous) => previous + 1);
+            void refreshBilling();
           }}
         />
       </div>
@@ -376,7 +492,14 @@ function SaasPlanUsage({
 
   const allowance = deriveAllowanceSummary(usage, billing);
   const metered = view.kind === "metered";
-  const actions = deriveBillingActions({ view, subscription, catalog, canManage, checkoutOpen });
+  const actions = deriveBillingActions({
+    view,
+    subscription,
+    catalog: catalogSnapshot?.plans ?? [],
+    canManage,
+    checkoutOpen:
+      billing.billingConfigured === false ? false : (catalogSnapshot?.checkoutOpen ?? true),
+  });
   const checkout = actions.checkout;
   const labels = billingActionLabels(locale, workspaceName, checkout);
   const heroSubtitle =
@@ -392,6 +515,7 @@ function SaasPlanUsage({
         locale={locale}
         planName={view.planName}
         status={subscription.status}
+        pastDue={subscription.paymentStatus === "past_due"}
         subtitle={heroSubtitle}
         actions={
           !canManage ? (
@@ -399,11 +523,12 @@ function SaasPlanUsage({
               {t(locale, "workspace.billingReadOnlyHint")}
             </span>
           ) : actions.portal ? (
-            <div className="flex items-center gap-(--spacing-2)">
+            <div className="flex min-w-0 flex-wrap items-center gap-(--spacing-2)">
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
+                className="h-auto max-w-full min-h-(--control-h-sm) whitespace-normal py-1"
                 disabled={busy !== null}
                 onClick={() => void send("portal")}
               >
@@ -436,6 +561,7 @@ function SaasPlanUsage({
               type="button"
               variant="outline"
               size="sm"
+              className="h-auto max-w-full min-h-(--control-h-sm) whitespace-normal py-1"
               disabled={busy !== null}
               onClick={() => void send("checkout", checkout.planId)}
             >
@@ -444,7 +570,27 @@ function SaasPlanUsage({
           ) : undefined
         }
       />
+      {topUpReturnActive ? (
+        <TopUpReturnNotice
+          locale={locale}
+          workspaceRef={returnWorkspaceRef}
+          from={topUpReturnFrom}
+          balanceMicros={billing.credits.balanceMicros}
+          refreshBilling={refreshBilling}
+        />
+      ) : null}
       <NoticeRegion notice={notice} />
+      {catalogFailed ? (
+        <PageNotice
+          kind="warn"
+          message={t(locale, "workspace.billingCatalogLoadFailed")}
+          action={
+            <Button type="button" size="sm" variant="outline" onClick={() => void refreshCatalog()}>
+              {t(locale, "common.retry")}
+            </Button>
+          }
+        />
+      ) : null}
       {metered || allowance.exhausted || allowance.warning ? (
         <div className="flex flex-col gap-(--spacing-3)">
           {metered && subscription.paymentStatus === "past_due" ? (
@@ -467,15 +613,39 @@ function SaasPlanUsage({
               }
             />
           ) : null}
-          {allowance.exhausted ? (
-            <PageNotice kind="error" message={t(locale, "workspace.planUsageExhausted")} />
-          ) : null}
-          {allowance.warning && !allowance.exhausted ? (
-            <PageNotice kind="warn" message={t(locale, "workspace.planUsageLowBalance")} />
+          {allowance.exhausted || (allowance.warning && !allowance.exhausted) ? (
+            <PageNotice
+              kind={allowance.exhausted ? "error" : "warn"}
+              message={t(
+                locale,
+                allowance.exhausted ? "workspace.planUsageExhausted" : "workspace.planUsageLowBalance",
+              )}
+              action={
+                canManage ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={allowance.exhausted ? "default" : "outline"}
+                    onClick={onOpenTopUp}
+                  >
+                    {t(locale, "workspace.topUpCta")}
+                  </Button>
+                ) : (
+                  <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)">
+                    {t(locale, "workspace.topUpAdminOnlyHint")}
+                  </span>
+                )
+              }
+            />
           ) : null}
         </div>
       ) : null}
-      <AllowanceCard locale={locale} allowance={allowance} />
+      <AllowanceCard
+        locale={locale}
+        allowance={allowance}
+        onOpenTopUp={onOpenTopUp}
+        canManage={canManage}
+      />
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />
       <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
         {t(locale, "workspace.planUsageCompactNote")}
@@ -488,12 +658,14 @@ function PlanHero({
   locale,
   planName,
   status,
+  pastDue = false,
   subtitle,
   actions,
 }: {
   locale: Locale;
   planName: string;
   status?: BillingRead["subscription"]["status"];
+  pastDue?: boolean;
   subtitle: string;
   actions?: ReactNode;
 }) {
@@ -503,7 +675,11 @@ function PlanHero({
       <GroupCardHeader
         title={planName}
         badge={
-          face !== null ? (
+          pastDue ? (
+            <StatusBadge tone="danger" strength="soft">
+              {t(locale, "workspace.billingStatusPastDue")}
+            </StatusBadge>
+          ) : face !== null ? (
             <StatusBadge tone={face.tone} strength="soft">
               {t(locale, face.copy)}
             </StatusBadge>
@@ -516,7 +692,17 @@ function PlanHero({
   );
 }
 
-function AllowanceCard({ locale, allowance }: { locale: Locale; allowance: AllowanceSummary }) {
+function AllowanceCard({
+  locale,
+  allowance,
+  onOpenTopUp,
+  canManage,
+}: {
+  locale: Locale;
+  allowance: AllowanceSummary;
+  onOpenTopUp: () => void;
+  canManage: boolean;
+}) {
   const heading = t(locale, "workspace.planUsageAllowanceHeading");
   const totalPercent = Math.round((allowance.usedFraction + allowance.reservedFraction) * 100);
   return (
@@ -524,9 +710,21 @@ function AllowanceCard({ locale, allowance }: { locale: Locale; allowance: Allow
       <GroupCardHeader
         title={heading}
         actions={
-          <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
-            {formatCreditMicros(allowance.availableMicros)}
-          </strong>
+          <div className="flex w-full flex-wrap items-center justify-between gap-(--spacing-3) sm:w-auto sm:justify-end">
+            <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
+              {formatCreditMicros(allowance.availableMicros)}
+            </strong>
+            {canManage ? (
+              <Button
+                type="button"
+                size="sm"
+                variant={allowance.exhausted || allowance.warning ? "default" : "outline"}
+                onClick={onOpenTopUp}
+              >
+                {t(locale, "workspace.topUpCta")}
+              </Button>
+            ) : null}
+          </div>
         }
       />
       <GroupCardBody>

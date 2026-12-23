@@ -6,7 +6,9 @@ import { SidebarProvider } from "@design-system";
 import { AppSidebar } from "../../../src/spa/components/AppSidebar";
 import { NAV_ITEMS } from "../../../src/i18n/nav";
 import { buildSidebarModel, type SidebarModel } from "../../../src/spa/shell";
+import { clearQueryCache } from "../../../src/spa/query-cache";
 import { t } from "../../../src/i18n";
+import type { SpaBoot } from "../../../src/spa/boot";
 import { installDom } from "../dom";
 
 const model: SidebarModel = { brand: "Brand", brandHref: "/dashboard", navLabel: "Nav", items: [] };
@@ -121,5 +123,90 @@ describe("product nav containment (I-000253)", () => {
       }
     };
     expect(await list({ ...operatorModel, operatorLink: undefined })).toBe(await list(operatorModel));
+  });
+});
+
+// Dynamic import keeps pre-existing AppSidebar tests loadable at the Task 1 red baseline
+// while WorkspaceBillingProvider does not yet exist in src/spa.
+describe("AppSidebar Top-Up ambient pill placement", () => {
+  test("renders the Credits pill in sidebar-footer (not sidebar-content) from WorkspaceBillingContext", async () => {
+    const { WorkspaceBillingProvider } = await import("../../../src/spa/workspace-billing");
+    for (const locale of ["en", "zh_CN"] as const) {
+      const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/repos/1");
+      clearQueryCache();
+      const boot: SpaBoot = {
+        locale,
+        login: "synthetic-sidebar",
+        name: "Synthetic Sidebar",
+        workspaceRef: "ws_acme",
+        deploymentMode: "saas",
+        supportGrants: [],
+        memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "member", planId: "pro", plan: "Pro" }],
+      };
+      (win as unknown as { __BOOT__: typeof boot }).__BOOT__ = boot;
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: unknown) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/api/billing/catalog")) return Response.json({ checkoutOpen: true, plans: [], packs: [] });
+        if (path.endsWith("/api/settings/review-usage")) {
+          return Response.json({
+            month: "2026-12",
+            sharedReviews: 1,
+            ownReviews: 0,
+            sharedBot: "available",
+            plan: { id: "pro", name: "Pro" },
+            usageBreakdown: { sharedCreditsMicros: 5_000_000, ownCreditsMicros: 0 },
+            quota: null,
+          });
+        }
+        return Response.json({
+          workspaceId: "ws_acme",
+          plan: { id: "pro", name: "Pro" },
+          billingConfigured: true,
+          subscription: {
+            status: "active",
+            paymentStatus: "current",
+            currentPeriodStart: null,
+            currentPeriodEnd: null,
+            cancelAtPeriodEnd: false,
+            graceUntil: null,
+          },
+          credits: { balanceMicros: 42_000_000, reservedMicros: 0, includedRemainingMicros: 42_000_000 },
+          lowBalanceWarningPercent: 20,
+          pendingFreeGrant: null,
+          lots: [],
+          ledger: [],
+        });
+      }) as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(
+              SidebarProvider,
+              { defaultOpen: true },
+              createElement(
+                WorkspaceBillingProvider,
+                { boot, workspaceRef: "ws_acme" },
+                createElement(AppSidebar, { model }),
+              ),
+            ),
+          );
+        });
+        for (let i = 0; i < 10; i += 1) await act(async () => {});
+
+        const footerPill = container.querySelector('[data-slot="sidebar-footer"] [data-slot="top-up-pill"]');
+        expect(footerPill).not.toBeNull();
+        expect(container.querySelector('[data-slot="sidebar-content"] [data-slot="top-up-pill"]')).toBeNull();
+      } finally {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        clearQueryCache();
+        cleanup();
+      }
+    }
   });
 });

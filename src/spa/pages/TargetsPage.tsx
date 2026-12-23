@@ -38,6 +38,8 @@ import { ApiError, fetchJson, postJson } from "../api";
 import { cachedApiJson, cancelPrefetchApiJson, prefetchApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
+import { workspaceRefOf } from "../routes";
+import { useLiveMemberships } from "../workspace-memberships";
 import { formatRelativeTime } from "../relative-time";
 import { navigate } from "../router";
 import { spaClick } from "../spa-click";
@@ -1487,6 +1489,7 @@ const ALL_TARGETS = "all";
 export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: string }) {
   const locale = boot.locale;
   const base = apiBase();
+  const liveMemberships = useLiveMemberships(boot) ?? [];
   const all = targetId === ALL_TARGETS;
   const [data, setData] = useState<TargetDetailData | null>(() =>
     cachedTargetDetail(base, targetId, all),
@@ -1616,6 +1619,14 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       ? { kind: "workspace" }
       : { kind: "target", targetId: warmData.payload.target.target_id };
   const canManage = canManageHere(boot);
+  const addressedRef = workspaceRefOf(window.location.pathname) ?? boot.workspaceRef;
+  const billingMembership =
+    addressedRef == null
+      ? undefined
+      : liveMemberships.find((row) => row.id === addressedRef || row.slug === addressedRef);
+  const billingCanManage =
+    billingMembership !== undefined &&
+    (billingMembership.role === "owner" || billingMembership.role === "admin");
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
@@ -1638,7 +1649,15 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
         </TabsList>
         <TabsContent value="pull-requests" forceMount>
           {isActivated("pull-requests") ? (
-            <AppPullRequestsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+            <AppPullRequestsTab
+              locale={locale}
+              scope={scope}
+              search={search}
+              onSearch={setSearch}
+              deploymentMode={boot.deploymentMode}
+              planId={billingMembership?.planId ?? null}
+              canManage={billingCanManage}
+            />
           ) : null}
         </TabsContent>
         <TabsContent value="insights" forceMount>

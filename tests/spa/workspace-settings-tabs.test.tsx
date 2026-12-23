@@ -9,6 +9,7 @@ import {
   WorkspaceSettingsPage,
   type WorkspaceSettingsTab,
 } from "../../src/spa/pages/WorkspaceSettingsPage";
+import { clearQueryCache } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 
 const PATH = "/dashboard/ws_acme/settings";
@@ -851,4 +852,127 @@ describe("workspace settings tabs", () => {
       }
     }
   });
+});
+
+// Dynamic import keeps pre-existing settings-tabs tests loadable before Task 2's module exists.
+describe("WorkspaceSettingsPage Top-Up context sharing and legacy hash exclusion", () => {
+  test("switching Plan & Usage <-> Billing tabs under WorkspaceBillingProvider shares one billing read", async () => {
+    const { WorkspaceBillingProvider } = await import("../../src/spa/workspace-billing");
+    for (const locale of ["en", "zh_CN"] as const) {
+      const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings?tab=plan-usage");
+      clearQueryCache();
+      const activeBoot: SpaBoot = { ...boot, locale };
+      (win as unknown as { __BOOT__: SpaBoot }).__BOOT__ = activeBoot;
+      const calls: Array<{ url: string; method: string }> = [];
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        calls.push({ url: `${url.pathname}${url.search}`, method: (init?.method ?? "GET").toUpperCase() });
+        if (url.pathname.endsWith("/api/billing/catalog")) {
+          return new Response(JSON.stringify({ checkoutOpen: true, plans: [], packs: [] }), { status: 200 });
+        }
+        if (url.pathname.endsWith("/api/settings/review-usage")) {
+          return new Response(
+            JSON.stringify({
+              month: "2026-12",
+              sharedReviews: 2,
+              ownReviews: 0,
+              sharedBot: "available",
+              plan: { id: "pro", name: "Pro" },
+              usageBreakdown: { sharedCreditsMicros: 5_000_000, ownCreditsMicros: 0 },
+              quota: null,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname.endsWith("/api/billing/lots") || url.pathname.endsWith("/api/billing/ledger")) {
+          return new Response(JSON.stringify({ items: [], nextCursor: null }), { status: 200 });
+        }
+        if (url.pathname.endsWith("/api/billing")) {
+          return new Response(
+            JSON.stringify({
+              workspaceId: "ws_acme",
+              plan: { id: "pro", name: "Pro" },
+              billingConfigured: true,
+              subscription: {
+                status: "active",
+                paymentStatus: "current",
+                currentPeriodStart: "2026-12-01T00:00:00.000Z",
+                currentPeriodEnd: "2027-01-01T00:00:00.000Z",
+                cancelAtPeriodEnd: false,
+                graceUntil: null,
+              },
+              credits: { balanceMicros: 40_000_000, reservedMicros: 0, includedRemainingMicros: 40_000_000 },
+              lowBalanceWarningPercent: 22,
+              pendingFreeGrant: null,
+              lots: [],
+              ledger: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }) as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      const labels = tabLabels(locale);
+      const billingGets = () =>
+        calls.filter((call) => call.method === "GET" && /\/api\/billing(\?|$)/.test(call.url)).length;
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(
+              WorkspaceBillingProvider,
+              { boot: activeBoot, workspaceRef: "ws_acme" },
+              createElement(WorkspaceSettingsPage, { boot: activeBoot }),
+            ),
+          );
+        });
+        await flush();
+        for (let i = 0; i < 8; i += 1) await act(async () => {});
+        expect(billingGets()).toBe(1);
+
+        const billingTab = pageTabs(container).find((tab) => tab.textContent?.trim() === labels.billing);
+        expect(billingTab).toBeTruthy();
+        await click(win, billingTab);
+        await flush();
+        for (let i = 0; i < 8; i += 1) await act(async () => {});
+        expect(new URLSearchParams(win.location.search).get("tab")).toBe("billing");
+        expect(billingTab!.getAttribute("aria-selected")).toBe("true");
+        expect(billingGets()).toBe(1);
+
+        const planTab = pageTabs(container).find((tab) => tab.textContent?.trim() === labels.planUsage);
+        await click(win, planTab);
+        await flush();
+        expect(new URLSearchParams(win.location.search).get("tab")).toBe("plan-usage");
+        expect(billingGets()).toBe(1);
+      } finally {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        clearQueryCache();
+        cleanup();
+      }
+    }
+  });
+
+  for (const [search, hash] of [
+    ["?tab=plan-usage", "#billing"],
+    ["?tab=plan-usage", "#records"],
+    ["?tab=billing", "#billing"],
+    ["?tab=billing", "#records"],
+  ] as const) {
+    test(`legacy hash ${hash} on ${search} neither navigates nor renders #billing/#records anchors`, async () => {
+      const page = await mountCanonicalSpy(search, { hash });
+      try {
+        expect(new URLSearchParams(page.win.location.search).get("tab")).toBe(search.slice("?tab=".length));
+        expect(page.container.querySelector('a[href="#billing"], a[href="#records"]')).toBeNull();
+        expect(page.win.location.hash).toBe(hash);
+      } finally {
+        await page.close();
+      }
+    });
+  }
 });

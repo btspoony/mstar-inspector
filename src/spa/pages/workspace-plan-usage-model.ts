@@ -1,7 +1,64 @@
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import type { SpaBoot } from "../boot";
-import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "./data";
+import type {
+  BillingCatalogPack,
+  BillingCatalogPlan,
+  BillingRead,
+  ReviewUsage,
+} from "./data";
+
+export function sortBillingPacks(packs: readonly BillingCatalogPack[]): BillingCatalogPack[] {
+  return [...packs].sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
+export function entryBillingPack(
+  packs: readonly BillingCatalogPack[],
+): BillingCatalogPack | null {
+  let entry: BillingCatalogPack | null = null;
+  for (const pack of packs) {
+    if (entry === null || pack.creditMicros < entry.creditMicros) entry = pack;
+  }
+  return entry;
+}
+
+/** Per-100-Credit USD rate, e.g. `$25.60`, derived purely from pack catalog fields. */
+export function per100CreditsRateLabel(pack: BillingCatalogPack): string {
+  return `$${((pack.priceCents * 1_000_000) / pack.creditMicros).toFixed(2)}`;
+}
+
+/** Whole-percent savings against the smallest-creditMicros entry pack, or null when none. */
+export function packSavingsPercent(
+  pack: BillingCatalogPack,
+  baseline: BillingCatalogPack,
+): number | null {
+  if (pack.priceCents * baseline.creditMicros >= baseline.priceCents * pack.creditMicros) return null;
+  const pct = Math.round(
+    (1 - (pack.priceCents / pack.creditMicros) / (baseline.priceCents / baseline.creditMicros)) * 100,
+  );
+  return pct > 0 ? pct : null;
+}
+
+const TOP_UP_ERROR_KEYS: Record<string, DictionaryKey> = {
+  billing_checkout_closed: "workspace.topUpErrorCheckoutClosed",
+  billing_subscription_past_due: "workspace.topUpErrorSubscriptionPastDue",
+  billing_pack_not_sellable: "workspace.topUpErrorPackNotSellable",
+  billing_topup_not_applicable: "workspace.topUpErrorNotApplicable",
+  billing_gateway_unconfigured: "workspace.topUpErrorGatewayUnconfigured",
+};
+
+export function topUpCheckoutErrorKey(body: string): DictionaryKey {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
+      const code = parsed.error;
+      if (typeof code === "string" && code in TOP_UP_ERROR_KEYS) return TOP_UP_ERROR_KEYS[code]!;
+    }
+  } catch {
+    // Non-JSON body falls through to the generic localized checkout failure copy.
+  }
+  return "workspace.topUpCheckoutFailed";
+}
 
 /** The commercial face one workspace's Plan & Usage view renders. */
 export type CommercialView =
@@ -270,4 +327,53 @@ export function nextUtcMonthStart(month: string): string {
   const monthNumber = Number(match[2]);
   if (monthNumber === 12) return `${year + 1}-01-01`;
   return `${year}-${String(monthNumber + 1).padStart(2, "0")}-01`;
+}
+
+export const TOP_UP_POLL_INTERVAL_MS = 3_000;
+export const TOP_UP_POLL_TIMEOUT_MS = 30_000;
+
+/** Best-effort per-workspace pre-checkout balance snapshot for return polling. */
+export function writeTopUpBaselineSnapshot(
+  workspaceRef: string | null | undefined,
+  balanceMicros: number,
+): void {
+  if (!workspaceRef || !Number.isSafeInteger(balanceMicros) || balanceMicros < 0) return;
+  try {
+    window.sessionStorage?.setItem(`topup-baseline:${workspaceRef}`, String(balanceMicros));
+  } catch {
+    // Unavailable storage falls back to the first billing balance observed on return.
+  }
+}
+
+export function readTopUpBaselineSnapshot(workspaceRef: string | null | undefined): number | null {
+  if (!workspaceRef) return null;
+  try {
+    const raw = window.sessionStorage?.getItem(`topup-baseline:${workspaceRef}`);
+    if (raw == null) return null;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearTopUpBaselineSnapshot(workspaceRef: string | null | undefined): void {
+  if (!workspaceRef) return;
+  try {
+    window.sessionStorage?.removeItem(`topup-baseline:${workspaceRef}`);
+  } catch {
+    // Unavailable storage already falls back to the first billing balance observed on return.
+  }
+}
+
+/** Extracts the trailing PR number from a validated `from` path's `pr` query param. */
+export function topUpReturnPrNumber(from: string): string | null {
+  const queryIndex = from.indexOf("?");
+  if (queryIndex === -1) return null;
+  const hashIndex = from.indexOf("#", queryIndex);
+  const query = from.slice(queryIndex + 1, hashIndex === -1 ? undefined : hashIndex);
+  const pr = new URLSearchParams(query).get("pr");
+  if (pr === null) return null;
+  const tail = pr.split("/").filter((part) => part !== "").at(-1) ?? "";
+  return /^\d+$/.test(tail) ? tail : null;
 }
