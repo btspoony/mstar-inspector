@@ -6,6 +6,7 @@ import type { SpaBoot } from "./boot";
 import { AppSidebar, AppSidebarSheet } from "./components/AppSidebar";
 import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
 import { SupportNotice } from "./components/SupportNotice";
+import { TopUpCreditsModal } from "./components/TopUpCreditsModal";
 import type { FlashKind } from "./flash";
 import { PageNotice } from "./pages/PageNotice";
 import { documentFaceOf, pageDocumentTitle } from "./document-title";
@@ -123,7 +124,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
           >
             <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-(--surface-raised) px-4">
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
                 <SheetTrigger asChild>
                   <Button
                     type="button"
@@ -137,7 +138,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                 </SheetTrigger>
                 <WorkspaceSwitcher model={switcher} boot={boot} />
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <Button type="button" variant="ghost" size="sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
@@ -175,6 +176,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           </SidebarInset>
         </SidebarProvider>
       </Sheet>
+      <TopUpCreditsModal />
     </WorkspaceBillingProvider>
   );
 }

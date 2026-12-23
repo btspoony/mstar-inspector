@@ -359,6 +359,7 @@ function SaasPlanUsage({
         locale={locale}
         planName={view.planName}
         status={subscription.status}
+        pastDue={subscription.paymentStatus === "past_due"}
         subtitle={heroSubtitle}
         actions={
           !canManage ? (
@@ -366,11 +367,12 @@ function SaasPlanUsage({
               {t(locale, "workspace.billingReadOnlyHint")}
             </span>
           ) : actions.portal ? (
-            <div className="flex items-center gap-(--spacing-2)">
+            <div className="flex min-w-0 flex-wrap items-center gap-(--spacing-2)">
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
+                className="h-auto max-w-full min-h-(--control-h-sm) whitespace-normal py-1"
                 disabled={busy !== null}
                 onClick={() => void send("portal")}
               >
@@ -403,6 +405,7 @@ function SaasPlanUsage({
               type="button"
               variant="outline"
               size="sm"
+              className="h-auto max-w-full min-h-(--control-h-sm) whitespace-normal py-1"
               disabled={busy !== null}
               onClick={() => void send("checkout", checkout.planId)}
             >
@@ -435,29 +438,29 @@ function SaasPlanUsage({
             />
           ) : null}
           {allowance.exhausted || (allowance.warning && !allowance.exhausted) ? (
-            <div className="flex flex-wrap items-center gap-(--spacing-3)">
-              <div className="min-w-0 flex-1">
-                {allowance.exhausted ? (
-                  <PageNotice kind="error" message={t(locale, "workspace.planUsageExhausted")} />
+            <PageNotice
+              kind={allowance.exhausted ? "error" : "warn"}
+              message={t(
+                locale,
+                allowance.exhausted ? "workspace.planUsageExhausted" : "workspace.planUsageLowBalance",
+              )}
+              action={
+                canManage ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={allowance.exhausted ? "default" : "outline"}
+                    onClick={onOpenTopUp}
+                  >
+                    {t(locale, "workspace.topUpCta")}
+                  </Button>
                 ) : (
-                  <PageNotice kind="warn" message={t(locale, "workspace.planUsageLowBalance")} />
-                )}
-              </div>
-              {canManage ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={allowance.exhausted ? "default" : "outline"}
-                  onClick={onOpenTopUp}
-                >
-                  {t(locale, "workspace.topUpCta")}
-                </Button>
-              ) : !canManage ? (
-                <span className="text-(length:--typo-label-12-size) text-(--text-muted)">
-                  {t(locale, "workspace.topUpAdminOnlyHint")}
-                </span>
-              ) : null}
-            </div>
+                  <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)">
+                    {t(locale, "workspace.topUpAdminOnlyHint")}
+                  </span>
+                )
+              }
+            />
           ) : null}
         </div>
       ) : null}
@@ -479,12 +482,14 @@ function PlanHero({
   locale,
   planName,
   status,
+  pastDue = false,
   subtitle,
   actions,
 }: {
   locale: Locale;
   planName: string;
   status?: BillingRead["subscription"]["status"];
+  pastDue?: boolean;
   subtitle: string;
   actions?: ReactNode;
 }) {
@@ -494,7 +499,11 @@ function PlanHero({
       <GroupCardHeader
         title={planName}
         badge={
-          face !== null ? (
+          pastDue ? (
+            <StatusBadge tone="warn" strength="soft">
+              {t(locale, "workspace.billingStatusPastDue")}
+            </StatusBadge>
+          ) : face !== null ? (
             <StatusBadge tone={face.tone} strength="soft">
               {t(locale, face.copy)}
             </StatusBadge>
@@ -525,7 +534,7 @@ function AllowanceCard({
       <GroupCardHeader
         title={heading}
         actions={
-          <div className="flex flex-wrap items-center justify-end gap-(--spacing-3)">
+          <div className="flex w-full flex-wrap items-center justify-between gap-(--spacing-3) sm:w-auto sm:justify-end">
             <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
               {formatCreditMicros(allowance.availableMicros)}
             </strong>

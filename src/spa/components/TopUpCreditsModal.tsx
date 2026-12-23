@@ -156,6 +156,7 @@ export function TopUpCreditsModal() {
   };
 
   const pastDue = billing?.subscription.paymentStatus === "past_due";
+  const blocked = canManage && pastDue;
   const billingUnconfigured = billing?.billingConfigured === false;
   const unavailable =
     billingUnconfigured ||
@@ -225,19 +226,16 @@ export function TopUpCreditsModal() {
     <Dialog open={modalOpen} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>{t(locale, "workspace.topUpModalTitle")}</DialogTitle>
-          <DialogDescription>{t(locale, "workspace.topUpModalDescription")}</DialogDescription>
+          <DialogTitle>{t(locale, blocked ? "workspace.topUpBlockedTitle" : "workspace.topUpModalTitle")}</DialogTitle>
+          <DialogDescription>
+            {t(locale, blocked ? "workspace.topUpPastDueTitle" : "workspace.topUpModalDescription")}
+          </DialogDescription>
         </DialogHeader>
 
         {!canManage ? (
           <p className="m-0 text-sm text-(--text-muted)">{t(locale, "workspace.billingReadOnlyHint")}</p>
         ) : pastDue ? (
-          <div className="flex flex-col gap-(--spacing-3)">
-            <PageNotice kind="warn" message={t(locale, "workspace.topUpPastDueBody")} />
-            <p className="m-0 text-(length:--typo-label-12-size) font-(weight:--typo-label-12-weight) text-(--text-primary)">
-              {t(locale, "workspace.topUpPastDueTitle")}
-            </p>
-          </div>
+          <PageNotice kind="error" message={t(locale, "workspace.topUpPastDueBody")} />
         ) : loading ? (
           <p className="m-0 text-sm text-(--text-muted)">{t(locale, "common.loading")}</p>
         ) : unavailable || selected === null ? (

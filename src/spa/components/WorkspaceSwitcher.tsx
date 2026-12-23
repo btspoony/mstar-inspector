@@ -114,14 +114,14 @@ export function WorkspaceSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="outline" size="sm" className="max-w-64 justify-start" aria-label={model.label}>
-            <span className="truncate">{current?.name ?? model.label}</span>
+          <Button variant="outline" size="sm" className="max-w-40 min-w-0 shrink overflow-hidden sm:max-w-64" aria-label={model.label}>
+            <span className="min-w-0 truncate">{current?.name ?? model.label}</span>
             {plan === undefined ? null : (
-              <span className="rounded-full border border-primary/40 px-1.5 text-xs text-primary">
+              <span className="shrink-0 rounded-full border border-primary/40 px-1.5 text-xs text-primary">
                 {planPillLabel(locale, currentMembership?.planId ?? "", plan)}
               </span>
             )}
-            <ChevronDown aria-hidden="true" className="opacity-50" />
+            <ChevronDown aria-hidden="true" className="shrink-0 opacity-50" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-64">

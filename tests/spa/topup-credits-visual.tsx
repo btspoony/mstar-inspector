@@ -250,7 +250,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       sharedReviews: 4,
       ownReviews: 1,
       sharedBot: effectivePlanId === "free" ? "not-in-plan" : "available",
-      plan: { id: effectivePlanId ?? "pro", name: effectivePlanId === "free" ? "Free" : "Pro" },
+      plan: {
+        id: effectivePlanId ?? "pro",
+        name: effectivePlanId === "unlimited" ? "Unlimited" : effectivePlanId === "free" ? "Free" : "Pro",
+      },
       usageBreakdown: { sharedCreditsMicros: balances.usedMicros, ownCreditsMicros: 0 },
       quota: null,
     });
@@ -318,7 +321,6 @@ function HarnessEffects() {
     const shouldOpenModal =
       surface === "modal" ||
       surface === "modal-past-due" ||
-      surface === "modal-member" ||
       params.get("modal") === "1";
     if (shouldOpenModal && !openedOnce.current) {
       openedOnce.current = true;

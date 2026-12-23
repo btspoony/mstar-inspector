@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { CircleAlert, CircleCheck, TriangleAlert } from "lucide-react";
 import { t, type Locale } from "../../i18n";
 import styles from "../pages.module.css";
@@ -14,9 +14,11 @@ const NOTICE_ICONS = {
 export function PageNotice({
   kind,
   message,
+  action,
 }: {
   kind: NoticeKind;
   message: string;
+  action?: ReactNode;
 }) {
   const className =
     kind === "error" ? `${styles.notice} ${styles.noticeError}` : kind === "warn" ? `${styles.notice} ${styles.noticeWarn}` : styles.notice;
@@ -24,7 +26,8 @@ export function PageNotice({
   return (
     <p className={className} role={kind === "error" ? "alert" : "status"}>
       <Icon aria-hidden="true" className="size-4 shrink-0" />
-      <span>{message}</span>
+      <span className={styles.noticeBody}>{message}</span>
+      {action ? <span className={styles.noticeAction}>{action}</span> : null}
     </p>
   );
 }
