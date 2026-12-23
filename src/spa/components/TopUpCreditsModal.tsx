@@ -130,6 +130,7 @@ export function TopUpCreditsModal() {
     refreshBilling,
     catalog,
     catalogFailed,
+    refreshCatalog,
     canManage,
     workspaceRef,
     modalOpen,
@@ -167,9 +168,11 @@ export function TopUpCreditsModal() {
   const billingUnconfigured = billing?.billingConfigured === false;
   const unavailable =
     billingUnconfigured ||
-    catalogFailed ||
     (catalog !== null && (!catalog.checkoutOpen || packs.length === 0));
-  const loading = !unavailable && !billingFailed && (billing === null || catalog === null);
+  const loading =
+    !unavailable &&
+    !billingFailed &&
+    (billing === null || (catalog === null && !catalogFailed));
 
   async function manageSubscription(): Promise<void> {
     if (busy) return;
@@ -254,6 +257,16 @@ export function TopUpCreditsModal() {
             message={t(locale, "workspace.topUpBillingLoadFailed")}
             action={
               <Button type="button" size="sm" variant="outline" onClick={() => void refreshBilling()}>
+                {t(locale, "common.retry")}
+              </Button>
+            }
+          />
+        ) : catalogFailed ? (
+          <PageNotice
+            kind="warn"
+            message={t(locale, "workspace.billingCatalogLoadFailed")}
+            action={
+              <Button type="button" size="sm" variant="outline" onClick={() => void refreshCatalog()}>
                 {t(locale, "common.retry")}
               </Button>
             }

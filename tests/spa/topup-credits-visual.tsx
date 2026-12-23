@@ -185,7 +185,7 @@ const billingBody = (balanceMicros: number) => ({
     currentPeriodStart: "2026-12-01T00:00:00.000Z",
     currentPeriodEnd: "2027-01-01T00:00:00.000Z",
     cancelAtPeriodEnd: false,
-    graceUntil: pastDue ? "2026-01-01T00:00:00.000Z" : null,
+    graceUntil: pastDue ? new Date(Date.now() - 3_600_000).toISOString() : null,
   },
   credits: { balanceMicros, reservedMicros: 0, includedRemainingMicros: balanceMicros },
   lowBalanceWarningPercent,

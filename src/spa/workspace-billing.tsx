@@ -30,6 +30,7 @@ export type WorkspaceBillingResourcesValue = {
   usageFailed: boolean;
   catalogFailed: boolean;
   refreshBilling: () => Promise<BillingRead | null>;
+  refreshCatalog: () => Promise<BillingCatalogSnapshot | null>;
   refreshUsage: () => Promise<void>;
 };
 
@@ -170,24 +171,68 @@ export function useWorkspaceBillingResources(options: {
   const refreshBilling = useCallback(async (): Promise<BillingRead | null> => {
     if (!billingEnabled) return null;
     setStored((prev) =>
-      prev.scopeKey === scopeKey ? { ...prev, billingFailed: false } : prev,
+      prev.scopeKey === scopeKey && prev.billing === null
+        ? { ...prev, billingFailed: false }
+        : prev,
     );
     try {
       const data = await cachedApiJson(billingUrl, { force: true }).promise;
       const billing = parseBillingRead(data);
+      if (billing === null) {
+        setStored((prev) =>
+          prev.scopeKey === scopeKey && prev.billing === null
+            ? { ...prev, billing: null, billingFailed: true }
+            : prev,
+        );
+        return null;
+      }
       setStored((prev) =>
-        prev.scopeKey === scopeKey
-          ? { ...prev, billing, billingFailed: billing === null }
-          : prev,
+        prev.scopeKey === scopeKey ? { ...prev, billing, billingFailed: false } : prev,
       );
       return billing;
     } catch {
+      // A failed background refresh keeps the last good snapshot; only an
+      // initial load with no billing snapshot surfaces the page/modal error.
       setStored((prev) =>
-        prev.scopeKey === scopeKey ? { ...prev, billingFailed: true } : prev,
+        prev.scopeKey === scopeKey && prev.billing === null
+          ? { ...prev, billingFailed: true }
+          : prev,
       );
       return null;
     }
   }, [billingEnabled, billingUrl, scopeKey]);
+
+  const refreshCatalog = useCallback(async (): Promise<BillingCatalogSnapshot | null> => {
+    if (!billingEnabled || !billingReady || billingConfigured === false) return null;
+    setStored((prev) =>
+      prev.scopeKey === scopeKey && prev.catalog === null
+        ? { ...prev, catalogFailed: false }
+        : prev,
+    );
+    try {
+      const data = await cachedApiJson(catalogUrl, { force: true }).promise;
+      const catalog = parseBillingCatalogSnapshot(data);
+      if (catalog === null) {
+        setStored((prev) =>
+          prev.scopeKey === scopeKey && prev.catalog === null
+            ? { ...prev, catalog: null, catalogFailed: true }
+            : prev,
+        );
+        return null;
+      }
+      setStored((prev) =>
+        prev.scopeKey === scopeKey ? { ...prev, catalog, catalogFailed: false } : prev,
+      );
+      return catalog;
+    } catch {
+      setStored((prev) =>
+        prev.scopeKey === scopeKey && prev.catalog === null
+          ? { ...prev, catalogFailed: true }
+          : prev,
+      );
+      return null;
+    }
+  }, [billingEnabled, billingReady, billingConfigured, catalogUrl, scopeKey]);
 
   const refreshUsage = useCallback(async (): Promise<void> => {
     if (!usageEnabled) return;
@@ -217,6 +262,7 @@ export function useWorkspaceBillingResources(options: {
     usageFailed: current.usageFailed,
     catalogFailed: current.catalogFailed,
     refreshBilling,
+    refreshCatalog,
     refreshUsage,
   };
 }
@@ -283,6 +329,7 @@ export function WorkspaceBillingProvider({
     usageFailed,
     catalogFailed,
     refreshBilling,
+    refreshCatalog,
     refreshUsage,
   } = resources;
   const value = useMemo<WorkspaceBillingContextValue>(
@@ -304,6 +351,7 @@ export function WorkspaceBillingProvider({
       openModal,
       closeModal,
       refreshBilling,
+      refreshCatalog,
       refreshUsage,
     }),
     [
@@ -323,6 +371,7 @@ export function WorkspaceBillingProvider({
       openModal,
       closeModal,
       refreshBilling,
+      refreshCatalog,
       refreshUsage,
     ],
   );

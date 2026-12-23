@@ -880,6 +880,7 @@ export const zhCN: WorkspaceDictionary = {
     topUpContinueCheckout: "前往 Checkout 结账 ({price})",
     topUpUnavailable: "补充额度包暂不可用，请稍后再试。",
     topUpBillingLoadFailed: "账单信息加载失败，请重试以查看可用额度包。",
+    billingCatalogLoadFailed: "套餐与补充额度包加载失败，请重试查看可用内容。",
     topUpPastDueTitle: "订阅付款已逾期",
     topUpPastDueBody: "请先结清逾期的订阅账单，再购买补充 Credits。请前往订阅管理完成付款。",
     topUpErrorCheckoutClosed: "补充额度结账暂时关闭，请稍后再试。",

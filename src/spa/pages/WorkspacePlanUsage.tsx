@@ -227,7 +227,9 @@ export function WorkspacePlanUsage({
       billing={sharedReads.billing}
       billingFailed={sharedReads.billingFailed}
       catalogSnapshot={sharedReads.catalog}
+      catalogFailed={sharedReads.catalogFailed}
       refreshBilling={sharedReads.refreshBilling}
+      refreshCatalog={sharedReads.refreshCatalog}
       canManage={canManage}
       initialNotice={initialNotice}
       workspaceName={workspaceName}
@@ -379,7 +381,9 @@ function SaasPlanUsage({
   billing,
   billingFailed,
   catalogSnapshot,
+  catalogFailed,
   refreshBilling,
+  refreshCatalog,
   canManage,
   initialNotice,
   workspaceName,
@@ -394,7 +398,9 @@ function SaasPlanUsage({
   billing: BillingRead | null;
   billingFailed: boolean;
   catalogSnapshot: BillingCatalogSnapshot | null;
+  catalogFailed: boolean;
   refreshBilling: () => Promise<BillingRead | null>;
+  refreshCatalog: () => Promise<BillingCatalogSnapshot | null>;
   canManage: boolean;
   initialNotice: OpNotice | null;
   workspaceName?: string;
@@ -574,6 +580,17 @@ function SaasPlanUsage({
         />
       ) : null}
       <NoticeRegion notice={notice} />
+      {catalogFailed ? (
+        <PageNotice
+          kind="warn"
+          message={t(locale, "workspace.billingCatalogLoadFailed")}
+          action={
+            <Button type="button" size="sm" variant="outline" onClick={() => void refreshCatalog()}>
+              {t(locale, "common.retry")}
+            </Button>
+          }
+        />
+      ) : null}
       {metered || allowance.exhausted || allowance.warning ? (
         <div className="flex flex-col gap-(--spacing-3)">
           {metered && subscription.paymentStatus === "past_due" ? (

@@ -82,7 +82,7 @@ const billingPayload = (options: { planId?: string; pastDue?: boolean } = {}) =>
     currentPeriodStart: "2026-12-01T00:00:00.000Z",
     currentPeriodEnd: "2027-01-01T00:00:00.000Z",
     cancelAtPeriodEnd: false,
-    graceUntil: options.pastDue ? "2026-01-01T00:00:00.000Z" : null,
+    graceUntil: options.pastDue ? new Date(Date.now() - 3_600_000).toISOString() : null,
   },
   credits: { balanceMicros: 40_000_000, reservedMicros: 0, includedRemainingMicros: 40_000_000 },
   lowBalanceWarningPercent: 22,

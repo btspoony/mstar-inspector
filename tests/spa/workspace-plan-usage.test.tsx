@@ -628,6 +628,38 @@ describe("WorkspacePlanUsage — accounting tooltip", () => {
 
 });
 
+describe("WorkspacePlanUsage — billing load recovery", () => {
+  test("initial billing load failure shows Retry and recovers after a successful retry", async () => {
+    let billingReads = 0;
+    const view = await mount({
+      locale: "en",
+      respond: (call) => {
+        if (call.url.endsWith("/api/settings/review-usage")) return json(usagePayload());
+        if (call.url.endsWith("/api/billing")) {
+          billingReads += 1;
+          return billingReads === 1
+            ? json({ error: "internal_error" }, 500)
+            : json(billingPayload());
+        }
+        if (call.url.endsWith("/api/billing/catalog")) return json(catalogPayload());
+        return undefined;
+      },
+    });
+    try {
+      expect(view.text()).toContain(t("en", "common.loadFailed"));
+      const retry = view.buttonByText(t("en", "common.retry"));
+      expect(retry).not.toBeNull();
+      await click(view.win, retry);
+      await flush();
+      expect(billingReads).toBe(2);
+      expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+      expect(view.buttonByText(t("en", "workspace.billingManage"))).not.toBeNull();
+    } finally {
+      await view.close();
+    }
+  });
+});
+
 describe("WorkspacePlanUsage — billing return banner", () => {
   const CASES = [
     ["checkout_complete", "workspace.billingReturnCheckoutComplete"],
@@ -1236,6 +1268,38 @@ describe("WorkspacePlanUsage — catalog and checkout", () => {
     }
   });
 
+  test("catalog failure shows Retry on Plan & Usage and restores the upgrade CTA after refresh", async () => {
+    let catalogReads = 0;
+    const view = await mount({
+      locale: "en",
+      planId: "free",
+      respond: (call) => {
+        if (call.url.endsWith("/api/settings/review-usage")) return json(freeUsage);
+        if (call.url.endsWith("/api/billing")) return json(freeBilling);
+        if (call.url.endsWith("/api/billing/catalog")) {
+          catalogReads += 1;
+          return catalogReads === 1
+            ? json({ error: "billing_catalog_unavailable" }, 503)
+            : json(catalogPayload());
+        }
+        return undefined;
+      },
+    });
+    try {
+      expect(view.buttonByText(subscribeLabel("en"))).toBeNull();
+      expect(view.text()).toContain(t("en", "workspace.billingCatalogLoadFailed"));
+      const retry = view.buttonByText(t("en", "common.retry"));
+      expect(retry).not.toBeNull();
+      await click(view.win, retry);
+      await flush();
+      expect(catalogReads).toBe(2);
+      expect(view.buttonByText(subscribeLabel("en"))).not.toBeNull();
+      expect(view.text()).not.toContain(t("en", "workspace.billingCatalogLoadFailed"));
+    } finally {
+      await view.close();
+    }
+  });
+
   test("auto-hides the upgrade CTA when the catalog is empty or answers 503", async () => {
     for (const catalog of [
       json({ plans: [] }),
@@ -1545,7 +1609,7 @@ describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
           currentPeriodStart: "2026-12-01T00:00:00.000Z",
           currentPeriodEnd: "2027-01-01T00:00:00.000Z",
           cancelAtPeriodEnd: false,
-          graceUntil: options.pastDue ? "2026-01-01T00:00:00.000Z" : null,
+          graceUntil: options.pastDue ? new Date(Date.now() - 3_600_000).toISOString() : null,
         },
       }),
     };
@@ -1813,6 +1877,76 @@ describe("Plan & Usage ?billing=topup_complete bounded auto-poll and Return-to-P
         const settledCount = countBillingGets(view.calls);
         await advance(10);
         expect(countBillingGets(view.calls)).toBe(settledCount);
+      } finally {
+        await view.close();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("transient polling refresh errors keep Return-to-PR and polling alive until balance increases", async () => {
+    jest.useFakeTimers();
+    try {
+      let reads = 0;
+      const view = await mount({
+        locale: "en",
+        url: `${PATH}?tab=plan-usage&billing=topup_complete&from=${encodeURIComponent(VALID_FROM)}`,
+        respond: (call) => {
+          const pathname = new URL(call.url, "http://localhost").pathname;
+          if (pathname.endsWith("/api/billing")) {
+            reads += 1;
+            if (reads === 1) {
+              return json(
+                billingPayload({
+                  credits: {
+                    balanceMicros: 40_000_000,
+                    reservedMicros: 0,
+                    includedRemainingMicros: 40_000_000,
+                  },
+                }),
+              );
+            }
+            if (reads <= 3) return json({ error: "internal_error" }, 500);
+            return json(
+              billingPayload({
+                credits: {
+                  balanceMicros: 68_000_000,
+                  reservedMicros: 0,
+                  includedRemainingMicros: 68_000_000,
+                },
+              }),
+            );
+          }
+          if (pathname.endsWith("/api/settings/review-usage")) return json(usagePayload());
+          if (pathname.endsWith("/api/billing/catalog")) {
+            return json({ checkoutOpen: true, plans: catalogPayload().plans, packs: [] });
+          }
+          return undefined;
+        },
+      });
+      try {
+        expect(view.text()).toContain("Return to PR #7");
+        await advance(3);
+        await flush();
+        expect(reads).toBe(2);
+        expect(view.text()).toContain("Return to PR #7");
+        expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+        expect(
+          view.node.querySelector('[data-slot="topup-return-notice"]')?.getAttribute("data-state"),
+        ).toBe("polling");
+
+        await advance(3);
+        await flush();
+        expect(reads).toBe(3);
+        expect(view.text()).toContain("Return to PR #7");
+        expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+
+        await advance(3);
+        await flush();
+        expect(reads).toBeGreaterThanOrEqual(4);
+        expect(view.text()).toContain("Return to PR #7");
+        expect(view.text()).toMatch(/\+\s*28/);
       } finally {
         await view.close();
       }

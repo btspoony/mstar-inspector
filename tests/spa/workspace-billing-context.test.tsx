@@ -329,6 +329,64 @@ describe("WorkspaceBillingProvider shared reads and state", () => {
     }
   });
 
+  test("refreshCatalog retries a failed catalog read and clears catalogFailed", async () => {
+    let catalogReads = 0;
+    const view = await mountProvider({
+      handler: (url) => {
+        if (url.pathname.endsWith("/api/billing/catalog")) {
+          catalogReads += 1;
+          return catalogReads === 1
+            ? json({ error: "billing_catalog_unavailable" }, 503)
+            : json(catalogPayload());
+        }
+        return undefined;
+      },
+    });
+    try {
+      expect(catalogReads).toBe(1);
+      expect(contextOf(view.capture).catalogFailed).toBe(true);
+      expect(contextOf(view.capture).catalog).toBeNull();
+
+      await act(async () => {
+        await contextOf(view.capture).refreshCatalog();
+      });
+      await flush(8);
+
+      expect(catalogReads).toBe(2);
+      expect(contextOf(view.capture).catalogFailed).toBe(false);
+      expect(contextOf(view.capture).catalog?.packs.map((pack) => pack.id)).toEqual(["pack_ctx_a"]);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("background refreshBilling failure preserves loaded billing without raising billingFailed", async () => {
+    let failBilling = false;
+    const view = await mountProvider({
+      handler: (url) => {
+        if (url.pathname.endsWith("/api/billing") && !url.pathname.endsWith("/catalog")) {
+          return failBilling
+            ? json({ error: "internal_error" }, 500)
+            : json(billingPayload("pro", 50_000_000));
+        }
+        return undefined;
+      },
+    });
+    try {
+      expect(view.read().balance).toBe(50_000_000);
+      failBilling = true;
+      await act(async () => {
+        const result = await contextOf(view.capture).refreshBilling();
+        expect(result).toBeNull();
+      });
+      await flush(8);
+      expect(view.read().balance).toBe(50_000_000);
+      expect(contextOf(view.capture).billingFailed).toBe(false);
+    } finally {
+      await view.close();
+    }
+  });
+
   test("resets billing and modal state on workspace switch without leaking the prior workspace role", async () => {
     const { promise: betaResponse, resolve: releaseBeta } = Promise.withResolvers<Response>();
     const memberships = [

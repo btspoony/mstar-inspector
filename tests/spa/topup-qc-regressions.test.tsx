@@ -85,6 +85,7 @@ type BillingResponse = (readIndex: number) => Response;
 type ScenarioOptions = {
   locale?: Locale;
   billingResponse?: BillingResponse;
+  catalogResponse?: (readIndex: number) => Response;
 };
 
 async function flush(rounds = 10): Promise<void> {
@@ -125,13 +126,17 @@ async function mountScenario(options: ScenarioOptions = {}) {
 
   const events: string[] = [];
   let billingReads = 0;
+  let catalogReads = 0;
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
     const method = (init?.method ?? "GET").toUpperCase();
     if (url.pathname.endsWith("/api/billing/catalog")) {
+      catalogReads += 1;
       events.push("GET /api/billing/catalog");
-      return json({ checkoutOpen: true, plans: [], packs: PACKS });
+      return options.catalogResponse
+        ? options.catalogResponse(catalogReads)
+        : json({ checkoutOpen: true, plans: [], packs: PACKS });
     }
     if (url.pathname.endsWith("/api/billing/top-up/checkout") && method === "POST") {
       events.push("POST /api/billing/top-up/checkout");
@@ -181,6 +186,7 @@ async function mountScenario(options: ScenarioOptions = {}) {
     events,
     submissions,
     billingReadCount: () => billingReads,
+    catalogReadCount: () => catalogReads,
     openModal: async () => {
       await act(async () => {
         context?.openModal({ returnPath: "/dashboard/ws_acme/repos/7?pr=acme%2Fweb%2F42" });
@@ -283,6 +289,38 @@ describe("TopUpCreditsModal QC regressions", () => {
         expect(view.billingReadCount()).toBe(readsBeforeRetry + 1);
         expect(dialog.textContent).not.toContain(t(locale, "workspace.topUpBillingLoadFailed"));
         expect(dialog.textContent).not.toContain(t(locale, "common.loading"));
+        expect(checkoutButtons(dialog)).toHaveLength(1);
+      } finally {
+        await view.close();
+      }
+    });
+  }
+
+  for (const locale of ["en", "zh_CN"] as const) {
+    test(`failed catalog read shows localized Retry and recovers while billing stays usable (${locale})`, async () => {
+      let failCatalog = true;
+      const view = await mountScenario({
+        locale,
+        catalogResponse: () =>
+          failCatalog
+            ? json({ error: "billing_catalog_unavailable" }, 503)
+            : json({ checkoutOpen: true, plans: [], packs: PACKS }),
+      });
+      try {
+        const dialog = await view.openModal();
+        expect(dialog.textContent).toContain(t(locale, "workspace.billingCatalogLoadFailed"));
+        expect(dialog.textContent).not.toContain(t(locale, "common.loading"));
+        expect(checkoutButtons(dialog)).toHaveLength(0);
+        const retry = buttonByText(dialog, t(locale, "common.retry"));
+        expect(retry).toBeTruthy();
+
+        const readsBeforeRetry = view.catalogReadCount();
+        failCatalog = false;
+        await click(view.win, retry);
+
+        expect(view.catalogReadCount()).toBe(readsBeforeRetry + 1);
+        expect(dialog.textContent).not.toContain(t(locale, "workspace.billingCatalogLoadFailed"));
+        expect(view.win.document.querySelectorAll('[role="dialog"] [role="radio"]').length).toBe(2);
         expect(checkoutButtons(dialog)).toHaveLength(1);
       } finally {
         await view.close();
