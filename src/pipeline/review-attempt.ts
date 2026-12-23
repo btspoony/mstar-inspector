@@ -1338,6 +1338,20 @@ export function parseBoundedRead(stdout: string, provesAbsence = false): ReportB
 }
 
 /**
+ * The captured content BEFORE the bounded-read flag line, for fit (`0`) and
+ * overflow (`1`) output. Malformed output (no flag line or an unknown flag)
+ * has no prefix.
+ */
+export function boundedReadPrefix(stdout: string): string {
+  const out = stdout.trimEnd();
+  const split = out.lastIndexOf("\n");
+  if (split < 0) return "";
+  const flag = out.slice(split + 1).trim();
+  if (flag !== "0" && flag !== "1") return "";
+  return out.slice(0, split);
+}
+
+/**
  * A marker-guarded read of a post-paid document. Every outcome other than
  * `ran` is an explicit unknown whose message NAMES the observation, so an
  * operator can tell "the slot was replaced" from "the slot stopped" — the

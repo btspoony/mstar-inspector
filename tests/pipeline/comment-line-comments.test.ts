@@ -166,7 +166,7 @@ describe("parseDiffHunkRanges", () => {
 });
 
 describe("filterLineCommentFindings", () => {
-  test("base layer: no file_path / no line_end / line_end < 1 → excluded, even without a diff", () => {
+  test("base layer: no file_path / no line_end / line_end < 1 → excluded when diff evidence exists", () => {
     const findings = [
       findingAt(null, 5, "no-path"),
       findingAt("", 5, "empty-path"),
@@ -174,8 +174,14 @@ describe("filterLineCommentFindings", () => {
       findingAt("src/auth.ts", 0, "zero-line"),
       findingAt("src/auth.ts", 11, "ok"),
     ];
-    expect(filterLineCommentFindings(findings).map(({ finding }) => finding.title)).toEqual(["ok"]);
-    expect(filterLineCommentFindings(findings, undefined).map(({ finding }) => finding.title)).toEqual(["ok"]);
+    expect(filterLineCommentFindings(findings, AUTH_DIFF).map(({ finding }) => finding.title)).toEqual(["ok"]);
+  });
+
+  test("no diff evidence → no anchors for any finding", () => {
+    const findings = [findingAt("src/auth.ts", 11, "ok")];
+    expect(filterLineCommentFindings(findings)).toEqual([]);
+    expect(filterLineCommentFindings(findings, undefined)).toEqual([]);
+    expect(filterLineCommentFindings(findings, "")).toEqual([]);
   });
 
   test("hunk layer: b-side exact path match + line_end inside a right-side hunk range (boundaries inclusive)", () => {
@@ -202,10 +208,28 @@ describe("filterLineCommentFindings", () => {
     expect(filterLineCommentFindings(findings, MIXED_DIFF)).toEqual([]);
   });
 
-  test("prefetch-failed draft semantics: hunk-external findings survive on the base layer alone", () => {
-    const findings = [findingAt("src/auth.ts", 100, "would-be-excluded")];
-    expect(filterLineCommentFindings(findings)).toHaveLength(1);
-    expect(filterLineCommentFindings(findings, AUTH_DIFF)).toHaveLength(0);
+  test("unavailable diff fails closed: no anchor without diff evidence", () => {
+    const findings = [findingAt("src/auth.ts", 100, "outside-hunk")];
+    expect(filterLineCommentFindings(findings)).toEqual([]);
+    expect(filterLineCommentFindings(findings, AUTH_DIFF)).toEqual([]);
+  });
+
+  test("a truncated diff prefix proves only the hunks it contains", () => {
+    const truncated = AUTH_DIFF.slice(0, AUTH_DIFF.indexOf("@@ -30"));
+    const findings = [
+      findingAt("src/auth.ts", 10, "first-hunk-start"),
+      findingAt("src/auth.ts", 13, "first-hunk-end"),
+      findingAt("src/auth.ts", 35, "second-hunk"),
+    ];
+    expect(filterLineCommentFindings(findings, AUTH_DIFF).map(({ finding }) => finding.title)).toEqual([
+      "first-hunk-start",
+      "first-hunk-end",
+      "second-hunk",
+    ]);
+    expect(filterLineCommentFindings(findings, truncated).map(({ finding }) => finding.title)).toEqual([
+      "first-hunk-start",
+      "first-hunk-end",
+    ]);
   });
 
   test("multi-line range: both endpoints inside ONE right hunk survive; cross-hunk or non-ascending ranges fall back to the single-line anchor", () => {

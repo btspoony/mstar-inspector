@@ -4793,7 +4793,7 @@ describe("line comments (AL-3 layered delivery)", () => {
     expect(reviewCount(db2)).toBe(1);
   });
 
-  test("no diff text (capture unavailable) → base-filter attempt (draft semantics)", async () => {
+  test("no diff evidence (capture unavailable) → no unverified line comments; overall review and cleanup still complete", async () => {
     h.sandbox.diffStdout = "";
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
@@ -4801,19 +4801,22 @@ describe("line comments (AL-3 layered delivery)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    expect(h.commenterCalls.map((c) => c.op)).toEqual(["token", "plan", "post-prepared", "line-comments", "delete-degraded"]);
-    const lineInput = h.commenterCalls[3]!.args as { intents: unknown[] };
-    expect(lineInput.intents).toHaveLength(1);
+    expect(h.commenterCalls.map((c) => c.op)).toEqual(["token", "plan", "post-prepared", "delete-degraded"]);
     expect(h.logLines.some((l) => l.fields.line_comments_fallback === true)).toBe(false);
     expect(reviewCount(db)).toBe(1);
-    expect(h.kvPuts).toHaveLength(1);
+    expect(h.kvPuts).toEqual([
+      { key: `idem:123:acme/widgets:42:${SHA}`, value: "done", options: { expirationTtl: 86400 } },
+    ]);
     expect(h.sandbox.destroyCalls).toBe(1);
   });
 
-  test("diff over the in-memory bound → the hunk prefilter is skipped exactly like an unavailable diff (qc3 F-101)", async () => {
+  test("diff over the in-memory bound → the retained prefix sends only proven intents", async () => {
     h.sandbox.runnerStdout = JSON.stringify({
       ...VALID_OUTPUT,
-      findings: [{ ...VALID_OUTPUT.findings[0]!, line_start: 100, line_end: 100 }],
+      findings: [
+        { ...VALID_OUTPUT.findings[0]!, line_start: 100, line_end: 100, title: "Outside" },
+        { ...VALID_OUTPUT.findings[0]!, line_start: 21, line_end: 21, title: "Inside" },
+      ],
     });
     h.sandbox.diffStdout = `${VALID_DIFF}\n${" ".repeat(DIFF_PREFETCH_MAX_BYTES)}`;
     const db = await createSeededTestD1();
@@ -4822,15 +4825,39 @@ describe("line comments (AL-3 layered delivery)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     expect(h.commenterCalls.map((c) => c.op)).toEqual(["token", "plan", "post-prepared", "line-comments", "delete-degraded"]);
-    const lineInput = h.commenterCalls[3]!.args as { intents: unknown[] };
+    const lineInput = h.commenterCalls.find((c) => c.op === "line-comments")!.args as {
+      intents: Array<{ path: string; line: number; body: string }>;
+    };
     expect(lineInput.intents).toHaveLength(1);
+    expect(lineInput.intents[0]).toMatchObject({ path: "src/auth.ts", line: 21 });
+    expect(lineInput.intents[0]!.body).toContain("Inside");
+    expect(lineInput.intents[0]!.body).not.toContain("Outside");
     expect(h.logLines.some((l) => l.fields.line_comments_fallback === true)).toBe(false);
     expect(reviewCount(db)).toBe(1);
     expect(h.kvPuts).toHaveLength(1);
     expect(h.sandbox.destroyCalls).toBe(1);
   });
 
-  test("no diff text + a ranged finding → no unverified range rides the wire (single-line anchor only, QC1 F-001)", async () => {
+  test("diff over the in-memory bound with all findings unproven → no line-comments call; overall review and cleanup still complete", async () => {
+    h.sandbox.runnerStdout = JSON.stringify({
+      ...VALID_OUTPUT,
+      findings: [{ ...VALID_OUTPUT.findings[0]!, line_start: 100, line_end: 100, title: "Outside" }],
+    });
+    h.sandbox.diffStdout = `${VALID_DIFF}\n${" ".repeat(DIFF_PREFETCH_MAX_BYTES)}`;
+    const db = await createSeededTestD1();
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload()));
+
+    expect(h.commenterCalls.map((c) => c.op)).toEqual(["token", "plan", "post-prepared", "delete-degraded"]);
+    expect(reviewCount(db)).toBe(1);
+    expect(h.kvPuts).toEqual([
+      { key: `idem:123:acme/widgets:42:${SHA}`, value: "done", options: { expirationTtl: 86400 } },
+    ]);
+    expect(h.sandbox.destroyCalls).toBe(1);
+  });
+
+  test("no diff text + a ranged finding → no unverified inline comment rides the wire", async () => {
     h.sandbox.diffStdout = "";
     h.sandbox.runnerStdout = JSON.stringify({
       ...VALID_OUTPUT,
@@ -4850,13 +4877,11 @@ describe("line comments (AL-3 layered delivery)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    const lineInput = h.commenterCalls.find((c) => c.op === "line-comments")!.args as {
-      intents: Array<{ line: number; lineStart: number | null; body: string }>;
-    };
-    expect(lineInput.intents).toHaveLength(1);
-    expect(lineInput.intents[0]).toMatchObject({ line: 21, lineStart: null });
-    expect(lineInput.intents[0]!.body).not.toContain("```");
-    expect(lineInput.intents[0]!.body).not.toContain("const x = 1;");
+    expect(h.commenterCalls.map((c) => c.op)).toEqual(["token", "plan", "post-prepared", "delete-degraded"]);
+    expect(h.commenterCalls.some((c) => c.op === "line-comments")).toBe(false);
+    expect(reviewCount(db)).toBe(1);
+    expect(h.kvPuts).toHaveLength(1);
+    expect(h.sandbox.destroyCalls).toBe(1);
   });
 
   test("a cross-hunk range is demoted to the single-line anchor and its suggestion block is dropped (QC R3)", async () => {

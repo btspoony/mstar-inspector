@@ -34,9 +34,10 @@ export const RUNNER_PATH = "/opt/runner/packages/runner/src/runner.ts";
 
 /**
  * Cap on the PR diff text the Worker materializes (qc3 F-101): 2 MiB. Beyond
- * it the captured text is treated as unavailable (no evidence slices, base
- * filter for line comments), never truncated — `diffCommand`'s bounded read is
- * what enforces it. Lives here because the command carries the bound.
+ * it the captured text yields no full-diff evidence slices, while a separately
+ * retained bounded prefix can still prove right-side hunks for line comments —
+ * never truncated, and `diffCommand`'s bounded read enforces the cap. Lives
+ * here because the command carries the bound.
  */
 export const DIFF_PREFETCH_MAX_BYTES = 2 * 1024 * 1024;
 
