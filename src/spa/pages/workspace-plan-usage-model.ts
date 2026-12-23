@@ -1,7 +1,64 @@
 import { isFreeTierPlan } from "../../dashboard/entitlement";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import type { SpaBoot } from "../boot";
-import type { BillingCatalogPlan, BillingRead, ReviewUsage } from "./data";
+import type {
+  BillingCatalogPack,
+  BillingCatalogPlan,
+  BillingRead,
+  ReviewUsage,
+} from "./data";
+
+export function sortBillingPacks(packs: readonly BillingCatalogPack[]): BillingCatalogPack[] {
+  return [...packs].sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
+export function entryBillingPack(
+  packs: readonly BillingCatalogPack[],
+): BillingCatalogPack | null {
+  let entry: BillingCatalogPack | null = null;
+  for (const pack of packs) {
+    if (entry === null || pack.creditMicros < entry.creditMicros) entry = pack;
+  }
+  return entry;
+}
+
+/** Per-100-Credit USD rate, e.g. `$25.60`, derived purely from pack catalog fields. */
+export function per100CreditsRateLabel(pack: BillingCatalogPack): string {
+  return `$${((pack.priceCents * 1_000_000) / pack.creditMicros).toFixed(2)}`;
+}
+
+/** Whole-percent savings against the smallest-creditMicros entry pack, or null when none. */
+export function packSavingsPercent(
+  pack: BillingCatalogPack,
+  baseline: BillingCatalogPack,
+): number | null {
+  if (pack.priceCents * baseline.creditMicros >= baseline.priceCents * pack.creditMicros) return null;
+  const pct = Math.round(
+    (1 - (pack.priceCents / pack.creditMicros) / (baseline.priceCents / baseline.creditMicros)) * 100,
+  );
+  return pct > 0 ? pct : null;
+}
+
+const TOP_UP_ERROR_KEYS: Record<string, DictionaryKey> = {
+  billing_checkout_closed: "workspace.topUpErrorCheckoutClosed",
+  billing_subscription_past_due: "workspace.topUpErrorSubscriptionPastDue",
+  billing_pack_not_sellable: "workspace.topUpErrorPackNotSellable",
+  billing_topup_not_applicable: "workspace.topUpErrorNotApplicable",
+  billing_gateway_unconfigured: "workspace.topUpErrorGatewayUnconfigured",
+};
+
+export function topUpCheckoutErrorKey(body: string): DictionaryKey {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
+      const code = parsed.error;
+      if (typeof code === "string" && code in TOP_UP_ERROR_KEYS) return TOP_UP_ERROR_KEYS[code]!;
+    }
+  } catch {
+    // Non-JSON body falls through to the generic localized checkout failure copy.
+  }
+  return "workspace.topUpCheckoutFailed";
+}
 
 /** The commercial face one workspace's Plan & Usage view renders. */
 export type CommercialView =

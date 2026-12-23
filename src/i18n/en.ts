@@ -913,6 +913,33 @@ export const en = {
     planUsageExhausted: "Available Credits are used up. New reviews that need Credits are paused.",
     planUsageLowBalance:
       "Credits are running low. New reviews will pause once available Credits reach zero.",
+    topUpCta: "Top up Credits",
+    topUpAdminOnlyHint: "Only owners and admins can top up Credits.",
+    topUpModalTitle: "Top up Credits",
+    topUpModalDescription: "Buy a one-time Credit pack for your workspace. Top-up Credits never expire.",
+    topUpNeverExpires: "Never expires",
+    topUpPer100Rate: "{rate} per 100 Credits",
+    topUpSavePercent: "Save {percent}%",
+    topUpQuantityLabel: "Quantity",
+    topUpDecreaseQuantity: "Decrease quantity",
+    topUpIncreaseQuantity: "Increase quantity",
+    topUpTotalCredits: "Total Credits",
+    topUpTotalUsd: "Total due (USD)",
+    topUpContinueCheckout: "Continue to checkout ({price})",
+    topUpUnavailable: "Top-up packs are currently unavailable. Please check back later.",
+    topUpPastDueTitle: "Subscription payment past due",
+    topUpPastDueBody:
+      "Settle your overdue subscription payment before purchasing Top-Up Credits. Manage your subscription to complete the payment.",
+    topUpErrorCheckoutClosed: "Top-up checkout is currently closed. Please try again later.",
+    topUpErrorSubscriptionPastDue:
+      "Your subscription payment is past due. Settle the subscription bill before buying Credits.",
+    topUpErrorPackNotSellable:
+      "This Credit pack is no longer available. Choose another pack and try again.",
+    topUpErrorNotApplicable:
+      "Top-Up Credits are not available for this workspace's current plan.",
+    topUpErrorGatewayUnconfigured:
+      "Billing checkout is temporarily unavailable. Please try again later.",
+    topUpCheckoutFailed: "Could not start checkout. Please try again.",
     planUsageComposition: "Included with your plan: {included} · Extra balance: {extra}",
     planUsageBreakdownHeading: "Review usage this month",
     planUsageSharedLabel: "Shared bot",

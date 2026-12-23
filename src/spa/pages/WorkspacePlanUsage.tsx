@@ -200,6 +200,7 @@ export function WorkspacePlanUsage({
       canManage={canManage}
       initialNotice={initialNotice}
       workspaceName={workspaceName}
+      onOpenTopUp={() => shared?.openModal()}
     />
   );
 }
@@ -238,6 +239,7 @@ function SaasPlanUsage({
   canManage,
   initialNotice,
   workspaceName,
+  onOpenTopUp,
 }: {
   locale: Locale;
   planId: string;
@@ -249,6 +251,7 @@ function SaasPlanUsage({
   canManage: boolean;
   initialNotice: OpNotice | null;
   workspaceName?: string;
+  onOpenTopUp: () => void;
 }) {
   const [busy, setBusy] = useState<BillingAction | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
@@ -431,15 +434,39 @@ function SaasPlanUsage({
               }
             />
           ) : null}
-          {allowance.exhausted ? (
-            <PageNotice kind="error" message={t(locale, "workspace.planUsageExhausted")} />
-          ) : null}
-          {allowance.warning && !allowance.exhausted ? (
-            <PageNotice kind="warn" message={t(locale, "workspace.planUsageLowBalance")} />
+          {allowance.exhausted || (allowance.warning && !allowance.exhausted) ? (
+            <div className="flex flex-wrap items-center gap-(--spacing-3)">
+              <div className="min-w-0 flex-1">
+                {allowance.exhausted ? (
+                  <PageNotice kind="error" message={t(locale, "workspace.planUsageExhausted")} />
+                ) : (
+                  <PageNotice kind="warn" message={t(locale, "workspace.planUsageLowBalance")} />
+                )}
+              </div>
+              {canManage ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={allowance.exhausted ? "default" : "outline"}
+                  onClick={onOpenTopUp}
+                >
+                  {t(locale, "workspace.topUpCta")}
+                </Button>
+              ) : !canManage ? (
+                <span className="text-(length:--typo-label-12-size) text-(--text-muted)">
+                  {t(locale, "workspace.topUpAdminOnlyHint")}
+                </span>
+              ) : null}
+            </div>
           ) : null}
         </div>
       ) : null}
-      <AllowanceCard locale={locale} allowance={allowance} />
+      <AllowanceCard
+        locale={locale}
+        allowance={allowance}
+        onOpenTopUp={onOpenTopUp}
+        canManage={canManage}
+      />
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />
       <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
         {t(locale, "workspace.planUsageCompactNote")}
@@ -480,7 +507,17 @@ function PlanHero({
   );
 }
 
-function AllowanceCard({ locale, allowance }: { locale: Locale; allowance: AllowanceSummary }) {
+function AllowanceCard({
+  locale,
+  allowance,
+  onOpenTopUp,
+  canManage,
+}: {
+  locale: Locale;
+  allowance: AllowanceSummary;
+  onOpenTopUp: () => void;
+  canManage: boolean;
+}) {
   const heading = t(locale, "workspace.planUsageAllowanceHeading");
   const totalPercent = Math.round((allowance.usedFraction + allowance.reservedFraction) * 100);
   return (
@@ -488,9 +525,21 @@ function AllowanceCard({ locale, allowance }: { locale: Locale; allowance: Allow
       <GroupCardHeader
         title={heading}
         actions={
-          <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
-            {formatCreditMicros(allowance.availableMicros)}
-          </strong>
+          <div className="flex flex-wrap items-center justify-end gap-(--spacing-3)">
+            <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
+              {formatCreditMicros(allowance.availableMicros)}
+            </strong>
+            {canManage ? (
+              <Button
+                type="button"
+                size="sm"
+                variant={allowance.exhausted || allowance.warning ? "default" : "outline"}
+                onClick={onOpenTopUp}
+              >
+                {t(locale, "workspace.topUpCta")}
+              </Button>
+            ) : null}
+          </div>
         }
       />
       <GroupCardBody>
