@@ -13,7 +13,7 @@
  */
 import { createHash } from "node:crypto";
 
-export const REVIEW_SIGNAL_CONTRACT = "review-result/v1";
+const REVIEW_SIGNAL_CONTRACT = "review-result/v1";
 
 /** Producer idempotency key: `attempt_id`, or `'rf:' || review_failures.id`. */
 const EVENT_ID = /^[A-Za-z0-9:._@#/-]{1,200}$/;
@@ -48,9 +48,9 @@ const MAX_PR_NUMBER = 1_000_000_000;
 /** The last millisecond a JavaScript Date can represent. */
 const MAX_INSTANT_MS = 8_640_000_000_000_000;
 
-export type ReviewSignalKind = "failure" | "success";
-export type ReviewSignalSettlement = "settled" | "dead-lettered" | "unowned";
-export type ReviewSignalOrigin = "live" | "backfill";
+type ReviewSignalKind = "failure" | "success";
+type ReviewSignalSettlement = "settled" | "dead-lettered" | "unowned";
+type ReviewSignalOrigin = "live" | "backfill";
 
 /** The outbox columns the sender snapshots into one envelope. */
 export type ReviewSignalRow = {
@@ -102,7 +102,7 @@ export type ReviewSignalRefusal =
   | "settlement"
   | "origin";
 
-export type ReviewSignalBuild = { body: ReviewSignalBody } | { refusal: ReviewSignalRefusal };
+type ReviewSignalBuild = { body: ReviewSignalBody } | { refusal: ReviewSignalRefusal };
 
 /** The epoch-millisecond column as an RFC 3339 UTC instant, or `null` when unusable. */
 function instantOf(ms: number): string | null {
