@@ -19,7 +19,7 @@ export type SandboxImageId = string;
  * version into the image (`/etc/mstar-image-versions`); the accepted cost is that
  * two builds of this same Dockerfile can carry different gh binaries.
  */
-export type SandboxImagePins = {
+type SandboxImagePins = {
   readonly baseImageDigest: string;
   readonly sandboxShimTag: string;
   readonly sandboxShimDigest: string;

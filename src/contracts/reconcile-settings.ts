@@ -96,7 +96,7 @@ export function publicationScanReservationRequests(pages: number, readsTarget = 
 export const PUBLICATION_SCAN_RESERVED_PAGES = 1;
 
 /** The explicit-user retry lane's bounds, resolved from operator settings. */
-export type PublicationTriggerBudget = { maxAttempts: number; cooldownMs: number };
+type PublicationTriggerBudget = { maxAttempts: number; cooldownMs: number };
 
 export function publicationTriggerBudgetOf(values: ReconcileValues): PublicationTriggerBudget {
   return {
