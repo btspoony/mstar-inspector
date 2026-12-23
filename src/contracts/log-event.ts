@@ -38,7 +38,7 @@ export type AttemptEventSource = (typeof ATTEMPT_EVENT_SOURCES)[number];
  * whether a durable result exists BEFORE returning, so a platform failure of a
  * completed step is never silent.
  */
-export const ATTEMPT_EVENT_NAMES = Object.freeze([
+const ATTEMPT_EVENT_NAMES = Object.freeze([
   "webhook_enqueued",
   "webhook_delivery_refused",
   "webhook_prepare_failed",
@@ -96,7 +96,7 @@ export const ATTEMPT_EVENT_NAMES = Object.freeze([
 ] as const);
 export type AttemptEventName = (typeof ATTEMPT_EVENT_NAMES)[number];
 
-export const ATTEMPT_EVENT_OUTCOMES = Object.freeze([
+const ATTEMPT_EVENT_OUTCOMES = Object.freeze([
   "ok",
   "failed",
   "unknown",
