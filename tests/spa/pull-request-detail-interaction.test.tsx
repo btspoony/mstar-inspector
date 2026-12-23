@@ -18,6 +18,8 @@ import {
   mountView,
   page,
   press,
+  quotaRefusalFailure,
+  QUOTA_BOT_REFUSAL_REASON,
   scene,
   type DetailScene,
 } from "./pull-request-fixtures";
@@ -1540,4 +1542,300 @@ describe("pull request detail warm revalidation", () => {
       cleanup();
     }
   });
+});
+
+// Static imports of WorkspaceBillingContext / TopUpCreditsModal cannot work here: those modules
+// do not exist at the Task 1 red baseline, and a top-level missing import would abort all
+// pre-existing tests in this file instead of failing only the new Top-Up cases.
+/**
+ * Pinned rescue-card selectors / props for Task 4:
+ * - Rescue card root: `data-slot="quota-rescue-card"` rendered per plan-level
+ *   `quota` failure row (`stage === "quota"` and `error` not naming
+ *   `QUOTA_BOT_SKIP_REASON`).
+ * - Optional props on `PullRequestDetail` and `AppPullRequestsTab`:
+ *   `deploymentMode`, `planId`, `canManage`. Admin CTA text is `Top up Credits`
+ *   (EN) / `补充 Credits` (ZH); modal opener comes from `WorkspaceBillingContext`.
+ */
+describe("PullRequestDetail Top-Up quota failure rescue", () => {
+  const PR_URL =
+    "http://localhost/dashboard/ws_acme/repos/1?tab=pull-requests&pr=octocat%2Fhello-world%2F7";
+
+  async function mountRescue(options: {
+    failureKind?: "plan" | "bot" | "non-quota";
+    deploymentMode?: "saas" | "self-hosted";
+    planId?: string;
+    canManage?: boolean;
+    locale?: "en" | "zh_CN";
+  }) {
+    const locale = options.locale ?? "en";
+    const deploymentMode = options.deploymentMode ?? "saas";
+    const planId = options.planId === undefined ? "pro" : options.planId;
+    const canManage = options.canManage ?? true;
+    const failureKind = options.failureKind ?? "plan";
+
+    const { WorkspaceBillingProvider } = await import("../../src/spa/workspace-billing");
+    const { TopUpCreditsModal } = await import("../../src/spa/components/TopUpCreditsModal");
+
+    const row =
+      failureKind === "non-quota"
+        ? { ...quotaRefusalFailure("plan"), stage: "sandbox", error: "exit 1: boom", error_code: "review.sandbox" }
+        : quotaRefusalFailure(failureKind);
+    const sceneValue = scene({ failures: page([row]) });
+    const stub = detailFetch(() => sceneValue);
+    const checkoutBodies: Array<Record<string, unknown>> = [];
+
+    const customFetch = (async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname.endsWith("/api/billing/catalog")) {
+        return jsonResponse({
+          checkoutOpen: true,
+          plans: [],
+          packs: [
+            {
+              id: "pack_rescue_synth",
+              name: "Rescue Runtime Pack",
+              priceCents: 1200,
+              creditMicros: 48_000_000,
+              maxQuantity: 5,
+              sortOrder: 10,
+              packVersionId: "pack_rescue_synth:v1",
+            },
+          ],
+        });
+      }
+      if (method === "POST" && url.pathname.endsWith("/api/billing/top-up/checkout")) {
+        checkoutBodies.push(init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {});
+        return jsonResponse({
+          commandId: "cmd_rescue_synth",
+          handoffUrl: "https://billing.example.test/checkout/rescue",
+          payload: "eyJ0ZXN0Ijp0cnVlfQ",
+          signature: "d".repeat(64),
+        });
+      }
+      if (url.pathname.endsWith("/api/settings/review-usage")) {
+        return jsonResponse({
+          month: "2026-12",
+          sharedReviews: 1,
+          ownReviews: 0,
+          sharedBot: "available",
+          plan: { id: planId ?? "pro", name: "Pro" },
+          usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+          quota: null,
+        });
+      }
+      if (url.pathname.endsWith("/api/billing/lots") || url.pathname.endsWith("/api/billing/ledger")) {
+        return jsonResponse({ items: [], nextCursor: null });
+      }
+      if (url.pathname.endsWith("/api/billing")) {
+        return jsonResponse({
+          workspaceId: "ws_acme",
+          plan: { id: planId ?? "pro", name: planId === "free" ? "Free" : "Pro" },
+          billingConfigured: true,
+          subscription: {
+            status: "active",
+            paymentStatus: "current",
+            currentPeriodStart: "2026-12-01T00:00:00.000Z",
+            currentPeriodEnd: "2027-01-01T00:00:00.000Z",
+            cancelAtPeriodEnd: false,
+            graceUntil: null,
+          },
+          credits: { balanceMicros: 0, reservedMicros: 0, includedRemainingMicros: 0 },
+          lowBalanceWarningPercent: 22,
+          pendingFreeGrant: null,
+          lots: [],
+          ledger: [],
+        });
+      }
+      return stub.fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const boot = {
+      locale,
+      login: "synthetic-rescue",
+      name: "Synthetic Rescue",
+      workspaceRef: "ws_acme",
+      deploymentMode,
+      supportGrants: [],
+      memberships: [
+        {
+          id: "ws_acme",
+          slug: "acme",
+          name: "Acme",
+          role: canManage ? "owner" : "member",
+          plan: planId === "free" ? "Free" : "Pro",
+          planId: planId ?? "pro",
+        },
+      ],
+    };
+
+    const view = await mountDetailView(
+      sceneValue,
+      (element) =>
+        createElement(
+          WorkspaceBillingProvider,
+          { boot, workspaceRef: "ws_acme" },
+          createElement("div", null, element, createElement(TopUpCreditsModal)),
+        ),
+      {
+        fetch: customFetch,
+        detailProps: { deploymentMode, planId, canManage, locale },
+        url: PR_URL,
+      },
+    );
+
+    winSubmitStub(view.win);
+    const failuresTab = [...view.container.querySelectorAll('[role="tab"]')].find((tab) =>
+      tab.textContent?.includes(t(locale, "pullRequests.failures")),
+    );
+    if (failuresTab !== undefined) {
+      await press(view.win, failuresTab);
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+    }
+
+    return {
+      ...view,
+      checkoutBodies,
+      card: () => view.container.querySelector('[data-slot="quota-rescue-card"]'),
+    };
+  }
+
+  function winSubmitStub(win: { HTMLFormElement: { prototype: HTMLFormElement } }): void {
+    win.HTMLFormElement.prototype.submit = function noopSubmit() {} as () => void;
+  }
+
+  const topUpButtonIn = (card: Element): HTMLButtonElement | undefined =>
+    [...card.querySelectorAll("button")].find((button) =>
+      /top\s*up|补充\s*credits/i.test(button.textContent ?? ""),
+    ) as HTMLButtonElement | undefined;
+
+  test("AppPullRequestsTab forwards deploymentMode, planId and canManage to the PR detail rescue card", async () => {
+    const { AppPullRequestsTab } = await import("../../src/spa/pages/AppPullRequestsTab");
+    const { WorkspaceBillingProvider } = await import("../../src/spa/workspace-billing");
+    const sceneValue = scene({ failures: page([quotaRefusalFailure("plan")]) });
+    const stub = detailFetch(() => sceneValue);
+    const boot = {
+      locale: "en",
+      workspaceRef: "ws_acme",
+      deploymentMode: "saas",
+      memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", planId: "pro", plan: "Pro" }],
+    };
+    const tabProps = {
+      locale: "en",
+      scope: { kind: "target", targetId: "1" },
+      search: { tab: "installations", window: "7", repo: "", pr: "octocat/hello-world/7" },
+      onSearch: () => {},
+      deploymentMode: "saas",
+      planId: "pro",
+      canManage: true,
+    } as unknown as Parameters<typeof AppPullRequestsTab>[0];
+    const view = await mountView(
+      createElement(
+        WorkspaceBillingProvider,
+        { boot, workspaceRef: "ws_acme" },
+        createElement(AppPullRequestsTab, tabProps),
+      ),
+      { fetch: stub.fetch, url: PR_URL },
+    );
+    try {
+      const failuresTab = [...view.container.querySelectorAll('[role="tab"]')].find((tab) =>
+        tab.textContent?.includes(t("en", "pullRequests.failures")),
+      );
+      if (failuresTab !== undefined) await press(view.win, failuresTab);
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+      expect(view.container.querySelector('[data-slot="quota-rescue-card"]')).not.toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("admin sees Top up Credits rescue CTA on plan quota failure and checkout carries from=<PR path> returnPath", async () => {
+    const view = await mountRescue({ failureKind: "plan", canManage: true });
+    try {
+      const card = view.card();
+      expect(card, "quota rescue card on plan-level quota failure").not.toBeNull();
+      const cta = topUpButtonIn(card!);
+      expect(cta).toBeTruthy();
+      expect(cta!.textContent).toContain("Top up Credits");
+
+      await press(view.win, cta);
+      for (let i = 0; i < 8; i += 1) await act(async () => {});
+      const dialog = view.win.document.querySelector('[role="dialog"]');
+      expect(dialog, "admin Top-Up modal opens from rescue card").not.toBeNull();
+
+      const checkoutButton = [...dialog!.querySelectorAll("button")].find((button) =>
+        /checkout/i.test(button.textContent ?? ""),
+      );
+      expect(checkoutButton).toBeTruthy();
+      await press(view.win, checkoutButton);
+      for (let i = 0; i < 8; i += 1) await act(async () => {});
+
+      expect(view.checkoutBodies.length).toBeGreaterThanOrEqual(1);
+      const returnPath = String(view.checkoutBodies.at(-1)!["returnPath"] ?? "");
+      const parsed = new URL(returnPath, "http://localhost");
+      expect(parsed.origin).toBe("http://localhost");
+      expect(parsed.pathname).toBe("/dashboard/ws_acme/settings");
+      expect(parsed.searchParams.get("tab")).toBe("plan-usage");
+      const from = parsed.searchParams.get("from");
+      expect(typeof from).toBe("string");
+      expect(from!.startsWith("/dashboard/")).toBe(true);
+      const decodedFrom = decodeURIComponent(from!);
+      expect(decodedFrom).toContain("hello-world");
+      expect(decodedFrom).toContain("pr=");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  for (const locale of ["en", "zh_CN"] as const) {
+    test(`member sees admin Top-Up read-only guidance and no purchase CTA on quota failure (${locale})`, async () => {
+      const view = await mountRescue({ failureKind: "plan", canManage: false, locale });
+      try {
+        const card = view.card();
+        expect(card).not.toBeNull();
+        expect(topUpButtonIn(card!)).toBeUndefined();
+        expect(card!.textContent).toMatch(locale === "en" ? /admin/i : /管理员/);
+      } finally {
+        await view.unmount();
+      }
+    });
+  }
+
+  test("negative control: per-bot QUOTA_BOT_SKIP_REASON refusal renders no rescue card even for admin", async () => {
+    const view = await mountRescue({ failureKind: "bot", canManage: true });
+    try {
+      expect(view.container.textContent).toContain(QUOTA_BOT_REFUSAL_REASON);
+      expect(view.card()).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("negative control: non-quota failure renders no rescue card", async () => {
+    const view = await mountRescue({ failureKind: "non-quota", canManage: true });
+    try {
+      expect(view.card()).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  for (const excluded of [
+    { name: "self-hosted", deploymentMode: "self-hosted" as const, planId: "pro" },
+    { name: "unlimited", deploymentMode: "saas" as const, planId: "unlimited" },
+  ]) {
+    test(`suppressed on ${excluded.name} even for admin and plan quota failure`, async () => {
+      const view = await mountRescue({
+        failureKind: "plan",
+        deploymentMode: excluded.deploymentMode,
+        planId: excluded.planId,
+        canManage: true,
+      });
+      try {
+        expect(view.card()).toBeNull();
+      } finally {
+        await view.unmount();
+      }
+    });
+  }
 });

@@ -6,6 +6,7 @@ import { t, type Locale } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { WorkspaceBillingTab } from "../../src/spa/pages/WorkspaceBillingTab";
 import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
+import { clearQueryCache } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 
 const json = (body: unknown, status = 200): Response =>
@@ -698,6 +699,188 @@ describe("WorkspaceSettingsPage billing integration", () => {
       expect(page.container.textContent).toContain(t("en", "workspace.billingLotSourceSubscription"));
     } finally {
       await page.close();
+    }
+  });
+});
+
+// Dynamic import of WorkspaceBillingProvider avoids breaking pre-existing billing-tab tests
+// at the Task 1 red baseline while src/spa/workspace-billing.tsx does not yet exist.
+describe("WorkspaceBillingTab Top-Up context integration, Past Due and cancellation", () => {
+  async function mountUnderProvider(options: {
+    locale?: "en" | "zh_CN";
+    subscription?: Record<string, unknown>;
+    path?: string;
+  }) {
+    const { WorkspaceBillingProvider } = await import("../../src/spa/workspace-billing");
+    const locale = options.locale ?? "en";
+    const path = options.path ?? "/dashboard/ws_acme/settings?tab=billing";
+    const { win, cleanup } = installDom(`http://localhost${path}`);
+    clearQueryCache();
+    const boot: SpaBoot = {
+      locale,
+      login: "dana",
+      name: "Dana",
+      workspaceRef: "ws_acme",
+      deploymentMode: "saas",
+      memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+    };
+    (win as unknown as { __BOOT__: SpaBoot }).__BOOT__ = boot;
+
+    const calls: Array<{ url: string; method: string }> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      calls.push({ url: `${url.pathname}${url.search}`, method: (init?.method ?? "GET").toUpperCase() });
+      if (url.pathname.endsWith("/api/billing/lots")) {
+        return json({
+          items: [
+            {
+              id: "lot_topup_never",
+              source: "top_up",
+              grantedMicros: 64_000_000,
+              remainingMicros: 50_000_000,
+              expiresAt: null,
+              createdAt: "2026-12-10T00:00:00.000Z",
+              status: "active",
+            },
+          ],
+          nextCursor: null,
+        });
+      }
+      if (url.pathname.endsWith("/api/billing/ledger")) return json({ items: [], nextCursor: null });
+      if (url.pathname.endsWith("/api/billing/catalog")) {
+        return json({
+          checkoutOpen: true,
+          plans: [],
+          packs: [
+            {
+              id: "pack_billing_tab",
+              name: "Billing Tab Pack",
+              priceCents: 1500,
+              creditMicros: 64_000_000,
+              maxQuantity: 5,
+              sortOrder: 10,
+              packVersionId: "pack_billing_tab:v1",
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/api/settings/review-usage")) {
+        return json({
+          month: "2026-12",
+          sharedReviews: 1,
+          ownReviews: 0,
+          sharedBot: "available",
+          plan: { id: "pro", name: "Pro" },
+          usageBreakdown: { sharedCreditsMicros: 5_000_000, ownCreditsMicros: 0 },
+          quota: null,
+        });
+      }
+      if (url.pathname.endsWith("/api/billing")) {
+        const base = billingRead(null);
+        return json({
+          ...base,
+          subscription: {
+            status: "active",
+            paymentStatus: "current",
+            currentPeriodStart: "2026-12-01T00:00:00.000Z",
+            currentPeriodEnd: "2027-01-01T00:00:00.000Z",
+            cancelAtPeriodEnd: false,
+            graceUntil: null,
+            ...options.subscription,
+          },
+          plan: { id: "pro", name: "Pro" },
+          billingConfigured: true,
+          lowBalanceWarningPercent: 22,
+          credits: { balanceMicros: 50_000_000, reservedMicros: 0, includedRemainingMicros: 50_000_000 },
+        });
+      }
+      return json({ items: [], nextCursor: null });
+    }) as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        createElement(
+          WorkspaceBillingProvider,
+          { boot, workspaceRef: "ws_acme" },
+          createElement(WorkspaceBillingTab, { locale, deploymentMode: "saas", planId: "pro" }),
+        ),
+      );
+    });
+    await flush(12);
+
+    return {
+      win: win as unknown as Window,
+      container: container as unknown as DomElement,
+      calls,
+      billingGets: () =>
+        calls.filter((call) => call.method === "GET" && /\/api\/billing(\?|$)/.test(call.url)),
+      mountSettings: async () => {
+        await act(async () => {
+          root.render(
+            createElement(
+              WorkspaceBillingProvider,
+              { boot, workspaceRef: "ws_acme" },
+              createElement(WorkspaceSettingsPage, { boot }),
+            ),
+          );
+        });
+        await flush(12);
+      },
+      close: async () => {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        clearQueryCache();
+        cleanup();
+      },
+    };
+  }
+
+  for (const locale of ["en", "zh_CN"] as const) {
+    const lifecycleCases = [
+      {
+        name: "Past Due",
+        subscription: { paymentStatus: "past_due", graceUntil: "2027-01-15T00:00:00.000Z" },
+      },
+      { name: "cancellation scheduled", subscription: { cancelAtPeriodEnd: true } },
+      { name: "cancelled", subscription: { status: "canceled" } },
+    ];
+    for (const lifecycle of lifecycleCases) {
+      test(`renders Top-Up lots with never-expires label, one shared billing read and no legacy anchors on ${lifecycle.name} (${locale})`, async () => {
+        const view = await mountUnderProvider({ locale, subscription: lifecycle.subscription });
+        try {
+          expect(view.container.querySelector('[data-slot="workspace-billing-tab"]')).not.toBeNull();
+          expect(view.billingGets()).toHaveLength(1);
+
+          const lotRows = [...view.container.querySelectorAll('[data-slot="lot-row"]')];
+          expect(lotRows.length).toBeGreaterThanOrEqual(1);
+          expect(lotRows[0]!.textContent).toContain(t(locale, "workspace.billingLotSourceTopUp"));
+          expect(lotRows[0]!.textContent).toContain(t(locale, "workspace.billingLotNever"));
+          expect(view.container.querySelector('a[href="#billing"], a[href="#records"]')).toBeNull();
+        } finally {
+          await view.close();
+        }
+      });
+    }
+  }
+
+  test("settings ?tab=billing renders one shared billing read and never converts #billing/#records hashes into anchors", async () => {
+    const view = await mountUnderProvider({
+      locale: "en",
+      subscription: { paymentStatus: "past_due", graceUntil: "2027-01-15T00:00:00.000Z" },
+      path: "/dashboard/ws_acme/settings?tab=billing#billing",
+    });
+    try {
+      await view.mountSettings();
+      expect(view.win.location.search).toContain("tab=billing");
+      expect(view.container.querySelector('[data-slot="workspace-billing-tab"]')).not.toBeNull();
+      expect(view.container.querySelector('a[href="#billing"], a[href="#records"]')).toBeNull();
+      expect(view.billingGets()).toHaveLength(1);
+    } finally {
+      await view.close();
     }
   });
 });

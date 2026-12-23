@@ -1,4 +1,4 @@
-import { act, createElement, useState, type ReactElement } from "react";
+import { act, createElement, useState, type ComponentProps, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import type { Window } from "happy-dom";
 import { AppPullRequestsTab } from "../../src/spa/pages/AppPullRequestsTab";
@@ -260,9 +260,9 @@ export async function press(win: Window, target: Element | null | undefined): Pr
  */
 export async function mountView(
   element: ReactElement,
-  { fetch: fetchImpl = globalThis.fetch }: { fetch?: typeof globalThis.fetch } = {},
+  { fetch: fetchImpl = globalThis.fetch, url = "http://localhost/dashboard/apps/1" }: { fetch?: typeof globalThis.fetch; url?: string } = {},
 ) {
-  const { win, cleanup } = installDom("http://localhost/dashboard/apps/1");
+  const { win, cleanup } = installDom(url);
   const realFetch = globalThis.fetch;
   globalThis.fetch = fetchImpl;
   const host = win.document.createElement("div");
@@ -383,7 +383,11 @@ export function detailFetch(sceneFor: (targetId: string) => DetailScene): { fetc
 export async function mountDetailView(
   sceneValue: DetailScene,
   wrap?: (view: ReactElement) => ReactElement,
-  { fetch: fetchImpl }: { fetch?: typeof globalThis.fetch } = {},
+  {
+    fetch: fetchImpl,
+    detailProps,
+    url,
+  }: { fetch?: typeof globalThis.fetch; detailProps?: Record<string, unknown>; url?: string } = {},
 ) {
   const stub = detailFetch(() => sceneValue);
   const fetches: string[] = [];
@@ -399,9 +403,36 @@ export async function mountDetailView(
     prKey: `${pr.owner}/${pr.repo}/${pr.number}`,
     prRef: { owner: pr.owner, repo: pr.repo, number: pr.number },
     onBack: () => {},
-  });
-  const mounted = await mountView(wrap === undefined ? view : wrap(view), { fetch: recording });
+    ...detailProps,
+  } as ComponentProps<typeof PullRequestDetail>);
+  const mounted = await mountView(wrap === undefined ? view : wrap(view), { fetch: recording, ...(url === undefined ? {} : { url }) });
   return { ...mounted, fetches };
+}
+
+export const QUOTA_PLAN_REFUSAL_REASON =
+  "the workspace's Credits are exhausted; a workspace admin can top up Credits or manage billing in Mstar Inspector";
+export const QUOTA_BOT_REFUSAL_REASON =
+  "the shared review bot that reviews this repository has used up this month's allowance for this workspace";
+
+/**
+ * Real persisted quota refusal row: both plan and bot refusals share
+ * `stage: "quota"` and `error_code: "review.delivery.quota_exhausted"`, and
+ * differ in the persisted `error` delivery sentence (worker `skippedByDelivery`).
+ */
+export function quotaRefusalFailure(
+  kind: "plan" | "bot",
+  overrides: Partial<PullRequestFailure> = {},
+): PullRequestFailure {
+  const reason = kind === "plan" ? QUOTA_PLAN_REFUSAL_REASON : QUOTA_BOT_REFUSAL_REASON;
+  return {
+    stage: "quota",
+    error: `Review was skipped for this head: ${reason}. No review was published.`,
+    message: "Review delivery stopped at the workspace quota.",
+    error_code: "review.delivery.quota_exhausted",
+    track_id: "octocat/hello-world#7@abc1234",
+    created_at: "2026-12-20T10:00:00.000Z",
+    ...overrides,
+  } as PullRequestFailure;
 }
 
 /**

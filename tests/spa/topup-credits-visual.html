@@ -1,0 +1,40 @@
+<!doctype html>
+<!--
+  Deterministic query-driven Top-Up visual harness (Track I2 Task 1).
+  Mounts real product components with synthetic fixtures and data-overflow-probe boundaries.
+
+  Query parameters:
+    viewport=1440x900 | 390x844   (default 1440x900; sets dataset.viewport + innerWidth/Height)
+    theme=dark | light            (default dark)
+    locale=en | zh_CN             (default en)
+    plan=free | pro | past_due | unlimited | self-hosted   (default pro)
+    deployment=saas | self-hosted (overrides deployment mode independently of plan)
+    role=owner | admin | member   (default owner)
+    balance=healthy | low | exhausted | <integer micros>   (default healthy)
+    threshold=<1..99>             (runtime lowBalanceWarningPercent, default 22)
+    surface=plan-usage | billing | pill | modal | modal-past-due | modal-member |
+            pr-quota | pr-quota-bot | return-poll | return-arrived | return-timeout
+    modal=1                       (open TopUpCreditsModal on any surface via context)
+
+  Serving without touching repo config (configFile:false so ./fallback is not stubbed and root is worktree):
+    bun -e 'import { createServer } from "vite"; import react from "@vitejs/plugin-react"; import tailwindcss from "@tailwindcss/vite"; import path from "node:path"; const r = process.cwd(); const s = await createServer({ configFile: false, root: r, plugins: [react(), tailwindcss()], resolve: { alias: [{ find: /^@design-system$/, replacement: path.join(r, "src/design-system/index.ts") }, { find: /^@\//, replacement: path.join(r, "src/spa") + "/" }] }, server: { port: 4179 } }); await s.listen(); console.log(s.resolvedUrls?.local?.[0] + "tests/spa/topup-credits-visual.html");'
+  Then navigate headless Chromium (Playwright) to that URL with the query parameters above and set
+  browser viewport to the viewport param (window.__TOPUP_HARNESS__.measure() reports overflow metrics).
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Top-Up Credits — Track I2 Visual Harness</title>
+    <link rel="stylesheet" href="../../src/spa/styles/fonts.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/tokens.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/shadcn-theme.css" />
+    <style>
+      html, body { margin: 0; min-height: 100%; }
+    </style>
+  </head>
+  <body>
+    <div id="harness-root"></div>
+    <script type="module" src="./topup-credits-visual.tsx"></script>
+  </body>
+</html>

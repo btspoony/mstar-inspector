@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { act, createElement } from "react";
+import { describe, expect, jest, test } from "bun:test";
+import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import type { Element as DomElement, Window } from "happy-dom";
 import { t, type Locale } from "../../src/i18n";
@@ -145,6 +145,7 @@ async function mount(options: {
   workspaceName?: string;
   respond?: Handler;
   url?: string;
+  wrap?: (element: ReactElement) => ReactElement;
 }) {
   const locale = options.locale ?? "en";
   const deploymentMode = options.deploymentMode ?? "saas";
@@ -198,16 +199,15 @@ async function mount(options: {
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
+  const viewElement = createElement(WorkspacePlanUsage, {
+    locale,
+    deploymentMode,
+    planId: options.planId === undefined ? "pro" : options.planId,
+    canManage: options.canManage ?? true,
+    workspaceName: options.workspaceName,
+  });
   await act(async () =>
-    root.render(
-      createElement(WorkspacePlanUsage, {
-        locale,
-        deploymentMode,
-        planId: options.planId === undefined ? "pro" : options.planId,
-        canManage: options.canManage ?? true,
-        workspaceName: options.workspaceName,
-      }),
-    ),
+    root.render(options.wrap === undefined ? viewElement : options.wrap(viewElement)),
   );
   await flush();
   const node = container as unknown as DomElement;
@@ -1508,6 +1508,396 @@ describe("WorkspacePlanUsage — p1 parity", () => {
       } finally {
         await selfHosted.close();
       }
+    }
+  });
+});
+
+// Dynamic imports of WorkspaceBillingContext / TopUpCreditsModal keep this file's pre-existing
+// tests loadable at the Task 1 red baseline before those product modules exist.
+describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
+  const ctaMatcher = (locale: Locale) => (locale === "en" ? /top\s*up/i : /补充\s*credits/i);
+
+  function planBilling(options: {
+    planId: string;
+    balanceMicros: number;
+    usedMicros: number;
+    lowBalanceWarningPercent?: number;
+    pastDue?: boolean;
+  }): { usage: Record<string, unknown>; billing: Record<string, unknown> } {
+    const threshold = options.lowBalanceWarningPercent ?? 22;
+    return {
+      usage: usagePayload({
+        plan: { id: options.planId, name: options.planId === "free" ? "Free" : "Pro" },
+        usageBreakdown: { sharedCreditsMicros: options.usedMicros, ownCreditsMicros: 0 },
+      }),
+      billing: billingPayload({
+        plan: { id: options.planId, name: options.planId === "free" ? "Free" : "Pro" },
+        billingConfigured: true,
+        lowBalanceWarningPercent: threshold,
+        credits: {
+          balanceMicros: options.balanceMicros,
+          reservedMicros: 0,
+          includedRemainingMicros: options.balanceMicros,
+        },
+        subscription: {
+          status: "active",
+          paymentStatus: options.pastDue ? "past_due" : "current",
+          currentPeriodStart: "2026-12-01T00:00:00.000Z",
+          currentPeriodEnd: "2027-01-01T00:00:00.000Z",
+          cancelAtPeriodEnd: false,
+          graceUntil: options.pastDue ? "2026-01-01T00:00:00.000Z" : null,
+        },
+      }),
+    };
+  }
+
+  function handlerFor(data: { usage: Record<string, unknown>; billing: Record<string, unknown> }): Handler {
+    return (call) => {
+      const pathname = new URL(call.url, "http://localhost").pathname;
+      if (pathname.endsWith("/api/settings/review-usage")) return json(data.usage);
+      if (pathname.endsWith("/api/billing")) return json(data.billing);
+      if (pathname.endsWith("/api/billing/catalog")) {
+        return json({
+          checkoutOpen: true,
+          plans: catalogPayload().plans,
+          packs: [
+            {
+              id: "pack_page_synth",
+              name: "Page Runtime Pack",
+              priceCents: 1500,
+              creditMicros: 60_000_000,
+              maxQuantity: 5,
+              sortOrder: 10,
+              packVersionId: "pack_page_synth:v1",
+            },
+          ],
+        });
+      }
+      return undefined;
+    };
+  }
+
+  test("eligible Free and active Pro admins see AllowanceCard CTA and inline Low/Exhausted CTA (EN and ZH)", async () => {
+    const threshold = 24; // runtime threshold from billing payload, never a fixed constant
+    for (const locale of ["en", "zh_CN"] as const) {
+      const labelRe = ctaMatcher(locale);
+      const cases = [
+        { planId: "free", balanceMicros: 90_000_000, usedMicros: 10_000_000, tier: "healthy" },
+        { planId: "free", balanceMicros: 8_000_000, usedMicros: 92_000_000, tier: "low" },
+        { planId: "pro", balanceMicros: 6_000_000, usedMicros: 94_000_000, tier: "low" },
+        { planId: "pro", balanceMicros: 0, usedMicros: 100_000_000, tier: "exhausted" },
+      ];
+      for (const item of cases) {
+        const view = await mount({
+          locale,
+          planId: item.planId,
+          canManage: true,
+          url: `${PATH}?tab=plan-usage`,
+          respond: handlerFor(planBilling({ ...item, lowBalanceWarningPercent: threshold })),
+        });
+        try {
+          const allowanceCard = view.node.querySelector('[data-slot="plan-usage-allowance"]');
+          expect(allowanceCard).not.toBeNull();
+          const cardCtas = [...allowanceCard!.querySelectorAll("button")].filter((button) =>
+            labelRe.test(button.textContent ?? ""),
+          );
+          expect(cardCtas.length, `${item.planId} ${item.tier} AllowanceCard Top-Up CTA (${locale})`).toBeGreaterThanOrEqual(1);
+          expect(allowanceCard!.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
+
+          if (item.tier !== "healthy") {
+            const outsideCtas = [...view.node.querySelectorAll("button")].filter(
+              (button) =>
+                labelRe.test(button.textContent ?? "") && !allowanceCard!.contains(button),
+            );
+            expect(outsideCtas.length, `${item.tier} inline notice Top-Up CTA (${locale})`).toBeGreaterThanOrEqual(1);
+          }
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("clicking AllowanceCard Top-Up CTA opens TopUpCreditsModal with runtime packs", async () => {
+    const { WorkspaceBillingProvider } = await import("../../src/spa/workspace-billing");
+    const { TopUpCreditsModal } = await import("../../src/spa/components/TopUpCreditsModal");
+    const boot = {
+      locale: "en" as const,
+      login: "synthetic-owner",
+      name: "Synthetic Owner",
+      workspaceRef: "ws_acme",
+      deploymentMode: "saas" as const,
+      supportGrants: [],
+      memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", planId: "pro", plan: "Pro" }],
+    };
+    const view = await mount({
+      locale: "en",
+      planId: "pro",
+      canManage: true,
+      url: `${PATH}?tab=plan-usage`,
+      respond: handlerFor(planBilling({ planId: "pro", balanceMicros: 8_000_000, usedMicros: 92_000_000 })),
+      wrap: (element) =>
+        createElement(
+          WorkspaceBillingProvider,
+          { boot, workspaceRef: "ws_acme" },
+          createElement("div", null, element, createElement(TopUpCreditsModal)),
+        ),
+    });
+    try {
+      const card = view.node.querySelector('[data-slot="plan-usage-allowance"]');
+      const cta = [...card!.querySelectorAll("button")].find((button) =>
+        /top\s*up/i.test(button.textContent ?? ""),
+      );
+      expect(cta).toBeTruthy();
+      await click(view.win, cta);
+      await flush();
+      const dialog = view.win.document.querySelector('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog!.textContent).toContain("Page Runtime Pack");
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("member sees read-only guidance and zero purchase CTA buttons", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const labelRe = ctaMatcher(locale);
+      const view = await mount({
+        locale,
+        planId: "free",
+        canManage: false,
+        url: `${PATH}?tab=plan-usage`,
+        respond: handlerFor(planBilling({ planId: "free", balanceMicros: 0, usedMicros: 50_000_000 })),
+      });
+      try {
+        const buttons = [...view.node.querySelectorAll("button")].filter((button) =>
+          labelRe.test(button.textContent ?? ""),
+        );
+        expect(buttons).toHaveLength(0);
+        expect(view.text()).toContain(t(locale, "workspace.billingReadOnlyHint"));
+      } finally {
+        await view.close();
+      }
+    }
+  });
+
+  test("self-hosted and unlimited render zero Top-Up CTAs and issue zero billing reads", async () => {
+    for (const excluded of [
+      { deploymentMode: "self-hosted" as const, planId: null },
+      { deploymentMode: "saas" as const, planId: "unlimited" },
+    ]) {
+      const view = await mount({
+        locale: "en",
+        deploymentMode: excluded.deploymentMode,
+        planId: excluded.planId,
+        canManage: true,
+        url: `${PATH}?tab=plan-usage`,
+      });
+      try {
+        expect([...view.node.querySelectorAll("button")].filter((b) => /top\s*up/i.test(b.textContent ?? ""))).toHaveLength(0);
+        const billingGets = view.calls.filter(
+          (c) => c.method === "GET" && new URL(c.url, "http://localhost").pathname.endsWith("/api/billing"),
+        );
+        expect(billingGets).toHaveLength(0);
+      } finally {
+        await view.close();
+      }
+    }
+  });
+});
+
+describe("Plan & Usage ?billing=topup_complete bounded auto-poll and Return-to-PR", () => {
+  const VALID_FROM = "/dashboard/ws_acme/repos/1?tab=pull-requests&pr=octocat%2Fhello-world%2F7";
+
+  function pollResponder(balances: number[], planId = "pro"): (call: Call) => Response | undefined {
+    let reads = 0;
+    return (call) => {
+      const pathname = new URL(call.url, "http://localhost").pathname;
+      if (pathname.endsWith("/api/billing")) {
+        const balance = balances[Math.min(reads, balances.length - 1)]!;
+        reads += 1;
+        return json(
+          billingPayload({
+            plan: { id: planId, name: "Pro" },
+            billingConfigured: true,
+            lowBalanceWarningPercent: 22,
+            credits: { balanceMicros: balance, reservedMicros: 0, includedRemainingMicros: balance },
+          }),
+        );
+      }
+      if (pathname.endsWith("/api/settings/review-usage")) return json(usagePayload());
+      if (pathname.endsWith("/api/billing/catalog")) {
+        return json({ checkoutOpen: true, plans: catalogPayload().plans, packs: [] });
+      }
+      return undefined;
+    };
+  }
+
+  const countBillingGets = (calls: Call[]) =>
+    calls.filter(
+      (call) => call.method === "GET" && new URL(call.url, "http://localhost").pathname.endsWith("/api/billing"),
+    ).length;
+
+  async function advance(seconds: number): Promise<void> {
+    for (let i = 0; i < seconds; i += 1) {
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+      });
+    }
+  }
+
+  test("preserves valid from across foreign query stripping and renders Return to PR CTA in EN and ZH", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const url = `${PATH}?tab=plan-usage&billing=topup_complete&from=${encodeURIComponent(VALID_FROM)}&rogue=1`;
+      const view = await mount({ locale, url, respond: pollResponder([40_000_000]) });
+      try {
+        const params = new URL(view.win.location.href).searchParams;
+        expect(params.get("from")).toBe(VALID_FROM);
+        expect(params.get("rogue")).toBeNull();
+
+        const expectedLabel = locale === "en" ? "Return to PR #7" : "返回 PR #7";
+        const returnCta = [...view.node.querySelectorAll("button, a")].find((el) =>
+          el.textContent?.includes(expectedLabel),
+        );
+        expect(returnCta, `Return-to-PR CTA '${expectedLabel}'`).toBeTruthy();
+
+        const pushedBefore = view.history.pushed;
+        await click(view.win, returnCta);
+        await flush();
+        expect(view.history.pushed).toBeGreaterThan(pushedBefore);
+        expect(view.win.location.pathname).toBe("/dashboard/ws_acme/repos/1");
+        expect(new URLSearchParams(view.win.location.search).get("pr")).toBe("octocat/hello-world/7");
+      } finally {
+        await view.close();
+      }
+    }
+  });
+
+  test("invalid or foreign from values are ignored and never render Return-to-PR links", async () => {
+    const invalidFroms = [
+      "https://evil.example/steal",
+      "//evil.example/steal",
+      "/dashboard/ws_other/settings",
+      "/dashboard/ws_acme/../ws_other/settings",
+      "/dashboard/ws_acme/%2e%2e/ws_other",
+    ];
+    for (const bad of invalidFroms) {
+      const url = `${PATH}?tab=plan-usage&billing=topup_complete&from=${encodeURIComponent(bad)}`;
+      const view = await mount({ locale: "en", url, respond: pollResponder([40_000_000]) });
+      try {
+        const foreignCtas = [...view.node.querySelectorAll("button, a")].filter((el) =>
+          /return\s+to\s+pr|返回\s*pr/i.test(el.textContent ?? ""),
+        );
+        expect(foreignCtas, `no Return-to-PR CTA for from=${bad}`).toHaveLength(0);
+        expect(view.node.querySelector('a[href*="evil.example"]')).toBeNull();
+      } finally {
+        await view.close();
+      }
+    }
+  });
+
+  test("polls on arrival baseline and stops immediately on balance increase with +X Credits confirmation", async () => {
+    jest.useFakeTimers();
+    try {
+      const view = await mount({
+        locale: "en",
+        url: `${PATH}?tab=plan-usage&billing=topup_complete&from=${encodeURIComponent(VALID_FROM)}`,
+        respond: pollResponder([40_000_000, 40_000_000, 40_000_000, 68_000_000]),
+      });
+      try {
+        await advance(15);
+        await flush();
+        expect(countBillingGets(view.calls)).toBeGreaterThan(1);
+        expect(view.text()).toMatch(/\+\s*28/);
+
+        const settledCount = countBillingGets(view.calls);
+        await advance(10);
+        expect(countBillingGets(view.calls)).toBe(settledCount);
+      } finally {
+        await view.close();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("stops polling at <=30s timeout and shows a working manual refresh control", async () => {
+    jest.useFakeTimers();
+    try {
+      const view = await mount({
+        locale: "en",
+        url: `${PATH}?tab=plan-usage&billing=topup_complete`,
+        respond: pollResponder([40_000_000]),
+      });
+      try {
+        await advance(31);
+        await flush();
+        const timeoutCount = countBillingGets(view.calls);
+        expect(timeoutCount).toBeGreaterThan(1);
+        expect(timeoutCount).toBeLessThanOrEqual(20); // bounded (2s-3s interval over <=30s)
+
+        await advance(10);
+        expect(countBillingGets(view.calls)).toBe(timeoutCount); // no runaway polling past 30s
+
+        const refreshButton = [...view.node.querySelectorAll("button")].find((button) =>
+          /refresh|retry|刷新|重试/i.test(button.textContent ?? ""),
+        );
+        expect(refreshButton, "manual refresh button after timeout").toBeTruthy();
+        await click(view.win, refreshButton);
+        await flush();
+        expect(countBillingGets(view.calls)).toBeGreaterThan(timeoutCount);
+      } finally {
+        await view.close();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("unmount cancels the polling timer", async () => {
+    jest.useFakeTimers();
+    try {
+      const timersAtBaseline = jest.getTimerCount();
+      const view = await mount({
+        locale: "en",
+        url: `${PATH}?tab=plan-usage&billing=topup_complete`,
+        respond: pollResponder([40_000_000]),
+      });
+      await advance(2);
+      expect(jest.getTimerCount()).toBeGreaterThan(timersAtBaseline);
+      await view.close();
+      expect(jest.getTimerCount()).toBe(timersAtBaseline);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("switching workspace stops polling and drops prior Return-to-PR closure state", async () => {
+    jest.useFakeTimers();
+    try {
+      const view = await mount({
+        locale: "en",
+        url: `${PATH}?tab=plan-usage&billing=topup_complete&from=${encodeURIComponent(VALID_FROM)}`,
+        respond: pollResponder([40_000_000]),
+      });
+      try {
+        await advance(3);
+        expect(view.text()).toContain("Return to PR #7");
+
+        await act(async () => {
+          view.win.history.pushState(null, "", "/dashboard/ws_beta/settings?tab=plan-usage");
+          view.win.dispatchEvent(new view.win.PopStateEvent("popstate"));
+        });
+        await flush();
+        await advance(10);
+
+        expect(view.text()).not.toContain("Return to PR #7");
+        expect(view.text()).not.toContain("返回 PR #7");
+      } finally {
+        await view.close();
+      }
+    } finally {
+      jest.useRealTimers();
     }
   });
 });
