@@ -7,11 +7,14 @@ import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCa
 import { LongListPagination } from "../components/LongListPagination";
 import { apiBase } from "../workspace-base";
 import {
+  useOptionalWorkspaceBilling,
+  useWorkspaceBillingResources,
+} from "../workspace-billing";
+import {
   formatCreditMicros,
   formatSignedCreditMicros,
   parseBillingLedgerPage,
   parseBillingLotsPage,
-  parseBillingRead,
   type BillingLedgerPageRow,
   type BillingLotPageRow,
   type BillingLotPageStatus,
@@ -77,30 +80,17 @@ export function WorkspaceBillingTab(props: BillingTabProps) {
 }
 
 function WorkspaceBillingContent({ locale }: { locale: Locale }) {
-  const [pendingFreeGrant, setPendingFreeGrant] = useState<BillingRead["pendingFreeGrant"]>(null);
-  const [bannerError, setBannerError] = useState<string | null>(null);
-  const pendingGeneration = useRef(0);
-
-  async function loadPendingGrant(): Promise<void> {
-    const mine = ++pendingGeneration.current;
-    setBannerError(null);
-    try {
-      const data = await fetchJson(`${apiBase()}/api/billing`);
-      const parsed = parseBillingRead(data);
-      if (parsed === null) throw new Error("invalid billing read");
-      if (mine !== pendingGeneration.current) return;
-      setPendingFreeGrant(parsed.pendingFreeGrant);
-    } catch {
-      if (mine === pendingGeneration.current) setBannerError(t(locale, "common.loadFailed"));
-    }
-  }
-
-  useEffect(() => {
-    void loadPendingGrant();
-    return () => {
-      pendingGeneration.current += 1;
-    };
-  }, []);
+  const shared = useOptionalWorkspaceBilling();
+  const basePath = apiBase();
+  const local = useWorkspaceBillingResources({
+    scopeKey: `tab|${basePath}`,
+    basePath,
+    usageEnabled: false,
+    billingEnabled: shared === null,
+  });
+  const billingResources = shared ?? local;
+  const pendingFreeGrant = billingResources.billing?.pendingFreeGrant ?? null;
+  const bannerError = billingResources.billingFailed ? t(locale, "common.loadFailed") : null;
 
   return (
     <div data-slot="workspace-billing-tab" className="flex flex-col gap-(--spacing-4)">
@@ -111,7 +101,12 @@ function WorkspaceBillingContent({ locale }: { locale: Locale }) {
           className="flex flex-wrap items-center gap-(--spacing-3) rounded-sm border border-(--tone-danger-border) bg-(--tone-danger-bg) px-4 py-3 text-sm text-(--text-primary)"
         >
           <span className="min-w-0 flex-1">{bannerError}</span>
-          <Button type="button" size="sm" variant="outline" onClick={() => void loadPendingGrant()}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void billingResources.refreshBilling()}
+          >
             {t(locale, "common.retry")}
           </Button>
         </div>

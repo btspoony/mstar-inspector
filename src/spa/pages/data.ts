@@ -3478,6 +3478,101 @@ export function parseBillingCatalog(data: unknown): BillingCatalogPlan[] | null 
   }
   return plans;
 }
+
+export type BillingCatalogPack = {
+  id: string;
+  name: string;
+  priceCents: number;
+  creditMicros: number;
+  maxQuantity: number;
+  sortOrder: number;
+  packVersionId: string;
+};
+
+export type BillingCatalogSnapshot = {
+  plans: BillingCatalogPlan[];
+  packs: BillingCatalogPack[];
+  checkoutOpen: boolean;
+};
+
+export function parseBillingCatalogPacks(data: unknown): BillingCatalogPack[] | null {
+  if (!isRecord(data) || hasRpKey(data)) return null;
+  if (data.packs === undefined) return [];
+  if (!Array.isArray(data.packs)) return null;
+  const packs: BillingCatalogPack[] = [];
+  for (const entry of data.packs) {
+    if (!isRecord(entry) || hasRpKey(entry)) return null;
+    const { id, name, priceCents, creditMicros, maxQuantity, sortOrder, packVersionId } = entry;
+    if (typeof id !== "string" || id.trim() === "") return null;
+    if (typeof name !== "string" || name.trim() === "") return null;
+    if (typeof priceCents !== "number" || !Number.isSafeInteger(priceCents) || priceCents <= 0) return null;
+    if (typeof creditMicros !== "number" || !Number.isSafeInteger(creditMicros) || creditMicros <= 0) return null;
+    if (
+      typeof maxQuantity !== "number" ||
+      !Number.isSafeInteger(maxQuantity) ||
+      maxQuantity < 1 ||
+      maxQuantity > 100
+    ) {
+      return null;
+    }
+    if (typeof sortOrder !== "number" || !Number.isSafeInteger(sortOrder)) return null;
+    if (typeof packVersionId !== "string" || packVersionId.trim() === "") return null;
+    packs.push({ id, name, priceCents, creditMicros, maxQuantity, sortOrder, packVersionId });
+  }
+  return packs.sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
+export function parseBillingCatalogSnapshot(data: unknown): BillingCatalogSnapshot | null {
+  if (!isRecord(data) || hasRpKey(data)) return null;
+  const plans = parseBillingCatalog(data);
+  if (plans === null) return null;
+  const checkoutOpen = data.checkoutOpen === undefined ? true : data.checkoutOpen;
+  if (typeof checkoutOpen !== "boolean") return null;
+  const packs = parseBillingCatalogPacks(data);
+  if (packs === null) return null;
+  return { plans, packs, checkoutOpen };
+}
+
+/**
+ * Only a safe, same-workspace `/dashboard/<ref>/...` path may be returned to.
+ * Returned verbatim so callers never normalize away an already-safe string.
+ */
+export function parseBillingReturnFrom(
+  raw: unknown,
+  workspaceRef: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string" || !raw.startsWith("/dashboard/") || raw.startsWith("//")) return null;
+  if (typeof workspaceRef !== "string" || workspaceRef.trim() === "") return null;
+  if (raw.includes("\\") || /[\u0000-\u001f\u007f]/.test(raw)) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\\") || /[\u0000-\u001f\u007f]/.test(decoded)) return null;
+
+  const hashIndex = raw.indexOf("#");
+  const beforeHash = hashIndex === -1 ? raw : raw.slice(0, hashIndex);
+  const queryIndex = beforeHash.indexOf("?");
+  const rawPath = queryIndex === -1 ? beforeHash : beforeHash.slice(0, queryIndex);
+  const segments = decodeURIComponent(rawPath).split("/");
+  if (segments[0] !== "" || segments[1] !== "dashboard") return null;
+  if (segments.length < 4 || segments[2] !== workspaceRef || segments[3] === "") return null;
+  for (const segment of segments.slice(2)) {
+    if (segment === "" || segment === "." || segment === "..") return null;
+  }
+  if (workspaceRef.includes("/") || workspaceRef.includes("\\")) return null;
+
+  if (queryIndex !== -1) {
+    const query = beforeHash.slice(queryIndex + 1);
+    for (const [, value] of new URLSearchParams(query)) {
+      const trimmed = value.trim();
+      if (trimmed.startsWith("/") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return null;
+    }
+  }
+  return raw;
+}
 export type BillingLedgerPageRow = {
   id: string;
   lotId: string | null;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { MoreHorizontal } from "lucide-react";
 import {
   Button,
@@ -10,18 +10,19 @@ import {
   type StatusTone,
 } from "@design-system";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
-import { fetchJson, postJson } from "../api";
+import { postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
 import { ErrorState } from "../components/state/ErrorState";
 import { apiBase } from "../workspace-base";
 import {
+  useOptionalWorkspaceBilling,
+  useWorkspaceBillingResources,
+} from "../workspace-billing";
+import {
   formatCreditMicros,
-  parseBillingCatalog,
   parseBillingHandoff,
-  parseBillingRead,
-  parseReviewUsage,
-  type BillingCatalogPlan,
+  type BillingCatalogSnapshot,
   type BillingHandoffResponse,
   type BillingRead,
   type ReviewUsage,
@@ -117,16 +118,31 @@ export function WorkspacePlanUsage({
   planId,
   canManage,
   workspaceName,
+  workspaceRef,
 }: {
   locale: Locale;
   deploymentMode?: SpaBoot["deploymentMode"];
   planId?: string | null;
   canManage: boolean;
   workspaceName?: string;
+  workspaceRef?: string | null;
 }) {
-  const [usage, setUsage] = useState<ReviewUsage | null>(null);
-  const [usageFailed, setUsageFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
+  const shared = useOptionalWorkspaceBilling();
+  const basePath = apiBase();
+  const commercial =
+    deploymentMode !== "self-hosted" && planId != null && planId !== "unlimited";
+  const local = useWorkspaceBillingResources({
+    scopeKey: `page|${basePath}|${workspaceRef ?? ""}|${planId ?? ""}|${deploymentMode ?? ""}|${canManage ? 1 : 0}`,
+    basePath,
+    usageEnabled: shared === null || !shared.usageEnabled,
+    billingEnabled: shared === null && commercial,
+    waitForUsage: true,
+  });
+  const useSharedUsage = shared !== null && shared.usageEnabled;
+  const usage = useSharedUsage ? shared.usage : local.usage;
+  const usageFailed = useSharedUsage ? shared.usageFailed : local.usageFailed;
+  const refreshUsage = useSharedUsage ? shared.refreshUsage : local.refreshUsage;
+  const sharedReads = shared ?? local;
   const [initialNotice] = useState<OpNotice | null>(() =>
     deriveBillingReturnNotice(
       locale,
@@ -135,7 +151,7 @@ export function WorkspacePlanUsage({
     ),
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (deploymentMode === "self-hosted") {
       stripBillingReturnQuery();
       return;
@@ -144,33 +160,12 @@ export function WorkspacePlanUsage({
     if (initialNotice === null) stripBillingReturnQuery();
   }, [initialNotice, deploymentMode]);
 
-  useEffect(() => {
-    let live = true;
-    setUsageFailed(false);
-    fetchJson(`${apiBase()}/api/settings/review-usage`).then(
-      (data) => {
-        if (!live) return;
-        const parsed = parseReviewUsage(data);
-        if (parsed === null) setUsageFailed(true);
-        else setUsage(parsed);
-      },
-      () => {
-        if (live) setUsageFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [attempt]);
-
   if (usageFailed) {
     return (
       <ErrorState
         locale={locale}
         onRetry={() => {
-          setUsage(null);
-          setUsageFailed(false);
-          setAttempt((previous) => previous + 1);
+          void refreshUsage();
         }}
       />
     );
@@ -198,6 +193,10 @@ export function WorkspacePlanUsage({
       locale={locale}
       planId={planId}
       usage={usage}
+      billing={sharedReads.billing}
+      billingFailed={sharedReads.billingFailed}
+      catalogSnapshot={sharedReads.catalog}
+      refreshBilling={sharedReads.refreshBilling}
       canManage={canManage}
       initialNotice={initialNotice}
       workspaceName={workspaceName}
@@ -232,6 +231,10 @@ function SaasPlanUsage({
   locale,
   planId,
   usage,
+  billing,
+  billingFailed,
+  catalogSnapshot,
+  refreshBilling,
   canManage,
   initialNotice,
   workspaceName,
@@ -239,65 +242,21 @@ function SaasPlanUsage({
   locale: Locale;
   planId: string;
   usage: ReviewUsage;
+  billing: BillingRead | null;
+  billingFailed: boolean;
+  catalogSnapshot: BillingCatalogSnapshot | null;
+  refreshBilling: () => Promise<void>;
   canManage: boolean;
   initialNotice: OpNotice | null;
   workspaceName?: string;
 }) {
-  const [billing, setBilling] = useState<BillingRead | null>(null);
-  const [readFailed, setReadFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState<BillingAction | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
-  const [catalog, setCatalog] = useState<BillingCatalogPlan[]>([]);
-  const [checkoutOpen, setCheckoutOpen] = useState(true);
-  const billingConfigured = billing?.billingConfigured;
   const intentKeys = useRef(new Map<string, string>());
 
   useEffect(() => {
     if (initialNotice !== null) stripBillingReturnQuery();
   }, [initialNotice]);
-
-  useEffect(() => {
-    if (billingConfigured === undefined) return;
-    if (!billingConfigured) {
-      setCatalog([]);
-      setCheckoutOpen(false);
-      return;
-    }
-    let live = true;
-    fetchJson(`${apiBase()}/api/billing/catalog`).then(
-      (data) => {
-        if (!live) return;
-        setCatalog(parseBillingCatalog(data) ?? []);
-        setCheckoutOpen((data as { checkoutOpen?: unknown } | null)?.checkoutOpen !== false);
-      },
-      () => {
-        if (live) setCatalog([]);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [billingConfigured]);
-
-  useEffect(() => {
-    let live = true;
-    setReadFailed(false);
-    fetchJson(`${apiBase()}/api/billing`).then(
-      (data) => {
-        if (!live) return;
-        const parsed = parseBillingRead(data);
-        if (parsed === null) setReadFailed(true);
-        else setBilling(parsed);
-      },
-      () => {
-        if (live) setReadFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [attempt]);
 
   async function send(action: BillingAction, planId?: string): Promise<void> {
     if (busy !== null) return;
@@ -342,16 +301,14 @@ function SaasPlanUsage({
     }
   }
 
-  if (readFailed) {
+  if (billingFailed) {
     return (
       <div className="flex flex-col gap-(--spacing-4)">
         <NoticeRegion notice={notice} />
         <ErrorState
           locale={locale}
           onRetry={() => {
-            setBilling(null);
-            setReadFailed(false);
-            setAttempt((previous) => previous + 1);
+            void refreshBilling();
           }}
         />
       </div>
@@ -376,7 +333,14 @@ function SaasPlanUsage({
 
   const allowance = deriveAllowanceSummary(usage, billing);
   const metered = view.kind === "metered";
-  const actions = deriveBillingActions({ view, subscription, catalog, canManage, checkoutOpen });
+  const actions = deriveBillingActions({
+    view,
+    subscription,
+    catalog: catalogSnapshot?.plans ?? [],
+    canManage,
+    checkoutOpen:
+      billing.billingConfigured === false ? false : (catalogSnapshot?.checkoutOpen ?? true),
+  });
   const checkout = actions.checkout;
   const labels = billingActionLabels(locale, workspaceName, checkout);
   const heroSubtitle =

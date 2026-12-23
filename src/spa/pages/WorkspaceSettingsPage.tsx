@@ -117,6 +117,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
               planId={membership?.planId ?? null}
               canManage={canManage}
               workspaceName={membership?.name}
+              workspaceRef={ref}
             />
           ) : null}
         </TabsContent>
