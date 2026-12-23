@@ -328,3 +328,43 @@ export function nextUtcMonthStart(month: string): string {
   if (monthNumber === 12) return `${year + 1}-01-01`;
   return `${year}-${String(monthNumber + 1).padStart(2, "0")}-01`;
 }
+
+export const TOP_UP_POLL_INTERVAL_MS = 3_000;
+export const TOP_UP_POLL_TIMEOUT_MS = 30_000;
+
+/** Best-effort per-workspace pre-checkout balance snapshot for return polling. */
+export function writeTopUpBaselineSnapshot(
+  workspaceRef: string | null | undefined,
+  balanceMicros: number,
+): void {
+  if (!workspaceRef || !Number.isSafeInteger(balanceMicros) || balanceMicros < 0) return;
+  try {
+    window.sessionStorage?.setItem(`topup-baseline:${workspaceRef}`, String(balanceMicros));
+  } catch {
+    // Unavailable storage falls back to the first billing balance observed on return.
+  }
+}
+
+export function readTopUpBaselineSnapshot(workspaceRef: string | null | undefined): number | null {
+  if (!workspaceRef) return null;
+  try {
+    const raw = window.sessionStorage?.getItem(`topup-baseline:${workspaceRef}`);
+    if (raw == null) return null;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Extracts the trailing PR number from a validated `from` path's `pr` query param. */
+export function topUpReturnPrNumber(from: string): string | null {
+  const queryIndex = from.indexOf("?");
+  if (queryIndex === -1) return null;
+  const hashIndex = from.indexOf("#", queryIndex);
+  const query = from.slice(queryIndex + 1, hashIndex === -1 ? undefined : hashIndex);
+  const pr = new URLSearchParams(query).get("pr");
+  if (pr === null) return null;
+  const tail = pr.split("/").filter((part) => part !== "").at(-1) ?? "";
+  return /^\d+$/.test(tail) ? tail : null;
+}

@@ -14,6 +14,7 @@ import { postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
 import { ErrorState } from "../components/state/ErrorState";
+import { workspaceRefOf } from "../routes";
 import { apiBase } from "../workspace-base";
 import {
   useOptionalWorkspaceBilling,
@@ -21,7 +22,9 @@ import {
 } from "../workspace-billing";
 import {
   formatCreditMicros,
+  formatSignedCreditMicros,
   parseBillingHandoff,
+  parseBillingReturnFrom,
   type BillingCatalogSnapshot,
   type BillingHandoffResponse,
   type BillingRead,
@@ -36,6 +39,10 @@ import {
   derivePlanUsageView,
   deriveUsageBreakdown,
   nextUtcMonthStart,
+  readTopUpBaselineSnapshot,
+  TOP_UP_POLL_INTERVAL_MS,
+  TOP_UP_POLL_TIMEOUT_MS,
+  topUpReturnPrNumber,
   type AllowanceSummary,
   type CommercialView,
 } from "./workspace-plan-usage-model";
@@ -56,11 +63,11 @@ function rewriteReturnQuery(keep: readonly string[]): void {
 }
 
 function stripBillingReturnQuery(): void {
-  rewriteReturnQuery(["tab"]);
+  rewriteReturnQuery(["tab", "from"]);
 }
 
 function stripForeignReturnQuery(): void {
-  rewriteReturnQuery(["billing", "code", "tab"]);
+  rewriteReturnQuery(["billing", "code", "tab", "from"]);
 }
 
 function submitBillingHandoff(handoff: BillingHandoffResponse): void {
@@ -150,6 +157,30 @@ export function WorkspacePlanUsage({
       workspaceName,
     ),
   );
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [returnCapture] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return {
+      pathname: window.location.pathname,
+      isTopUpComplete: params.get("billing") === "topup_complete",
+      rawFrom: params.get("from"),
+    };
+  });
+
+  useEffect(() => {
+    const onPop = () => setPathname(window.location.pathname);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const topUpReturnActive =
+    returnCapture.isTopUpComplete && returnCapture.pathname === pathname;
+  const currentWorkspaceRef =
+    workspaceRefOf(pathname) ??
+    (pathname === returnCapture.pathname ? (workspaceRef ?? shared?.workspaceRef ?? null) : null);
+  const topUpReturnFrom = topUpReturnActive
+    ? parseBillingReturnFrom(returnCapture.rawFrom, currentWorkspaceRef)
+    : null;
 
   useLayoutEffect(() => {
     if (deploymentMode === "self-hosted") {
@@ -201,7 +232,120 @@ export function WorkspacePlanUsage({
       initialNotice={initialNotice}
       workspaceName={workspaceName}
       onOpenTopUp={() => shared?.openModal()}
+      topUpReturnActive={topUpReturnActive}
+      topUpReturnFrom={topUpReturnFrom}
+      returnWorkspaceRef={currentWorkspaceRef}
     />
+  );
+}
+
+function TopUpReturnNotice({
+  locale,
+  workspaceRef,
+  from,
+  balanceMicros,
+  refreshBilling,
+}: {
+  locale: Locale;
+  workspaceRef: string | null;
+  from: string | null;
+  balanceMicros: number | null;
+  refreshBilling: () => Promise<void>;
+}) {
+  const [phase, setPhase] = useState<"polling" | "arrived" | "pending">("polling");
+  const [deltaMicros, setDeltaMicros] = useState<number | null>(null);
+  const [initialBaseline] = useState(() => readTopUpBaselineSnapshot(workspaceRef));
+  const baselineRef = useRef<number | null>(initialBaseline);
+
+  useEffect(() => {
+    if (phase === "arrived" || balanceMicros === null) return;
+    if (baselineRef.current === null) {
+      baselineRef.current = balanceMicros;
+      return;
+    }
+    if (balanceMicros > baselineRef.current) {
+      setDeltaMicros(balanceMicros - baselineRef.current);
+      setPhase("arrived");
+      void refreshBilling();
+    }
+  }, [balanceMicros, phase, refreshBilling]);
+
+  useEffect(() => {
+    if (phase !== "polling") return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let ticks = 0;
+    const maxTicks = Math.floor(TOP_UP_POLL_TIMEOUT_MS / TOP_UP_POLL_INTERVAL_MS);
+
+    const runTick = () => {
+      if (cancelled) return;
+      if (ticks >= maxTicks) {
+        setPhase("pending");
+        return;
+      }
+      ticks += 1;
+      void refreshBilling().finally(() => {
+        if (!cancelled) timer = window.setTimeout(runTick, TOP_UP_POLL_INTERVAL_MS);
+      });
+    };
+
+    timer = window.setTimeout(runTick, TOP_UP_POLL_INTERVAL_MS);
+    const deadline = window.setTimeout(() => {
+      if (!cancelled) setPhase("pending");
+    }, TOP_UP_POLL_TIMEOUT_MS);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+    };
+  }, [phase, refreshBilling]);
+
+  const prNumber = from === null ? null : topUpReturnPrNumber(from);
+  const action = (
+    <span className="flex flex-wrap items-center gap-(--spacing-2)">
+      {from !== null ? (
+        <Button
+          type="button"
+          size="sm"
+          onClick={() => {
+            window.history.pushState(null, "", from);
+            window.dispatchEvent(new window.PopStateEvent("popstate"));
+          }}
+        >
+          {prNumber !== null
+            ? t(locale, "workspace.topUpReturnToPr", { number: prNumber })
+            : t(locale, "workspace.topUpReturnBack")}
+        </Button>
+      ) : null}
+      {phase === "pending" ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => void refreshBilling()}
+        >
+          {t(locale, "workspace.topUpReturnRefresh")}
+        </Button>
+      ) : null}
+    </span>
+  );
+
+  const message =
+    phase === "arrived"
+      ? t(locale, "workspace.topUpReturnArrived", {
+          credits: formatSignedCreditMicros(deltaMicros ?? 0),
+        })
+      : phase === "pending"
+        ? t(locale, "workspace.topUpReturnPending")
+        : t(locale, "workspace.topUpReturnPolling", {
+            seconds: TOP_UP_POLL_TIMEOUT_MS / 1000,
+          });
+
+  return (
+    <div data-slot="topup-return-notice" data-state={phase}>
+      <PageNotice kind={phase === "arrived" ? "success" : "warn"} message={message} action={action} />
+    </div>
   );
 }
 
@@ -240,6 +384,9 @@ function SaasPlanUsage({
   initialNotice,
   workspaceName,
   onOpenTopUp,
+  topUpReturnActive,
+  topUpReturnFrom,
+  returnWorkspaceRef,
 }: {
   locale: Locale;
   planId: string;
@@ -252,6 +399,9 @@ function SaasPlanUsage({
   initialNotice: OpNotice | null;
   workspaceName?: string;
   onOpenTopUp: () => void;
+  topUpReturnActive: boolean;
+  topUpReturnFrom: string | null;
+  returnWorkspaceRef: string | null;
 }) {
   const [busy, setBusy] = useState<BillingAction | null>(null);
   const [notice, setNotice] = useState<OpNotice | null>(initialNotice);
@@ -414,6 +564,15 @@ function SaasPlanUsage({
           ) : undefined
         }
       />
+      {topUpReturnActive ? (
+        <TopUpReturnNotice
+          locale={locale}
+          workspaceRef={returnWorkspaceRef}
+          from={topUpReturnFrom}
+          balanceMicros={billing.credits.balanceMicros}
+          refreshBilling={refreshBilling}
+        />
+      ) : null}
       <NoticeRegion notice={notice} />
       {metered || allowance.exhausted || allowance.warning ? (
         <div className="flex flex-col gap-(--spacing-3)">

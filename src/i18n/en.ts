@@ -948,6 +948,12 @@ export const en = {
     topUpErrorGatewayUnconfigured:
       "Billing checkout is temporarily unavailable. Please try again later.",
     topUpCheckoutFailed: "Could not start checkout. Please try again.",
+    topUpReturnPolling: "Confirming Credit arrival. Checking your balance automatically for up to {seconds} seconds.",
+    topUpReturnArrived: "{credits} arrived. Your balance and allowance updated automatically.",
+    topUpReturnPending: "Payment confirmation is still pending. Your Credits appear once confirmed; refresh to check again.",
+    topUpReturnRefresh: "Refresh",
+    topUpReturnToPr: "Return to PR #{number}",
+    topUpReturnBack: "Back to workspace",
     planUsageComposition: "Included with your plan: {included} · Extra balance: {extra}",
     planUsageBreakdownHeading: "Review usage this month",
     planUsageSharedLabel: "Shared bot",

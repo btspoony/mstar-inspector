@@ -26,6 +26,7 @@ import {
   per100CreditsRateLabel,
   sortBillingPacks,
   topUpCheckoutErrorKey,
+  writeTopUpBaselineSnapshot,
 } from "../pages/workspace-plan-usage-model";
 import { useWorkspaceBilling } from "../workspace-billing";
 import { apiBase } from "../workspace-base";
@@ -207,6 +208,7 @@ export function TopUpCreditsModal() {
       }
       const previous = attemptRef.current;
       attemptRef.current = null;
+      if (billing !== null) writeTopUpBaselineSnapshot(workspaceRef, billing.credits.balanceMicros);
       try {
         submitHiddenHandoff(result.handoff);
       } catch {
