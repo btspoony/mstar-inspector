@@ -250,7 +250,7 @@ function TopUpReturnNotice({
   workspaceRef: string | null;
   from: string | null;
   balanceMicros: number | null;
-  refreshBilling: () => Promise<void>;
+  refreshBilling: () => Promise<BillingRead | null>;
 }) {
   const [phase, setPhase] = useState<"polling" | "arrived" | "pending">("polling");
   const [deltaMicros, setDeltaMicros] = useState<number | null>(null);
@@ -394,7 +394,7 @@ function SaasPlanUsage({
   billing: BillingRead | null;
   billingFailed: boolean;
   catalogSnapshot: BillingCatalogSnapshot | null;
-  refreshBilling: () => Promise<void>;
+  refreshBilling: () => Promise<BillingRead | null>;
   canManage: boolean;
   initialNotice: OpNotice | null;
   workspaceName?: string;

@@ -29,7 +29,7 @@ export type WorkspaceBillingResourcesValue = {
   billingFailed: boolean;
   usageFailed: boolean;
   catalogFailed: boolean;
-  refreshBilling: () => Promise<void>;
+  refreshBilling: () => Promise<BillingRead | null>;
   refreshUsage: () => Promise<void>;
 };
 
@@ -167,8 +167,8 @@ export function useWorkspaceBillingResources(options: {
     };
   }, [scopeKey, catalogUrl, billingEnabled, billingReady, billingConfigured]);
 
-  const refreshBilling = useCallback(async (): Promise<void> => {
-    if (!billingEnabled) return;
+  const refreshBilling = useCallback(async (): Promise<BillingRead | null> => {
+    if (!billingEnabled) return null;
     setStored((prev) =>
       prev.scopeKey === scopeKey ? { ...prev, billingFailed: false } : prev,
     );
@@ -180,10 +180,12 @@ export function useWorkspaceBillingResources(options: {
           ? { ...prev, billing, billingFailed: billing === null }
           : prev,
       );
+      return billing;
     } catch {
       setStored((prev) =>
         prev.scopeKey === scopeKey ? { ...prev, billingFailed: true } : prev,
       );
+      return null;
     }
   }, [billingEnabled, billingUrl, scopeKey]);
 

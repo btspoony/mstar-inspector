@@ -935,6 +935,7 @@ export const en = {
     topUpTotalUsd: "Total due (USD)",
     topUpContinueCheckout: "Continue to checkout ({price})",
     topUpUnavailable: "Top-up packs are currently unavailable. Please check back later.",
+    topUpBillingLoadFailed: "Billing details could not be loaded. Retry to check available packs.",
     topUpPastDueTitle: "Subscription payment past due",
     topUpPastDueBody:
       "Settle your overdue subscription payment before purchasing Top-Up Credits. Manage your subscription to complete the payment.",

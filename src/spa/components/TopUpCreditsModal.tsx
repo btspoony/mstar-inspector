@@ -125,6 +125,8 @@ export function TopUpCreditsModal() {
   const {
     locale,
     billing,
+    billingFailed,
+    refreshBilling,
     catalog,
     catalogFailed,
     canManage,
@@ -157,13 +159,16 @@ export function TopUpCreditsModal() {
   };
 
   const pastDue = billing?.subscription.paymentStatus === "past_due";
-  const blocked = canManage && pastDue;
+  const graceUntil = billing?.subscription.graceUntil ?? null;
+  const pastDueBlocked =
+    pastDue && (graceUntil === null || graceUntil <= new Date().toISOString());
+  const blocked = canManage && pastDueBlocked;
   const billingUnconfigured = billing?.billingConfigured === false;
   const unavailable =
     billingUnconfigured ||
     catalogFailed ||
     (catalog !== null && (!catalog.checkoutOpen || packs.length === 0));
-  const loading = !unavailable && (billing === null || catalog === null);
+  const loading = !unavailable && !billingFailed && (billing === null || catalog === null);
 
   async function manageSubscription(): Promise<void> {
     if (busy) return;
@@ -186,7 +191,7 @@ export function TopUpCreditsModal() {
   }
 
   async function startCheckout(): Promise<void> {
-    if (busy || !canManage || pastDue || unavailable || loading || selected === null) return;
+    if (busy || !canManage || pastDueBlocked || billingFailed || unavailable || loading || selected === null) return;
     const safeReturnPath = parseBillingReturnFrom(modalReturnPath, workspaceRef) ?? undefined;
     const fingerprint = `${selected.id}:${quantity}:${safeReturnPath ?? ""}`;
     if (attemptRef.current === null || attemptRef.current.fingerprint !== fingerprint) {
@@ -196,6 +201,7 @@ export function TopUpCreditsModal() {
     setBusy(true);
     setError(null);
     try {
+      const freshBilling = await refreshBilling();
       const result = await postForHandoff(`${apiBase()}/api/billing/top-up/checkout`, {
         packId: selected.id,
         quantity,
@@ -208,7 +214,9 @@ export function TopUpCreditsModal() {
       }
       const previous = attemptRef.current;
       attemptRef.current = null;
-      if (billing !== null) writeTopUpBaselineSnapshot(workspaceRef, billing.credits.balanceMicros);
+      if (freshBilling !== null) {
+        writeTopUpBaselineSnapshot(workspaceRef, freshBilling.credits.balanceMicros);
+      }
       try {
         submitHiddenHandoff(result.handoff);
       } catch {
@@ -236,8 +244,18 @@ export function TopUpCreditsModal() {
 
         {!canManage ? (
           <p className="m-0 text-sm text-(--text-muted)">{t(locale, "workspace.billingReadOnlyHint")}</p>
-        ) : pastDue ? (
+        ) : pastDueBlocked ? (
           <PageNotice kind="error" message={t(locale, "workspace.topUpPastDueBody")} />
+        ) : billingFailed ? (
+          <PageNotice
+            kind="warn"
+            message={t(locale, "workspace.topUpBillingLoadFailed")}
+            action={
+              <Button type="button" size="sm" variant="outline" onClick={() => void refreshBilling()}>
+                {t(locale, "common.retry")}
+              </Button>
+            }
+          />
         ) : loading ? (
           <p className="m-0 text-sm text-(--text-muted)">{t(locale, "common.loading")}</p>
         ) : unavailable || selected === null ? (
@@ -321,12 +339,12 @@ export function TopUpCreditsModal() {
           <Button type="button" variant="outline" disabled={busy} onClick={() => handleOpenChange(false)}>
             {t(locale, "common.cancel")}
           </Button>
-          {canManage && pastDue ? (
+          {canManage && pastDueBlocked ? (
             <Button type="button" disabled={busy} onClick={() => void manageSubscription()}>
               {t(locale, "workspace.billingManage")}
             </Button>
           ) : null}
-          {canManage && !pastDue && !loading && !unavailable && selected !== null ? (
+          {canManage && !pastDueBlocked && !billingFailed && !loading && !unavailable && selected !== null ? (
             <Button type="button" disabled={busy} onClick={() => void startCheckout()}>
               {t(locale, "workspace.topUpContinueCheckout", { price: totalPrice })}
             </Button>
