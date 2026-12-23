@@ -927,7 +927,7 @@ export const en = {
     topUpModalDescription: "Buy a one-time Credit pack for your workspace. Top-up Credits never expire.",
     topUpNeverExpires: "Never expires",
     topUpPer100Rate: "{rate} per 100 Credits",
-    topUpSavePercent: "Save {percent}%",
+    topUpSavingsPercent: "Save {percent}%",
     topUpQuantityLabel: "Quantity",
     topUpDecreaseQuantity: "Decrease quantity",
     topUpIncreaseQuantity: "Increase quantity",

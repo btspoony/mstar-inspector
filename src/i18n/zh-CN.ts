@@ -871,7 +871,7 @@ export const zhCN: WorkspaceDictionary = {
     topUpModalDescription: "为工作区购买一次性额度包，补充 Credits 永不过期。",
     topUpNeverExpires: "永不过期",
     topUpPer100Rate: "每 100 Credits {rate}",
-    topUpSavePercent: "省 {percent}%",
+    topUpSavingsPercent: "省 {percent}%",
     topUpQuantityLabel: "购买数量",
     topUpDecreaseQuantity: "减少数量",
     topUpIncreaseQuantity: "增加数量",

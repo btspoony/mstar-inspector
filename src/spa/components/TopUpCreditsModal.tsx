@@ -106,7 +106,7 @@ function PackPicker({
                 </span>
                 {savings !== null ? (
                   <StatusBadge tone="success" strength="soft">
-                    {t(locale, "workspace.topUpSavePercent", { percent: savings })}
+                    {t(locale, "workspace.topUpSavingsPercent", { percent: savings })}
                   </StatusBadge>
                 ) : null}
               </span>
