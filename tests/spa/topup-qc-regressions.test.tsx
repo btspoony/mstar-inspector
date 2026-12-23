@@ -333,4 +333,28 @@ describe("TopUpCreditsModal QC regressions", () => {
       await view.close();
     }
   });
+
+  test("repeat purchase clears a pre-existing baseline before refresh and leaves none when refresh fails", async () => {
+    const staleBaseline = 55_000_000;
+    const view = await mountScenario({
+      billingResponse: (readIndex) =>
+        readIndex === 1
+          ? json(billingPayload({ balanceMicros: 100_000_000 }))
+          : json({ error: "internal_error" }, 500),
+    });
+    try {
+      view.win.sessionStorage.setItem("topup-baseline:ws_acme", String(staleBaseline));
+      const dialog = await view.openModal();
+      expect(view.win.sessionStorage.getItem("topup-baseline:ws_acme")).toBe(String(staleBaseline));
+
+      await click(view.win, checkoutButtons(dialog)[0]);
+
+      expect(view.events).toContain("GET /api/billing#2");
+      expect(view.events).toContain("POST /api/billing/top-up/checkout");
+      expect(view.win.sessionStorage.getItem("topup-baseline:ws_acme")).toBeNull();
+      expect(view.submissions).toEqual([HANDOFF.handoffUrl]);
+    } finally {
+      await view.close();
+    }
+  });
 });

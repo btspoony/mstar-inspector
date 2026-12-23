@@ -21,6 +21,7 @@ import {
 } from "../pages/data";
 import { PageNotice } from "../pages/PageNotice";
 import {
+  clearTopUpBaselineSnapshot,
   entryBillingPack,
   packSavingsPercent,
   per100CreditsRateLabel,
@@ -201,6 +202,7 @@ export function TopUpCreditsModal() {
     setBusy(true);
     setError(null);
     try {
+      clearTopUpBaselineSnapshot(workspaceRef);
       const freshBilling = await refreshBilling();
       const result = await postForHandoff(`${apiBase()}/api/billing/top-up/checkout`, {
         packId: selected.id,

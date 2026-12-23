@@ -357,6 +357,15 @@ export function readTopUpBaselineSnapshot(workspaceRef: string | null | undefine
   }
 }
 
+export function clearTopUpBaselineSnapshot(workspaceRef: string | null | undefined): void {
+  if (!workspaceRef) return;
+  try {
+    window.sessionStorage?.removeItem(`topup-baseline:${workspaceRef}`);
+  } catch {
+    // Unavailable storage already falls back to the first billing balance observed on return.
+  }
+}
+
 /** Extracts the trailing PR number from a validated `from` path's `pr` query param. */
 export function topUpReturnPrNumber(from: string): string | null {
   const queryIndex = from.indexOf("?");
