@@ -69,10 +69,10 @@ export type DataUpgradeItem = {
 export type UpgradeVerifyContext = { runStartedAt: string | null };
 
 /** The state machine's states; the table's CHECK is the runtime authority. */
-export type DataUpgradeStatus = "pending" | "running" | "verifying" | "completed" | "failed";
+type DataUpgradeStatus = "pending" | "running" | "verifying" | "completed" | "failed";
 
 /** One upgrade's row, as the console states it. */
-export type DataUpgradeState = {
+type DataUpgradeState = {
   id: string;
   status: DataUpgradeStatus;
   cursor: UpgradeCursor | null;
@@ -185,7 +185,7 @@ async function readDataUpgradeState(db: DashboardD1, id: string): Promise<DataUp
 }
 
 /** One console row: the item's declaration, its state and its preflight counts. */
-export type DataUpgradeListing = {
+type DataUpgradeListing = {
   id: string;
   title: string;
   impact: string;
@@ -479,7 +479,7 @@ function upgradeAudit(
     .bind(crypto.randomUUID(), actor, `upgrade.${phase}`, itemId, phase, outcome, now);
 }
 
-export type UpgradeStepOutcome =
+type UpgradeStepOutcome =
   | { kind: "ok"; state: DataUpgradeState; batch: UpgradeBatch }
   | { kind: "refused"; reason: string; state: DataUpgradeState };
 
@@ -549,7 +549,7 @@ export async function stepDataUpgrade(
   return { kind: "ok", state: await readDataUpgradeState(db, item.id), batch };
 }
 
-export type UpgradeVerifyOutcome =
+type UpgradeVerifyOutcome =
   | { kind: "ok"; state: DataUpgradeState; checks: UpgradeCounts }
   | { kind: "refused"; reason: string; state: DataUpgradeState };
 
@@ -620,7 +620,7 @@ const RESET_SQL = `
          last_error = NULL
    WHERE id = ?1 AND claim_token = ?2 AND maintenance_owned = ?3`;
 
-export type UpgradeResetOutcome =
+type UpgradeResetOutcome =
   | { kind: "ok"; state: DataUpgradeState }
   | { kind: "refused"; reason: string; state: DataUpgradeState };
 

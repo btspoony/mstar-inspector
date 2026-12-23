@@ -3,7 +3,7 @@ import type { DashboardD1 } from "../dashboard/users";
 import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
 
 /** One `GET /_internal_admin/api/users` row as the statement returns it. */
-export type AdminUserRow = {
+type AdminUserRow = {
   login: string;
   createdAt: string;
   workspaceCount: number;

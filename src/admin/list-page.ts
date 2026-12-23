@@ -5,10 +5,10 @@
  */
 
 /** Rows per page when the request names no `limit`. */
-export const ADMIN_LIST_LIMIT_DEFAULT = 50;
+const ADMIN_LIST_LIMIT_DEFAULT = 50;
 
 /** The largest page a caller may request; a bigger `limit` is clamped here. */
-export const ADMIN_LIST_LIMIT_MAX = 200;
+const ADMIN_LIST_LIMIT_MAX = 200;
 
 /** The longest accepted `q`; longer queries are a 400, never truncated. */
 export const ADMIN_LIST_Q_MAX = 200;
@@ -16,12 +16,12 @@ export const ADMIN_LIST_Q_MAX = 200;
 /** One parsed list query, valid for every Admin large table. */
 export type AdminListQuery = { page: number; limit: number; q: string };
 
-export type AdminListParse =
+type AdminListParse =
   | { ok: true; query: AdminListQuery }
   | { ok: false; error: string };
 
 /** The `pagination` envelope every list response carries. */
-export type AdminPagination = {
+type AdminPagination = {
   page: number;
   limit: number;
   total: number;

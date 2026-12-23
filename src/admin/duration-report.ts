@@ -7,21 +7,21 @@ export const DURATION_REPORT_WINDOW_DAYS = 30;
 const DAY_MS = 86_400_000;
 
 /** One attempt's four durable boundaries, any of which may be missing. */
-export type DurationInterval = {
+type DurationInterval = {
   enqueuedMs: number | null;
   admittedMs: number;
   executionEndMs: number | null;
   settledMs: number | null;
 };
 
-export type DurationBuckets = {
+type DurationBuckets = {
   queueWaitMs: number;
   executionMs: number;
   publicationMs: number;
   totalMs: number;
 };
 
-export type DurationPercentiles = { p50Ms: number; p90Ms: number; maxMs: number };
+type DurationPercentiles = { p50Ms: number; p90Ms: number; maxMs: number };
 
 /**
  * Why an admitted attempt is not in the cohort. The reasons are fixed by the
@@ -43,7 +43,7 @@ export type DurationPercentiles = { p50Ms: number; p90Ms: number; maxMs: number 
  * - `pre-prepare` — a definite create rejection: the attempt never reached
  *   prepare, so it never had an attempt boundary to measure.
  */
-export type DurationExclusionReason =
+type DurationExclusionReason =
   | "check-open-at-settle"
   | "no-settlement-record"
   | "no-boundary"
@@ -51,16 +51,16 @@ export type DurationExclusionReason =
   | "pre-prepare";
 
 /** Every reason, so a caller renders all five counts and never one total. */
-export type DurationReportExclusions = Record<DurationExclusionReason, number>;
+type DurationReportExclusions = Record<DurationExclusionReason, number>;
 
-export type DurationReportCutoff = {
+type DurationReportCutoff = {
   capMs: number;
   over: number;
   share: number | null;
   crossed: { queueWait: number; execution: number; publication: number };
 };
 
-export type DurationReport = {
+type DurationReport = {
   window: { days: number; startMs: number; endMs: number };
   sampleSize: number;
   total: DurationPercentiles | null;

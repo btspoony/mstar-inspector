@@ -10,7 +10,7 @@ import {
  * the console can tell a stale id from a malformed request instead of letting
  * the foreign key fail as a 500.
  */
-export type CreateSupportGrantOutcome =
+type CreateSupportGrantOutcome =
   | { kind: "ok"; grant: SupportGrantRow }
   | { kind: "unknown_workspace" };
 
@@ -53,7 +53,7 @@ export async function createSupportGrant(
 }
 
 /** Outcome of {@link revokeSupportGrant}; `not_found` writes nothing. */
-export type RevokeSupportGrantOutcome =
+type RevokeSupportGrantOutcome =
   | { kind: "ok"; workspaceId: string }
   | { kind: "not_found" };
 

@@ -5,7 +5,7 @@ import { officialWorkspaceIdStatement } from "../dashboard/runtime-config-store"
 import { batchCount, pageOffset, type AdminListQuery } from "./list-page";
 
 /** One `GET /_internal_admin/api/workspaces` row (spec §3.3). */
-export type AdminWorkspaceRow = {
+type AdminWorkspaceRow = {
   id: string;
   name: string;
   slug: string;
@@ -98,7 +98,7 @@ export async function listWorkspaces(
  * write nothing: the route turns them into a 400 and a 404, and the caller can
  * tell "the catalogue has no such plan" from "the tenant is gone".
  */
-export type SetWorkspacePlanOutcome =
+type SetWorkspacePlanOutcome =
   | { kind: "ok"; planId: string }
   | { kind: "unknown_plan" }
   | { kind: "unknown_workspace" };
@@ -115,7 +115,7 @@ export const WORKSPACE_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,38}$/;
  * two conflicts are the store's own guards, and the route turns each into a
  * distinct 409 so the operator can tell them apart.
  */
-export type SetWorkspaceSlugOutcome =
+type SetWorkspaceSlugOutcome =
   | { kind: "ok"; slug: string }
   | { kind: "slug_taken" }
   | { kind: "slug_is_workspace_id" }

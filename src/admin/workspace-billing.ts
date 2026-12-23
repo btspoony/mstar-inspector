@@ -25,14 +25,14 @@ export type WorkspaceBillingQuery = {
   inboxQuery: string;
 };
 
-export type WorkspaceBillingPage = {
+type WorkspaceBillingPage = {
   page: number;
   limit: number;
   total: number;
   pageCount: number;
 };
 
-export type WorkspaceBillingTroubleshooting = {
+type WorkspaceBillingTroubleshooting = {
   workspace: { id: string; name: string; slug: string };
   plan: { id: string; name: string };
   subscription: {

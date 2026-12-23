@@ -23,10 +23,10 @@ import {
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 
 /** One plan of the catalogue, as the create form labels its ceiling field. */
-export type QuotaPlan = { id: string; name: string };
+type QuotaPlan = { id: string; name: string };
 
 /** One row of the operator's version table. */
-export type QuotaVersionRow = {
+type QuotaVersionRow = {
   id: string;
   version: number;
   effectiveFrom: string;
@@ -39,7 +39,7 @@ export type QuotaVersionRow = {
   monthlyRp: Record<string, number | null>;
 };
 
-export type QuotaVersionsPayload = {
+type QuotaVersionsPayload = {
   judgingVersion: number | null;
   nextVersion: number;
   plans: QuotaPlan[];
@@ -50,7 +50,7 @@ export type QuotaVersionsPayload = {
 const PLAN_LIST_SQL = `SELECT id AS id, name AS name FROM plans ORDER BY id ASC`;
 
 /** The plans catalogue, ordered by id (free, pro, unlimited). */
-export async function listPlans(db: DashboardD1): Promise<QuotaPlan[]> {
+async function listPlans(db: DashboardD1): Promise<QuotaPlan[]> {
   const res = await db.prepare(PLAN_LIST_SQL).all<QuotaPlan>();
   return res.results;
 }
@@ -100,13 +100,13 @@ export async function listQuotaVersions(db: DashboardD1, now: Date): Promise<Quo
 }
 
 /** The candidate numbers a preview and a publish share. */
-export type QuotaCandidate = {
+type QuotaCandidate = {
   effectiveFrom: string;
   byokRateBps: number;
   monthlyRp: Record<string, number | null>;
 };
 
-export type QuotaImpact = {
+type QuotaImpact = {
   count: number;
   total: number;
   startsOn: string;
@@ -171,13 +171,13 @@ export async function previewQuotaImpact(
 }
 
 /** The full create request: the candidate numbers plus its pricing fields. */
-export type CreateQuotaVersionInput = QuotaCandidate & {
+type CreateQuotaVersionInput = QuotaCandidate & {
   notes: string | null;
   base: Record<ReviewLevel, number>;
   rpPerCredit: number;
 };
 
-export type CreateQuotaVersionOutcome =
+type CreateQuotaVersionOutcome =
   | { kind: "ok"; version: number; materializedPlans: MaterializedCatalogPlan[] }
   | { kind: "effective_from_taken" }
   | { kind: "quota_terms_unrepresentable"; error: string };
@@ -204,7 +204,7 @@ const AUDIT_INSERT_SQL = `
  * `UNIQUE (effective_from)` is the authority, and the probe before the batch
  * only turns the loser's error into a named refusal.
  */
-export async function createQuotaVersion(
+async function createQuotaVersion(
   db: DashboardD1,
   input: CreateQuotaVersionInput,
   now: string,
@@ -313,7 +313,7 @@ function positiveIntWithin(value: unknown, max: number): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= max ? value : null;
 }
 
-export type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
+type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
 
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -327,7 +327,7 @@ function record(value: unknown): Record<string, unknown> | null {
  * a profile's plan set is closed and complete (`resolveMonthlyQuota` throws on
  * an absent row, so a missing plan would be a configuration defect).
  */
-export function parseQuotaCandidate(body: unknown, planIds: readonly string[]): Parsed<QuotaCandidate> {
+function parseQuotaCandidate(body: unknown, planIds: readonly string[]): Parsed<QuotaCandidate> {
   const fields = record(body);
   if (fields === null) return { ok: false, error: "body must be a JSON object" };
   if (typeof fields.effectiveFrom !== "string") {
@@ -419,7 +419,7 @@ export function parseQuotaNumbers(
  * computation is refused too: a stale count is worse than none, and the
  * operator decides on the number they were shown.
  */
-export function parseQuotaImpact(body: unknown): QuotaImpact | null {
+function parseQuotaImpact(body: unknown): QuotaImpact | null {
   const fields = record(body);
   if (fields === null) return null;
   const impact = record(fields.impact);
@@ -433,11 +433,11 @@ export function parseQuotaImpact(body: unknown): QuotaImpact | null {
   return { count, total, startsOn, byokRateBps };
 }
 
-export type QuotaCommandResult<T> =
+type QuotaCommandResult<T> =
   | { ok: true; value: T }
   | { ok: false; status: 400 | 409; error: string };
 
-export type QuotaPublishResult = {
+type QuotaPublishResult = {
   version: number;
   startsOn: string;
   materializedPlans: MaterializedCatalogPlan[];
