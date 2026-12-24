@@ -8,13 +8,22 @@ import { describe, expect, test } from "bun:test";
 import {
   authorizationRedirectHref,
   formatCredits,
+  parseAppInstallationSetup,
   parseApps,
+  parseBillingRead,
   parseBotSettings,
+  parseReviewUsage,
   parseSettings,
   parseTargetCreate,
   parseUsableBots,
 } from "../../src/spa/pages/data";
 import { CHAIN_MULTIPLIER_MAX, RP_PER_CREDIT_MAX } from "../../src/contracts/rp-limits";
+import type {
+  AppInstallationSetupPayload,
+  BillingRead,
+  ReviewUsage,
+  UsableBotsPayload,
+} from "../../src/spa/pages/data";
 
 const chainRow = {
   position: 0,
@@ -704,5 +713,178 @@ describe("repository authorization handoff", () => {
     ] as const) {
       expect(authorizationRedirectHref(workspaceBase, url), `${workspaceBase} ${url}`).toBeNull();
     }
+  });
+});
+
+describe("onboarding optional payload fields on existing faces", () => {
+  const reviewEstimates = {
+    byokRateBps: 800,
+    shared: {
+      quick: { costMicros: 50_000, reviews: 200 },
+      standard: { costMicros: 100_000, reviews: 100 },
+      deep: { costMicros: 400_000, reviews: 25 },
+    },
+    byok: {
+      quick: { costMicros: 10_000, reviews: 1000 },
+      standard: { costMicros: 40_000, reviews: 250 },
+      deep: { costMicros: 160_000, reviews: 62 },
+    },
+  };
+  const sharedEligibility = {
+    allowed: false,
+    reason: "disabled_by_platform",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: null,
+    remainingDays: null,
+  } as const;
+  const usableBot = {
+    id: "bot-1",
+    name: "Shared Reviewer",
+    description: null,
+    workspace_id: "ws-other",
+    workspace_name: "Platform",
+    owned: false,
+    can_manage: false,
+    scope: "shared" as const,
+    multiplier: 1,
+    month_used_rp: 10,
+    effective_ceiling: null,
+    archived: false,
+  };
+  const usableBotsBase: UsableBotsPayload = {
+    workspace_id: "ws-1",
+    plan_monthly_rp: 2000,
+    shared_bot_allowed: false,
+    bots: [usableBot],
+  };
+  const setupBot = {
+    id: "bot-1",
+    name: "Shared Reviewer",
+    description: null,
+    owned: false,
+    can_manage: false,
+    readiness: { ready: true as const, reason: null },
+  };
+  const setupBase: AppInstallationSetupPayload = {
+    app: {
+      id: "app-1",
+      github_app_id: 1234,
+      name: "Demo App",
+      slug: "demo",
+      avatar_url: null,
+      description: null,
+      owner_workspace_name: null,
+      owned: false,
+      is_platform: true,
+      installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+    },
+    can_manage: true,
+    connect_available: true,
+    legacy_bind_available: false,
+    shared_bot_allowed: false,
+    selected_bot_ids: [],
+    bots: [setupBot],
+    retained_bots: [],
+  };
+  const usageBase: ReviewUsage = {
+    month: "2026-12",
+    sharedReviews: 3,
+    ownReviews: 1,
+    sharedBot: "not-in-plan",
+    plan: { id: "free", name: "Free" },
+    usageBreakdown: { sharedCreditsMicros: 100_000, ownCreditsMicros: 20_000 },
+    quota: null,
+  };
+  const billingBase = {
+    plan: { id: "free", name: "Free" },
+    subscription: {
+      status: "active" as const,
+      paymentStatus: "current" as const,
+      currentPeriodStart: null,
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+      graceUntil: null,
+    },
+    credits: { balanceMicros: 1_000_000, reservedMicros: 0, includedRemainingMicros: 1_000_000 },
+    lots: [],
+    ledger: [],
+  };
+
+  test("absence of new fields preserves existing parse outputs without adding keys", () => {
+    const bots = parseUsableBots(usableBotsBase);
+    expect(bots).toEqual(usableBotsBase);
+    expect(bots && "review_estimates" in bots).toBe(false);
+    expect(bots && "shared_bot_eligibility" in bots).toBe(false);
+
+    const setup = parseAppInstallationSetup(setupBase);
+    expect(setup).toEqual(setupBase);
+
+    const usage = parseReviewUsage(usageBase);
+    expect(usage).toEqual(usageBase);
+    expect(usage && "review_estimates" in usage).toBe(false);
+
+    const billing = parseBillingRead(billingBase);
+    expect(billing).not.toBeNull();
+    expect(billing && "review_estimates" in billing).toBe(false);
+  });
+
+  test("parseUsableBots validates and preserves per-row eligible/standardCostMicros and top-level estimates/eligibility", () => {
+    const extended = {
+      ...usableBotsBase,
+      review_estimates: reviewEstimates,
+      shared_bot_eligibility: sharedEligibility,
+      bots: [{ ...usableBot, eligible: false, standardCostMicros: 100_000 }],
+    };
+    const parsed = parseUsableBots(extended);
+    expect(parsed).toEqual(extended);
+
+    const nullEstimates = { ...extended, review_estimates: null, bots: [{ ...usableBot, standardCostMicros: null }] };
+    expect(parseUsableBots(nullEstimates)).toEqual(nullEstimates);
+
+    expect(parseUsableBots({ ...extended, bots: [{ ...extended.bots[0], eligible: "yes" }] })).toBeNull();
+    expect(parseUsableBots({ ...extended, bots: [{ ...extended.bots[0], standardCostMicros: -5 }] })).toBeNull();
+    expect(parseUsableBots({ ...extended, review_estimates: { ...reviewEstimates, byokRateBps: -1 } })).toBeNull();
+    expect(
+      parseUsableBots({
+        ...extended,
+        review_estimates: { ...reviewEstimates, shared: { ...reviewEstimates.shared, standard: { ...reviewEstimates.shared.standard, rp: 1 } } },
+      }),
+    ).toBeNull();
+    expect(parseUsableBots({ ...extended, shared_bot_eligibility: { ...sharedEligibility, reason: "bad" } })).toBeNull();
+  });
+
+  test("parseAppInstallationSetup validates and preserves row eligible and top-level estimates/eligibility", () => {
+    const extended = {
+      ...setupBase,
+      review_estimates: reviewEstimates,
+      shared_bot_eligibility: sharedEligibility,
+      bots: [{ ...setupBot, eligible: false }],
+    };
+    expect(parseAppInstallationSetup(extended)).toEqual(extended);
+    expect(parseAppInstallationSetup({ ...extended, review_estimates: null })).toEqual({ ...extended, review_estimates: null });
+    expect(parseAppInstallationSetup({ ...extended, bots: [{ ...extended.bots[0], eligible: 1 }] })).toBeNull();
+    expect(parseAppInstallationSetup({ ...extended, review_estimates: { bad: true } })).toBeNull();
+    expect(parseAppInstallationSetup({ ...extended, shared_bot_eligibility: null })).toBeNull();
+  });
+
+  test("parseReviewUsage validates and preserves review_estimates and shared_bot_eligibility", () => {
+    const extended = { ...usageBase, review_estimates: reviewEstimates, shared_bot_eligibility: sharedEligibility };
+    expect(parseReviewUsage(extended)).toEqual(extended);
+    expect(parseReviewUsage({ ...extended, review_estimates: null })).toEqual({ ...extended, review_estimates: null });
+    expect(parseReviewUsage({ ...extended, review_estimates: { ...reviewEstimates, extra: { base_rp: 1 } } })).toBeNull();
+    expect(parseReviewUsage({ ...extended, shared_bot_eligibility: { allowed: true } })).toBeNull();
+  });
+
+  test("parseBillingRead validates and preserves review_estimates", () => {
+    const expected: BillingRead = {
+      ...billingBase,
+      billingConfigured: true,
+      pendingFreeGrant: null,
+      lowBalanceWarningPercent: null,
+      review_estimates: reviewEstimates,
+    };
+    expect(parseBillingRead({ ...billingBase, review_estimates: reviewEstimates })).toEqual(expected);
+    expect(parseBillingRead({ ...billingBase, review_estimates: null })?.review_estimates).toBeNull();
+    expect(parseBillingRead({ ...billingBase, review_estimates: { byokRateBps: 800 } })).toBeNull();
   });
 });
