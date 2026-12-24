@@ -6,7 +6,7 @@
  * stop, `failed:<slug>` when a cause is known. Per-seat reasons are what make a
  * MIXED round (one capped, one failed) unambiguous.
  */
-export type ReviewSeatUnreviewed = { seat: string; scope: readonly string[]; reason: string };
+type ReviewSeatUnreviewed = { seat: string; scope: readonly string[]; reason: string };
 
 /** The run's seat coverage, as the contract defines it. */
 export type ReviewCoverage = {

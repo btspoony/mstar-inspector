@@ -35,7 +35,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
  * identity (40 or 64 hex characters) first; every other secret shape (and every
  * exact secret a caller applies on top) still redacts.
  */
-export type RedactSecretShapesOptions = {
+type RedactSecretShapesOptions = {
   skipBareHex?: boolean;
 };
 
