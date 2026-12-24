@@ -292,7 +292,7 @@ export function buildSessionOptions(opts: {
     settings: Settings.isolated(baseIsolationSettings(opts.fallbackChain)),
     restrictToolNames: true,
     toolNames: [...REVIEW_TOOL_NAMES],
-    spawns: "mstar-review-seat",
+    spawns: SEAT_SESSION_SPAWNS,
     disableExtensionDiscovery: true,
     noContextFiles: true,
     rules: [],
@@ -310,12 +310,16 @@ export function buildSessionOptions(opts: {
   };
 }
 
-function asToolSession(session: AgentSession, cwd: string): ToolSession {
+const SEAT_SESSION_SPAWNS = "mstar-review-seat";
+
+function asToolSession(session: AgentSession, cwd: string, spawns: string): ToolSession {
   return new Proxy(session, {
     get(target, prop) {
       if (prop === "cwd") return cwd;
       if (prop === "hasUI") return false;
       if (prop === "getSessionFile") return () => null;
+      // why: the SDK keeps getSessionSpawns on its internal ToolSession, not on AgentSession.
+      if (prop === "getSessionSpawns") return () => spawns;
       if (prop === "effectiveExtensionRoots") {
         const roots: unknown = Reflect.get(target, prop, target);
         return typeof roots === "function" ? (roots as () => unknown).bind(target) : () => roots;
@@ -1331,7 +1335,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         recheckSession = liveRecheckSession;
         recheckWork = tracedRecheck(
           runRecheckSeat({
-            session: asToolSession(liveRecheckSession, cwd),
+            session: asToolSession(liveRecheckSession, cwd, SEAT_SESSION_SPAWNS),
             input: input.recheck,
             model: seatModelChain(input),
             signal: composeSignal(recheckController, input),
@@ -1552,7 +1556,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         input,
         async () => {
           reportSession = await createSeatSession();
-          return asToolSession(reportSession, cwd);
+          return asToolSession(reportSession, cwd, SEAT_SESSION_SPAWNS);
         },
         envelope,
         settled?.doc ?? null,
@@ -1704,7 +1708,7 @@ export const ompAgentRuntime: AgentRuntime = {
       traceStage("session_ready");
 
       const plans = partitionSeats(input.reconFacts, input.level, input.seats ?? REVIEW_SEATS[input.level]);
-      const toolSession = asToolSession(session, cwd);
+      const toolSession = asToolSession(session, cwd, SEAT_SESSION_SPAWNS);
 
       const recheckController = new AbortController();
       const recheckDoc = input.recheck;

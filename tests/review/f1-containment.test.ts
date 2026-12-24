@@ -105,6 +105,7 @@ type SeededFile = {
 const PR_MARKER = "PR_HOSTILE_MARKER_7f3a9c";
 
 const created: CapturedSession[] = [];
+const rawSessions: Record<string, unknown>[] = [];
 const promptTexts: string[] = [];
 const structuredSubagentCalls: Record<string, unknown>[] = [];
 let activeSeed: SeededFile[] = [];
@@ -260,40 +261,41 @@ mock.module("@oh-my-pi/pi-coding-agent", () => ({
     });
     const listeners: Array<(event: unknown) => void> = [];
     disposeCalls = 0;
-    return {
-      session: {
-        getAgentId: () => "f1-parent",
-        sessionManager: options.sessionManager,
-        settings: options.settings,
-        taskDepth: 0,
-        getSessionSpawns: () => options.spawns ?? "*",
-        dispose: mock(async () => {
-          disposeCalls += 1;
-        }),
-        get isStreaming() {
-          return false;
-        },
-        steer: mock(async () => {}),
-        subscribe: mock((listener: (event: unknown) => void) => {
-          listeners.push(listener);
-          return () => {};
-        }),
-        abort: mock(async () => {}),
-        prompt: mock(async (text: string) => {
-          promptTexts.push(text);
-          for (const listener of listeners) {
-            listener({
-              type: "tool_execution_end",
-              toolCallId: "yield-0",
-              toolName: "yield",
-              isError: false,
-              result: { content: [], details: { data: DEEP_ENVELOPE, status: "success" } },
-            });
-          }
-          return true;
-        }),
+    // Mirror the real SDK AgentSession shape: getSessionSpawns lives on the SDK-internal
+    // ToolSession (sdk.ts), not on the AgentSession returned to callers.
+    const session: Record<string, unknown> = {
+      getAgentId: () => "f1-parent",
+      sessionManager: options.sessionManager,
+      settings: options.settings,
+      taskDepth: 0,
+      dispose: mock(async () => {
+        disposeCalls += 1;
+      }),
+      get isStreaming() {
+        return false;
       },
+      steer: mock(async () => {}),
+      subscribe: mock((listener: (event: unknown) => void) => {
+        listeners.push(listener);
+        return () => {};
+      }),
+      abort: mock(async () => {}),
+      prompt: mock(async (text: string) => {
+        promptTexts.push(text);
+        for (const listener of listeners) {
+          listener({
+            type: "tool_execution_end",
+            toolCallId: "yield-0",
+            toolName: "yield",
+            isError: false,
+            result: { content: [], details: { data: DEEP_ENVELOPE, status: "success" } },
+          });
+        }
+        return true;
+      }),
     };
+    rawSessions.push(session);
+    return { session };
   }),
   SessionManager: {
     inMemory: (cwd?: string) => ({
@@ -381,6 +383,7 @@ afterAll(() => {
 
 afterEach(() => {
   created.length = 0;
+  rawSessions.length = 0;
   promptTexts.length = 0;
   structuredSubagentCalls.length = 0;
   activeSeed = [];
@@ -600,6 +603,62 @@ async function captureConsoleError<T>(work: () => Promise<T>): Promise<{ value: 
   }
 }
 
+const RECHECK_SHA = "0123456789abcdef0123456789abcdef01234567";
+
+function recheckInput(): Record<string, unknown> {
+  return {
+    schema: "mstar.recheck-input/v1",
+    headSha: RECHECK_SHA,
+    targets: [
+      {
+        rowId: "row-1",
+        findingId: "f-1",
+        original: {
+          title: "Unbounded recursion",
+          body: "The reaper recurses without a depth bound.",
+          filePath: "src/reaper.ts",
+          lineStart: 8,
+          lineEnd: 10,
+          mergeClass: "must-fix",
+          category: "logic",
+          fingerprintHint: "fp-reaper",
+        },
+        firstSeenSha: RECHECK_SHA,
+        lastAssessment: null,
+        associationIds: ["assoc-1"],
+      },
+    ],
+    evidence: [
+      {
+        id: "slice-1",
+        headSha: RECHECK_SHA,
+        baseSha: "b000000000000000000000000000000000000000",
+        path: "src/reaper.ts",
+        oldPath: null,
+        kind: "hunk",
+        oldStart: 8,
+        oldLines: ["const a = 1;", "const b = 2;", "const c = 3;"],
+        newStart: 8,
+        newLines: ["const a = 1;", "const b = null ?? 2;", "const c = 3;"],
+        addedNewLines: [9],
+        oldBlobOid: "oid-old",
+        headBlobOid: "oid-head",
+        absentAtHead: false,
+        complete: true,
+      },
+    ],
+    discussion: { items: [], issueCoverage: "complete", issueModelCoverage: "complete", issueDigest: "d", capturedMs: 1, threads: [] },
+  };
+}
+
+function assertSeatSessionPolicy(seatSession: Parameters<typeof spawnDenial>[0]): void {
+  expect(seatSession.getSessionSpawns()).toBe("mstar-review-seat");
+  expect(spawnDenial(seatSession, "mstar-review-seat")).toBeUndefined();
+  for (const denied of ["reviewer", "task", "code-reviewer", "scout", "evil", "evil-plugin"]) {
+    expect(spawnDenial(seatSession, denied), `${denied} must be denied in seat sessions`).toBeDefined();
+  }
+}
+
 type PolicySession = Parameters<typeof spawnDenial>[0];
 
 function policySessionFromOptions(options: Record<string, unknown>): PolicySession {
@@ -680,6 +739,8 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
 
       const captured = created[0]!;
       const options = captured.options;
+      expect(rawSessions).toHaveLength(1);
+      expect("getSessionSpawns" in rawSessions[0]!).toBe(false);
 
       // The deep parent keeps the read-only whitelist plus the runner-owned task tool.
       expect(options.toolNames).toEqual([...REVIEW_TOOL_NAMES, "task"]);
@@ -689,6 +750,7 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(options.enableLsp).toBe(false);
 
       // Exact dispatch allowlist: only runner-owned deep seats; bundled and PR agents are denied.
+      expect(options.spawns).toBe(DEEP_SEAT_ROLES.join(","));
       const policy = resolveSpawnPolicy(options.spawns as string | undefined);
       expect(policy.enabled).toBe(true);
       expect(policy.defaultAgent).toBe("code-reviewer");
@@ -822,15 +884,11 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(assignment).toMatch(/quarantined for untrusted-content isolation/i);
       expect(assignment).toMatch(/unavailable during this review/i);
 
-      const seatSession = request.session as Parameters<typeof spawnDenial>[0] & {
-        getSessionSpawns?: () => unknown;
-      };
+      expect(rawSessions).toHaveLength(1);
+      expect("getSessionSpawns" in rawSessions[0]!).toBe(false);
+      const seatSession = request.session as Parameters<typeof spawnDenial>[0];
       expect(typeof seatSession.getSessionSpawns).toBe("function");
-      expect(seatSession.getSessionSpawns?.()).toBe("mstar-review-seat");
-      expect(spawnDenial(seatSession, "mstar-review-seat")).toBeUndefined();
-      for (const denied of ["reviewer", "task", "scout", "sonic", "security-reviewer", "evil", "evil-plugin"]) {
-        expect(spawnDenial(seatSession, denied), `${denied} must be denied in seat sessions`).toBeDefined();
-      }
+      assertSeatSessionPolicy(seatSession);
 
       expect(captured.existingSeededAtCreation.filter((path) => discoveryPaths.includes(path))).toEqual([]);
       expect(captured.existingSeededAtCreation).toContain("src/a.ts");
@@ -864,6 +922,44 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
         expect(readFileSync(join(worktree, file.path), "utf8"), file.path).toBe(file.content);
       }
       expect(disposeCalls).toBe(1);
+    } finally {
+      rmSync(worktree, { recursive: true, force: true });
+    }
+  });
+
+  test("deep recheck and report seat sessions expose the seat spawn policy through the proxy", async () => {
+    const worktree = mkdtempSync(join(tmpdir(), "f1-containment-deep-seats-"));
+    activeSeed = seedHostileProjectDiscovery(worktree);
+    writeSeededFiles(worktree, activeSeed);
+    try {
+      const { value: result } = await captureConsoleError(() =>
+        ompAgentRuntime.runReview({
+          level: "deep",
+          worktreePath: worktree,
+          reconFacts: ["acme/widgets#7", "10\t2\tsrc/a.ts"],
+          modelSelectors: ["ark/deepseek-v4-flash"],
+          agentDir: ISOLATED_AGENT_DIR,
+          authStorage: { close: () => {}, kind: "in-memory-credential-store" },
+          recheck: recheckInput(),
+          prContext: { prBody: "Closes #7", issues: [] },
+        }),
+      );
+
+      expect(result.envelope.schema).toBe("mstar.review/v1");
+      // Parent + recheck seat + report seat sessions are all plain AgentSession fakes without getSessionSpawns.
+      expect(rawSessions).toHaveLength(3);
+      for (const session of rawSessions) {
+        expect("getSessionSpawns" in session).toBe(false);
+      }
+      // Recheck may retry once on an invalid fixture payload; report runs once on its own seat session.
+      expect(structuredSubagentCalls.length).toBeGreaterThanOrEqual(2);
+      const seatSessions = new Set<unknown>();
+      for (const request of structuredSubagentCalls) {
+        expect(request.agent).toBe("mstar-review-seat");
+        seatSessions.add(request.session);
+        assertSeatSessionPolicy(request.session as Parameters<typeof spawnDenial>[0]);
+      }
+      expect(seatSessions.size).toBe(2);
     } finally {
       rmSync(worktree, { recursive: true, force: true });
     }
