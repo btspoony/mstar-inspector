@@ -281,11 +281,15 @@ async function request(
 type EligibilityPayload = {
   shared_bot_allowed: boolean;
   shared_bot_eligibility: FreeSharedBotEligibility;
-  bots?: Array<{ id: string }>;
+  bots?: Array<{ id: string; eligible: boolean }>;
 };
 
+function eligibilityById(bots: EligibilityPayload["bots"]): Record<string, boolean> {
+  return Object.fromEntries((bots ?? []).map((bot) => [bot.id, bot.eligible]));
+}
+
 describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
-  test("review-bots list: Free 5-day owner is blocked and only own bots are offered", async () => {
+  test("review-bots list: Free 5-day owner sees the shared bot row marked ineligible", async () => {
     const { db, env } = await world({ ownerDaysAgo: 5 });
     const res = await request(env, "GET", "/dashboard/default/api/review-bots");
     expect(res.status).toBe(200);
@@ -298,7 +302,7 @@ describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
       currentAccountAgeDays: 5,
       remainingDays: 25,
     });
-    expect(body.bots?.map((bot) => bot.id)).toEqual(["own-bot"]);
+    expect(eligibilityById(body.bots)).toEqual({ "own-bot": true, "shared-bot": false });
     db.raw.close();
   });
 
@@ -313,7 +317,7 @@ describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
       reason: "eligible",
       minGithubAgeDays: 30,
     });
-    expect(body.bots?.map((bot) => bot.id).sort()).toEqual(["own-bot", "shared-bot"]);
+    expect(eligibilityById(body.bots)).toEqual({ "own-bot": true, "shared-bot": true });
     db.raw.close();
   });
 
@@ -342,7 +346,7 @@ describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
         allowed: false,
         reason: "disabled_by_platform",
       });
-      expect(body.bots?.map((bot) => bot.id)).toEqual(["own-bot"]);
+      expect(eligibilityById(body.bots)).toEqual({ "own-bot": true, "shared-bot": false });
       db.raw.close();
     }
     {
@@ -375,7 +379,7 @@ describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
     }
   });
 
-  test("installation-setup carries eligibility and filters the offered shared bots", async () => {
+  test("installation-setup carries eligibility and marks gated shared bots ineligible", async () => {
     const blocked = await world({ ownerDaysAgo: 5 });
     seedApp(blocked.db);
     const blockedRes = await request(
@@ -391,7 +395,7 @@ describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
       reason: "account_too_new",
       remainingDays: 25,
     });
-    expect(blockedBody.bots?.map((bot) => bot.id)).toEqual(["own-bot"]);
+    expect(eligibilityById(blockedBody.bots)).toEqual({ "own-bot": true, "shared-bot": false });
     blocked.db.raw.close();
 
     const allowed = await world({ ownerDaysAgo: 65 });
@@ -405,7 +409,7 @@ describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
     const allowedBody = (await allowedRes.json()) as EligibilityPayload;
     expect(allowedBody.shared_bot_allowed).toBe(true);
     expect(allowedBody.shared_bot_eligibility).toMatchObject({ allowed: true, reason: "eligible" });
-    expect(allowedBody.bots?.map((bot) => bot.id).sort()).toEqual(["own-bot", "shared-bot"]);
+    expect(eligibilityById(allowedBody.bots)).toEqual({ "own-bot": true, "shared-bot": true });
     allowed.db.raw.close();
   });
 

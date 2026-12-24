@@ -389,6 +389,43 @@ describe("GET /api/apps/:appId/installation-setup carries review_estimates", () 
       byok: { standard: { costMicros: 80_000, reviews: 1_250 } },
     });
   });
+
+  test("a gated Free owner still sees the shared bot row, marked ineligible", async () => {
+    const db = await world();
+    db.raw
+      .prepare("UPDATE users SET github_created_at = ? WHERE github_login = 'alice'")
+      .run(new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString());
+    db.raw
+      .prepare(
+        `INSERT INTO review_bots (id, workspace_id, name, multiplier, scope, shared_at, deleted_at,
+                                  created_at, updated_at)
+         VALUES ('shared-setup-bot', ?, 'shared-setup-bot', 2, 'shared', ?, NULL, ?, ?)`,
+      )
+      .run(
+        SECOND,
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T00:00:00.000Z",
+      );
+
+    const res = await call(
+      db,
+      `/dashboard/${OWNER}/api/apps/${GITHUB_APP_ID}/installation-setup`,
+      "alice",
+      "",
+      makeEnv(db, "saas"),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      shared_bot_allowed: boolean;
+      bots: Array<{ id: string; eligible: boolean }>;
+    };
+    expect(body.shared_bot_allowed).toBe(false);
+    expect(Object.fromEntries(body.bots.map((bot) => [bot.id, bot.eligible]))).toEqual({
+      [APP]: true,
+      "shared-setup-bot": false,
+    });
+  });
 });
 
 describe("GET /setup/{appId}", () => {

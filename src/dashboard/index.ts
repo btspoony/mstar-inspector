@@ -2606,9 +2606,7 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
         reviewEstimatesFor,
       ),
     ]);
-    const choices = eligibility.allowed
-      ? usableBots
-      : usableBots.filter((bot) => bot.workspace_id === member.scope.workspaceId);
+    const choices = usableBots;
     // Selected ids filtered out of the addable choices stay visible for downgrade keep/remove.
     const choiceIds = new Set(choices.map((bot) => bot.id));
     const selectedIds = new Set(appFacts.botIds);
@@ -2620,6 +2618,7 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
     const toChoice = (bot: (typeof usableBots)[number]) => ({
       id: bot.id, name: bot.name, description: bot.description,
       owned: bot.workspace_id === member.scope.workspaceId,
+      eligible: bot.workspace_id === member.scope.workspaceId || eligibility.allowed,
       can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
       readiness: readiness.get(bot.id)!,
     });
@@ -2985,9 +2984,6 @@ async function usableBotsRead(
     createReviewBotsStore(db).listUsableBots(workspaceId),
   ]);
   const reviewEstimates = reviewEstimatesFor(basis);
-  const rows = eligibility.allowed
-    ? allRows
-    : allRows.filter((bot) => bot.workspace_id === workspaceId);
   const month = quotaMonth(now);
   const spendRows = (
     await db
@@ -3017,13 +3013,14 @@ async function usableBotsRead(
     shared_bot_allowed: eligibility.allowed,
     shared_bot_eligibility: eligibility,
     review_estimates: reviewEstimates,
-    bots: rows.map((bot) => ({
+    bots: allRows.map((bot) => ({
       id: bot.id,
       name: bot.name,
       description: bot.description,
       workspace_id: bot.workspace_id,
       workspace_name: bot.workspace_name,
       owned: bot.workspace_id === workspaceId,
+      eligible: bot.workspace_id === workspaceId || eligibility.allowed,
       can_manage: bot.workspace_id === workspaceId && canManageRole(role),
       scope: bot.scope,
       multiplier: bot.multiplier,
