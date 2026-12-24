@@ -666,7 +666,12 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
       const badges = [...container.querySelectorAll('[data-locked="true"]')];
       expect(badges).toHaveLength(1);
       expect(badges[0]!.textContent).toBe(label);
-      expect(badges[0]!.getAttribute("data-tone")).toBe(reason === "account_too_new" ? "danger" : "warn");
+      const expectedTone =
+        reason === "account_too_new" ? "danger" : reason === "account_age_unverified" ? "warn" : "neutral";
+      expect(badges[0]!.getAttribute("data-tone")).toBe(expectedTone);
+      if (reason === "disabled_by_platform") {
+        expect(badges[0]!.getAttribute("data-reason")).toBe("disabled_by_platform");
+      }
       const row = badges[0]!.closest("tr");
       expect(row?.textContent).toContain(shared.name);
       expect(row?.textContent).not.toContain(OWNED.name);
@@ -674,6 +679,28 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
       expect(row?.querySelector("a")).toBeNull();
       // Shared rows were not collapsed into the old Free upgrade notice row.
       expect(container.querySelector('[data-slot="shared-free-notice"]')).toBeNull();
+    });
+  });
+
+  test("generic locked reason renders a neutral tone", async () => {
+    const shared = { ...SHARED, name: "Shared-generic-lock", eligible: false };
+    const html = render({
+      ...payload([OWNED, shared]),
+      shared_bot_allowed: false,
+      shared_bot_eligibility: {
+        allowed: false,
+        reason: "not_in_plan",
+        minGithubAgeDays: 30,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
+    });
+    await withMarkup(html, (container) => {
+      const badge = container.querySelector('[data-locked="true"]') as HTMLElement;
+      expect(badge).not.toBeNull();
+      expect(badge.getAttribute("data-reason")).toBe("not_in_plan");
+      expect(badge.getAttribute("data-tone")).toBe("neutral");
+      expect(badge.textContent).toBe(t("en", "bots.list.lockedGeneric"));
     });
   });
 

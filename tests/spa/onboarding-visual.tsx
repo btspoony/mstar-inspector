@@ -121,6 +121,15 @@ const viewport = viewportMatch
   : { width: 1440, height: 900 };
 const byokRateParam = Number(params.get("byokRateBps"));
 const byokRateBps = Number.isFinite(byokRateParam) && byokRateParam > 0 ? byokRateParam : 800;
+const numParam = (name: string, fallback: number): number => {
+  const raw = params.get(name);
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : fallback;
+};
+const ageMin = numParam("ageMin", 30);
+const ageCurrent = numParam("ageCurrent", 5);
+const ageRemain = numParam("ageRemain", ageMin - ageCurrent);
 
 const workspaceRef = "ws_synth_visual";
 const BASE = `/dashboard/${workspaceRef}`;
@@ -229,14 +238,15 @@ function makeEstimates(sharedStandard: number): ReviewEstimates {
 
 const noEstimates = scenario === "unlimited" || scenario === "self-hosted";
 const eligibility: SharedBotEligibility = ((): SharedBotEligibility => {
+  if (params.get("oauthReturn") === "1") return ELIGIBLE;
   switch (scenario) {
     case "free-new-account-5d":
       return {
         allowed: false,
         reason: "account_too_new",
-        minGithubAgeDays: 30,
-        currentAccountAgeDays: 5,
-        remainingDays: 25,
+        minGithubAgeDays: ageMin,
+        currentAccountAgeDays: ageCurrent,
+        remainingDays: ageRemain,
       };
     case "free-age-unverified":
       return {
@@ -812,7 +822,7 @@ function SurfaceBody({ landed }: { landed: string | null }) {
             appId="app-row-1"
             payload={settingsPayloadForDetail}
             notice={null}
-            usableBots={[]}
+            usableBots={[{ id: BOT_OWNED_ID, name: "studio-byok-bot", provider: "Synth Visual" }]}
             deploymentMode={deploymentMode}
             onReload={async () => true}
           />

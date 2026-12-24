@@ -9,7 +9,7 @@ import type {
   SharedBotEligibility,
 } from "../../src/spa/pages/data";
 import { creditPerReview } from "../../src/spa/pages/onboarding-model";
-import { BotCompareCards } from "../../src/spa/components/onboarding/BotCompareCards";
+import { BotCompareCards, ExistingByokRow } from "../../src/spa/components/onboarding/BotCompareCards";
 import { QuickSetupPanel } from "../../src/spa/components/onboarding/QuickSetupPanel";
 import { ReviewEstimateStrip } from "../../src/spa/components/onboarding/ReviewEstimateStrip";
 import type { Window } from "happy-dom";
@@ -313,8 +313,12 @@ describe("BotCompareCards", () => {
       const hint = m.container.querySelector('[data-slot="free-honest-hint"]');
       expect(hint).not.toBeNull();
       expect(hint?.textContent).toBe(
-        t(locale, "onboarding.freeSharedCreditsHint", { shared: 37, byok: 640 }),
+        t(locale, "onboarding.freeSharedCreditsHint", { credits: "37.00", shared: 37 }),
       );
+      expect(hint?.textContent).toContain("37.00");
+      expect(hint?.textContent).toContain(locale === "en" ? "~37 standard reviews" : "约 37 次标准审查");
+      expect(hint?.className).toContain("bg-(--tone-warn-bg)");
+      expect(hint?.className).toContain("border-(--tone-warn-border)");
 
       // Fail-closed default: omitting showFreeHint never shows the Free hint.
       const omitted = await mountTracked(
@@ -431,8 +435,131 @@ describe("BotCompareCards", () => {
       expect(row?.textContent).toContain(t(locale, "onboarding.readyLabel"));
       const btn = m.container.querySelector('[data-slot="use-existing-byok"]') as HTMLButtonElement;
       expect(btn).not.toBeNull();
+      expect(btn.textContent).toBe(t(locale, "onboarding.useExistingByok"));
       await click(btn);
       expect(used).toBe(1);
+    });
+
+    test(`per-card estimate boxes show per-card standard, sub line and tier numbers in ${locale}`, async () => {
+      const estimates = makeEstimates(37, 640);
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates,
+          selected: "shared",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      const strips = [...m.container.querySelectorAll('[data-slot="review-estimate-strip"]')];
+      expect(strips).toHaveLength(2);
+      const [sharedBox, byokBox] = strips as [HTMLElement, HTMLElement];
+      expect(sharedBox.getAttribute("data-variant")).toBe("card");
+      expect(byokBox.getAttribute("data-variant")).toBe("card");
+      expect(sharedBox.closest('[data-choice="shared"]')).not.toBeNull();
+      expect(byokBox.closest('[data-choice="byok"]')).not.toBeNull();
+
+      expect(sharedBox.textContent).toContain(
+        t(locale, "onboarding.standardReviewsSummary", { count: 37 }),
+      );
+      expect(byokBox.textContent).toContain(
+        t(locale, "onboarding.standardReviewsSummary", { count: 640 }),
+      );
+      expect(sharedBox.textContent).toContain(
+        t(locale, "onboarding.estimateBoxSub", { credits: "37.00", cost: "1.00" }),
+      );
+      expect(byokBox.textContent).toContain(
+        t(locale, "onboarding.estimateBoxSubByok", { credits: "37.00", cost: "0.08" }),
+      );
+
+      for (const tier of ["quick", "standard", "deep"] as const) {
+        const sRow = sharedBox.querySelector(`[data-tier="${tier}"]`)!;
+        const bRow = byokBox.querySelector(`[data-tier="${tier}"]`)!;
+        expect(sRow.textContent).toContain(
+          t(locale, "onboarding.reviewsCount", { count: estimates.shared[tier].reviews }),
+        );
+        expect(sRow.textContent).not.toContain(
+          t(locale, "onboarding.reviewsCount", { count: estimates.byok[tier].reviews }),
+        );
+        expect(bRow.textContent).toContain(
+          t(locale, "onboarding.reviewsCount", { count: estimates.byok[tier].reviews }),
+        );
+        expect(bRow.textContent).toContain(creditPerReview(estimates.byok[tier].costMicros));
+      }
+    });
+
+    test(`ExistingByokRow selected label and new-form toggle work and respect readOnly in ${locale}`, async () => {
+      let used = 0;
+      let toggled = 0;
+      const unselected = await mountTracked(
+        createElement(ExistingByokRow, {
+          locale,
+          bot: { id: "b1", name: "existing-bot" },
+          readOnly: false,
+          selected: false,
+          showNewForm: false,
+          onUse: () => {
+            used += 1;
+          },
+          onToggleNew: () => {
+            toggled += 1;
+          },
+        }),
+      );
+      const useBtn = unselected.container.querySelector('[data-slot="use-existing-byok"]') as HTMLButtonElement;
+      const toggleBtn = unselected.container.querySelector('[data-slot="toggle-new-byok-form"]') as HTMLButtonElement;
+      expect(useBtn.textContent).toBe(t(locale, "onboarding.useExistingByok"));
+      expect(toggleBtn.textContent).toBe(t(locale, "onboarding.createNewByok"));
+      await click(toggleBtn);
+      expect(toggled).toBe(1);
+
+      const selectedMount = await mountTracked(
+        createElement(ExistingByokRow, {
+          locale,
+          bot: { id: "b1", name: "existing-bot" },
+          readOnly: false,
+          selected: true,
+          showNewForm: true,
+          onUse: () => {
+            used += 1;
+          },
+          onToggleNew: () => {
+            toggled += 1;
+          },
+        }),
+      );
+      const selUseBtn = selectedMount.container.querySelector('[data-slot="use-existing-byok"]') as HTMLButtonElement;
+      const hideBtn = selectedMount.container.querySelector('[data-slot="toggle-new-byok-form"]') as HTMLButtonElement;
+      expect(selUseBtn.textContent).toBe(t(locale, "onboarding.selectedLabel"));
+      expect(hideBtn.textContent).toBe(t(locale, "onboarding.hideNewByok"));
+      await click(selUseBtn);
+      expect(used).toBe(1);
+
+      const readOnlyMount = await mountTracked(
+        createElement(ExistingByokRow, {
+          locale,
+          bot: { id: "b1", name: "existing-bot" },
+          readOnly: true,
+          selected: false,
+          showNewForm: false,
+          onUse: () => {
+            used += 10;
+          },
+          onToggleNew: () => {
+            toggled += 10;
+          },
+        }),
+      );
+      const roUse = readOnlyMount.container.querySelector('[data-slot="use-existing-byok"]') as HTMLButtonElement;
+      const roToggle = readOnlyMount.container.querySelector('[data-slot="toggle-new-byok-form"]') as HTMLButtonElement;
+      expect(roUse.disabled).toBe(true);
+      expect(roToggle.disabled).toBe(true);
+      await click(roUse);
+      await click(roToggle);
+      expect(used).toBe(1);
+      expect(toggled).toBe(1);
     });
   }
 

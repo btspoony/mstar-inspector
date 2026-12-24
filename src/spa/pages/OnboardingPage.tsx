@@ -230,6 +230,7 @@ function OnboardingView({
   const [repoSearch, setRepoSearch] = useState("");
   const [choice, setChoice] = useState<BotChoice>(initialChoice);
   const [useExisting, setUseExisting] = useState(existingByokBot !== null);
+  const [showNewByokForm, setShowNewByokForm] = useState(existingByokBot === null);
   const [createdBot, setCreatedBot] = useState<{ id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [oauthBusy, setOauthBusy] = useState(false);
@@ -358,7 +359,10 @@ function OnboardingView({
         setSelectedRepoIds(new Set());
       } else if (status === 400 && code === "shared_bot_not_in_plan") {
         setChoice("byok");
-        if (existingByokBot !== null && createdBot === null) setUseExisting(true);
+        if (existingByokBot !== null && createdBot === null) {
+          setUseExisting(true);
+          setShowNewByokForm(false);
+        }
         setNotice({ kind: "error", message: t(locale, "onboarding.page.sharedNotInPlan") });
       } else {
         const key: DictionaryKey =
@@ -392,8 +396,16 @@ function OnboardingView({
     setChoice(next);
     if (next === "byok" && existingByokBot !== null && createdBot === null) {
       setUseExisting(true);
+      setShowNewByokForm(false);
     }
   };
+
+  const willBindName =
+    choice === "shared"
+      ? sharedBot?.name
+      : choice === "byok" && useExisting && existingByokBot
+        ? existingByokBot.name
+        : createdBot?.name;
 
   return (
     <div className="flex flex-col gap-5">
@@ -432,12 +444,6 @@ function OnboardingView({
             selected={choice}
             onSelect={selectChoice}
             readOnly={!canManage}
-            existingByokBot={existingByokBot}
-            onUseExistingByok={() => {
-              if (!canManage) return;
-              setUseExisting(true);
-              setChoice("byok");
-            }}
           />
         ) : (
           <BotCompareCards
@@ -454,31 +460,40 @@ function OnboardingView({
           />
         )}
 
-        {choice === "byok" ? (
-          <>
-            {!isSelfHosted && existingByokBot !== null ? (
-              <ExistingByokRow
-                locale={locale}
-                bot={existingByokBot}
-                readOnly={!canManage}
-                onUse={() => {
-                  if (!canManage) return;
-                  setUseExisting(true);
-                  setChoice("byok");
-                }}
-              />
-            ) : null}
-            <QuickSetupPanel
-              locale={locale}
-              base={base}
-              readOnly={!canManage}
-              onReady={(result: QuickSetupCreateResult) => {
-                setCreatedBot({ id: result.id, name: result.name });
-                setUseExisting(false);
-                setChoice("byok");
-              }}
-            />
-          </>
+        {choice === "byok" && existingByokBot !== null ? (
+          <ExistingByokRow
+            locale={locale}
+            bot={existingByokBot}
+            readOnly={!canManage}
+            selected={useExisting}
+            showNewForm={showNewByokForm}
+            onUse={() => {
+              if (!canManage) return;
+              setUseExisting(true);
+              setShowNewByokForm(false);
+            }}
+            onToggleNew={() => {
+              if (!canManage) return;
+              setShowNewByokForm((prev) => {
+                const next = !prev;
+                if (next) setUseExisting(false);
+                return next;
+              });
+            }}
+          />
+        ) : null}
+        {choice === "byok" && (existingByokBot === null || showNewByokForm) ? (
+          <QuickSetupPanel
+            locale={locale}
+            base={base}
+            readOnly={!canManage}
+            onReady={(result: QuickSetupCreateResult) => {
+              setCreatedBot({ id: result.id, name: result.name });
+              setUseExisting(false);
+              setChoice("byok");
+              setShowNewByokForm(true);
+            }}
+          />
         ) : null}
       </section>
 
@@ -648,6 +663,10 @@ function OnboardingView({
                     ? "onboarding.page.submitHintByokNotReady"
                     : "onboarding.page.submitHintSharedUnavailable",
                 )}
+          </p>
+        ) : canManage && admit?.status === "ready" && botReady && repoIds.length > 0 && willBindName ? (
+          <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
+            {t(locale, "onboarding.page.willBind", { name: willBindName })}
           </p>
         ) : null}
         <Button

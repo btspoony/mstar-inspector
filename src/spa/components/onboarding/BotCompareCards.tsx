@@ -1,5 +1,6 @@
 import { Button, cn } from "@design-system";
 import type { KeyboardEvent } from "react";
+import { CREDIT_MICROS_PER_CREDIT } from "../../../contracts/billing";
 import { t, type Locale } from "../../../i18n";
 import type { ReviewEstimates, SharedBotEligibility } from "../../pages/data";
 import {
@@ -8,7 +9,7 @@ import {
   reviewMultiple,
   type BotChoice,
 } from "../../pages/onboarding-model";
-import { ReviewEstimateStrip, estimateTierLabel } from "./ReviewEstimateStrip";
+import { estimateTierLabel } from "./ReviewEstimateStrip";
 
 export type BotCompareCardsProps = {
   locale: Locale;
@@ -33,11 +34,17 @@ export function ExistingByokRow({
   bot,
   readOnly,
   onUse,
+  selected,
+  onToggleNew,
+  showNewForm,
 }: {
   locale: Locale;
   bot: { id: string; name: string };
   readOnly: boolean;
   onUse?: () => void;
+  selected?: boolean;
+  onToggleNew?: () => void;
+  showNewForm?: boolean;
 }) {
   return (
     <div
@@ -49,18 +56,84 @@ export function ExistingByokRow({
         <Pill tone="accent">{t(locale, "onboarding.readyLabel")}</Pill>
         <strong className="font-medium">{bot.name}</strong>
       </div>
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        data-slot="use-existing-byok"
-        disabled={readOnly}
-        onClick={() => {
-          if (!readOnly) onUse?.();
-        }}
-      >
-        {t(locale, "onboarding.useExistingByok")}
-      </Button>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          size="sm"
+          variant={selected ? "default" : "outline"}
+          data-slot="use-existing-byok"
+          disabled={readOnly}
+          onClick={() => {
+            if (!readOnly) onUse?.();
+          }}
+        >
+          {selected ? t(locale, "onboarding.selectedLabel") : t(locale, "onboarding.useExistingByok")}
+        </Button>
+        {onToggleNew !== undefined ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="link"
+            data-slot="toggle-new-byok-form"
+            disabled={readOnly}
+            onClick={() => {
+              if (!readOnly) onToggleNew();
+            }}
+          >
+            {showNewForm ? t(locale, "onboarding.hideNewByok") : t(locale, "onboarding.createNewByok")}
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function CardEstimateBox({
+  locale,
+  estimates,
+  kind,
+}: {
+  locale: Locale;
+  estimates: ReviewEstimates;
+  kind: "shared" | "byok";
+}) {
+  const standard = estimates[kind].standard;
+  const credits = (
+    (estimates.shared.standard.reviews * estimates.shared.standard.costMicros) /
+    CREDIT_MICROS_PER_CREDIT
+  ).toFixed(2);
+  const cost = creditPerReview(standard.costMicros);
+  return (
+    <div
+      data-slot="review-estimate-strip"
+      data-variant="card"
+      className="flex flex-col gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-sm"
+    >
+      <strong className="text-lg font-semibold text-foreground">
+        {t(locale, "onboarding.standardReviewsSummary", { count: standard.reviews })}
+      </strong>
+      <span className="text-xs text-muted-foreground">
+        {t(locale, kind === "byok" ? "onboarding.estimateBoxSubByok" : "onboarding.estimateBoxSub", {
+          credits,
+          cost,
+        })}
+      </span>
+      <details className="text-xs" onClick={(event) => event.stopPropagation()}>
+        <summary className="cursor-pointer font-medium text-(--tone-accent-fg)">
+          {t(locale, "onboarding.breakdownSummary")}
+        </summary>
+        <ul className="mt-2 flex flex-col gap-1">
+          {estimateTierRows(estimates).map((row) => (
+            <li key={row.tier} data-tier={row.tier} className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">{estimateTierLabel(locale, row.tier)}</span>
+              <span>
+                {t(locale, "onboarding.reviewsCount", { count: row[kind].reviews })} ·{" "}
+                {t(locale, "onboarding.creditsPerReview", { cost: creditPerReview(row[kind].costMicros) })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </details>
     </div>
   );
 }
@@ -165,14 +238,22 @@ export function BotCompareCards({
         </div>
         <p className="text-xs text-muted-foreground">{t(locale, "onboarding.sharedBotSubtitle")}</p>
 
-        {estimates !== null ? <ReviewEstimateStrip locale={locale} estimates={estimates} variant="compact" /> : null}
-        {estimates !== null && showFreeHint ? (
-          <p data-slot="free-honest-hint" className="text-xs text-muted-foreground">
+        {!selfHosted && estimates !== null ? (
+          <CardEstimateBox locale={locale} estimates={estimates} kind="shared" />
+        ) : null}
+        {showFreeHint && estimates !== null ? (
+          <div
+            data-slot="free-honest-hint"
+            className="rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) p-3 text-xs text-(--tone-warn-fg)"
+          >
             {t(locale, "onboarding.freeSharedCreditsHint", {
+              credits: (
+                (estimates.shared.standard.reviews * estimates.shared.standard.costMicros) /
+                CREDIT_MICROS_PER_CREDIT
+              ).toFixed(2),
               shared: estimates.shared.standard.reviews,
-              byok: estimates.byok.standard.reviews,
             })}
-          </p>
+          </div>
         ) : null}
 
         {!eligibility.allowed ? (
@@ -260,34 +341,7 @@ export function BotCompareCards({
         ) : null}
 
         {!selfHosted && estimates !== null ? (
-          <div className="flex flex-col gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-sm">
-            <div className="flex flex-wrap items-baseline gap-2">
-              <strong className="text-lg font-semibold text-foreground">
-                {t(locale, "onboarding.standardReviewsSummary", { count: estimates.byok.standard.reviews })}
-              </strong>
-              <span className="text-xs text-muted-foreground">
-                {t(locale, "onboarding.creditsPerReview", {
-                  cost: creditPerReview(estimates.byok.standard.costMicros),
-                })}
-              </span>
-            </div>
-            <details className="text-xs" onClick={(event) => event.stopPropagation()}>
-              <summary className="cursor-pointer font-medium text-(--tone-accent-fg)">
-                {t(locale, "onboarding.breakdownSummary")}
-              </summary>
-              <ul className="mt-2 flex flex-col gap-1">
-                {estimateTierRows(estimates).map((row) => (
-                  <li key={row.tier} data-tier={row.tier} className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium">{estimateTierLabel(locale, row.tier)}</span>
-                    <span>
-                      {t(locale, "onboarding.reviewsCount", { count: row.byok.reviews })} ·{" "}
-                      {t(locale, "onboarding.creditsPerReview", { cost: creditPerReview(row.byok.costMicros) })}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          </div>
+          <CardEstimateBox locale={locale} estimates={estimates} kind="byok" />
         ) : null}
       </div>
     </div>

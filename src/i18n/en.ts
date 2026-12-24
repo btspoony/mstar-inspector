@@ -291,7 +291,7 @@ export const en = {
     sharedLockedGeneric: "The official shared Bot is currently unavailable for this workspace. Choose your own Bot.",
     advantageBadge: "~{multiple}× more reviews",
     freeSharedCreditsHint:
-      "Free shared Bot Credits run out fast: ~{shared} Standard reviews vs ~{byok} with your own key.",
+      "Your {credits} free Credits deplete fast on the shared Bot (~{shared} standard reviews). Switch to BYOK, top up, or upgrade anytime.",
     breakdownSummary: "View Quick / Standard / Deep breakdown",
     tierQuick: "Quick",
     tierStandard: "Standard",
@@ -300,6 +300,11 @@ export const en = {
     creditsPerReview: "{cost} Credits/review",
     readyLabel: "Ready",
     useExistingByok: "Use existing",
+    selectedLabel: "Selected",
+    createNewByok: "Or create new via 1-Paste",
+    hideNewByok: "Hide new bot form",
+    estimateBoxSub: "{credits} Credits · {cost} Credits/review",
+    estimateBoxSubByok: "{credits} Credits · {cost} Credits/review (8% rate)",
     estimateStripLabel: "Estimated review capacity",
     standardReviewsSummary: "≈ {count} standard reviews",
     compareStandardTitle: "Estimated review capacity (Standard depth)",
@@ -377,6 +382,7 @@ export const en = {
       submitHintSharedUnavailable: "Shared Bot is unavailable — choose your own Bot",
       submitHintNoRepo: "Select at least 1 repository",
       submitHintTicketExpired: "Ticket expired — re-verify repositories first",
+      willBind: "Will bind: {name}",
       sharedNotInPlan:
         "The official shared Bot is not included in your plan. Switched to BYOK — verify a key or choose an existing ready Bot.",
       errorRepoNotAdmitted:

@@ -457,13 +457,35 @@ describe("OnboardingPage scenarios", () => {
     expect(m.container.querySelector('[data-slot="use-existing-byok"]')).toBeNull();
     expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
     expect(submitButton(m.container).disabled).toBe(false);
-    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+      t("en", "onboarding.page.willBind", { name: "Official Shared Reviewer" }),
+    );
 
     await click(m.container.querySelector('[data-choice="byok"]'));
     expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
     const row = m.container.querySelector('[data-slot="existing-byok-row"]');
     expect(row?.textContent).toContain("my-deepseek-bot");
     expect(row?.textContent).toContain(t("en", "onboarding.readyLabel"));
+    expect(row?.querySelector('[data-slot="use-existing-byok"]')?.textContent).toBe(
+      t("en", "onboarding.selectedLabel"),
+    );
+    // Existing ready Bot is selected and the new-bot form starts collapsed behind the toggle.
+    expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+    const toggleBtn = row?.querySelector('[data-slot="toggle-new-byok-form"]') as HTMLButtonElement;
+    expect(toggleBtn.textContent).toBe(t("en", "onboarding.createNewByok"));
+
+    await click(toggleBtn);
+    expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+    expect(row?.querySelector('[data-slot="toggle-new-byok-form"]')?.textContent).toBe(
+      t("en", "onboarding.hideNewByok"),
+    );
+    expect(submitButton(m.container).disabled).toBe(true);
+
+    await click(row?.querySelector('[data-slot="use-existing-byok"]') as HTMLButtonElement);
+    expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+    expect(row?.querySelector('[data-slot="use-existing-byok"]')?.textContent).toBe(
+      t("en", "onboarding.selectedLabel"),
+    );
     const rowOrder = [...m.container.querySelectorAll("[data-slot], section")].filter(
       (el) =>
         el.hasAttribute("data-slot") &&
@@ -541,7 +563,13 @@ describe("OnboardingPage scenarios", () => {
     const m = await mount(makeBoot());
     expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
     expect(m.container.querySelector('[data-slot="existing-byok-row"]')).not.toBeNull();
-    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+    expect(m.container.querySelector('[data-slot="use-existing-byok"]')?.textContent).toBe(
+      t("en", "onboarding.selectedLabel"),
+    );
+    expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+      t("en", "onboarding.page.willBind", { name: "my-deepseek-bot" }),
+    );
     expect(submitButton(m.container).disabled).toBe(false);
     await click(submitButton(m.container));
     const complete = calls.find((c) => c.url.endsWith("/api/setup/complete"));
@@ -639,7 +667,77 @@ describe("OnboardingPage scenarios", () => {
       await click(m.container.querySelector('[data-slot="onboarding-select-filtered"]'));
       expect(checkedIds(m.container).length).toBeGreaterThan(0);
       expect(submitButton(m.container).disabled).toBe(false);
-      expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+      expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+        t(locale, "onboarding.page.willBind", { name: "Official Shared Reviewer" }),
+      );
+    }
+  });
+
+  test("will-bind hint renders selected Bot name in enabled states (EN/ZH, shared / existing BYOK / created BYOK / self-hosted)", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      // 1. Shared selected
+      defaultFetch({});
+      const sharedMount = await mount(makeBoot({ locale }));
+      expect(sharedMount.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+        t(locale, "onboarding.page.willBind", { name: "Official Shared Reviewer" }),
+      );
+
+      // 2. Existing BYOK selected
+      defaultFetch({ setup: { bots: [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")] } });
+      const existingMount = await mount(makeBoot({ locale }));
+      await click(existingMount.container.querySelector('[data-choice="byok"]'));
+      expect(existingMount.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+        t(locale, "onboarding.page.willBind", { name: "my-deepseek-bot" }),
+      );
+
+      // 3. Created BYOK via Quick Setup
+      defaultFetch({
+        setup: {
+          eligibility: {
+            allowed: false,
+            reason: "account_too_new",
+            minGithubAgeDays: 30,
+            currentAccountAgeDays: 5,
+            remainingDays: 25,
+          },
+        },
+        onPost: (call) => {
+          if (call.url.endsWith("/quick-setup/verify")) {
+            return { status: 200, body: { ok: true, models: ["model-alpha"], defaultModel: "model-alpha" } };
+          }
+          if (call.url.endsWith("/api/review-bots/quick-setup")) {
+            return { status: 200, body: CREATE_RESULT };
+          }
+          return undefined;
+        },
+      });
+      const createdMount = await mount(makeBoot({ locale }));
+      await setInput(
+        createdMount,
+        createdMount.container.querySelector('[data-slot="quick-setup-api-key"]'),
+        "sk-test-key",
+      );
+      await click(createdMount.container.querySelector('[data-slot="quick-setup-verify"]'));
+      await click(createdMount.container.querySelector('[data-slot="quick-setup-create"]'));
+      expect(createdMount.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+        t(locale, "onboarding.page.willBind", { name: CREATE_RESULT.name }),
+      );
+
+      // 4. Self-hosted ready own Bot selected by default
+      defaultFetch({
+        setup: {
+          bots: [ownedChoice("bot-owned-1", "studio-byok-bot")],
+          estimates: null,
+          eligibility: { allowed: true, reason: "not_in_plan", minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null },
+        },
+      });
+      const selfHostedMount = await mount(makeBoot({ locale, deploymentMode: "self-hosted" }));
+      expect(selfHostedMount.container.querySelector('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t(locale, "onboarding.selectedLabel"),
+      );
+      expect(selfHostedMount.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+        t(locale, "onboarding.page.willBind", { name: "studio-byok-bot" }),
+      );
     }
   });
 
@@ -1617,6 +1715,61 @@ describe("onboarding-visual harness fixtures", () => {
       expect(band?.textContent).toContain(t("en", "appDetail.installed.metricSpend"));
       expect(doc.querySelectorAll('[data-slot="metric-value"]')[0]?.textContent).toBe("2");
     }, "/dashboard/ws_synth_visual/apps/app-row-1");
+  });
+
+  test("dynamic age params, oauthReturn=1 eligibility and app-detail usableBots add entry", async () => {
+    await withVisualHarness(
+      "view=complete-setup&scenario=free-new-account-5d&ageMin=45&ageCurrent=12",
+      async (win, doc) => {
+        const elig = win.__ONBOARDING_HARNESS__.state.eligibility as SharedBotEligibility;
+        expect(elig.minGithubAgeDays).toBe(45);
+        expect(elig.currentAccountAgeDays).toBe(12);
+        expect(elig.remainingDays).toBe(33);
+        expect(elig.allowed).toBe(false);
+        expect(doc.body.textContent).toContain("33");
+        expect(doc.body.textContent).toContain("12");
+      },
+    );
+
+    await withVisualHarness(
+      "view=complete-setup&scenario=free-new-account-5d&ageMin=40&ageCurrent=10&ageRemain=7",
+      async (win) => {
+        const elig = win.__ONBOARDING_HARNESS__.state.eligibility as SharedBotEligibility;
+        expect(elig.minGithubAgeDays).toBe(40);
+        expect(elig.currentAccountAgeDays).toBe(10);
+        expect(elig.remainingDays).toBe(7);
+      },
+    );
+
+    await withVisualHarness(
+      "view=complete-setup&scenario=free-new-account-5d&oauthReturn=1",
+      async (win, doc) => {
+        const elig = win.__ONBOARDING_HARNESS__.state.eligibility as SharedBotEligibility;
+        expect(elig.allowed).toBe(true);
+        expect(elig.reason).toBe("eligible");
+        expect(doc.querySelector('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+        expect(doc.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+          t("en", "onboarding.page.willBind", { name: "Official Shared Reviewer" }),
+        );
+      },
+    );
+
+    await withVisualHarness(
+      "view=app-detail&scenario=self-hosted",
+      async (_win, doc) => {
+        await click(doc.querySelector('[data-slot="app-chain-add"]'));
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          if (doc.body.textContent?.includes("Synth Visual")) break;
+          await act(async () => {
+            await Bun.sleep(0);
+          });
+        }
+        const dialog = doc.querySelector('[role="dialog"]');
+        expect(dialog?.textContent).toContain("studio-byok-bot");
+        expect(dialog?.textContent).toContain("Synth Visual");
+      },
+      "/dashboard/ws_synth_visual/apps/app-row-1",
+    );
   });
 
   test("member-readonly sharedChoice eligible follows plan eligibility, not viewer role", async () => {
