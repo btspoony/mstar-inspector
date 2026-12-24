@@ -428,6 +428,200 @@ describe("the zero-target empty state (mounted)", () => {
   });
 });
 
+describe("the zero-target onboarding card (Task 3)", () => {
+  const installUrl = "https://github.com/apps/acme-inspector/installations/new";
+  const renderEmpty = (onboarding?: { installHref: string | null; canManage: boolean }): string =>
+    withLocation("/dashboard/acme/repos", () =>
+      renderToStaticMarkup(
+        createElement(TargetsView, {
+          locale: "en",
+          state: "ok",
+          targets: [],
+          onRetry: () => {},
+          ...(onboarding === undefined ? {} : { onboarding }),
+        }),
+      ),
+    );
+
+  test("renders the 2-step card alongside the fixed row and the existing EmptyState semantics", () => {
+    const raw = renderEmpty({ installHref: installUrl, canManage: true });
+    const markup = raw.replaceAll("&amp;", "&");
+    expect(markup).toContain('data-slot="repos-onboarding-card"');
+    expect(markup).toContain(`aria-label="${t("en", "targets.emptyOnboarding.stepGroupLabel")}"`);
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.stepInstall"));
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.stepConfigure"));
+    expect(markup).toContain(t("en", "targets.allRepositories"));
+    expect(markup).toContain("0 repositories");
+    expect(markup).toContain(t("en", "targets.emptyTitle"));
+    expect(markup).toContain(t("en", "targets.emptyDescription"));
+    const primary = /<a [^>]*data-slot="repos-onboarding-primary"[^>]*>/.exec(markup);
+    expect(primary).not.toBeNull();
+    expect(primary?.[0]).toContain(`href="${installUrl}"`);
+    expect(primary?.[0]).not.toContain("target=");
+    expect(markup).toContain('data-slot="repos-onboarding-manage" href="/dashboard/acme/apps"');
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.manage"));
+  });
+
+  test("renders a fallback button instead of an install link when installHref is null", () => {
+    const markup = renderEmpty({ installHref: null, canManage: true });
+    const primary = /<button [^>]*data-slot="repos-onboarding-primary"[^>]*>/.exec(markup);
+    expect(primary).not.toBeNull();
+    expect(primary?.[0]).toContain('type="button"');
+    expect(markup).not.toContain('data-slot="repos-onboarding-primary" href=');
+  });
+
+  test("Member read-only disables the primary CTA and shows a role=note notice", () => {
+    const markup = renderEmpty({ installHref: installUrl, canManage: false });
+    expect(markup).toContain("disabled");
+    expect(markup).not.toContain('data-slot="repos-onboarding-primary" href=');
+    expect(markup).toContain('role="note"');
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.readOnly"));
+  });
+
+  test("empty TargetsPage reads /api/apps once for the slug and renders the same-tab GitHub link", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload([availableCard({ slug: "acme-inspector" })], {
+          bot_id: "bot-1",
+          github_app_id: 9401,
+          platform_app: {
+            id: "bot-1",
+            github_app_id: 9401,
+            name: "Acme Inspector",
+            slug: "acme-inspector",
+            installed: true,
+          },
+        });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const primary = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+      expect(primary?.tagName).toBe("A");
+      expect(primary?.getAttribute("href")).toBe(installUrl);
+      expect(primary?.getAttribute("target")).toBeNull();
+      const appsReads = view.sent.filter((wire) => wire.url.endsWith("/api/apps"));
+      expect(appsReads).toHaveLength(1);
+      expect(appsReads[0]?.method).toBe("GET");
+      expect(view.sent.filter((wire) => wire.method !== "GET")).toHaveLength(0);
+      const manage = view.win.document.querySelector('[data-slot="repos-onboarding-manage"]');
+      expect(manage?.getAttribute("href")).toBe("/dashboard/acme/apps");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("fallback primary button navigates in the same tab to /apps via spaClick", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) return appsWirePayload([availableCard()], null);
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+    scope.PopStateEvent = (view.win as unknown as Record<string, unknown>).PopStateEvent ?? view.win.Event;
+    try {
+      const primary = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+      expect(primary?.tagName).toBe("BUTTON");
+      await view.click(primary as unknown as DomElement | undefined);
+      expect(view.win.location.pathname).toBe("/dashboard/acme/apps");
+    } finally {
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+      await view.unmount();
+    }
+  });
+
+  test("Member empty workspace disables the CTA, shows the note and issues no writes", async () => {
+    const memberBoot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
+    };
+    const view = await mountTargets(createElement(TargetsPage, { boot: memberBoot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload([availableCard()], {
+          bot_id: "bot-1",
+          github_app_id: 9401,
+          platform_app: {
+            id: "bot-1",
+            github_app_id: 9401,
+            name: "Acme Inspector",
+            slug: "acme-inspector",
+            installed: true,
+          },
+        });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const primary = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]') as unknown as DomElement | null;
+      expect(primary?.tagName).toBe("BUTTON");
+      expect(primary?.hasAttribute("disabled")).toBe(true);
+      expect(view.win.document.querySelector('[data-slot="repos-onboarding-card"] [role="note"]')?.textContent).toBe(
+        t("en", "targets.emptyOnboarding.readOnly"),
+      );
+      expect(view.sent.some((wire) => wire.method !== "GET")).toBe(false);
+      const addButtons = [...view.win.document.querySelectorAll("button")].filter(
+        (button) => button.textContent === t("en", "targets.add"),
+      );
+      expect(addButtons).toHaveLength(0);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("zh_CN empty workspace renders the Chinese stepper, CTA and secondary entry", async () => {
+    const zhBoot: SpaBoot = { ...BOOT, locale: "zh_CN" };
+    const view = await mountTargets(createElement(TargetsPage, { boot: zhBoot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload([availableCard()], {
+          bot_id: "bot-1",
+          github_app_id: 9401,
+          platform_app: {
+            id: "bot-1",
+            github_app_id: 9401,
+            name: "Acme Inspector",
+            slug: "acme-inspector",
+            installed: true,
+          },
+        });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const card = view.win.document.querySelector('[data-slot="repos-onboarding-card"]');
+      const text = card?.textContent ?? "";
+      expect(text).toContain("安装 GitHub App");
+      expect(text).toContain("选 Bot 并启用仓库");
+      expect(text).toContain("前往 GitHub 安装官方应用");
+      expect(text).toContain("前往应用与机器人管理");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("a non-empty workspace issues no /api/apps mount read and renders no onboarding card", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) return appsWirePayload();
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [row()] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(view.sent.filter((wire) => wire.url.endsWith("/api/apps"))).toHaveLength(0);
+      expect(view.win.document.querySelector('[data-slot="repos-onboarding-card"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
 describe("list helpers", () => {
   test("the count pill pluralizes on the live target count", () => {
     expect(repositoryCountLabel("en", 0)).toBe("0 repositories");

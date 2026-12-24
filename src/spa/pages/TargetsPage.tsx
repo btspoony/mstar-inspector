@@ -13,6 +13,7 @@ import { ArrowLeft, ArrowUpRight, Check, RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import {
   Button,
+  Card,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -46,6 +47,7 @@ import { spaClick } from "../spa-click";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
+import { appInstallHref } from "../components/AppInstallIdentity";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { settingsErrorMessage } from "./settings-helpers";
@@ -178,6 +180,7 @@ export function TargetsView({
   onRetry,
   addControl,
   onAdd,
+  onboarding,
 }: {
   locale: SpaBoot["locale"];
   state: "ok" | "error";
@@ -185,10 +188,14 @@ export function TargetsView({
   onRetry: () => void;
   addControl?: ReactNode;
   onAdd?: () => void;
+  onboarding?: { installHref: string | null; canManage: boolean };
 }) {
   const all = targets ?? [];
   const base = apiBase();
   const allHref = `${base}/repos/all`;
+  const appsHref = `${base}/apps`;
+  const onboardingInstallHref = onboarding?.installHref ?? null;
+  const onboardingCanManage = onboarding?.canManage ?? true;
   const [uninstalledOnly, setUninstalledOnly] = useState(false);
   const uninstalledCount = all.filter((target) => target.repo_id === null).length;
   useEffect(() => {
@@ -330,17 +337,79 @@ export function TargetsView({
             }}
           />
           {all.length === 0 ? (
-            <EmptyState
-              title={t(locale, "targets.emptyTitle")}
-              description={t(locale, "targets.emptyDescription")}
-              action={
-                onAdd === undefined ? undefined : (
-                  <Button type="button" onClick={onAdd}>
-                    {t(locale, "targets.add")}
-                  </Button>
-                )
-              }
-            />
+            <>
+              <EmptyState
+                title={t(locale, "targets.emptyTitle")}
+                description={t(locale, "targets.emptyDescription")}
+                action={
+                  onAdd === undefined ? undefined : (
+                    <Button type="button" onClick={onAdd}>
+                      {t(locale, "targets.add")}
+                    </Button>
+                  )
+                }
+              />
+              <Card data-slot="repos-onboarding-card" className="gap-4 p-6">
+                <div
+                  role="group"
+                  aria-label={t(locale, "targets.emptyOnboarding.stepGroupLabel")}
+                  className="flex flex-wrap items-center gap-2 text-sm font-medium"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <span className="inline-flex size-5 items-center justify-center rounded-full border border-(--tone-accent-border) bg-(--tone-accent-bg) text-xs font-semibold text-(--tone-accent-fg) tabular-nums">
+                      1
+                    </span>
+                    <span>{t(locale, "targets.emptyOnboarding.stepInstall")}</span>
+                  </span>
+                  <span aria-hidden="true" className="text-muted-foreground">→</span>
+                  <span className="inline-flex items-center gap-2">
+                    <span className="inline-flex size-5 items-center justify-center rounded-full border border-(--border-subtle) bg-(--surface-inset) text-xs font-semibold text-muted-foreground tabular-nums">
+                      2
+                    </span>
+                    <span>{t(locale, "targets.emptyOnboarding.stepConfigure")}</span>
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <h2 className="text-base font-semibold">{t(locale, "targets.emptyOnboarding.title")}</h2>
+                  <p className="text-sm text-muted-foreground">
+                    {t(locale, "targets.emptyOnboarding.description")}
+                  </p>
+                </div>
+                {onboardingCanManage ? null : (
+                  <p role="note" className="text-sm text-muted-foreground">
+                    {t(locale, "targets.emptyOnboarding.readOnly")}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-3">
+                  {onboardingCanManage && onboardingInstallHref !== null ? (
+                    <Button asChild>
+                      <a data-slot="repos-onboarding-primary" href={onboardingInstallHref}>
+                        {t(locale, "targets.emptyOnboarding.primary")}
+                      </a>
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      data-slot="repos-onboarding-primary"
+                      disabled={!onboardingCanManage}
+                      onClick={(event) => {
+                        if (onboardingCanManage) spaClick(appsHref, event);
+                      }}
+                    >
+                      {t(locale, "targets.emptyOnboarding.primary")}
+                    </Button>
+                  )}
+                  <a
+                    data-slot="repos-onboarding-manage"
+                    href={appsHref}
+                    onClick={(event) => spaClick(appsHref, event)}
+                    className="text-sm text-muted-foreground no-underline hover:text-foreground hover:underline"
+                  >
+                    {t(locale, "targets.emptyOnboarding.manage")}
+                  </a>
+                </div>
+              </Card>
+            </>
           ) : null}
           {all.length > 0 && rows.length === 0 ? (
             <p className="text-sm text-muted-foreground">
@@ -1345,24 +1414,36 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     setNotice(null);
   }, [base, locale]);
   /**
-   * The App options exist for the add dialog alone, so they are read when that
-   * dialog opens — never as a second mount-time waterfall behind the list.
+   * The App options feed the add dialog (read on open) and the empty state's
+   * install CTA (read once on the zero-target face), never non-empty mount.
    */
+  const appsInFlightRef = useRef<Promise<void> | null>(null);
   const loadApps = useCallback(async (): Promise<void> => {
-    const stamp = ++appsRequestRef.current;
-    setAppsLoading(true);
+    // Share one in-flight read: the empty-state card and a dialog opened while
+    // that read is pending must not consume the same response twice.
+    if (appsInFlightRef.current !== null) return appsInFlightRef.current;
+    const task = (async () => {
+      const stamp = ++appsRequestRef.current;
+      setAppsLoading(true);
+      try {
+        const loadedApps = await loadRepositoryApps(base);
+        if (stamp !== appsRequestRef.current) return;
+        setApps(loadedApps?.apps ?? []);
+        setDefaultApp(loadedApps?.defaultApp ?? null);
+        setAppsFailed(loadedApps === null);
+      } catch {
+        if (stamp !== appsRequestRef.current) return;
+        setApps([]);
+        setAppsFailed(true);
+      } finally {
+        if (stamp === appsRequestRef.current) setAppsLoading(false);
+      }
+    })();
+    appsInFlightRef.current = task;
     try {
-      const loadedApps = await loadRepositoryApps(base);
-      if (stamp !== appsRequestRef.current) return;
-      setApps(loadedApps?.apps ?? []);
-      setDefaultApp(loadedApps?.defaultApp ?? null);
-      setAppsFailed(loadedApps === null);
-    } catch {
-      if (stamp !== appsRequestRef.current) return;
-      setApps([]);
-      setAppsFailed(true);
+      await task;
     } finally {
-      if (stamp === appsRequestRef.current) setAppsLoading(false);
+      if (appsInFlightRef.current === task) appsInFlightRef.current = null;
     }
   }, [base]);
   useEffect(() => {
@@ -1371,6 +1452,14 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   useEffect(() => {
     if (dialogOpen) void loadApps();
   }, [dialogOpen, loadApps]);
+  // The empty face's install CTA needs the default App's slug, so the zero-target
+  // list reads /api/apps once per workspace base. Non-empty lists never read it here.
+  const emptyAppsBaseRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (state !== "ok" || targets === null || targets.length > 0 || emptyAppsBaseRef.current === base) return;
+    emptyAppsBaseRef.current = base;
+    void loadApps();
+  }, [state, targets, loadApps, base]);
   const existingRepoIds = useMemo(
     () => new Set((targets ?? []).map((target) => target.repo_id).filter((id): id is number => id !== null)),
     [targets],
@@ -1393,6 +1482,13 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
         targets={targets}
         onRetry={() => void load()}
         onAdd={canManage ? () => setDialogOpen(true) : undefined}
+        onboarding={{
+          installHref:
+            state === "ok" && targets !== null && targets.length === 0
+              ? appInstallHref(defaultApp?.platform_app?.slug ?? null)
+              : null,
+          canManage: canManageHere(boot),
+        }}
         addControl={
           canManage ? (
             <div className="flex flex-col items-end gap-2">

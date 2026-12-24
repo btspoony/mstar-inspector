@@ -447,6 +447,17 @@ export const zhCN: WorkspaceDictionary = {
     },
     emptyTitle: "还没有仓库",
     emptyDescription: "添加一个你的应用已安装的仓库。",
+    emptyOnboarding: {
+      stepGroupLabel: "安装步骤",
+      stepInstall: "安装 GitHub App",
+      stepConfigure: "选 Bot 并启用仓库",
+      title: "安装官方应用，1 步完成首装",
+      description:
+        "同标签页跳转 GitHub 完成安装后，自动通过单次 OAuth 返回 1 屏完成页：选择官方共享 Bot 或自带 Key，并确认要启用的仓库。",
+      primary: "前往 GitHub 安装官方应用",
+      manage: "前往应用与机器人管理",
+      readOnly: "需要工作区 Owner 或 Admin 权限才能安装 GitHub App。",
+    },
     allRepositories: "所有仓库",
     allRepositoriesMeta: "工作区默认配置 · 全局洞察与 PR",
     repositoryCount: "0 个仓库",

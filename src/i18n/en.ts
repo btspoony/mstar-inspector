@@ -486,6 +486,17 @@ export const en = {
     },
     emptyTitle: "No repositories yet",
     emptyDescription: "Add one of the repositories your App is installed on.",
+    emptyOnboarding: {
+      stepGroupLabel: "Setup steps",
+      stepInstall: "Install GitHub App",
+      stepConfigure: "Pick Bot & enable repos",
+      title: "Install the official app and start reviewing in 1 step",
+      description:
+        "Install in the same tab on GitHub and return via a single OAuth to a 1-screen finish page to choose your Bot and confirm repositories.",
+      primary: "Install official app on GitHub",
+      manage: "Go to Apps & Bots",
+      readOnly: "Workspace Owner or Admin permission is required to install a GitHub App.",
+    },
     allRepositories: "All repositories",
     allRepositoriesMeta: "Workspace defaults · global insights and PRs",
     repositoryCount: "0 repositories",
