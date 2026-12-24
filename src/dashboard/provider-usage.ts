@@ -47,7 +47,7 @@ import { LEGACY_PROVIDER_IDS } from "../contracts/provider-catalog.generated";
 import { VERIFY_TIMEOUT_MS, VERIFY_USER_AGENT, type VerifyFetch } from "./provider-verify";
 
 /** Probe outcome vocabulary (closed: callers render exactly these four faces). */
-export type UsageStatus = "ok" | "absent" | "unauthorized" | "error";
+type UsageStatus = "ok" | "absent" | "unauthorized" | "error";
 
 /** One normalized limit. Window and balance limits share the wire shape so the
  *  dialog has one list to render. */
