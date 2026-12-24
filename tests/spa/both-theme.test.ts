@@ -725,7 +725,6 @@ const SURFACES: readonly Surface[] = [
         createElement(ReviewEstimateStrip, {
           locale: "en",
           estimates: ONBOARDING_ESTIMATES,
-          variant: "full",
         }),
       ),
   },

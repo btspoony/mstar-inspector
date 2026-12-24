@@ -676,7 +676,7 @@ function SaasPlanUsage({
               </span>
             </div>
           ) : null}
-          <ReviewEstimateStrip locale={locale} estimates={usage.review_estimates} variant="full" />
+          <ReviewEstimateStrip locale={locale} estimates={usage.review_estimates} />
         </section>
       ) : null}
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />

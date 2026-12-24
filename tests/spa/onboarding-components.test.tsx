@@ -471,7 +471,7 @@ describe("BotCompareCards", () => {
         t(locale, "onboarding.estimateBoxSub", { credits: "37.00", cost: "1.00" }),
       );
       expect(byokBox.textContent).toContain(
-        t(locale, "onboarding.estimateBoxSubByok", { credits: "37.00", cost: "0.08" }),
+        t(locale, "onboarding.estimateBoxSubByok", { credits: "37.00", cost: "0.08", rate: "8" }),
       );
 
       for (const tier of ["quick", "standard", "deep"] as const) {
@@ -597,6 +597,29 @@ describe("BotCompareCards", () => {
     expect(choices).toEqual([]);
     expect(used).toBe(0);
     expect(reverified).toBe(0);
+  });
+
+  test("BYOK estimate sub-line derives the rate label from byokRateBps", async () => {
+    const byokBoxText = async (byokRateBps: number, locale: Locale) => {
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: { ...makeEstimates(), byokRateBps },
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      return m.container.querySelector('[data-choice="byok"] [data-variant="card"]')?.textContent ?? "";
+    };
+    const en500 = await byokBoxText(500, "en");
+    expect(en500).toContain("(5% rate)");
+    expect(en500).not.toContain("(8% rate)");
+    expect(await byokBoxText(800, "en")).toContain("(8% rate)");
+    expect(await byokBoxText(1250, "en")).toContain("(12.5% rate)");
+    expect(await byokBoxText(500, "zh_CN")).toContain("(5% 费率)");
   });
 });
 
@@ -980,34 +1003,12 @@ describe("QuickSetupPanel", () => {
 
 describe("ReviewEstimateStrip", () => {
   for (const locale of ["en", "zh_CN"] as const satisfies readonly Locale[]) {
-    test(`compact shows Standard + Credits/review and expands three tiers in ${locale}`, async () => {
-      const estimates = makeEstimates(240, 3000);
-      const m = await mountTracked(
-        createElement(ReviewEstimateStrip, {
-          locale,
-          estimates,
-          variant: "compact",
-        }),
-      );
-      expect(m.container.firstChild).not.toBeNull();
-      expect(m.container.textContent).toContain(String(estimates.shared.standard.reviews));
-      expect(m.container.textContent).toContain(
-        creditPerReview(estimates.shared.standard.costMicros),
-      );
-      expect(m.container.querySelector("details")).not.toBeNull();
-      for (const tier of ["quick", "standard", "deep"] as const) {
-        expect(m.container.querySelectorAll(`[data-tier="${tier}"]`).length).toBeGreaterThan(0);
-      }
-      expect(m.container.textContent ?? "").not.toMatch(/\bRP\b/);
-    });
-
     test(`full shows shared vs BYOK Standard comparison and three-tier table in ${locale}`, async () => {
       const estimates = makeEstimates(120, 1500);
       const m = await mountTracked(
         createElement(ReviewEstimateStrip, {
           locale,
           estimates,
-          variant: "full",
         }),
       );
       expect(m.container.textContent).toContain(String(estimates.shared.standard.reviews));
@@ -1026,14 +1027,10 @@ describe("ReviewEstimateStrip", () => {
     });
   }
 
-  test("estimates === null renders nothing for either variant", async () => {
-    const compact = await mountTracked(
-      createElement(ReviewEstimateStrip, { locale: "en", estimates: null, variant: "compact" }),
+  test("estimates === null renders nothing", async () => {
+    const m = await mountTracked(
+      createElement(ReviewEstimateStrip, { locale: "en", estimates: null }),
     );
-    const full = await mountTracked(
-      createElement(ReviewEstimateStrip, { locale: "en", estimates: null, variant: "full" }),
-    );
-    expect(compact.container.innerHTML).toBe("");
-    expect(full.container.innerHTML).toBe("");
+    expect(m.container.innerHTML).toBe("");
   });
 });

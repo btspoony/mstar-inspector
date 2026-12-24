@@ -14,51 +14,11 @@ export function estimateTierLabel(locale: Locale, tier: TierKey): string {
 export type ReviewEstimateStripProps = {
   locale: Locale;
   estimates: ReviewEstimates | null;
-  variant: "compact" | "full";
 };
 
-export function ReviewEstimateStrip({ locale, estimates, variant }: ReviewEstimateStripProps) {
+export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripProps) {
   if (estimates === null) return null;
   const rows = estimateTierRows(estimates);
-
-  if (variant === "compact") {
-    return (
-      <div data-slot="review-estimate-strip" data-variant="compact" className="flex flex-col gap-2 text-sm">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <span className="text-xs text-muted-foreground">{t(locale, "onboarding.estimateStripLabel")}</span>
-        </div>
-        <div className="flex flex-wrap items-baseline gap-2">
-          <strong className="text-lg font-semibold text-foreground">
-            {t(locale, "onboarding.standardReviewsSummary", { count: estimates.shared.standard.reviews })}
-          </strong>
-          <span className="text-xs text-muted-foreground">
-            {t(locale, "onboarding.creditsPerReview", {
-              cost: creditPerReview(estimates.shared.standard.costMicros),
-            })}
-          </span>
-        </div>
-        <details
-          className="rounded-sm border border-(--border-subtle) bg-(--surface-inset) px-3 py-2"
-          onClick={(event) => event.stopPropagation()}
-        >
-          <summary className="cursor-pointer text-xs font-medium text-(--tone-accent-fg)">
-            {t(locale, "onboarding.breakdownSummary")}
-          </summary>
-          <ul className="mt-2 flex flex-col gap-1 text-xs">
-            {rows.map((row) => (
-              <li key={row.tier} data-tier={row.tier} className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium">{estimateTierLabel(locale, row.tier)}</span>
-                <span>
-                  {t(locale, "onboarding.reviewsCount", { count: row.shared.reviews })} ·{" "}
-                  {t(locale, "onboarding.creditsPerReview", { cost: creditPerReview(row.shared.costMicros) })}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </details>
-      </div>
-    );
-  }
 
   return (
     <div

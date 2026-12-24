@@ -103,6 +103,7 @@ function CardEstimateBox({
     CREDIT_MICROS_PER_CREDIT
   ).toFixed(2);
   const cost = creditPerReview(standard.costMicros);
+  const rate = String(Number((estimates.byokRateBps / 100).toFixed(2)));
   return (
     <div
       data-slot="review-estimate-strip"
@@ -116,6 +117,7 @@ function CardEstimateBox({
         {t(locale, kind === "byok" ? "onboarding.estimateBoxSubByok" : "onboarding.estimateBoxSub", {
           credits,
           cost,
+          rate,
         })}
       </span>
       <details className="text-xs" onClick={(event) => event.stopPropagation()}>
