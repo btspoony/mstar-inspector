@@ -42,10 +42,10 @@ export const MANIFEST_STATE_COOKIE = "__Host-mstar-manifest-state";
 export const MANIFEST_HOLD_COOKIE = "__Host-mstar-manifest-hold";
 export const MANIFEST_STATE_MAX_AGE_SEC = 600;
 export const MANIFEST_HOLD_MAX_AGE_SEC = 600;
-export const GITHUB_MANIFEST_CREATE_URL = "https://github.com/settings/apps/new";
+const GITHUB_MANIFEST_CREATE_URL = "https://github.com/settings/apps/new";
 
 /** The App's user-authorization redirect — GitHub refuses authorize without it. */
-export const APP_USER_AUTHORIZATION_CALLBACK_PATH = "/dashboard/oauth/app-callback";
+const APP_USER_AUTHORIZATION_CALLBACK_PATH = "/dashboard/oauth/app-callback";
 
 /**
  * Per-cookie budget browsers enforce (RFC 6265 §6.1). The limit applies to the
@@ -84,7 +84,7 @@ function errorType(err: unknown): string {
 }
 
 
-export type ManifestPayload = {
+type ManifestPayload = {
   name: string;
   url: string;
   hook_attributes: { url: string };
@@ -102,8 +102,8 @@ export type ManifestPayload = {
   };
 };
 /** Manifest App name prefix; GitHub rejects App names over 34 characters. */
-export const APP_NAME_PREFIX = "mstar-inspector-";
-export const GITHUB_APP_NAME_MAX_LENGTH = 34;
+const APP_NAME_PREFIX = "mstar-inspector-";
+const GITHUB_APP_NAME_MAX_LENGTH = 34;
 
 /**
  * Manifest App name: prefix + login, truncated to GitHub's 34-char cap.
@@ -168,7 +168,7 @@ export function buildManifestCreateUrl(state: string): string {
 }
 
 
-export type ManifestStatePayload = {
+type ManifestStatePayload = {
   appId: string;
   workspaceId: string;
 };
@@ -373,7 +373,7 @@ export async function encryptHoldValue(payload: ManifestHoldPayload, secret: str
  * attributes. `too_large` is a refusal, not a truncation — a silently shortened
  * cookie would fail to decrypt at the commit and strand the flow.
  */
-export type ManifestHoldCookie =
+type ManifestHoldCookie =
   | { kind: "ok"; cookie: string; bytes: number }
   | { kind: "too_large"; bytes: number };
 
