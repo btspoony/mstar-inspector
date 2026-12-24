@@ -264,6 +264,7 @@ const repo = (id: number, admin: unknown = true): RepoRow => ({
 function stubGithub(
   options: {
     user?: string;
+    userCreatedAt?: string | null;
     userStatus?: 200 | 500;
     exchange?: "ok" | "reject";
     repos?: RepoRow[] | null;
@@ -332,7 +333,12 @@ function stubGithub(
     }
     if (url === "https://api.github.com/user") {
       if (options.userStatus === 500) return json({ message: "boom" }, 500);
-      return json({ login: user, name: null, id: 1 });
+      return json({
+        login: user,
+        name: null,
+        id: 1,
+        ...(options.userCreatedAt === undefined ? {} : { created_at: options.userCreatedAt }),
+      });
     }
     if (new RegExp(`^https://api\\.github\\.com/user/installations/${INSTALLATION}/repositories\\?`).test(url)) {
       options.onRepos?.();
@@ -970,6 +976,31 @@ describe("credentialed attach and connect use installation visibility", () => {
     expect(boundTo(db)).toBeNull();
     expect(github.calls.some((url) => /\/user\/memberships|\/orgs\//.test(url))).toBe(false);
     expect(github.calls.some((url) => url.includes("/repositories"))).toBe(false);
+  });
+
+  test("a successful callback persists the GitHub account creation instant", async () => {
+    const db = await world();
+    stubGithub({ installations: [{ id: INSTALLATION }], userCreatedAt: "2020-01-02T03:04:05Z" });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(
+      db.raw.query("SELECT github_created_at AS v FROM users WHERE github_login = 'alice'").get(),
+    ).toEqual({ v: "2020-01-02T03:04:05.000Z" });
+  });
+
+  test("a callback without created_at preserves the stored account creation instant", async () => {
+    const db = await world();
+    db.raw
+      .prepare("UPDATE users SET github_created_at = '2020-01-02T03:04:05.000Z' WHERE github_login = 'alice'")
+      .run();
+    stubGithub({ installations: [{ id: INSTALLATION }] });
+    const minted = await mint({ intent: "attach" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(
+      db.raw.query("SELECT github_created_at AS v FROM users WHERE github_login = 'alice'").get(),
+    ).toEqual({ v: "2020-01-02T03:04:05.000Z" });
   });
 
   test("attach fails closed when the installation is not visible", async () => {

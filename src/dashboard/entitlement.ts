@@ -1,5 +1,9 @@
 import type { DeploymentMode } from "../worker/env";
-import { getProAppLimit } from "./runtime-config-store";
+import {
+  FREE_SHARED_BOT_ALLOWED_KEY,
+  getFreeSharedBotAllowed,
+  getProAppLimit,
+} from "./runtime-config-store";
 import type { WorkspaceStoreD1 } from "./workspace-store";
 import { isPaidRowEntitledAt } from "../contracts/billing";
 
@@ -129,7 +133,11 @@ export function workspacePlanStatement(
   return db
     .prepare(
       `SELECT p.id AS id, p.name AS name, p.included_members AS includedMembers,
-              p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace
+              CASE WHEN p.id = ?2 THEN
+                CASE WHEN (SELECT value FROM review_runtime_settings WHERE key = ?4) = '0'
+                     THEN 0 ELSE 1 END
+              ELSE p.shared_bot_allowed END AS sharedBotAllowed,
+              p.apps_per_workspace AS appsPerWorkspace
          FROM plans p
          LEFT JOIN workspace_subscriptions s
            ON s.plan_id = p.id AND s.workspace_id = ?1 AND s.status = 'active'
@@ -148,7 +156,7 @@ export function workspacePlanStatement(
         ORDER BY (s.workspace_id IS NOT NULL) DESC
         LIMIT 1`,
     )
-    .bind(workspaceId, FREE_PLAN_ID, now.toISOString());
+    .bind(workspaceId, FREE_PLAN_ID, now.toISOString(), FREE_SHARED_BOT_ALLOWED_KEY);
 }
 
 /** Decode the row returned by {@link workspacePlanStatement} (with `includeAppCaps: false` semantics). */
@@ -256,6 +264,19 @@ export async function resolveWorkspacePlans(
       free = planLimits(row);
     }
     resolved.set(id, free);
+  }
+
+  // Free's shared-bot capability is the live runtime switch, not the frozen
+  // catalogue column. Read at most once and only when a Free row resolved.
+  let freeSharedBotAllowed: boolean | null = null;
+  for (const [workspaceId, limits] of resolved) {
+    if (limits.id !== FREE_PLAN_ID) continue;
+    if (freeSharedBotAllowed === null) {
+      freeSharedBotAllowed = (await getFreeSharedBotAllowed(db)).value;
+    }
+    if (limits.sharedBotAllowed !== freeSharedBotAllowed) {
+      resolved.set(workspaceId, { ...limits, sharedBotAllowed: freeSharedBotAllowed });
+    }
   }
 
   // The App cap is not the catalogue column for every tier: `free` owns none

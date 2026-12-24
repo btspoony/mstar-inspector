@@ -434,6 +434,80 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     expect(after.plans.find((plan) => plan.id === "pro")?.priceCents).toBe(2900);
   });
 
+  test("free's shared-bot capability follows the runtime switch and appends immutable versions", async () => {
+    const db = fixture();
+    await publishPlan(db, "free");
+    await publishPlan(db, "pro", 2900);
+    const readCatalog = async (): Promise<Record<string, boolean>> => {
+      const res = await call(db, "/ws-acme/api/billing/catalog", {
+        login: "frank",
+        env: commandEnv(),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        plans: Array<{ id: string; sharedBotAllowed: boolean }>;
+      };
+      return Object.fromEntries(body.plans.map((plan) => [plan.id, plan.sharedBotAllowed]));
+    };
+    const freeRows = () =>
+      db.raw
+        .query(
+          `SELECT id, effective_from, price_cents, included_members, apps_per_workspace,
+                  shared_bot_allowed, included_credit_micros, credits_unlimited,
+                  rp_per_credit, byok_rate_bps
+             FROM billing_catalog_versions WHERE plan_id = 'free' ORDER BY effective_from`,
+        )
+        .all() as Array<Record<string, unknown>>;
+    const setSwitch = (value: "0" | "1") =>
+      seed(
+        db,
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.free_shared_bot_allowed', ?, ?, NULL)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        value,
+        TS,
+      );
+
+    const initial = freeRows();
+    expect(initial).toHaveLength(1);
+    expect(initial[0]).toMatchObject({ shared_bot_allowed: 0 });
+
+    expect(await readCatalog()).toEqual({ free: true, pro: true });
+    const afterDefault = freeRows();
+    expect(afterDefault).toHaveLength(2);
+    expect(afterDefault[0]).toEqual(initial[0]!);
+    expect(afterDefault[1]).toMatchObject({
+      effective_from: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      price_cents: 0,
+      included_members: 5,
+      apps_per_workspace: 0,
+      shared_bot_allowed: 1,
+      included_credit_micros: initial[0]!.included_credit_micros,
+      credits_unlimited: 0,
+      rp_per_credit: initial[0]!.rp_per_credit,
+      byok_rate_bps: initial[0]!.byok_rate_bps,
+    });
+
+    expect(await readCatalog()).toEqual({ free: true, pro: true });
+    expect(freeRows()).toHaveLength(2);
+
+    setSwitch("0");
+    expect(await readCatalog()).toEqual({ free: false, pro: true });
+    const afterOff = freeRows();
+    expect(afterOff).toHaveLength(3);
+    expect(afterOff[1]).toEqual(afterDefault[1]!);
+    expect(afterOff[2]).toMatchObject({ shared_bot_allowed: 0 });
+    expect(await readCatalog()).toEqual({ free: false, pro: true });
+    expect(freeRows()).toHaveLength(3);
+
+    setSwitch("1");
+    expect(await readCatalog()).toEqual({ free: true, pro: true });
+    expect(freeRows()).toHaveLength(4);
+    expect(db.raw.query("SELECT shared_bot_allowed AS v FROM plans WHERE id = 'free'").get()).toEqual({
+      v: 0,
+    });
+  });
+
   test("an unconfigured handoff gateway answers 503 for the catalog", async () => {
     const db = fixture();
     await publishPlan(db, "free");

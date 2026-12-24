@@ -1,4 +1,5 @@
 
+import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { GITHUB_CODE_SHAPE } from "./github-code-shape";
 import { fetchUserInstallations } from "./github-app-metadata";
 
@@ -120,7 +121,12 @@ export async function exchangeCodeForToken(
   return null;
 }
 
-export type GitHubUser = { login: string; name: string | null };
+export type GitHubUser = {
+  login: string;
+  name: string | null;
+  /** RFC3339 `created_at` normalized to UTC ISO-8601, or null when absent/malformed. */
+  githubCreatedAt: string | null;
+};
 
 /** null on any upstream failure or unexpected payload (fail-closed). */
 export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser | null> {
@@ -143,9 +149,15 @@ export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser |
   const data = (await res.json().catch(() => null)) as {
     login?: unknown;
     name?: unknown;
+    created_at?: unknown;
   } | null;
   if (data && typeof data.login === "string" && data.login.length > 0) {
-    return { login: data.login, name: typeof data.name === "string" ? data.name : null };
+    return {
+      login: data.login,
+      name: typeof data.name === "string" ? data.name : null,
+      githubCreatedAt:
+        typeof data.created_at === "string" ? normalizeRfc3339(data.created_at) ?? null : null,
+    };
   }
   logOAuthFailure("user_fetch", "unexpected_payload");
   return null;

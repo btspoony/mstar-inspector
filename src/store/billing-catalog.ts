@@ -503,6 +503,64 @@ export async function planCatalogMaterializationForQuota(
   return { versions, statements };
 }
 
+/** The outcome of reconciling Free's frozen shared-bot term with the runtime switch. */
+export type FreeSharedBotCatalogOutcome = {
+  outcome: "appended" | "unchanged" | "no-snapshot";
+  catalogVersionId: string | null;
+  effectiveFrom: string | null;
+  sharedBotAllowed: boolean;
+};
+
+/**
+ * Append an immutable Free catalog version when the runtime shared-bot switch
+ * differs from the covering snapshot's frozen term. Every other term is copied
+ * from that covering row; an equal term is `unchanged`, and an unpublished
+ * plan (`no-snapshot`) writes nothing. `plans` is never updated.
+ */
+export async function materializeFreeSharedBotAllowed(
+  db: D1Like,
+  sharedBotAllowed: boolean,
+  now: Date = new Date(),
+): Promise<FreeSharedBotCatalogOutcome> {
+  const nowIso = now.toISOString();
+  const covering = await coveringSnapshot(db, FREE_PLAN_ID, nowIso);
+  if (covering === null) {
+    return { outcome: "no-snapshot", catalogVersionId: null, effectiveFrom: null, sharedBotAllowed };
+  }
+  if ((covering.shared_bot_allowed !== 0) === sharedBotAllowed) {
+    return {
+      outcome: "unchanged",
+      catalogVersionId: covering.id,
+      effectiveFrom: covering.effective_from,
+      sharedBotAllowed,
+    };
+  }
+  const candidate =
+    nowIso > covering.effective_from
+      ? nowIso
+      : new Date(Date.parse(covering.effective_from) + 1).toISOString();
+  const terms: CatalogTerms = {
+    priceCents: covering.price_cents,
+    includedMembers: covering.included_members,
+    appsPerWorkspace: covering.apps_per_workspace,
+    sharedBotAllowed,
+    includedCreditMicros: covering.included_credit_micros,
+    creditsUnlimited: covering.credits_unlimited !== 0,
+    rpPerCredit: covering.rp_per_credit,
+    byokRateBps: covering.byok_rate_bps,
+  };
+  const results = await db.batch([
+    snapshotInsertStatement(db, FREE_PLAN_ID, candidate, terms, nowIso),
+    snapshotFenceStatement(db, FREE_PLAN_ID, candidate, terms, nowIso),
+  ]);
+  return {
+    outcome: (results[0]?.meta.changes ?? 0) > 0 ? "appended" : "unchanged",
+    catalogVersionId: snapshotId(FREE_PLAN_ID, candidate),
+    effectiveFrom: candidate,
+    sharedBotAllowed,
+  };
+}
+
 /**
  * Resolve the active quota profile at `now`, materialize its due catalog
  * crossings, and return only the versions whose inserts actually changed state.

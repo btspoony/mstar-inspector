@@ -276,6 +276,7 @@ import {
   isLoginRemoved,
   parseLoginList,
   signInDashboardUser,
+  updateUserGithubCreatedAt,
   updateWorkspaceMemberRole,
   userByLoginStatement,
   type DashboardD1,
@@ -1262,6 +1263,7 @@ dashboardApp.get("/oauth/callback", async (c) => {
     c.header("Set-Cookie", undefined);
     return c.html(removedPage(user.login, requestLocale(c)), 403);
   }
+  await updateUserGithubCreatedAt(db, user.login, user.githubCreatedAt);
   const session = await createSessionValue(user.login, user.name, secrets.sessionSecret);
   c.header("Set-Cookie", serializeCookie(SESSION_COOKIE, session, SESSION_MAX_AGE_SEC), {
     append: true,
@@ -7349,6 +7351,7 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   }
   const actorUserId = access.user.id;
+  await updateUserGithubCreatedAt(db, user.login, user.githubCreatedAt);
 
   if (state.intent === "attach") {
     // A local removed tombstone is authoritative even when GitHub no longer

@@ -6,6 +6,8 @@ export type DashboardUserRow = {
   role: "admin" | "member";
   created_at: string;
   invited_by: string | null;
+  /** Nullable migration 0176 column; present on every row read from the table. */
+  github_created_at?: string | null;
 };
 
 /** One prepared statement of the narrow D1 face below. */
@@ -124,6 +126,7 @@ export async function createUser(
     role: user.role,
     created_at: new Date().toISOString(),
     invited_by: user.invitedBy ?? null,
+    github_created_at: null,
   };
   let inserted: DashboardD1BatchResult;
   try {
@@ -287,6 +290,26 @@ export async function updateWorkspaceMemberRole(
   return result.meta.changes > 0;
 }
 
+/**
+ * Persist the GitHub account creation instant captured at OAuth sign-in.
+ * COALESCE semantics: a non-null value overwrites, a null preserves whatever
+ * was already stored. Matches the login case-insensitively.
+ */
+export async function updateUserGithubCreatedAt(
+  db: DashboardD1,
+  login: string,
+  createdAt: string | null,
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE users SET github_created_at = COALESCE(?, github_created_at)
+        WHERE github_login = ? COLLATE NOCASE`,
+    )
+    .bind(createdAt, login)
+    .run();
+  return result.meta.changes > 0;
+}
+
 /** Total users rows on the deployment (any role) — fixtures and tests. */
 export async function countUsers(db: DashboardD1): Promise<number> {
   const row = await db.prepare("SELECT COUNT(*) AS n FROM users").first<{ n: number }>();
@@ -305,6 +328,7 @@ async function signInCreateUser(db: DashboardD1, login: string): Promise<SignInD
     role: "member",
     created_at: new Date().toISOString(),
     invited_by: null,
+    github_created_at: null,
   };
   let changes: number;
   try {
