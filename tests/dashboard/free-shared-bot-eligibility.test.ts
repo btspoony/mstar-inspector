@@ -122,7 +122,7 @@ describe("resolveFreeSharedBotEligibility — the pure decision table", () => {
     ).toMatchObject({ allowed: false, reason: "not_in_plan" });
   });
 
-  test("Pro and Unlimited are never age-blocked; self-hosted is always eligible", () => {
+  test("Pro and Unlimited are never age-blocked; self-hosted allows without an age check", () => {
     for (const planId of ["pro", "unlimited"]) {
       expect(
         resolveFreeSharedBotEligibility(input({ planId, ownerGithubCreatedAt: daysBefore(5) })),
@@ -151,8 +151,8 @@ describe("resolveFreeSharedBotEligibility — the pure decision table", () => {
       ),
     ).toEqual({
       allowed: true,
-      reason: "eligible",
-      minGithubAgeDays: 30,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
       currentAccountAgeDays: null,
       remainingDays: null,
     });
@@ -364,7 +364,13 @@ describe("dashboard boundaries return truthful shared_bot_eligibility", () => {
         await request(env, "GET", "/dashboard/default/api/review-bots")
       ).json()) as EligibilityPayload;
       expect(body.shared_bot_allowed).toBe(true);
-      expect(body.shared_bot_eligibility).toMatchObject({ allowed: true, reason: "eligible" });
+      expect(body.shared_bot_eligibility).toMatchObject({
+        allowed: true,
+        reason: "not_in_plan",
+        minGithubAgeDays: 0,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      });
       db.raw.close();
     }
   });

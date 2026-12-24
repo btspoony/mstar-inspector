@@ -149,8 +149,8 @@ export function resolveFreeSharedBotEligibility(
   if (input.mode === "self-hosted") {
     return {
       allowed: true,
-      reason: "eligible",
-      minGithubAgeDays,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
       currentAccountAgeDays: null,
       remainingDays: null,
     };
