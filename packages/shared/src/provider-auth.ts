@@ -23,6 +23,9 @@
  * - openai-responses.ts:834-835: `${baseUrl}/responses`
  * - judgment/systemone.ts:156,163 + judgment/native.ts:642:
  *   `${baseUrl}/v1/systemone`
+ * - google.ts:41: `${base}/models/${model.id}:streamGenerateContent?alt=sse`
+ * - stream.ts:668-674: `openrouter` routes through OpenAI Responses
+ *   (`/responses`) unless `PI_OPENROUTER_RESPONSES=0` (the runner never sets it).
  * The catalog's opencode-zen protocol base paths (`openai-compat.ts:2276-2293`)
  * only change the upstream baseUrl; the request suffix is the same for every
  * provider in proxy mode.
@@ -165,9 +168,22 @@ function endpointFromCapabilitySet(path: string): string {
 }
 
 /**
+ * Shared wire shape of a Google Generative AI generate-content request:
+ * `${base}/models/${model.id}:streamGenerateContent?alt=sse`.
+ */
+const GOOGLE_GENERATE_CONTENT_PATH_RE = /^\/models\/([A-Za-z0-9._:-]+):streamGenerateContent$/;
+
+/** The model id a Google generate-content pathname carries, or null. */
+export function googleModelFromPath(pathname: string): string | null {
+  return GOOGLE_GENERATE_CONTENT_PATH_RE.exec(pathname)?.[1] ?? null;
+}
+
+/**
  * The single POST pathname the proxy accepts for one provider/api lane.
  * Source-verified against pinned omp 19.8.10 (see file header); the plan's
  * opencode-zen-specific suffixes were catalog base paths, not request paths.
+ * Google Generative AI endpoints are model-scoped and handled by
+ * `endpointMatches`, never by this fixed-path switch.
  */
 export function expectedEndpointPath(provider: {
   runtimeId: string;
@@ -179,14 +195,33 @@ export function expectedEndpointPath(provider: {
       return endpointFromCapabilitySet("/v1/messages");
     case "openai-responses":
     case "azure-openai-responses":
+    case "openrouter":
       return endpointFromCapabilitySet("/responses");
     case "typesafe":
       return endpointFromCapabilitySet("/v1/systemone");
+    case "google-generative-ai":
+      throw new Error(
+        "provider-auth: google-generative-ai endpoints are model-scoped; use endpointMatches",
+      );
     case "openai-completions":
-    case "openrouter":
     default:
       return endpointFromCapabilitySet("/chat/completions");
   }
+}
+
+/**
+ * Whether a request pathname is the endpoint this provider/api lane accepts.
+ * Google Generative AI accepts the model-scoped generate-content shape; every
+ * other lane has one fixed pathname.
+ */
+export function endpointMatches(
+  provider: { runtimeId: string; api: string; custom: boolean },
+  pathname: string,
+): boolean {
+  if (provider.api === "google-generative-ai") {
+    return GOOGLE_GENERATE_CONTENT_PATH_RE.test(pathname);
+  }
+  return pathname === expectedEndpointPath(provider);
 }
 
 /**
@@ -201,8 +236,15 @@ export function composeUpstreamUrl(
 ): { ok: true; url: URL } | { ok: false; reason: string } {
   const baseCheck = validateUpstreamBaseUrl(provider.baseUrl);
   if (!baseCheck.ok) return baseCheck;
-  const expectedPath = expectedEndpointPath(provider);
-  if (incomingPathname !== expectedPath) return { ok: false, reason: "endpoint" };
+  let expectedPath: string;
+  if (provider.api === "google-generative-ai") {
+    const modelId = googleModelFromPath(incomingPathname);
+    if (modelId === null) return { ok: false, reason: "endpoint" };
+    expectedPath = `/models/${modelId}:streamGenerateContent`;
+  } else {
+    expectedPath = expectedEndpointPath(provider);
+    if (incomingPathname !== expectedPath) return { ok: false, reason: "endpoint" };
+  }
 
   let basePath = baseCheck.url.pathname.replace(/\/+$/, "");
   if (provider.api === "anthropic-messages") {

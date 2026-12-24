@@ -38,10 +38,17 @@ export type CapabilityRecord = {
 };
 
 /**
+ * Shared wire shape of a Google Generative AI generate-content request
+ * (`provider-auth.ts` accepts the same shape): model-scoped request path.
+ */
+const GOOGLE_GENERATE_CONTENT_PATH_RE = /^\/models\/([A-Za-z0-9._:-]+):streamGenerateContent$/;
+
+/**
  * Endpoint pathnames the proxy may forward (POST only). Single source shared
  * with the provider adapter: `validateCapabilityRequest` rejects any pathname
- * outside this set, and Task 2's `expectedEndpointPath` returns one of these
- * per provider/lane, so neither module needs to import the other.
+ * outside this set (or the Google generate-content shape), and
+ * `provider-auth.ts`'s `expectedEndpointPath` returns one of these per
+ * provider/lane, so neither module needs to import the other.
  */
 export const CAPABILITY_ENDPOINT_PATHS: readonly string[] = Object.freeze([
   "/v1/messages",
@@ -119,7 +126,8 @@ export type CapabilityCheckResult = { ok: true } | { ok: false; code: Capability
 /**
  * Pure authorization check for one proxied request, in fixed precedence:
  * not armed → expired → max_calls → provider scope → model whitelist →
- * endpoint (POST + `CAPABILITY_ENDPOINT_PATHS`). No IO, no clock read.
+ * endpoint (POST + `CAPABILITY_ENDPOINT_PATHS` or the Google generate-content
+ * shape). No IO, no clock read.
  */
 export function validateCapabilityRequest(
   record: CapabilityRecord | null,
@@ -132,17 +140,16 @@ export function validateCapabilityRequest(
   if (callsUsed >= record.maxCalls) return { ok: false, code: "max_calls" };
   const provider = record.providers.find((entry) => entry.id === request.providerId);
   if (provider === undefined) return { ok: false, code: "scope" };
-  if (request.model !== undefined) {
-    if (
-      !record.models.includes(request.model) ||
-      !provider.models.includes(request.model)
-    ) {
+  const googleModel = GOOGLE_GENERATE_CONTENT_PATH_RE.exec(request.pathname)?.[1];
+  for (const model of [request.model, googleModel]) {
+    if (model === undefined) continue;
+    if (!record.models.includes(model) || !provider.models.includes(model)) {
       return { ok: false, code: "model" };
     }
   }
   const endpointOk =
     request.method.toUpperCase() === "POST" &&
-    CAPABILITY_ENDPOINT_PATHS.includes(request.pathname);
+    (CAPABILITY_ENDPOINT_PATHS.includes(request.pathname) || googleModel !== undefined);
   if (!endpointOk) return { ok: false, code: "endpoint" };
   return { ok: true };
 }

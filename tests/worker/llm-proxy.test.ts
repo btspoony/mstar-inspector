@@ -7,6 +7,7 @@ import {
   type ProxyProviderRecord,
 } from "../../packages/shared/src/capability-token";
 import { LLM_PROXY_HOST } from "../../packages/shared/src/provider-auth";
+import { PROVIDER_CATALOG } from "../../src/contracts/provider-catalog.generated";
 import { createAppConfigStore } from "../../src/dashboard/app-config-store";
 import { createMigratedTestD1, syncSplitPair, type TestD1 } from "../store/helpers";
 
@@ -45,6 +46,40 @@ const CUSTOM_PROVIDER: ProxyProviderRecord = {
   custom: true,
 };
 
+// Mirrors buildCapabilityProviders output: one record per catalog protocol in
+// catalog order, each carrying the union model vocabulary.
+const OPENCODE_ZEN_PROTOCOLS = PROVIDER_CATALOG.opencode!.protocols!;
+const OPENCODE_ZEN_UNION_MODELS = [
+  ...new Set(OPENCODE_ZEN_PROTOCOLS.flatMap((protocol) => protocol.models)),
+];
+const OPENCODE_ZEN_LANES: ProxyProviderRecord[] = OPENCODE_ZEN_PROTOCOLS.map((protocol) => ({
+  id: "opencode-zen",
+  runtimeId: "opencode-zen",
+  api: protocol.api,
+  baseUrl: protocol.baseUrl ?? "",
+  models: OPENCODE_ZEN_UNION_MODELS,
+  custom: false,
+}));
+const OPENCODE_MODEL = "deepseek-v4.1-flash";
+
+const GOOGLE_PROVIDER: ProxyProviderRecord = {
+  id: "google",
+  runtimeId: "google",
+  api: "google-generative-ai",
+  baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+  models: ["gemini-2.5-flash"],
+  custom: false,
+};
+
+const OPENROUTER_PROVIDER: ProxyProviderRecord = {
+  id: "openrouter",
+  runtimeId: "openrouter",
+  api: "openrouter",
+  baseUrl: "https://openrouter.ai/api/v1",
+  models: ["openai/gpt-4.1"],
+  custom: false,
+};
+
 const { token: TOKEN, digest: TOKEN_DIGEST } = await mintCapabilityToken();
 
 function baseRecord(overrides: Partial<CapabilityRecord> = {}): CapabilityRecord {
@@ -77,6 +112,7 @@ function makeStorage(initial: Record<string, unknown> = {}): {
 async function seedWorld(
   opts: {
     builtinKey?: string | null;
+    builtinProvider?: string;
     customKey?: string | null;
     launch?: { state: string; revoked_ms: number | null } | null;
   } = {},
@@ -96,7 +132,12 @@ async function seedWorld(
   if (opts.builtinKey !== null) {
     // The App stores built-in keys under the product id (`opencode`); the
     // proxy record carries the runner-facing runtime id (`opencode-zen`).
-    await store.addProviderKey(authority, BOT_ID, "opencode", opts.builtinKey ?? BUILTIN_KEY);
+    await store.addProviderKey(
+      authority,
+      BOT_ID,
+      opts.builtinProvider ?? "opencode",
+      opts.builtinKey ?? BUILTIN_KEY,
+    );
   }
   if (typeof opts.customKey === "string") {
     await store.upsertCustomProvider(
@@ -330,6 +371,186 @@ describe("handleLlmProxyRequest — 2xx pass-through", () => {
     expect(call.init.redirect).toBe("manual");
     const upstreamHeaders = new Headers(call.init.headers);
     expect(upstreamHeaders.get("authorization")).toBe(`Bearer ${CUSTOM_KEY}`);
+    expect(upstreamHeaders.get("x-api-key")).toBeNull();
+  });
+});
+
+describe("handleLlmProxyRequest — multi-lane provider routing", () => {
+  const LANES: Array<{
+    suffix: string;
+    upstreamUrl: string;
+    authHeader: string;
+    authValue: string;
+  }> = [
+    {
+      suffix: "/chat/completions",
+      upstreamUrl: "https://opencode.ai/inference/v1/chat/completions",
+      authHeader: "authorization",
+      authValue: `Bearer ${BUILTIN_KEY}`,
+    },
+    {
+      suffix: "/v1/messages",
+      upstreamUrl: "https://opencode.ai/inference/v1/messages",
+      authHeader: "x-api-key",
+      authValue: BUILTIN_KEY,
+    },
+    {
+      suffix: "/responses",
+      upstreamUrl: "https://opencode.ai/inference/v1/responses",
+      authHeader: "authorization",
+      authValue: `Bearer ${BUILTIN_KEY}`,
+    },
+    {
+      suffix: "/v1/systemone",
+      upstreamUrl: "https://opencode.ai/inference/systemone/v1/systemone",
+      authHeader: "authorization",
+      authValue: `Bearer ${BUILTIN_KEY}`,
+    },
+  ];
+
+  test.each(LANES)(
+    "routes $suffix to its opencode-zen lane with the lane auth header",
+    async ({ suffix, upstreamUrl, authHeader, authValue }) => {
+      const db = await seedWorld();
+      const { fetchImpl, calls } = countingFetch(
+        () =>
+          new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+      );
+      const record = baseRecord({
+        providers: OPENCODE_ZEN_LANES,
+        models: OPENCODE_ZEN_UNION_MODELS,
+      });
+      const { deps } = makeDeps(db, { record, fetchImpl });
+
+      const response = await handleLlmProxyRequest(
+        proxyRequest({ path: suffix, model: OPENCODE_MODEL }),
+        deps,
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-should-retry")).toBeNull();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe(upstreamUrl);
+      const upstreamHeaders = new Headers(calls[0]!.init.headers);
+      expect(upstreamHeaders.get(authHeader)).toBe(authValue);
+      if (authHeader !== "authorization") {
+        expect(upstreamHeaders.get("authorization")).toBeNull();
+      }
+      if (authHeader !== "x-api-key") {
+        expect(upstreamHeaders.get("x-api-key")).toBeNull();
+      }
+    },
+  );
+
+  test("refuses an unknown suffix on a multi-lane provider with 403 endpoint and zero upstream calls", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(() => new Response("never"));
+    const record = baseRecord({
+      providers: OPENCODE_ZEN_LANES,
+      models: OPENCODE_ZEN_UNION_MODELS,
+    });
+    const { deps } = makeDeps(db, { record, fetchImpl });
+
+    const response = await handleLlmProxyRequest(
+      proxyRequest({ path: "/v1/embeddings", model: OPENCODE_MODEL }),
+      deps,
+    );
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(await response.text())).toEqual({ error: "endpoint" });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("refuses a known endpoint suffix that matches no lane of the provider", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(() => new Response("never"));
+    const record = baseRecord({
+      providers: [OPENCODE_ZEN_LANES[0]!],
+      models: OPENCODE_ZEN_UNION_MODELS,
+    });
+    const { deps } = makeDeps(db, { record, fetchImpl });
+
+    const response = await handleLlmProxyRequest(
+      proxyRequest({ path: "/v1/messages", model: OPENCODE_MODEL }),
+      deps,
+    );
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(await response.text())).toEqual({ error: "endpoint" });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("routes the google lane generate-content path, injects x-goog-api-key, and rejects a non-allowlisted model", async () => {
+    const googleKey = "fixture-google-key-0042";
+    const db = await seedWorld({ builtinProvider: "gemini", builtinKey: googleKey });
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const record = baseRecord({
+      providers: [GOOGLE_PROVIDER],
+      models: ["gemini-2.5-flash"],
+    });
+    const { deps } = makeDeps(db, { record, fetchImpl });
+
+    const response = await handleLlmProxyRequest(
+      proxyRequest({
+        providerId: "google",
+        path: "/models/gemini-2.5-flash:streamGenerateContent",
+        search: "?alt=sse",
+        model: null,
+        token: null,
+        headers: { "x-goog-api-key": TOKEN },
+      }),
+      deps,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-should-retry")).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    );
+    const upstreamHeaders = new Headers(calls[0]!.init.headers);
+    expect(upstreamHeaders.get("x-goog-api-key")).toBe(googleKey);
+    expect(upstreamHeaders.get("authorization")).toBeNull();
+
+    const rejected = await handleLlmProxyRequest(
+      proxyRequest({
+        providerId: "google",
+        path: "/models/not-allowed:streamGenerateContent",
+        search: "?alt=sse",
+        model: null,
+        token: null,
+        headers: { "x-goog-api-key": TOKEN },
+      }),
+      makeDeps(db, { record, fetchImpl }).deps,
+    );
+    expect(rejected.status).toBe(403);
+    expect(rejected.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(await rejected.text())).toEqual({ error: "model" });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("routes the openrouter lane /responses with Bearer auth", async () => {
+    const openrouterKey = "fixture-openrouter-key-0077";
+    const db = await seedWorld({ builtinProvider: "openrouter", builtinKey: openrouterKey });
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const record = baseRecord({
+      providers: [OPENROUTER_PROVIDER],
+      models: ["openai/gpt-4.1"],
+    });
+    const { deps } = makeDeps(db, { record, fetchImpl });
+
+    const response = await handleLlmProxyRequest(
+      proxyRequest({ providerId: "openrouter", path: "/responses", model: "openai/gpt-4.1" }),
+      deps,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-should-retry")).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://openrouter.ai/api/v1/responses");
+    const upstreamHeaders = new Headers(calls[0]!.init.headers);
+    expect(upstreamHeaders.get("authorization")).toBe(`Bearer ${openrouterKey}`);
     expect(upstreamHeaders.get("x-api-key")).toBeNull();
   });
 });

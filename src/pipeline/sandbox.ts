@@ -1114,6 +1114,15 @@ export class SandboxV1 extends DurableObject {
   }
 
   async armLlmProxy(record: CapabilityRecord): Promise<void> {
+    if (!Number.isFinite(record.maxCalls) || record.maxCalls <= 0) {
+      throw new Error("armLlmProxy: maxCalls must be a positive finite number");
+    }
+    if (!Number.isFinite(record.expiresAt) || record.expiresAt <= 0) {
+      throw new Error("armLlmProxy: expiresAt must be a positive finite number");
+    }
+    if (record.attemptId.trim() === "" || record.tokenDigest.trim() === "") {
+      throw new Error("armLlmProxy: attemptId and tokenDigest must be non-empty");
+    }
     await this.ctx.storage.put(LLM_PROXY_RECORD_KEY, record);
     await this.ctx.storage.put(LLM_PROXY_CALLS_KEY, 0);
   }

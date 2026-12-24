@@ -4626,8 +4626,8 @@ describe("SandboxV1 process evidence launch", () => {
       // Byte-for-byte: the caller's stream and the persisted document agree.
       expect(document).toBe(result.stdout.toString());
       expect(document).toBe(serialized);
-      // The persisted artefact is itself a valid envelope — Task 2 parses this
-      // document and applies capFindings / clampFindingSizes before the result
+      // The persisted artefact is itself a valid envelope — the runner parses
+      // this document and applies capFindings / clampFindingSizes before the result
       // crosses the step boundary, exactly like the normal collect path.
       const recovered = parseReviewOutput(document);
       expect(recovered.ok).toBe(true);
@@ -4987,6 +4987,38 @@ describe("SandboxV1 LLM proxy wiring", () => {
     await sandbox.armLlmProxy!(record);
     expect(map.get(LLM_PROXY_RECORD_KEY)).toEqual(record);
     expect(map.get(LLM_PROXY_CALLS_KEY)).toBe(0);
+  });
+
+  test("armLlmProxy rejects malformed records before writing storage", async () => {
+    reset();
+    const { digest } = await mintCapabilityToken();
+    const valid: CapabilityRecord = {
+      attemptId: "attempt-proxy",
+      botId: "bot-proxy",
+      tokenDigest: digest,
+      providers: [],
+      models: [],
+      maxCalls: 3,
+      expiresAt: Date.now() + 60_000,
+    };
+    const malformed: CapabilityRecord[] = [
+      { ...valid, maxCalls: 0 },
+      { ...valid, maxCalls: -1 },
+      { ...valid, maxCalls: Number.NaN },
+      { ...valid, maxCalls: Number.POSITIVE_INFINITY },
+      { ...valid, expiresAt: 0 },
+      { ...valid, expiresAt: -1 },
+      { ...valid, expiresAt: Number.NaN },
+      { ...valid, expiresAt: Number.POSITIVE_INFINITY },
+      { ...valid, attemptId: "" },
+      { ...valid, tokenDigest: "" },
+    ];
+    for (const record of malformed) {
+      const { sandbox, map } = makeProxyDo();
+      await expect(sandbox.armLlmProxy!(record)).rejects.toThrow();
+      expect(map.has(LLM_PROXY_RECORD_KEY)).toBe(false);
+      expect(map.has(LLM_PROXY_CALLS_KEY)).toBe(false);
+    }
   });
 
   test("fetch delegates to handleLlmProxyRequest with DO storage, revoked flag, and D1/encryption env", async () => {

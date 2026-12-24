@@ -23,6 +23,7 @@ import {
   buildUpstreamHeaders,
   buildUpstreamInit,
   composeUpstreamUrl,
+  endpointMatches,
   extractCapabilityToken,
   LLM_PROXY_HOST,
   upstreamAuthFor,
@@ -280,6 +281,10 @@ export async function handleLlmProxyRequest(
   const callsUsed = (await deps.storage.get<number>(LLM_PROXY_CALLS_KEY)) ?? 0;
   const bodyText = await request.text();
   const model = extractModel(bodyText);
+  // Multi-lane providers share one id across catalog protocols; select the
+  // lane whose frozen endpoint matches the request pathname.
+  const lanes = record.providers.filter((entry) => entry.id === providerId);
+  const provider = lanes.find((entry) => endpointMatches(entry, suffixPath));
   const nowMs = deps.nowMs ?? Date.now;
   const check = validateCapabilityRequest(record, nowMs(), callsUsed, {
     method: request.method,
@@ -288,9 +293,7 @@ export async function handleLlmProxyRequest(
     ...(model === undefined ? {} : { model }),
   });
   if (!check.ok) return refuse(check.code === "max_calls" ? 429 : 403, check.code);
-
-  const provider = record.providers.find((entry) => entry.id === providerId);
-  if (provider === undefined) return refuse(403, "scope");
+  if (provider === undefined) return refuse(403, "endpoint");
 
   const composed = composeUpstreamUrl(
     {

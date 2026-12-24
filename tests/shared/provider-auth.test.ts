@@ -5,8 +5,10 @@ import {
   buildUpstreamHeaders,
   buildUpstreamInit,
   composeUpstreamUrl,
+  endpointMatches,
   expectedEndpointPath,
   extractCapabilityToken,
+  googleModelFromPath,
   proxyBaseUrl,
   stripCapabilityToken,
   upstreamAuthFor,
@@ -351,6 +353,7 @@ describe("expectedEndpointPath (endpoint matrix)", () => {
     { api: "anthropic-messages", path: "/v1/messages" },
     { api: "openai-completions", path: "/chat/completions" },
     { api: "openai-responses", path: "/responses" },
+    { api: "openrouter", path: "/responses" },
     { api: "typesafe", path: "/v1/systemone" },
   ];
 
@@ -375,6 +378,46 @@ describe("expectedEndpointPath (endpoint matrix)", () => {
     expect(expectedEndpointPath({ runtimeId: "opencode-zen", api: "typesafe", custom: false })).toBe(
       "/v1/systemone",
     );
+  });
+
+  test("google-generative-ai has no fixed path and throws from expectedEndpointPath", () => {
+    expect(() =>
+      expectedEndpointPath({ runtimeId: "google", api: "google-generative-ai", custom: false }),
+    ).toThrow(/endpointMatches/);
+  });
+});
+
+describe("endpointMatches", () => {
+  test("fixed-path lanes match only their expected endpoint", () => {
+    const anthropic = { runtimeId: "anthropic", api: "anthropic-messages", custom: false };
+    expect(endpointMatches(anthropic, "/v1/messages")).toBe(true);
+    expect(endpointMatches(anthropic, "/chat/completions")).toBe(false);
+
+    const openrouter = { runtimeId: "openrouter", api: "openrouter", custom: false };
+    expect(endpointMatches(openrouter, "/responses")).toBe(true);
+    expect(endpointMatches(openrouter, "/chat/completions")).toBe(false);
+  });
+
+  test("google-generative-ai matches the model-scoped generate-content shape", () => {
+    const google = { runtimeId: "google", api: "google-generative-ai", custom: false };
+    expect(endpointMatches(google, "/models/gemini-2.5-flash:streamGenerateContent")).toBe(true);
+    expect(
+      endpointMatches(google, "/models/gemini-2.5-flash-preview-05-20:streamGenerateContent"),
+    ).toBe(true);
+    for (const bad of [
+      "/models/:streamGenerateContent",
+      "/models/gemini-2.5-flash",
+      "/models/gemini-2.5-flash:streamGenerateContent/extra",
+      "/models/a/b:streamGenerateContent",
+      "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+      "/chat/completions",
+    ]) {
+      expect(endpointMatches(google, bad)).toBe(false);
+    }
+    expect(googleModelFromPath("/models/gemini-2.5-flash:streamGenerateContent")).toBe(
+      "gemini-2.5-flash",
+    );
+    expect(googleModelFromPath("/models/gemini-2.5-flash")).toBeNull();
   });
 });
 
@@ -438,6 +481,60 @@ describe("composeUpstreamUrl", () => {
     );
     expect(systemOne.ok).toBe(true);
     if (systemOne.ok) expect(systemOne.url.toString()).toBe("https://api.typesafe.ai/v1/systemone");
+  });
+
+  test("google-generative-ai composes the model-scoped path, keeps alt=sse, and strips capability params", () => {
+    const result = composeUpstreamUrl(
+      {
+        runtimeId: "google",
+        api: "google-generative-ai",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        custom: false,
+      },
+      "/models/gemini-2.5-flash:streamGenerateContent",
+      `?alt=sse&key=${TOKEN_A}`,
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.url.toString()).toBe(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+      );
+    }
+  });
+
+  test("google-generative-ai rejects non-generate-content paths", () => {
+    const google = {
+      runtimeId: "google",
+      api: "google-generative-ai",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      custom: false,
+    };
+    for (const pathname of [
+      "/models/gemini-2.5-flash",
+      "/models/gemini-2.5-flash:generateContent",
+      "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+      "/chat/completions",
+    ]) {
+      expect(composeUpstreamUrl(google, pathname, "?alt=sse")).toEqual({
+        ok: false,
+        reason: "endpoint",
+      });
+    }
+  });
+
+  test("openrouter composes /responses on its api/v1 base", () => {
+    const result = composeUpstreamUrl(
+      {
+        runtimeId: "openrouter",
+        api: "openrouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+        custom: false,
+      },
+      "/responses",
+      "",
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.url.toString()).toBe("https://openrouter.ai/api/v1/responses");
   });
 
   test("opencode-zen catalog protocol baseUrls compose the real upstream paths", () => {

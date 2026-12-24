@@ -54,8 +54,15 @@ const CUSTOM_PROVIDER: CustomProviderConsumerConfig = {
   api_keys: [CUSTOM_FIXTURE_KEY],
 };
 
-function log() {
-  return { info: () => {}, warn: () => {} };
+type WarnEntry = { fields: Record<string, unknown>; message: string | undefined };
+
+function log(warns: WarnEntry[] = []) {
+  return {
+    info: () => {},
+    warn: (fields: Record<string, unknown>, message?: string) => {
+      warns.push({ fields, message });
+    },
+  };
 }
 
 function progress() {
@@ -162,17 +169,23 @@ function prepareInput(db: TestD1, sandbox: LaunchSandbox) {
 type LaunchOverrides = {
   fields?: Record<string, unknown>;
   customProviders?: CustomProviderConsumerConfig[];
+  appCfg?: { keys: Record<string, string[]>; modelChain: string | null };
+  log?: { info: () => void; warn: (fields: Record<string, unknown>, message?: string) => void };
 };
 
 function launchInput(sandbox: LaunchSandbox, db: TestD1, overrides: LaunchOverrides = {}) {
+  const { log: overrideLog, ...inputOverrides } = overrides;
   return {
-    deps: { log: log(), env: { DB: db, DASHBOARD_ENCRYPTION_KEY: TEST_KEY } },
+    deps: { log: overrideLog ?? log(), env: { DB: db, DASHBOARD_ENCRYPTION_KEY: TEST_KEY } },
     deadlineMs: Date.now() + 600_000,
     sandbox: sandbox as unknown as ReviewSandbox,
     headSha: SHA,
     token: "ghs_sandbox_read",
     level: "default" as const,
-    appCfg: { keys: { opencode: [BUILTIN_FIXTURE_KEY] }, modelChain: "opencode/deepseek-v4.1-flash" },
+    appCfg: overrides.appCfg ?? {
+      keys: { opencode: [BUILTIN_FIXTURE_KEY] },
+      modelChain: "opencode/deepseek-v4.1-flash",
+    },
     fields: { app_id: "app-fixture" },
     reconFacts: [],
     modelOverrides: undefined,
@@ -191,7 +204,7 @@ function launchInput(sandbox: LaunchSandbox, db: TestD1, overrides: LaunchOverri
     progress: progress(),
     attemptId: ATTEMPT,
     identity: null,
-    ...overrides,
+    ...inputOverrides,
   };
 }
 
@@ -336,10 +349,140 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     );
 
     const secrets = await openGateSecrets(TEST_KEY, ATTEMPT, launched.gateSecretsEnc);
+    expect(secrets).toContain(capabilityToken);
     expect(secrets).not.toContain(BUILTIN_FIXTURE_KEY);
     expect(secrets).not.toContain(CUSTOM_FIXTURE_KEY);
     expect(secrets.join("\n")).not.toContain(BUILTIN_FIXTURE_KEY);
     expect(secrets.join("\n")).not.toContain(CUSTOM_FIXTURE_KEY);
+  });
+
+  test("an App with only an azure key skips the lane with a named warning and no proxy record", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { "azure-openai": ["sk-fixture-azure-key-0003"] },
+          modelChain: "opencode/deepseek-v4.1-flash",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.providers).toEqual([]);
+    expect(record.models).toEqual([]);
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: { host: string; builtinProviders?: string[] };
+    };
+    expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
+    expect(sandbox.state.paidOpts?.stdin).toBeUndefined();
+    expect(
+      warns.some(
+        (entry) =>
+          entry.message === "llm proxy: legacy provider lane unsupported — skipped" &&
+          entry.fields.provider === "azure-openai" &&
+          entry.fields.reason === "invalid_base_url",
+      ),
+    ).toBe(true);
+  });
+
+  test("an App whose chain references azure/<model> fails closed before writing, arming, or executing", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const error = await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { "azure-openai": ["sk-fixture-azure-key-0003"] },
+          modelChain: "azure/gpt-4.1",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ConfigUnresolvedError);
+    expect((error as Error).message).toBe(
+      `attempt ${ATTEMPT}: provider azure is not supported by the LLM proxy (invalid_base_url)`,
+    );
+    expect(sandbox.events).not.toContain("write");
+    expect(sandbox.events).not.toContain("arm");
+    expect(sandbox.events).not.toContain("exec");
+  });
+
+  test("an App with a google key and google/<model> chain keeps the google lane, builtinProviders, and capability token", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { gemini: ["sk-fixture-gemini-key-0004"] },
+          modelChain: "google/gemini-2.5-flash",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(warns).toEqual([]);
+    const record = sandbox.state.armed[0]!;
+    expect(record.providers).toHaveLength(1);
+    expect(record.providers[0]).toMatchObject({
+      id: "google",
+      runtimeId: "google",
+      api: "google-generative-ai",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      custom: false,
+    });
+    expect(record.providers[0]!.models).toContain("gemini-2.5-flash");
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: { host: string; builtinProviders?: string[] };
+    };
+    expect(runtimeInput.proxyMode).toEqual({
+      host: "llm-proxy.internal",
+      builtinProviders: ["google"],
+    });
+    const decoded = decodeCredentialPayloadWithMode(sandbox.state.paidOpts?.stdin ?? "");
+    expect(decoded.capability).toBe(true);
+    expect(decoded.pools["google"]).toEqual([expect.stringMatching(/^mstcap_/)]);
+  });
+
+  test("an App with a github-copilot key skips the lane with credential_envelope_auth", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { copilot: ["sk-fixture-copilot-key-0005"] },
+          modelChain: "opencode/deepseek-v4.1-flash",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.providers).toEqual([]);
+    expect(
+      warns.some(
+        (entry) =>
+          entry.message === "llm proxy: legacy provider lane unsupported — skipped" &&
+          entry.fields.provider === "copilot" &&
+          entry.fields.reason === "credential_envelope_auth",
+      ),
+    ).toBe(true);
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: { host: string; builtinProviders?: string[] };
+    };
+    expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
   });
 
   test("a sandbox without armLlmProxy fails closed and starts no exec", async () => {

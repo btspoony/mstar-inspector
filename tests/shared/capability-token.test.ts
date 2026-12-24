@@ -162,4 +162,56 @@ describe("validateCapabilityRequest", () => {
       validateCapabilityRequest(record(), 1_000, 5, { ...base, providerId: "unknown" }),
     ).toEqual({ ok: false, code: "max_calls" });
   });
+
+  test("accepts the google generate-content shape and checks the pathname model when body model is absent", () => {
+    const googleRecord = record({
+      providers: [
+        {
+          id: "google",
+          runtimeId: "google",
+          api: "google-generative-ai",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+          models: ["gemini-2.5-flash"],
+          custom: false,
+        },
+      ],
+      models: ["gemini-2.5-flash"],
+    });
+    expect(
+      validateCapabilityRequest(googleRecord, 1_000, 0, {
+        method: "POST",
+        providerId: "google",
+        pathname: "/models/gemini-2.5-flash:streamGenerateContent",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validateCapabilityRequest(googleRecord, 1_000, 0, {
+        method: "POST",
+        providerId: "google",
+        pathname: "/models/not-allowed:streamGenerateContent",
+      }),
+    ).toEqual({ ok: false, code: "model" });
+    expect(
+      validateCapabilityRequest(googleRecord, 1_000, 0, {
+        method: "POST",
+        providerId: "google",
+        pathname: "/models/not-allowed:streamGenerateContent",
+        model: "gemini-2.5-flash",
+      }),
+    ).toEqual({ ok: false, code: "model" });
+    expect(
+      validateCapabilityRequest(googleRecord, 1_000, 0, {
+        method: "GET",
+        providerId: "google",
+        pathname: "/models/gemini-2.5-flash:streamGenerateContent",
+      }),
+    ).toEqual({ ok: false, code: "endpoint" });
+    expect(
+      validateCapabilityRequest(googleRecord, 1_000, 0, {
+        method: "POST",
+        providerId: "google",
+        pathname: "/models/gemini-2.5-flash",
+      }),
+    ).toEqual({ ok: false, code: "endpoint" });
+  });
 });

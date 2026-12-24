@@ -31,6 +31,7 @@ import { getLlmProxyEnabled } from "../dashboard/runtime-config-store";
 import {
   LEGACY_BUILTIN_RUNTIME_IDS,
   PROVIDER_CATALOG,
+  PROVIDER_RUNTIME_IDS,
   providerEnvName,
   runtimeProviderId,
 } from "./provider-catalog";
@@ -727,7 +728,7 @@ export function launchVerdict(state: ReviewLaunchState | null): LaunchVerdict {
 
 /**
  * Where one attempt is in the paid-step machine, as the row records it. The
- * state IS the retention contract (plan Task 4b): `provisioned` has not sent
+ * state IS the retention contract: `provisioned` has not sent
  * the paid exec, `launched` has and carries no outcome yet, and the two
  * terminal states carry theirs.
  */
@@ -2035,10 +2036,12 @@ function buildRunnerEnv(
 }
 
 /** The provider ids a capability payload carries: the same keys the direct
- * key pool would have used (runtime id for builtin, provider id for custom). */
+ * key pool would have used (runtime id for builtin, provider id for custom),
+ * minus the legacy providers the proxy refused to expose. */
 function capabilityCredentialProviderIds(
   appCfg: RunnerAppConfig,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+  skippedRuntimeIds: ReadonlySet<string>,
 ): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
@@ -2052,7 +2055,9 @@ function capabilityCredentialProviderIds(
       continue;
     }
     if (!keys.some((key) => key.trim() !== "")) continue;
-    add(runtimeProviderId(provider));
+    const runtimeId = runtimeProviderId(provider);
+    if (skippedRuntimeIds.has(runtimeId)) continue;
+    add(runtimeId);
   }
   for (const decl of customProviders ?? []) {
     if (!decl.api_keys.some((key) => key.trim() !== "")) continue;
@@ -2067,14 +2072,124 @@ function catalogEntryForProvider(storedProviderId: string, runtimeId: string) {
   return undefined;
 }
 
+type LegacyLane = { api: string | null; baseUrl: string | null; models: readonly string[] };
+
+type LegacyLaneSkipReason =
+  | "missing_catalog_entry"
+  | "unsupported_api"
+  | "invalid_base_url"
+  | "credential_envelope_auth";
+
+/** Every wire api the proxy's endpoint matcher accepts. */
+const CAPABILITY_SUPPORTED_APIS: Readonly<Record<string, true>> = {
+  "anthropic-messages": true,
+  "openai-completions": true,
+  "openai-responses": true,
+  typesafe: true,
+  openrouter: true,
+  "google-generative-ai": true,
+};
+
+const BUILTIN_PROVIDER_IDS: Readonly<Record<string, true>> = Object.fromEntries(
+  [
+    ...Object.keys(PROVIDER_RUNTIME_IDS),
+    ...Object.values(PROVIDER_RUNTIME_IDS),
+    ...Object.keys(LEGACY_BUILTIN_RUNTIME_IDS),
+    ...Object.values(LEGACY_BUILTIN_RUNTIME_IDS),
+  ].map((id) => [id, true]),
+);
+
+function catalogLanes(entry: {
+  api: string | null;
+  baseUrl: string | null;
+  models: readonly string[];
+  protocols?: readonly { api: string; baseUrl: string | null; models: readonly string[] }[];
+}): LegacyLane[] {
+  return entry.protocols !== undefined && entry.protocols.length > 0
+    ? entry.protocols.map((protocol) => ({
+        api: protocol.api,
+        baseUrl: protocol.baseUrl,
+        models: protocol.models,
+      }))
+    : [{ api: entry.api, baseUrl: entry.baseUrl, models: entry.models }];
+}
+
+function usableLegacyLanes(
+  lanes: readonly LegacyLane[],
+): Array<{ api: string; baseUrl: string; models: readonly string[] }> {
+  return lanes.filter(
+    (lane): lane is { api: string; baseUrl: string; models: readonly string[] } =>
+      lane.api !== null && lane.api !== "" && lane.baseUrl !== null && lane.baseUrl !== "",
+  );
+}
+
+/** Why a legacy builtin provider cannot ride the LLM proxy, or undefined when
+ * every lane it declares is supported. */
+function legacyLaneSkipReason(
+  runtimeId: string,
+  lanes: readonly LegacyLane[],
+): LegacyLaneSkipReason | undefined {
+  if (runtimeId === "github-copilot") return "credential_envelope_auth";
+  const usable = usableLegacyLanes(lanes);
+  if (usable.length === 0) return "invalid_base_url";
+  for (const lane of usable) {
+    if (lane.baseUrl.includes("<") || lane.baseUrl.includes(">")) return "invalid_base_url";
+    if (!validateUpstreamBaseUrl(lane.baseUrl).ok) return "invalid_base_url";
+  }
+  for (const lane of usable) {
+    if (CAPABILITY_SUPPORTED_APIS[lane.api] !== true) return "unsupported_api";
+  }
+  return undefined;
+}
+
+function legacyProviderSkipReason(
+  provider: string,
+  runtimeId: string,
+): LegacyLaneSkipReason | undefined {
+  const entry = catalogEntryForProvider(provider, runtimeId);
+  if (entry === undefined) return "missing_catalog_entry";
+  return legacyLaneSkipReason(runtimeId, catalogLanes(entry));
+}
+
+/** Fail closed when the App's model chain names a legacy provider the proxy
+ * refused to expose, naming the provider and the refusal reason. */
+function assertCapabilityChainSupported(
+  appCfg: RunnerAppConfig,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+  attemptId: string,
+): void {
+  const { chain } = effectiveModelChain(appCfg);
+  if (chain === undefined) return;
+  const customIds = new Set((customProviders ?? []).map((provider) => provider.provider_id));
+  for (const segment of chain.split(",")) {
+    const selector = segment.trim();
+    if (selector === "") continue;
+    const provider = selector.split("/")[0] ?? "";
+    if (provider === "" || customIds.has(provider) || BUILTIN_PROVIDER_IDS[provider] !== true) continue;
+    const reason = legacyProviderSkipReason(provider, runtimeProviderId(provider));
+    if (reason !== undefined) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: provider ${provider} is not supported by the LLM proxy (${reason})`,
+      );
+    }
+  }
+}
+
 /** Freeze the per-lane upstream table the DO proxy will allow for one attempt. */
 function buildCapabilityProviders(
   appCfg: RunnerAppConfig,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
   attemptId: string,
-): { providers: ProxyProviderRecord[]; builtinRuntimeIds: string[] } {
+  log: AttemptLog,
+  fields: AttemptLogFields,
+): {
+  providers: ProxyProviderRecord[];
+  builtinRuntimeIds: string[];
+  skippedRuntimeIds: Set<string>;
+} {
   const providers: ProxyProviderRecord[] = [];
   const builtinRuntimeIds: string[] = [];
+  const skippedRuntimeIds = new Set<string>();
   const seenBuiltin = new Set<string>();
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
     if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
@@ -2084,21 +2199,27 @@ function buildCapabilityProviders(
     const runtimeId = runtimeProviderId(provider);
     if (seenBuiltin.has(runtimeId)) continue;
     seenBuiltin.add(runtimeId);
-    builtinRuntimeIds.push(runtimeId);
     const entry = catalogEntryForProvider(provider, runtimeId);
-    if (entry === undefined) continue;
-    const lanes =
-      entry.protocols !== undefined && entry.protocols.length > 0
-        ? entry.protocols.map((protocol) => ({
-            api: protocol.api,
-            baseUrl: protocol.baseUrl,
-            models: protocol.models,
-          }))
-        : [{ api: entry.api, baseUrl: entry.baseUrl, models: entry.models }];
-    const usable = lanes.filter(
-      (lane): lane is { api: string; baseUrl: string; models: readonly string[] } =>
-        lane.api !== null && lane.api !== "" && lane.baseUrl !== null && lane.baseUrl !== "",
-    );
+    if (entry === undefined) {
+      skippedRuntimeIds.add(runtimeId);
+      log.warn(
+        { ...fields, provider, reason: "missing_catalog_entry" },
+        "llm proxy: legacy provider lane unsupported — skipped",
+      );
+      continue;
+    }
+    const lanes = catalogLanes(entry);
+    const skipReason = legacyLaneSkipReason(runtimeId, lanes);
+    if (skipReason !== undefined) {
+      skippedRuntimeIds.add(runtimeId);
+      log.warn(
+        { ...fields, provider, reason: skipReason },
+        "llm proxy: legacy provider lane unsupported — skipped",
+      );
+      continue;
+    }
+    builtinRuntimeIds.push(runtimeId);
+    const usable = usableLegacyLanes(lanes);
     const models = [...new Set(usable.flatMap((lane) => lane.models))];
     const seenApi = new Set<string>();
     for (const lane of usable) {
@@ -2130,7 +2251,7 @@ function buildCapabilityProviders(
       custom: true,
     });
   }
-  return { providers, builtinRuntimeIds };
+  return { providers, builtinRuntimeIds, skippedRuntimeIds };
 }
 
 type CapabilityPlan = {
@@ -2146,6 +2267,7 @@ async function prepareCapabilityPlan(
   fields: AttemptLogFields,
   attemptId: string,
   deadlineMs: number,
+  log: AttemptLog,
 ): Promise<CapabilityPlan> {
   const botId = fields.app_id;
   if (typeof botId !== "string" || botId === "") {
@@ -2153,8 +2275,19 @@ async function prepareCapabilityPlan(
       `attempt ${attemptId}: the LLM proxy needs the App id in the log fields — nothing was launched`,
     );
   }
-  const { providers, builtinRuntimeIds } = buildCapabilityProviders(appCfg, customProviders, attemptId);
-  const credentialProviderIds = capabilityCredentialProviderIds(appCfg, customProviders);
+  const { providers, builtinRuntimeIds, skippedRuntimeIds } = buildCapabilityProviders(
+    appCfg,
+    customProviders,
+    attemptId,
+    log,
+    fields,
+  );
+  assertCapabilityChainSupported(appCfg, customProviders, attemptId);
+  const credentialProviderIds = capabilityCredentialProviderIds(
+    appCfg,
+    customProviders,
+    skippedRuntimeIds,
+  );
   const models = [...new Set(providers.flatMap((provider) => provider.models))];
   const { token, digest } = await mintCapabilityToken();
   const record: CapabilityRecord = {
@@ -3306,7 +3439,7 @@ export async function launchReviewRunner(
   const runnerCustomProviders = runnerProvider.customProviders;
   const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
   const capability = llmProxyEnabled.value
-    ? await prepareCapabilityPlan(appCfg, customProviders, fields, attemptId, deadlineMs)
+    ? await prepareCapabilityPlan(appCfg, customProviders, fields, attemptId, deadlineMs, deps.log)
     : undefined;
   const runnerProxyCustomProviders =
     capability === undefined || runnerCustomProviders === undefined
@@ -3508,7 +3641,13 @@ export async function launchReviewRunner(
   // registered before this point. Replacing would drop them from every later
   // redaction and sealed-secret set.
   progress.secretValues = [
-    ...new Set([...progress.secretValues, ...sessionSecretValues(runnerEnv, credentials.keyValues, token)]),
+    ...new Set([
+      ...progress.secretValues,
+      ...sessionSecretValues(runnerEnv, credentials.keyValues, token),
+      // The container-held capability token is redacted like any other secret;
+      // it is not a BYOK key, so the zero-key gate contract still holds.
+      ...(capability === undefined ? [] : [capability.token]),
+    ]),
   ];
   const gateSecretsEnc = await sealGateSecrets(
     deps.env.DASHBOARD_ENCRYPTION_KEY,
