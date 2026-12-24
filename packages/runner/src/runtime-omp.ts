@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   AgentRegistry,
@@ -289,6 +290,10 @@ export function buildSessionOptions(opts: {
     restrictToolNames: true,
     toolNames: [...REVIEW_TOOL_NAMES],
     disableExtensionDiscovery: true,
+    noContextFiles: true,
+    rules: [],
+    promptTemplates: [],
+    slashCommands: [],
     additionalExtensionPaths: [opts.pluginRoot],
     skills: opts.skills,
     modelPattern: opts.modelPattern,
@@ -964,6 +969,90 @@ async function removeInstalledAgents(cwd: string, names: readonly string[]): Pro
   await rmdir(join(cwd, ".omp")).catch(() => {});
 }
 
+/**
+ * Project-level paths the pinned omp SDK discovers from the session cwd (or
+ * its ancestor walk). A PR clone is untrusted: move every pre-existing entry
+ * out of the clone before installing runner-owned seats and restore it after
+ * cleanup so project agents, plugin registries, rules, context files, system
+ * prompt overrides, commands, prompts, hooks, tools, MCP and settings cannot
+ * load into a review session.
+ */
+const QUARANTINED_PROJECT_ENTRIES = [
+  ".omp",
+  ".claude",
+  ".codex",
+  ".opencode",
+  ".agent",
+  ".agents",
+  ".agent-plugins",
+  ".cursor",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "WATCHDOG.md",
+  "WATCHDOG.yml",
+  "WATCHDOG.yaml",
+  ".mcp.json",
+  "mcp.json",
+  "opencode.json",
+  "opencode.jsonc",
+] as const;
+
+type ProjectDiscoveryQuarantine = {
+  restore: () => Promise<void>;
+};
+
+async function moveQuarantinedEntry(source: string, target: string): Promise<void> {
+  try {
+    await rename(source, target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+    await cp(source, target, { recursive: true, verbatimSymlinks: true });
+    await rm(source, { recursive: true, force: true });
+  }
+}
+
+async function restoreQuarantinedEntries(
+  cwd: string,
+  quarantineDir: string | undefined,
+  names: readonly string[],
+): Promise<void> {
+  if (quarantineDir === undefined) return;
+  let restoredAll = true;
+  for (const name of names) {
+    try {
+      await moveQuarantinedEntry(join(quarantineDir, name), join(cwd, name));
+    } catch (error) {
+      restoredAll = false;
+      console.error(`omp review runtime could not restore ${name} from ${quarantineDir}:`, error);
+    }
+  }
+  if (restoredAll) await rm(quarantineDir, { recursive: true, force: true }).catch(() => {});
+}
+
+async function quarantineProjectDiscovery(cwd: string): Promise<ProjectDiscoveryQuarantine> {
+  const names: string[] = [];
+  let quarantineDir: string | undefined;
+  try {
+    for (const name of QUARANTINED_PROJECT_ENTRIES) {
+      const source = join(cwd, name);
+      const entry = await lstat(source).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (entry === null) continue;
+      quarantineDir ??= await mkdtemp(join(tmpdir(), "mstar-omp-quarantine-"));
+      await moveQuarantinedEntry(source, join(quarantineDir, name));
+      names.push(name);
+    }
+  } catch (error) {
+    await restoreQuarantinedEntries(cwd, quarantineDir, names);
+    throw error;
+  }
+  return {
+    restore: () => restoreQuarantinedEntries(cwd, quarantineDir, names),
+  };
+}
+
 async function withoutGitHubTokenEnv<T>(review: () => Promise<T>): Promise<T> {
   const savedGhToken = process.env.GH_TOKEN;
   const savedGithubToken = process.env.GITHUB_TOKEN;
@@ -1130,8 +1219,12 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
   let recheckSession: AgentSession | undefined;
   let reportSession: AgentSession | undefined;
   let abortFlush: (() => void) | undefined;
+  let quarantine: ProjectDiscoveryQuarantine | undefined;
+  let installStarted = false;
   const teardown = new AbortController();
   try {
+    quarantine = await quarantineProjectDiscovery(cwd);
+    installStarted = true;
     await installDeepSeatAgents(cwd, pluginRoot);
     if (wantsSeatAgent) await installSeatAgent(cwd);
     return await withoutGitHubTokenEnv(async () => {
@@ -1452,7 +1545,8 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         }
       }
     }
-    await removeInstalledAgents(cwd, installedFiles);
+    if (installStarted) await removeInstalledAgents(cwd, installedFiles);
+    await quarantine?.restore();
   }
 }
 
@@ -1543,9 +1637,13 @@ export const ompAgentRuntime: AgentRuntime = {
     const cwd = input.worktreePath;
     let session: AgentSession | undefined;
     let abortFlush: (() => void) | undefined;
+    let quarantine: ProjectDiscoveryQuarantine | undefined;
+    let installStarted = false;
     const teardown = new AbortController();
     try {
       traceStage("enter_run_review");
+      quarantine = await quarantineProjectDiscovery(cwd);
+      installStarted = true;
       await installSeatAgent(cwd);
       traceStage("seat_installed");
       const seatModels = seatModelChain(input);
@@ -1855,7 +1953,8 @@ export const ompAgentRuntime: AgentRuntime = {
           console.error("omp review runtime session dispose failed", error);
         }
       }
-      await removeInstalledAgents(cwd, [SEAT_AGENT_FILE]);
+      if (installStarted) await removeInstalledAgents(cwd, [SEAT_AGENT_FILE]);
+      await quarantine?.restore();
     }
   },
 };
