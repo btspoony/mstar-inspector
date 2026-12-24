@@ -55,7 +55,26 @@ type HoldRow = {
   expires_at: string;
 };
 
-type CatalogTerms = { rpPerCredit: number; byokRateBps: number };
+export type CatalogTerms = { rpPerCredit: number; byokRateBps: number };
+
+/** One depth's deterministic Credit price and how many fit the workspace's spendable balance. */
+export type ReviewEstimateTier = { costMicros: number; reviews: number };
+
+/** The tenant-facing Credit-only estimate, with no internal RP-shaped keys. */
+export type ReviewEstimates = {
+  byokRateBps: number;
+  shared: Record<"quick" | "standard" | "deep", ReviewEstimateTier>;
+  byok: Record<"quick" | "standard" | "deep", ReviewEstimateTier>;
+};
+
+export type BuildReviewEstimatesInput = {
+  planId: string;
+  profile: Pick<QuotaProfile, "base">;
+  terms: CatalogTerms;
+  multiplier: number;
+  spendableMicros: number | null;
+  includedCreditMicros: number | null;
+};
 
 function microsOf(value: bigint): number | null {
   return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
@@ -83,6 +102,42 @@ function creditPriceMicros(
   if (!isStoredQuotaBase(base)) return null;
   const numerator = BigInt(base) * micros * BigInt(terms.byokRateBps);
   return microsOf(roundHalfUp(numerator, 10_000n * BigInt(terms.rpPerCredit)));
+}
+
+const ESTIMATE_TIERS: readonly (readonly [ReviewLevel, "quick" | "standard" | "deep"])[] = [
+  ["quick", "quick"],
+  ["default", "standard"],
+  ["deep", "deep"],
+];
+
+/**
+ * The pure Credit estimate for one commercial plan: every price reuses the
+ * pinned creditPriceMicros arithmetic, and the spendable budget is the live
+ * balance less active holds (falling back to the plan allowance when no
+ * position is supplied). Unlimited / self-hosted has no Credit estimate.
+ */
+export function buildReviewEstimates(input: BuildReviewEstimatesInput): ReviewEstimates | null {
+  if (input.planId === UNLIMITED_PLAN_ID) return null;
+  if (!isStoredBotMultiplier(input.multiplier)) return null;
+  const budget = input.spendableMicros ?? input.includedCreditMicros ?? 0;
+  if (!Number.isSafeInteger(budget)) return null;
+  const spendable = Math.max(0, budget);
+  const shared = {} as ReviewEstimates["shared"];
+  const byok = {} as ReviewEstimates["byok"];
+  for (const [level, key] of ESTIMATE_TIERS) {
+    const sharedCost = creditPriceMicros("shared", level, input.multiplier, input.profile, input.terms);
+    const byokCost = creditPriceMicros("byok", level, input.multiplier, input.profile, input.terms);
+    if (sharedCost === null || byokCost === null) return null;
+    shared[key] = {
+      costMicros: sharedCost,
+      reviews: sharedCost > 0 ? Math.floor(spendable / sharedCost) : 0,
+    };
+    byok[key] = {
+      costMicros: byokCost,
+      reviews: byokCost > 0 ? Math.floor(spendable / byokCost) : 0,
+    };
+  }
+  return { byokRateBps: input.terms.byokRateBps, shared, byok };
 }
 
 async function readCatalogTerms(db: D1Like, catalogVersionId: string): Promise<CatalogTerms | null> {

@@ -6,6 +6,7 @@ import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session"
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedBot, mapAppToDefaultWorkspace, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
+import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 
 /**
  * Behavioural proof of the post-split route table (task 4, F4): mounted
@@ -20,13 +21,13 @@ import { withSpaAssets } from "../helpers/spa";
 const SESSION_SECRET = ["test", "route", "split", "session", "32-bytes!"].join("-");
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
 
-function envFor(db: TestD1): Env {
+function envFor(db: TestD1, mode: "saas" | "self-hosted" = "self-hosted"): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
     GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
     GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
-    DEPLOYMENT_MODE: "self-hosted",
+    DEPLOYMENT_MODE: mode,
     DASHBOARD_SESSION_SECRET: SESSION_SECRET,
     DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
     DB: db,
@@ -54,6 +55,7 @@ async function req(
   path: string,
   login: string,
   body?: unknown,
+  mode: "saas" | "self-hosted" = "self-hosted",
 ): Promise<Response> {
   return worker.fetch(
     new Request(`https://worker.local/dashboard/${path}`, {
@@ -65,7 +67,7 @@ async function req(
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }),
-    withSpaAssets(envFor(db)),
+    withSpaAssets(envFor(db, mode)),
   );
 }
 
@@ -82,6 +84,62 @@ async function world(): Promise<{ db: TestD1 }> {
   seedBot(db, "bot-foreign-uuid", 9202, { workspaceId: "ws-foreign" });
   return { db };
 }
+
+function seedStagingTerms(db: TestD1, now: Date): void {
+  const effective = new Date(now.getTime() - 60_000).toISOString();
+  const row = db.raw.query("SELECT MAX(version) AS v FROM quota_profiles").get() as { v: number };
+  db.raw
+    .prepare(
+      `INSERT INTO quota_profiles
+         (id, version, effective_from, base_quick, base_standard, base_deep,
+          rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+       VALUES ('quota-staging', ?, ?, 50, 100, 400, 100, 800, 'fixture', ?, 'fixture')`,
+    )
+    .run(row.v + 1, effective, effective);
+  db.raw.run(
+    `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+       ('quota-staging', 'free', 1000), ('quota-staging', 'pro', 10000), ('quota-staging', 'unlimited', NULL)`,
+  );
+}
+
+describe("GET /api/review-bots carries estimates and per-row standard costs", () => {
+  test("Pro sees review_estimates and each row's Standard cost from its own source and multiplier", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspaceMember(db, "default", "dana");
+    seedWorkspaceMember(db, "ws-provider", "pat");
+    db.raw.run(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES ('default', 'pro', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')`,
+    );
+    const now = new Date();
+    seedStagingTerms(db, now);
+    await ensureBillingCatalogSnapshot(db, "pro", now.toISOString(), now);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots
+           (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence, catalog_version_id, source_ref, created_at)
+         VALUES ('lot-default', 'default', 'subscription', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(new Date(now.getTime() - 1000).toISOString());
+    seedBot(db, "bot-own-uuid", 9201);
+    seedBot(db, "bot-shared-2x", 9202, { workspaceId: "ws-provider" });
+    db.raw.run(
+      "UPDATE review_bots SET scope = 'shared', shared_at = datetime('now'), multiplier = 2 WHERE id = 'bot-shared-2x'",
+    );
+
+    const res = await req(db, "GET", "default/api/review-bots", "dana", undefined, "saas");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      review_estimates: { shared: Record<string, unknown>; byok: Record<string, unknown> };
+      bots: Array<{ id: string; standardCostMicros: number | null }>;
+    };
+    expect(body.review_estimates.shared.standard).toEqual({ costMicros: 2_000_000, reviews: 50 });
+    expect(body.review_estimates.byok.standard).toEqual({ costMicros: 80_000, reviews: 1_250 });
+    const byId = new Map(body.bots.map((bot) => [bot.id, bot]));
+    expect(byId.get("bot-own-uuid")?.standardCostMicros).toBe(80_000);
+    expect(byId.get("bot-shared-2x")?.standardCostMicros).toBe(2_000_000);
+  });
+});
 
 describe("the deleted bot-configuration paths answer 404 (never aliased)", () => {
   for (const [method, path] of [

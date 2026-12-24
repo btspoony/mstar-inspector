@@ -130,6 +130,26 @@ function fixture(): TestD1 {
   return db;
 }
 
+function seedStagingTerms(db: TestD1, now: Date): void {
+  const effective = new Date(now.getTime() - 60_000).toISOString();
+  const row = db.raw.query("SELECT MAX(version) AS v FROM quota_profiles").get() as { v: number };
+  seed(
+    db,
+    `INSERT INTO quota_profiles
+       (id, version, effective_from, base_quick, base_standard, base_deep,
+        rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+     VALUES ('quota-staging', ?, ?, 50, 100, 400, 100, 800, 'fixture', ?, 'fixture')`,
+    row.v + 1,
+    effective,
+    effective,
+  );
+  seed(
+    db,
+    `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+       ('quota-staging', 'free', 1000), ('quota-staging', 'pro', 10000), ('quota-staging', 'unlimited', NULL)`,
+  );
+}
+
 /** Publish one plan's snapshot at the current clock; optional price update first. */
 async function publishPlan(db: TestD1, planId: string, priceCents?: number): Promise<void> {
   if (priceCents !== undefined) {
@@ -260,6 +280,37 @@ describe("GET /dashboard/<ref>/api/billing", () => {
     expect(text).not.toContain("ws-other");
     expect(text).not.toContain("rp");
     expect(text).not.toContain("RP");
+  });
+
+  test("the billing read carries pure-Credits review_estimates from live terms and spendable Credits", async () => {
+    const db = fixture();
+    const now = new Date();
+    seedStagingTerms(db, now);
+    await ensureBillingCatalogSnapshot(db, "pro", now.toISOString(), now);
+    seed(
+      db,
+      `INSERT INTO billing_credit_lots (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence, catalog_version_id, source_ref, created_at)
+       VALUES ('lot-est', 'ws-acme', 'subscription', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      TS,
+    );
+
+    const res = await call(db, "/ws-acme/api/billing", { login: "frank" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { review_estimates: unknown };
+    expect(body.review_estimates).toEqual({
+      byokRateBps: 800,
+      shared: {
+        quick: { costMicros: 500_000, reviews: 200 },
+        standard: { costMicros: 1_000_000, reviews: 100 },
+        deep: { costMicros: 4_000_000, reviews: 25 },
+      },
+      byok: {
+        quick: { costMicros: 40_000, reviews: 2_500 },
+        standard: { costMicros: 80_000, reviews: 1_250 },
+        deep: { costMicros: 320_000, reviews: 312 },
+      },
+    });
+    expect(JSON.stringify(body.review_estimates)).not.toMatch(/rp|rp_per_credit|base_/i);
   });
 
   test("billing read reports an unconfigured handoff gateway", async () => {

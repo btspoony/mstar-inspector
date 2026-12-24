@@ -20,6 +20,7 @@ import {
   verifyValue,
 } from "../../src/dashboard/session";
 import { t } from "../../src/i18n";
+import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import type { Env } from "../../src/worker/env";
@@ -51,13 +52,13 @@ function expectTaskShell(html: string, heading: string): void {
   expect(html).toContain('class="task-card');
 }
 
-function makeEnv(db: TestD1): Env {
+function makeEnv(db: TestD1, mode: "saas" | "self-hosted" = "self-hosted"): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
     IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
     GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
     GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
-    DEPLOYMENT_MODE: "self-hosted",
+    DEPLOYMENT_MODE: mode,
     DASHBOARD_SESSION_SECRET: SESSION_SECRET,
     DASHBOARD_ENCRYPTION_KEY: TEST_KEY,
     DB: db,
@@ -201,7 +202,30 @@ async function world(
   return db;
 }
 
-async function call(db: TestD1, path: string, login: string | null, extraCookie = ""): Promise<Response> {
+function seedStagingTerms(db: TestD1, now: Date): void {
+  const effective = new Date(now.getTime() - 60_000).toISOString();
+  const row = db.raw.query("SELECT MAX(version) AS v FROM quota_profiles").get() as { v: number };
+  db.raw
+    .prepare(
+      `INSERT INTO quota_profiles
+         (id, version, effective_from, base_quick, base_standard, base_deep,
+          rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+       VALUES ('quota-staging', ?, ?, 50, 100, 400, 100, 800, 'fixture', ?, 'fixture')`,
+    )
+    .run(row.v + 1, effective, effective);
+  db.raw.run(
+    `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+       ('quota-staging', 'free', 1000), ('quota-staging', 'pro', 10000), ('quota-staging', 'unlimited', NULL)`,
+  );
+}
+
+async function call(
+  db: TestD1,
+  path: string,
+  login: string | null,
+  extraCookie = "",
+  env: Env = makeEnv(db),
+): Promise<Response> {
   const headers: Record<string, string> = {};
   if (login !== null || extraCookie !== "") {
     const cookies = [login === null ? "" : `${SESSION_COOKIE}=${await createSessionValue(login, null, SESSION_SECRET)}`, extraCookie]
@@ -209,7 +233,7 @@ async function call(db: TestD1, path: string, login: string | null, extraCookie 
       .join("; ");
     headers.Cookie = cookies;
   }
-  return worker.fetch(new Request(`https://worker.local${path}`, { headers }), makeEnv(db));
+  return worker.fetch(new Request(`https://worker.local${path}`, { headers }), env);
 }
 
 const setupPath = (installationId: number | string = INSTALLATION, workspace?: string): string =>
@@ -328,6 +352,43 @@ function stubInstallationAccount(answer: "reports" | "missing"): { calls: string
 const originalFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = originalFetch;
+});
+
+describe("GET /api/apps/:appId/installation-setup carries review_estimates", () => {
+  test("a commercial plan reads live terms and Credits into the setup payload", async () => {
+    const db = await world();
+    const now = new Date();
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+         VALUES (?, 'pro', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')`,
+      )
+      .run(OWNER);
+    seedStagingTerms(db, now);
+    await ensureBillingCatalogSnapshot(db, "pro", now.toISOString(), now);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots
+           (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence, catalog_version_id, source_ref, created_at)
+         VALUES ('lot-setup', ?, 'subscription', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(OWNER, new Date(now.getTime() - 1000).toISOString());
+
+    const res = await call(
+      db,
+      `/dashboard/${OWNER}/api/apps/${GITHUB_APP_ID}/installation-setup`,
+      "alice",
+      "",
+      makeEnv(db, "saas"),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { review_estimates: unknown };
+    expect(body.review_estimates).toMatchObject({
+      byokRateBps: 800,
+      shared: { standard: { costMicros: 1_000_000, reviews: 100 } },
+      byok: { standard: { costMicros: 80_000, reviews: 1_250 } },
+    });
+  });
 });
 
 describe("GET /setup/{appId}", () => {

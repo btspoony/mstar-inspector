@@ -40,6 +40,7 @@ import {
 import { deploymentModeOf } from "../worker/env";
 import { effectiveAppCap, FREE_PLAN_ID, PRO_PLAN_ID, resolveWorkspacePlan } from "./entitlement";
 import { canManageRole, requireMember, tenantNotFound, type DashboardContext } from "./index";
+import { readReviewEstimateBasis, reviewEstimatesFor } from "./quota-faces";
 import {
   getBillingLowBalanceWarnPercent,
   getFreeSharedBotAllowed,
@@ -466,7 +467,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
   const now = new Date();
   const plan = await resolveWorkspacePlan(member.db, workspaceId, "saas", { includeAppCaps: false });
 
-  const [stored, position, lots, ledger, lowBalanceWarn] = await Promise.all([
+  const [stored, position, lots, ledger, lowBalanceWarn, reviewEstimates] = await Promise.all([
     readWorkspaceBillingProjection(readDb, workspaceId),
     resolveEffectiveCreditPosition(readDb, workspaceId, plan.id, now),
     readDb
@@ -484,6 +485,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
       .bind(workspaceId, LEDGER_LIMIT)
       .all<LedgerRow>(),
     getBillingLowBalanceWarnPercent(readDb),
+    readReviewEstimateBasis(member.db, workspaceId, plan.id, "saas", now).then(reviewEstimatesFor),
   ]);
 
   return c.json({
@@ -506,6 +508,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
     },
     pendingFreeGrant: position.pendingFreeGrant,
     lowBalanceWarningPercent: lowBalanceWarn.percent,
+    review_estimates: reviewEstimates,
     lots: lots.results.map((row) => ({
       id: row.id,
       source: row.source,

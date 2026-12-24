@@ -186,7 +186,13 @@ import {
   reviewUsageMonth,
   type ReviewUsageBreakdown,
 } from "./review-usage-store";
-import { readWorkspaceQuota } from "./quota-faces";
+import {
+  botStandardCostMicros,
+  readReviewEstimateBasis,
+  readWorkspaceQuota,
+  reviewEstimatesFor,
+} from "./quota-faces";
+import type { ReviewEstimates } from "../store/review-credits";
 import {
   decodeWorkspaceQuotaProfileWithPlans,
   quotaMonth,
@@ -2346,8 +2352,10 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   ]);
   const row = rows[0];
   if (!row) return await tenantNotFound(c);
-  const quota =
-    mode === "saas" ? await readWorkspaceQuota(db, scope.workspaceId, plan.id, now) : null;
+  const [quota, reviewEstimates] = await Promise.all([
+    mode === "saas" ? readWorkspaceQuota(db, scope.workspaceId, plan.id, now) : Promise.resolve(null),
+    readReviewEstimateBasis(db, scope.workspaceId, plan.id, mode, now).then(reviewEstimatesFor),
+  ]);
   return c.json({
     month: window.month,
     sharedReviews: row.sharedReviews,
@@ -2356,6 +2364,7 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
     plan: { id: plan.id, name: plan.name },
     usageBreakdown,
     quota,
+    review_estimates: reviewEstimates,
   });
 };
 
@@ -2583,14 +2592,13 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       credentialApp.client_secret_enc === null &&
       (identity.owned === true || credentialApp.scope === "shared");
     const now = new Date();
-    const eligibility = await resolveSharedBotEligibilityForPlan(
-      member.db,
-      member.scope.workspaceId,
-      plan,
-      mode,
-      now,
-    );
-    const usableBots = await store.listUsableBots(member.scope.workspaceId);
+    const [eligibility, usableBots, reviewEstimates] = await Promise.all([
+      resolveSharedBotEligibilityForPlan(member.db, member.scope.workspaceId, plan, mode, now),
+      store.listUsableBots(member.scope.workspaceId),
+      readReviewEstimateBasis(member.db, member.scope.workspaceId, plan.id, mode, now).then(
+        reviewEstimatesFor,
+      ),
+    ]);
     const choices = eligibility.allowed
       ? usableBots
       : usableBots.filter((bot) => bot.workspace_id === member.scope.workspaceId);
@@ -2616,6 +2624,7 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       connect_available: connectAvailable,
       legacy_bind_available: legacyBindAvailable,
       selected_bot_ids: appFacts.botIds,
+      review_estimates: reviewEstimates,
       bots: choices.map(toChoice),
       retained_bots: retained.map(toChoice),
     });
@@ -2958,12 +2967,17 @@ async function usableBotsRead(
   rp_per_credit?: number;
   shared_bot_allowed: boolean;
   shared_bot_eligibility: FreeSharedBotEligibility;
+  review_estimates: ReviewEstimates | null;
   bots: Array<Record<string, unknown>>;
 }> {
   const now = new Date();
   const plan = await resolveWorkspacePlan(db, workspaceId, mode, { includeAppCaps: false, now });
-  const eligibility = await resolveSharedBotEligibilityForPlan(db, workspaceId, plan, mode, now);
-  const allRows = await createReviewBotsStore(db).listUsableBots(workspaceId);
+  const [eligibility, basis, allRows] = await Promise.all([
+    resolveSharedBotEligibilityForPlan(db, workspaceId, plan, mode, now),
+    readReviewEstimateBasis(db, workspaceId, plan.id, mode, now),
+    createReviewBotsStore(db).listUsableBots(workspaceId),
+  ]);
+  const reviewEstimates = reviewEstimatesFor(basis);
   const rows = eligibility.allowed
     ? allRows
     : allRows.filter((bot) => bot.workspace_id === workspaceId);
@@ -2995,6 +3009,7 @@ async function usableBotsRead(
     ...(quota.kind === "unknown" ? {} : { plan_monthly_rp: quota.kind === "unlimited" ? null : quota.rp }),
     shared_bot_allowed: eligibility.allowed,
     shared_bot_eligibility: eligibility,
+    review_estimates: reviewEstimates,
     bots: rows.map((bot) => ({
       id: bot.id,
       name: bot.name,
@@ -3008,6 +3023,11 @@ async function usableBotsRead(
       month_used_rp: spend.get(bot.id) ?? 0,
       effective_ceiling: bot.effective_ceiling,
       archived: bot.archived_at !== null,
+      standardCostMicros: botStandardCostMicros(
+        basis,
+        bot.scope === "shared" ? "shared" : "byok",
+        bot.workspace_id === workspaceId ? 1 : bot.multiplier,
+      ),
     })),
   };
 }
