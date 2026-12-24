@@ -13,6 +13,7 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { Element as DomElement, Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppsPage } from "../../src/spa/pages/AppsPage";
@@ -346,25 +347,45 @@ const selectedDraft = (page: Awaited<ReturnType<typeof mountFlow>>): string[] =>
 const confirmButton = (page: Awaited<ReturnType<typeof mountFlow>>) =>
   page.button(t("en", "apps.installFlow.confirm"));
 
-async function chooseSandboxImage(page: Awaited<ReturnType<typeof mountFlow>>, label: string): Promise<void> {
+type ChainEditorDriver = {
+  win: Window;
+  node: (selector: string) => DomElement | null;
+  nodes: (selector: string) => DomElement[];
+  button: (label: string) => DomElement | undefined;
+  click: (target: unknown) => Promise<void>;
+};
+
+async function chooseChainModel(page: ChainEditorDriver): Promise<void> {
+  expect(page.node(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) !== null).toBe(false);
   const trigger = page.node(
-    `[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`,
+    `[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`,
   );
-  expect(trigger).not.toBeNull();
+  expect(trigger !== null).toBe(true);
+  if (trigger === null) throw new Error("model chain combobox missing");
   await act(async () => {
-    trigger?.dispatchEvent(
+    trigger.dispatchEvent(
       new page.win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
     );
-    trigger?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    trigger.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
   });
-  const option = page.nodes('[role="option"]').find((node) => node.textContent === label);
-  expect(option).toBeDefined();
+  const option = page.nodes('[role="option"]').find((node) => node.textContent === "gpt-4o");
+  if (option === undefined) throw new Error("gpt-4o option missing");
   await act(async () => {
     option?.dispatchEvent(
       new page.win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
     );
     option?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
   });
+  await page.click(page.button(t("en", "settings.addToChain")));
+}
+
+function chainSaveButton(page: ChainEditorDriver) {
+  const section = page
+    .node(`[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`)
+    ?.closest('[data-slot="flow-section"]');
+  return [...(section?.querySelectorAll("button") ?? [])].find(
+    (node) => node.textContent?.trim() === t("en", "common.save"),
+  );
 }
 
 const stepStatus = (page: Awaited<ReturnType<typeof mountFlow>>, step: string): string | null =>
@@ -1658,8 +1679,8 @@ describe("inline creation and configuration", () => {
       expect(selectedDraft(page)).toEqual(["draft-bot"]);
 
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      await page.click(page.button(t("en", "common.save")));
+      await chooseChainModel(page);
+      await page.click(chainSaveButton(page));
 
       // Settling the step re-reads the installation; the row the reader
       // dropped is not restored, and the row they kept is still there.
@@ -1682,8 +1703,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      await page.click(page.button(t("en", "common.save")));
+      await chooseChainModel(page);
+      await page.click(chainSaveButton(page));
 
       expect(page.text()).toContain(t("en", "settings.error.botArchived"));
       expect(page.text()).not.toContain('"key"');
@@ -1711,8 +1732,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      await page.click(page.button(t("en", "common.save")));
+      await chooseChainModel(page);
+      await page.click(chainSaveButton(page));
 
       expect(page.text()).toContain(t("en", "bots.staleAfterSave"));
       // One write: the stale read is reported, never answered with a retry POST.
@@ -1741,8 +1762,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      const save = page.button(t("en", "common.save"));
+      await chooseChainModel(page);
+      const save = chainSaveButton(page);
       expect(save?.hasAttribute("disabled")).toBe(false);
       await page.click(save);
       expect(held).toHaveLength(1);

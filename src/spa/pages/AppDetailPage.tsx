@@ -529,8 +529,6 @@ export function InstalledChainSection({
                       <dd>{t(locale, row.owned ? "apps.chain.tagMine" : "apps.chain.tagShared")}</dd>
                       <dt className="text-muted-foreground">{t(locale, "settings.defaultChain")}</dt>
                       <dd className="font-mono text-muted-foreground">{row.default_chain ?? "—"}</dd>
-                      <dt className="text-muted-foreground">{t(locale, "settings.runtimeHarness")}</dt>
-                      <dd className="font-mono text-muted-foreground">{row.runtime ?? "—"}</dd>
                       <dt className="text-muted-foreground">{t(locale, "apps.chain.columnMultiplier")}</dt>
                       <dd className="tabular-nums">×{multiplier}</dd>
                       <dt className="text-muted-foreground">{t(locale, "apps.chain.detailCeiling")}</dt>

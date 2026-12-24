@@ -323,7 +323,6 @@ function BotCapabilitySection({
     <FlowSection title={t(locale, "bots.fieldCapability")}>
       <ul className="flex flex-col gap-1 text-sm">
         <li>{capabilityDefault}</li>
-        <li>{t(locale, "bots.capabilitySandbox", { id: payload.app.sandbox_image_id || "—" })}</li>
         <li>
           {t(locale, "bots.fieldMultiplier")}: ×
           {effectiveMultiplier(payload.owned === true, payload.app.scope, payload.app.multiplier ?? 1)}

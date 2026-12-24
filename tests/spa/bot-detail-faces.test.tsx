@@ -176,14 +176,15 @@ describe("the owner face", () => {
       expect(text).toContain(t("en", "bots.fieldCapability"));
       expect(text).toContain(t("en", "bots.fieldMounted"));
       expect(text).toContain(t("en", "bots.fieldSharing"));
-      // 配置: identity, pricing, providers, chains, seats, runtime, danger zone.
+      // 配置: identity, pricing, providers, chains, seats, danger zone.
       expect(text).toContain(t("en", "botDetail.identity.title"));
       expect(text).toContain(t("en", "botDetail.share.title"));
       expect(text).toContain(t("en", "botDetail.overrides.title"));
       expect(text).toContain(t("en", "settings.providers.title"));
       expect(text).toContain(t("en", "settings.modelChains"));
       expect(text).toContain(t("en", "settings.seats"));
-      expect(text).toContain(t("en", "settings.runtimeHarness"));
+      expect(text).not.toContain(t("en", "settings.runtimeHarness"));
+      expect(text).not.toContain(t("en", "bots.capabilitySandbox", { id: "omp" }));
       expect(text).toContain(t("en", "botDetail.archive.dangerTitle"));
       // The common header carries the mount identity: the name, the muted
       // internal id, and the provider workspace — visible chrome, not a URL.
@@ -526,9 +527,9 @@ describe("a confirmed archive whose re-read fails", () => {
     );
     try {
       const labels = [...face.container.querySelectorAll("button")].map((button) => button.textContent);
-      // 基本信息, 共享与定价, quota overrides, runtime harness, model chain and
-      // seats each carry their own save, spelled by the generic key in both dictionaries.
-      expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(6);
+      // 基本信息, 共享与定价, quota overrides, model chain and seats each
+      // carry their own save, spelled by the generic key in both dictionaries.
+      expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(5);
       expect(t("zh_CN", "common.save").length).toBeGreaterThan(0);
     } finally {
       await face.close();

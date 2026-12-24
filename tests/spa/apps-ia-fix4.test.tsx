@@ -171,7 +171,7 @@ describe("F10 — the bot detail branches on quota_error", () => {
 // --------------------------------------------------- reload race (mounted)
 
 /**
- * A successful `save-sandbox-image` write whose FOLLOW-UP read fails must
+ * A successful `save-chain` write whose FOLLOW-UP read fails must
  * report success (plus a stale notice) — and must not start a second full
  * load. The full load's own options read is counted here: only `load()` (and
  * its retry) issues `/api/models`, and neither may run for a section re-read.
@@ -243,29 +243,38 @@ describe("reload race — a landed write survives a failed follow-up read", () =
       const buttons = [...container.querySelectorAll("button")].map((b) => b.textContent ?? "");
       expect(buttons).toContain(t("en", "common.save"));
 
+      expect(container.querySelector(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) === null).toBe(true);
       const trigger = container.querySelector(
-        `[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`,
+        `[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`,
       ) as unknown as DomElement | null;
-      expect(trigger).not.toBeNull();
+      if (trigger === null) throw new Error("model chain combobox missing");
       await act(async () => {
-        trigger!.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
-        trigger!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+        trigger.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
+        trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
       });
       const option = [...win.document.querySelectorAll('[role="option"]')].find(
-        (node) => node.textContent === "legacy",
+        (node) => node.textContent === "anthropic/m",
       ) as unknown as DomElement | undefined;
-      expect(option).toBeDefined();
+      if (option === undefined) throw new Error("anthropic/m option missing");
       await act(async () => {
-        option!.dispatchEvent(new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
-        option!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+        option.dispatchEvent(new win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
+        option.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+
+      const chainSection = trigger.closest('[data-slot="flow-section"]') as unknown as Element;
+      const addToChain = [...chainSection.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "settings.addToChain"),
+      ) as unknown as DomElement | undefined;
+      if (addToChain === undefined) throw new Error("add-to-chain button missing");
+      await act(async () => {
+        addToChain.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
       });
 
       const modelsBeforeWrite = modelsReads;
-      const row = trigger!.parentElement?.parentElement ?? container;
-      const save = [...row.querySelectorAll("button")].find(
+      const save = [...chainSection.querySelectorAll("button")].find(
         (button) => button.textContent === t("en", "common.save"),
       );
-      expect(save).toBeDefined();
+      if (save === undefined) throw new Error("chain save button missing");
       expect((save as unknown as HTMLButtonElement).disabled).toBe(false);
 
       await act(async () => {
