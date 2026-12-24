@@ -17,7 +17,7 @@ export type SettingsRowSaveResult =
   | { ok: true; message: string; value?: string }
   | { ok: false; message: string; conflict?: boolean };
 
-export type SettingsRowProps = {
+type SettingsRowProps = {
   locale: Locale;
   /** DOM id of the inline input; also marks the row for tests. */
   id: string;
