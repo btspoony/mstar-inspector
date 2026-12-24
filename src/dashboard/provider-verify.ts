@@ -66,7 +66,7 @@ export type VerifyFailureReason =
   | "unsupported_provider";
 
 /** Verification outcome: ok + cached models, or a structured failure. */
-export type VerifyResult =
+type VerifyResult =
   | { ok: true; models: string[] }
   | { ok: false; reason: VerifyFailureReason };
 
@@ -96,7 +96,7 @@ export type VerifyDeps = {
 export const verifyFetch: VerifyDeps["fetch"] = (...args) => globalThis.fetch(...args);
 
 /** Custom-provider declaration face (subset of AppCustomProvider, spec §6.1). */
-export type CustomVerifyInput = {
+type CustomVerifyInput = {
   baseUrl: string;
   api: CustomProviderApi;
   modelIds: string[];
@@ -114,7 +114,7 @@ type VerifyAuth = "bearer" | "x-api-key" | "x-goog-api-key";
  *   - `unsupported` — no key-rejecting models/usage endpoint exists, so the
  *                 key stays console-managed (never an inference probe)
  */
-export type ProviderVerifySpec =
+type ProviderVerifySpec =
   | { kind: "models"; url: string; auth: VerifyAuth; anthropicVersion?: boolean; keyRejecting?: true }
   | { kind: "probe"; url: string; auth: VerifyAuth; keyRejecting?: true }
   | { kind: "unsupported"; note: string };
@@ -517,8 +517,8 @@ export function modelIdsForProtocol(entries: readonly ModelListEntry[], api: Cus
  * `keyless` marks a failure raised by a request that carried NO credential, so
  * the caller can tell "this endpoint needs a key" from "the key was rejected".
  */
-export type ModelListEntry = { id: string; endpoints: readonly string[] | null };
-export type ModelListFetchResult =
+type ModelListEntry = { id: string; endpoints: readonly string[] | null };
+type ModelListFetchResult =
   | { ok: true; entries: ModelListEntry[] }
   | { ok: false; reason: VerifyFailureReason; keyless: boolean };
 
