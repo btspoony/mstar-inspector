@@ -22,7 +22,7 @@ export const BILLING_EVENT_VERSION = 2;
  * ordered one tenant's events as one stream, and only an exact replay of an
  * already-stored version-1 delivery may use it.
  */
-export type BillingEventVersion = 1 | 2;
+type BillingEventVersion = 1 | 2;
 
 /** Micro-Credits per Credit. The only commercial denomination is Credits. */
 export const CREDIT_MICROS_PER_CREDIT = 1_000_000;
@@ -93,8 +93,8 @@ export const BILLING_ENTRY_KINDS = Object.freeze([
 ] as const);
 export type BillingEntryKind = (typeof BILLING_ENTRY_KINDS)[number];
 
-export const BILLING_HOLD_STATUSES = Object.freeze(["active", "consumed", "released"] as const);
-export type BillingHoldStatus = (typeof BILLING_HOLD_STATUSES)[number];
+const BILLING_HOLD_STATUSES = Object.freeze(["active", "consumed", "released"] as const);
+type BillingHoldStatus = (typeof BILLING_HOLD_STATUSES)[number];
 
 /**
  * The closed canonical event vocabulary. Top-Up purchase and refund are
@@ -250,7 +250,7 @@ export type CreditLot = {
   createdAt: string;
 };
 
-export const BILLING_COMMAND_KINDS = Object.freeze([
+const BILLING_COMMAND_KINDS = Object.freeze([
   "subscription.checkout",
   "subscription.portal",
   "subscription.cancel",
@@ -268,7 +268,7 @@ export type BillingGatewayCommandPayload =
       quantity: number;
     };
 
-export type BillingGatewayCommandStatus = "pending" | "sent" | "failed";
+type BillingGatewayCommandStatus = "pending" | "sent" | "failed";
 
 /** A rebuildable read model for display and reconstruction, never enforcement. */
 export type WorkspaceBillingProjection = {

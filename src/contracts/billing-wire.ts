@@ -24,7 +24,7 @@ import type {
 } from "../store/billing-catalog";
 import type { BillingEventOutcome } from "../store/billing-events";
 
-export const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 /** Lowercase hex SHA-256 output: the only accepted signature spelling. */
 export const BILLING_SIGNATURE_PATTERN = /^[0-9a-f]{64}$/;
 

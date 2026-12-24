@@ -10,14 +10,14 @@
  * `count` is always the length of `bots`, the groups are ordered by ascending
  * multiplier, and the list is empty when no live Bot exists.
  */
-export type BotMultiplierBot = {
+type BotMultiplierBot = {
   botId: string;
   name: string;
   workspaceId: string;
 };
 
 /** Every live Bot charging one multiplier value. */
-export type BotMultiplierGroup = {
+type BotMultiplierGroup = {
   multiplier: number;
   count: number;
   bots: BotMultiplierBot[];

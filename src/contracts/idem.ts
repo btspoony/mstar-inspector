@@ -51,7 +51,7 @@ export type AbandonClaim =
   | typeof IDEM_SUPERSEDED;
 
 /** What one abandon-claim write proved (`done` = a completed review was seen). */
-export type AbandonClaimWrite = "written" | "done" | "unreadable";
+type AbandonClaimWrite = "written" | "done" | "unreadable";
 
 /**
  * Write an abandon claim without ever downgrading a completed review: `done`
@@ -168,7 +168,7 @@ export function kvClaimKey(
 }
 
 /** The comment-trigger sibling of `IdempotencyKey` — a comment id, no sha. */
-export type IdempotencyCommentKey = {
+type IdempotencyCommentKey = {
   installation_id: number;
   owner: string;
   repo: string;
