@@ -99,15 +99,27 @@ async function openConfigTab(win: ReturnType<typeof installDom>["win"], containe
 
 async function mountBot(
   payload: Record<string, unknown>,
-  { openConfig = true }: { openConfig?: boolean } = {},
+  {
+    openConfig = true,
+    onPricingSave,
+  }: {
+    openConfig?: boolean;
+    onPricingSave?: (body: Record<string, unknown>) => Record<string, unknown>;
+  } = {},
 ) {
   const { win, cleanup } = installDom("https://worker.local/dashboard/acme/bots/bot-1");
   const realFetch = globalThis.fetch;
   const calls: string[] = [];
-  globalThis.fetch = (async (input: unknown) => {
+  let currentPayload = payload;
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     calls.push(url);
-    if (url.includes("/api/review-bots/bot-1/bot")) return Response.json(payload);
+    if (onPricingSave !== undefined && url.endsWith("/api/review-bots/bot-1/pricing") && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+      currentPayload = onPricingSave(body);
+      return Response.json({ ok: true });
+    }
+    if (url.includes("/api/review-bots/bot-1/bot")) return Response.json(currentPayload);
     if (url.endsWith("/api/review-bots/bot-1/models")) return Response.json({ groups: [] });
     if (url.includes("/api/provider-catalog")) {
       return Response.json({ provider_catalog: [], model_limits_snapshot: "fixture-snapshot" });
@@ -140,6 +152,14 @@ async function mountBot(
 }
 
 const NO_RP = /\bRP\b/;
+
+function multiplierSurfaces(container: Element): { band: string; capability: string[] } {
+  const band = container.querySelector('[data-slot="metric-band"]')?.textContent ?? "";
+  const capability = [...container.querySelectorAll("li")]
+    .map((li) => li.textContent ?? "")
+    .filter((text) => text.startsWith(`${t("en", "bots.fieldMultiplier")}:`));
+  return { band, capability };
+}
 
 describe("the owner face", () => {
   test("renders 概览/配置 tabs with both faces' sections, Credits at two decimals", async () => {
@@ -220,9 +240,9 @@ describe("the owner face", () => {
     }
   });
 
-  test("sharing a stored-3 bot re-exposes the stored multiplier in the editable input", async () => {
-    // The draft is kept, not overwritten: the same bot after sharing reads
-    // the stored 3 in the now-editable control.
+  test("sharing a stored-3 bot shows ×3 on display surfaces and keeps 3 in the input", async () => {
+    // The draft is kept, not overwritten: once shared, both the owner's display
+    // surfaces and the now-editable input present the stored 3.
     const shared3 = botPayload({
       app: { ...(botPayload().app as Record<string, unknown>), scope: "shared", multiplier: 3 },
     });
@@ -233,8 +253,57 @@ describe("the owner face", () => {
       ) as HTMLInputElement | null;
       expect(input?.disabled).toBe(false);
       expect(input?.value).toBe("3");
-      // The metric band is the owner's own read: still effectively ×1.
-      expect(face.text()).toContain("×1");
+      const shown = multiplierSurfaces(face.container as unknown as Element);
+      expect(shown.band).toContain(`${t("en", "bots.fieldMultiplier")}×3`);
+      expect(shown.capability).toEqual([`${t("en", "bots.fieldMultiplier")}: ×3`]);
+      expect(face.text()).not.toContain("×1");
+    } finally {
+      await face.close();
+    }
+  });
+
+  test("an owner-shared bot shows stored 0.6 and reflects a saved refresh to 3", async () => {
+    const face = await mountBot(
+      botPayload({ app: { ...(botPayload().app as Record<string, unknown>), scope: "shared", multiplier: 0.6 } }),
+      {
+        onPricingSave: (body) =>
+          botPayload({
+            app: {
+              ...(botPayload().app as Record<string, unknown>),
+              scope: "shared",
+              multiplier: Number(body.multiplier ?? 0.6),
+            },
+          }),
+      },
+    );
+    try {
+      const input = face.container.querySelector(
+        `input[aria-label="${t("en", "botDetail.share.multiplier")}"]`,
+      ) as unknown as HTMLInputElement;
+      expect(input.disabled).toBe(false);
+      expect(input.value).toBe("0.6");
+      const initial = multiplierSurfaces(face.container as unknown as Element);
+      expect(initial.band).toContain(`${t("en", "bots.fieldMultiplier")}×0.6`);
+      expect(initial.capability).toEqual([`${t("en", "bots.fieldMultiplier")}: ×0.6`]);
+
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(face.win.HTMLInputElement.prototype, "value")?.set;
+        setter?.call(input, "3");
+        input.dispatchEvent(new face.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      const sectionRoot = input.parentElement?.parentElement ?? (face.container as unknown as Element);
+      const save = [...sectionRoot.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "common.save"),
+      ) as HTMLButtonElement | undefined;
+      expect(save).toBeDefined();
+      await act(async () => save?.click());
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const updated = multiplierSurfaces(face.container as unknown as Element);
+      expect(updated.band).toContain(`${t("en", "bots.fieldMultiplier")}×3`);
+      expect(updated.band).not.toContain("×0.6");
+      expect(updated.capability).toEqual([`${t("en", "bots.fieldMultiplier")}: ×3`]);
+      expect(input.value).toBe("3");
     } finally {
       await face.close();
     }
