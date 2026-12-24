@@ -666,6 +666,7 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
       const badges = [...container.querySelectorAll('[data-locked="true"]')];
       expect(badges).toHaveLength(1);
       expect(badges[0]!.textContent).toBe(label);
+      expect(badges[0]!.getAttribute("data-tone")).toBe(reason === "account_too_new" ? "danger" : "warn");
       const row = badges[0]!.closest("tr");
       expect(row?.textContent).toContain(shared.name);
       expect(row?.textContent).not.toContain(OWNED.name);

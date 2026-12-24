@@ -246,6 +246,7 @@ export const zhCN: WorkspaceDictionary = {
     sharedBotTitle: "官方共享 Bot",
     sharedBotSubtitle: "免填 API Key",
     byokBotTitle: "自有 Bot（自带 API Key / BYOK）",
+    byokBotTitleSelfHosted: "自有 Bot（API Key）",
     byokBotSubtitle: "使用你自己的 API Key 直连所选 Provider",
     sharedRecommended: "推荐 · 零配置即用",
     accountTooNewBadge: "未满 {minDays} 天",
@@ -501,6 +502,10 @@ export const zhCN: WorkspaceDictionary = {
       description:
         "同标签页跳转 GitHub 完成安装后，自动通过单次 OAuth 返回 1 屏完成页：选择官方共享 Bot 或自带 Key，并确认要启用的仓库。",
       primary: "前往 GitHub 安装官方应用",
+      selfHostedTitle: "连接自有 GitHub App 开始审查",
+      selfHostedDescription:
+        "自托管模式下仅使用您自己的 GitHub App 与自有 Bot API Key，无任何商业计费或共享配额依赖。",
+      selfHostedPrimary: "配置自有 GitHub App",
       manage: "前往应用与机器人管理",
       readOnly: "需要工作区 Owner 或 Admin 权限才能安装 GitHub App。",
     },

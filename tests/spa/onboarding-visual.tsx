@@ -1,6 +1,5 @@
-import { Button, Card } from "@design-system";
+import { useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { t } from "../../src/i18n";
 import { initLocaleMessages } from "../../src/i18n/load";
 import type { Locale } from "../../src/i18n/resolve";
 import type { SpaBoot } from "../../src/spa/boot";
@@ -32,6 +31,7 @@ type OnboardingHarnessMeasure = {
 
 type OnboardingHarness = {
   state: Record<string, unknown>;
+  ready: Promise<void>;
   measure: () => OnboardingHarnessMeasure;
   unmount: () => void;
 };
@@ -258,10 +258,11 @@ const eligibility: SharedBotEligibility = ((): SharedBotEligibility => {
         remainingDays: null,
       };
     case "self-hosted":
+      // B1 resolveFreeSharedBotEligibility returns allowed:true / not_in_plan for self-hosted.
       return {
-        allowed: false,
-        reason: "disabled_by_platform",
-        minGithubAgeDays: 30,
+        allowed: true,
+        reason: "not_in_plan",
+        minGithubAgeDays: 0,
         currentAccountAgeDays: null,
         remainingDays: null,
       };
@@ -305,7 +306,8 @@ function ownedChoice(id: string, name: string, ready = true): InstallationBotCho
 }
 
 function setupBots(): InstallationBotChoice[] {
-  if (scenario === "self-hosted") return [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", false)];
+  // B1 listUsableBots serves owned + shared rows with eligible = owned || eligibility.allowed.
+  if (scenario === "self-hosted") return [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", false), sharedChoice()];
   if (scenario === "free-existing-byok") {
     return [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")];
   }
@@ -360,7 +362,7 @@ function makeAdmitBody(): Record<string, unknown> {
 
 function selectedSetupBotIds(): string[] {
   const bots = setupBots();
-  return canManage && eligibility.allowed && bots.some((bot) => bot.id === BOT_SHARED_ID)
+  return scenario !== "self-hosted" && canManage && eligibility.allowed && bots.some((bot) => bot.id === BOT_SHARED_ID)
     ? [BOT_SHARED_ID]
     : [];
 }
@@ -395,19 +397,15 @@ function makeSetupBody(options: { githubAppId?: number; slug?: string; appId?: s
     can_manage: canManage,
     connect_available: true,
     legacy_bind_available: false,
-    shared_bot_allowed: eligibility.allowed && scenario !== "self-hosted",
+    shared_bot_allowed: eligibility.allowed,
     selected_bot_ids: selected,
     bots: setupBots(),
     retained_bots: [],
   };
-  if (scenario !== "self-hosted") {
-    body.shared_bot_eligibility = eligibility;
-  }
-  if (!noEstimates) {
-    body.review_estimates = estimates;
-  }
+  body.shared_bot_eligibility = eligibility;
+  body.review_estimates = estimates;
   return body;
-}
+};
 
 const botSettingsFixture = (botId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
   can_manage: canManage,
@@ -494,14 +492,10 @@ const usableBotsPayload = () => {
     plan_monthly_rp: null,
     rp_per_credit: 1000,
     shared_bot_allowed: eligibility.allowed,
-    bots: eligibility.allowed || scenario === "self-hosted" || scenario === "unlimited" ? [ownedRow, sharedRow] : [ownedRow, { ...sharedRow, eligible: false }],
+    bots: [ownedRow, eligibility.allowed ? sharedRow : { ...sharedRow, eligible: false }],
   };
-  if (scenario !== "self-hosted") {
-    body.shared_bot_eligibility = eligibility;
-  }
-  if (!noEstimates) {
-    body.review_estimates = estimates;
-  }
+  body.shared_bot_eligibility = eligibility;
+  body.review_estimates = estimates;
   return body;
 };
 
@@ -537,9 +531,6 @@ const allChainRows: AppChainEntry[] = [
     runtime: "omp",
   },
 ];
-
-const chainRows: AppChainEntry[] =
-  scenario === "self-hosted" ? allChainRows.filter((row) => row.owned) : allChainRows;
 
 const billingBalanceMicros =
   planId === "free" ? 10_000_000 : scenario === "pro-topup-240" ? 240_000_000 : 100_000_000;
@@ -582,15 +573,13 @@ const usageBody = () => {
     ownReviews: 2,
     sharedBot: eligibility.allowed ? "available" : "not-in-plan",
     plan: { id: planId ?? "pro", name: planId === "free" ? "Free" : planId === "unlimited" ? "Unlimited" : "Pro" },
-    usageBreakdown: { sharedCreditsMicros: 4_000_000, ownCreditsMicros: 1_500_000 },
+    usageBreakdown: noEstimates
+      ? { sharedCreditsMicros: 0, ownCreditsMicros: 0 }
+      : { sharedCreditsMicros: 4_000_000, ownCreditsMicros: 1_500_000 },
     quota: null,
   };
-  if (scenario !== "self-hosted") {
-    body.shared_bot_eligibility = eligibility;
-  }
-  if (!noEstimates) {
-    body.review_estimates = estimates;
-  }
+  body.shared_bot_eligibility = eligibility;
+  body.review_estimates = estimates;
   return body;
 };
 
@@ -699,53 +688,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 clearQueryCache();
 
-function SelfHostedReposEmpty() {
-  return (
-    <div data-overflow-probe="repos-empty" className="flex min-w-0 flex-col gap-6">
-      <h1 className="text-lg font-semibold text-foreground">{t(locale, "targets.heading")}</h1>
-      <Card data-slot="repos-onboarding-card" className="gap-4 p-6">
-        <div
-          role="group"
-          aria-label={t(locale, "targets.emptyOnboarding.stepGroupLabel")}
-          className="flex flex-wrap items-center gap-2 text-sm font-medium"
-        >
-          <span>{t(locale, "targets.emptyOnboarding.stepInstall")}</span>
-          <span aria-hidden="true" className="text-muted-foreground">→</span>
-          <span>{t(locale, "targets.emptyOnboarding.stepConfigure")}</span>
-        </div>
-        <div className="flex flex-col gap-1">
-          <h2 className="text-base font-semibold">
-            {locale === "zh_CN" ? "连接自有 GitHub App 开始审查" : "Connect your own GitHub App to start reviewing"}
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            {locale === "zh_CN"
-              ? "自托管模式下仅使用您自己的 GitHub App 与自有 Bot API Key，无任何商业计费或共享配额依赖。"
-              : "Self-hosted mode uses only your own GitHub App and your own Bot API Key, with zero billing or shared-quota dependencies."}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <Button asChild>
-            <a data-slot="repos-onboarding-primary" href={`${BASE}/apps`}>
-              {locale === "zh_CN" ? "配置自有 GitHub App" : "Configure own GitHub App"}
-            </a>
-          </Button>
-          <a
-            data-slot="repos-onboarding-manage"
-            href={`${BASE}/apps`}
-            className="text-sm text-muted-foreground no-underline hover:text-foreground hover:underline"
-          >
-            {t(locale, "targets.emptyOnboarding.manage")}
-          </a>
-        </div>
-      </Card>
-    </div>
-  );
-}
-
 function SurfaceBody() {
   switch (view) {
     case "repos-empty":
-      if (scenario === "self-hosted") return <SelfHostedReposEmpty />;
       return (
         <div data-overflow-probe="repos-empty" className="flex min-w-0 flex-col gap-6">
           <TargetsPage boot={boot} />
@@ -807,38 +752,16 @@ function SurfaceBody() {
         </div>
       );
     case "app-detail":
-      if (scenario === "self-hosted") {
-        return (
-          <div data-overflow-probe="app-detail" className="flex min-w-0 flex-col gap-6">
-            <section data-slot="installed-chain" className="flex flex-col gap-3">
-              <h2 className="text-base font-semibold text-foreground">
-                {t(locale, "appDetail.installed.chainTitle")}
-              </h2>
-              <ul className="flex flex-col gap-2">
-                {chainRows.map((row) => (
-                  <li
-                    key={row.bot_id}
-                    data-bot-id={row.bot_id}
-                    className="rounded-md border border-(--border-subtle) bg-card p-3 text-sm"
-                  >
-                    <span className="font-medium">{row.name}</span>
-                    <span className="ml-2 text-xs text-muted-foreground">{row.provider_workspace}</span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          </div>
-        );
-      }
       return (
         <div data-overflow-probe="app-detail" className="flex min-w-0 flex-col gap-6">
           <InstalledChainSection
             locale={locale}
             appId="app-row-1"
-            chain={chainRows}
+            chain={allChainRows}
             canEditChain={canManage}
             usableBots={[]}
             rpPerCredit={1000}
+            deploymentMode={deploymentMode}
             onReordered={async () => true}
           />
         </div>
@@ -858,7 +781,12 @@ function SurfaceBody() {
   }
 }
 
+const mountedGate = Promise.withResolvers<void>();
+
 function App() {
+  useEffect(() => {
+    mountedGate.resolve();
+  }, []);
   return (
     <div data-overflow-probe="harness-page" className="min-h-svh bg-(--surface-page) text-(--text-primary)">
       <Layout boot={boot} pathname={window.location.pathname} flash={null}>
@@ -884,6 +812,7 @@ const state = {
 let unmountHarness: () => void = () => {};
 window.__ONBOARDING_HARNESS__ = {
   state,
+  ready: mountedGate.promise,
   unmount: () => unmountHarness(),
   measure: () => {
     const root = document.documentElement;

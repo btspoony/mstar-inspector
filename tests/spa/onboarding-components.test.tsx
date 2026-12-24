@@ -170,6 +170,9 @@ describe("BotCompareCards", () => {
       );
       const tooNewCard = tooNew.container.querySelector('[role="radio"][data-choice="shared"]')!;
       expect(tooNewCard.getAttribute("aria-disabled")).toBe("true");
+      expect(tooNewCard.querySelector('span[data-tone="danger"]')?.textContent).toContain(
+        t(locale, "onboarding.accountTooNewBadge", { minDays: 30 }),
+      );
       expect(tooNewCard.textContent).toContain("30");
       expect(tooNewCard.textContent).toContain("5");
       expect(tooNewCard.textContent).toContain("25");
@@ -196,6 +199,7 @@ describe("BotCompareCards", () => {
           },
         }),
       );
+      expect(unverified.container.querySelector('span[data-tone="danger"]')).toBeNull();
       const reverifyBtn = buttonByText(
         unverified.container,
         t(locale, "onboarding.reverifyGithub"),
@@ -303,6 +307,7 @@ describe("BotCompareCards", () => {
           selected: "shared",
           onSelect: () => {},
           readOnly: false,
+          showFreeHint: true,
         }),
       );
       const hint = m.container.querySelector('[data-slot="free-honest-hint"]');
@@ -310,6 +315,20 @@ describe("BotCompareCards", () => {
       expect(hint?.textContent).toBe(
         t(locale, "onboarding.freeSharedCreditsHint", { shared: 37, byok: 640 }),
       );
+
+      // Fail-closed default: omitting showFreeHint never shows the Free hint.
+      const omitted = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(37, 640),
+          selected: "shared",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      expect(omitted.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
 
       const nonFree = await mountTracked(
         createElement(BotCompareCards, {
@@ -324,6 +343,32 @@ describe("BotCompareCards", () => {
         }),
       );
       expect(nonFree.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+    });
+
+    test(`selfHosted renders only the own-Bot (API Key) card with no estimates or free hint in ${locale}`, async () => {
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          selfHosted: true,
+          eligibility: { allowed: true, reason: "not_in_plan", minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null },
+          estimates: makeEstimates(10, 125),
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: false,
+          showFreeHint: true,
+        }),
+      );
+      expect(m.container.querySelector('[data-choice="shared"]')).toBeNull();
+      const radios = m.container.querySelectorAll('[role="radio"]');
+      expect(radios.length).toBe(1);
+      expect(m.container.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(m.container.textContent).toContain(t(locale, "onboarding.byokBotTitleSelfHosted"));
+      expect(m.container.textContent).not.toContain(t(locale, "onboarding.byokBotTitle"));
+      expect(m.container.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+      expect(m.container.querySelector('[data-slot="byok-advantage-badge"]')).toBeNull();
+      expect(m.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+      expect(m.container.textContent).not.toContain("Credits");
     });
 
     test(`existing-byok-row stays hidden while shared is selected and shows only for BYOK in ${locale}`, async () => {

@@ -133,8 +133,19 @@ function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
     .filter((bot) => bot.readiness.ready).map((bot) => bot.id);
 }
 
-/** On a fresh streamlined install the default shared card preselects its draft id. */
-function initialInstallationDraft(payload: AppInstallationSetupPayload): string[] {
+/**
+ * On a fresh streamlined SaaS install the default shared card preselects its draft
+ * id. Self-hosted never mounts a shared Bot: only served owned ids enter the draft.
+ */
+function initialInstallationDraft(payload: AppInstallationSetupPayload, selfHosted = false): string[] {
+  if (selfHosted) {
+    const ownedIds = new Set(
+      [...payload.bots, ...payload.retained_bots]
+        .filter((bot) => bot.owned)
+        .map((bot) => bot.id),
+    );
+    return payload.selected_bot_ids.filter((id) => ownedIds.has(id));
+  }
   if (payload.selected_bot_ids.length > 0) return payload.selected_bot_ids;
   if (payload.shared_bot_eligibility?.allowed !== true) return payload.selected_bot_ids;
   const shared = payload.bots.find(
@@ -210,13 +221,14 @@ export function InstallationFlowView({
   const base = baseProp ?? apiBase();
   const boot = readBoot();
   const deploymentMode = deploymentModeProp ?? boot.deploymentMode;
+  const isSelfHosted = deploymentMode === "self-hosted";
   const workspaceRef = base.startsWith("/dashboard/") ? base.slice("/dashboard/".length) : null;
   const planId =
     planIdProp !== undefined
       ? planIdProp
-      : deploymentMode === "self-hosted"
+      : isSelfHosted
         ? null
-        : (effectiveMembership(boot, workspaceRef)?.planId ?? effectiveMembership(boot, null)?.planId ?? null);
+        : (effectiveMembership(boot, workspaceRef)?.planId ?? null);
   const streamlined =
     payload.shared_bot_eligibility !== undefined || payload.review_estimates !== undefined;
   const sharedEligibility: SharedBotEligibility = payload.shared_bot_eligibility ?? {
@@ -226,7 +238,10 @@ export function InstallationFlowView({
     currentAccountAgeDays: null,
     remainingDays: null,
   };
-  const [botChoice, setBotChoice] = useState<BotChoice>(() => defaultBotChoice(sharedEligibility));
+  const [botChoice, setBotChoice] = useState<BotChoice>(() =>
+    isSelfHosted ? "byok" : defaultBotChoice(sharedEligibility),
+  );
+  const activeChoice: BotChoice = isSelfHosted ? "byok" : botChoice;
   const [createdBot, setCreatedBot] = useState<QuickSetupCreateResult | null>(null);
   const authorizeHref = (body: string, key: "authorize_url"): string | null => {
     try {
@@ -305,9 +320,13 @@ export function InstallationFlowView({
     !bot.owned &&
     payload.shared_bot_eligibility !== undefined &&
     (payload.shared_bot_eligibility.allowed === false || bot.eligible === false);
-  const addable = readyBots.filter((bot) => !draft.includes(bot.id) && !isLockedShared(bot));
+  const addable = readyBots.filter(
+    (bot) => !draft.includes(bot.id) && !isLockedShared(bot) && (!isSelfHosted || bot.owned),
+  );
   const confirmReadyIds = new Set(
-    [...payload.bots, ...payload.retained_bots].filter((bot) => bot.readiness.ready).map((bot) => bot.id),
+    [...payload.bots, ...payload.retained_bots]
+      .filter((bot) => bot.readiness.ready && (!isSelfHosted || bot.owned))
+      .map((bot) => bot.id),
   );
   // A just-created 1-Paste Bot is ready by its create response; its id joins the
   // server's list on the refresh onRetryRead starts, without gating on that read.
@@ -496,16 +515,19 @@ export function InstallationFlowView({
               </div>
               {streamlined ? (
                 <div data-slot="install-bot-choice" className="flex flex-col gap-3">
-                  <p className="text-xs text-muted-foreground">
-                    {t(locale, "apps.installFlow.streamlinedHint")}
-                  </p>
+                  {isSelfHosted ? null : (
+                    <p className="text-xs text-muted-foreground">
+                      {t(locale, "apps.installFlow.streamlinedHint")}
+                    </p>
+                  )}
                   <BotCompareCards
                     locale={locale}
                     base={base}
+                    selfHosted={isSelfHosted}
                     eligibility={sharedEligibility}
-                    estimates={payload.review_estimates ?? null}
-                    showFreeHint={deploymentMode !== "self-hosted" && planId === "free"}
-                    selected={botChoice}
+                    estimates={isSelfHosted ? null : (payload.review_estimates ?? null)}
+                    showFreeHint={!isSelfHosted && planId === "free"}
+                    selected={activeChoice}
                     onSelect={(next) => {
                       setBotChoice(next);
                       if (next === "shared" && canManage) {
@@ -517,7 +539,7 @@ export function InstallationFlowView({
                     }}
                     readOnly={!canManage}
                     existingByokBot={existingByokBot === null ? null : { id: existingByokBot.id, name: existingByokBot.name }}
-                    sharedBotName={firstSharedBot?.name}
+                    sharedBotName={isSelfHosted ? undefined : firstSharedBot?.name}
                     onUseExistingByok={() => {
                       setBotChoice("byok");
                       if (existingByokBot !== null && canManage && !draft.includes(existingByokBot.id)) {
@@ -531,7 +553,7 @@ export function InstallationFlowView({
                       {t(locale, "settings.installConnectFailed")}
                     </p>
                   ) : null}
-                  {botChoice === "byok" ? (
+                  {activeChoice === "byok" ? (
                     <QuickSetupPanel
                       locale={locale}
                       base={base}
@@ -993,7 +1015,7 @@ export function AppInstallationFlow({
     setRead({ kind: "ok", payload });
     // The served chain preselects the draft; nothing is written until the
     // reader confirms.
-    setDraft(initialInstallationDraft(payload));
+    setDraft(initialInstallationDraft(payload, readBoot().deploymentMode === "self-hosted"));
   }, [base, githubAppId, readOwnership]);
   useEffect(() => {
     void load();
@@ -1055,7 +1077,7 @@ export function AppInstallationFlow({
     }
     servedReady.current = new Set(readyIdsOf(payload));
     setRead({ kind: "ok", payload });
-    setDraft(initialInstallationDraft(payload));
+    setDraft(initialInstallationDraft(payload, readBoot().deploymentMode === "self-hosted"));
     setNotice(null);
   }, [applyReadiness, base, busy, githubAppId, read, readOwnership]);
   const seenReturnTick = useRef(returnTick);
@@ -1163,9 +1185,7 @@ export function AppInstallationFlow({
   const setupPlanId =
     deploymentMode === "self-hosted"
       ? null
-      : (effectiveMembership(boot, workspaceRef)?.planId ??
-        effectiveMembership(boot, null)?.planId ??
-        null);
+      : (effectiveMembership(boot, workspaceRef)?.planId ?? null);
   const resumable =
     read.kind === "ok"
       ? read.payload.bots.filter((bot) => configurableHere(bot) && !draft.includes(bot.id))

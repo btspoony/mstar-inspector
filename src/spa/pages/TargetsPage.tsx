@@ -181,6 +181,7 @@ export function TargetsView({
   addControl,
   onAdd,
   onboarding,
+  deploymentMode = "saas",
 }: {
   locale: SpaBoot["locale"];
   state: "ok" | "error";
@@ -189,11 +190,13 @@ export function TargetsView({
   addControl?: ReactNode;
   onAdd?: () => void;
   onboarding?: { installHref: string | null; canManage: boolean };
+  deploymentMode?: SpaBoot["deploymentMode"];
 }) {
   const all = targets ?? [];
   const base = apiBase();
   const allHref = `${base}/repos/all`;
   const appsHref = `${base}/apps`;
+  const isSelfHosted = deploymentMode === "self-hosted";
   const onboardingInstallHref = onboarding?.installHref ?? null;
   const onboardingCanManage = onboarding?.canManage ?? true;
   const [uninstalledOnly, setUninstalledOnly] = useState(false);
@@ -370,9 +373,16 @@ export function TargetsView({
                   </span>
                 </div>
                 <div className="flex flex-col gap-1">
-                  <h2 className="text-base font-semibold">{t(locale, "targets.emptyOnboarding.title")}</h2>
+                  <h2 className="text-base font-semibold">
+                    {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedTitle" : "targets.emptyOnboarding.title")}
+                  </h2>
                   <p className="text-sm text-muted-foreground">
-                    {t(locale, "targets.emptyOnboarding.description")}
+                    {t(
+                      locale,
+                      isSelfHosted
+                        ? "targets.emptyOnboarding.selfHostedDescription"
+                        : "targets.emptyOnboarding.description",
+                    )}
                   </p>
                 </div>
                 {onboardingCanManage ? null : (
@@ -381,7 +391,13 @@ export function TargetsView({
                   </p>
                 )}
                 <div className="flex flex-wrap items-center gap-3">
-                  {onboardingCanManage && onboardingInstallHref !== null ? (
+                  {isSelfHosted && onboardingCanManage ? (
+                    <Button asChild>
+                      <a data-slot="repos-onboarding-primary" href={appsHref}>
+                        {t(locale, "targets.emptyOnboarding.selfHostedPrimary")}
+                      </a>
+                    </Button>
+                  ) : !isSelfHosted && onboardingCanManage && onboardingInstallHref !== null ? (
                     <Button asChild>
                       <a data-slot="repos-onboarding-primary" href={onboardingInstallHref}>
                         {t(locale, "targets.emptyOnboarding.primary")}
@@ -396,7 +412,7 @@ export function TargetsView({
                         if (onboardingCanManage) spaClick(appsHref, event);
                       }}
                     >
-                      {t(locale, "targets.emptyOnboarding.primary")}
+                      {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedPrimary" : "targets.emptyOnboarding.primary")}
                     </Button>
                   )}
                   <a
@@ -1480,6 +1496,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
         locale={locale}
         state={state}
         targets={targets}
+        deploymentMode={boot.deploymentMode}
         onRetry={() => void load()}
         onAdd={canManage ? () => setDialogOpen(true) : undefined}
         onboarding={{

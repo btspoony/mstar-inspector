@@ -150,6 +150,7 @@ export async function loadAppDetail(base: string, appId: string): Promise<Settin
  */
 export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string }) {
   const locale = boot.locale;
+  const deploymentMode = boot.deploymentMode;
   const base = apiBase();
   const [payload, setPayload] = useState<SettingsPayload | null>(null);
   const loadSequence = useRef(0);
@@ -166,7 +167,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
       setSharedBotAllowed(loaded.shared_bot_allowed);
       setUsableBots(
         loaded.bots
-          .filter((bot) => !bot.archived)
+          .filter((bot) => !bot.archived && (deploymentMode !== "self-hosted" || bot.owned))
           .map((bot) => ({
             id: bot.id,
             name: bot.name,
@@ -177,7 +178,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
     } catch {
       if (sequence === usableBotsSequence.current) setUsableBotsStatus("error");
     }
-  }, [base]);
+  }, [base, deploymentMode]);
   const retryUsableBots = useCallback(() => {
     void loadUsableInventory(true);
   }, [loadUsableInventory]);
@@ -281,6 +282,7 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
         <AppDetailView
           locale={locale}
           appId={appId}
+          deploymentMode={deploymentMode}
           payload={payload}
           notice={notice}
           search={search}
@@ -359,6 +361,7 @@ export function InstalledChainSection({
   canManage = canEditChain,
   onRetryUsableBots,
   rpPerCredit,
+  deploymentMode = "saas",
   onReordered,
 }: {
   locale: SpaBoot["locale"];
@@ -371,20 +374,27 @@ export function InstalledChainSection({
   canManage?: boolean;
   onRetryUsableBots?: () => void;
   rpPerCredit?: number;
+  deploymentMode?: SpaBoot["deploymentMode"];
   onReordered: () => Promise<unknown>;
 }) {
-  const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, chain, onReordered);
+  const isSelfHosted = deploymentMode === "self-hosted";
+  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned) : chain;
+  const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, visibleChain, onReordered);
   const [addOpen, setAddOpen] = useState(false);
   const [removalId, setRemovalId] = useState<string | null>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const sectionTitleRef = useRef<HTMLHeadingElement>(null);
   const removalTriggerRef = useRef<HTMLButtonElement | null>(null);
   const removalConfirmedRef = useRef(false);
-  const mountedIds = new Set(chain.map((row) => row.bot_id));
-  const removal = removalId === null ? null : (chain.find((row) => row.bot_id === removalId) ?? null);
+  const mountedIds = new Set(visibleChain.map((row) => row.bot_id));
+  const removal = removalId === null ? null : (visibleChain.find((row) => row.bot_id === removalId) ?? null);
   const rowGrid = canEditChain
-    ? "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem_auto]"
-    : "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem]";
+    ? isSelfHosted
+      ? "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_auto]"
+      : "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem_auto]"
+    : isSelfHosted
+      ? "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem]"
+      : "grid min-w-[30rem] grid-cols-[minmax(0,1fr)_9rem_7rem]";
   return (
     <section
       data-slot="installed-chain"
@@ -421,7 +431,7 @@ export function InstalledChainSection({
         ) : null}
       </div>
       <NoticeRegion notice={notice} />
-      {chain.length === 0 ? (
+      {visibleChain.length === 0 ? (
         <div>
           <StatusBadge tone="warn">{t(locale, "apps.chain.empty")}</StatusBadge>
         </div>
@@ -433,11 +443,13 @@ export function InstalledChainSection({
           >
             <span>{t(locale, "apps.chain.columnBot")}</span>
             <span>{t(locale, "apps.chain.columnProvider")}</span>
-            <span className="text-right">{t(locale, "credits.usedThisMonthColumn")}</span>
+            {!isSelfHosted ? (
+              <span className="text-right">{t(locale, "credits.usedThisMonthColumn")}</span>
+            ) : null}
             {canEditChain ? <span aria-hidden="true" /> : null}
           </div>
           <ul>
-            {chain.map((row, index) => {
+            {visibleChain.map((row, index) => {
               const href = `${apiBase()}/bots/${encodeURIComponent(row.bot_id)}`;
               const multiplier = row.owned || !row.available ? 1 : row.multiplier;
               const ceiling = row.owned
@@ -470,10 +482,12 @@ export function InstalledChainSection({
                         )}
                       </span>
                       <span className="truncate text-muted-foreground">{row.provider_workspace}</span>
-                      <span className="text-right tabular-nums">
-                        {creditAmount(row.month_used_rp, rpPerCredit)}
-                        <span className="sr-only"> {t(locale, "credits.unit")}</span>
-                      </span>
+                      {!isSelfHosted ? (
+                        <span className="text-right tabular-nums">
+                          {creditAmount(row.month_used_rp, rpPerCredit)}
+                          <span className="sr-only"> {t(locale, "credits.unit")}</span>
+                        </span>
+                      ) : null}
                       {canEditChain ? (
                         <span className="flex items-center gap-1" onClick={(event) => event.preventDefault()}>
                           <Button
@@ -490,7 +504,7 @@ export function InstalledChainSection({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            disabled={busy || index === chain.length - 1}
+                            disabled={busy || index === visibleChain.length - 1}
                             aria-label={t(locale, "apps.chain.moveDown", { bot: row.name })}
                             onClick={() => move(index, index + 1)}
                           >
@@ -531,8 +545,12 @@ export function InstalledChainSection({
                       <dd className="font-mono text-muted-foreground">{row.default_chain ?? "—"}</dd>
                       <dt className="text-muted-foreground">{t(locale, "apps.chain.columnMultiplier")}</dt>
                       <dd className="tabular-nums">×{multiplier}</dd>
-                      <dt className="text-muted-foreground">{t(locale, "apps.chain.detailCeiling")}</dt>
-                      <dd className="tabular-nums">{ceiling}</dd>
+                      {!isSelfHosted ? (
+                        <>
+                          <dt className="text-muted-foreground">{t(locale, "apps.chain.detailCeiling")}</dt>
+                          <dd className="tabular-nums">{ceiling}</dd>
+                        </>
+                      ) : null}
                     </dl>
                   </details>
                 </li>
@@ -550,7 +568,7 @@ export function InstalledChainSection({
             bots={usableBots}
             mountedIds={mountedIds}
             status={usableBotsStatus}
-            sharedBotAllowed={sharedBotAllowed}
+            sharedBotAllowed={isSelfHosted || sharedBotAllowed}
             canManage={canManage}
             busy={busy}
             returnFocusRef={addButtonRef}
@@ -1009,6 +1027,7 @@ export function InstalledAppFace({
   usableBotsStatus = "ok",
   sharedBotAllowed = true,
   onRetryUsableBots,
+  deploymentMode = "saas",
   onReload,
 }: {
   locale: SpaBoot["locale"];
@@ -1019,6 +1038,7 @@ export function InstalledAppFace({
   usableBotsStatus?: UsableBotsStatus;
   sharedBotAllowed?: boolean;
   onRetryUsableBots?: () => void;
+  deploymentMode?: SpaBoot["deploymentMode"];
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   const pill = appStatusPill(locale, payload.app);
@@ -1125,6 +1145,7 @@ export function InstalledAppFace({
         canManage={payload.can_manage}
         onRetryUsableBots={onRetryUsableBots}
         rpPerCredit={payload.rp_per_credit}
+        deploymentMode={deploymentMode}
         onReordered={() => onReload({ background: true })}
       />
     </div>
@@ -1270,6 +1291,7 @@ export function AppDetailView({
   usableBotsStatus = "ok",
   sharedBotAllowed = true,
   onRetryUsableBots,
+  deploymentMode = "saas",
   onReload,
   onSearch,
 }: {
@@ -1283,6 +1305,7 @@ export function AppDetailView({
   usableBotsStatus?: UsableBotsStatus;
   sharedBotAllowed?: boolean;
   onRetryUsableBots?: () => void;
+  deploymentMode?: SpaBoot["deploymentMode"];
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   onSearch: (next: AppDetailSearch) => void;
 }) {
@@ -1298,6 +1321,7 @@ export function AppDetailView({
         usableBotsStatus={usableBotsStatus}
         sharedBotAllowed={sharedBotAllowed}
         onRetryUsableBots={onRetryUsableBots}
+        deploymentMode={deploymentMode}
         onReload={onReload}
       />
     );

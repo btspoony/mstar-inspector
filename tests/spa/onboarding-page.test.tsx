@@ -937,7 +937,7 @@ describe("OnboardingPage scenarios", () => {
     expect(m.assigned).toEqual([`${BASE}/repos`]);
   });
 
-  test("self-hosted: no shared card, no estimates, BYOK Quick Setup shown, unverified bot disables submit, zero /api/billing* requests", async () => {
+  test("self-hosted: p1 own-Bot (API Key) card, no shared card, no estimates, BYOK Quick Setup shown, unverified bot disables submit, zero /api/billing* requests", async () => {
     const calls = defaultFetch({
       setup: {
         bots: [],
@@ -947,6 +947,8 @@ describe("OnboardingPage scenarios", () => {
     });
     const m = await mount(makeBoot({ deploymentMode: "self-hosted" }));
     expect(m.container.querySelector('[data-choice="shared"]')).toBeNull();
+    expect(m.container.textContent).toContain("Own Bot (API Key)");
+    expect(m.container.textContent).not.toContain("Own Bot (BYOK)");
     expect(m.container.querySelectorAll('[data-slot="review-estimate-strip"]')).toHaveLength(0);
     expect(m.container.textContent).not.toContain("Credits");
     expect(m.container.textContent).not.toContain("Sandbox Runtime");
@@ -1007,6 +1009,22 @@ describe("OnboardingPage submit error mappings and read resilience", () => {
     expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
     expect(m.container.textContent).toContain(t("en", "onboarding.page.sharedNotInPlan"));
     expect(checkedIds(m.container)).toEqual([1, 2, 3]);
+  });
+
+  test("400 shared_bot_not_in_plan defaults useExisting like selecting BYOK when a ready own Bot exists", async () => {
+    defaultFetch({
+      setup: { bots: [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")] },
+      onPost: (call) =>
+        call.url.endsWith("/api/setup/complete")
+          ? { status: 400, body: { error: "shared_bot_not_in_plan", shared_bot_allowed: false } }
+          : undefined,
+    });
+    const m = await mount(makeBoot());
+    await click(submitButton(m.container));
+    expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
+    expect(m.container.querySelector('[data-slot="existing-byok-row"]')?.textContent).toContain("my-deepseek-bot");
+    // Same default as selecting BYOK: the existing ready own Bot is used at once.
+    expect(submitButton(m.container).disabled).toBe(false);
   });
 
   test("missing/invalid query params render return-to-repos face with zero reads", async () => {
@@ -1073,6 +1091,7 @@ describe("OnboardingPage locale parity on key copy", () => {
 type VisualHarnessWin = Omit<Window, "fetch"> & {
   __ONBOARDING_HARNESS__: {
     state: Record<string, unknown>;
+    ready: Promise<void>;
     measure: () => { billingRequests: number; setupCompleteRequests: number };
     unmount?: () => void;
   };
@@ -1086,6 +1105,7 @@ async function withVisualHarness<T>(
   search: string,
   run: (win: VisualHarnessWin, doc: Document) => Promise<T>,
   pathname = "/dashboard/ws_synth_visual/onboarding",
+  ready?: (doc: Document) => boolean,
 ): Promise<T> {
   const baseQuery = `app=${APP_ID}&installation=${INSTALLATION_ID}`;
   const { win, cleanup } = installDom(
@@ -1096,14 +1116,42 @@ async function withVisualHarness<T>(
   const harnessWin = win as unknown as VisualHarnessWin;
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
     harnessWin.fetch(String(input), init)) as typeof fetch;
+  const params = new URLSearchParams(search);
+  const viewParam = params.get("view");
+  const isReady = ready ?? ((doc: Document): boolean => {
+    switch (viewParam) {
+      case "repos-empty":
+        return doc.querySelector('[data-slot="repos-onboarding-card"]') !== null;
+      case "app-detail":
+        return doc.querySelector('[data-slot="installed-chain-header"]') !== null;
+      case "app-install":
+      case "bots-install":
+        return doc.querySelector('[data-slot="install-bot-choice"]') !== null;
+      case "complete-setup":
+        return params.get("admit") === "fallback_required"
+          ? doc.querySelector('[data-slot="onboarding-fallback"]') !== null
+          : doc.querySelector('[data-slot="onboarding-submit"]') !== null;
+      default:
+        return doc.querySelector("[data-overflow-probe]") !== null;
+    }
+  });
   try {
     await act(async () => {
       // Runtime query suffix per case: the harness reads location.search once at module evaluation.
       await import(`./onboarding-visual.tsx?harnessCase=${++harnessImportSeq}`);
     });
-    await act(async () => {
-      await Bun.sleep(25);
-    });
+    // Outside act: passive effects flush on act exit and resolve the harness's ready promise.
+    await harnessWin.__ONBOARDING_HARNESS__.ready;
+    // Deterministic condition poll (event-loop yields, never a fixed-duration sleep).
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      let settled = false;
+      await act(async () => {
+        await Bun.sleep(0);
+        settled = isReady(win.document as unknown as Document);
+      });
+      if (settled) break;
+      if (attempt === 199) throw new Error(`visual harness never became ready for ${search}`);
+    }
     return await run(harnessWin, win.document as unknown as Document);
   } finally {
     await act(async () => {
@@ -1220,41 +1268,91 @@ describe("onboarding-visual harness fixtures", () => {
     }
   });
 
-  test("self-hosted repos-empty, setup and app-detail fixtures carry no shared/Credits copy", async () => {
+  test("self-hosted mounts real TargetsPage, AppInstallationFlow and InstalledChainSection on the real B1 payload", async () => {
+    const expectedEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
     await withVisualHarness("view=repos-empty&scenario=self-hosted", async (win, doc) => {
+      // Real TargetsPage output includes the product EmptyState above the card.
+      expect(doc.body.textContent).toContain(t("en", "targets.emptyTitle"));
       const card = doc.querySelector('[data-slot="repos-onboarding-card"]')!;
       expect(card).not.toBeNull();
       const text = card.textContent ?? "";
       expect(text).toContain("Connect your own GitHub App to start reviewing");
+      expect(text).toContain(
+        "Self-hosted mode uses only your own GitHub App and your own Bot API Key, with zero billing or shared-quota dependencies.",
+      );
       expect(text).toContain("Configure own GitHub App");
       expect(text).not.toContain("< 30s");
       expect(text).not.toContain("Install the official app");
       expect(text).not.toContain("shared Bot");
       const primary = card.querySelector<HTMLAnchorElement>('[data-slot="repos-onboarding-primary"]')!;
+      expect(primary.tagName).toBe("A");
       expect(primary.getAttribute("href")).toBe("/dashboard/ws_synth_visual/apps");
       expect(primary.getAttribute("target")).toBeNull();
       expect(win.__onboardingVisual.billingRequests).toBe(0);
     }, "/dashboard/ws_synth_visual/repos");
 
-    await withVisualHarness("view=app-detail&scenario=self-hosted", async (_win, doc) => {
+    await withVisualHarness("view=app-detail&scenario=self-hosted", async (win, doc) => {
+      // Real InstalledChainSection markup (header + table grid), fed chain={allChainRows} incl. a shared row.
       const chain = doc.querySelector('[data-slot="installed-chain"]')!;
       expect(chain).not.toBeNull();
+      expect(doc.querySelector('[data-slot="installed-chain-header"]')).not.toBeNull();
       const text = chain.textContent ?? "";
       expect(text).toContain("studio-byok-bot");
       expect(text).not.toContain("Official Shared Reviewer");
       expect(text).not.toContain("0.6");
       expect(text).not.toContain("Credits");
+      expect(text).not.toContain(t("en", "credits.usedThisMonthColumn"));
+      const botLinks = [...chain.querySelectorAll<HTMLAnchorElement>('a[href*="/bots/"]')];
+      expect(botLinks.map((a) => a.getAttribute("href"))).toEqual([
+        "/dashboard/ws_synth_visual/bots/bot-owned-1",
+      ]);
+      expect(win.__ONBOARDING_HARNESS__.measure().billingRequests).toBe(0);
     }, "/dashboard/ws_synth_visual/apps/app-row-1");
 
-    await withVisualHarness("view=app-install&scenario=self-hosted", async (win) => {
+    await withVisualHarness("view=app-install&scenario=self-hosted", async (win, doc) => {
       const setup = (await (
         await win.fetch(`/dashboard/ws_synth_visual/api/apps/${APP_ID}/installation-setup`)
       ).json()) as Record<string, unknown> & { bots: InstallationBotChoice[] };
-      expect(setup.bots.every((b) => b.owned)).toBe(true);
-      expect(setup.bots.some((b) => b.readiness.ready)).toBe(false);
-      expect("shared_bot_eligibility" in setup).toBe(false);
-      expect("review_estimates" in setup).toBe(false);
-      expect(setup.shared_bot_allowed).toBe(false);
+      expect(setup.shared_bot_allowed).toBe(true);
+      expect(setup.shared_bot_eligibility).toEqual(expectedEligibility);
+      expect("review_estimates" in setup).toBe(true);
+      expect(setup.review_estimates).toBeNull();
+      // B1 listUsableBots includes shared rows; eligible = owned || eligibility.allowed === true.
+      expect(setup.bots.some((b) => !b.owned && b.eligible === true)).toBe(true);
+
+      // Streamlined self-hosted UI still renders own-Bot surface only.
+      expect(doc.querySelector('[data-slot="install-bot-choice"]')).not.toBeNull();
+      expect(doc.querySelector('[data-choice="shared"]')).toBeNull();
+      expect(doc.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(doc.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+      expect(doc.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+      expect(doc.querySelector('[data-slot="install-free-callout"]')).toBeNull();
+      expect(doc.body.textContent).not.toContain("Credits");
+
+      // usableBotsRead (BotsPage payload) carries the same B1 self-hosted facts.
+      const usable = (await (
+        await win.fetch("/dashboard/ws_synth_visual/api/review-bots")
+      ).json()) as Record<string, unknown> & { bots: Array<{ owned: boolean; eligible?: boolean }> };
+      expect(usable.shared_bot_allowed).toBe(true);
+      expect(usable.shared_bot_eligibility).toEqual(expectedEligibility);
+      expect(usable.review_estimates).toBeNull();
+      expect(usable.bots.some((b) => !b.owned)).toBe(true);
+      expect(usable.bots.find((b) => !b.owned)?.eligible).toBe(true);
+      expect(win.__onboardingVisual.billingRequests).toBe(0);
     });
+
+    await withVisualHarness("view=bots-install&scenario=self-hosted", async (win, doc) => {
+      expect(doc.querySelector('[data-slot="install-bot-choice"]')).not.toBeNull();
+      expect(doc.querySelector('[data-choice="shared"]')).toBeNull();
+      expect(win.__onboardingVisual.billingRequests).toBe(0);
+      expect(win.__ONBOARDING_HARNESS__.measure().billingRequests).toBe(0);
+    }, "/dashboard/ws_synth_visual/bots");
   });
 });

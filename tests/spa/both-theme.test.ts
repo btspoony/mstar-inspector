@@ -745,6 +745,7 @@ const SURFACES: readonly Surface[] = [
             selected: "shared",
             onSelect: () => {},
             readOnly: false,
+            showFreeHint: true,
           }),
           createElement(BotCompareCards, {
             locale: "en",
@@ -760,6 +761,7 @@ const SURFACES: readonly Surface[] = [
             selected: "byok",
             onSelect: () => {},
             readOnly: false,
+            showFreeHint: false,
           }),
         ),
       ),

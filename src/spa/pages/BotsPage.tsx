@@ -331,7 +331,11 @@ function botColumns(
               </StatusBadge>
             )}
             {lock !== null ? (
-              <StatusBadge tone="warn" data-locked="true" data-reason={lock.reason}>
+              <StatusBadge
+                tone={lock.reason === "account_too_new" ? "danger" : "warn"}
+                data-locked="true"
+                data-reason={lock.reason}
+              >
                 {lock.label}
               </StatusBadge>
             ) : null}

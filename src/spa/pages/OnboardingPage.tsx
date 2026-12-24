@@ -6,6 +6,7 @@ import { ApiError, fetchJson, postForm, postJson } from "../api";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { workspaceRefOf } from "../routes";
+import { effectiveMembership } from "../workspace-memberships";
 import { BotCompareCards, ExistingByokRow } from "../components/onboarding/BotCompareCards";
 import { QuickSetupPanel } from "../components/onboarding/QuickSetupPanel";
 import { ErrorState } from "../components/state/ErrorState";
@@ -235,8 +236,7 @@ function OnboardingView({
     remainingDays: null,
   };
 
-  const ref = boot.workspaceRef ?? workspaceRefOf(window.location.pathname);
-  const membership = boot.memberships?.find((m) => m.id === ref || m.slug === ref);
+  const membership = effectiveMembership(boot, workspaceRefOf(window.location.pathname));
   const isUnlimited = membership?.planId === "unlimited";
   const isFreePlan = membership?.planId === "free";
   const estimates: ReviewEstimates | null =
@@ -351,7 +351,7 @@ function OnboardingView({
         setSelectedRepoIds(new Set());
       } else if (status === 400 && code === "shared_bot_not_in_plan") {
         setChoice("byok");
-        setUseExisting(false);
+        if (existingByokBot !== null && createdBot === null) setUseExisting(true);
         setNotice({ kind: "error", message: t(locale, "onboarding.page.sharedNotInPlan") });
       } else {
         const key: DictionaryKey =
@@ -417,7 +417,7 @@ function OnboardingView({
 
         {isSelfHosted ? (
           <div className="flex flex-col gap-3 rounded-xl border border-(--border-subtle) bg-card p-4 text-card-foreground">
-            <h3 className="text-sm font-semibold">{t(locale, "onboarding.byokBotTitle")}</h3>
+            <h3 className="text-sm font-semibold">{t(locale, "onboarding.byokBotTitleSelfHosted")}</h3>
             <p className="text-xs text-muted-foreground">{t(locale, "onboarding.byokBotSubtitle")}</p>
             {existingByokBot !== null ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-xs">

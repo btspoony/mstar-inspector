@@ -274,6 +274,7 @@ export const en = {
     sharedBotTitle: "Official Shared Bot",
     sharedBotSubtitle: "No API Key needed",
     byokBotTitle: "Own Bot (BYOK)",
+    byokBotTitleSelfHosted: "Own Bot (API Key)",
     byokBotSubtitle: "Use your own API Key directly with your chosen provider",
     sharedRecommended: "Recommended · Zero setup",
     accountTooNewBadge: "Under {minDays} days",
@@ -551,6 +552,10 @@ export const en = {
       description:
         "Install in the same tab on GitHub and return via a single OAuth to a 1-screen finish page to choose your Bot and confirm repositories.",
       primary: "Install official app on GitHub",
+      selfHostedTitle: "Connect your own GitHub App to start reviewing",
+      selfHostedDescription:
+        "Self-hosted mode uses only your own GitHub App and your own Bot API Key, with zero billing or shared-quota dependencies.",
+      selfHostedPrimary: "Configure own GitHub App",
       manage: "Go to Apps & Bots",
       readOnly: "Workspace Owner or Admin permission is required to install a GitHub App.",
     },

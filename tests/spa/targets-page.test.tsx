@@ -620,6 +620,91 @@ describe("the zero-target onboarding card (Task 3)", () => {
       await view.unmount();
     }
   });
+
+  test("self-hosted TargetsPage renders the own-GitHub-App card with same-tab /apps CTA in EN and ZH", async () => {
+    for (const [locale, expected] of [
+      [
+        "en",
+        {
+          title: "Connect your own GitHub App to start reviewing",
+          description:
+            "Self-hosted mode uses only your own GitHub App and your own Bot API Key, with zero billing or shared-quota dependencies.",
+          primary: "Configure own GitHub App",
+        },
+      ],
+      [
+        "zh_CN",
+        {
+          title: "连接自有 GitHub App 开始审查",
+          description: "自托管模式下仅使用您自己的 GitHub App 与自有 Bot API Key，无任何商业计费或共享配额依赖。",
+          primary: "配置自有 GitHub App",
+        },
+      ],
+    ] as const) {
+      const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", locale };
+      const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return appsWirePayload([availableCard({ slug: "acme-inspector" })], {
+            bot_id: "bot-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "bot-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: "acme-inspector",
+              installed: false,
+            },
+          });
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        return wireJson({});
+      });
+      try {
+        for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+        const card = view.win.document.querySelector('[data-slot="repos-onboarding-card"]');
+        const text = card?.textContent ?? "";
+        expect(text).toContain(expected.title);
+        expect(text).toContain(expected.description);
+        expect(text).not.toContain("< 30s");
+        expect(text).not.toContain(t(locale, "targets.emptyOnboarding.title"));
+        expect(text).not.toContain(t(locale, "targets.emptyOnboarding.primary"));
+        expect(text).not.toContain("Credits");
+        const primary = card?.querySelector('[data-slot="repos-onboarding-primary"]') as HTMLAnchorElement | null;
+        expect(primary?.tagName).toBe("A");
+        expect(primary?.textContent).toBe(expected.primary);
+        expect(primary?.getAttribute("href")).toBe("/dashboard/acme/apps");
+        expect(primary?.getAttribute("target")).toBeNull();
+        expect(view.sent.every((wire) => wire.method === "GET" && !wire.url.includes("/api/billing"))).toBe(true);
+      } finally {
+        await view.unmount();
+      }
+    }
+  });
+
+  test("self-hosted TargetsPage member gets the disabled self-hosted CTA with note and no link", async () => {
+    const memberBoot: SpaBoot = {
+      ...BOOT,
+      deploymentMode: "self-hosted",
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
+    };
+    const view = await mountTargets(createElement(TargetsPage, { boot: memberBoot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) return appsWirePayload([], null);
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const card = view.win.document.querySelector('[data-slot="repos-onboarding-card"]');
+      const primary = card?.querySelector('[data-slot="repos-onboarding-primary"]') as HTMLButtonElement | null;
+      expect(primary?.tagName).toBe("BUTTON");
+      expect(primary?.disabled).toBe(true);
+      expect(primary?.textContent).toBe(t("en", "targets.emptyOnboarding.selfHostedPrimary"));
+      expect(card?.querySelector('a[data-slot="repos-onboarding-primary"]')).toBeNull();
+      expect(card?.querySelector('[role="note"]')?.textContent).toBe(t("en", "targets.emptyOnboarding.readOnly"));
+    } finally {
+      await view.unmount();
+    }
+  });
 });
 
 describe("list helpers", () => {

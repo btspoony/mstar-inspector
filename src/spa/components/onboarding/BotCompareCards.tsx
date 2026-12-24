@@ -22,8 +22,10 @@ export type BotCompareCardsProps = {
   sharedBotName?: string;
   onUseExistingByok?: () => void;
   onReverify?: () => void;
-  /** Only Free plans show the shared-Credits depletion hint. Defaults to true for callers without plan facts. */
+  /** Only Free plans show the shared-Credits depletion hint. Fail-closed: defaults to false. */
   showFreeHint?: boolean;
+  /** Self-hosted renders the own-Bot card only — never a shared card, estimates or Free hint. */
+  selfHosted?: boolean;
 };
 
 export function ExistingByokRow({
@@ -81,16 +83,25 @@ function activateOnKey(event: KeyboardEvent<HTMLDivElement>, disabled: boolean, 
   }
 }
 
-function Pill({ tone, children }: { tone: "accent" | "warn" | "neutral"; children: React.ReactNode }) {
+function Pill({
+  tone,
+  children,
+}: {
+  tone: "accent" | "warn" | "danger" | "neutral";
+  children: React.ReactNode;
+}) {
   return (
     <span
+      data-tone={tone}
       className={cn(
         "inline-flex items-center rounded-sm px-2 py-0.5 text-xs font-medium",
         tone === "accent"
           ? "border border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--tone-accent-fg)"
           : tone === "warn"
             ? "border border-(--tone-warn-border) bg-(--tone-warn-bg) text-(--tone-warn-fg)"
-            : "border border-(--border-subtle) bg-(--surface-inset) text-muted-foreground",
+            : tone === "danger"
+              ? "border border-(--tone-danger-border) bg-(--tone-danger-bg) text-(--tone-danger-fg)"
+              : "border border-(--border-subtle) bg-(--surface-inset) text-muted-foreground",
       )}
     >
       {children}
@@ -110,16 +121,22 @@ export function BotCompareCards({
   sharedBotName,
   onUseExistingByok,
   onReverify,
-  showFreeHint = true,
+  showFreeHint = false,
+  selfHosted = false,
 }: BotCompareCardsProps) {
   const sharedLocked = !eligibility.allowed;
   const sharedDisabled = readOnly || sharedLocked;
-  const advantage = estimates !== null ? reviewMultiple(estimates).advantage : null;
+  const advantage = !selfHosted && estimates !== null ? reviewMultiple(estimates).advantage : null;
   const currentAge = eligibility.currentAccountAgeDays ?? 0;
   const remainingDays = eligibility.remainingDays ?? "—";
 
   return (
-    <div role="radiogroup" aria-label={t(locale, "onboarding.botChoiceLabel")} className="grid gap-4 md:grid-cols-2">
+    <div
+      role="radiogroup"
+      aria-label={t(locale, "onboarding.botChoiceLabel")}
+      className={cn("grid gap-4", selfHosted ? "grid-cols-1" : "md:grid-cols-2")}
+    >
+      {!selfHosted ? (
       <div
         role="radio"
         data-choice="shared"
@@ -137,7 +154,7 @@ export function BotCompareCards({
           {eligibility.allowed ? (
             <Pill tone="accent">{t(locale, "onboarding.sharedRecommended")}</Pill>
           ) : eligibility.reason === "account_too_new" ? (
-            <Pill tone="warn">
+            <Pill tone="danger">
               {t(locale, "onboarding.accountTooNewBadge", { minDays: eligibility.minGithubAgeDays })}
             </Pill>
           ) : eligibility.reason === "account_age_unverified" ? (
@@ -207,6 +224,7 @@ export function BotCompareCards({
           </div>
         ) : null}
       </div>
+      ) : null}
 
       <div
         role="radio"
@@ -221,7 +239,9 @@ export function BotCompareCards({
         className={cardClass(selected === "byok", readOnly)}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold">{t(locale, "onboarding.byokBotTitle")}</h3>
+          <h3 className="text-sm font-semibold">
+            {t(locale, selfHosted ? "onboarding.byokBotTitleSelfHosted" : "onboarding.byokBotTitle")}
+          </h3>
           {advantage !== null ? (
             <span
               data-slot="byok-advantage-badge"
@@ -237,7 +257,7 @@ export function BotCompareCards({
           <ExistingByokRow locale={locale} bot={existingByokBot} readOnly={readOnly} onUse={onUseExistingByok} />
         ) : null}
 
-        {estimates !== null ? (
+        {!selfHosted && estimates !== null ? (
           <div className="flex flex-col gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-sm">
             <div className="flex flex-wrap items-baseline gap-2">
               <strong className="text-lg font-semibold text-foreground">
