@@ -381,6 +381,52 @@ describe("POST /api/setup/complete success", () => {
     expect(stateOf(db).targets.map((row) => row.repo_id)).toEqual([8001, 8002]);
   });
 
+  test("a target-phase failure keeps the ticket and a retry reports created and duplicates without re-creating", async () => {
+    const db = await world();
+    const ticket = await ticketCookie();
+    const queryOf = new WeakMap<object, string>();
+    let targetBatches = 0;
+    const failingDb = {
+      prepare(query: string) {
+        const statement = db.prepare(query);
+        queryOf.set(statement as object, query);
+        return statement;
+      },
+      async batch(statements: unknown[]) {
+        if (
+          statements.some((statement) => /INSERT INTO review_targets/.test(queryOf.get(statement as object) ?? ""))
+        ) {
+          targetBatches += 1;
+          if (targetBatches === 2) throw new Error("injected target batch failure");
+        }
+        return db.batch(statements as never);
+      },
+    };
+    const failedRes = await postComplete(failingDb, "dana", ticket.value, validBody);
+    expect(failedRes.status).toBe(500);
+    expect(expiredCookie(failedRes)).toBe(false);
+    const afterFailure = stateOf(db);
+    expect(afterFailure.targets.map((row) => row.repo_id)).toEqual([8001]);
+    expect(afterFailure.chain).toEqual([
+      { position: 1, bot_id: "ready-two" },
+      { position: 2, bot_id: "ready-one" },
+    ]);
+    expect(afterFailure.confirmed).not.toBeNull();
+
+    const retry = await postComplete(db, "dana", ticket.value, validBody);
+    expect(retry.status).toBe(200);
+    expect(expiredCookie(retry)).toBe(true);
+    const body = (await retry.json()) as {
+      completed: boolean;
+      created: Array<{ repo_id: number }>;
+      duplicates: Array<{ repo_id: number }>;
+    };
+    expect(body.completed).toBe(true);
+    expect(body.created.map((row) => row.repo_id)).toEqual([8002]);
+    expect(body.duplicates.map((row) => row.repo_id)).toEqual([8001]);
+    expect(stateOf(db).targets.map((row) => row.repo_id)).toEqual([8001, 8002]);
+  });
+
   test("an unready Bot refuses the completion with no target writes", async () => {
     const db = await world();
     const ticket = await ticketCookie();

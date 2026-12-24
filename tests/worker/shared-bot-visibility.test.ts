@@ -406,7 +406,7 @@ describe("chain write entitlement", () => {
         appId: OWN_APP,
         workspaceId: "default",
         botIds: ["shared-bot"],
-        sharedBotAllowed: false,
+        sharedBotEligibility: { allowed: false },
       }),
     ).toBe("shared_bot_not_in_plan");
 
@@ -415,7 +415,7 @@ describe("chain write entitlement", () => {
         appId: OWN_APP,
         workspaceId: "default",
         botIds: ["shared-bot"],
-        sharedBotAllowed: true,
+        sharedBotEligibility: { allowed: true },
       }),
     ).toBe("ok");
     expect(botIds(db, OWN_APP)).toEqual(["shared-bot"]);
@@ -433,7 +433,7 @@ describe("chain write entitlement", () => {
       appId: OWN_APP,
       workspaceId: "default",
       botIds: ["shared-bot"],
-      sharedBotAllowed: false,
+      sharedBotEligibility: { allowed: false },
     });
     expect(outcome as ReplaceInstallChainOutcome).toBe("bot_unavailable");
     expect(botIds(db, OWN_APP)).toEqual([]);

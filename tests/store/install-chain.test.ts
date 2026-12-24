@@ -92,7 +92,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     const { store, batches } = countingBatches(db);
 
     expect(
-      await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-b", "bot-own", "bot-a"] }),
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-b", "bot-own", "bot-a"] }),
     ).toBe("ok");
 
     expect(chainOf(db, "app-1", "default")).toEqual([
@@ -114,9 +114,9 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-c", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a", "bot-b", "bot-c"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a", "bot-b", "bot-c"] });
 
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a", "bot-c"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a", "bot-c"] });
 
     expect(chainOf(db, "app-1", "default")).toEqual([
       { position: 1, bot_id: "bot-a" },
@@ -135,7 +135,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     const store = createReviewBotsStore(db);
 
     expect(
-      await store.replaceInstallChain({ appId: "app-1", workspaceId: "stranger", botIds: ["bot-a"] }),
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "stranger", botIds: ["bot-a"] }),
     ).toBe("not_installer");
     expect(chainOf(db, "app-1", "provider")).toEqual([]);
     db.raw.close();
@@ -149,7 +149,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-a", "provider", "shared");
     seedInstallationFact(db, "app-1", "claimant");
 
-    expect(await createReviewBotsStore(db).replaceInstallChain({
+    expect(await createReviewBotsStore(db).replaceInstallChain({ sharedBotEligibility: { allowed: true },
       appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
     })).toBe("ok");
     expect(chainOf(db, "app-1", "claimant")).toEqual([{ position: 1, bot_id: "bot-a" }]);
@@ -168,7 +168,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-a", "provider", "shared");
     seedInstallationFact(db, "app-1", "claimant", { removed: true });
 
-    expect(await createReviewBotsStore(db).replaceInstallChain({
+    expect(await createReviewBotsStore(db).replaceInstallChain({ sharedBotEligibility: { allowed: true },
       appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
     })).toBe("not_installer");
     expect(chainOf(db, "app-1", "claimant")).toEqual([]);
@@ -187,7 +187,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     const store = createReviewBotsStore(db);
 
     // The ordinary save repairs the legacy row so the chain's foreign key holds.
-    expect(await store.replaceInstallChain({
+    expect(await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
       appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
     })).toBe("ok");
 
@@ -201,7 +201,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     expect(db.raw
       .query("SELECT 1 AS present FROM app_installations WHERE github_app_id = 'app-1' AND workspace_id = 'provider'")
       .get()).not.toBeNull();
-    expect(await store.replaceInstallChain({
+    expect(await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
       appId: "app-1", workspaceId: "claimant", botIds: ["bot-a"],
     })).toBe("not_installer");
     db.raw.close();
@@ -221,7 +221,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     // The availability check runs INSIDE the batch: the foreign bot inserts
     // nothing, the short count restores the previous chain, and the call refuses.
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-mine", "bot-foreign"],
@@ -246,11 +246,11 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-archived", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
 
     db.raw.prepare("UPDATE review_bots SET archived_at = '2026-02-01T00:00:00.000Z' WHERE id = 'bot-archived'").run();
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-archived", "bot-a"],
@@ -269,7 +269,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-archived", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
       appId: "app-1",
       workspaceId: "default",
       botIds: ["bot-a", "bot-archived"],
@@ -278,7 +278,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     // Archiving a bot an install ALREADY mounts must not silently unmount it.
     db.raw.prepare("UPDATE review_bots SET archived_at = '2026-02-01T00:00:00.000Z' WHERE id = 'bot-archived'").run();
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-archived", "bot-a"],
@@ -300,7 +300,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
     // A chain the install already has: the restore path must bring THIS back.
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
 
     // The race: the caller has read the chain and chosen bot-b, but the owner
     // unshares it before the batch runs. A pre-batch availability read would have
@@ -313,7 +313,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
       },
     } as TestD1;
     expect(
-      await createReviewBotsStore(racing).replaceInstallChain({
+      await createReviewBotsStore(racing).replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-b", "bot-a"],
@@ -332,7 +332,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-b", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
     const before = chainOf(db, "app-1", "default");
 
     // bot-b is NEW to the chain and goes unavailable just before the batch runs.
@@ -344,7 +344,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
       },
     } as TestD1;
     expect(
-      await createReviewBotsStore(racing).replaceInstallChain({
+      await createReviewBotsStore(racing).replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-a", "bot-b"],
@@ -366,7 +366,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-c", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
 
     // Another operator reorders first, and this call then loses a bot in the same
     // window. The failed batch must roll back; nothing restores a stale snapshot
@@ -383,7 +383,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
       },
     } as TestD1;
     expect(
-      await createReviewBotsStore(racing).replaceInstallChain({
+      await createReviewBotsStore(racing).replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-a", "bot-c"],
@@ -402,14 +402,14 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedBot(db, "bot-a", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
     // Its owner stops sharing it: the row stays mounted as a skipped row.
     db.raw.prepare("UPDATE review_bots SET scope = 'owned' WHERE id = 'bot-a'").run();
     seedBot(db, "bot-new", "provider", "shared");
 
     // Keeping bot-a AND adding a mountable bot succeeds.
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-a", "bot-new"],
@@ -431,7 +431,7 @@ describe("replaceInstallChain — the reorder's batch shape", () => {
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
 
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-own", "bot-a"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-own", "bot-a"] });
 
     // `listInstallChainBots` is what `readChain`/`selectReviewBot` build on, so
     // this asserts the read side sees the write side's order.
@@ -468,12 +468,12 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     seedBot(db, "bot-solo", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-solo"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-solo"] });
 
     // Every factor is inside the single-bot write bound (1000).
     // 1000 × 1000 × 4 = 4,000,000 > CHAIN_MULTIPLIER_MAX (1,000,000).
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-1000a", "bot-1000b", "bot-4"],
@@ -497,7 +497,7 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     const store = createReviewBotsStore(db);
 
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-1000a", "bot-100", "bot-9"],
@@ -534,7 +534,7 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     const store = createReviewBotsStore(db);
 
     expect(
-      await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-4"] }),
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-4"] }),
     ).toBe("ok");
     expect(chainOf(db, "app-1", "default")).toEqual([{ position: 1, bot_id: "bot-4" }]);
     db.raw.close();
@@ -558,12 +558,12 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     seedBot(db, "bot-solo", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-solo"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-solo"] });
 
     // 1e-200 × 1e-200 === 0 in IEEE-754 doubles.
     expect(1e-200 * 1e-200).toBe(0);
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-tiny-a", "bot-tiny-b"],
@@ -587,7 +587,7 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     const store = createReviewBotsStore(db);
 
     expect(
-      await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-tiny"] }),
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-tiny"] }),
     ).toBe("ok");
     const chain = (await store.listInstallChainBots("default")).get("app-1") ?? [];
     expect(isServedChainProduct(chain.reduce((product, bot) => product * bot.multiplier, 1))).toBe(true);
@@ -614,7 +614,7 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     // Mount the foreign bot while it is still shared, then have its owner stop
     // sharing it: the row is RETAINED, and from here its price is invisible here.
     const baseline = ["bot-solo", "bot-foreign"];
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: baseline });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: baseline });
     db.raw.run("UPDATE review_bots SET scope = 'owned' WHERE id = 'bot-foreign'");
     const candidate = [...baseline, "bot-1000a", "bot-1000b"];
 
@@ -630,9 +630,9 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
       db.raw.prepare("UPDATE review_bots SET multiplier = ? WHERE id = 'bot-foreign'").run(hidden);
       // A removal mounts no new id, so it is always admitted — the reset itself
       // never depends on the number the case is about.
-      await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: baseline });
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: baseline });
       decisions.push(
-        await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: candidate }),
+        await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: candidate }),
       );
     }
     expect(decisions).toEqual(["ok", "ok"]);
@@ -656,12 +656,12 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     const store = createReviewBotsStore(db);
     // Retire `bot-z` WHILE it is live (a new mount may not be archived), then
     // price it high: a retained ARCHIVED row, exactly the state served as ×1.
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-z"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-z"] });
     db.raw.prepare("UPDATE review_bots SET archived_at = ? WHERE id = 'bot-z'").run(TS);
     db.raw.run("UPDATE review_bots SET multiplier = 1000 WHERE id IN ('bot-z', 'bot-x')");
     db.raw.run("UPDATE review_bots SET multiplier = 100 WHERE id = 'bot-y'");
     db.raw.run("UPDATE review_bots SET multiplier = 9 WHERE id = 'bot-w'");
-    await store.replaceInstallChain({
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
       appId: "app-1",
       workspaceId: "default",
       botIds: ["bot-z", "bot-x", "bot-y"],
@@ -670,7 +670,7 @@ describe("replaceInstallChain — a new mount stays inside the write bound", () 
     // The visible product is 1000 × 100 × 9 = 900,000, inside the bound.
     // Counting the archived 1000 as well would make 9 × 10^8 and refuse.
     expect(
-      await store.replaceInstallChain({
+      await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-z", "bot-x", "bot-y", "bot-w"],
@@ -955,7 +955,7 @@ describe("replaceInstallChain — an archive between the request and the batch",
     seedBot(db, "bot-kept", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true },
       appId: "app-1",
       workspaceId: "default",
       botIds: ["bot-a", "bot-kept"],
@@ -975,7 +975,7 @@ describe("replaceInstallChain — an archive between the request and the batch",
 
     // This request still names bot-a FIRST: its payload says it was retained.
     expect(
-      await createReviewBotsStore(racing).replaceInstallChain({
+      await createReviewBotsStore(racing).replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-a", "bot-kept"],
@@ -998,7 +998,7 @@ describe("replaceInstallChain — an archive between the request and the batch",
     seedBot(db, "bot-a", "provider", "shared");
     seedInstall(db, "app-1", "default");
     const store = createReviewBotsStore(db);
-    await store.replaceInstallChain({ appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
+    await store.replaceInstallChain({ sharedBotEligibility: { allowed: true }, appId: "app-1", workspaceId: "default", botIds: ["bot-a"] });
 
     const racing = {
       ...db,
@@ -1010,7 +1010,7 @@ describe("replaceInstallChain — an archive between the request and the batch",
 
     // Still in the OLD chain when the guard statement reads it: retained.
     expect(
-      await createReviewBotsStore(racing).replaceInstallChain({
+      await createReviewBotsStore(racing).replaceInstallChain({ sharedBotEligibility: { allowed: true },
         appId: "app-1",
         workspaceId: "default",
         botIds: ["bot-a"],

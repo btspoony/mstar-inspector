@@ -332,12 +332,46 @@ describe("single-OAuth attach admits one signed ticket", () => {
     expect(targets.map((row) => row.id)).toEqual(["gone-1004", "other-1003", "own-1002"]);
   });
 
-  test("attach listing failures fail closed after the single exchange", async () => {
+  test("attach listing failures land the attachment with a compact fallback ticket", async () => {
     const db = await world();
-    stubGithub({ repos: null });
+    const github = stubGithub({ repos: null });
     const res = await runAttach(db, { code: "code-listing-fail" });
-    expect(res.status).toBe(502);
-    expect(admitCookieOf(res)).toBe("");
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(
+      `/dashboard/${CALLER_WS}/onboarding?app=${GITHUB_APP_ID}&installation=${INSTALLATION}`,
+    );
+    expect(github.exchanges()).toBe(1);
+    expect(github.repoCalls()).toBe(1);
+
+    const setCookie = admitCookieOf(res);
+    expect(setCookie).not.toBe("");
+    expect(setCookie).toContain("HttpOnly");
+    const read = await readSetupAdmitTicket(cookieValueOf(setCookie), SESSION_SECRET);
+    expect(read.status).toBe("valid");
+    if (read.status !== "invalid") {
+      expect(read.ticket.fallbackRequired).toBe(true);
+      expect(read.ticket.adminRepoIds).toEqual([]);
+      expect(read.ticket.repositories).toEqual([]);
+      expect(read.ticket.installationId).toBe(INSTALLATION);
+    }
+    const attached = db.raw
+      .query("SELECT installation_id FROM workspace_installations WHERE app_id = ? AND workspace_id = ?")
+      .all(APP_ROW, CALLER_WS) as Array<{ installation_id: number }>;
+    expect(attached.map((row) => row.installation_id)).toEqual([INSTALLATION]);
+    const targets = db.raw
+      .query("SELECT id FROM review_targets WHERE app_id = ? ORDER BY id")
+      .all(APP_ROW) as Array<{ id: string }>;
+    expect(targets).toEqual([]);
+
+    const admit = await getAdmitState(db, "alice", setCookie.split(";", 1)[0] ?? "");
+    expect(admit.status).toBe(200);
+    expect(await admit.json()).toEqual({
+      status: "fallback_required",
+      repositories: [],
+      excludedNonAdminCount: 0,
+      excludedOtherWorkspaceCount: 0,
+      precheckDefault: true,
+    });
   });
 
   test("the in-memory user token is neither logged, persisted nor echoed", async () => {

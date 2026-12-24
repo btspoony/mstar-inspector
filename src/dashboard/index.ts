@@ -2607,10 +2607,6 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       ),
     ]);
     const choices = usableBots;
-    // Selected ids filtered out of the addable choices stay visible for downgrade keep/remove.
-    const choiceIds = new Set(choices.map((bot) => bot.id));
-    const selectedIds = new Set(appFacts.botIds);
-    const retained = usableBots.filter((bot) => selectedIds.has(bot.id) && !choiceIds.has(bot.id));
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
       [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
     const app = availableAppProjection(identity, appFacts, readiness, resolved.platform?.app.id);
@@ -2632,7 +2628,7 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       selected_bot_ids: appFacts.botIds,
       review_estimates: reviewEstimates,
       bots: choices.map(toChoice),
-      retained_bots: retained.map(toChoice),
+      retained_bots: [],
     });
   } catch {
     return installationError(c, "readFailed", 503);
@@ -4917,9 +4913,6 @@ function quickSetupGate(c: DashboardContext, body: Record<string, unknown>): Qui
         }),
       };
     }
-    if (PROVIDER_IDS.includes(providerId)) {
-      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.templateIdBuiltin, { template: providerId }) };
-    }
     const protocolOptions =
       template.protocols ??
       [{ api: template.api, baseUrl: template.baseUrl, models: template.models }];
@@ -6490,14 +6483,15 @@ function parseSetupAdmitRepository(value: unknown): SetupAdmitRepository | null 
 export async function encodeSetupAdmitCookie(
   input: Omit<SetupAdmitTicket, "fallbackRequired">,
   secret: string,
+  fallbackRequired: boolean = false,
 ): Promise<string> {
-  const payload: SetupAdmitPayload = { kind: SETUP_ADMIT_KIND, ...input, fallbackRequired: false };
+  const payload: SetupAdmitPayload = { kind: SETUP_ADMIT_KIND, ...input, fallbackRequired };
   const serialized = serializeCookie(
     SETUP_ADMIT_COOKIE,
     await signValue(JSON.stringify(payload), secret),
     SETUP_ADMIT_MAX_AGE_SEC,
   );
-  if (new TextEncoder().encode(serialized).byteLength <= SETUP_ADMIT_MAX_COOKIE_BYTES) {
+  if (!fallbackRequired && new TextEncoder().encode(serialized).byteLength <= SETUP_ADMIT_MAX_COOKIE_BYTES) {
     return serialized;
   }
   const compact: SetupAdmitPayload = {
@@ -8224,38 +8218,37 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     if (refusal === "legacy_bound") return fail("common.oauth.bindConflict", 409, "legacy_bound");
     if (refusal === "removed") return fail("common.oauth.bindUnavailable", 404, "installation_removed");
     // The token is still in memory here and nowhere else: one repository
-    // listing, then it is dropped as the branch returns. A listing failure is
-    // fail-closed; GitHub's admin bit alone admits a repository.
+    // listing, then it is dropped as the branch returns. An unlistable
+    // installation degrades to the compact fallback ticket instead of an
+    // error page, so the attachment stays useful for manual setup.
     const listing = await fetchUserInstallationRepositories(token, state.installationId);
-    if (!listing.ok) {
-      if (listing.reason === "too_large") return tooLarge(state.installationId);
-      return fail("common.oauth.bindUnavailable", 502, "installation_listing");
-    }
-    const occupancy = await apps.listRepoOccupancy(app.id, state.workspaceId);
     const repositories: SetupAdmitRepository[] = [];
     let excludedNonAdminCount = 0;
     let excludedOtherWorkspaceCount = 0;
-    for (const repository of listing.repositories) {
-      if (!repository.admin) {
-        excludedNonAdminCount += 1;
-        continue;
+    if (listing.ok) {
+      const occupancy = await apps.listRepoOccupancy(app.id, state.workspaceId);
+      for (const repository of listing.repositories) {
+        if (!repository.admin) {
+          excludedNonAdminCount += 1;
+          continue;
+        }
+        const key = `${repository.owner}/${repository.name}`.toLowerCase();
+        const alreadyAdded =
+          occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
+        if (
+          !alreadyAdded &&
+          (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
+        ) {
+          excludedOtherWorkspaceCount += 1;
+          continue;
+        }
+        repositories.push({
+          repo_id: repository.repo_id,
+          owner: repository.owner,
+          name: repository.name,
+          alreadyAdded,
+        });
       }
-      const key = `${repository.owner}/${repository.name}`.toLowerCase();
-      const alreadyAdded =
-        occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
-      if (
-        !alreadyAdded &&
-        (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
-      ) {
-        excludedOtherWorkspaceCount += 1;
-        continue;
-      }
-      repositories.push({
-        repo_id: repository.repo_id,
-        owner: repository.owner,
-        name: repository.name,
-        alreadyAdded,
-      });
     }
     const admitCookie = await encodeSetupAdmitCookie(
       {
@@ -8271,6 +8264,7 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
         excludedOtherWorkspaceCount,
       },
       secrets.sessionSecret,
+      !listing.ok,
     );
     invalidateInstallationReposCache(c, app.id);
     appendD1BookmarkCookie(c, db);

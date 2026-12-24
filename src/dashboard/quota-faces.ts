@@ -12,7 +12,20 @@ import {
 import { readMonthlyRp } from "../store/usage-store";
 import type { DeploymentMode } from "../worker/env";
 import { UNLIMITED_PLAN_ID } from "./entitlement";
+import { SecretboxKeyError } from "./secretbox";
 import type { DashboardD1 } from "./users";
+
+function logSettingsFailure(stage: string, appId: string, err: unknown): void {
+  console.warn(
+    JSON.stringify({
+      event: "dashboard_settings",
+      stage,
+      app_id: appId,
+      error_type: err instanceof Error ? err.name : String(err),
+      key_error: err instanceof SecretboxKeyError,
+    }),
+  );
+}
 
 /** What the workspace card's credit block renders, all of it integer RP. */
 export type WorkspaceQuota = {
@@ -111,7 +124,8 @@ export async function readReviewEstimateBasis(
       spendableMicros: position.balanceMicros - position.reservedMicros,
       includedCreditMicros: covering.includedCreditMicros,
     };
-  } catch {
+  } catch (err) {
+    logSettingsFailure("api_review_estimates", workspaceId, err);
     return null;
   }
 }

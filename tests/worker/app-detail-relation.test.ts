@@ -383,7 +383,8 @@ describe("GET /api/apps/:appId — can_edit_chain states the install fact", () =
 
     // The ordinary save repairs the legacy row the chain's foreign key needs…
     expect(await createReviewBotsStore(db).replaceInstallChain({
-      appId: APP_ID, workspaceId: TENANT_WS, botIds: [APP_ID], confirmInstallation: false,
+      appId: APP_ID, workspaceId: TENANT_WS, botIds: [APP_ID],
+      sharedBotEligibility: { allowed: true }, confirmInstallation: false,
     })).toBe("ok");
 
     // …and once the only installation is removed the attachment is dead, the
