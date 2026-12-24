@@ -128,7 +128,7 @@ import {
   isReviewBudgetExhaustedSignal,
   RunnerBudgetExhausted,
 } from "../../shared/src/budget-exhausted-wire";
-import { decodeCredentialPayload } from "../../shared/src/credential-payload";
+import { decodeCredentialPayloadWithMode } from "../../shared/src/credential-payload";
 import { APPLIED_MODEL_PATH, type AppliedModelDoc } from "../../shared/src/runtime";
 import { RECHECK_STATUS_PATH, type RecheckInput, type RecheckStatus } from "../../shared/src/recheck-wire";
 import { isReviewCoverage } from "../../shared/src/coverage-wire";
@@ -262,6 +262,7 @@ export type RunnerInputJson = {
   seats?: number;
   prContext?: PrContext;
   tokenUsageNonce?: string;
+  proxyMode?: { host: string; builtinProviders?: readonly string[] };
 };
 
 function parseArgs(argv: string[]): {
@@ -491,6 +492,30 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       throw new Error("input JSON field `tokenUsageNonce` must be a non-blank string when present");
     }
     input.tokenUsageNonce = nonce;
+  }
+  if (record.proxyMode !== undefined) {
+    const proxyMode = record.proxyMode;
+    if (proxyMode === null || typeof proxyMode !== "object" || Array.isArray(proxyMode)) {
+      throw new Error("input JSON field `proxyMode` must be an object when present");
+    }
+    const mode = proxyMode as Record<string, unknown>;
+    if (typeof mode.host !== "string" || mode.host.trim() === "") {
+      throw new Error("input JSON field `proxyMode`.host must be a non-empty string when present");
+    }
+    if (mode.builtinProviders !== undefined) {
+      const builtinProviders = mode.builtinProviders;
+      if (
+        !Array.isArray(builtinProviders) ||
+        builtinProviders.some((id: unknown) => typeof id !== "string" || id === "")
+      ) {
+        throw new Error(
+          "input JSON field `proxyMode`.builtinProviders must be an array of non-empty strings when present",
+        );
+      }
+      input.proxyMode = { host: mode.host, builtinProviders: [...(builtinProviders as string[])] };
+    } else {
+      input.proxyMode = { host: mode.host };
+    }
   }
   if (record.artifact !== undefined) {
     input.artifact = parseArtifactDescriptor(record.artifact);
@@ -783,7 +808,7 @@ export function createInMemoryAuthStorage(): Promise<AuthStorage> {
  * or thrown.
  */
 async function loadCredentialPool(json: RunnerInputJson, payload: string): Promise<AuthStorage> {
-  const pools = decodeCredentialPayload(payload);
+  const { pools, capability } = decodeCredentialPayloadWithMode(payload);
   const loaded: Array<{ providerId: string; keys: string[] }> = [];
   for (const { providerId, poolKey } of poolProviders(json, Object.keys(pools))) {
     const keys = pools[poolKey];
@@ -799,7 +824,11 @@ async function loadCredentialPool(json: RunnerInputJson, payload: string): Promi
         providerId,
         keys.map((key) => ({ type: "api_key" as const, key, source: "login" as const })),
       );
-      logRunnerEvent({ event: "credential_pool", provider: providerId, pool_size: keys.length });
+      if (capability) {
+        logRunnerEvent({ event: "credential_pool", provider: providerId, auth_mode: "capability" });
+      } else {
+        logRunnerEvent({ event: "credential_pool", provider: providerId, pool_size: keys.length });
+      }
     }
   } catch (error) {
     storage.close();
@@ -1159,9 +1188,14 @@ export async function main(
       tokenUsageNonce = json.tokenUsageNonce;
       anchorRecheckDeadline(Date.now(), level, json.outerDeadlineEpochMs);
       const skippedCollisions: string[] = [];
-      const dir = await writePerReviewModelsYaml(json.capabilityHosts, json.customProviders ?? [], (providerId) => {
-        skippedCollisions.push(providerId);
-      });
+      const dir = await writePerReviewModelsYaml(
+        json.capabilityHosts,
+        json.customProviders ?? [],
+        (providerId) => {
+          skippedCollisions.push(providerId);
+        },
+        json.proxyMode,
+      );
       agentDir = dir;
       for (const providerId of skippedCollisions) {
         logRunnerEvent({

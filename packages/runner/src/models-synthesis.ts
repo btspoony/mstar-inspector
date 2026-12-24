@@ -6,8 +6,10 @@ import { type CapabilityHost, type CustomProviderDeclaration } from "../../share
 const MODELS_YAML_NAME = "models.yml";
 
 /** Proxy-mode synthesis: every provider block points at the LLM proxy host
- * instead of its real upstream and pins SSE-only models. */
-export type ModelsProxyMode = { host: string };
+ * instead of its real upstream and pins SSE-only models. `builtinProviders`
+ * names bundled omp providers that need a models-less block so the runtime
+ * resolves every bundled model through the proxy baseUrl. */
+export type ModelsProxyMode = { host: string; builtinProviders?: readonly string[] };
 
 function proxyProviderBaseUrl(proxyMode: ModelsProxyMode, providerId: string): string {
   const host = proxyMode.host.trim().replace(/\/+$/, "");
@@ -61,7 +63,24 @@ function capabilityHostBlock(host: CapabilityHost, proxyMode?: ModelsProxyMode):
  * capabilities of the image, never App configuration.
  */
 export function capabilityHostsYaml(hosts: readonly CapabilityHost[], proxyMode?: ModelsProxyMode): string {
-  const blocks = hosts.map((host) => capabilityHostBlock(host, proxyMode));
+  const blocks: string[] = [];
+  if (proxyMode?.builtinProviders !== undefined) {
+    const seen = new Set<string>();
+    for (const providerId of proxyMode.builtinProviders) {
+      if (providerId === "" || seen.has(providerId)) continue;
+      seen.add(providerId);
+      // why: a block with no `api:` and no `models:` gives the runtime a wide
+      // baseUrlApis scope, so every bundled lane/model resolves through the proxy.
+      blocks.push(
+        [
+          `  ${providerId}:`,
+          `    baseUrl: ${yamlQuote(proxyProviderBaseUrl(proxyMode, providerId))}`,
+          "    auth: oauth",
+        ].join("\n"),
+      );
+    }
+  }
+  for (const host of hosts) blocks.push(capabilityHostBlock(host, proxyMode));
   return ["providers:", ...blocks].join("\n") + "\n";
 }
 
@@ -154,7 +173,7 @@ function rewriteProviderBlockLines(
   }
   flushModel();
   if (!sawBaseUrl) out.unshift(`    baseUrl: ${yamlQuote(proxyUrl)}`);
-  if (!sawApi) {
+  if (!sawApi && block.some((line) => /^    models:/.test(line))) {
     throw new Error(`synthesizeModelsYaml: provider ${providerId} has no api for proxy mode`);
   }
   if (!sawAuth) {

@@ -15,8 +15,25 @@ import { hasUsageEventForExecutionToken } from "../store/usage-store";
 import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
-import { encodeCredentialPayload, type CredentialPools } from "../../packages/shared/src/credential-payload";
-import { LEGACY_BUILTIN_RUNTIME_IDS, providerEnvName, runtimeProviderId } from "./provider-catalog";
+import {
+  encodeCapabilityPayload,
+  encodeCredentialPayload,
+  type CredentialPools,
+} from "../../packages/shared/src/credential-payload";
+import {
+  mintCapabilityToken,
+  type CapabilityRecord,
+  type ProxyProviderRecord,
+} from "../../packages/shared/src/capability-token";
+import { LLM_PROXY_HOST, proxyBaseUrl } from "../../packages/shared/src/provider-auth";
+import { validateUpstreamBaseUrl } from "../../packages/shared/src/upstream-url";
+import { getLlmProxyEnabled } from "../dashboard/runtime-config-store";
+import {
+  LEGACY_BUILTIN_RUNTIME_IDS,
+  PROVIDER_CATALOG,
+  providerEnvName,
+  runtimeProviderId,
+} from "./provider-catalog";
 import { redactDocument, redactExactSecrets, redactReviewOutput, redactReviewOutputExact, redactSecrets } from "./redact";
 import {
   EXEC_TIMEOUT_GIT_MS,
@@ -1880,6 +1897,13 @@ async function readReportDoc(
 
 const HARNESS_ROOT = "/opt/mstar-harness";
 const OMP_AGENT_DIR = "/opt/omp-agent";
+const LLM_PROXY_CA_CERT_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+/** Capability tokens outlive the attempt deadline briefly so a request already
+ * in flight at the cutoff is not cut off by clock skew. */
+const CAPABILITY_EXPIRY_SKEW_MS = 60_000;
+/** Upper bound on proxied model calls per attempt; a review is deadline-bound
+ * well below this, so the cap only stops runaway retry loops. */
+const CAPABILITY_MAX_CALLS = 10_000;
 
 /**
  * Per-App AI configuration for the runner exec env. `keys` maps provider id
@@ -1990,6 +2014,7 @@ function buildRunnerEnv(
   appCfg: RunnerAppConfig,
   customProviderIds: ReadonlySet<string>,
   attemptId: string,
+  opts?: { llmProxy?: boolean },
 ): Record<string, string> {
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
@@ -2003,7 +2028,145 @@ function buildRunnerEnv(
   if (chain !== undefined) {
     runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain, customProviderIds);
   }
+  if (opts?.llmProxy === true) {
+    runnerEnv.NODE_EXTRA_CA_CERTS = LLM_PROXY_CA_CERT_PATH;
+  }
   return runnerEnv;
+}
+
+/** The provider ids a capability payload carries: the same keys the direct
+ * key pool would have used (runtime id for builtin, provider id for custom). */
+function capabilityCredentialProviderIds(
+  appCfg: RunnerAppConfig,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const add = (provider: string): void => {
+    if (seen.has(provider)) return;
+    seen.add(provider);
+    ids.push(provider);
+  };
+  for (const [provider, keys] of Object.entries(appCfg.keys)) {
+    if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
+      continue;
+    }
+    if (!keys.some((key) => key.trim() !== "")) continue;
+    add(runtimeProviderId(provider));
+  }
+  for (const decl of customProviders ?? []) {
+    if (!decl.api_keys.some((key) => key.trim() !== "")) continue;
+    add(decl.provider_id);
+  }
+  return ids;
+}
+
+function catalogEntryForProvider(storedProviderId: string, runtimeId: string) {
+  if (Object.hasOwn(PROVIDER_CATALOG, storedProviderId)) return PROVIDER_CATALOG[storedProviderId];
+  if (Object.hasOwn(PROVIDER_CATALOG, runtimeId)) return PROVIDER_CATALOG[runtimeId];
+  return undefined;
+}
+
+/** Freeze the per-lane upstream table the DO proxy will allow for one attempt. */
+function buildCapabilityProviders(
+  appCfg: RunnerAppConfig,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+  attemptId: string,
+): { providers: ProxyProviderRecord[]; builtinRuntimeIds: string[] } {
+  const providers: ProxyProviderRecord[] = [];
+  const builtinRuntimeIds: string[] = [];
+  const seenBuiltin = new Set<string>();
+  for (const [provider, keys] of Object.entries(appCfg.keys)) {
+    if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
+      continue;
+    }
+    if (!keys.some((key) => key.trim() !== "")) continue;
+    const runtimeId = runtimeProviderId(provider);
+    if (seenBuiltin.has(runtimeId)) continue;
+    seenBuiltin.add(runtimeId);
+    builtinRuntimeIds.push(runtimeId);
+    const entry = catalogEntryForProvider(provider, runtimeId);
+    if (entry === undefined) continue;
+    const lanes =
+      entry.protocols !== undefined && entry.protocols.length > 0
+        ? entry.protocols.map((protocol) => ({
+            api: protocol.api,
+            baseUrl: protocol.baseUrl,
+            models: protocol.models,
+          }))
+        : [{ api: entry.api, baseUrl: entry.baseUrl, models: entry.models }];
+    const usable = lanes.filter(
+      (lane): lane is { api: string; baseUrl: string; models: readonly string[] } =>
+        lane.api !== null && lane.api !== "" && lane.baseUrl !== null && lane.baseUrl !== "",
+    );
+    const models = [...new Set(usable.flatMap((lane) => lane.models))];
+    const seenApi = new Set<string>();
+    for (const lane of usable) {
+      if (seenApi.has(lane.api)) continue;
+      seenApi.add(lane.api);
+      providers.push({
+        id: runtimeId,
+        runtimeId,
+        api: lane.api,
+        baseUrl: lane.baseUrl,
+        models,
+        custom: false,
+      });
+    }
+  }
+  for (const decl of customProviders ?? []) {
+    const check = validateUpstreamBaseUrl(decl.base_url);
+    if (!check.ok) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: custom provider ${decl.provider_id} upstream base URL is not allowed (${check.reason}) — nothing was launched`,
+      );
+    }
+    providers.push({
+      id: decl.provider_id,
+      runtimeId: decl.provider_id,
+      api: decl.api,
+      baseUrl: decl.base_url,
+      models: [...decl.model_ids],
+      custom: true,
+    });
+  }
+  return { providers, builtinRuntimeIds };
+}
+
+type CapabilityPlan = {
+  token: string;
+  record: CapabilityRecord;
+  builtinRuntimeIds: string[];
+  credentialProviderIds: string[];
+};
+
+async function prepareCapabilityPlan(
+  appCfg: RunnerAppConfig,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+  fields: AttemptLogFields,
+  attemptId: string,
+  deadlineMs: number,
+): Promise<CapabilityPlan> {
+  const botId = fields.app_id;
+  if (typeof botId !== "string" || botId === "") {
+    throw new ConfigUnresolvedError(
+      `attempt ${attemptId}: the LLM proxy needs the App id in the log fields — nothing was launched`,
+    );
+  }
+  const { providers, builtinRuntimeIds } = buildCapabilityProviders(appCfg, customProviders, attemptId);
+  const credentialProviderIds = capabilityCredentialProviderIds(appCfg, customProviders);
+  const models = [...new Set(providers.flatMap((provider) => provider.models))];
+  const { token, digest } = await mintCapabilityToken();
+  const record: CapabilityRecord = {
+    attemptId,
+    botId,
+    tokenDigest: digest,
+    providers,
+    models,
+    maxCalls: CAPABILITY_MAX_CALLS,
+    expiresAt: deadlineMs + CAPABILITY_EXPIRY_SKEW_MS,
+  };
+  return { token, record, builtinRuntimeIds, credentialProviderIds };
 }
 
 /**
@@ -2024,7 +2187,16 @@ function buildRunnerCredentials(
   fields?: AttemptLogFields,
   customProviders?: readonly CustomProviderConsumerConfig[],
   attemptId?: string,
+  capability?: { token: string; providerIds: readonly string[] },
 ): { payload: string | undefined; keyValues: string[] } {
+  if (capability !== undefined) {
+    const tokens: Record<string, string> = Object.create(null) as Record<string, string>;
+    for (const provider of capability.providerIds) tokens[provider] = capability.token;
+    return {
+      payload: Object.keys(tokens).length === 0 ? undefined : encodeCapabilityPayload(tokens),
+      keyValues: [],
+    };
+  }
   const emit = log !== undefined && fields !== undefined;
   // Own-key-only dictionary: a declarable custom id may be `constructor`, and a
   // plain object would resolve that to Object.prototype.constructor instead of
@@ -2122,6 +2294,7 @@ const RUNNER_EXEC_ENV_PASSTHROUGH_NAMES: readonly string[] = [
   "HARNESS_PLUGIN_ROOT",
   "PI_CODING_AGENT_DIR",
   "MSTAR_ATTEMPT_ID",
+  "NODE_EXTRA_CA_CERTS",
 ];
 
 /**
@@ -2825,7 +2998,11 @@ export async function prepareReviewAttempt(input: {
     "preparation",
   );
   progress.failureStage = "sandbox";
-  const provisioned = await sandbox.provision(marker, { deadlineEpochMs: Date.now() + provisionMs });
+  const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
+  const provisioned = await sandbox.provision(marker, {
+    deadlineEpochMs: Date.now() + provisionMs,
+    ...(llmProxyEnabled.value ? { llmProxy: { host: LLM_PROXY_HOST } } : {}),
+  });
   if (provisioned.kind === "retired") {
     throw new AttemptRetiredError(
       `attempt ${attemptId}: its slot is retired — nothing may ever start on it`,
@@ -3127,13 +3304,31 @@ export async function launchReviewRunner(
   const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
   const runnerModelOverrides = runnerProvider.modelOverrides;
   const runnerCustomProviders = runnerProvider.customProviders;
+  const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
+  const capability = llmProxyEnabled.value
+    ? await prepareCapabilityPlan(appCfg, customProviders, fields, attemptId, deadlineMs)
+    : undefined;
+  const runnerProxyCustomProviders =
+    capability === undefined || runnerCustomProviders === undefined
+      ? runnerCustomProviders
+      : runnerCustomProviders.map((declaration) => ({
+          ...declaration,
+          base_url: proxyBaseUrl(declaration.provider_id),
+        }));
+  const proxyMode =
+    capability === undefined
+      ? undefined
+      : { host: LLM_PROXY_HOST, builtinProviders: capability.builtinRuntimeIds };
   const runtimeInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
     capabilityHosts: [],
     outerDeadlineEpochMs: deadlineMs,
     ...(runnerModelOverrides !== undefined ? { modelOverrides: runnerModelOverrides } : {}),
-    ...(runnerCustomProviders !== undefined ? { customProviders: runnerCustomProviders } : {}),
+    ...(runnerProxyCustomProviders !== undefined
+      ? { customProviders: runnerProxyCustomProviders }
+      : {}),
+    ...(proxyMode !== undefined ? { proxyMode } : {}),
     tokenUsageNonce,
   };
   // NEW admissions fetch the snapshot themselves from short-lived private URLs:
@@ -3293,8 +3488,22 @@ export async function launchReviewRunner(
   }
 
   progress.failureStage = "runner";
-  const runnerEnv = buildRunnerEnv(appCfg, customProviderIds, attemptId);
-  const credentials = buildRunnerCredentials(appCfg, deps.log, fields, customProviders, attemptId);
+  const runnerEnv = buildRunnerEnv(
+    appCfg,
+    customProviderIds,
+    attemptId,
+    capability === undefined ? undefined : { llmProxy: true },
+  );
+  const credentials = buildRunnerCredentials(
+    appCfg,
+    deps.log,
+    fields,
+    customProviders,
+    attemptId,
+    capability === undefined
+      ? undefined
+      : { token: capability.token, providerIds: capability.credentialProviderIds },
+  );
   // MERGE, never replace: signed review-input URLs are bearer secrets and were
   // registered before this point. Replacing would drop them from every later
   // redaction and sealed-secret set.
@@ -3392,6 +3601,22 @@ export async function launchReviewRunner(
   if (runnerTimeout === 0) {
     await recordReviewFailure(deps.env.DB, attemptId, Date.now());
     throw capStop("runner declined after the launch claim — the deadline was spent by the claim");
+  }
+  if (capability !== undefined) {
+    if (sandbox.armLlmProxy === undefined) {
+      await recordReviewFailure(deps.env.DB, attemptId, Date.now());
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: the sandbox cannot arm the LLM proxy — refusing to start the runner`,
+      );
+    }
+    try {
+      await sandbox.armLlmProxy(capability.record);
+    } catch {
+      await recordReviewFailure(deps.env.DB, attemptId, Date.now());
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: the sandbox could not arm the LLM proxy — refusing to start the runner`,
+      );
+    }
   }
   progress.runnerStartedAt = Date.now();
   const marker = attemptMarker(attemptId);

@@ -10,7 +10,7 @@ import { APPLIED_MODEL_PATH } from "../../packages/shared/src/runtime";
 import { FAILURE_BLOCK_BUDGET_CHARS } from "../../packages/runner/src/seat-failover-probe";
 import type { AgentRuntime, AgentRuntimeRunInput, CustomProviderDeclaration, ReviewRunResult } from "../../packages/shared/src/runtime";
 import type { CapabilityHost } from "../../packages/shared/src/runtime";
-import { encodeCredentialPayload } from "../../packages/shared/src/credential-payload";
+import { encodeCapabilityPayload, encodeCredentialPayload } from "../../packages/shared/src/credential-payload";
 import type { RecheckStatus } from "../../packages/shared/src/recheck-wire";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../packages/shared/src/budget-exhausted-wire";
 import {
@@ -1582,6 +1582,97 @@ describe("runner entry — transported credential pool", () => {
     expect(code).toBe(0);
     expect(inFlight?.hadStore).toBe(false);
     expect(agentDirs().filter((dir) => existsSync(join(dir, "agent.db")))).toEqual([]);
+  });
+
+  test("a capability payload lands as login rows and logs auth_mode capability with no pool_size", async () => {
+    const token = "mstcap_fixture_token_abcdefghijklmnopqrstuvwxyz0123456789";
+    const inputPath = writeInput({ capabilityHosts: OMP_HOSTS, worktreePath: "/workspace/clone" });
+    const { code, stderr } = await runCli(
+      ["--level", "quick", "--input", inputPath],
+      encodeCapabilityPayload({ "opencode-zen": token }),
+    );
+
+    expect(code).toBe(0);
+    expect(storedPool("opencode-zen")).toEqual([
+      { type: "api_key", key: token, source: "login" },
+    ]);
+    const log = JSON.parse(stderr) as Record<string, unknown>;
+    expect(log).toEqual({ event: "credential_pool", provider: "opencode-zen", auth_mode: "capability" });
+    expect(log).not.toHaveProperty("pool_size");
+    expect(stderr).not.toContain(token);
+  });
+
+  test("proxyMode input reaches models.yml synthesis: builtin models-less block plus custom proxy block", async () => {
+    const inputPath = writeInput({
+      capabilityHosts: OMP_HOSTS,
+      worktreePath: "/workspace/clone",
+      proxyMode: { host: "llm-proxy.internal", builtinProviders: ["opencode-zen"] },
+      customProviders: [
+        {
+          provider_id: "my-provider",
+          base_url: "https://api.example.com/v1",
+          api: "openai-completions",
+          model_ids: ["my-model-1"],
+        },
+      ],
+    });
+    const { code } = await runCli(
+      ["--level", "quick", "--input", inputPath],
+      encodeCapabilityPayload({ "opencode-zen": "mstcap_fixture_token", "my-provider": "mstcap_fixture_token" }),
+    );
+
+    expect(code).toBe(0);
+    const yaml = readFileSync(join(preservedAgentDir(), "models.yml"), "utf8");
+    expect(yaml).toContain(
+      [
+        "  opencode-zen:",
+        '    baseUrl: "https://llm-proxy.internal/opencode-zen"',
+        "    auth: oauth",
+      ].join("\n"),
+    );
+    const builtinBlock = yaml.slice(yaml.indexOf("  opencode-zen:"), yaml.indexOf('"my-provider":'));
+    expect(builtinBlock).not.toMatch(/^\s*api:/m);
+    expect(builtinBlock).not.toMatch(/^\s*models:/m);
+    expect(yaml).toContain('    baseUrl: "https://llm-proxy.internal/my-provider"');
+    expect(yaml).toContain('    api: "openai-completions"');
+    expect(yaml).toContain("        preferWebsockets: false");
+    expect(yaml).not.toContain("https://api.example.com/v1");
+  });
+});
+
+describe("runner input — proxyMode validation", () => {
+  const base = { capabilityHosts: [] };
+
+  test("accepts a host and optional builtinProviders", () => {
+    expect(parseRunnerInput({ ...base, proxyMode: { host: "llm-proxy.internal" } }).proxyMode).toEqual({
+      host: "llm-proxy.internal",
+    });
+    expect(
+      parseRunnerInput({
+        ...base,
+        proxyMode: { host: "llm-proxy.internal", builtinProviders: ["opencode-zen"] },
+      }).proxyMode,
+    ).toEqual({ host: "llm-proxy.internal", builtinProviders: ["opencode-zen"] });
+  });
+
+  test("absent proxyMode stays absent", () => {
+    expect(parseRunnerInput(base).proxyMode).toBeUndefined();
+  });
+
+  test("rejects malformed proxyMode", () => {
+    for (const proxyMode of [
+      null,
+      "llm-proxy.internal",
+      [],
+      { host: "" },
+      { host: "   " },
+      { host: 7 },
+      { host: "llm-proxy.internal", builtinProviders: "opencode-zen" },
+      { host: "llm-proxy.internal", builtinProviders: [""] },
+      { host: "llm-proxy.internal", builtinProviders: [1] },
+    ]) {
+      expect(() => parseRunnerInput({ ...base, proxyMode })).toThrow(/proxyMode/);
+    }
   });
 });
 

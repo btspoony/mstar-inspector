@@ -444,4 +444,56 @@ describe("proxy mode (llm-proxy.internal models.yml)", () => {
     expect(written).not.toContain(FIXTURE_KEY);
     rmSync(agentDir, { recursive: true, force: true });
   });
+
+  test("builtinProviders emit one models-less block each BEFORE the capability hosts", () => {
+    const yaml = capabilityHostsYaml([ARK_PLAN_HOST], {
+      host: "llm-proxy.internal",
+      builtinProviders: ["opencode-zen", "openai"],
+    });
+    expect(
+      yaml.startsWith(
+        [
+          "providers:",
+          "  opencode-zen:",
+          '    baseUrl: "https://llm-proxy.internal/opencode-zen"',
+          "    auth: oauth",
+          "  openai:",
+          '    baseUrl: "https://llm-proxy.internal/openai"',
+          "    auth: oauth",
+        ].join("\n"),
+      ),
+    ).toBe(true);
+    expect(yaml.indexOf("  opencode-zen:")).toBeLessThan(yaml.indexOf("  ark:"));
+    const builtinBlock = yaml.slice(yaml.indexOf("  opencode-zen:"), yaml.indexOf("  openai:"));
+    expect(builtinBlock).not.toMatch(/^\s*api:/m);
+    expect(builtinBlock).not.toMatch(/^\s*models:/m);
+    expect(builtinBlock).not.toContain("preferWebsockets");
+    expect(yaml).toContain('    baseUrl: "https://llm-proxy.internal/ark"');
+    expect(yaml).toContain("    api: anthropic-messages");
+    expect(yaml.match(/^        preferWebsockets: false$/gm)).toHaveLength(1);
+  });
+
+  test("writePerReviewModelsYaml proxy mode keeps builtin blocks models-less and custom blocks proxied", async () => {
+    const proxyMode = { host: "llm-proxy.internal", builtinProviders: ["opencode-zen"] };
+    const agentDir = await writePerReviewModelsYaml([ARK_PLAN_HOST], [CUSTOM], undefined, proxyMode);
+    const written = readFileSync(join(agentDir, "models.yml"), "utf8");
+    const builtinBlock = written.slice(written.indexOf("  opencode-zen:"), written.indexOf("  ark:"));
+    expect(builtinBlock).toContain('    baseUrl: "https://llm-proxy.internal/opencode-zen"');
+    expect(builtinBlock).toContain("    auth: oauth");
+    expect(builtinBlock).not.toMatch(/^\s*api:/m);
+    expect(builtinBlock).not.toMatch(/^\s*models:/m);
+    expect(written).toContain('    baseUrl: "https://llm-proxy.internal/ark"');
+    expect(written).toContain('    baseUrl: "https://llm-proxy.internal/my-provider"');
+    expect(written).toContain('    api: "openai-completions"');
+    expect(written).not.toContain("https://ark.cn-beijing.volces.com");
+    expect(written).not.toContain("https://my-provider.example.com");
+    expect(written).not.toContain(FIXTURE_KEY);
+    rmSync(agentDir, { recursive: true, force: true });
+
+    const proxyBase = capabilityHostsYaml([ARK_PLAN_HOST], proxyMode);
+    const merged = synthesizeModelsYaml(proxyBase, [CUSTOM], undefined, proxyMode);
+    expect(merged.match(/^  opencode-zen:/gm)).toHaveLength(1);
+    expect(merged).toContain('    baseUrl: "https://llm-proxy.internal/opencode-zen"');
+    expect(merged).toContain('    baseUrl: "https://llm-proxy.internal/my-provider"');
+  });
 });
