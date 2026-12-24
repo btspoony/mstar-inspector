@@ -1,6 +1,7 @@
 ---
 module: review-orchestrator
 date: 2026-08-25
+last_updated: 2026-12-25
 problem_type: best_practice
 category: best-practices
 severity: high
@@ -10,11 +11,14 @@ tags:
   - review-session
   - tool-whitelist
   - settings-isolation
+  - project-discovery
+  - spawn-allowlist
   - sandbox
 applies_when:
   - Building one-shot AI review/analysis sessions on @oh-my-pi/pi-coding-agent
   - Restricting agent tool surface to read-only
   - Disabling outbound network inside agent sessions
+  - Running review sessions with cwd inside an untrusted PR clone
 related_components:
   - mstar-harness plugin
   - findings schema parser
@@ -44,9 +48,11 @@ Hard rules learned the hard way:
 
 1. **Tool whitelist ≠ network isolation.** `restrictToolNames` keeps the `read` tool's URL-fetch path; `fetch.enabled` defaults to `true`. Pass `Settings.isolated({ "fetch.enabled": false })` as `options.settings` — this also skips `Settings.init()`, so user `~/.omp` config never leaks into the session. Residual gap: `ssh://` internal-read protocol is NOT settings-gated; file it under container/Sandbox isolation for production.
 2. **One session per review, dispose in `finally`, fresh `mkdtemp` cwd.** Never reuse sessions across requests; never run with cwd = repo root.
-3. **Parse defensively**: model output → trim → `JSON.parse`; only on parse failure try ` ```json ` fence, then bare fence, then first-`{`..last-`}`. After ANY successful parse, run schema validation exactly once and return — never retry extraction after a schema miss (that silently recovers rejected payloads like `[{...valid finding...}]`).
-4. **Degrade, don't crash**: schema failure → summary mode carrying the raw assistant text; session-level failure → explicit error (CLI exits non-zero with stderr only).
-5. **Version discipline**: pin the SDK exactly; record plugin version in outputs; expect fast API iteration.
+3. **Project discovery is not gated by session isolation flags.** On pinned `@oh-my-pi/pi-coding-agent@19.8.10`, `disableExtensionDiscovery`, `Settings.isolated`, `restrictToolNames`, `enableMCP: false` and `enableLsp: false` do NOT stop project-level discovery from reading the session `cwd` (and its ancestor walk): `.omp/agents/*.md`, `.omp/plugins/installed_plugins.json` (plugin-owned agents/skills/commands/hooks/tools/MCP), `.omp/rules`/`RULES.md`, `.omp/AGENTS.md`, `.agent(s)/rules|AGENTS.md|SYSTEM.md|commands`, standalone `AGENTS.md`/`CLAUDE.md`, `.claude/CLAUDE.md` + `.claude/commands`, `.opencode/commands`, `.omp/commands`, `.omp/prompts`, `WATCHDOG.*`, `.omp/SYSTEM.md`/`SYSTEM_TEMPLATE.md`, `.omp/config.yml`/`.omp/settings.json`, `.omp/hooks/*`, `.omp/tools/*`, `.omp/skills/*`, `.omp/mcp.json`/`.mcp.json`/`mcp.json`, `.codex/config.toml`, `opencode.json[c]`, and `ssh.json`/`.ssh.json` (consumed by the `read` tool's `ssh://` scheme). When `cwd` is an untrusted PR clone, quarantine every one of those pre-existing entries out of the clone before installing runner-owned seats and calling `createAgentSession`, restore them in `finally` after runner-file cleanup, and log the quarantined entry names. Also pass explicit `noContextFiles: true`, `rules: []`, `promptTemplates: []` and `slashCommands: []` so no project surface survives quarantine. Keep whole-entry quarantine (e.g. `.omp`, `.claude`, `.agents`) rather than a per-file denylist: future SDK subpaths stay covered, and a short seat notice avoids reporting quarantined context files as missing.
+4. **The `task` tool spawns bundled agents unless a `spawns` allowlist is set.** The SDK appends bundled agents (`reviewer`, `task`, `scout`, `sonic`, `security-reviewer`) after filesystem discovery; `resolveSpawnPolicy(null | undefined | true)` returns unrestricted `"*"`, `structured-subagent` resolves any discovered name with no source filter, and the child tool list is the agent's own frontmatter `tools` (bundled `reviewer` declares `bash`). A deep parent with `toolNames: [...REVIEW_TOOL_NAMES, "task"]` must pass `spawns: <runner-owned seat names>` (e.g. `DEEP_SEAT_ROLES.join(",")`) so `defaultAgent` resolves to a runner-owned seat and every other agent is denied in preflight; seat sessions without `task` still need `spawns` for their own `runStructuredSubagent` calls. The SDK keeps `getSessionSpawns` on its internal `ToolSession` (constructed in `sdk.ts`), NOT on the `AgentSession` returned by `createAgentSession`: a wrapper/proxy around `AgentSession` must synthesize `getSessionSpawns: () => <configured policy>` instead of forwarding a missing member or returning `null` (which means unrestricted). Test fakes must mirror the real `AgentSession` shape (no `getSessionSpawns`) so the proxy behavior is actually exercised.
+5. **Parse defensively**: model output → trim → `JSON.parse`; only on parse failure try ` ```json ` fence, then bare fence, then first-`{`..last-`}`. After ANY successful parse, run schema validation exactly once and return — never retry extraction after a schema miss (that silently recovers rejected payloads like `[{...valid finding...}]`).
+6. **Degrade, don't crash**: schema failure → summary mode carrying the raw assistant text; session-level failure → explicit error (CLI exits non-zero with stderr only).
+7. **Version discipline**: pin the SDK exactly; record plugin version in outputs; expect fast API iteration.
 
 ## Why This Matters
 
@@ -59,3 +65,5 @@ Any `pi-coding-agent` embedding that must be read-only and offline. For multi-te
 ## Examples
 
 Working reference: `packages/runner/src/runtime-omp.ts` + `src/review/schema.ts`. Live evidence: raw output 9423 chars → 5 findings (smoke), CLI e2e 4 then 3 findings, verdict `request_changes`, ~136 s per review — budget queue timeouts accordingly.
+
+Project-discovery containment reference: `quarantineProjectDiscovery`, `QUARANTINED_PROJECT_ENTRIES`, `SEAT_SESSION_SPAWNS`, `asToolSession` and the `spawns` values in `buildSessionOptions` / `deepSessionOptions` in `packages/runner/src/runtime-omp.ts`, covered by `tests/review/f1-containment.test.ts` (discovery quarantine, dispatch allowlist, symlink/EXDEV/rollback/restore-failure branches).
