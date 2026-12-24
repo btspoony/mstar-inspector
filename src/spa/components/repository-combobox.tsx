@@ -355,7 +355,7 @@ export function RepositoryCombobox({
   useEffect(() => {
     if (!isOpen || !activeRepo) return;
     document.getElementById(optionId(listboxId, activeRepo.repo_id))?.scrollIntoView({ block: "nearest" });
-  }, [isActive, activeRepo, listboxId]);
+  }, [isOpen, activeRepo, listboxId]);
 
   const chosen = repositories.filter((repo) => selectedRepoIds.has(repo.repo_id));
 
