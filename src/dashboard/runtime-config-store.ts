@@ -2533,6 +2533,215 @@ export async function setProAppLimit(
   return value;
 }
 
+/** PK of the operator switch that offers the shared bot to Free workspaces. */
+export const FREE_SHARED_BOT_ALLOWED_KEY = "platform.free_shared_bot_allowed";
+/** Absent row: Free workspaces may review through the shared bot. */
+export const FREE_SHARED_BOT_ALLOWED_DEFAULT = true;
+
+/** The Free shared-bot switch and whether the stored row could be trusted. */
+export type FreeSharedBotAllowedRead = {
+  value: boolean;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+/** The Free shared-bot switch parsed from one settings read. */
+export function parseFreeSharedBotAllowed(
+  settings: RuntimeSettings | null,
+): FreeSharedBotAllowedRead {
+  if (settings === null) {
+    return { value: FREE_SHARED_BOT_ALLOWED_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(FREE_SHARED_BOT_ALLOWED_KEY)) {
+    return { value: FREE_SHARED_BOT_ALLOWED_DEFAULT, degraded: false };
+  }
+  const value = settings.get(FREE_SHARED_BOT_ALLOWED_KEY);
+  if (value === undefined) {
+    return { value: FREE_SHARED_BOT_ALLOWED_DEFAULT, degraded: true, reason: "malformed" };
+  }
+  if (value === "1") return { value: true, degraded: false };
+  if (value === "0") return { value: false, degraded: false };
+  return { value: FREE_SHARED_BOT_ALLOWED_DEFAULT, degraded: true, reason: "untrusted" };
+}
+
+/** The Free shared-bot switch on its own. */
+export async function getFreeSharedBotAllowed(
+  db: SettingReadD1,
+): Promise<FreeSharedBotAllowedRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(FREE_SHARED_BOT_ALLOWED_KEY)
+      .first<RuntimeSettingRow>();
+    return parseFreeSharedBotAllowed(singleSetting(FREE_SHARED_BOT_ALLOWED_KEY, row));
+  } catch {
+    return parseFreeSharedBotAllowed(null);
+  }
+}
+
+const FREE_SHARED_BOT_ALLOWED_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.free_shared_bot_allowed.set', 'runtime', ?3,
+          json_object('before', (SELECT CASE value
+                      WHEN '1' THEN json('true')
+                      WHEN '0' THEN json('false')
+                      ELSE NULL END
+                    FROM review_runtime_settings WHERE key = ?5),
+                      'after', json(?4)),
+          ?6)`;
+
+/**
+ * Set the Free shared-bot switch. A non-boolean value refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * stored as `"1"` / `"0"` and audited with boolean before/after in ONE batch.
+ */
+export async function setFreeSharedBotAllowed(
+  db: DashboardD1,
+  value: boolean,
+  actor: string,
+): Promise<boolean> {
+  if (typeof value !== "boolean") {
+    throw new RuntimeConfigError("invalid_value", "free_shared_bot_allowed must be a boolean");
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(FREE_SHARED_BOT_ALLOWED_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        FREE_SHARED_BOT_ALLOWED_KEY,
+        value ? "true" : "false",
+        FREE_SHARED_BOT_ALLOWED_KEY,
+        now,
+      ),
+    db
+      .prepare(SYSTEM_UPSERT_SQL)
+      .bind(FREE_SHARED_BOT_ALLOWED_KEY, value ? "1" : "0", now, actor),
+  ]);
+  return value;
+}
+
+/** PK of the minimum GitHub account age that qualifies a Free workspace. */
+export const FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY =
+  "platform.free_shared_bot_min_github_age_days";
+/** Absent row: a Free owner's GitHub account must be at least 30 days old. */
+export const FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT = 30;
+/** Range of a stored minimum age: 0 admits any account, 3650 is ten years. */
+export const FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN = 0;
+export const FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX = 3650;
+
+/** The minimum GitHub age and whether the stored row could be trusted. */
+export type FreeSharedBotMinGithubAgeDaysRead = {
+  value: number;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+/** The minimum GitHub age parsed from one settings read. */
+export function parseFreeSharedBotMinGithubAgeDays(
+  settings: RuntimeSettings | null,
+): FreeSharedBotMinGithubAgeDaysRead {
+  if (settings === null) {
+    return {
+      value: FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT,
+      degraded: true,
+      reason: "read-failed",
+    };
+  }
+  if (!settings.has(FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY)) {
+    return { value: FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT, degraded: false };
+  }
+  const value = settings.get(FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY);
+  if (value === undefined) {
+    return {
+      value: FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT,
+      degraded: true,
+      reason: "malformed",
+    };
+  }
+  const parsed = parseInRange(
+    value,
+    FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN,
+    FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX,
+  );
+  if (parsed === undefined || Number.isNaN(parsed)) {
+    return {
+      value: FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT,
+      degraded: true,
+      reason: "untrusted",
+    };
+  }
+  return { value: parsed, degraded: false };
+}
+
+/** The minimum GitHub age on its own. */
+export async function getFreeSharedBotMinGithubAgeDays(
+  db: SettingReadD1,
+): Promise<FreeSharedBotMinGithubAgeDaysRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY)
+      .first<RuntimeSettingRow>();
+    return parseFreeSharedBotMinGithubAgeDays(
+      singleSetting(FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY, row),
+    );
+  } catch {
+    return parseFreeSharedBotMinGithubAgeDays(null);
+  }
+}
+
+const FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.free_shared_bot_min_github_age_days.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?5", "NULL", FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN, FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX)},
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Set the minimum GitHub account age for the Free shared bot. A value outside
+ * its range refuses the write (`invalid_value`) with no row and no audit
+ * entry; an accepted value is audited in ONE batch and returned.
+ */
+export async function setFreeSharedBotMinGithubAgeDays(
+  db: DashboardD1,
+  value: number,
+  actor: string,
+): Promise<number> {
+  if (
+    !isIntegerIn(
+      value,
+      FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN,
+      FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX,
+    )
+  ) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `free_shared_bot_min_github_age_days must be an integer in ${FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN}..${FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY,
+        value,
+        FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY,
+        now,
+      ),
+    db
+      .prepare(SYSTEM_UPSERT_SQL)
+      .bind(FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY, String(value), now, actor),
+  ]);
+  return value;
+}
+
 /**
  * PK of the past-due grace window: how long a `subscription.past_due` event
  * keeps access before expiry. The canonical billing event reads this key, so

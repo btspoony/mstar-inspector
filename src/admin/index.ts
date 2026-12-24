@@ -30,6 +30,8 @@ import {
   CONCURRENCY_MIN,
   DRAIN_CUSHION_MAX,
   DRAIN_CUSHION_MIN,
+  FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX,
+  FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN,
   LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
   LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
   LOST_REPLY_SETTLE_MAX_MS,
@@ -70,6 +72,8 @@ import {
   parseCommentClaimSettings,
   parseDefaultReviewLevel,
   parseDrainCushion,
+  parseFreeSharedBotAllowed,
+  parseFreeSharedBotMinGithubAgeDays,
   parseLivenessHeartbeatTimeout,
   parseLostReplySettle,
   parseMaintenanceSettings,
@@ -95,6 +99,8 @@ import {
   setCommentClaimSettings,
   setDefaultReviewLevel,
   setDrainCushion,
+  setFreeSharedBotAllowed,
+  setFreeSharedBotMinGithubAgeDays,
   setLivenessHeartbeatTimeoutMs,
   setLostReplySettleMs,
   setMaintenanceMode,
@@ -387,6 +393,8 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const workspaceConcurrency = parseWorkspaceConcurrency(settings);
   const multiPush = parseMultiPushSettings(settings);
   const proLimit = parseProAppLimit(settings);
+  const freeSharedBotAllowed = parseFreeSharedBotAllowed(settings);
+  const freeSharedBotMinGithubAgeDays = parseFreeSharedBotMinGithubAgeDays(settings);
   const billingGrace = parseBillingPastDueGrace(settings);
   const lowBalanceWarn = parseBillingLowBalanceWarnPercent(settings);
   const budgets = parseCheckBudgets(settings);
@@ -434,6 +442,16 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       min: PRO_APP_LIMIT_MIN,
       max: PRO_APP_LIMIT_MAX,
       degraded: proLimit.degraded,
+    },
+    freeSharedBotAllowed: {
+      value: freeSharedBotAllowed.value,
+      degraded: freeSharedBotAllowed.degraded,
+    },
+    freeSharedBotMinGithubAgeDays: {
+      value: freeSharedBotMinGithubAgeDays.value,
+      min: FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN,
+      max: FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX,
+      degraded: freeSharedBotMinGithubAgeDays.degraded,
     },
     billingPastDueGraceHours: {
       hours: billingGrace.hours,
@@ -661,6 +679,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawRouteWorkflow: unknown;
   let rawSeatSettings: unknown;
   let rawProAppLimit: unknown;
+  let rawFreeSharedBotAllowed: unknown;
+  let rawFreeSharedBotMinGithubAgeDays: unknown;
   let rawBillingGrace: unknown;
   let rawBillingLowBalanceWarn: unknown;
   try {
@@ -685,6 +705,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       routeWorkflow?: unknown;
       seatSettings?: unknown;
       proAppLimit?: unknown;
+      freeSharedBotAllowed?: unknown;
+      freeSharedBotMinGithubAgeDays?: unknown;
       billingPastDueGraceHours?: unknown;
       billingLowBalanceWarnPercent?: unknown;
     };
@@ -708,6 +730,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawRouteWorkflow = body.routeWorkflow;
     rawSeatSettings = body.seatSettings;
     rawProAppLimit = body.proAppLimit;
+    rawFreeSharedBotAllowed = body.freeSharedBotAllowed;
+    rawFreeSharedBotMinGithubAgeDays = body.freeSharedBotMinGithubAgeDays;
     rawBillingGrace = body.billingPastDueGraceHours;
     rawBillingLowBalanceWarn = body.billingLowBalanceWarnPercent;
   } catch {
@@ -742,6 +766,8 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawMaintenance,
       rawSeatSettings,
       rawProAppLimit,
+      rawFreeSharedBotAllowed,
+      rawFreeSharedBotMinGithubAgeDays,
       rawBillingGrace,
       rawBillingLowBalanceWarn,
     ].filter((value) => value !== undefined).length > 1
@@ -749,7 +775,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | billingPastDueGraceHours | billingLowBalanceWarnPercent",
+          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | billingPastDueGraceHours | billingLowBalanceWarnPercent",
       },
       400,
     );
@@ -1070,6 +1096,41 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     }
     try {
       return c.json({ proAppLimit: await setProAppLimit(db, rawProAppLimit, login) });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawFreeSharedBotAllowed !== undefined) {
+    if (typeof rawFreeSharedBotAllowed !== "boolean") {
+      return c.json({ error: "body must be { freeSharedBotAllowed: <boolean> }" }, 400);
+    }
+    try {
+      return c.json({
+        freeSharedBotAllowed: await setFreeSharedBotAllowed(db, rawFreeSharedBotAllowed, login),
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawFreeSharedBotMinGithubAgeDays !== undefined) {
+    if (typeof rawFreeSharedBotMinGithubAgeDays !== "number") {
+      return c.json(
+        {
+          error: `body must be { freeSharedBotMinGithubAgeDays: <integer in ${FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN}..${FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX}> }`,
+        },
+        400,
+      );
+    }
+    try {
+      return c.json({
+        freeSharedBotMinGithubAgeDays: await setFreeSharedBotMinGithubAgeDays(
+          db,
+          rawFreeSharedBotMinGithubAgeDays,
+          login,
+        ),
+      });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
       throw error;

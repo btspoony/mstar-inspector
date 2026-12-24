@@ -95,6 +95,27 @@ export const zhCNAdmin: AdminDictionary = {
       proAppLimitCurrent: "对新 App 生效的上限：{value}。",
       proAppLimitUnreadable:
         "无法读取已存储的 Pro 套餐 App 上限，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      freeSharedBotAllowedTitle: "Free 共享 Bot",
+      freeSharedBotAllowedDescription:
+        "Free 套餐的工作区是否可以使用平台的共享 Bot 进行审查。修改保存在此处，无需部署即可生效。",
+      freeSharedBotAllowedOn: "开启 — Free 工作区可使用共享 Bot",
+      freeSharedBotAllowedOff: "关闭 — Free 工作区不可使用共享 Bot",
+      freeSharedBotAllowedSave: "保存",
+      freeSharedBotAllowedSaved: "已保存。",
+      freeSharedBotAllowedFailed: "修改 Free 共享 Bot 开关失败。",
+      freeSharedBotAllowedUnreadable:
+        "无法读取已存储的 Free 共享 Bot 开关，因此正在使用文档默认值。切换并保存可写入新值，重新读取会重新检查该行。",
+      freeSharedBotMinGithubAgeDaysTitle: "Free 共享 Bot 的 GitHub 账号年龄",
+      freeSharedBotMinGithubAgeDaysDescription:
+        "Free 工作区的所有者 GitHub 账号需存在多少天后才可使用共享 Bot。修改保存在此处，无需部署即可生效。",
+      freeSharedBotMinGithubAgeDaysLabel: "GitHub 账号最短年龄（天）",
+      freeSharedBotMinGithubAgeDaysRange: "允许范围：{min}–{max} 天。超出范围的值会被拒绝。",
+      freeSharedBotMinGithubAgeDaysSave: "保存",
+      freeSharedBotMinGithubAgeDaysSaved: "已保存。",
+      freeSharedBotMinGithubAgeDaysFailed: "修改 GitHub 账号最短年龄失败。",
+      freeSharedBotMinGithubAgeDaysCurrent: "Free 工作区的 GitHub 账号最短年龄：{value} 天。",
+      freeSharedBotMinGithubAgeDaysUnreadable:
+        "无法读取已存储的 GitHub 账号最短年龄，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       billingGraceTitle: "逾期宽限期",
       billingGraceDescription:
         "付款失败的租户在订阅到期之前可继续使用的时长。宽限截止时间在付款失败时确定，因此修改只对之后的失败生效。",
