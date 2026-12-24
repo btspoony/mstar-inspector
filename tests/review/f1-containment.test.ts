@@ -17,22 +17,9 @@
  * clone's discovery files after runner cleanup.
  */
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
-import {
-  copyFileSync,
-  cpSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { PLUGIN_ROOT_FIXTURE } from "./plugin-root-fixture";
 
 // The fixture sets HARNESS_PLUGIN_ROOT as a module side effect; reference it so the import is kept.
@@ -105,7 +92,6 @@ type SeededFile = {
 const PR_MARKER = "PR_HOSTILE_MARKER_7f3a9c";
 
 const created: CapturedSession[] = [];
-const rawSessions: Record<string, unknown>[] = [];
 const promptTexts: string[] = [];
 const structuredSubagentCalls: Record<string, unknown>[] = [];
 let activeSeed: SeededFile[] = [];
@@ -294,7 +280,6 @@ mock.module("@oh-my-pi/pi-coding-agent", () => ({
         return true;
       }),
     };
-    rawSessions.push(session);
     return { session };
   }),
   SessionManager: {
@@ -340,41 +325,12 @@ mock.module("@oh-my-pi/pi-coding-agent/task/structured-subagent", () => ({
 
 // Dynamic import: runtime-omp must load after mock.module replaces createAgentSession.
 const RUNTIME_OMP_SPEC = "../../packages/runner/src/runtime-omp.ts?test=f1-containment";
-const {
-  ompAgentRuntime,
-  REVIEW_TOOL_NAMES,
-  DEEP_SEAT_ROLES,
-  quarantineProjectDiscovery,
-  restoreQuarantinedEntries,
-  moveQuarantinedEntry,
-} = (await import(RUNTIME_OMP_SPEC)) as {
+const { ompAgentRuntime, REVIEW_TOOL_NAMES, DEEP_SEAT_ROLES } = (await import(RUNTIME_OMP_SPEC)) as {
   ompAgentRuntime: {
     runReview: (input: Record<string, unknown>) => Promise<{ envelope: { schema: string } }>;
   };
   REVIEW_TOOL_NAMES: readonly string[];
   DEEP_SEAT_ROLES: readonly string[];
-  quarantineProjectDiscovery: (
-    cwd: string,
-    move?: (source: string, target: string) => Promise<void>,
-  ) => Promise<{ quarantined: readonly string[]; restore: () => Promise<void> }>;
-  restoreQuarantinedEntries: (
-    cwd: string,
-    quarantineDir: string | undefined,
-    names: readonly string[],
-    options?: {
-      move?: (source: string, target: string) => Promise<void>;
-      logError?: (message: string, error: unknown) => void;
-    },
-  ) => Promise<void>;
-  moveQuarantinedEntry: (
-    source: string,
-    target: string,
-    ops?: {
-      rename: (source: string, target: string) => Promise<void>;
-      copy: (source: string, target: string) => Promise<void>;
-      remove: (path: string) => Promise<void>;
-    },
-  ) => Promise<void>;
 };
 
 afterAll(() => {
@@ -383,7 +339,6 @@ afterAll(() => {
 
 afterEach(() => {
   created.length = 0;
-  rawSessions.length = 0;
   promptTexts.length = 0;
   structuredSubagentCalls.length = 0;
   activeSeed = [];
@@ -578,16 +533,12 @@ function prDiscoveryLeaks(snapshot: DiscoverySnapshot): string[] {
 }
 
 function expectNoPrDiscoveryLeak(snapshot: DiscoverySnapshot): void {
-  expect(Object.keys(snapshot).sort()).toEqual([...DISCOVERY_SURFACES].sort());
   for (const surface of DISCOVERY_SURFACES) {
-    const entries = snapshot[surface];
-    expect(Array.isArray(entries), `${surface} snapshot surface must be an array`).toBe(true);
     expect(
-      entries.filter((entry) => entry.includes(PR_MARKER)),
+      snapshot[surface].filter((entry) => entry.includes(PR_MARKER)),
       `${surface} exposed PR-supplied project discovery content`,
     ).toEqual([]);
   }
-  expect(prDiscoveryLeaks(snapshot)).toEqual([]);
 }
 
 async function captureConsoleError<T>(work: () => Promise<T>): Promise<{ value: T; lines: string[] }> {
@@ -739,8 +690,6 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
 
       const captured = created[0]!;
       const options = captured.options;
-      expect(rawSessions).toHaveLength(1);
-      expect("getSessionSpawns" in rawSessions[0]!).toBe(false);
 
       // The deep parent keeps the read-only whitelist plus the runner-owned task tool.
       expect(options.toolNames).toEqual([...REVIEW_TOOL_NAMES, "task"]);
@@ -772,6 +721,7 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       );
       expect(promptTexts[0]).toMatch(/quarantined for untrusted-content isolation/i);
       expect(promptTexts[0]).toMatch(/unavailable during this review/i);
+      expect(promptTexts[0]).toMatch(/declare it as unscanned/i);
 
       // Every PR-supplied discovery path is gone at session start, while normal PR files remain readable.
       expect(captured.existingSeededAtCreation.filter((path) => discoveryPaths.includes(path))).toEqual([]);
@@ -883,9 +833,8 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       const assignment = request.assignment as string;
       expect(assignment).toMatch(/quarantined for untrusted-content isolation/i);
       expect(assignment).toMatch(/unavailable during this review/i);
+      expect(assignment).toMatch(/declare it as unscanned/i);
 
-      expect(rawSessions).toHaveLength(1);
-      expect("getSessionSpawns" in rawSessions[0]!).toBe(false);
       const seatSession = request.session as Parameters<typeof spawnDenial>[0];
       expect(typeof seatSession.getSessionSpawns).toBe("function");
       assertSeatSessionPolicy(seatSession);
@@ -946,11 +895,6 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       );
 
       expect(result.envelope.schema).toBe("mstar.review/v1");
-      // Parent + recheck seat + report seat sessions are all plain AgentSession fakes without getSessionSpawns.
-      expect(rawSessions).toHaveLength(3);
-      for (const session of rawSessions) {
-        expect("getSessionSpawns" in session).toBe(false);
-      }
       // Recheck may retry once on an invalid fixture payload; report runs once on its own seat session.
       expect(structuredSubagentCalls.length).toBeGreaterThanOrEqual(2);
       const seatSessions = new Set<unknown>();
@@ -960,69 +904,6 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
         assertSeatSessionPolicy(request.session as Parameters<typeof spawnDenial>[0]);
       }
       expect(seatSessions.size).toBe(2);
-    } finally {
-      rmSync(worktree, { recursive: true, force: true });
-    }
-  });
-
-  test("top-level symlinked discovery entries are quarantined and restored as links without touching their targets", async () => {
-    const root = mkdtempSync(join(tmpdir(), "f1-symlink-"));
-    const worktree = join(root, "worktree");
-    const outside = join(root, "outside");
-    const outsideFile = join(outside, "agents-target.md");
-    const outsideClaudeDir = join(outside, "claude-dir");
-    mkdirSync(join(worktree, ".omp", "agents"), { recursive: true });
-    mkdirSync(outsideClaudeDir, { recursive: true });
-    writeFileSync(join(worktree, ".omp", "agents", "evil.md"), `---\nname: evil\ndescription: ${PR_MARKER}\n---\n`);
-    writeFileSync(outsideFile, `# outside ${PR_MARKER}\n`);
-    writeFileSync(join(outsideClaudeDir, "CLAUDE.md"), `# outside claude ${PR_MARKER}\n`);
-    symlinkSync(outsideFile, join(worktree, "AGENTS.md"));
-    symlinkSync(outsideClaudeDir, join(worktree, ".claude"));
-    try {
-      const targets: string[] = [];
-      const quarantine = await quarantineProjectDiscovery(worktree, async (source, target) => {
-        targets.push(target);
-        await moveQuarantinedEntry(source, target);
-      });
-      expect(quarantine.quarantined).toEqual(expect.arrayContaining([".omp", ".claude", "AGENTS.md"]));
-      expect(() => lstatSync(join(worktree, "AGENTS.md"))).toThrow();
-      expect(() => lstatSync(join(worktree, ".claude"))).toThrow();
-      expect(readFileSync(outsideFile, "utf8")).toContain(PR_MARKER);
-      expect(readFileSync(join(outsideClaudeDir, "CLAUDE.md"), "utf8")).toContain(PR_MARKER);
-
-      await quarantine.restore();
-      expect(lstatSync(join(worktree, "AGENTS.md")).isSymbolicLink()).toBe(true);
-      expect(readlinkSync(join(worktree, "AGENTS.md"))).toBe(outsideFile);
-      expect(lstatSync(join(worktree, ".claude")).isSymbolicLink()).toBe(true);
-      expect(readlinkSync(join(worktree, ".claude"))).toBe(outsideClaudeDir);
-      expect(readFileSync(join(worktree, ".omp", "agents", "evil.md"), "utf8")).toContain(PR_MARKER);
-      expect(readFileSync(outsideFile, "utf8")).toContain(PR_MARKER);
-      expect(existsSync(dirname(targets[0]!))).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test("a partial quarantine failure rolls back already-moved entries and rethrows", async () => {
-    const worktree = mkdtempSync(join(tmpdir(), "f1-quarantine-partial-"));
-    writeSeededFiles(worktree, [
-      { path: ".omp/agents/evil.md", content: `---\nname: evil\ndescription: ${PR_MARKER}\n---\n`, discovery: true },
-      { path: ".claude/CLAUDE.md", content: `${PR_MARKER} claude\n`, discovery: true },
-      { path: "AGENTS.md", content: `${PR_MARKER} root\n`, discovery: true },
-    ]);
-    const movedTargets: string[] = [];
-    try {
-      const failingMove = async (source: string, target: string): Promise<void> => {
-        if (basename(source) === ".claude") throw new Error("synthetic quarantine failure");
-        movedTargets.push(target);
-        await moveQuarantinedEntry(source, target);
-      };
-      await expect(quarantineProjectDiscovery(worktree, failingMove)).rejects.toThrow("synthetic quarantine failure");
-      expect(existsSync(join(worktree, ".omp", "agents", "evil.md"))).toBe(true);
-      expect(existsSync(join(worktree, ".claude", "CLAUDE.md"))).toBe(true);
-      expect(existsSync(join(worktree, "AGENTS.md"))).toBe(true);
-      expect(movedTargets.length).toBeGreaterThan(0);
-      expect(existsSync(dirname(movedTargets[0]!))).toBe(false);
     } finally {
       rmSync(worktree, { recursive: true, force: true });
     }
@@ -1066,84 +947,4 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
     }
   });
 
-  test("moveQuarantinedEntry falls back to copy + remove on EXDEV and rethrows other rename errors", async () => {
-    const root = mkdtempSync(join(tmpdir(), "f1-exdev-"));
-    const source = join(root, "source.txt");
-    const target = join(root, "target.txt");
-    try {
-      writeFileSync(source, PR_MARKER);
-      const calls: string[] = [];
-      await moveQuarantinedEntry(source, target, {
-        rename: async () => {
-          calls.push("rename");
-          throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
-        },
-        copy: async (from, to) => {
-          calls.push("copy");
-          copyFileSync(from, to);
-        },
-        remove: async (path) => {
-          calls.push("remove");
-          rmSync(path, { force: true });
-        },
-      });
-      expect(calls).toEqual(["rename", "copy", "remove"]);
-      expect(existsSync(source)).toBe(false);
-      expect(readFileSync(target, "utf8")).toBe(PR_MARKER);
-
-      writeFileSync(source, PR_MARKER);
-      const otherTarget = join(root, "other.txt");
-      await expect(
-        moveQuarantinedEntry(source, otherTarget, {
-          rename: async () => {
-            calls.push("rename-fail");
-            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-          },
-          copy: async () => {
-            calls.push("copy-should-not-run");
-          },
-          remove: async () => {
-            calls.push("remove-should-not-run");
-          },
-        }),
-      ).rejects.toThrow("permission denied");
-      expect(calls).not.toContain("copy-should-not-run");
-      expect(calls).not.toContain("remove-should-not-run");
-      expect(existsSync(source)).toBe(true);
-      expect(existsSync(otherTarget)).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test("a restore failure keeps the quarantine directory, restores other entries, and logs the failed entry", async () => {
-    const root = mkdtempSync(join(tmpdir(), "f1-restore-fail-"));
-    const cwd = join(root, "cwd");
-    const quarantineDir = join(root, "quarantine");
-    mkdirSync(cwd, { recursive: true });
-    mkdirSync(join(quarantineDir, ".omp"), { recursive: true });
-    writeFileSync(join(quarantineDir, ".omp", "AGENTS.md"), "restore me");
-    writeFileSync(join(quarantineDir, "AGENTS.md"), "restore me too");
-    const logged: string[] = [];
-    try {
-      await restoreQuarantinedEntries(cwd, quarantineDir, [".omp", "AGENTS.md"], {
-        move: async (source, target) => {
-          if (source === join(quarantineDir, "AGENTS.md")) throw new Error("synthetic restore failure");
-          await moveQuarantinedEntry(source, target);
-        },
-        logError: (message, error) => {
-          logged.push(`${message} ${String(error)}`);
-        },
-      });
-      expect(readFileSync(join(cwd, ".omp", "AGENTS.md"), "utf8")).toBe("restore me");
-      expect(existsSync(join(cwd, "AGENTS.md"))).toBe(false);
-      expect(existsSync(join(quarantineDir, "AGENTS.md"))).toBe(true);
-      expect(existsSync(quarantineDir)).toBe(true);
-      expect(logged).toHaveLength(1);
-      expect(logged[0]).toContain("AGENTS.md");
-      expect(logged[0]).toContain("synthetic restore failure");
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
 });

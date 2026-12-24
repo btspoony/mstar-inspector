@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import {
   AgentRegistry,
   createAgentSession,
@@ -82,7 +82,7 @@ export function resolveHarnessRoot(): string {
 export const REVIEW_TOOL_NAMES = ["read", "grep", "glob"] as const;
 
 const QUARANTINE_SEAT_NOTICE =
-  "Containment notice: project-level config/context paths in the review clone (for example AGENTS.md, .omp/, .claude/, .cursor/) were quarantined for untrusted-content isolation and are unavailable during this review; do not report them as missing.";
+  "Containment notice: project-level config/context paths in the review clone (for example AGENTS.md, .omp/, .claude/, .cursor/) were quarantined for untrusted-content isolation and are unavailable during this review. If your assigned review scope includes any path under a quarantined entry, declare it as unscanned in the payload's coverage/unscanned tail — do not silently skip it and do not report the quarantine itself as a missing-file defect.";
 
 function primaryModelSelector(input: AgentRuntimeRunInput): string {
   const first = input.modelSelectors[0];
@@ -978,9 +978,10 @@ async function removeInstalledAgents(cwd: string, names: readonly string[]): Pro
 }
 
 /**
- * Project-level paths the pinned omp SDK discovers from the session cwd (or
- * its ancestor walk). A PR clone is untrusted: move every pre-existing entry
- * out of the clone before installing runner-owned seats and restore it after
+ * Project-level paths the pinned omp SDK discovers from the session cwd and
+ * its ancestor walk (through the git repository root, bounded by the home and
+ * temp ceilings). A PR clone is untrusted: move every pre-existing entry out
+ * of the clone before installing runner-owned seats and restore it after
  * cleanup so project agents, plugin registries, rules, context files, system
  * prompt overrides, commands, prompts, hooks, tools, MCP and settings cannot
  * load into a review session.
@@ -1043,6 +1044,33 @@ export type QuarantineRestoreOptions = {
   logError?: (message: string, error: unknown) => void;
 };
 
+type QuarantinedMove = {
+  dir: string;
+  name: string;
+  label: string;
+  target: string;
+};
+
+async function restoreQuarantineMoves(
+  moves: readonly QuarantinedMove[],
+  quarantineDir: string | undefined,
+  options: QuarantineRestoreOptions = {},
+): Promise<void> {
+  if (quarantineDir === undefined) return;
+  const move = options.move ?? moveQuarantinedEntry;
+  const logError = options.logError ?? ((message: string, error: unknown) => console.error(message, error));
+  let restoredAll = true;
+  for (const entry of [...moves].reverse()) {
+    try {
+      await move(entry.target, join(entry.dir, entry.name));
+    } catch (error) {
+      restoredAll = false;
+      logError(`omp review runtime could not restore ${entry.label} from ${quarantineDir}:`, error);
+    }
+  }
+  if (restoredAll) await rm(quarantineDir, { recursive: true, force: true }).catch(() => {});
+}
+
 export async function restoreQuarantinedEntries(
   cwd: string,
   quarantineDir: string | undefined,
@@ -1050,48 +1078,94 @@ export async function restoreQuarantinedEntries(
   options: QuarantineRestoreOptions = {},
 ): Promise<void> {
   if (quarantineDir === undefined) return;
-  const move = options.move ?? moveQuarantinedEntry;
-  const logError = options.logError ?? ((message: string, error: unknown) => console.error(message, error));
-  let restoredAll = true;
-  for (const name of names) {
-    try {
-      await move(join(quarantineDir, name), join(cwd, name));
-    } catch (error) {
-      restoredAll = false;
-      logError(`omp review runtime could not restore ${name} from ${quarantineDir}:`, error);
-    }
+  const moves = names.map((name) => ({
+    dir: cwd,
+    name,
+    label: name,
+    target: join(quarantineDir, name),
+  }));
+  await restoreQuarantineMoves(moves, quarantineDir, options);
+}
+
+function comparablePath(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
   }
-  if (restoredAll) await rm(quarantineDir, { recursive: true, force: true }).catch(() => {});
+}
+
+function projectDiscoveryCeilings(): ReadonlySet<string> {
+  const roots = [homedir(), tmpdir()];
+  if (process.platform !== "win32") roots.push("/tmp", "/var/tmp");
+  return new Set(roots.map(comparablePath));
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
+ * why: the pinned SDK also discovers project entries in the session cwd's
+ * ancestors up to the git repository root (or the home/temp ceilings when
+ * unanchored). Only directories strictly above cwd are walked; a cwd that is
+ * itself the git root has no project ancestors.
+ */
+async function discoveryAncestors(cwd: string): Promise<string[]> {
+  const root = resolve(cwd);
+  if (await pathExists(join(root, ".git"))) return [];
+  const ceilings = projectDiscoveryCeilings();
+  const ancestors: string[] = [];
+  for (let current = dirname(root); current !== dirname(current); current = dirname(current)) {
+    if (ceilings.has(comparablePath(current))) break;
+    ancestors.push(current);
+    if (await pathExists(join(current, ".git"))) break;
+  }
+  return ancestors;
 }
 
 export async function quarantineProjectDiscovery(
   cwd: string,
   move: (source: string, target: string) => Promise<void> = moveQuarantinedEntry,
 ): Promise<ProjectDiscoveryQuarantine> {
-  const names: string[] = [];
+  const root = resolve(cwd);
+  const dirs = [root, ...(await discoveryAncestors(root))];
+  const moves: QuarantinedMove[] = [];
   let quarantineDir: string | undefined;
   try {
-    for (const name of QUARANTINED_PROJECT_ENTRIES) {
-      const source = join(cwd, name);
-      const entry = await lstat(source).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      });
-      if (entry === null) continue;
-      quarantineDir ??= await mkdtemp(join(tmpdir(), "mstar-omp-quarantine-"));
-      await move(source, join(quarantineDir, name));
-      names.push(name);
+    for (const [dirIndex, dir] of dirs.entries()) {
+      for (const name of QUARANTINED_PROJECT_ENTRIES) {
+        const source = join(dir, name);
+        const entry = await lstat(source).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (entry === null) continue;
+        quarantineDir ??= await mkdtemp(join(tmpdir(), "mstar-omp-quarantine-"));
+        const target =
+          dirIndex === 0 ? join(quarantineDir, name) : join(quarantineDir, `ancestor-${dirIndex}`, name);
+        await mkdir(dirname(target), { recursive: true });
+        await move(source, target);
+        moves.push({ dir, name, label: relative(root, source), target });
+      }
     }
   } catch (error) {
-    await restoreQuarantinedEntries(cwd, quarantineDir, names, { move });
+    await restoreQuarantineMoves(moves, quarantineDir, { move });
     throw error;
   }
-  if (names.length > 0) {
-    logRunnerEvent({ event: "project_discovery_quarantined", entries: names });
+  if (moves.length > 0) {
+    logRunnerEvent({ event: "project_discovery_quarantined", entries: moves.map((entry) => entry.label) });
   }
   return {
-    quarantined: names,
-    restore: () => restoreQuarantinedEntries(cwd, quarantineDir, names),
+    quarantined: moves.map((entry) => entry.label),
+    restore: () => restoreQuarantineMoves(moves, quarantineDir),
   };
 }
 
