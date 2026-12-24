@@ -1,0 +1,673 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import type { Locale } from "../../src/i18n";
+import { t } from "../../src/i18n";
+import type {
+  QuickSetupCreateResult,
+  ReviewEstimates,
+  SharedBotEligibility,
+} from "../../src/spa/pages/data";
+import { creditPerReview } from "../../src/spa/pages/onboarding-model";
+import { BotCompareCards } from "../../src/spa/components/onboarding/BotCompareCards";
+import { QuickSetupPanel } from "../../src/spa/components/onboarding/QuickSetupPanel";
+import { ReviewEstimateStrip } from "../../src/spa/components/onboarding/ReviewEstimateStrip";
+import type { Window } from "happy-dom";
+import { installDom } from "./dom";
+
+const BASE = "/dashboard/acme";
+
+const ELIGIBLE: SharedBotEligibility = {
+  allowed: true,
+  reason: "eligible",
+  minGithubAgeDays: 30,
+  currentAccountAgeDays: 45,
+  remainingDays: 0,
+};
+
+function makeEstimates(sharedStandard = 80, byokStandard = 1000): ReviewEstimates {
+  return {
+    byokRateBps: 800,
+    shared: {
+      quick: { costMicros: 500_000, reviews: sharedStandard * 2 },
+      standard: { costMicros: 1_000_000, reviews: sharedStandard },
+      deep: { costMicros: 4_000_000, reviews: Math.floor(sharedStandard / 4) },
+    },
+    byok: {
+      quick: { costMicros: 40_000, reviews: byokStandard * 2 },
+      standard: { costMicros: 80_000, reviews: byokStandard },
+      deep: { costMicros: 320_000, reviews: byokStandard * 4 },
+    },
+  };
+}
+
+type Mounted = {
+  container: HTMLElement;
+  root: Root;
+  win: Window;
+  cleanup: () => Promise<void>;
+};
+
+async function mount(node: React.ReactNode): Promise<Mounted> {
+  const { win, cleanup } = installDom("http://localhost/dashboard/acme/onboarding");
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  await act(async () => root.render(node));
+  return {
+    container: container as unknown as HTMLElement,
+    root,
+    win,
+    cleanup: async () => {
+      await act(async () => root.unmount());
+      cleanup();
+    },
+  };
+}
+
+const liveMounts: Mounted[] = [];
+async function mountTracked(node: React.ReactNode): Promise<Mounted> {
+  const m = await mount(node);
+  liveMounts.push(m);
+  return m;
+}
+
+afterEach(async () => {
+  while (liveMounts.length > 0) {
+    await liveMounts.pop()!.cleanup();
+  }
+});
+
+async function click(el: Element | null | undefined): Promise<void> {
+  if (!el) throw new Error("Expected element to click");
+  await act(async () => {
+    (el as HTMLElement).click();
+  });
+}
+
+async function setInput(m: Mounted, el: Element | null | undefined, value: string): Promise<void> {
+  if (!el) throw new Error("Expected input to set value");
+  const proto = el.tagName === "SELECT" ? m.win.HTMLSelectElement : m.win.HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(proto.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(el, value);
+    el.dispatchEvent(
+      new m.win.Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }) as unknown as Event,
+    );
+  });
+}
+
+function buttonByText(container: HTMLElement, text: string): HTMLButtonElement | undefined {
+  return [...container.querySelectorAll("button")].find(
+    (b) => (b.textContent ?? "").trim() === text || (b.textContent ?? "").includes(text),
+  ) as unknown as HTMLButtonElement | undefined;
+}
+
+function eligibilityFor(reason: SharedBotEligibility["reason"]): SharedBotEligibility {
+  if (reason === "eligible") return ELIGIBLE;
+  if (reason === "account_too_new") {
+    return {
+      allowed: false,
+      reason,
+      minGithubAgeDays: 30,
+      currentAccountAgeDays: 5,
+      remainingDays: 25,
+    };
+  }
+  return {
+    allowed: false,
+    reason,
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: reason === "account_age_unverified" ? null : 10,
+    remainingDays: reason === "account_age_unverified" ? null : 20,
+  };
+}
+
+describe("BotCompareCards", () => {
+  for (const locale of ["en", "zh_CN"] as const satisfies readonly Locale[]) {
+    test(`selects shared/byok and shows recommended pill in ${locale}`, async () => {
+      const choices: string[] = [];
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(),
+          selected: "shared",
+          onSelect: (c) => choices.push(c),
+          readOnly: false,
+        }),
+      );
+      const group = m.container.querySelector('[role="radiogroup"]');
+      expect(group).not.toBeNull();
+      const radios = m.container.querySelectorAll('[role="radio"]');
+      expect(radios.length).toBe(2);
+      const sharedCard = m.container.querySelector('[role="radio"][data-choice="shared"]')!;
+      const byokCard = m.container.querySelector('[role="radio"][data-choice="byok"]')!;
+      expect(sharedCard.getAttribute("aria-checked")).toBe("true");
+      expect(byokCard.getAttribute("aria-checked")).toBe("false");
+      expect(m.container.textContent).toContain(t(locale, "onboarding.sharedRecommended"));
+
+      await click(byokCard);
+      expect(choices).toEqual(["byok"]);
+      await click(sharedCard);
+      expect(choices).toEqual(["byok", "shared"]);
+    });
+
+    test(`locked states per reason render copy and never select shared in ${locale}`, async () => {
+      const choices: string[] = [];
+      let reverified = 0;
+      const tooNew = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: eligibilityFor("account_too_new"),
+          estimates: makeEstimates(),
+          selected: "byok",
+          onSelect: (c) => choices.push(c),
+          readOnly: false,
+        }),
+      );
+      const tooNewCard = tooNew.container.querySelector('[role="radio"][data-choice="shared"]')!;
+      expect(tooNewCard.getAttribute("aria-disabled")).toBe("true");
+      expect(tooNewCard.textContent).toContain("30");
+      expect(tooNewCard.textContent).toContain("5");
+      expect(tooNewCard.textContent).toContain("25");
+      const upgradeLink = tooNewCard.querySelector(
+        `a[href="${BASE}/settings?tab=plan-usage"]`,
+      ) as HTMLAnchorElement | null;
+      expect(upgradeLink).not.toBeNull();
+      expect(upgradeLink!.getAttribute("target")).toBeNull();
+      expect(upgradeLink!.textContent).toContain(t(locale, "onboarding.upgradePro"));
+      await click(tooNewCard);
+      expect(choices).toEqual([]);
+
+      const unverified = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: eligibilityFor("account_age_unverified"),
+          estimates: makeEstimates(),
+          selected: "byok",
+          onSelect: (c) => choices.push(c),
+          readOnly: false,
+          onReverify: () => {
+            reverified += 1;
+          },
+        }),
+      );
+      const reverifyBtn = buttonByText(
+        unverified.container,
+        t(locale, "onboarding.reverifyGithub"),
+      );
+      expect(reverifyBtn).toBeDefined();
+      await click(reverifyBtn);
+      expect(reverified).toBe(1);
+      expect(
+        unverified.container
+          .querySelector('[role="radio"][data-choice="shared"]')!
+          .getAttribute("aria-disabled"),
+      ).toBe("true");
+
+      for (const reason of ["disabled_by_platform", "not_in_plan"] as const) {
+        const locked = await mountTracked(
+          createElement(BotCompareCards, {
+            locale,
+            base: BASE,
+            eligibility: eligibilityFor(reason),
+            estimates: makeEstimates(),
+            selected: "byok",
+            onSelect: (c) => choices.push(c),
+            readOnly: false,
+          }),
+        );
+        const card = locked.container.querySelector('[role="radio"][data-choice="shared"]')!;
+        expect(card.getAttribute("aria-disabled")).toBe("true");
+        await click(card);
+      }
+      expect(choices).toEqual([]);
+    });
+
+    test(`dynamic advantage badge follows estimates and hides when null in ${locale}`, async () => {
+      const a = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(80, 1000),
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      const badgeA = a.container.querySelector('[data-slot="byok-advantage-badge"]');
+      expect(badgeA?.textContent).toContain("12.5");
+      expect(badgeA?.textContent).toContain("×");
+
+      const b = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(100, 350),
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      const badgeB = b.container.querySelector('[data-slot="byok-advantage-badge"]');
+      expect(badgeB?.textContent).toContain("3.5");
+      expect(badgeB?.textContent).not.toContain("12.5");
+
+      const zeroShared = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(0, 350),
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      expect(zeroShared.container.querySelector('[data-slot="byok-advantage-badge"]')).toBeNull();
+
+      // Three-tier breakdown is present on the BYOK card when estimates exist
+      expect(a.container.querySelectorAll('[data-tier]')).not.toHaveLength(0);
+    });
+
+    test(`estimates === null renders zero Credits numbers on both cards in ${locale}`, async () => {
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: null,
+          selected: "shared",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      expect(m.container.querySelector('[data-slot="byok-advantage-badge"]')).toBeNull();
+      expect(m.container.textContent ?? "").not.toContain("Credits");
+      expect(m.container.textContent ?? "").not.toContain("creditPerReview");
+    });
+
+    test(`existingByokBot renders ready row + use existing button in ${locale}`, async () => {
+      let used = 0;
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(),
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: false,
+          existingByokBot: { id: "bot-ready-1", name: "my-ready-bot" },
+          onUseExistingByok: () => {
+            used += 1;
+          },
+        }),
+      );
+      const row = m.container.querySelector('[data-slot="existing-byok-row"]');
+      expect(row?.textContent).toContain("my-ready-bot");
+      expect(row?.textContent).toContain(t(locale, "onboarding.readyLabel"));
+      const btn = m.container.querySelector('[data-slot="use-existing-byok"]') as HTMLButtonElement;
+      expect(btn).not.toBeNull();
+      await click(btn);
+      expect(used).toBe(1);
+    });
+  }
+
+  test("readOnly disables all BotCompareCards interaction and inner controls", async () => {
+    const choices: string[] = [];
+    let used = 0;
+    let reverified = 0;
+    const m = await mountTracked(
+      createElement(BotCompareCards, {
+        locale: "en",
+        base: BASE,
+        eligibility: eligibilityFor("account_age_unverified"),
+        estimates: makeEstimates(),
+        selected: "byok",
+        onSelect: (c) => choices.push(c),
+        readOnly: true,
+        existingByokBot: { id: "b1", name: "existing-bot" },
+        onUseExistingByok: () => {
+          used += 1;
+        },
+        onReverify: () => {
+          reverified += 1;
+        },
+      }),
+    );
+    for (const btn of m.container.querySelectorAll("button")) {
+      expect((btn as HTMLButtonElement).disabled).toBe(true);
+    }
+    for (const radio of m.container.querySelectorAll('[role="radio"]')) {
+      expect(radio.getAttribute("aria-disabled")).toBe("true");
+    }
+    await click(m.container.querySelector('[role="radio"][data-choice="byok"]'));
+    await click(m.container.querySelector('[data-slot="use-existing-byok"]') as HTMLButtonElement,
+    );
+    expect(choices).toEqual([]);
+    expect(used).toBe(0);
+    expect(reverified).toBe(0);
+  });
+});
+
+type FetchCall = { url: string; method: string; body: unknown };
+
+function stubFetchQueue(responses: Array<{ status?: number; body: unknown } | Error>): {
+  calls: FetchCall[];
+  restore: () => void;
+} {
+  const realFetch = globalThis.fetch;
+  const calls: FetchCall[] = [];
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    const next = responses.shift();
+    if (!next) throw new Error("Unexpected extra fetch call");
+    if (next instanceof Error) throw next;
+    return new Response(JSON.stringify(next.body), {
+      status: next.status ?? 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  return {
+    calls,
+    restore: () => {
+      globalThis.fetch = realFetch;
+    },
+  };
+}
+
+const CREATE_RESULT: QuickSetupCreateResult = {
+  id: "bot-created-1",
+  name: "My quick bot",
+  readiness: { ready: true, reason: null },
+  defaultChain: "openai/gpt-test",
+};
+
+describe("QuickSetupPanel", () => {
+  for (const locale of ["en", "zh_CN"] as const satisfies readonly Locale[]) {
+    test(`provider allowlist, password toggle, verify success + create in ${locale}`, async () => {
+      const fetchMock = stubFetchQueue([
+        {
+          body: { ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-beta" },
+        },
+        { status: 201, body: CREATE_RESULT },
+      ]);
+      try {
+        const ready: QuickSetupCreateResult[] = [];
+        let advanced = 0;
+        const m = await mountTracked(
+          createElement(QuickSetupPanel, {
+            locale,
+            base: BASE,
+            readOnly: false,
+            onReady: (r) => ready.push(r),
+            onAdvanced: () => {
+              advanced += 1;
+            },
+          }),
+        );
+        const providerButtons = [
+          ...m.container.querySelectorAll('button[data-slot="quick-setup-provider"]'),
+        ];
+        expect(providerButtons.map((b) => b.getAttribute("data-provider"))).toEqual([
+          "openai",
+          "anthropic",
+          "deepseek",
+          "opencode",
+          "custom",
+        ]);
+        const providerGroupText = providerButtons.map((b) => b.textContent).join(" ");
+        expect(providerGroupText).not.toMatch(/google|gemini|openrouter/i);
+        expect(providerButtons[0]!.getAttribute("aria-pressed")).toBe("true");
+
+        const apiKeyInput = m.container.querySelector(
+          'input[data-slot="quick-setup-api-key"]',
+        ) as HTMLInputElement;
+        expect(apiKeyInput.type).toBe("password");
+        expect(apiKeyInput.getAttribute("autocomplete")).toBe("off");
+        const toggleBtn = m.container.querySelector(
+          'button[data-slot="quick-setup-toggle-key"]',
+        ) as HTMLButtonElement;
+        await click(toggleBtn);
+        expect(apiKeyInput.type).toBe("text");
+        await click(toggleBtn);
+        expect(apiKeyInput.type).toBe("password");
+
+        await setInput(m, apiKeyInput, "sk-live-paste-key");
+        await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'),
+        );
+        expect(fetchMock.calls[0]).toMatchObject({
+          url: `${BASE}/api/review-bots/quick-setup/verify`,
+          method: "POST",
+          body: { providerId: "openai", apiKey: "sk-live-paste-key" },
+        });
+
+        const modelSelect = m.container.querySelector(
+          'select[data-slot="quick-setup-models"]',
+        ) as HTMLSelectElement;
+        expect(modelSelect).not.toBeNull();
+        expect(modelSelect.value).toBe("model-beta");
+        expect([...modelSelect.querySelectorAll("option")].map((o) => o.value)).toEqual([
+          "model-alpha",
+          "model-beta",
+        ]);
+        await setInput(m, modelSelect, "model-alpha");
+
+        await click(m.container.querySelector('button[data-slot="quick-setup-create"]'),
+        );
+        expect(fetchMock.calls[1]).toMatchObject({
+          url: `${BASE}/api/review-bots/quick-setup`,
+          method: "POST",
+          body: { providerId: "openai", apiKey: "sk-live-paste-key", modelId: "model-alpha" },
+        });
+        expect(ready).toEqual([CREATE_RESULT]);
+
+        const advLink = m.container.querySelector(
+          'a[data-slot="quick-setup-advanced"]',
+        ) as HTMLAnchorElement;
+        expect(advLink.getAttribute("href")).toBe(`${BASE}/bots`);
+        expect(advLink.getAttribute("target")).toBeNull();
+        await click(advLink);
+        expect(advanced).toBe(1);
+      } finally {
+        fetchMock.restore();
+      }
+    });
+  }
+
+  test("custom provider posts protocol/baseUrl and preserves input across three failure reasons and retry", async () => {
+    for (const [reason, expectedCopy] of [
+      ["invalid_key", "onboarding.failureInvalidKeyTitle"],
+      ["quota_exhausted", "onboarding.failureQuotaTitle"],
+      ["unreachable", "onboarding.failureUnreachableTitle"],
+    ] as const) {
+      const fetchMock = stubFetchQueue([
+        { status: reason === "invalid_key" ? 401 : reason === "quota_exhausted" ? 402 : 503, body: { ok: false, reason } },
+        { status: 400, body: { ok: false, reason } },
+        { body: { ok: true, models: ["m1", "m2"], defaultModel: "m1" } },
+      ]);
+      try {
+        const m = await mountTracked(
+          createElement(QuickSetupPanel, {
+            locale: "en",
+            base: BASE,
+            readOnly: false,
+            onReady: () => {},
+          }),
+        );
+        await click(m.container.querySelector('button[data-provider="custom"]') as HTMLButtonElement,
+        );
+        const protocolSelect = m.container.querySelector(
+          'select[data-slot="quick-setup-protocol"]',
+        ) as HTMLSelectElement;
+        expect(protocolSelect).not.toBeNull();
+        await setInput(m, protocolSelect, "anthropic-messages");
+        const baseUrlInput = m.container.querySelector(
+          'input[data-slot="quick-setup-base-url"]',
+        ) as HTMLInputElement;
+        await setInput(m, baseUrlInput, "https://custom.example.test/v1");
+        const apiKeyInput = m.container.querySelector(
+          'input[data-slot="quick-setup-api-key"]',
+        ) as HTMLInputElement;
+        await setInput(m, apiKeyInput, "sk-preserved-secret");
+
+        await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+        const alert = m.container.querySelector('[role="alert"]');
+        expect(alert).not.toBeNull();
+        expect(alert!.textContent).toContain(t("en", expectedCopy));
+        expect((apiKeyInput as HTMLInputElement).value).toBe("sk-preserved-secret");
+        expect(baseUrlInput.value).toBe("https://custom.example.test/v1");
+        expect(protocolSelect.value).toBe("anthropic-messages");
+        expect(
+          m.container.querySelector('button[data-provider="custom"]')!.getAttribute("aria-pressed"),
+        ).toBe("true");
+        expect(fetchMock.calls[0]!.body).toEqual({
+          providerId: "custom",
+          apiKey: "sk-preserved-secret",
+          custom: { api: "anthropic-messages", baseUrl: "https://custom.example.test/v1" },
+        });
+
+        // Retry once (still failing), inputs still preserved
+        await click(m.container.querySelector('button[data-slot="quick-setup-retry-verify"]'));
+        expect(fetchMock.calls).toHaveLength(2);
+        expect(m.container.querySelector('[role="alert"]')).not.toBeNull();
+        expect(apiKeyInput.value).toBe("sk-preserved-secret");
+
+        // Retry again -> success, error clears and models load
+        await click(m.container.querySelector('button[data-slot="quick-setup-retry-verify"]'));
+        expect(fetchMock.calls).toHaveLength(3);
+        expect(m.container.querySelector('[role="alert"]')).toBeNull();
+        const modelSelect = m.container.querySelector(
+          'select[data-slot="quick-setup-models"]',
+        ) as HTMLSelectElement;
+        expect(modelSelect.value).toBe("m1");
+
+      } finally {
+        fetchMock.restore();
+      }
+    }
+  });
+
+  test("unclassified failure reason maps to other copy", async () => {
+    const fetchMock = stubFetchQueue([
+      { status: 400, body: { ok: false, reason: "unsupported_provider" } },
+    ]);
+    try {
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: BASE,
+          readOnly: false,
+          onReady: () => {},
+        }),
+      );
+      await setInput(
+        m,
+        m.container.querySelector('input[data-slot="quick-setup-api-key"]'),
+        "sk-x",
+      );
+      await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+      expect(m.container.querySelector('[role="alert"]')?.textContent).toContain(
+        t("en", "onboarding.failureOtherTitle"),
+      );
+    } finally {
+      fetchMock.restore();
+    }
+  });
+
+  test("readOnly disables every input/button/select and fires no requests", async () => {
+    const fetchMock = stubFetchQueue([]);
+    try {
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "zh_CN",
+          base: BASE,
+          readOnly: true,
+          onReady: () => {},
+        }),
+      );
+      const controls = m.container.querySelectorAll("button, input, select");
+      expect(controls.length).toBeGreaterThan(0);
+      for (const el of controls) {
+        expect((el as HTMLInputElement | HTMLButtonElement).disabled).toBe(true);
+      }
+      await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+      await click(m.container.querySelector('button[data-provider="custom"]'));
+      expect(fetchMock.calls).toHaveLength(0);
+      expect(m.container.querySelector('select[data-slot="quick-setup-protocol"]')).toBeNull();
+    } finally {
+      fetchMock.restore();
+    }
+  });
+});
+
+describe("ReviewEstimateStrip", () => {
+  for (const locale of ["en", "zh_CN"] as const satisfies readonly Locale[]) {
+    test(`compact shows Standard + Credits/review and expands three tiers in ${locale}`, async () => {
+      const estimates = makeEstimates(240, 3000);
+      const m = await mountTracked(
+        createElement(ReviewEstimateStrip, {
+          locale,
+          estimates,
+          variant: "compact",
+        }),
+      );
+      expect(m.container.firstChild).not.toBeNull();
+      expect(m.container.textContent).toContain(String(estimates.shared.standard.reviews));
+      expect(m.container.textContent).toContain(
+        creditPerReview(estimates.shared.standard.costMicros),
+      );
+      expect(m.container.querySelector("details")).not.toBeNull();
+      for (const tier of ["quick", "standard", "deep"] as const) {
+        expect(m.container.querySelectorAll(`[data-tier="${tier}"]`).length).toBeGreaterThan(0);
+      }
+      expect(m.container.textContent ?? "").not.toMatch(/\bRP\b/);
+    });
+
+    test(`full shows shared vs BYOK Standard comparison and three-tier table in ${locale}`, async () => {
+      const estimates = makeEstimates(120, 1500);
+      const m = await mountTracked(
+        createElement(ReviewEstimateStrip, {
+          locale,
+          estimates,
+          variant: "full",
+        }),
+      );
+      expect(m.container.textContent).toContain(String(estimates.shared.standard.reviews));
+      expect(m.container.textContent).toContain(String(estimates.byok.standard.reviews));
+      expect(m.container.textContent).toContain(creditPerReview(estimates.shared.standard.costMicros));
+      expect(m.container.textContent).toContain(creditPerReview(estimates.byok.standard.costMicros));
+      const rows = m.container.querySelectorAll("table [data-tier]");
+      expect(rows.length).toBe(3);
+      for (const tier of ["quick", "standard", "deep"] as const) {
+        const row = m.container.querySelector(`table tr[data-tier="${tier}"]`);
+        expect(row).not.toBeNull();
+        expect(row!.textContent).toContain(String(estimates.shared[tier].reviews));
+        expect(row!.textContent).toContain(String(estimates.byok[tier].reviews));
+      }
+      expect(m.container.textContent ?? "").not.toMatch(/\bRP\b/);
+    });
+  }
+
+  test("estimates === null renders nothing for either variant", async () => {
+    const compact = await mountTracked(
+      createElement(ReviewEstimateStrip, { locale: "en", estimates: null, variant: "compact" }),
+    );
+    const full = await mountTracked(
+      createElement(ReviewEstimateStrip, { locale: "en", estimates: null, variant: "full" }),
+    );
+    expect(compact.container.innerHTML).toBe("");
+    expect(full.container.innerHTML).toBe("");
+  });
+});
