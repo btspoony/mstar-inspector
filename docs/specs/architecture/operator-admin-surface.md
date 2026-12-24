@@ -845,6 +845,44 @@ the Ops route — in the same `db.batch()` as the pack change and any snapshot
 append, so a failed audit insert leaves no pack and no snapshot. The store
 functions require that actor: no caller can write an unaudited pack.
 
+### 3.13 Free shared-bot runtime settings
+
+Two platform settings in `review_runtime_settings` control the Free shared bot.
+Both are read through `src/dashboard/runtime-config-store.ts` with safe
+defaults and degraded reads:
+
+- `platform.free_shared_bot_allowed` (`FREE_SHARED_BOT_ALLOWED_KEY`) — boolean
+  stored as `"1"` / `"0"`, absent row = `true`
+  (`FREE_SHARED_BOT_ALLOWED_DEFAULT`); `parseFreeSharedBotAllowed`,
+  `getFreeSharedBotAllowed`, `setFreeSharedBotAllowed`; audit action
+  `runtime.free_shared_bot_allowed.set`, `target_type` `runtime`, `target_id`
+  the setting key, `detail_json` `{"before":<boolean|null>,"after":<boolean>}`.
+- `platform.free_shared_bot_min_github_age_days`
+  (`FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY`) — integer in `0..3650`, absent
+  row = `30` (`0` disables the GitHub account-age check);
+  `parseFreeSharedBotMinGithubAgeDays`, `getFreeSharedBotMinGithubAgeDays`,
+  `setFreeSharedBotMinGithubAgeDays`; audit action
+  `runtime.free_shared_bot_min_github_age_days.set` with before/after detail.
+
+A non-boolean switch, a non-number, fractional or out-of-range age, or a
+single-setting body carrying both keys is `400` with no setting and no audit
+row; an accepted write upserts the setting and appends the one audit row in
+the same `db.batch`. `GET /_internal_admin/api/runtime` reports
+`freeSharedBotAllowed: { value, degraded }` and
+`freeSharedBotMinGithubAgeDays: { value, min: 0, max: 3650, degraded }`;
+`PATCH /_internal_admin/api/runtime` accepts
+`{ freeSharedBotAllowed: boolean }` or
+`{ freeSharedBotMinGithubAgeDays: number }` and answers the same-named scalar.
+Malformed or out-of-range stored rows read their documented defaults with
+`degraded: true`; the Runtime page (`src/spa/admin/RuntimePage.tsx`) renders a
+toggle card and a bounded numeric card with save, in-flight, success/error
+(incl. server refusal detail) and degraded-read retry feedback under the
+`admin.runtime.freeSharedBotAllowed*` / `admin.runtime.freeSharedBotMinGithubAgeDays*`
+EN/ZH dictionary keys. The settings drive
+`resolveWorkspacePlan(s)` / `workspacePlanStatement` and the shared-bot
+eligibility in [entitlement and deployment modes](entitlement-and-deployment-modes.md)
+§ 5; the catalog append is in [billing and Credits](billing-and-credits.md).
+
 ### 4. Platform audit
 
 Table `platform_audit_events (id TEXT PRIMARY KEY, actor_login TEXT NOT NULL COLLATE NOCASE, action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, detail_json TEXT, created_at TEXT NOT NULL)` with an index on `(created_at)`.
@@ -876,6 +914,12 @@ settings (`runtime.billing_past_due_grace.set` and
 writes appends its row in the SAME `batch` as the value change, so a refused
 write appends nothing and an accepted one cannot lose its row. Not reused for
 support grants (they already fit `audit_events`).
+
+The two Free shared-bot runtime settings append
+`runtime.free_shared_bot_allowed.set` and
+`runtime.free_shared_bot_min_github_age_days.set` — `target_type` `runtime`,
+`target_id` the setting key, `detail_json` `{"before":<stored|null>,"after":<value>}`
+— in the same batch as their setting write (§ 3.13).
 
 The existing `audit_events.workspace_id NOT NULL` is deliberately not relaxed: it
 is a forward-only column contract shared with workspace-level auditing, and
@@ -1013,6 +1057,21 @@ string — the mode is a separate conjunct.
 - `src/spa/pages/SettingsPage.tsx` (`verifyRefusalMessage`): the add-key
   refusal's status-first resolution, rendered by the bot page's verify submit.
 
+- `src/dashboard/runtime-config-store.ts`: `FREE_SHARED_BOT_ALLOWED_KEY`,
+  `parseFreeSharedBotAllowed`, `getFreeSharedBotAllowed`,
+  `setFreeSharedBotAllowed`, `FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY`,
+  `parseFreeSharedBotMinGithubAgeDays`, `getFreeSharedBotMinGithubAgeDays`,
+  `setFreeSharedBotMinGithubAgeDays` (§ 3.13).
+- `src/admin/index.ts` runtime branches: the `freeSharedBotAllowed` and
+  `freeSharedBotMinGithubAgeDays` GET/PATCH groups (§ 3.13).
+- `src/spa/admin/RuntimePage.tsx`: the Free shared-bot switch and minimum
+  GitHub account-age cards (§ 3.13).
+
 ## Change obligations
+
+The Free shared-bot runtime settings (§ 3.13), their bounds, defaults, audit
+actions and Runtime cards update this page together with
+`docs/specs/feature/bot-onboarding-backend.md` and
+`.agents/adr/implemented/feature/2026-12-24-free-shared-bot-eligibility-and-setup-admit.md`.
 
 Update this page when routes, flags/defaults, authorization, payloads or audit ownership change. Retention/pruning is an explicit schema-and-contract change, prompted by measured row count or query latency, never ad-hoc cleanup. A billing control change — the grace key or bounds, the low-balance threshold key or bounds, the BYOK rate field, a comp-grant writer, the plan-override path, or a Top-Up pack field, validation rule, snapshot-append rule or audit action — updates this page and [billing and Credits](billing-and-credits.md) together. A change to the Ops canonical string, its headers, skew window, body cap, admission order or error codes updates § 3.10, the signed Ops control plane decision record and `tests/worker/ops-commercial.test.ts` together. A change to the Ops credential pool — its table, active cap, AAD prefix, list limit, audit actions or failure mapping — updates § 3.11, the same decision record and `tests/store/ops-control-plane-keys.test.ts` together.
