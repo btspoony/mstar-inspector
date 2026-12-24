@@ -996,7 +996,11 @@ function confirmationWorld() {
   db.raw.prepare(`INSERT INTO app_install_bots (github_app_id, workspace_id, position, bot_id)
     VALUES ('app', ?, 1, 'a')`).run(OWNER);
   seedInstallation(db, { appId: "app", installationId: 3001, bound: OWNER });
-  const input = { appId: "app", workspaceId: OWNER, botIds: ["b", "a"], confirmInstallation: true as const, actorUserId: binder(db, OWNER) };
+  const input = {
+    appId: "app", workspaceId: OWNER, botIds: ["b", "a"],
+    sharedBotEligibility: { allowed: true },
+    confirmInstallation: true as const, actorUserId: binder(db, OWNER),
+  };
   return { db, input, store: createReviewBotsStore(db) };
 }
 
@@ -1052,7 +1056,7 @@ describe("installation setup connection facts", () => {
     expect(facts.get("app")?.connected).toBe(false);
     expect(facts.get("shared")?.connected).toBe(false);
     expect(facts.has("private")).toBe(false);
-    expect(await store.replaceInstallChain({ appId: "shared", workspaceId: OWNER, botIds: ["a"], confirmInstallation: true, actorUserId: binder(db, OWNER) })).toBe("not_installer");
+    expect(await store.replaceInstallChain({ appId: "shared", workspaceId: OWNER, botIds: ["a"], sharedBotEligibility: { allowed: true }, confirmInstallation: true, actorUserId: binder(db, OWNER) })).toBe("not_installer");
   });
 
   test("a bound or attached installation connects without a webhook; removed or foreign ones do not", async () => {
@@ -1169,7 +1173,7 @@ describe("explicit installation confirmation", () => {
     const before = selection(db);
     expect(await store.replaceInstallChain(input)).toBe("chain_too_large");
     expect(selection(db)).toEqual(before);
-    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: input.botIds })).toBe("ok");
+    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: input.botIds, sharedBotEligibility: { allowed: true } })).toBe("ok");
     expect(selection(db)).toEqual(before);
   });
 
@@ -1250,15 +1254,15 @@ describe("explicit installation confirmation", () => {
     expect(await store.replaceInstallChain(input)).toBe("ok");
     const before = selection(db);
     db.raw.run("UPDATE app_install_bots SET position = position + 10");
-    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: input.botIds })).toBe("ok");
+    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: input.botIds, sharedBotEligibility: { allowed: true } })).toBe("ok");
     expect(selection(db)).toEqual(before);
     for (const botIds of [["a", "b"], ["a"], []]) {
       expect(await store.replaceInstallChain(input)).toBe("ok");
-      expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds })).toBe("ok");
+      expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds, sharedBotEligibility: { allowed: true } })).toBe("ok");
       expect(selection(db)).toEqual({ marker: null, bots: botIds });
     }
     expect(await store.replaceInstallChain({ ...input, botIds: ["a"] })).toBe("ok");
-    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: ["a", "b"] })).toBe("ok");
+    expect(await store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds: ["a", "b"], sharedBotEligibility: { allowed: true } })).toBe("ok");
     expect(selection(db)).toEqual({ marker: null, bots: ["a", "b"] });
   });
 
@@ -1268,7 +1272,7 @@ describe("explicit installation confirmation", () => {
     expect(await store.replaceInstallChain(input)).toBe("ok");
     db.raw.prepare("UPDATE review_bots SET workspace_id = ? WHERE id = 'b'").run(OTHER);
     db.raw.prepare("UPDATE review_bots SET archived_at = ? WHERE id = 'a'").run(TS);
-    const edit = (botIds: string[]) => store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds });
+    const edit = (botIds: string[]) => store.replaceInstallChain({ appId: "app", workspaceId: OWNER, botIds, sharedBotEligibility: { allowed: true } });
     expect(await edit(["a", "b"])).toBe("ok");
     expect(selection(db)).toEqual({ marker: null, bots: ["a", "b"] });
     expect(await edit(["a"])).toBe("ok");

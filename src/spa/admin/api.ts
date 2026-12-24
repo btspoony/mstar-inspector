@@ -223,6 +223,18 @@ export type ProAppLimitConfig = {
   max: number;
   degraded: boolean;
 };
+/** The switch that offers the shared bot to Free workspaces. */
+export type FreeSharedBotAllowedConfig = {
+  value: boolean;
+  degraded: boolean;
+};
+/** The minimum GitHub account age for the Free shared bot. */
+export type FreeSharedBotMinGithubAgeDaysConfig = {
+  value: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
 export type MultiPushStrategy = "preempt" | "coalesce_wait";
 /** The platform per-workspace concurrency default as the operator API reports it. */
 export type WorkspaceConcurrencyConfig = {
@@ -318,6 +330,8 @@ export type RuntimeConfig = {
   workspaceConcurrency: WorkspaceConcurrencyConfig | null;
   multiPush: MultiPushConfig | null;
   proAppLimit: ProAppLimitConfig | null;
+  freeSharedBotAllowed: FreeSharedBotAllowedConfig | null;
+  freeSharedBotMinGithubAgeDays: FreeSharedBotMinGithubAgeDaysConfig | null;
   billingPastDueGraceHours: BillingPastDueGraceConfig | null;
   billingLowBalanceWarnPercent: BillingLowBalanceWarnConfig | null;
   checkBudgets: CheckBudgetConfig | null;
@@ -383,6 +397,26 @@ function parseProAppLimit(row: Json): ProAppLimitConfig | null {
     min: num(limit, "min"),
     max: num(limit, "max"),
     degraded: bool(limit, "degraded"),
+  };
+}
+function parseFreeSharedBotAllowed(row: Json): FreeSharedBotAllowedConfig | null {
+  const raw = row.freeSharedBotAllowed;
+  if (raw === undefined) return null;
+  const group = map(raw, "runtime freeSharedBotAllowed");
+  return {
+    value: bool(group, "value"),
+    degraded: bool(group, "degraded"),
+  };
+}
+function parseFreeSharedBotMinGithubAgeDays(row: Json): FreeSharedBotMinGithubAgeDaysConfig | null {
+  const raw = row.freeSharedBotMinGithubAgeDays;
+  if (raw === undefined) return null;
+  const group = map(raw, "runtime freeSharedBotMinGithubAgeDays");
+  return {
+    value: num(group, "value"),
+    min: num(group, "min"),
+    max: num(group, "max"),
+    degraded: bool(group, "degraded"),
   };
 }
 function parseWorkspaceConcurrency(row: Json): WorkspaceConcurrencyConfig | null {
@@ -689,6 +723,8 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     workspaceConcurrency: parseWorkspaceConcurrency(body),
     multiPush: parseMultiPush(body),
     proAppLimit: parseProAppLimit(body),
+    freeSharedBotAllowed: parseFreeSharedBotAllowed(body),
+    freeSharedBotMinGithubAgeDays: parseFreeSharedBotMinGithubAgeDays(body),
     checkBudgets: parseCheckBudgets(body),
     commentClaim: parseCommentClaim(body),
     reviewSignal: parseReviewSignal(body),
@@ -879,6 +915,32 @@ export async function setProAppLimit(value: number): Promise<number> {
   const answer = await write("PATCH", "/runtime", { proAppLimit: value });
   if (typeof answer === "object" && answer !== null && "proAppLimit" in answer) {
     return typeof answer.proAppLimit === "number" ? answer.proAppLimit : value;
+  }
+  return value;
+}
+/**
+ * Save the Free shared-bot switch, answering the value the server stored. A 2xx
+ * whose body is unreadable still landed the write, so the accepted request
+ * value stands in for the missing echo.
+ */
+export async function setFreeSharedBotAllowed(value: boolean): Promise<boolean> {
+  const answer = await write("PATCH", "/runtime", { freeSharedBotAllowed: value });
+  if (typeof answer === "object" && answer !== null && "freeSharedBotAllowed" in answer) {
+    return typeof answer.freeSharedBotAllowed === "boolean" ? answer.freeSharedBotAllowed : value;
+  }
+  return value;
+}
+/**
+ * Save the minimum GitHub account age for the Free shared bot, answering the
+ * value the server stored. A 2xx whose body is unreadable still landed the
+ * write, so the accepted request value stands in for the missing echo.
+ */
+export async function setFreeSharedBotMinGithubAgeDays(value: number): Promise<number> {
+  const answer = await write("PATCH", "/runtime", { freeSharedBotMinGithubAgeDays: value });
+  if (typeof answer === "object" && answer !== null && "freeSharedBotMinGithubAgeDays" in answer) {
+    return typeof answer.freeSharedBotMinGithubAgeDays === "number"
+      ? answer.freeSharedBotMinGithubAgeDays
+      : value;
   }
   return value;
 }

@@ -646,3 +646,47 @@ export async function verifyProviderKey(
       return { ok: false, reason: "unsupported_provider" };
   }
 }
+/**
+ * One resolved Quick Setup target. A built-in verifies through its own
+ * endpoint table, a template declares the catalog's models beside its probe
+ * URL, and a custom declaration discovers the provider's real model list from
+ * the same models endpoint its probe already calls.
+ */
+export type QuickSetupVerifyTarget =
+  | { kind: "builtin"; providerId: string }
+  | { kind: "template"; providerId: string; baseUrl: string; api: CustomProviderApi; modelIds: string[] }
+  | { kind: "custom"; providerId: string; baseUrl: string; api: CustomProviderApi };
+
+/**
+ * Verify a Quick Setup key: GET-only, never persists or logs the key. Builtin
+ * and template targets echo their declared vocabulary (the built-in probe's
+ * fetched list or the catalog's model ids); a custom target's vocabulary is
+ * the provider's own GET models response filtered to the declared protocol.
+ */
+export async function verifyQuickSetupProviderKey(
+  deps: VerifyDeps,
+  target: QuickSetupVerifyTarget,
+  key: string,
+): Promise<VerifyResult> {
+  switch (target.kind) {
+    case "builtin":
+      return verifyProviderKey(deps, target.providerId, key);
+    case "template":
+      return verifyProviderKey(deps, target.providerId, key, {
+        baseUrl: target.baseUrl,
+        api: target.api,
+        modelIds: target.modelIds,
+      });
+    case "custom": {
+      const fetched = await fetchDeclaredProviderModels(
+        deps,
+        { baseUrl: target.baseUrl, api: target.api },
+        key,
+      );
+      if (!fetched.ok) return { ok: false, reason: fetched.reason };
+      const models = modelIdsForProtocol(fetched.entries, target.api);
+      if (models.length === 0) return { ok: false, reason: "unexpected_response" };
+      return { ok: true, models };
+    }
+  }
+}

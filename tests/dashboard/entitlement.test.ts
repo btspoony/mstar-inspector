@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import {
   checkEntitlement,
   decodeWorkspacePlanRows,
+  resolveWorkspacePlan,
   resolveWorkspacePlans,
   workspacePlanStatement,
 } from "../../src/dashboard/entitlement";
+import { FREE_SHARED_BOT_ALLOWED_KEY, setFreeSharedBotAllowed } from "../../src/dashboard/runtime-config-store";
 import { t } from "../../src/i18n";
 import type { WorkspaceStoreD1 } from "../../src/dashboard/workspace-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -160,7 +162,12 @@ describe("workspacePlanStatement — parity with resolveWorkspacePlans", () => {
 describe("checkEntitlement — shared-bot, the decision table", () => {
   for (const mode of ["saas", "self-hosted"] as const) {
     for (const shape of SHAPES) {
-      const expected = mode === "self-hosted" ? SELF_HOSTED : shape;
+      const expected =
+        mode === "self-hosted"
+          ? SELF_HOSTED
+          : shape.planId === "free"
+            ? { ...shape, sharedBotAllowed: true }
+            : shape;
       const allowed = expected.sharedBotAllowed;
       test(`${mode} + ${shape.plan ?? "no subscription"} → ${allowed ? "allowed" : `refused (${expected.planId})`}`, async () => {
         const db = migrated(shape);
@@ -178,6 +185,62 @@ describe("checkEntitlement — shared-bot, the decision table", () => {
     const verdict = await checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "shared-bot", botScope: "own" });
     expect(verdict.ok).toBe(true);
     expect(verdict.plan.id).toBe("free");
+    db.raw.close();
+  });
+});
+
+describe("free shared-bot runtime overlay", () => {
+  test("defaults Free to allowed and flips on the next call when the switch is off", async () => {
+    const db = migrated(SHAPES[1]!);
+    const shared = () =>
+      checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "shared-bot", botScope: "shared" });
+
+    expect((await resolveWorkspacePlan(db, WS, "saas")).sharedBotAllowed).toBe(true);
+    expect((await shared()).ok).toBe(true);
+
+    await setFreeSharedBotAllowed(db, false, "operator");
+    const resolved = (await resolveWorkspacePlans(db, [WS], "saas")).get(WS)!;
+    expect(resolved.sharedBotAllowed).toBe(false);
+    expect(decodeWorkspacePlanRows((await workspacePlanStatement(db, WS, new Date()).all()).results, "saas")).toEqual(
+      resolved,
+    );
+    const refused = await shared();
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.refusal).toEqual({ kind: "shared-bot", planId: "free" });
+
+    await setFreeSharedBotAllowed(db, true, "operator");
+    expect((await resolveWorkspacePlan(db, WS, "saas")).sharedBotAllowed).toBe(true);
+    expect(decodeWorkspacePlanRows((await workspacePlanStatement(db, WS, new Date()).all()).results, "saas").sharedBotAllowed).toBe(true);
+    expect((await shared()).ok).toBe(true);
+    expect(db.raw.query("SELECT shared_bot_allowed AS v FROM plans WHERE id = 'free'").get()).toEqual({ v: 0 });
+    db.raw.close();
+  });
+
+  test("the switch never changes Pro or Unlimited", async () => {
+    const db = migrated(SHAPES[2]!);
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '0', ?, NULL)")
+      .run(FREE_SHARED_BOT_ALLOWED_KEY, TS);
+    expect((await resolveWorkspacePlan(db, WS, "saas")).sharedBotAllowed).toBe(true);
+    expect((await checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "shared-bot", botScope: "shared" })).ok).toBe(true);
+
+    db.raw.prepare("UPDATE workspace_subscriptions SET plan_id = 'unlimited' WHERE workspace_id = ?").run(WS);
+    expect((await resolveWorkspacePlan(db, WS, "saas")).sharedBotAllowed).toBe(true);
+    db.raw.close();
+  });
+
+  test("self-hosted stays unlimited even when the Free switch is stored off", async () => {
+    const db = migrated(SHAPES[1]!);
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '0', ?, NULL)")
+      .run(FREE_SHARED_BOT_ALLOWED_KEY, TS);
+    expect(await resolveWorkspacePlan(db, WS, "self-hosted")).toEqual({
+      id: "unlimited",
+      name: "Unlimited",
+      includedMembers: null,
+      sharedBotAllowed: true,
+      appsPerWorkspace: null,
+    });
     db.raw.close();
   });
 });
@@ -371,6 +434,9 @@ describe("checkEntitlement — self-hosted answers before any read", () => {
 describe("checkEntitlement — the plan is read per call", () => {
   test("a plan change takes effect on the next attempt — no restart, no cache", async () => {
     const db = migrated(null);
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '0', ?, NULL)")
+      .run(FREE_SHARED_BOT_ALLOWED_KEY, TS);
     const sharedBot = async () =>
       checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "shared-bot", botScope: "shared" });
 

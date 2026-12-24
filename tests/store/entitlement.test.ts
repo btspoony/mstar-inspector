@@ -90,8 +90,39 @@ describe("resolveWorkspacePlan", () => {
       id: "free",
       name: "Free",
       includedMembers: 5,
-      sharedBotAllowed: false,
+      sharedBotAllowed: true,
       appsPerWorkspace: 0,
+    });
+    db.raw.close();
+  });
+
+  test("platform.free_shared_bot_allowed turns Free's shared bot off and back on without touching plans", async () => {
+    const db = createMigratedTestD1();
+    const setSwitch = (value: string) =>
+      db.raw
+        .prepare(
+          `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+           VALUES ('platform.free_shared_bot_allowed', ?, ?, NULL)
+           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(value, TS);
+
+    expect(await resolveWorkspacePlan(db, "default", "saas")).toMatchObject({
+      id: "free",
+      sharedBotAllowed: true,
+    });
+    setSwitch("0");
+    expect(await resolveWorkspacePlan(db, "default", "saas")).toMatchObject({
+      id: "free",
+      sharedBotAllowed: false,
+    });
+    setSwitch("1");
+    expect(await resolveWorkspacePlan(db, "default", "saas")).toMatchObject({
+      id: "free",
+      sharedBotAllowed: true,
+    });
+    expect(db.raw.query("SELECT shared_bot_allowed AS v FROM plans WHERE id = 'free'").get()).toEqual({
+      v: 0,
     });
     db.raw.close();
   });
@@ -332,6 +363,11 @@ describe("resolveWorkspacePlan — the mode decides before any read", () => {
   test("self-hosted resolves unlimited even when the workspace holds an active free row", async () => {
     const db = createMigratedTestD1();
     seedSubscription(db, "default", "free");
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES ('platform.free_shared_bot_allowed', '0', ?, NULL)",
+      )
+      .run(TS);
     expect(await resolveWorkspacePlan(db, "default", "self-hosted")).toEqual({
       id: UNLIMITED_PLAN_ID,
       name: "Unlimited",
@@ -528,15 +564,17 @@ describe("refusals", () => {
 });
 
 describe("resolveWorkspacePlans — a membership list larger than one D1 statement", () => {
-  function countingDb(db: TestD1): { observed: TestD1; bindCounts: Array<{ sql: string; binds: number }> } {
-    const bindCounts: Array<{ sql: string; binds: number }> = [];
+  function countingDb(
+    db: TestD1,
+  ): { observed: TestD1; bindCounts: Array<{ sql: string; binds: number; firstBind: unknown }> } {
+    const bindCounts: Array<{ sql: string; binds: number; firstBind: unknown }> = [];
     const observed = {
       ...db,
       prepare(query: string) {
         const stmt = db.prepare(query);
         return {
           bind(...values: unknown[]) {
-            bindCounts.push({ sql: query, binds: values.length });
+            bindCounts.push({ sql: query, binds: values.length, firstBind: values[0] });
             return stmt.bind(...values);
           },
           first: () => stmt.first(),
@@ -577,19 +615,24 @@ describe("resolveWorkspacePlans — a membership list larger than one D1 stateme
     expect(subscriptionReads.map((entry) => entry.binds)).toEqual([100, 1]);
     expect(Math.max(...bindCounts.map((entry) => entry.binds))).toBeLessThanOrEqual(100);
     expect(bindCounts.filter((entry) => entry.sql.includes("FROM plans WHERE id = ?"))).toHaveLength(1);
-    // One Pro cap read answers every pro row in the list.
-    expect(bindCounts.filter((entry) => entry.sql.includes("review_runtime_settings"))).toHaveLength(1);
+    // One Free shared-bot read and one Pro cap read answer the whole list.
+    const runtimeReads = bindCounts.filter((entry) => entry.sql.includes("review_runtime_settings"));
+    expect(runtimeReads.map((entry) => entry.firstBind).sort()).toEqual([
+      "platform.free_shared_bot_allowed",
+      "platform.pro_app_limit",
+    ]);
     expect(plans.get(proIds[0]!)?.appsPerWorkspace).toBe(5);
     expect(plans.get(ids[60]!)?.appsPerWorkspace).toBe(0);
     db.raw.close();
   });
 
-  test("a list with no pro row never reads the Pro cap setting", async () => {
+  test("a list with no pro row reads the Free switch but never the Pro cap setting", async () => {
     const db = createMigratedTestD1();
     const { observed, bindCounts } = countingDb(db);
     const plans = await resolveWorkspacePlans(observed, ["ws-free"], "saas");
     expect(plans.get("ws-free")?.appsPerWorkspace).toBe(0);
-    expect(bindCounts.filter((entry) => entry.sql.includes("review_runtime_settings"))).toHaveLength(0);
+    const runtimeReads = bindCounts.filter((entry) => entry.sql.includes("review_runtime_settings"));
+    expect(runtimeReads.map((entry) => entry.firstBind)).toEqual(["platform.free_shared_bot_allowed"]);
     db.raw.close();
   });
 });

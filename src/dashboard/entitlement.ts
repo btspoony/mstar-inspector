@@ -1,7 +1,17 @@
 import type { DeploymentMode } from "../worker/env";
-import { getProAppLimit } from "./runtime-config-store";
+import {
+  FREE_SHARED_BOT_ALLOWED_KEY,
+  FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT,
+  FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY,
+  getFreeSharedBotAllowed,
+  getFreeSharedBotMinGithubAgeDays,
+  getProAppLimit,
+  parseFreeSharedBotMinGithubAgeDays,
+  runtimeSettingsMap,
+} from "./runtime-config-store";
 import type { WorkspaceStoreD1 } from "./workspace-store";
 import { isPaidRowEntitledAt } from "../contracts/billing";
+import { normalizeRfc3339 } from "../contracts/rfc3339";
 
 /**
  * The plan shape the entitlement decisions read; the catalogue's other limits
@@ -98,6 +108,191 @@ function withAppCap(limits: PlanLimits, proApps: number | null): PlanLimits {
   return appsPerWorkspace === limits.appsPerWorkspace ? limits : { ...limits, appsPerWorkspace };
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export type FreeSharedBotEligibilityReason =
+  | "eligible"
+  | "disabled_by_platform"
+  | "account_too_new"
+  | "account_age_unverified"
+  | "not_in_plan";
+
+/**
+ * The structured verdict the dashboard and webhook surfaces render/prepare
+ * from: only SaaS Free is gated by the platform switch and the workspace
+ * owner's GitHub account age; Pro, Unlimited, self-hosted and own bots stay
+ * unaffected.
+ */
+export type FreeSharedBotEligibility = {
+  allowed: boolean;
+  reason: FreeSharedBotEligibilityReason;
+  minGithubAgeDays: number;
+  currentAccountAgeDays: number | null;
+  remainingDays: number | null;
+};
+
+export type FreeSharedBotEligibilityInput = {
+  planId: string;
+  planSharedBotAllowed: boolean;
+  platformAllowed: boolean;
+  minAgeDays: number;
+  ownerGithubCreatedAt: string | null;
+  now: Date;
+  mode: DeploymentMode;
+};
+
+/** The one eligibility evaluation shared by every dashboard and webhook boundary. */
+export function resolveFreeSharedBotEligibility(
+  input: FreeSharedBotEligibilityInput,
+): FreeSharedBotEligibility {
+  const minGithubAgeDays = input.minAgeDays;
+  if (input.mode === "self-hosted") {
+    return {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+  }
+  if (input.planId !== FREE_PLAN_ID) {
+    const allowed = input.planSharedBotAllowed;
+    return {
+      allowed,
+      reason: allowed ? "eligible" : "not_in_plan",
+      minGithubAgeDays,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+  }
+
+  const created = normalizeRfc3339(input.ownerGithubCreatedAt ?? undefined);
+  const currentAccountAgeDays =
+    created === undefined
+      ? null
+      : Math.max(0, Math.floor((input.now.getTime() - new Date(created).getTime()) / DAY_MS));
+  const remainingDays =
+    currentAccountAgeDays === null ? null : Math.max(0, minGithubAgeDays - currentAccountAgeDays);
+
+  if (!input.platformAllowed) {
+    return {
+      allowed: false,
+      reason: "disabled_by_platform",
+      minGithubAgeDays,
+      currentAccountAgeDays,
+      remainingDays,
+    };
+  }
+  if (!input.planSharedBotAllowed) {
+    return {
+      allowed: false,
+      reason: "not_in_plan",
+      minGithubAgeDays,
+      currentAccountAgeDays,
+      remainingDays,
+    };
+  }
+  if (minGithubAgeDays <= 0) {
+    return {
+      allowed: true,
+      reason: "eligible",
+      minGithubAgeDays,
+      currentAccountAgeDays,
+      remainingDays,
+    };
+  }
+  if (currentAccountAgeDays === null) {
+    return {
+      allowed: false,
+      reason: "account_age_unverified",
+      minGithubAgeDays,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+  }
+  if (currentAccountAgeDays >= minGithubAgeDays) {
+    return {
+      allowed: true,
+      reason: "eligible",
+      minGithubAgeDays,
+      currentAccountAgeDays,
+      remainingDays: 0,
+    };
+  }
+  return {
+    allowed: false,
+    reason: "account_too_new",
+    minGithubAgeDays,
+    currentAccountAgeDays,
+    remainingDays: minGithubAgeDays - currentAccountAgeDays,
+  };
+}
+
+/** The workspace owner's `users.github_created_at`, one statement. */
+export const WORKSPACE_OWNER_GITHUB_CREATED_AT_SQL = `
+  SELECT u.github_created_at AS githubCreatedAt
+    FROM workspace_members m
+    JOIN users u ON u.id = m.user_id
+   WHERE m.workspace_id = ?1 AND m.role = 'owner'
+   ORDER BY m.created_at ASC, m.user_id ASC
+   LIMIT 1`;
+
+export async function readWorkspaceOwnerGithubCreatedAt(
+  db: Pick<WorkspaceStoreD1, "prepare">,
+  workspaceId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(WORKSPACE_OWNER_GITHUB_CREATED_AT_SQL)
+    .bind(workspaceId)
+    .first<{ githubCreatedAt: string | null }>();
+  return row?.githubCreatedAt ?? null;
+}
+
+/** Decode the raw setting row a batched dashboard read returns. */
+export function parseMinGithubAgeDaysRow(row: { value?: unknown } | undefined): number {
+  if (row === undefined) return FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT;
+  return parseFreeSharedBotMinGithubAgeDays(
+    runtimeSettingsMap([{ key: FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY, value: row.value }]),
+  ).value;
+}
+
+/** Decode the raw owner-created-at row a batched dashboard read returns. */
+export function parseOwnerGithubCreatedAtRow(
+  row: { githubCreatedAt?: unknown } | undefined,
+): string | null {
+  return typeof row?.githubCreatedAt === "string" ? row.githubCreatedAt : null;
+}
+
+/**
+ * Resolve one workspace's eligibility from its already-resolved plan. Only
+ * SaaS Free reads the age setting and owner row; self-hosted, Pro and
+ * Unlimited short-circuit without a commercial read.
+ */
+export async function resolveSharedBotEligibilityForPlan(
+  db: Pick<WorkspaceStoreD1, "prepare">,
+  workspaceId: string,
+  plan: PlanLimits,
+  mode: DeploymentMode,
+  now: Date = new Date(),
+): Promise<FreeSharedBotEligibility> {
+  const freeSaas = mode === "saas" && plan.id === FREE_PLAN_ID;
+  const minGithubAgeDays = freeSaas
+    ? (await getFreeSharedBotMinGithubAgeDays(db)).value
+    : FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT;
+  const ownerGithubCreatedAt = freeSaas
+    ? await readWorkspaceOwnerGithubCreatedAt(db, workspaceId)
+    : null;
+  return resolveFreeSharedBotEligibility({
+    planId: plan.id,
+    planSharedBotAllowed: plan.sharedBotAllowed,
+    platformAllowed: plan.sharedBotAllowed,
+    minAgeDays: minGithubAgeDays,
+    ownerGithubCreatedAt,
+    now,
+    mode,
+  });
+}
+
 /**
  * The workspace's active plan limits, or the seeded `free` limits when it has
  * no active subscription row.
@@ -129,7 +324,11 @@ export function workspacePlanStatement(
   return db
     .prepare(
       `SELECT p.id AS id, p.name AS name, p.included_members AS includedMembers,
-              p.shared_bot_allowed AS sharedBotAllowed, p.apps_per_workspace AS appsPerWorkspace
+              CASE WHEN p.id = ?2 THEN
+                CASE WHEN (SELECT value FROM review_runtime_settings WHERE key = ?4) = '0'
+                     THEN 0 ELSE 1 END
+              ELSE p.shared_bot_allowed END AS sharedBotAllowed,
+              p.apps_per_workspace AS appsPerWorkspace
          FROM plans p
          LEFT JOIN workspace_subscriptions s
            ON s.plan_id = p.id AND s.workspace_id = ?1 AND s.status = 'active'
@@ -148,7 +347,7 @@ export function workspacePlanStatement(
         ORDER BY (s.workspace_id IS NOT NULL) DESC
         LIMIT 1`,
     )
-    .bind(workspaceId, FREE_PLAN_ID, now.toISOString());
+    .bind(workspaceId, FREE_PLAN_ID, now.toISOString(), FREE_SHARED_BOT_ALLOWED_KEY);
 }
 
 /** Decode the row returned by {@link workspacePlanStatement} (with `includeAppCaps: false` semantics). */
@@ -256,6 +455,19 @@ export async function resolveWorkspacePlans(
       free = planLimits(row);
     }
     resolved.set(id, free);
+  }
+
+  // Free's shared-bot capability is the live runtime switch, not the frozen
+  // catalogue column. Read at most once and only when a Free row resolved.
+  let freeSharedBotAllowed: boolean | null = null;
+  for (const [workspaceId, limits] of resolved) {
+    if (limits.id !== FREE_PLAN_ID) continue;
+    if (freeSharedBotAllowed === null) {
+      freeSharedBotAllowed = (await getFreeSharedBotAllowed(db)).value;
+    }
+    if (limits.sharedBotAllowed !== freeSharedBotAllowed) {
+      resolved.set(workspaceId, { ...limits, sharedBotAllowed: freeSharedBotAllowed });
+    }
   }
 
   // The App cap is not the catalogue column for every tier: `free` owns none

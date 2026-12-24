@@ -4,7 +4,13 @@ import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { enabledSandboxImages } from "../../src/contracts/sandbox-images";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { createUser } from "../../src/dashboard/users";
-import { parseApps, parseAppInstallationSetup, type AppsPayload } from "../../src/spa/pages/data";
+import {
+  parseApps,
+  parseAppInstallationSetup,
+  type AppInstallationSetupPayload,
+  type AppsPayload,
+  type InstallationBotChoice,
+} from "../../src/spa/pages/data";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
@@ -97,13 +103,15 @@ async function setup(env: Env, githubId: number | string, login = "manager") {
   }), env);
 }
 
+type SetupBotRow = InstallationBotChoice & { eligible: boolean };
+
 async function setupPayload(env: Env, githubId: number, login = "manager") {
   const response = await setup(env, githubId, login);
   expect(response.status).toBe(200);
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   const body = parseAppInstallationSetup(await response.json());
   expect(body).not.toBeNull();
-  return body!;
+  return body! as Omit<AppInstallationSetupPayload, "bots"> & { bots: SetupBotRow[] };
 }
 
 function capturing(db: TestD1, captured: string[]): TestD1 {
@@ -141,9 +149,9 @@ describe("GET App installation setup", () => {
         expect(body.selected_bot_ids).toEqual([]);
         expect(body.bots.map((row) => row.id).sort()).toEqual(["archived", "draft", "shared-ready", "shared-unready"]);
         expect(body.bots.find((row) => row.id === "draft")).toEqual({ id: "draft", name: "draft", description: null,
-          owned: true, can_manage: login === "manager", readiness: { ready: false, reason: "model_chain_missing" } });
+          owned: true, eligible: true, can_manage: login === "manager", readiness: { ready: false, reason: "model_chain_missing" } });
         expect(body.bots.find((row) => row.id === "shared-unready")).toEqual({ id: "shared-unready", name: "shared-unready",
-          description: null, owned: false, can_manage: false, readiness: { ready: false, reason: "unavailable" } });
+          description: null, owned: false, eligible: true, can_manage: false, readiness: { ready: false, reason: "unavailable" } });
         expect(body.bots.find((row) => row.id === "archived")?.can_manage).toBe(false);
         expect(JSON.stringify(body)).not.toMatch(/key_enc|private-fixture|webhook-fixture|nondecryptable|"model_chain":|"providers":/);
       }
@@ -169,10 +177,10 @@ describe("GET App installation setup", () => {
     const capturedEnv = { ...env, DB: capturing(db, captured) } as unknown as Env;
     const body = await setupPayload(capturedEnv, 9301);
     expect(body.shared_bot_allowed).toBe(true);
-    // resolveDefaultApp and the route's own plan resolution already read the plan;
-    // exposing the flag must not add a third plan query.
+    // resolveDefaultApp and the route's own plan resolution read the plan; the
+    // review_estimates derivation reads it once more when no covering catalog snapshot exists.
     const planReads = captured.filter((sql) => /FROM\s+(?:workspace_subscriptions|plans)\b/.test(sql));
-    expect(planReads).toHaveLength(2);
+    expect(planReads).toHaveLength(3);
   });
 
   test("the legacy bind recovery is offered for every secret-less App the route admits", async () => {

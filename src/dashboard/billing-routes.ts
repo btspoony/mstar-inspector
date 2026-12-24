@@ -21,7 +21,11 @@ import type {
 import { buildBillingHandoffPayload } from "../contracts/billing-wire";
 import { isFlagEnabled } from "../admin/flags";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
-import { quoteBillingCatalog, quoteBillingPlan } from "../store/billing-catalog";
+import {
+  materializeFreeSharedBotAllowed,
+  quoteBillingCatalog,
+  quoteBillingPlan,
+} from "../store/billing-catalog";
 import { quoteTopupPacks } from "../store/billing-topup-packs";
 import { resolveEffectiveCreditPosition } from "../store/billing-credits";
 import { readWorkspaceBillingProjection } from "../store/billing-projection";
@@ -34,9 +38,14 @@ import {
   signBillingHandoffPayload,
 } from "../worker/billing-gateway";
 import { deploymentModeOf } from "../worker/env";
-import { effectiveAppCap, PRO_PLAN_ID, resolveWorkspacePlan } from "./entitlement";
+import { effectiveAppCap, FREE_PLAN_ID, PRO_PLAN_ID, resolveWorkspacePlan } from "./entitlement";
 import { canManageRole, requireMember, tenantNotFound, type DashboardContext } from "./index";
-import { getBillingLowBalanceWarnPercent, getProAppLimit } from "./runtime-config-store";
+import { readReviewEstimateBasis, reviewEstimatesFor } from "./quota-faces";
+import {
+  getBillingLowBalanceWarnPercent,
+  getFreeSharedBotAllowed,
+  getProAppLimit,
+} from "./runtime-config-store";
 import { base64urlDecode, base64urlEncode } from "./session";
 
 /** How many lot summaries and ledger entries one read returns. */
@@ -458,7 +467,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
   const now = new Date();
   const plan = await resolveWorkspacePlan(member.db, workspaceId, "saas", { includeAppCaps: false });
 
-  const [stored, position, lots, ledger, lowBalanceWarn] = await Promise.all([
+  const [stored, position, lots, ledger, lowBalanceWarn, reviewEstimates] = await Promise.all([
     readWorkspaceBillingProjection(readDb, workspaceId),
     resolveEffectiveCreditPosition(readDb, workspaceId, plan.id, now),
     readDb
@@ -476,6 +485,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
       .bind(workspaceId, LEDGER_LIMIT)
       .all<LedgerRow>(),
     getBillingLowBalanceWarnPercent(readDb),
+    readReviewEstimateBasis(member.db, workspaceId, plan.id, "saas", now).then(reviewEstimatesFor),
   ]);
 
   return c.json({
@@ -498,6 +508,7 @@ export async function billingReadRoute(c: DashboardContext): Promise<Response> {
     },
     pendingFreeGrant: position.pendingFreeGrant,
     lowBalanceWarningPercent: lowBalanceWarn.percent,
+    review_estimates: reviewEstimates,
     lots: lots.results.map((row) => ({
       id: row.id,
       source: row.source,
@@ -531,9 +542,23 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
   }
 
   const now = new Date();
+  // Free's shared-bot capability follows the live runtime switch; a change is
+  // frozen as a new immutable catalog version before the quote is read.
+  const freeSharedBotAllowed = (await getFreeSharedBotAllowed(member.db)).value;
+  const materialized = await materializeFreeSharedBotAllowed(
+    member.db,
+    freeSharedBotAllowed,
+    now,
+  );
+  const quoteAt = new Date(
+    Math.max(
+      now.getTime(),
+      materialized.effectiveFrom === null ? 0 : Date.parse(materialized.effectiveFrom),
+    ),
+  ).toISOString();
   const [quotes, packs] = await Promise.all([
-    quoteBillingCatalog(member.db, now.toISOString()),
-    quoteTopupPacks(member.db, now.toISOString()),
+    quoteBillingCatalog(member.db, quoteAt),
+    quoteTopupPacks(member.db, quoteAt),
   ]);
   // Pro's App capability is the live operator setting admission enforces; the
   // frozen catalogue column is deliberately not what this plan sells today.
@@ -550,7 +575,8 @@ export async function billingCatalogRoute(c: DashboardContext): Promise<Response
       creditsUnlimited: catalogVersion.creditsUnlimited,
       includedMembers: catalogVersion.includedMembers,
       appsPerWorkspace: effectiveAppCap(planId, catalogVersion.appsPerWorkspace, proApps),
-      sharedBotAllowed: catalogVersion.sharedBotAllowed,
+      sharedBotAllowed:
+        planId === FREE_PLAN_ID ? freeSharedBotAllowed : catalogVersion.sharedBotAllowed,
     })),
     packs: packs.map(({ packId, name, priceCents, creditMicros, maxQuantity, sortOrder, packVersionId }) => ({
       id: packId,

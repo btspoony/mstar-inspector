@@ -19,6 +19,7 @@ export const SPA_PAGES = [
   "app-detail",
   "bot-detail",
   "bots",
+  "onboarding",
 ] as const;
 export type SpaPageId = (typeof SPA_PAGES)[number];
 /**
@@ -34,7 +35,8 @@ export type SpaRoute =
   | { page: "login"; pathname: "/dashboard/login" }
   | { page: "app-detail"; pathname: string; appId: string; workspaceRef?: string }
   | { page: "bot-detail"; pathname: string; botId: string; workspaceRef: string }
-  | { page: "bots"; pathname: string; workspaceRef: string };
+  | { page: "bots"; pathname: string; workspaceRef: string }
+  | { page: "onboarding"; pathname: string; workspaceRef: string };
 /**
  * First path segments that can never name a workspace (today's routes). ONE
  * set for the SPA matcher and the Worker's route-family gate
@@ -58,7 +60,16 @@ export const RESERVED_WORKSPACE_SLUGS: ReadonlySet<string> = new Set([
   "locale",
   "healthz",
 ]);
-export const WORKSPACE_FAMILY_SEGMENTS = ["repos", "apps", "members", "settings", "api", "review-bots", "bots"] as const;
+export const WORKSPACE_FAMILY_SEGMENTS = [
+  "repos",
+  "apps",
+  "members",
+  "settings",
+  "api",
+  "review-bots",
+  "bots",
+  "onboarding",
+] as const;
 const WORKSPACE_REF_PATH = new RegExp(
   `^/dashboard/([^/]+)/(?:${WORKSPACE_FAMILY_SEGMENTS.join("|")})(?:/|$)`,
 );
@@ -88,6 +99,7 @@ const WORKSPACE_BOTS_PATH = /^\/dashboard\/([^/]+)\/bots$/;
 const WORKSPACE_BOT_DETAIL_PATH = /^\/dashboard\/([^/]+)\/bots\/([^/]+)$/;
 const WORKSPACE_MEMBERS_PATH = /^\/dashboard\/([^/]+)\/members$/;
 const WORKSPACE_SETTINGS_PATH = /^\/dashboard\/([^/]+)\/settings$/;
+const WORKSPACE_ONBOARDING_PATH = /^\/dashboard\/([^/]+)\/onboarding$/;
 const WORKSPACE_APP_DETAIL_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)$/;
 const WORKSPACE_APP_SETTINGS_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)\/settings$/;
 const WORKSPACE_APP_BOT_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)\/bot$/;
@@ -178,6 +190,7 @@ export function matchSpaRoute(pathname: string): SpaRoute | null {
     if (WORKSPACE_BOTS_PATH.test(pathname)) return { page: "bots", pathname, workspaceRef };
     if (WORKSPACE_MEMBERS_PATH.test(pathname)) return { page: "members", pathname, workspaceRef };
     if (WORKSPACE_SETTINGS_PATH.test(pathname)) return { page: "settings", pathname, workspaceRef };
+    if (WORKSPACE_ONBOARDING_PATH.test(pathname)) return { page: "onboarding", pathname, workspaceRef };
     const targetId = WORKSPACE_REPOS_DETAIL_PATH.exec(pathname)?.[2];
     if (targetId) return { page: "repos", pathname, workspaceRef, targetId };
     const botId = WORKSPACE_BOT_DETAIL_PATH.exec(pathname)?.[2];

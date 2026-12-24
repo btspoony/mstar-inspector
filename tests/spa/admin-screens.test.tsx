@@ -779,6 +779,106 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
+  const FREE_SHARED_BOT_ALLOWED = { value: true, degraded: false };
+  const FREE_SHARED_BOT_MIN_AGE = { value: 30, min: 0, max: 3650, degraded: false };
+
+  test("the Free shared bot switch shows the stored value and one save fires exactly one PATCH", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ freeSharedBotAllowed: false })
+        : json({ ...RUNTIME, freeSharedBotAllowed: FREE_SHARED_BOT_ALLOWED }),
+    );
+    expect(
+      surface.container.querySelector('[data-free-shared-bot-allowed="current"]')?.textContent,
+    ).toBe("On — Free workspaces may use the shared bot");
+    await surface.click(surface.container.querySelector("#free-shared-bot-allowed"));
+
+    await surface.click(
+      surface.container.querySelector("#free-shared-bot-allowed")!.closest("form")!.querySelector('button[type="submit"]'),
+    );
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      { url: "/_internal_admin/api/runtime", method: "PATCH", body: { freeSharedBotAllowed: false } },
+    ]);
+    expect(surface.text()).toContain("Saved.");
+    expect(
+      surface.container.querySelector('[data-free-shared-bot-allowed="current"]')?.textContent,
+    ).toBe("Off — Free workspaces cannot use the shared bot");
+    await surface.close();
+  });
+
+  test("a refused Free shared bot switch shows the server's detail and keeps the stored value", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ error: "free_shared_bot_allowed must be a boolean" }, 400)
+        : json({ ...RUNTIME, freeSharedBotAllowed: FREE_SHARED_BOT_ALLOWED }),
+    );
+    const toggle = surface.container.querySelector("#free-shared-bot-allowed")!;
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    await surface.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    const form = toggle.closest("form")!;
+    await act(async () => {
+      form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(surface.text()).toContain("Could not change the Free shared bot switch.");
+    expect(surface.text()).toContain("free_shared_bot_allowed must be a boolean");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(
+      surface.container.querySelector('[data-free-shared-bot-allowed="current"]')?.textContent,
+    ).toBe("On — Free workspaces may use the shared bot");
+    await surface.close();
+  });
+
+  test("the Free shared bot minimum age shows the stored value and one save fires exactly one PATCH", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ freeSharedBotMinGithubAgeDays: 45 })
+        : json({ ...RUNTIME, freeSharedBotMinGithubAgeDays: FREE_SHARED_BOT_MIN_AGE }),
+    );
+    const input = surface.container.querySelector("#free-shared-bot-min-age-days") as unknown as HTMLInputElement;
+    expect(input.value).toBe("30");
+    expect(surface.text()).toContain("Accepted range: 0–3650 days.");
+    expect(
+      surface.container.querySelector('[data-free-shared-bot-min-age-days="current"]')?.textContent,
+    ).toBe("Minimum GitHub account age for Free workspaces: 30 days.");
+
+    await surface.type("#free-shared-bot-min-age-days", "45");
+    await surface.click(
+      surface.container.querySelector("#free-shared-bot-min-age-days")!.closest("form")!.querySelector('button[type="submit"]'),
+    );
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      { url: "/_internal_admin/api/runtime", method: "PATCH", body: { freeSharedBotMinGithubAgeDays: 45 } },
+    ]);
+    expect(surface.text()).toContain("Saved.");
+    expect(
+      surface.container.querySelector('[data-free-shared-bot-min-age-days="current"]')?.textContent,
+    ).toBe("Minimum GitHub account age for Free workspaces: 45 days.");
+    await surface.close();
+  });
+
+  test("a refused Free shared bot minimum age shows the server's detail and keeps the stored value", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ error: "free_shared_bot_min_github_age_days must be an integer in 0..3650" }, 400)
+        : json({ ...RUNTIME, freeSharedBotMinGithubAgeDays: FREE_SHARED_BOT_MIN_AGE }),
+    );
+    await surface.type("#free-shared-bot-min-age-days", "3651");
+    const form = surface.container.querySelector("#free-shared-bot-min-age-days")!.closest("form")!;
+    await act(async () => {
+      form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(surface.text()).toContain("Could not change the minimum GitHub account age.");
+    expect(surface.text()).toContain("free_shared_bot_min_github_age_days must be an integer in 0..3650");
+    expect(
+      surface.container.querySelector('[data-free-shared-bot-min-age-days="current"]')?.textContent,
+    ).toBe("Minimum GitHub account age for Free workspaces: 30 days.");
+    await surface.close();
+  });
+
   test("the runtime page carries no review-depth control", async () => {
     const surface = await runtimeScreen(() =>
       json({

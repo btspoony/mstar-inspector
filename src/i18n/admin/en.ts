@@ -100,6 +100,29 @@ export const enAdmin = {
       proAppLimitCurrent: "Effective for new Apps: {value}.",
       proAppLimitUnreadable:
         "The stored Pro App cap could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      freeSharedBotAllowedTitle: "Free shared bot",
+      freeSharedBotAllowedDescription:
+        "Whether workspaces on the Free plan may review through the platform's shared bot. A change is stored here and applies without a deploy.",
+      freeSharedBotAllowedOn: "On — Free workspaces may use the shared bot",
+      freeSharedBotAllowedOff: "Off — Free workspaces cannot use the shared bot",
+      freeSharedBotAllowedSave: "Save",
+      freeSharedBotAllowedSaved: "Saved.",
+      freeSharedBotAllowedFailed: "Could not change the Free shared bot switch.",
+      freeSharedBotAllowedUnreadable:
+        "The stored Free shared bot switch could not be read, so the documented default is in use. Toggling and saving stores a new value, and retrying the read re-checks the row.",
+      freeSharedBotMinGithubAgeDaysTitle: "Free shared bot GitHub age",
+      freeSharedBotMinGithubAgeDaysDescription:
+        "How many days a Free workspace owner's GitHub account must have existed before the shared bot is offered. A change is stored here and applies without a deploy.",
+      freeSharedBotMinGithubAgeDaysLabel: "Minimum GitHub account age (days)",
+      freeSharedBotMinGithubAgeDaysRange:
+        "Accepted range: {min}–{max} days. A value outside it is refused.",
+      freeSharedBotMinGithubAgeDaysSave: "Save",
+      freeSharedBotMinGithubAgeDaysSaved: "Saved.",
+      freeSharedBotMinGithubAgeDaysFailed: "Could not change the minimum GitHub account age.",
+      freeSharedBotMinGithubAgeDaysCurrent:
+        "Minimum GitHub account age for Free workspaces: {value} days.",
+      freeSharedBotMinGithubAgeDaysUnreadable:
+        "The stored minimum GitHub account age could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       billingGraceTitle: "Past-due grace",
       billingGraceDescription:
         "How long a tenant whose payment failed keeps access before the subscription expires. The deadline is pinned when a payment fails, so a change applies to later failures.",

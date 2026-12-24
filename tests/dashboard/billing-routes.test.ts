@@ -130,6 +130,26 @@ function fixture(): TestD1 {
   return db;
 }
 
+function seedStagingTerms(db: TestD1, now: Date): void {
+  const effective = new Date(now.getTime() - 60_000).toISOString();
+  const row = db.raw.query("SELECT MAX(version) AS v FROM quota_profiles").get() as { v: number };
+  seed(
+    db,
+    `INSERT INTO quota_profiles
+       (id, version, effective_from, base_quick, base_standard, base_deep,
+        rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+     VALUES ('quota-staging', ?, ?, 50, 100, 400, 100, 800, 'fixture', ?, 'fixture')`,
+    row.v + 1,
+    effective,
+    effective,
+  );
+  seed(
+    db,
+    `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+       ('quota-staging', 'free', 1000), ('quota-staging', 'pro', 10000), ('quota-staging', 'unlimited', NULL)`,
+  );
+}
+
 /** Publish one plan's snapshot at the current clock; optional price update first. */
 async function publishPlan(db: TestD1, planId: string, priceCents?: number): Promise<void> {
   if (priceCents !== undefined) {
@@ -260,6 +280,37 @@ describe("GET /dashboard/<ref>/api/billing", () => {
     expect(text).not.toContain("ws-other");
     expect(text).not.toContain("rp");
     expect(text).not.toContain("RP");
+  });
+
+  test("the billing read carries pure-Credits review_estimates from live terms and spendable Credits", async () => {
+    const db = fixture();
+    const now = new Date();
+    seedStagingTerms(db, now);
+    await ensureBillingCatalogSnapshot(db, "pro", now.toISOString(), now);
+    seed(
+      db,
+      `INSERT INTO billing_credit_lots (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence, catalog_version_id, source_ref, created_at)
+       VALUES ('lot-est', 'ws-acme', 'subscription', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+      TS,
+    );
+
+    const res = await call(db, "/ws-acme/api/billing", { login: "frank" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { review_estimates: unknown };
+    expect(body.review_estimates).toEqual({
+      byokRateBps: 800,
+      shared: {
+        quick: { costMicros: 500_000, reviews: 200 },
+        standard: { costMicros: 1_000_000, reviews: 100 },
+        deep: { costMicros: 4_000_000, reviews: 25 },
+      },
+      byok: {
+        quick: { costMicros: 40_000, reviews: 2_500 },
+        standard: { costMicros: 80_000, reviews: 1_250 },
+        deep: { costMicros: 320_000, reviews: 312 },
+      },
+    });
+    expect(JSON.stringify(body.review_estimates)).not.toMatch(/rp|rp_per_credit|base_/i);
   });
 
   test("billing read reports an unconfigured handoff gateway", async () => {
@@ -432,6 +483,80 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     const after = await read();
     expect(after.plans.map((plan) => plan.id)).toEqual(["free", "pro"]);
     expect(after.plans.find((plan) => plan.id === "pro")?.priceCents).toBe(2900);
+  });
+
+  test("free's shared-bot capability follows the runtime switch and appends immutable versions", async () => {
+    const db = fixture();
+    await publishPlan(db, "free");
+    await publishPlan(db, "pro", 2900);
+    const readCatalog = async (): Promise<Record<string, boolean>> => {
+      const res = await call(db, "/ws-acme/api/billing/catalog", {
+        login: "frank",
+        env: commandEnv(),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        plans: Array<{ id: string; sharedBotAllowed: boolean }>;
+      };
+      return Object.fromEntries(body.plans.map((plan) => [plan.id, plan.sharedBotAllowed]));
+    };
+    const freeRows = () =>
+      db.raw
+        .query(
+          `SELECT id, effective_from, price_cents, included_members, apps_per_workspace,
+                  shared_bot_allowed, included_credit_micros, credits_unlimited,
+                  rp_per_credit, byok_rate_bps
+             FROM billing_catalog_versions WHERE plan_id = 'free' ORDER BY effective_from`,
+        )
+        .all() as Array<Record<string, unknown>>;
+    const setSwitch = (value: "0" | "1") =>
+      seed(
+        db,
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.free_shared_bot_allowed', ?, ?, NULL)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+        value,
+        TS,
+      );
+
+    const initial = freeRows();
+    expect(initial).toHaveLength(1);
+    expect(initial[0]).toMatchObject({ shared_bot_allowed: 0 });
+
+    expect(await readCatalog()).toEqual({ free: true, pro: true });
+    const afterDefault = freeRows();
+    expect(afterDefault).toHaveLength(2);
+    expect(afterDefault[0]).toEqual(initial[0]!);
+    expect(afterDefault[1]).toMatchObject({
+      effective_from: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      price_cents: 0,
+      included_members: 5,
+      apps_per_workspace: 0,
+      shared_bot_allowed: 1,
+      included_credit_micros: initial[0]!.included_credit_micros,
+      credits_unlimited: 0,
+      rp_per_credit: initial[0]!.rp_per_credit,
+      byok_rate_bps: initial[0]!.byok_rate_bps,
+    });
+
+    expect(await readCatalog()).toEqual({ free: true, pro: true });
+    expect(freeRows()).toHaveLength(2);
+
+    setSwitch("0");
+    expect(await readCatalog()).toEqual({ free: false, pro: true });
+    const afterOff = freeRows();
+    expect(afterOff).toHaveLength(3);
+    expect(afterOff[1]).toEqual(afterDefault[1]!);
+    expect(afterOff[2]).toMatchObject({ shared_bot_allowed: 0 });
+    expect(await readCatalog()).toEqual({ free: false, pro: true });
+    expect(freeRows()).toHaveLength(3);
+
+    setSwitch("1");
+    expect(await readCatalog()).toEqual({ free: true, pro: true });
+    expect(freeRows()).toHaveLength(4);
+    expect(db.raw.query("SELECT shared_bot_allowed AS v FROM plans WHERE id = 'free'").get()).toEqual({
+      v: 0,
+    });
   });
 
   test("an unconfigured handoff gateway answers 503 for the catalog", async () => {

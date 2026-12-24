@@ -63,6 +63,26 @@ export function classifyBotSetupReadiness(
     for (const selector of selectors) {
       const parsed = selectorBase(selector);
       if (parsed === null || parsed.literal.trim() === "") return notReady("configuration_invalid");
+      // A materialized template/custom declaration owns its provider id even
+      // when that id was also a retired builtin (openai, anthropic) — the same
+      // declaration-first precedence the selector membership check uses.
+      const declaration = custom.get(parsed.provider);
+      if (declaration !== undefined) {
+        if (!declaration.has_keys) return notReady("provider_configuration_missing");
+        if (!CUSTOM_PROVIDER_ID_PATTERN.test(declaration.provider_id) ||
+            !CUSTOM_PROVIDER_API_IDS.includes(declaration.api) ||
+            !isValidCustomProviderBaseUrl(declaration.base_url) ||
+            declaration.base_url.length > MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH) {
+          return notReady("configuration_invalid");
+        }
+        try {
+          assertCustomProviderModelIds(declaration.model_ids);
+          assertCustomProviderModelsMeta(declaration.models_meta, declaration.model_ids);
+        } catch {
+          return notReady("configuration_invalid");
+        }
+        continue;
+      }
       // The builtin tier is `opencode` alone, but ids it retired keep working
       // for stored keys and chains; both are compared by runtime id so a
       // `gemini` selector is satisfied by a stored `google` key.
@@ -73,20 +93,7 @@ export function classifyBotSetupReadiness(
         }
         continue;
       }
-      const declaration = custom.get(parsed.provider);
-      if (!declaration || !declaration.has_keys) return notReady("provider_configuration_missing");
-      if (!CUSTOM_PROVIDER_ID_PATTERN.test(declaration.provider_id) ||
-          !CUSTOM_PROVIDER_API_IDS.includes(declaration.api) ||
-          !isValidCustomProviderBaseUrl(declaration.base_url) ||
-          declaration.base_url.length > MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH) {
-        return notReady("configuration_invalid");
-      }
-      try {
-        assertCustomProviderModelIds(declaration.model_ids);
-        assertCustomProviderModelsMeta(declaration.models_meta, declaration.model_ids);
-      } catch {
-        return notReady("configuration_invalid");
-      }
+      return notReady("provider_configuration_missing");
     }
     if (findFailingSelector(selectors, config.verified, config.custom) !== null) {
       return notReady("configuration_invalid");

@@ -3,6 +3,7 @@ import worker from "../../src/worker/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import { reviewUsageMonth } from "../../src/dashboard/review-usage-store";
 import { quotaMonth } from "../../src/store/quota-store";
+import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
@@ -90,6 +91,26 @@ async function getUsage(db: TestD1, ref: string, login: string | null): Promise<
   );
 }
 
+function seedStagingTerms(db: TestD1, now: Date): void {
+  const effective = new Date(now.getTime() - 60_000).toISOString();
+  const row = db.raw.query("SELECT MAX(version) AS v FROM quota_profiles").get() as { v: number };
+  seed(
+    db,
+    `INSERT INTO quota_profiles
+       (id, version, effective_from, base_quick, base_standard, base_deep,
+        rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+     VALUES ('quota-staging', ?, ?, 50, 100, 400, 100, 800, 'fixture', ?, 'fixture')`,
+    row.v + 1,
+    effective,
+    effective,
+  );
+  seed(
+    db,
+    `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+       ('quota-staging', 'free', 1000), ('quota-staging', 'pro', 10000), ('quota-staging', 'unlimited', NULL)`,
+  );
+}
+
 function fixture(): TestD1 {
   const db = createMigratedTestD1();
   const dana = seedUser(db, "dana");
@@ -142,8 +163,28 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       sharedReviews: 2,
       ownReviews: 1,
       sharedBot: "available",
+      shared_bot_eligibility: {
+        allowed: true,
+        reason: "eligible",
+        minGithubAgeDays: 30,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
       plan: { id: "pro", name: "Pro" },
       usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+      review_estimates: {
+        byokRateBps: 500,
+        shared: {
+          quick: { costMicros: 50_000, reviews: 1_000 },
+          standard: { costMicros: 100_000, reviews: 500 },
+          deep: { costMicros: 300_000, reviews: 166 },
+        },
+        byok: {
+          quick: { costMicros: 2_500, reviews: 20_000 },
+          standard: { costMicros: 5_000, reviews: 10_000 },
+          deep: { costMicros: 15_000, reviews: 3_333 },
+        },
+      },
       quota: {
         usedRp: 0,
         limitRp: 20000,
@@ -232,8 +273,9 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
     );
     const res = await getUsage(db, "ws-other", "olga");
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { quota: Record<string, unknown> };
+    const body = (await res.json()) as { quota: Record<string, unknown>; review_estimates: unknown };
     expect(body.quota).toMatchObject({ limitRp: null });
+    expect(body.review_estimates).toBeNull();
   });
 
   test("self-hosted reports no quota block at all — and reads no profile", async () => {
@@ -254,8 +296,17 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       quota: null,
       sharedReviews: 2,
       ownReviews: 1,
+      sharedBot: "available",
+      shared_bot_eligibility: {
+        allowed: true,
+        reason: "not_in_plan",
+        minGithubAgeDays: 0,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
       plan: { id: "unlimited", name: "Unlimited" },
       usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
+      review_estimates: null,
     });
   });
 
@@ -284,6 +335,107 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
     expect(await stateOf("ws-acme")).toBe("not-designated");
 
     seed(db, "DELETE FROM workspace_subscriptions WHERE workspace_id = 'ws-acme'");
+    seed(
+      db,
+      `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+       VALUES ('platform.free_shared_bot_allowed', '0', datetime('now'), 'fixture')`,
+    );
     expect(await stateOf("ws-acme")).toBe("not-in-plan");
+  });
+
+  test("Free shared-bot eligibility gates the usage card state for new or unverified owners", async () => {
+    const db = fixture();
+    seed(db, "DELETE FROM workspace_subscriptions WHERE workspace_id = 'ws-acme'");
+    const usage = async (): Promise<{
+      sharedBot: unknown;
+      shared_bot_eligibility: {
+        allowed: boolean;
+        reason: string;
+        minGithubAgeDays: number;
+        currentAccountAgeDays: number | null;
+        remainingDays: number | null;
+      };
+    }> => {
+      const res = await getUsage(db, "ws-acme", "frank");
+      expect(res.status).toBe(200);
+      return (await res.json()) as never;
+    };
+
+    seed(
+      db,
+      "UPDATE users SET github_created_at = ? WHERE github_login = 'dana'",
+      new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const tooNew = await usage();
+    expect(tooNew.sharedBot).toBe("not-in-plan");
+    expect(tooNew.shared_bot_eligibility).toMatchObject({
+      allowed: false,
+      reason: "account_too_new",
+      minGithubAgeDays: 30,
+      currentAccountAgeDays: 5,
+    });
+
+    seed(db, "UPDATE users SET github_created_at = NULL WHERE github_login = 'dana'");
+    const unverified = await usage();
+    expect(unverified.sharedBot).toBe("not-in-plan");
+    expect(unverified.shared_bot_eligibility).toMatchObject({
+      allowed: false,
+      reason: "account_age_unverified",
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    });
+
+    seed(
+      db,
+      "UPDATE users SET github_created_at = ? WHERE github_login = 'dana'",
+      new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const eligible = await usage();
+    expect(eligible.sharedBot).toBe("available");
+    expect(eligible.shared_bot_eligibility).toMatchObject({ allowed: true, reason: "eligible" });
+  });
+
+  test("Pro stays available and eligible regardless of owner account age", async () => {
+    const db = fixture();
+    seed(
+      db,
+      "UPDATE users SET github_created_at = ? WHERE github_login = 'dana'",
+      new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const res = await getUsage(db, "ws-acme", "frank");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      sharedBot: "available",
+      shared_bot_eligibility: { allowed: true, reason: "eligible" },
+      plan: { id: "pro", name: "Pro" },
+    });
+  });
+
+  test("review_estimates follow live terms and Top-Up spendable Credits; multiplier moves the shared side", async () => {
+    const db = fixture();
+    const now = new Date();
+    seedStagingTerms(db, now);
+    await ensureBillingCatalogSnapshot(db, "pro", now.toISOString(), now);
+    seed(db, "UPDATE billing_credit_lots SET remaining_micros = 100000000, granted_micros = 100000000 WHERE id = 'lot-acme'");
+
+    const res = await getUsage(db, "ws-acme", "frank");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      review_estimates: {
+        byokRateBps: number;
+        shared: Record<string, { costMicros: number; reviews: number }>;
+        byok: Record<string, { costMicros: number; reviews: number }>;
+      };
+    };
+    expect(body.review_estimates.byokRateBps).toBe(800);
+    expect(body.review_estimates.shared.standard).toEqual({ costMicros: 1_000_000, reviews: 100 });
+    expect(body.review_estimates.byok.standard).toEqual({ costMicros: 80_000, reviews: 1_250 });
+
+    seed(db, "UPDATE review_bots SET multiplier = 2 WHERE id = 'bot-shared'");
+    const res2 = await getUsage(db, "ws-acme", "frank");
+    expect(res2.status).toBe(200);
+    const body2 = (await res2.json()) as typeof body;
+    expect(body2.review_estimates.shared.standard).toEqual({ costMicros: 2_000_000, reviews: 50 });
+    expect(body2.review_estimates.byok.standard).toEqual({ costMicros: 80_000, reviews: 1_250 });
   });
 });

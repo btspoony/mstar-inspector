@@ -69,8 +69,11 @@ import {
   AppCountExceededError,
   AppPlanRefusedError,
   createReviewBotsStore,
+  deleteQuickSetupBot,
   type AppInstallationSetupFacts,
   type DeliveryFilters,
+  type GuardedCreateOutcome,
+  type ReplaceInstallChainOutcome,
   type DeliverySummary,
   type GithubAppRow,
   type GithubAppTenantRow,
@@ -168,10 +171,16 @@ import {
   decodeWorkspacePlanRows,
   isFreeTierPlan,
   UNLIMITED_PLAN_ID,
+  parseMinGithubAgeDaysRow,
+  parseOwnerGithubCreatedAtRow,
+  resolveFreeSharedBotEligibility,
+  resolveSharedBotEligibilityForPlan,
   resolveWorkspacePlan,
   resolveWorkspacePlans,
   sharedBotAvailability,
+  WORKSPACE_OWNER_GITHUB_CREATED_AT_SQL,
   workspacePlanStatement,
+  type FreeSharedBotEligibility,
   type PlanLimits,
 } from "./entitlement";
 import {
@@ -180,7 +189,13 @@ import {
   reviewUsageMonth,
   type ReviewUsageBreakdown,
 } from "./review-usage-store";
-import { readWorkspaceQuota } from "./quota-faces";
+import {
+  botStandardCostMicros,
+  readReviewEstimateBasis,
+  readWorkspaceQuota,
+  reviewEstimatesFor,
+} from "./quota-faces";
+import type { ReviewEstimates } from "../store/review-credits";
 import {
   decodeWorkspaceQuotaProfileWithPlans,
   quotaMonth,
@@ -266,6 +281,8 @@ import {
   modelIdsForProtocol,
   verifyFetch,
   verifyProviderKey,
+  verifyQuickSetupProviderKey,
+  type QuickSetupVerifyTarget,
   type VerifyFailureReason,
 } from "./provider-verify";
 import { endpointHost, probeProviderUsage, usageProbeHosts } from "./provider-usage";
@@ -276,6 +293,7 @@ import {
   isLoginRemoved,
   parseLoginList,
   signInDashboardUser,
+  updateUserGithubCreatedAt,
   updateWorkspaceMemberRole,
   userByLoginStatement,
   type DashboardD1,
@@ -304,6 +322,8 @@ import {
 } from "./views";
 import { clampWindow, createInsightsStore } from "./insights-store";
 import {
+  FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT,
+  FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY,
   UnknownWorkspaceError,
   defaultReviewLevelStatement,
   getLostReplySettleMs,
@@ -1262,6 +1282,7 @@ dashboardApp.get("/oauth/callback", async (c) => {
     c.header("Set-Cookie", undefined);
     return c.html(removedPage(user.login, requestLocale(c)), 403);
   }
+  await updateUserGithubCreatedAt(db, user.login, user.githubCreatedAt);
   const session = await createSessionValue(user.login, user.name, secrets.sessionSecret);
   c.header("Set-Cookie", serializeCookie(SESSION_COOKIE, session, SESSION_MAX_AGE_SEC), {
     append: true,
@@ -2336,16 +2357,21 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
   ]);
   const row = rows[0];
   if (!row) return await tenantNotFound(c);
-  const quota =
-    mode === "saas" ? await readWorkspaceQuota(db, scope.workspaceId, plan.id, now) : null;
+  const [quota, reviewEstimates] = await Promise.all([
+    mode === "saas" ? readWorkspaceQuota(db, scope.workspaceId, plan.id, now) : Promise.resolve(null),
+    readReviewEstimateBasis(db, scope.workspaceId, plan.id, mode, now).then(reviewEstimatesFor),
+  ]);
+  const eligibility = await resolveSharedBotEligibilityForPlan(db, scope.workspaceId, plan, mode, now);
   return c.json({
     month: window.month,
     sharedReviews: row.sharedReviews,
     ownReviews: row.ownReviews,
-    sharedBot: sharedBotAvailability(plan, sharedBots.length > 0),
+    sharedBot: eligibility.allowed ? sharedBotAvailability(plan, sharedBots.length > 0) : "not-in-plan",
+    shared_bot_eligibility: eligibility,
     plan: { id: plan.id, name: plan.name },
     usageBreakdown,
     quota,
+    review_estimates: reviewEstimates,
   });
 };
 
@@ -2473,7 +2499,7 @@ function servedChainProduct(factors: readonly number[]): number | null {
   return Number.isFinite(product) && product > 0 ? product : null;
 }
 
-type AppInstallationProjection = {
+export type AppInstallationProjection = {
   state: "not_installed" | "pending" | "installed";
   next_step: "github" | "bots" | null;
   confirmed: boolean;
@@ -2572,14 +2598,15 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       credentialApp !== null &&
       credentialApp.client_secret_enc === null &&
       (identity.owned === true || credentialApp.scope === "shared");
-    const usableBots = await store.listUsableBots(member.scope.workspaceId);
-    const choices = plan.sharedBotAllowed
-      ? usableBots
-      : usableBots.filter((bot) => bot.workspace_id === member.scope.workspaceId);
-    // Selected ids filtered out of the addable choices stay visible for downgrade keep/remove.
-    const choiceIds = new Set(choices.map((bot) => bot.id));
-    const selectedIds = new Set(appFacts.botIds);
-    const retained = usableBots.filter((bot) => selectedIds.has(bot.id) && !choiceIds.has(bot.id));
+    const now = new Date();
+    const [eligibility, usableBots, reviewEstimates] = await Promise.all([
+      resolveSharedBotEligibilityForPlan(member.db, member.scope.workspaceId, plan, mode, now),
+      store.listUsableBots(member.scope.workspaceId),
+      readReviewEstimateBasis(member.db, member.scope.workspaceId, plan.id, mode, now).then(
+        reviewEstimatesFor,
+      ),
+    ]);
+    const choices = usableBots;
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
       [...new Set([...appFacts.botIds, ...choices.map((bot) => bot.id)])]);
     const app = availableAppProjection(identity, appFacts, readiness, resolved.platform?.app.id);
@@ -2587,18 +2614,21 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
     const toChoice = (bot: (typeof usableBots)[number]) => ({
       id: bot.id, name: bot.name, description: bot.description,
       owned: bot.workspace_id === member.scope.workspaceId,
+      eligible: bot.workspace_id === member.scope.workspaceId || eligibility.allowed,
       can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
       readiness: readiness.get(bot.id)!,
     });
     return c.json({
       app,
       can_manage: manages,
-      shared_bot_allowed: plan.sharedBotAllowed,
+      shared_bot_allowed: eligibility.allowed,
+      shared_bot_eligibility: eligibility,
       connect_available: connectAvailable,
       legacy_bind_available: legacyBindAvailable,
       selected_bot_ids: appFacts.botIds,
+      review_estimates: reviewEstimates,
       bots: choices.map(toChoice),
-      retained_bots: retained.map(toChoice),
+      retained_bots: [],
     });
   } catch {
     return installationError(c, "readFailed", 503);
@@ -2938,14 +2968,19 @@ async function usableBotsRead(
   plan_monthly_rp?: number | null;
   rp_per_credit?: number;
   shared_bot_allowed: boolean;
+  shared_bot_eligibility: FreeSharedBotEligibility;
+  review_estimates: ReviewEstimates | null;
   bots: Array<Record<string, unknown>>;
 }> {
-  const plan = await resolveWorkspacePlan(db, workspaceId, mode, { includeAppCaps: false });
-  const allRows = await createReviewBotsStore(db).listUsableBots(workspaceId);
-  const rows = plan.sharedBotAllowed
-    ? allRows
-    : allRows.filter((bot) => bot.workspace_id === workspaceId);
-  const month = quotaMonth(new Date());
+  const now = new Date();
+  const plan = await resolveWorkspacePlan(db, workspaceId, mode, { includeAppCaps: false, now });
+  const [eligibility, basis, allRows] = await Promise.all([
+    resolveSharedBotEligibilityForPlan(db, workspaceId, plan, mode, now),
+    readReviewEstimateBasis(db, workspaceId, plan.id, mode, now),
+    createReviewBotsStore(db).listUsableBots(workspaceId),
+  ]);
+  const reviewEstimates = reviewEstimatesFor(basis);
+  const month = quotaMonth(now);
   const spendRows = (
     await db
       .prepare(
@@ -2958,7 +2993,7 @@ async function usableBotsRead(
       .all<{ bot_id: string; total: number }>()
   ).results;
   const spend = new Map(spendRows.map((row) => [row.bot_id, Number(row.total)]));
-  const quota = await readPlanMonthlyRp(db, workspaceId, new Date(), mode);
+  const quota = await readPlanMonthlyRp(db, workspaceId, now, mode);
   if (quota.rpPerCredit === null) {
     logSettingsFailure(
       "api_quota_profile_bots",
@@ -2971,20 +3006,28 @@ async function usableBotsRead(
     ...(quota.rpPerCredit === null ? {} : { rp_per_credit: quota.rpPerCredit }),
     ...(quota.kind === "unknown" ? { quota_error: true } : {}),
     ...(quota.kind === "unknown" ? {} : { plan_monthly_rp: quota.kind === "unlimited" ? null : quota.rp }),
-    shared_bot_allowed: plan.sharedBotAllowed,
-    bots: rows.map((bot) => ({
+    shared_bot_allowed: eligibility.allowed,
+    shared_bot_eligibility: eligibility,
+    review_estimates: reviewEstimates,
+    bots: allRows.map((bot) => ({
       id: bot.id,
       name: bot.name,
       description: bot.description,
       workspace_id: bot.workspace_id,
       workspace_name: bot.workspace_name,
       owned: bot.workspace_id === workspaceId,
+      eligible: bot.workspace_id === workspaceId || eligibility.allowed,
       can_manage: bot.workspace_id === workspaceId && canManageRole(role),
       scope: bot.scope,
       multiplier: bot.multiplier,
       month_used_rp: spend.get(bot.id) ?? 0,
       effective_ceiling: bot.effective_ceiling,
       archived: bot.archived_at !== null,
+      standardCostMicros: botStandardCostMicros(
+        basis,
+        bot.scope === "shared" ? "shared" : "byok",
+        bot.workspace_id === workspaceId ? 1 : bot.multiplier,
+      ),
     })),
   };
 }
@@ -3637,6 +3680,7 @@ const SETTINGS_400_KEYS = {
   templateApiUnsupported: "settings.error.templateApiUnsupported",
   templateNoModels: "settings.error.templateNoModels",
   templateMaterializeMax: "settings.error.templateMaterializeMax",
+  catalogOnlyUnsupported: "settings.error.catalogOnlyUnsupported",
   runtimeHarnessUnknown: "settings.error.runtimeHarnessUnknown",
   triggerModeUnknown: "settings.error.triggerModeUnknown",
   reviewLevelUnknown: "settings.error.reviewLevelUnknown",
@@ -4185,10 +4229,6 @@ const appBotRoute = async (c: DashboardContext) => {
   if (!bot) return c.json({ error: "unknown app" }, 404);
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const owned = bot.workspace_id === workspaceId;
-  if (!owned && bot.scope === "shared") {
-    const plan = await resolveWorkspacePlan(member.db, workspaceId, mode, { includeAppCaps: false });
-    if (!plan.sharedBotAllowed) return c.json({ error: "unknown app" }, 404);
-  }
   const app = botRouteRow(bot);
   if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
     return c.text("the app settings need a configured DASHBOARD_ENCRYPTION_KEY", 500);
@@ -4216,11 +4256,23 @@ const appBotRoute = async (c: DashboardContext) => {
     apps.botEffectiveOverrideStatement(bot.id, workspaceId),
   ];
   let idxPlan = -1;
+  let idxMinAge = -1;
+  let idxOwner = -1;
   let idxOverrides = -1;
   let idxBotSections = -1;
   if (mode === "saas") {
     idxPlan = statements.length;
     statements.push(workspacePlanStatement(member.db, workspaceId, now));
+    idxMinAge = statements.length;
+    statements.push(
+      member.db
+        .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+        .bind(FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY),
+    );
+    idxOwner = statements.length;
+    statements.push(
+      member.db.prepare(WORKSPACE_OWNER_GITHUB_CREATED_AT_SQL).bind(workspaceId),
+    );
   }
   if (canManage) {
     idxOverrides = statements.length;
@@ -4249,6 +4301,28 @@ const appBotRoute = async (c: DashboardContext) => {
     idxOverrides >= 0
       ? (batch[idxOverrides]!.results as Array<{ workspaceId: string; monthlyRp: number }>)
       : [];
+  const eligibility = resolveFreeSharedBotEligibility({
+    planId: plan.id,
+    planSharedBotAllowed: plan.sharedBotAllowed,
+    platformAllowed: plan.sharedBotAllowed,
+    minAgeDays:
+      idxMinAge >= 0
+        ? parseMinGithubAgeDaysRow(
+            batch[idxMinAge]!.results[0] as { value?: unknown } | undefined,
+          )
+        : FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_DEFAULT,
+    ownerGithubCreatedAt:
+      idxOwner >= 0
+        ? parseOwnerGithubCreatedAtRow(
+            batch[idxOwner]!.results[0] as { githubCreatedAt?: unknown } | undefined,
+          )
+        : null,
+    now,
+    mode,
+  });
+  if (!owned && bot.scope === "shared" && !eligibility.allowed) {
+    return c.json({ error: "unknown app" }, 404);
+  }
 
   const rpPerCredit = decodedQuota?.profile.rpPerCredit ?? null;
   if (rpPerCredit === null) {
@@ -4286,6 +4360,8 @@ const appBotRoute = async (c: DashboardContext) => {
     can_manage: canManage,
     owned,
     archived: bot.archived_at !== null,
+    shared_bot_allowed: eligibility.allowed,
+    shared_bot_eligibility: eligibility,
     ...(canManage ? { quota_overrides: overrides } : {}),
     ...(canManage ? { official_workspace: officialWorkspaceId === bot.workspace_id } : {}),
     ...(quota.rpPerCredit === null ? {} : { rp_per_credit: quota.rpPerCredit }),
@@ -4749,6 +4825,352 @@ const appProviderModelsPreviewRoute = async (c: DashboardContext): Promise<Respo
   } catch (err) {
     logSettingsFailure("provider_models_preview", gate.app.id, err);
     return settingsStoreFailure(c, repositoryLandingPath(gate), err);
+  }
+};
+
+/** The two custom protocols Quick Setup accepts for a fresh declaration. */
+const QUICK_SETUP_CUSTOM_APIS: readonly CustomProviderApi[] = ["openai-completions", "anthropic-messages"];
+
+type QuickSetupCustomInput = { api?: string; baseUrl?: string };
+
+type QuickSetupGate =
+  | { ok: true; target: QuickSetupVerifyTarget; apiKey: string }
+  | { ok: false; response: Response };
+
+async function readQuickSetupBody(c: DashboardContext): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = (await c.req.json()) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseQuickSetupCustom(
+  c: DashboardContext,
+  raw: unknown,
+): { ok: true; value: QuickSetupCustomInput } | { ok: false; response: Response } {
+  if (raw === undefined || raw === null) return { ok: true, value: {} };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.customProviderDeclRejected) };
+  }
+  const record = raw as Record<string, unknown>;
+  const read = (field: "api" | "baseUrl"): string | undefined | null => {
+    const value = record[field];
+    if (value === undefined || value === null) return undefined;
+    return typeof value === "string" ? value.trim() : null;
+  };
+  const api = read("api");
+  const baseUrl = read("baseUrl");
+  if (api === null || baseUrl === null) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.customProviderDeclRejected) };
+  }
+  return { ok: true, value: { ...(api === undefined ? {} : { api }), ...(baseUrl === undefined ? {} : { baseUrl }) } };
+}
+
+const NON_CHAT_MODEL_PATTERN = /image|embed|audio|tts|whisper|moderation|realtime|search/i;
+
+/** First chat-capable model, falling back to the first listed model. */
+function pickQuickSetupDefaultModel(models: readonly string[]): string {
+  return models.find((id) => !NON_CHAT_MODEL_PATTERN.test(id)) ?? models[0]!;
+}
+
+/**
+ * The one materializable-provider gate both Quick Setup routes share:
+ * builtin `opencode`; a non-catalogOnly catalog template (with its own
+ * protocol/base URL/models, overridable through `custom`); or a custom
+ * declaration using one of the two supported protocols and a valid HTTPS
+ * base URL. Explicit catalogOnly rows stay refused with a keyed 400.
+ */
+function quickSetupGate(c: DashboardContext, body: Record<string, unknown>): QuickSetupGate {
+  const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
+  if (providerId === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerRequired) };
+  }
+  const custom = parseQuickSetupCustom(c, body.custom);
+  if (!custom.ok) return custom;
+  const { api: customApi, baseUrl: customBaseUrl } = custom.value;
+  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  if (apiKey === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiKeyRequired) };
+  }
+  if (apiKey.length > MAX_PROVIDER_KEY_LENGTH) {
+    return {
+      ok: false,
+      response: keyed400(c, SETTINGS_400_KEYS.apiKeyTooLong, {
+        count: apiKey.length,
+        limit: MAX_PROVIDER_KEY_LENGTH,
+      }),
+    };
+  }
+  if (isCommandConfigKey(apiKey)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiKeyCommandPrefix) };
+  }
+  if (PROVIDER_IDS.includes(providerId)) {
+    return { ok: true, target: { kind: "builtin", providerId }, apiKey };
+  }
+  const template = PROVIDER_META[providerId];
+  if (template !== undefined && template.tier === "template") {
+    if (template.catalogOnly === true) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.catalogOnlyUnsupported, {
+          provider: providerId,
+        }),
+      };
+    }
+    const protocolOptions =
+      template.protocols ??
+      [{ api: template.api, baseUrl: template.baseUrl, models: template.models }];
+    const protocol =
+      customApi === undefined || customApi === ""
+        ? protocolOptions[0]
+        : protocolOptions.find((option) => option.api === customApi);
+    if (protocol === undefined) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.templateApiUnsupported, { api: customApi ?? "" }),
+      };
+    }
+    if (protocol.api === null || !CUSTOM_PROVIDER_API_IDS.includes(protocol.api as CustomProviderApi)) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.templateApiUnsupported, {
+          api: String(protocol.api ?? ""),
+        }),
+      };
+    }
+    const baseUrlTemplate =
+      customBaseUrl !== undefined && customBaseUrl !== "" ? customBaseUrl : protocol.baseUrl;
+    if (
+      baseUrlTemplate === null ||
+      baseUrlTemplate === undefined ||
+      baseUrlTemplate === "" ||
+      baseUrlTemplate.includes("{") ||
+      baseUrlTemplate.includes("<")
+    ) {
+      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.templateIncomplete) };
+    }
+    if (!isValidCustomProviderBaseUrl(baseUrlTemplate)) {
+      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.materializedBaseUrlInvalid) };
+    }
+    if (baseUrlTemplate.length > MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.baseUrlTooLong, {
+          count: baseUrlTemplate.length,
+          limit: MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+        }),
+      };
+    }
+    const modelIds = [...protocol.models].slice(0, MAX_CUSTOM_PROVIDER_MODEL_IDS);
+    if (modelIds.length === 0) {
+      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.templateNoModels) };
+    }
+    if (modelIds.some((id) => id.length > MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH)) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.modelIdTooLong, {
+          limit: MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+        }),
+      };
+    }
+    return {
+      ok: true,
+      target: {
+        kind: "template",
+        providerId,
+        baseUrl: baseUrlTemplate,
+        api: protocol.api as CustomProviderApi,
+        modelIds,
+      },
+      apiKey,
+    };
+  }
+  if (customApi === undefined && customBaseUrl === undefined) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerUnknown, { provider: providerId }) };
+  }
+  if (!CUSTOM_PROVIDER_ID_PATTERN.test(providerId)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerIdInvalid) };
+  }
+  if (Object.values(PROVIDER_RUNTIME_IDS).includes(providerId)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId }) };
+  }
+  const api = customApi ?? "";
+  if (api === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiProtocolRequired) };
+  }
+  if (!QUICK_SETUP_CUSTOM_APIS.includes(api as CustomProviderApi)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiProtocolUnknown, { api }) };
+  }
+  const baseUrl = customBaseUrl ?? "";
+  if (baseUrl === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.baseUrlRequired) };
+  }
+  if (!isValidCustomProviderBaseUrl(baseUrl)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.baseUrlInvalid) };
+  }
+  if (baseUrl.length > MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH) {
+    return {
+      ok: false,
+      response: keyed400(c, SETTINGS_400_KEYS.baseUrlTooLong, {
+        count: baseUrl.length,
+        limit: MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+      }),
+    };
+  }
+  return {
+    ok: true,
+    target: { kind: "custom", providerId, baseUrl, api: api as CustomProviderApi },
+    apiKey,
+  };
+}
+
+function quickSetupLog(stage: string, botId: string, err: unknown): void {
+  console.warn(
+    JSON.stringify({
+      event: "dashboard_quick_setup",
+      stage,
+      bot_id: botId,
+      error_type: errorTypeName(err),
+    }),
+  );
+}
+
+const quickSetupVerifyRoute = async (c: DashboardContext): Promise<Response> => {
+  const gate = await requireMember(c);
+  if (!gate.ok) return gate.response;
+  if (!canManageRole(gate.scope.role)) return c.json({ error: "forbidden" }, 403);
+  const body = await readQuickSetupBody(c);
+  if (body === null) return c.json({ error: "body must be a JSON object" }, 400);
+  const resolved = quickSetupGate(c, body);
+  if (!resolved.ok) return resolved.response;
+  const verified = await verifyQuickSetupProviderKey({ fetch: verifyFetch }, resolved.target, resolved.apiKey);
+  c.header("Cache-Control", "private, no-store");
+  if (!verified.ok) return c.json({ ok: false, reason: verified.reason });
+  if (verified.models.length === 0) {
+    return c.json({ ok: false, reason: "unexpected_response" as const });
+  }
+  return c.json({ ok: true, models: verified.models, defaultModel: pickQuickSetupDefaultModel(verified.models) });
+};
+
+const quickSetupCreateRoute = async (c: DashboardContext): Promise<Response> => {
+  const gate = await requireMember(c);
+  if (!gate.ok) return gate.response;
+  if (!canManageRole(gate.scope.role)) return c.json({ error: "forbidden" }, 403);
+  if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
+    return c.text("quick setup needs a configured DASHBOARD_ENCRYPTION_KEY", 500);
+  }
+  const body = await readQuickSetupBody(c);
+  if (body === null) return c.json({ error: "body must be a JSON object" }, 400);
+  const resolved = quickSetupGate(c, body);
+  if (!resolved.ok) return resolved.response;
+  const { target, apiKey } = resolved;
+  if (body.name !== undefined && body.name !== null && typeof body.name !== "string") {
+    return c.json({ error: "name must be a string" }, 400);
+  }
+  if (body.modelId !== undefined && body.modelId !== null && typeof body.modelId !== "string") {
+    return c.json({ error: "modelId must be a string" }, 400);
+  }
+  const requestedName = typeof body.name === "string" ? body.name.trim() : "";
+  const name =
+    requestedName !== "" ? requestedName : (PROVIDER_META[target.providerId]?.label ?? target.providerId);
+  const requestedModelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
+  const verified = await verifyQuickSetupProviderKey({ fetch: verifyFetch }, target, apiKey);
+  if (!verified.ok) return c.json({ ok: false, reason: verified.reason }, 400);
+  if (verified.models.length === 0) {
+    return c.json({ ok: false, reason: "unexpected_response" as const }, 400);
+  }
+  if (target.kind === "custom") {
+    if (verified.models.length > MAX_CUSTOM_PROVIDER_MODEL_IDS) {
+      return keyed400(c, SETTINGS_400_KEYS.modelIdsTooMany, {
+        count: verified.models.length,
+        limit: MAX_CUSTOM_PROVIDER_MODEL_IDS,
+      });
+    }
+    if (verified.models.some((id) => id.length > MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH)) {
+      return keyed400(c, SETTINGS_400_KEYS.modelIdTooLong, {
+        limit: MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+      });
+    }
+  }
+  const modelId = requestedModelId === "" ? pickQuickSetupDefaultModel(verified.models) : requestedModelId;
+  const defaultChain = `${target.providerId}/${modelId}`;
+  if (!verified.models.includes(modelId)) {
+    return keyed400(c, "settings.membership.not_in_verified_models", { selector: defaultChain });
+  }
+  const id = crypto.randomUUID();
+  if (
+    !(await createReviewBotsStore(gate.db).createBot({
+      id,
+      workspaceId: gate.scope.workspaceId,
+      name,
+      description: null,
+    }))
+  ) {
+    return c.json({ error: "the workspace is no longer live" }, 409);
+  }
+  try {
+    const store = createAppConfigStore(gate.db, c.env.DASHBOARD_ENCRYPTION_KEY);
+    const authority: BotWriteAuthority = {
+      botId: id,
+      workspaceId: gate.scope.workspaceId,
+      role: gate.scope.role,
+    };
+    if (target.kind === "builtin") {
+      await store.saveVerifiedKey(authority, id, target.providerId, apiKey, verified.models);
+    } else {
+      await store.upsertCustomProvider(
+        authority,
+        id,
+        {
+          provider_id: target.providerId,
+          base_url: target.baseUrl,
+          api: target.api,
+          model_ids: verified.models,
+        },
+        apiKey,
+      );
+    }
+    await store.setModelChain(authority, id, defaultChain);
+    const readiness = (await readBotSetupReadiness(gate.db, gate.scope.workspaceId, [id])).get(id) ?? {
+      ready: false,
+      reason: "unavailable" as const,
+    };
+    if (!readiness.ready) {
+      await deleteQuickSetupBot(gate.db, id);
+      return c.json({ error: "the quick-setup Bot did not become ready", readiness }, 500);
+    }
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ id, name, readiness, defaultChain }, 201);
+  } catch (err) {
+    try {
+      await deleteQuickSetupBot(gate.db, id);
+    } catch (cleanupErr) {
+      quickSetupLog("cleanup", id, cleanupErr);
+    }
+    if (err instanceof InvalidCustomProviderError) {
+      return keyed400(c, SETTINGS_400_KEYS.customProviderDeclRejected);
+    }
+    if (err instanceof LegacyProviderIdInUseError) {
+      return keyed400(c, SETTINGS_400_KEYS.providerIdLegacyInUse, {
+        provider: target.providerId,
+        legacy: err.legacyProviderId,
+      });
+    }
+    if (err instanceof ProviderEndpointLockedError) {
+      return keyed400(c, SETTINGS_400_KEYS.providerEndpointLocked, { provider: target.providerId });
+    }
+    if (err instanceof ProviderKeyLimitError) {
+      return keyed400(c, SETTINGS_400_KEYS.providerKeyLimit, {
+        provider: target.providerId,
+        limit: MAX_KEYS_PER_PROVIDER,
+      });
+    }
+    quickSetupLog("create", id, err);
+    return c.json({ error: "quick setup failed — nothing was stored" }, 500);
   }
 };
 
@@ -6012,6 +6434,169 @@ function isPositiveSafeInteger(value: unknown): value is number {
 }
 
 /**
+ * Single-OAuth setup admit ticket: the `attach` callback signs the admin-only,
+ * unoccupied repository snapshot into this cookie; onboarding reads it once and
+ * completes against the same signed proof without a second OAuth round trip.
+ */
+export const SETUP_ADMIT_COOKIE = "__Host-mstar-setup-admit";
+export const SETUP_ADMIT_MAX_AGE_SEC = 300;
+/** Larger serializations degrade to a compact fallback marker, never a truncated list. */
+export const SETUP_ADMIT_MAX_COOKIE_BYTES = 4096;
+const SETUP_ADMIT_KIND = "setup-admit";
+
+export type SetupAdmitRepository = {
+  repo_id: number;
+  owner: string;
+  name: string;
+  alreadyAdded: boolean;
+};
+
+export type SetupAdmitTicket = {
+  login: string;
+  workspaceId: string;
+  appId: string;
+  githubAppId: number;
+  installationId: number;
+  exp: number;
+  adminRepoIds: number[];
+  repositories: SetupAdmitRepository[];
+  excludedNonAdminCount: number;
+  excludedOtherWorkspaceCount: number;
+  fallbackRequired: boolean;
+};
+
+type SetupAdmitPayload = SetupAdmitTicket & { kind: typeof SETUP_ADMIT_KIND };
+
+export type SetupAdmitTicketRead =
+  | { status: "valid"; ticket: SetupAdmitTicket }
+  | { status: "expired"; ticket: SetupAdmitTicket }
+  | { status: "invalid" };
+
+function parseSetupAdmitRepository(value: unknown): SetupAdmitRepository | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (
+    !isPositiveSafeInteger(row.repo_id) ||
+    typeof row.owner !== "string" ||
+    row.owner === "" ||
+    typeof row.name !== "string" ||
+    row.name === "" ||
+    typeof row.alreadyAdded !== "boolean"
+  ) {
+    return null;
+  }
+  return { repo_id: row.repo_id, owner: row.owner, name: row.name, alreadyAdded: row.alreadyAdded };
+}
+
+export async function encodeSetupAdmitCookie(
+  input: Omit<SetupAdmitTicket, "fallbackRequired">,
+  secret: string,
+  fallbackRequired: boolean = false,
+): Promise<string> {
+  const payload: SetupAdmitPayload = { kind: SETUP_ADMIT_KIND, ...input, fallbackRequired };
+  const serialized = serializeCookie(
+    SETUP_ADMIT_COOKIE,
+    await signValue(JSON.stringify(payload), secret),
+    SETUP_ADMIT_MAX_AGE_SEC,
+  );
+  if (!fallbackRequired && new TextEncoder().encode(serialized).byteLength <= SETUP_ADMIT_MAX_COOKIE_BYTES) {
+    return serialized;
+  }
+  const compact: SetupAdmitPayload = {
+    kind: SETUP_ADMIT_KIND,
+    login: payload.login,
+    workspaceId: payload.workspaceId,
+    appId: payload.appId,
+    githubAppId: payload.githubAppId,
+    installationId: payload.installationId,
+    exp: payload.exp,
+    adminRepoIds: [],
+    repositories: [],
+    excludedNonAdminCount: payload.excludedNonAdminCount,
+    excludedOtherWorkspaceCount: payload.excludedOtherWorkspaceCount,
+    fallbackRequired: true,
+  };
+  return serializeCookie(
+    SETUP_ADMIT_COOKIE,
+    await signValue(JSON.stringify(compact), secret),
+    SETUP_ADMIT_MAX_AGE_SEC,
+  );
+}
+
+export async function readSetupAdmitTicket(
+  cookieValue: string | undefined,
+  secret: string,
+  nowMs: number = Date.now(),
+): Promise<SetupAdmitTicketRead> {
+  if (cookieValue === undefined || cookieValue === "") return { status: "invalid" };
+  const raw = await verifyValue(cookieValue, secret);
+  if (raw === null) return { status: "invalid" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: "invalid" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { status: "invalid" };
+  }
+  const row = parsed as Record<string, unknown>;
+  if (
+    row.kind !== SETUP_ADMIT_KIND ||
+    typeof row.login !== "string" ||
+    row.login === "" ||
+    typeof row.workspaceId !== "string" ||
+    row.workspaceId === "" ||
+    typeof row.appId !== "string" ||
+    row.appId === "" ||
+    !isPositiveSafeInteger(row.githubAppId) ||
+    !isPositiveSafeInteger(row.installationId) ||
+    typeof row.exp !== "number" ||
+    !Number.isFinite(row.exp) ||
+    typeof row.excludedNonAdminCount !== "number" ||
+    !Number.isSafeInteger(row.excludedNonAdminCount) ||
+    row.excludedNonAdminCount < 0 ||
+    typeof row.excludedOtherWorkspaceCount !== "number" ||
+    !Number.isSafeInteger(row.excludedOtherWorkspaceCount) ||
+    row.excludedOtherWorkspaceCount < 0 ||
+    (row.fallbackRequired !== undefined && typeof row.fallbackRequired !== "boolean") ||
+    !Array.isArray(row.adminRepoIds) ||
+    !Array.isArray(row.repositories)
+  ) {
+    return { status: "invalid" };
+  }
+  const adminRepoIds: number[] = [];
+  for (const value of row.adminRepoIds) {
+    if (!isPositiveSafeInteger(value) || adminRepoIds.includes(value)) return { status: "invalid" };
+    adminRepoIds.push(value);
+  }
+  const repositories: SetupAdmitRepository[] = [];
+  const seen = new Set<number>();
+  for (const value of row.repositories) {
+    const repository = parseSetupAdmitRepository(value);
+    if (repository === null || seen.has(repository.repo_id)) return { status: "invalid" };
+    seen.add(repository.repo_id);
+    repositories.push(repository);
+  }
+  const ticket: SetupAdmitTicket = {
+    login: row.login,
+    workspaceId: row.workspaceId,
+    appId: row.appId,
+    githubAppId: row.githubAppId,
+    installationId: row.installationId,
+    exp: row.exp,
+    adminRepoIds,
+    repositories,
+    excludedNonAdminCount: row.excludedNonAdminCount,
+    excludedOtherWorkspaceCount: row.excludedOtherWorkspaceCount,
+    fallbackRequired: row.fallbackRequired === true,
+  };
+  return row.exp <= Math.floor(nowMs / 1000)
+    ? { status: "expired", ticket }
+    : { status: "valid", ticket };
+}
+
+/**
  * What an App-user authorization was started FOR. There is no free-form
  * landing URL: the callback derives its destination from these signed fields,
  * so a tampered state can never redirect the browser elsewhere.
@@ -6176,14 +6761,26 @@ type InstallationNotice = "appUnavailable" | "managerRequired" | "invalidSelecti
   "connectionRequired" | "botNotReady" | "chainTooLarge" | "sharedBotNotInPlan" | "readFailed" | "saveFailed";
 
 function installationError(c: DashboardContext, notice: InstallationNotice, status: 400 | 403 | 404 | 409 | 503,
-  error?: string): Response {
+  error?: string, extra?: Record<string, unknown>): Response {
   const key = `apps.installation.${notice}` as const;
-  return c.json({ ...(error === undefined ? {} : { error }), key, message: t("en", key) }, status);
+  return c.json({ ...(error === undefined ? {} : { error }), key, message: t("en", key), ...extra }, status);
 }
 
 type AppChainSaveResponse =
-  | { saved: true; refresh_needed: false; chain: AppChainEntry[]; installation: AppInstallationProjection }
-  | { saved: true; refresh_needed: true; key: "apps.installation.savedRefreshNeeded"; message: string };
+  | {
+      saved: true;
+      refresh_needed: false;
+      chain: AppChainEntry[];
+      installation: AppInstallationProjection;
+      shared_bot_allowed: boolean;
+      shared_bot_eligibility: FreeSharedBotEligibility;
+    }
+  | {
+      saved: true;
+      refresh_needed: true;
+      key: "apps.installation.savedRefreshNeeded";
+      message: string;
+    };
 
 const appChainRoute = async (c: DashboardContext): Promise<Response> => {
   c.header("Cache-Control", "private, no-store");
@@ -6202,11 +6799,21 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
     const apps = createReviewBotsStore(member.db);
     const app = await resolveScopedApp(apps, c.req.param("appId") ?? "", member.scope);
     if (!app) return installationError(c, "appUnavailable", 404);
-    const sharedBotAllowed = (await resolveWorkspacePlan(
-      member.db, member.scope.workspaceId, deploymentModeOf(c.env.DEPLOYMENT_MODE), { includeAppCaps: false },
-    )).sharedBotAllowed;
+    const now = new Date();
+    const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+    const plan = await resolveWorkspacePlan(member.db, member.scope.workspaceId, mode, {
+      includeAppCaps: false,
+      now,
+    });
+    const eligibility = await resolveSharedBotEligibilityForPlan(
+      member.db,
+      member.scope.workspaceId,
+      plan,
+      mode,
+      now,
+    );
     const outcome = await apps.replaceInstallChain({
-      appId: app.id, workspaceId: member.scope.workspaceId, botIds, sharedBotAllowed,
+      appId: app.id, workspaceId: member.scope.workspaceId, botIds, sharedBotEligibility: eligibility,
       ...(confirm ? { confirmInstallation: true, actorUserId: member.user.id } : { confirmInstallation: false }),
     });
     switch (outcome) {
@@ -6218,7 +6825,10 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
       case "bot_unavailable": return installationError(c, "botNotReady", confirm ? 409 : 400);
       case "chain_too_large": return installationError(c, "chainTooLarge", 400,
         "the chain's combined multiplier is priced above what this workspace can be served");
-      case "shared_bot_not_in_plan": return installationError(c, "sharedBotNotInPlan", 400, "shared_bot_not_in_plan");
+      case "shared_bot_not_in_plan": return installationError(c, "sharedBotNotInPlan", 400, "shared_bot_not_in_plan", {
+        shared_bot_allowed: eligibility.allowed,
+        shared_bot_eligibility: eligibility,
+      });
       case "ok": break;
       default: {
         const exhaustive: never = outcome;
@@ -6231,7 +6841,14 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
       const facts = (await apps.readInstallationSetupFacts(member.scope.workspaceId)).get(app.id);
       if (!facts) throw new Error("installation no longer readable");
       const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId, facts.botIds);
-      response = { saved: true, refresh_needed: false, chain, installation: installationProjection(facts, readiness) };
+      response = {
+        saved: true,
+        refresh_needed: false,
+        chain,
+        installation: installationProjection(facts, readiness),
+        shared_bot_allowed: eligibility.allowed,
+        shared_bot_eligibility: eligibility,
+      };
     } catch {
       response = { saved: true, refresh_needed: true, key: "apps.installation.savedRefreshNeeded",
         message: t("en", "apps.installation.savedRefreshNeeded") };
@@ -6240,6 +6857,226 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
   } catch {
     return installationError(c, "saveFailed", 503);
   }
+};
+
+const setupAdmitStateRoute = async (c: DashboardContext): Promise<Response> => {
+  c.header("Cache-Control", "private, no-store");
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const githubAppId = parseGithubAppId(c.req.query("app") ?? "");
+  const installationRaw = c.req.query("installation") ?? "";
+  const installationId = /^[0-9]+$/.test(installationRaw) ? Number(installationRaw) : NaN;
+  if (githubAppId === null || !isPositiveSafeInteger(installationId)) {
+    return c.json({ error: "invalid_request" }, 400);
+  }
+  const read = await readSetupAdmitTicket(getCookie(c, SETUP_ADMIT_COOKIE), secrets.sessionSecret);
+  if (read.status === "invalid") return c.json({ error: "invalid_setup_ticket" }, 401);
+  const ticket = read.ticket;
+  if (
+    ticket.login.toLowerCase() !== member.session.login.toLowerCase() ||
+    ticket.workspaceId !== member.scope.workspaceId
+  ) {
+    return c.json({ error: "invalid_setup_ticket" }, 403);
+  }
+  if (ticket.githubAppId !== githubAppId || ticket.installationId !== installationId) {
+    return c.json({ error: "invalid_setup_ticket" }, 400);
+  }
+  const apps = createReviewBotsStore(member.db);
+  const app = await apps.getClaimableAppById(
+    ticket.appId,
+    ticket.githubAppId,
+    member.scope.workspaceId,
+  );
+  if (app === null) return c.json({ error: "invalid_setup_ticket" }, 403);
+  const status =
+    read.status === "expired" ? "expired" : ticket.fallbackRequired ? "fallback_required" : "ready";
+  return c.json({
+    status,
+    repositories: ticket.repositories,
+    excludedNonAdminCount: ticket.excludedNonAdminCount,
+    excludedOtherWorkspaceCount: ticket.excludedOtherWorkspaceCount,
+    precheckDefault: ticket.repositories.length <= 5,
+  });
+};
+
+const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
+  c.header("Cache-Control", "private, no-store");
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const body = (await c.req.json().catch(() => null)) as {
+    githubAppId?: unknown;
+    installationId?: unknown;
+    botIds?: unknown;
+    repoIds?: unknown;
+  } | null;
+  const githubAppId = body?.githubAppId;
+  const installationId = body?.installationId;
+  const rawBotIds = body?.botIds;
+  const rawRepoIds = body?.repoIds;
+  if (
+    !isPositiveSafeInteger(githubAppId) ||
+    !isPositiveSafeInteger(installationId) ||
+    !Array.isArray(rawBotIds) ||
+    rawBotIds.length === 0 ||
+    !rawBotIds.every((id): id is string => typeof id === "string" && id.trim() !== "") ||
+    new Set(rawBotIds).size !== rawBotIds.length ||
+    !Array.isArray(rawRepoIds) ||
+    rawRepoIds.length === 0 ||
+    !rawRepoIds.every((id): id is number => isPositiveSafeInteger(id)) ||
+    new Set(rawRepoIds).size !== rawRepoIds.length
+  ) {
+    return c.json({ error: "invalid_request" }, 400);
+  }
+  const botIds = rawBotIds as string[];
+  const repoIds = rawRepoIds as number[];
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const read = await readSetupAdmitTicket(getCookie(c, SETUP_ADMIT_COOKIE), secrets.sessionSecret);
+  if (read.status === "invalid") return c.json({ error: "invalid_setup_ticket" }, 401);
+  const ticket = read.ticket;
+  if (
+    ticket.login.toLowerCase() !== member.session.login.toLowerCase() ||
+    ticket.workspaceId !== member.scope.workspaceId
+  ) {
+    return c.json({ error: "invalid_setup_ticket" }, 403);
+  }
+  if (ticket.githubAppId !== githubAppId || ticket.installationId !== installationId) {
+    return c.json({ error: "invalid_setup_ticket" }, 400);
+  }
+  if (read.status === "expired") return c.json({ error: "setup_ticket_expired" }, 400);
+  if (ticket.fallbackRequired) return c.json({ error: "setup_fallback_required" }, 409);
+  const adminRepoIds = new Set(ticket.adminRepoIds);
+  const repoMeta = new Map(ticket.repositories.map((repository) => [repository.repo_id, repository]));
+  for (const repoId of repoIds) {
+    if (!adminRepoIds.has(repoId) || !repoMeta.has(repoId)) {
+      return c.json({ error: "repo_not_admitted" }, 403);
+    }
+  }
+  const apps = createReviewBotsStore(member.db);
+  const app = await apps.getClaimableAppById(ticket.appId, githubAppId, member.scope.workspaceId);
+  if (app === null) return c.json({ error: "unknown app" }, 404);
+  const now = new Date();
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const plan = await resolveWorkspacePlan(member.db, member.scope.workspaceId, mode, {
+    includeAppCaps: false,
+    now,
+  });
+  const eligibility = await resolveSharedBotEligibilityForPlan(
+    member.db,
+    member.scope.workspaceId,
+    plan,
+    mode,
+    now,
+  );
+  const created: Array<{
+    target_id: string;
+    repo_id: number;
+    repo_owner: string;
+    repo_name: string;
+  }> = [];
+  const duplicates: Array<{ repo_id: number; owner: string; name: string }> = [];
+  const refused: Array<{ repo_id: number; owner: string; name: string; reason: string }> = [];
+  for (const repoId of repoIds) {
+    const repository = repoMeta.get(repoId);
+    if (repository === undefined) return c.json({ error: "repo_not_admitted" }, 403);
+    let outcome: GuardedCreateOutcome;
+    try {
+      outcome = await apps.createAdmittedTarget({
+        appId: app.id,
+        installationId,
+        workspaceId: member.scope.workspaceId,
+        actorUserId: member.user.id,
+        actorLogin: member.session.login,
+        repo: { repoId, owner: repository.owner, name: repository.name },
+        mode,
+        recheckAppClaimability: true,
+        repositoryProven: true,
+      });
+    } catch (err) {
+      logSettingsFailure("setup_complete_target", app.id, err);
+      return c.json({ error: "complete_failed" }, 500);
+    }
+    if (outcome.outcome === "created") {
+      created.push({
+        target_id: outcome.target.id,
+        repo_id: repoId,
+        repo_owner: repository.owner,
+        repo_name: repository.name,
+      });
+    } else if (outcome.outcome === "duplicate") {
+      duplicates.push({ repo_id: repoId, owner: repository.owner, name: repository.name });
+    } else if (outcome.outcome === "not_manager") {
+      return c.json({ error: "forbidden" }, 403);
+    } else if (outcome.outcome === "app_unavailable") {
+      return c.json({ error: "app_unavailable" }, 404);
+    } else {
+      refused.push({
+        repo_id: repoId,
+        owner: repository.owner,
+        name: repository.name,
+        reason: outcome.outcome,
+      });
+    }
+  }
+  let chainOutcome: ReplaceInstallChainOutcome;
+  try {
+    chainOutcome = await apps.replaceInstallChain({
+      appId: app.id,
+      workspaceId: member.scope.workspaceId,
+      botIds,
+      sharedBotEligibility: eligibility,
+      confirmInstallation: true,
+      actorUserId: member.user.id,
+    });
+  } catch (err) {
+    logSettingsFailure("setup_complete_chain", app.id, err);
+    return c.json({ error: "complete_failed" }, 500);
+  }
+  if (chainOutcome !== "ok") {
+    switch (chainOutcome) {
+      case "not_manager":
+        return c.json({ error: "forbidden" }, 403);
+      case "not_installer":
+        return c.json({ error: "unknown_app" }, 404);
+      case "not_connected":
+        return c.json({ error: "not_connected" }, 409);
+      case "invalid_selection":
+        return c.json({ error: "invalid_selection" }, 400);
+      case "bot_not_ready":
+      case "bot_unavailable":
+        return c.json({ error: "bot_not_ready" }, 409);
+      case "chain_too_large":
+        return c.json({ error: "chain_too_large" }, 400);
+      case "shared_bot_not_in_plan":
+        return c.json(
+          {
+            error: "shared_bot_not_in_plan",
+            shared_bot_allowed: eligibility.allowed,
+            shared_bot_eligibility: eligibility,
+          },
+          400,
+        );
+      default:
+        return c.json({ error: "complete_failed" }, 500);
+    }
+  }
+  let installation: AppInstallationProjection | null = null;
+  try {
+    const facts = (await apps.readInstallationSetupFacts(member.scope.workspaceId)).get(app.id);
+    if (facts !== undefined) {
+      const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId, facts.botIds);
+      installation = installationProjection(facts, readiness);
+    }
+  } catch (err) {
+    logSettingsFailure("setup_complete_readback", app.id, err);
+    return c.json({ error: "complete_failed" }, 500);
+  }
+  c.header("Set-Cookie", expireCookie(SETUP_ADMIT_COOKIE));
+  return c.json({ completed: true, installation, created, duplicates, refused });
 };
 
 /**
@@ -7349,6 +8186,7 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     return fail("common.oauth.bindDenied", 403, "not_workspace_manager");
   }
   const actorUserId = access.user.id;
+  await updateUserGithubCreatedAt(db, user.login, user.githubCreatedAt);
 
   if (state.intent === "attach") {
     // A local removed tombstone is authoritative even when GitHub no longer
@@ -7388,11 +8226,60 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     if (refusal === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unavailable");
     if (refusal === "legacy_bound") return fail("common.oauth.bindConflict", 409, "legacy_bound");
     if (refusal === "removed") return fail("common.oauth.bindUnavailable", 404, "installation_removed");
+    // The token is still in memory here and nowhere else: one repository
+    // listing, then it is dropped as the branch returns. An unlistable
+    // installation degrades to the compact fallback ticket instead of an
+    // error page, so the attachment stays useful for manual setup.
+    const listing = await fetchUserInstallationRepositories(token, state.installationId);
+    const repositories: SetupAdmitRepository[] = [];
+    let excludedNonAdminCount = 0;
+    let excludedOtherWorkspaceCount = 0;
+    if (listing.ok) {
+      const occupancy = await apps.listRepoOccupancy(app.id, state.workspaceId);
+      for (const repository of listing.repositories) {
+        if (!repository.admin) {
+          excludedNonAdminCount += 1;
+          continue;
+        }
+        const key = `${repository.owner}/${repository.name}`.toLowerCase();
+        const alreadyAdded =
+          occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
+        if (
+          !alreadyAdded &&
+          (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
+        ) {
+          excludedOtherWorkspaceCount += 1;
+          continue;
+        }
+        repositories.push({
+          repo_id: repository.repo_id,
+          owner: repository.owner,
+          name: repository.name,
+          alreadyAdded,
+        });
+      }
+    }
+    const admitCookie = await encodeSetupAdmitCookie(
+      {
+        login: state.login,
+        workspaceId: state.workspaceId,
+        appId: app.id,
+        githubAppId: state.githubAppId,
+        installationId: state.installationId,
+        exp: Math.floor(Date.now() / 1000) + SETUP_ADMIT_MAX_AGE_SEC,
+        adminRepoIds: repositories.map((repository) => repository.repo_id),
+        repositories,
+        excludedNonAdminCount,
+        excludedOtherWorkspaceCount,
+      },
+      secrets.sessionSecret,
+      !listing.ok,
+    );
     invalidateInstallationReposCache(c, app.id);
     appendD1BookmarkCookie(c, db);
-    // Attach/connect land on the workspace's Apps page, on this App.
+    c.header("Set-Cookie", admitCookie, { append: true });
     return c.redirect(
-      `/dashboard/${encodeURIComponent(state.workspaceId)}/apps?install=${state.githubAppId}`,
+      `/dashboard/${encodeURIComponent(state.workspaceId)}/onboarding?app=${state.githubAppId}&installation=${state.installationId}`,
       302,
     );
   }
@@ -9020,6 +9907,15 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   },
   { method: "get", path: "/api/review-bots", handler: usableBotsRoute, access: "write" },
   { method: "post", path: "/api/review-bots", handler: botCreateRoute, access: "write" },
+  {
+    method: "post",
+    path: "/api/review-bots/quick-setup/verify",
+    handler: quickSetupVerifyRoute,
+    access: "write",
+  },
+  { method: "post", path: "/api/review-bots/quick-setup", handler: quickSetupCreateRoute, access: "write" },
+  { method: "get", path: "/api/setup/admit-state", handler: setupAdmitStateRoute, access: "write" },
+  { method: "post", path: "/api/setup/complete", handler: setupCompleteRoute, access: "write" },
   { method: "get", path: "/api/apps/:appId", handler: appDetailSettingsRoute, access: "write" },
   { method: "get", path: "/api/review-bots/:botId/settings", handler: appSettingsRoute, access: "write" },
   { method: "get", path: "/api/review-bots/:botId/bot", handler: appBotRoute, access: "write" },

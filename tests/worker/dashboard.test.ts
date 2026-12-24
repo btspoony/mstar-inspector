@@ -413,7 +413,7 @@ describe("fetchGitHubUser (oauth.ts, stubbed fetch)", () => {
       return new Response(JSON.stringify({ login: "octocat", name: null }), { status: 200 });
     }) as typeof fetch;
     const user = await fetchGitHubUser(gh("o", "token"));
-    expect(user).toEqual({ login: "octocat", name: null });
+    expect(user).toEqual({ login: "octocat", name: null, githubCreatedAt: null });
     expect(seenUrl).toBe("https://api.github.com/user");
     expect(seenAuth).toBe("Bearer " + gh("o", "token"));
     expect(seenSignal).toBeInstanceOf(AbortSignal);
@@ -3238,7 +3238,15 @@ describe("migrations/0003_dashboard_users.sql", () => {
     const byName: Record<string, { notnull: number; pk: number }> = Object.fromEntries(
       cols.map((c) => [c.name, { notnull: c.notnull, pk: c.pk }]),
     );
-    expect(Object.keys(byName).sort()).toEqual(["created_at", "github_login", "id", "invited_by", "role"]);
+    expect(Object.keys(byName).sort()).toEqual([
+      "created_at",
+      "github_created_at",
+      "github_login",
+      "id",
+      "invited_by",
+      "role",
+    ]);
+    expect(byName["github_created_at"]?.notnull).toBe(0);
     expect(byName["id"]?.pk).toBe(1);
     expect(byName["github_login"]?.notnull).toBe(1);
     expect(byName["role"]?.notnull).toBe(1);

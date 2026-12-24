@@ -3,6 +3,7 @@ import { matchRoute } from "../../src/spa/router";
 import {
   DASHBOARD_ROOT_PATHS,
   RESERVED_WORKSPACE_SLUGS,
+  SPA_PAGES,
   WORKSPACE_FAMILY_SEGMENTS,
   isSpaAssetPath,
   matchSpaRoute,
@@ -90,6 +91,23 @@ describe("matchSpaRoute", () => {
     expect(settingsTabRedirect("/dashboard/apps/12345/bot", "")).toBeNull();
     expect(matchSpaRoute("/dashboard/apps/12345")?.page).toBe("app-detail");
     expect(matchSpaRoute("/dashboard/apps/12345/settings")).toBeNull();
+  });
+
+  test("workspace onboarding is an enumerated SPA page route", () => {
+    expect(SPA_PAGES).toContain("onboarding");
+    expect(matchSpaRoute("/dashboard/acme/onboarding")).toEqual({
+      page: "onboarding",
+      pathname: "/dashboard/acme/onboarding",
+      workspaceRef: "acme",
+    });
+    expect(matchRoute("/dashboard/acme/onboarding")).toEqual({
+      page: "onboarding",
+      pathname: "/dashboard/acme/onboarding",
+      workspaceRef: "acme",
+    });
+    expect(workspaceRefOf("/dashboard/acme/onboarding")).toBe("acme");
+    expect(matchSpaRoute("/dashboard/onboarding")).toBeNull();
+    expect(matchSpaRoute("/dashboard/acme/onboarding/extra")).toBeNull();
   });
 
   test("does not match nested extras beyond the detail paths", () => {

@@ -31,7 +31,7 @@ Credits are the only user-visible commercial denomination. RP stays internal: no
 | `plan_id`, `effective_from` | the plan and the instant a period resolves the snapshot at; unique together |
 | `price_cents` | `NULL` means pricing is not configured; `0` is a real free price |
 | `included_members`, `apps_per_workspace` | frozen seat and App capabilities; `apps_per_workspace` is `0` for Free and `NULL` only when genuinely uncapped |
-| `shared_bot_allowed` | the shared-bot capability frozen with the terms, never a live setting |
+| `shared_bot_allowed` | the shared-bot capability frozen with the terms. On `free` this is materialized from the live runtime switch `platform.free_shared_bot_allowed` when a snapshot is appended; a snapshot row itself is never a live read |
 | `included_credit_micros` | the included allowance, or `NULL` for the legacy non-commercial unlimited state |
 | `credits_unlimited` | exactly `1` when `included_credit_micros` is `NULL`, enforced by a table CHECK |
 | `rp_per_credit`, `byok_rate_bps` | the conversion and own-key rate pinned with the terms |
@@ -42,10 +42,11 @@ Rules in `src/store/billing-catalog.ts`:
 - The first snapshot may be derived from mutable `plans` only while the period start is within `INITIAL_SNAPSHOT_CLOCK_SKEW_MS` (five minutes) of the write clock. An older first start fails closed; a backfill must name an explicit `catalogVersionId`.
 - A period with no covering snapshot fails closed. Mutable `plans` is never a historical price source.
 - Once any snapshot references a plan, `plans` UPDATE and DELETE abort through a schema trigger. New commercial terms arrive as a new catalog version, not by editing the catalogue row.
+- For `free`, `materializeFreeSharedBotAllowed` appends one new immutable `billing_catalog_versions` row when the live `platform.free_shared_bot_allowed` switch differs from the covering row: every term is copied from the covering row and only `shared_bot_allowed` changes, at `now` or covering + 1 ms when the write clock equals the covering instant. It reports `no-snapshot`, `unchanged` or `appended` and never updates `plans`; a same-key insert with differing terms is fenced as a conflict.
 - `included_credit_micros` is `roundHalfUp(monthly_rp × 1_000_000 ÷ rp_per_credit)` from the selected quota version. A `NULL` ceiling becomes `credits_unlimited`; a missing ceiling row is a configuration defect and refuses the snapshot.
 - The catalogue is the sale boundary: `quoteBillingCatalog` and `quoteBillingPlan` select plans with non-null `included_members` and require the covering snapshot at the instant to carry a non-null `price_cents`. The plan row's own `monthly_price_cents` is not the sale predicate: a first inactive snapshot freezes `plans.monthly_price_cents` NULL, and a later active snapshot makes the plan sellable again. `free` remains quotable in the catalog (`quoteBillingCatalog`), but `quoteBillingPlan` returns null for `free` so it cannot start a paid provider checkout. The operator-only `unlimited` tier is not a sold plan, and an unpublished, inactive or unpriced plan is reported as not sellable without freezing a snapshot.
 - `applyBillingCatalogSnapshot` accepts one signed inbound catalog snapshot and appends immutable versions where the merged terms changed. Plan-owned terms (`included_members`, `apps_per_workspace` through the App cap rule, `shared_bot_allowed`) and quota terms (`deriveQuotaTerms` at `generatedAt`) remain Inspector-owned; the snapshot supplies the plan's `active` state and effective price (`priceCents` when active, `NULL` when inactive). Unknown or non-sellable plans are reported as `ignored` and omitted from `catalogVersions`. `applied` and `replay` outcomes carry `catalogVersions: Record<string, string>` for every non-ignored plan: a newly appended version maps to `${planId}:${generatedAt}`, an unchanged plan maps to its covering row's `id`, and a replay maps each non-ignored plan to its active covering snapshot id at `generatedAt`, falling back to `${planId}:${generatedAt}` when none covers it. The optional `packs` of the same snapshot follow the same append, unchanged, conflict and ignored rules for Top-Up packs and report `packVersions`/`ignoredPacks` beside the plan fields (Top-Up packs and catalog versions). A snapshot whose plans and packs are all ignored (`applied = 0` and `unchanged = 0`) writes nothing and does not touch `billing_catalog_sync`: an exact retry is still not a replay, and a corrected same-instant snapshot is still accepted rather than reported as conflict. The last accepted `generatedAt` and canonical payload digest live in `billing_catalog_sync` (migration 0170), so an older snapshot is `stale`, an identical replay is a no-op, and a same-instant different snapshot is a `conflict`. Every plan and pack write in the apply batch is guarded by the exact sync state read, and the sync write is a CAS statement running last: if another writer landed in between, all guarded writes are no-ops and the batch retries from a fresh read (bounded attempts) instead of publishing a watermark computed from stale authority. `billing_catalog_sync` BEFORE UPDATE triggers remain as defense-in-depth and abort the batch with `billing_catalog_sync_stale` or `billing_catalog_sync_conflict`, mapped to `stale` and `conflict`.
-- Quota terms also reach the catalogue without an inbound snapshot: a published quota version and every SaaS scheduled tick append immutable rows through the same insert/fence pair (Automatic quota materialization below).
+- Quota terms and the Free shared-bot switch also reach the catalogue without an inbound snapshot: a published quota version and every SaaS scheduled tick append immutable rows through the same insert/fence pair, and `billingCatalogRoute` calls `materializeFreeSharedBotAllowed` before quoting when the runtime switch differs from the covering `free` row (Automatic quota materialization and Tenant API below).
 
 ### Canonical event contract
 
@@ -119,6 +120,18 @@ Quota terms reach the catalogue without an inbound snapshot. `planCatalogMateria
 - **Timestamp policy.** Immediate publish uses `nowIso`. Scheduled crossing uses `profile.effectiveFrom` when it is later than the covering row, otherwise `nowIso`. A candidate instant not strictly later than the covering row is never a backdated overwrite: immediate publish skips the plan and logs `ops_catalog_materialize_same_instant`, scheduled crossing skips it silently, and the next tick retries at a later instant.
 - **Scheduled crossing.** `materializeCatalogForActiveQuota(db, now)` resolves the active profile, plans with `anchor: "profile-boundary"`, executes its own batch and returns `{ profileId, versions }` for the changed rows only. `worker.scheduled` calls it on every SaaS tick after the maintenance admission and before the minute Check lane returns, so a due crossing lands within one cron interval. A fault is caught and logged as the closed warning `ops_catalog_crossing_failed`; sibling lanes continue and the next tick retries. Self-hosted performs no catalog read or write.
 - **Gateway watermark untouched.** `billing_catalog_sync` belongs only to inbound Gateway snapshots. Internal materialization neither reads nor writes it, so an internally materialized row is reused by the next snapshot resolution (`ensureBillingCatalogSnapshot`) and a later Gateway push carrying equal terms counts that plan as `unchanged`.
+
+### Free shared-bot switch materialization
+
+`materializeFreeSharedBotAllowed(db, sharedBotAllowed, now)` in
+`src/store/billing-catalog.ts` reconciles the live
+`platform.free_shared_bot_allowed` switch with the covering `free` snapshot. The
+catalog read calls it before quoting and quotes at the later of `now` and the
+materialized `effective_from`; the response maps `free`'s `sharedBotAllowed`
+from the live switch and every other plan from its quoted catalog version. The
+materializer writes only `billing_catalog_versions` (never `plans` or
+`billing_catalog_sync`); an equal covering term is `unchanged`, an absent
+snapshot is `no-snapshot`, and a different term appends one immutable row.
 
 ### Local cross-repository verification
 
@@ -251,6 +264,29 @@ Records are the Billing tab's job, and the tab is lazy. `WorkspaceSettingsPage` 
 
 The SPA reads `checkoutOpen`, `plans` and `packs` from the catalog through the shared `WorkspaceBillingProvider` (`src/spa/workspace-billing.tsx`, mounted in `Layout`), which deduplicates `GET /api/billing` and `GET /api/billing/catalog` reads via `cachedApiJson` and stamps slices by workspace `scopeKey`. `TopUpCreditsModal` (`src/spa/components/TopUpCreditsModal.tsx`), mounted alongside the provider in `Layout` and opened through context `openModal` from Top-Up entry points (Plan & Usage, the ambient pill, PR quota rescue), renders runtime `packs[]` and calls `POST /api/billing/top-up/checkout` when `checkoutOpen` is true, packs are non-empty and the caller can manage billing. A `past_due` subscription blocks Top-Up checkout only past `graceUntil` (null or expired grace), not during the still-entitled grace window; a failed `/api/billing` read renders a localized failure notice whose Retry calls the shared `refreshBilling()`. Immediately before the checkout POST the modal calls `await refreshBilling()` and, after a successful handoff response, writes the returned fresh `credits.balanceMicros` as the per-workspace return-polling baseline, skipping the baseline write when refresh returns `null`.
 
+The tenant billing read `GET /api/billing` also returns `review_estimates`: the
+pure Credits projection over the live monthly quota profile weights, the
+covering catalog version's `rp_per_credit` and `byok_rate_bps`, the designated
+shared bot's multiplier and the workspace's spendable Credits (`balanceMicros -
+reservedMicros`), computed by `buildReviewEstimates` with the shared
+`creditPriceMicros` BigInt arithmetic. When no covering `billing_catalog_versions`
+row exists, `readReviewEstimateBasis` derives the read-only planned snapshot
+terms through `planBillingCatalogSnapshot` without writing; when quota or
+catalog derivation cannot price the plan the basis fails soft to `null` and logs
+a `dashboard_settings` failure at stage `api_review_estimates`. The same
+`review_estimates` payload is mounted on `GET /api/settings/review-usage`,
+`GET /api/apps/:appId/installation-setup` and `GET /api/review-bots` (the bot
+list additionally carries each row's `standardCostMicros`). `Unlimited` and
+`self-hosted` report `null`; the projection contains only `byokRateBps`, `shared`
+and `byok` with `costMicros` / `reviews` and no `rp`, `rp_per_credit` or `base_*`
+key.
+
+On `GET /api/billing/catalog`, `free`'s `sharedBotAllowed` is the live
+`platform.free_shared_bot_allowed` switch. `billingCatalogRoute` first calls
+`materializeFreeSharedBotAllowed`, so a catalog read may append one immutable
+Free catalog version when the switch changed; it never updates `plans` or a
+historical `billing_catalog_versions` row.
+
 ### Operator API
 
 - **Quota versions.** `GET /_internal_admin/api/quota-versions`, `POST .../preview` and `POST /_internal_admin/api/quota-versions` carry `byokRateBps`. A write requires a whole number of basis points in `0..1500`; `-1`, `1501`, fractions, `NaN` and a missing value are 400 and append no profile or audit row. The preview includes the rate, and publication re-reads it: a rate changed since the preview is 409 and requires a new preview. Existing profile rows keep `500` through the migration default; no historical rate is rewritten. Publication also accepts an `effectiveFrom` equal to the current month's first UTC day and refuses only earlier dates; staged terms the catalogue cannot express are 400 with the calculator's message and write nothing; and the `201 { version, startsOn }` answer gains `materializedPlans`, the `{ planId, catalogVersionId, effectiveFrom }` rows an immediate publish appended (Automatic quota materialization).
@@ -348,6 +384,8 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `GET /api/billing` is zero-write: it creates no catalog version, lot, ledger entry, hold or projection row, and its displayed `balanceMicros - reservedMicros` equals the Credits preflight authorizes, including the pending current-month Free grant while its lot is unminted.
 - `/api/billing/ledger` and `/api/billing/lots` are additive, bounded and zero-write: each returns at most `limit` rows, a `nextCursor` only when a further row exists and no total, and neither changes `GET /api/billing`'s shape. A lots row's `status` and the `status` filter are decided at one instant, expiry first.
 - The commercial catalog is immutable once sold; no spec, route or writer reprices a historical period.
+- The Free shared-bot switch reaches the catalog only as an appended immutable version (`materializeFreeSharedBotAllowed`); `plans` and historical `billing_catalog_versions` rows are never updated, and `GET /api/billing` stays zero-write.
+- `review_estimates` is a pure Credits-domain projection: `Unlimited` and `self-hosted` report `null`, a SaaS plan without a covering snapshot uses read-only planned terms, an unpriceable plan fails soft to `null` with `api_review_estimates` logging, and no `rp`, `rp_per_credit` or `base_*` key appears in it.
 - Self-hosted performs no billing read, issues no outbound billing call, mounts no handoff or webhook route and debits no Credits. Operator `unlimited` is non-commercial in every deployment.
 - An Ops control-plane credential exists in plaintext only in the `201` answer that minted it: `ops_control_plane_keys` stores a `secretbox` envelope bound to its row id, and no list, audit row, log or error answer carries the secret or the ciphertext.
 - A Top-Up purchase is granted only from a pinned `billing_topup_catalog_versions` row with `amountCents === priceCents × quantity`; a pack price reaches the database only through the signed catalog webhook, never through an operator route or a client body.
@@ -396,8 +434,13 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `migrations/0174_billing_credit_lots_workspace_sequence.sql`: `billing_credit_lots_workspace_sequence`, the additive non-unique `(workspace_id, sequence DESC)` index behind the tenant lots page.
 - `migrations/0175_billing_topup_packs.sql`: `billing_topup_packs` (seeded `topup_100`), the immutable `billing_topup_catalog_versions`, `billing_topup_purchases`, and the rebuilt `billing_gateway_commands` whose `kind` admits `credit.top_up_checkout` with all eleven existing columns preserved.
 
+- `src/store/billing-catalog.ts`: `materializeFreeSharedBotAllowed` and `FreeSharedBotCatalogOutcome` — the Free shared-bot switch append into `billing_catalog_versions`.
+- `src/store/review-credits.ts`, `src/dashboard/quota-faces.ts`: `buildReviewEstimates`, `ReviewEstimates`, `readReviewEstimateBasis` (covering or read-only planned snapshot terms; fail-soft `null` with `api_review_estimates` logging), `reviewEstimatesFor`, `botStandardCostMicros` behind the tenant `review_estimates` payload.
+
 ## Change obligations
 
 Update this page in the same change that alters a catalog field or resolution rule, a quota materialization rule or the scheduled crossing lane, an event type or payload, a subscription or refund transition, a Top-Up pack rule (definition field, snapshot append, quote predicate, purchase or refund transition, pack validation or audit action), a price formula, the FEFO or expiry rule, a hold or settlement rule, the effective-position read or its zero-write invariant, the shared-bot Credit admission (entitlement and deployment modes § RP metering and the monthly ceiling), a billing route or payload (including the inbound catalog webhook, the signed Ops commercial routes, the Top-Up checkout and signed browser handoff), the Ops credential pool (`ops_control_plane_keys`, its cap, envelope binding or mint/revoke lifecycle), a failure mapping, or the self-hosted/commercial boundary. A change to the signed gateway wire also updates the shared synthetic fixture and the local round-trip test in both repositories.
 
 Numeric commercial rules are load-bearing: changing the micro-Credit scale, the BYOK basis-point domain, a rounding rule, or the grace bounds requires the migration, contract, store, route and test changes together, and a new catalog version rather than an edit to historical rows. The entitlement page states the RP/Credit boundary; the operator admin page states the operator controls. Keep all three linked and consistent.
+
+A change to the Free shared-bot switch materialization, the `review_estimates` field set or its mounted endpoints updates this page together with `docs/specs/feature/bot-onboarding-backend.md` and `.agents/adr/implemented/feature/2026-12-24-free-shared-bot-eligibility-and-setup-admit.md`.

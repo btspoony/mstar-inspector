@@ -35,6 +35,8 @@ import {
   setCheckProgressIntervalMs,
   setCommentClaimSettings,
   setDrainCushion,
+  setFreeSharedBotAllowed,
+  setFreeSharedBotMinGithubAgeDays,
   setLivenessHeartbeatTimeoutMs,
   setLostReplySettleMs,
   setMaintenance,
@@ -57,6 +59,8 @@ import {
   type DrainCushionConfig,
   type DurationPercentiles,
   type DurationReport,
+  type FreeSharedBotAllowedConfig,
+  type FreeSharedBotMinGithubAgeDaysConfig,
   type LivenessHeartbeatConfig,
   type Loaded,
   type LostReplySettleConfig,
@@ -442,6 +446,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [drainCushionDraft, setDrainCushionDraft] = useState<string | null>(null);
   const [checkProgressDraft, setCheckProgressDraft] = useState<string | null>(null);
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
+  const [freeSharedBotAllowedTarget, setFreeSharedBotAllowedTarget] = useState<boolean | null>(null);
+  const [freeSharedBotMinAgeDraft, setFreeSharedBotMinAgeDraft] = useState<string | null>(null);
   const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
   const [billingLowBalanceDraft, setBillingLowBalanceDraft] = useState<string | null>(null);
   const [attemptCapDraft, setAttemptCapDraft] = useState<string | null>(null);
@@ -468,6 +474,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const drainCushionSignal = useSaveSignal();
   const checkProgressSignal = useSaveSignal();
   const proLimitSignal = useSaveSignal();
+  const freeSharedBotAllowedSignal = useSaveSignal();
+  const freeSharedBotMinAgeSignal = useSaveSignal();
   const billingGraceSignal = useSaveSignal();
   const billingLowBalanceSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
@@ -492,6 +500,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "drainCushion"
       | "checkProgress"
       | "proAppLimit"
+      | "freeSharedBotAllowed"
+      | "freeSharedBotMinGithubAgeDays"
       | "billingPastDueGraceHours"
       | "billingLowBalanceWarnPercent"
       | "attemptCap"
@@ -1137,6 +1147,82 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveFreeSharedBotAllowed(
+    stored: FreeSharedBotAllowedConfig,
+    value: boolean,
+  ): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setNotice(null);
+    freeSharedBotAllowedSignal.start();
+    try {
+      const saved = await setFreeSharedBotAllowed(value);
+      update((data) => ({
+        ...data,
+        freeSharedBotAllowed: { ...stored, value: saved, degraded: false },
+      }));
+      setFreeSharedBotAllowedTarget(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.freeSharedBotAllowedSaved"),
+        source: "freeSharedBotAllowed",
+      });
+      freeSharedBotAllowedSignal.succeed();
+    } catch (error) {
+      setFreeSharedBotAllowedTarget(null);
+      const generic = t(locale, "admin.runtime.freeSharedBotAllowedFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "freeSharedBotAllowed",
+      });
+      freeSharedBotAllowedSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function onSaveFreeSharedBotMinGithubAgeDays(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: FreeSharedBotMinGithubAgeDaysConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, freeSharedBotMinAgeDraft)) return;
+    const value = Number((freeSharedBotMinAgeDraft ?? String(stored.value)).trim());
+    setBusy(true);
+    setNotice(null);
+    freeSharedBotMinAgeSignal.start();
+    try {
+      const saved = await setFreeSharedBotMinGithubAgeDays(value);
+      update((data) => ({
+        ...data,
+        freeSharedBotMinGithubAgeDays: { ...stored, value: saved, degraded: false },
+      }));
+      setFreeSharedBotMinAgeDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysSaved"),
+        source: "freeSharedBotMinGithubAgeDays",
+      });
+      freeSharedBotMinAgeSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "freeSharedBotMinGithubAgeDays",
+      });
+      freeSharedBotMinAgeSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onSaveBillingGrace(
     event: SubmitEvent<HTMLFormElement>,
     stored: BillingPastDueGraceConfig,
@@ -1347,6 +1433,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const drainCushion = data.drainCushion;
           const checkProgress = data.checkProgress;
           const proAppLimit = data.proAppLimit;
+          const freeSharedBotAllowed = data.freeSharedBotAllowed;
+          const freeSharedBotMinAgeDays = data.freeSharedBotMinGithubAgeDays;
           const billingGrace = data.billingPastDueGraceHours;
           const billingLowBalance = data.billingLowBalanceWarnPercent;
           const routeWorkflow = data.routeWorkflow;
@@ -1355,6 +1443,8 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const reviewsRunning = data.reviewsRunning;
           const maintenance = data.maintenance;
           const maintenanceOn = maintenanceTarget ?? maintenance?.enabled ?? false;
+          const freeSharedBotAllowedOn =
+            freeSharedBotAllowedTarget ?? freeSharedBotAllowed?.value ?? false;
           const workspaceStoredText = workspaceConcurrency?.degraded
             ? ""
             : workspaceConcurrency === null
@@ -1818,6 +1908,148 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 {proAppLimit.degraded ? null : (
                   <p className="mt-2 text-xs text-muted-foreground" data-pro-app-limit="current">
                     {t(locale, "admin.runtime.proAppLimitCurrent", { value: proAppLimit.value })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {freeSharedBotAllowed === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.freeSharedBotAllowedTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.freeSharedBotAllowedDescription")}
+                </p>
+                {notice?.source === "freeSharedBotAllowed" ? (
+                  <CardOutcome notice={notice} status={freeSharedBotAllowedSignal.status} />
+                ) : null}
+                {freeSharedBotAllowed.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.freeSharedBotAllowedUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void onSaveFreeSharedBotAllowed(freeSharedBotAllowed, freeSharedBotAllowedOn);
+                  }}
+                >
+                  <Toggle
+                    id="free-shared-bot-allowed"
+                    variant="outline"
+                    pressed={freeSharedBotAllowedOn}
+                    disabled={busy}
+                    aria-label={t(locale, "admin.flags.stateAria", {
+                      flag: t(locale, "admin.runtime.freeSharedBotAllowedTitle"),
+                      state: t(
+                        locale,
+                        freeSharedBotAllowedOn
+                          ? "admin.runtime.freeSharedBotAllowedOn"
+                          : "admin.runtime.freeSharedBotAllowedOff",
+                      ),
+                    })}
+                    onPressedChange={(next) => setFreeSharedBotAllowedTarget(next)}
+                  >
+                    {t(locale, freeSharedBotAllowedOn ? "admin.flags.stateOn" : "admin.flags.stateOff")}
+                  </Toggle>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={freeSharedBotAllowedSignal.status === "idle" ? undefined : freeSharedBotAllowedSignal.status}
+                  >
+                    {t(locale, "admin.runtime.freeSharedBotAllowedSave")}
+                  </Button>
+                  <SaveInFlight show={freeSharedBotAllowedSignal.status === "loading"} locale={locale} />
+                  {freeSharedBotAllowed.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {freeSharedBotAllowed.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-free-shared-bot-allowed="current">
+                    {t(
+                      locale,
+                      freeSharedBotAllowed.value
+                        ? "admin.runtime.freeSharedBotAllowedOn"
+                        : "admin.runtime.freeSharedBotAllowedOff",
+                    )}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {freeSharedBotMinAgeDays === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-free-shared-bot-min-age-days="range">
+                  {t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysRange", {
+                    min: freeSharedBotMinAgeDays.min,
+                    max: freeSharedBotMinAgeDays.max,
+                  })}
+                </p>
+                {notice?.source === "freeSharedBotMinGithubAgeDays" ? (
+                  <CardOutcome notice={notice} status={freeSharedBotMinAgeSignal.status} />
+                ) : null}
+                {freeSharedBotMinAgeDays.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveFreeSharedBotMinGithubAgeDays(event, freeSharedBotMinAgeDays)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="free-shared-bot-min-age-days">
+                      {t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysLabel")}
+                    </label>
+                    <Input
+                      id="free-shared-bot-min-age-days"
+                      type="number"
+                      min={freeSharedBotMinAgeDays.min}
+                      max={freeSharedBotMinAgeDays.max}
+                      className="w-32"
+                      autoComplete="off"
+                      required
+                      value={
+                        freeSharedBotMinAgeDraft ??
+                        (freeSharedBotMinAgeDays.degraded ? "" : String(freeSharedBotMinAgeDays.value))
+                      }
+                      onChange={(event) => setFreeSharedBotMinAgeDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={freeSharedBotMinAgeSignal.status === "idle" ? undefined : freeSharedBotMinAgeSignal.status}
+                  >
+                    {t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysSave")}
+                  </Button>
+                  <SaveInFlight show={freeSharedBotMinAgeSignal.status === "loading"} locale={locale} />
+                  {freeSharedBotMinAgeDays.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {freeSharedBotMinAgeDays.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-free-shared-bot-min-age-days="current">
+                    {t(locale, "admin.runtime.freeSharedBotMinGithubAgeDaysCurrent", {
+                      value: freeSharedBotMinAgeDays.value,
+                    })}
                   </p>
                 )}
               </CardContent>

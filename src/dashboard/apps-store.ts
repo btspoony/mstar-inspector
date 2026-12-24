@@ -8,6 +8,7 @@ import {
   PRO_PLAN_ID,
   isFreeTierPlan,
   resolveWorkspacePlan,
+  type FreeSharedBotEligibility,
   type PlanLimits,
 } from "./entitlement";
 import {
@@ -228,8 +229,7 @@ export type ReplaceInstallChainInput = {
   appId: string;
   workspaceId: string;
   botIds: readonly string[];
-  // Routes pass the resolved plan capability; older store callers default to allowed.
-  sharedBotAllowed?: boolean;
+  sharedBotEligibility: Pick<FreeSharedBotEligibility, "allowed">;
 } & ({ confirmInstallation: true; actorUserId: string } | { confirmInstallation?: false });
 
 export type ReplaceInstallChainOutcome =
@@ -2685,6 +2685,54 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     /**
+     * Live repository occupancy on this App, split by holder: THIS workspace
+     * (`ownIds`/`ownNames`) and other LIVE workspaces (`otherIds`/`otherNames`).
+     * A retired workspace's target holds nothing; a name-only legacy target
+     * matches by lower-case owner/name.
+     */
+    async listRepoOccupancy(
+      appId: string,
+      workspaceId: string,
+    ): Promise<{
+      ownIds: Set<number>;
+      ownNames: Set<string>;
+      otherIds: Set<number>;
+      otherNames: Set<string>;
+    }> {
+      const res = await db
+        .prepare(
+          `SELECT t.workspace_id AS workspace_id, t.repo_id AS repo_id,
+                  lower(t.repo_owner) AS owner, lower(t.repo_name) AS name
+             FROM review_targets t
+             JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL
+            WHERE t.app_id = ?1 AND t.deleted_at IS NULL
+              AND (t.repo_id IS NOT NULL
+                   OR (t.repo_owner IS NOT NULL AND t.repo_name IS NOT NULL))`,
+        )
+        .bind(appId)
+        .all<{
+          workspace_id: string;
+          repo_id: number | null;
+          owner: string | null;
+          name: string | null;
+        }>();
+      const occupancy = {
+        ownIds: new Set<number>(),
+        ownNames: new Set<string>(),
+        otherIds: new Set<number>(),
+        otherNames: new Set<string>(),
+      };
+      for (const row of res.results) {
+        const own = row.workspace_id === workspaceId;
+        if (row.repo_id !== null) (own ? occupancy.ownIds : occupancy.otherIds).add(row.repo_id);
+        if (row.owner !== null && row.name !== null) {
+          (own ? occupancy.ownNames : occupancy.otherNames).add(`${row.owner}/${row.name}`);
+        }
+      }
+      return occupancy;
+    },
+
+    /**
      * THE delivery predicate: may `workspaceId` review this delivery's
      * repository through `installationId`. One SELECT: a LIVE target row of
      * that workspace matching the repository identity, AND the delivery
@@ -2918,7 +2966,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ present: number }>();
       if (own === null) return "not_installer";
 
-      const sharedBotAllowed = input.sharedBotAllowed ?? true;
+      const sharedBotAllowed = input.sharedBotEligibility.allowed;
       if (!sharedBotAllowed) {
         const unownedShared = await db
           .prepare(
@@ -4545,6 +4593,23 @@ export async function readBotOwnerWorkspace(
   botId: string,
 ): Promise<string | null> {
   return (await readBotWriteTarget(db, botId))?.workspaceId ?? null;
+}
+
+const QUICK_SETUP_BOT_TABLES = [
+  "bot_provider_models",
+  "bot_provider_keys",
+  "bot_custom_provider_keys",
+  "bot_custom_providers",
+  "bot_model_chains",
+  "bot_model_chain_seats",
+] as const;
+
+/** Remove every row a failed Quick Setup write could have left behind. */
+export async function deleteQuickSetupBot(db: AppsStoreD1, botId: string): Promise<void> {
+  await db.batch([
+    ...QUICK_SETUP_BOT_TABLES.map((table) => db.prepare(`DELETE FROM ${table} WHERE bot_id = ?`).bind(botId)),
+    db.prepare("DELETE FROM review_bots WHERE id = ?").bind(botId),
+  ]);
 }
 
 /** One Admin page of live bots, plus the matching total the pager counts against. */

@@ -21,6 +21,7 @@ import {
   fetchDeclaredProviderModels,
   verifyFetch,
   verifyProviderKey,
+  verifyQuickSetupProviderKey,
   type VerifyDeps,
 } from "../../src/dashboard/provider-verify";
 import type { DashboardD1 } from "../../src/dashboard/users";
@@ -1159,4 +1160,109 @@ describe("failure arms consume or cancel the response body", () => {
       expect(cancels()).toBe(1);
     });
   }
+});
+
+describe("verifyQuickSetupProviderKey", () => {
+  test("builtin opencode fetches its models list via GET and keeps provider order", async () => {
+    const calls: FetchCall[] = [];
+    const result = await verifyQuickSetupProviderKey(
+      { fetch: mockFetch(json(200, { data: [{ id: "zeta-1" }, { id: "alpha-2" }] }), calls) },
+      { kind: "builtin", providerId: "opencode" },
+      PLAIN_KEY,
+    );
+    expect(result).toEqual({ ok: true, models: ["zeta-1", "alpha-2"] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://opencode.ai/zen/v1/models");
+    expect(calls[0]!.method).toBe("GET");
+    expect(calls[0]!.body).toBeUndefined();
+  });
+
+  test("template verifies through its declared probe and echoes the catalog models", async () => {
+    const calls: FetchCall[] = [];
+    const result = await verifyQuickSetupProviderKey(
+      { fetch: mockFetch(json(200, { data: [{ id: "vendor-ignored" }] }), calls) },
+      {
+        kind: "template",
+        providerId: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        api: "anthropic-messages",
+        modelIds: ["claude-a", "claude-b"],
+      },
+      PLAIN_KEY,
+    );
+    expect(result).toEqual({ ok: true, models: ["claude-a", "claude-b"] });
+    expect(calls[0]!.url).toBe("https://api.anthropic.com/v1/models");
+    expect(calls[0]!.method).toBe("GET");
+    expect(calls[0]!.headers).toEqual(
+      verifyHeaders({ "x-api-key": PLAIN_KEY, "anthropic-version": "2023-06-01" }),
+    );
+  });
+
+  test("custom openai-completions discovers the provider's real model list over GET", async () => {
+    const calls: FetchCall[] = [];
+    const result = await verifyQuickSetupProviderKey(
+      {
+        fetch: mockFetch(
+          json(200, { data: [{ id: "gw-model-a" }, { id: "gw-model-b" }] }),
+          calls,
+        ),
+      },
+      {
+        kind: "custom",
+        providerId: "my-gateway",
+        baseUrl: "https://gateway.example/v1",
+        api: "openai-completions",
+      },
+      PLAIN_KEY,
+    );
+    expect(result).toEqual({ ok: true, models: ["gw-model-a", "gw-model-b"] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://gateway.example/v1/models");
+    expect(calls[0]!.method).toBe("GET");
+    expect(calls[0]!.headers).toEqual(verifyHeaders({ authorization: `Bearer ${PLAIN_KEY}` }));
+  });
+
+  test("custom anthropic-messages keeps only models that serve the declared protocol", async () => {
+    const calls: FetchCall[] = [];
+    const result = await verifyQuickSetupProviderKey(
+      {
+        fetch: mockFetch(
+          json(200, {
+            data: [
+              { id: "claude-served", supported_endpoints: ["/messages"] },
+              { id: "other-served", supported_endpoints: ["/chat/completions"] },
+              { id: "unstated" },
+            ],
+          }),
+          calls,
+        ),
+      },
+      {
+        kind: "custom",
+        providerId: "my-anthropic-gateway",
+        baseUrl: "https://gateway.example/v1",
+        api: "anthropic-messages",
+      },
+      PLAIN_KEY,
+    );
+    expect(result).toEqual({ ok: true, models: ["claude-served", "unstated"] });
+    expect(calls[0]!.headers).toEqual(
+      verifyHeaders({ "x-api-key": PLAIN_KEY, "anthropic-version": "2023-06-01" }),
+    );
+  });
+
+  test("custom failures map through and an empty vocabulary is unexpected_response", async () => {
+    const refused = await verifyQuickSetupProviderKey(
+      { fetch: mockFetch(json(401, {})) },
+      { kind: "custom", providerId: "my-gateway", baseUrl: "https://gateway.example/v1", api: "openai-completions" },
+      PLAIN_KEY,
+    );
+    expect(refused).toEqual({ ok: false, reason: "invalid_key" });
+    const empty = await verifyQuickSetupProviderKey(
+      { fetch: mockFetch(json(200, { data: [] })) },
+      { kind: "custom", providerId: "my-gateway", baseUrl: "https://gateway.example/v1", api: "openai-completions" },
+      PLAIN_KEY,
+    );
+    expect(empty).toEqual({ ok: false, reason: "unexpected_response" });
+  });
 });
