@@ -2583,11 +2583,11 @@ const FREE_SHARED_BOT_ALLOWED_AUDIT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
   VALUES (?1, ?2, 'runtime.free_shared_bot_allowed.set', 'runtime', ?3,
-          json_object('before', (SELECT CASE value
-                      WHEN '1' THEN json('true')
-                      WHEN '0' THEN json('false')
+          json_object('before', json((SELECT CASE value
+                      WHEN '1' THEN 'true'
+                      WHEN '0' THEN 'false'
                       ELSE NULL END
-                    FROM review_runtime_settings WHERE key = ?5),
+                    FROM review_runtime_settings WHERE key = ?5)),
                       'after', json(?4)),
           ?6)`;
 
