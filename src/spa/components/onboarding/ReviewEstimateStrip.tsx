@@ -19,6 +19,7 @@ export type ReviewEstimateStripProps = {
 export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripProps) {
   if (estimates === null) return null;
   const rows = estimateTierRows(estimates);
+  const rate = String(Number((estimates.byokRateBps / 100).toFixed(2)));
 
   return (
     <div
@@ -42,7 +43,9 @@ export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripPr
           </div>
         </div>
         <div className="rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) p-3">
-          <div className="text-xs font-medium text-(--tone-accent-fg)">{t(locale, "onboarding.byokColumn")}</div>
+          <div className="text-xs font-medium text-(--tone-accent-fg)">
+            {t(locale, "onboarding.byokColumnWithRate", { rate })}
+          </div>
           <div className="mt-1 text-lg font-semibold">
             {t(locale, "onboarding.standardReviewsSummary", { count: estimates.byok.standard.reviews })}
           </div>
@@ -53,30 +56,35 @@ export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripPr
           </div>
         </div>
       </div>
-      <div className="overflow-x-auto">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t(locale, "onboarding.tierColumn")}</TableHead>
-              <TableHead>{t(locale, "onboarding.sharedReviewsColumn")}</TableHead>
-              <TableHead>{t(locale, "onboarding.byokReviewsColumn")}</TableHead>
-              <TableHead>{t(locale, "onboarding.sharedCostColumn")}</TableHead>
-              <TableHead>{t(locale, "onboarding.byokCostColumn")}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((row) => (
-              <TableRow key={row.tier} data-tier={row.tier}>
-                <TableCell className="font-medium">{estimateTierLabel(locale, row.tier)}</TableCell>
-                <TableCell>{row.shared.reviews}</TableCell>
-                <TableCell>{row.byok.reviews}</TableCell>
-                <TableCell>{t(locale, "onboarding.creditsPerReview", { cost: creditPerReview(row.shared.costMicros) })}</TableCell>
-                <TableCell>{t(locale, "onboarding.creditsPerReview", { cost: creditPerReview(row.byok.costMicros) })}</TableCell>
+      <details data-slot="plan-estimate-breakdown">
+        <summary className="cursor-pointer text-sm font-medium">
+          {t(locale, "onboarding.planBreakdownSummary")}
+        </summary>
+        <div className="overflow-x-auto">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t(locale, "onboarding.tierColumn")}</TableHead>
+                <TableHead>{t(locale, "onboarding.sharedReviewsColumn")}</TableHead>
+                <TableHead>{t(locale, "onboarding.byokReviewsColumn")}</TableHead>
+                <TableHead>{t(locale, "onboarding.sharedCostColumn")}</TableHead>
+                <TableHead>{t(locale, "onboarding.byokCostColumnWithRate", { rate })}</TableHead>
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </div>
+            </TableHeader>
+            <TableBody>
+              {rows.map((row) => (
+                <TableRow key={row.tier} data-tier={row.tier}>
+                  <TableCell className="font-medium">{estimateTierLabel(locale, row.tier)}</TableCell>
+                  <TableCell>{row.shared.reviews}</TableCell>
+                  <TableCell>{row.byok.reviews}</TableCell>
+                  <TableCell>{t(locale, "onboarding.creditsPerReview", { cost: creditPerReview(row.shared.costMicros) })}</TableCell>
+                  <TableCell>{t(locale, "onboarding.creditsPerReview", { cost: creditPerReview(row.byok.costMicros) })}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      </details>
     </div>
   );
 }

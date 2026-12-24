@@ -22,6 +22,7 @@ export type BotCompareCardsProps = {
   existingByokBot?: { id: string; name: string } | null;
   sharedBotName?: string;
   onUseExistingByok?: () => void;
+  onUpgrade?: () => void;
   onReverify?: () => void;
   /** Only Free plans show the shared-Credits depletion hint. Fail-closed: defaults to false. */
   showFreeHint?: boolean;
@@ -186,7 +187,6 @@ function Pill({
 
 export function BotCompareCards({
   locale,
-  base,
   eligibility,
   estimates,
   selected,
@@ -195,6 +195,7 @@ export function BotCompareCards({
   existingByokBot,
   sharedBotName,
   onUseExistingByok,
+  onUpgrade,
   onReverify,
   showFreeHint = false,
   selfHosted = false,
@@ -272,17 +273,18 @@ export function BotCompareCards({
                     remainingDays,
                   })}
                 </p>
-                <a
-                  href={`${base}/settings?tab=plan-usage`}
-                  aria-disabled={readOnly || undefined}
+                <Button
+                  type="button"
+                  size="sm"
+                  data-slot="upgrade-pro"
+                  disabled={readOnly}
                   onClick={(event) => {
                     event.stopPropagation();
-                    if (readOnly) event.preventDefault();
+                    if (!readOnly) onUpgrade?.();
                   }}
-                  className="font-medium text-(--tone-accent-fg) underline-offset-4 hover:underline"
                 >
                   {t(locale, "onboarding.upgradePro")}
-                </a>
+                </Button>
               </>
             ) : eligibility.reason === "account_age_unverified" ? (
               <>

@@ -381,10 +381,9 @@ describe("OnboardingPage scenarios", () => {
     expect(text).toContain("25");
     expect(text).toContain("5");
     expect(text).toContain(t("en", "onboarding.upgradePro"));
-    const upgrade = m.container.querySelector(
-      `a[href="${BASE}/settings?tab=plan-usage"]`,
-    ) as HTMLAnchorElement;
+    const upgrade = m.container.querySelector('[data-slot="upgrade-pro"]') as HTMLButtonElement | null;
     expect(upgrade).not.toBeNull();
+    expect(upgrade?.tagName).toBe("BUTTON");
 
     expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
     expect(m.container.querySelector('[data-choice="shared"]')!.getAttribute("aria-checked")).toBe("false");
@@ -1455,11 +1454,13 @@ describe("onboarding-visual harness fixtures", () => {
         await act(async () => {
           await Bun.sleep(0);
         });
-        if (doc.querySelector('[data-slot="repos-onboarding-card"]') !== null) break;
+        if (doc.querySelector('a[href="/dashboard/ws_synth_visual/repos/target-1"]') !== null) break;
       }
       expect(doc.querySelector('[data-slot="onboarding-submit"]')).toBeNull();
       expect(doc.querySelector('[data-slot="onboarding-landed-targets"]')).not.toBeNull();
-      expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).toBeNull();
+      expect(doc.querySelector('a[href="/dashboard/ws_synth_visual/repos/target-1"]')).not.toBeNull();
+      expect(doc.body.textContent).toContain("repo-1");
       expect(doc.body.textContent).toContain(t("en", "targets.allRepositories"));
     });
   });
@@ -1476,10 +1477,10 @@ describe("onboarding-visual harness fixtures", () => {
         await act(async () => {
           await Bun.sleep(0);
         });
-        if (doc.querySelector('[data-slot="repos-onboarding-card"]') !== null) break;
+        if (doc.querySelector('a[href="/dashboard/ws_synth_visual/repos/target-1"]') !== null) break;
       }
-      expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).not.toBeNull();
-      expect(doc.querySelector('[data-slot="repos-onboarding-pill"]')?.textContent).toBe("< 30s · 1 OAuth");
+      expect(doc.querySelector('a[href="/dashboard/ws_synth_visual/repos/target-1"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).toBeNull();
       expect(doc.querySelector('[data-slot="onboarding-submit"]')).toBeNull();
       expect(win.location.pathname).toBe("/dashboard/ws_synth_visual/onboarding");
     });

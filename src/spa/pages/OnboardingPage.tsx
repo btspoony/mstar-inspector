@@ -444,6 +444,7 @@ function OnboardingView({
             selected={choice}
             onSelect={selectChoice}
             readOnly={!canManage}
+            onUpgrade={() => onboardingNavigation.assign(`${base}/settings?tab=plan-usage`)}
           />
         ) : (
           <BotCompareCards
@@ -454,6 +455,7 @@ function OnboardingView({
             selected={choice}
             onSelect={selectChoice}
             readOnly={!canManage}
+            onUpgrade={() => onboardingNavigation.assign(`${base}/settings?tab=plan-usage`)}
             sharedBotName={sharedBot?.name}
             showFreeHint={isFreePlan}
             onReverify={() => void startAgeReverify()}

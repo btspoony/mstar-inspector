@@ -2103,7 +2103,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
         respond: defaultHandler({
           usage: usagePayload({
             plan: { id: planId, name: planId === "free" ? "Free" : "Pro" },
-            review_estimates: estimatesFixture(),
+            review_estimates: estimatesFixture({ byokRateBps: 800 }),
             shared_bot_eligibility: eligibilityFixture(),
           }),
           billing: billingPayload({ plan: { id: planId, name: planId === "free" ? "Free" : "Pro" } }),
@@ -2132,9 +2132,46 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
         expect(strip!.querySelector('[data-tier="quick"]')!.textContent).toContain("100");
         expect(strip!.querySelector('[data-tier="deep"]')!.textContent).toContain("25");
         expect(view.text()).not.toMatch(/\bRP\b/);
+
+        const details = strip!.querySelector("details");
+        expect(details).not.toBeNull();
+        expect(details!.hasAttribute("open")).toBe(false);
+        expect(details!.querySelector("summary")?.textContent).toBe(
+          t("en", "onboarding.planBreakdownSummary"),
+        );
+        expect(strip!.querySelector(".grid > div:last-child")?.firstElementChild?.textContent).toBe(
+          t("en", "onboarding.byokColumnWithRate", { rate: "8" }),
+        );
+        expect([...strip!.querySelectorAll("thead th")].at(-1)?.textContent).toBe(
+          t("en", "onboarding.byokCostColumnWithRate", { rate: "8" }),
+        );
       } finally {
         await view.close();
       }
+    }
+
+    const fivePercent = await mount({
+      locale: "en",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "pro", name: "Pro" },
+          review_estimates: estimatesFixture({ byokRateBps: 500 }),
+          shared_bot_eligibility: eligibilityFixture(),
+        }),
+        billing: billingPayload({ plan: { id: "pro", name: "Pro" } }),
+      }),
+    });
+    try {
+      const strip = fivePercent.node.querySelector('[data-slot="review-estimate-strip"]')!;
+      const byokTitle = strip.querySelector(".grid > div:last-child")?.firstElementChild?.textContent;
+      const byokHeader = [...strip.querySelectorAll("thead th")].at(-1)?.textContent;
+      expect(byokTitle).toBe(t("en", "onboarding.byokColumnWithRate", { rate: "5" }));
+      expect(byokTitle).toContain("5% rate");
+      expect(byokHeader).toBe(t("en", "onboarding.byokCostColumnWithRate", { rate: "5" }));
+      expect(byokHeader).toContain("(5%)");
+    } finally {
+      await fivePercent.close();
     }
   });
 

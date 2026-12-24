@@ -32,6 +32,7 @@ import {
 } from "./data";
 import { defaultBotChoice, type BotChoice } from "./onboarding-model";
 import { installationContinueHref } from "./app-install-intent";
+import { onboardingNavigation } from "./OnboardingPage";
 /**
  * The C4 setup read: what this App's installation needs NEXT and the Bots the
  * workspace may mount. A body that does not parse is a failed read — never an
@@ -176,6 +177,7 @@ export function InstallationFlowView({
   onAdd,
   onRemove,
   onMove,
+  onDraftChange,
   onConfigure,
   onConfirm,
   onRetryRead,
@@ -204,6 +206,7 @@ export function InstallationFlowView({
   onAdd: (botId: string) => void;
   onRemove: (botId: string) => void;
   onMove: (from: number, to: number) => void;
+  onDraftChange?: (next: string[]) => void;
   /** Open the in-place configuration of a draft row this workspace may still fix. */
   onConfigure: (botId: string) => void;
   onConfirm: () => void;
@@ -337,6 +340,15 @@ export function InstallationFlowView({
   const existingByokBot = payload.bots.find((bot) => bot.owned && bot.readiness.ready) ?? null;
   const firstSharedBot = payload.bots.find((bot) => !bot.owned) ?? null;
   const configurableOwnedBot = payload.bots.find((bot) => bot.owned && bot.can_manage) ?? null;
+  const replaceDraft = (next: string[]): void => {
+    if (!canManage) return;
+    if (onDraftChange !== undefined) {
+      onDraftChange(next);
+      return;
+    }
+    for (const id of draft) if (!next.includes(id)) onRemove(id);
+    for (const id of next) if (!draft.includes(id)) onAdd(id);
+  };
   return (
     <div
       data-slot="installation-flow"
@@ -530,11 +542,14 @@ export function InstallationFlowView({
                     selected={activeChoice}
                     onSelect={(next) => {
                       setBotChoice(next);
-                      if (next === "shared" && canManage) {
+                      if (!canManage) return;
+                      if (next === "shared") {
                         const target = payload.bots.find(
                           (bot) => !bot.owned && bot.readiness.ready && !isLockedShared(bot),
                         );
-                        if (target !== undefined && !draft.includes(target.id)) onAdd(target.id);
+                        replaceDraft(target !== undefined ? [target.id] : []);
+                      } else {
+                        replaceDraft(existingByokBot !== null ? [existingByokBot.id] : []);
                       }
                     }}
                     readOnly={!canManage}
@@ -542,10 +557,9 @@ export function InstallationFlowView({
                     sharedBotName={isSelfHosted ? undefined : firstSharedBot?.name}
                     onUseExistingByok={() => {
                       setBotChoice("byok");
-                      if (existingByokBot !== null && canManage && !draft.includes(existingByokBot.id)) {
-                        onAdd(existingByokBot.id);
-                      }
+                      if (existingByokBot !== null) replaceDraft([existingByokBot.id]);
                     }}
+                    onUpgrade={() => onboardingNavigation.assign(`${base}/settings?tab=plan-usage`)}
                     onReverify={() => void startConnect()}
                   />
                   {recoveryFailed && !githubRecovery ? (
@@ -560,7 +574,7 @@ export function InstallationFlowView({
                       readOnly={!canManage || busy}
                       onReady={(result) => {
                         setCreatedBot(result);
-                        if (!draft.includes(result.id)) onAdd(result.id);
+                        replaceDraft([result.id]);
                         onRetryRead();
                       }}
                       onAdvanced={
@@ -1297,6 +1311,7 @@ export function AppInstallationFlow({
         planId={setupPlanId}
         onAdd={(botId) => edit([...draft, botId])}
         onRemove={(botId) => edit(draft.filter((id) => id !== botId))}
+        onDraftChange={edit}
         onConfigure={configure}
         onMove={(from, to) => {
           if (to < 0 || to >= draft.length) return;

@@ -157,6 +157,7 @@ describe("BotCompareCards", () => {
     test(`locked states per reason render copy and never select shared in ${locale}`, async () => {
       const choices: string[] = [];
       let reverified = 0;
+      let upgraded = 0;
       const tooNew = await mountTracked(
         createElement(BotCompareCards, {
           locale,
@@ -165,6 +166,9 @@ describe("BotCompareCards", () => {
           estimates: makeEstimates(),
           selected: "byok",
           onSelect: (c) => choices.push(c),
+          onUpgrade: () => {
+            upgraded += 1;
+          },
           readOnly: false,
         }),
       );
@@ -176,14 +180,41 @@ describe("BotCompareCards", () => {
       expect(tooNewCard.textContent).toContain("30");
       expect(tooNewCard.textContent).toContain("5");
       expect(tooNewCard.textContent).toContain("25");
-      const upgradeLink = tooNewCard.querySelector(
-        `a[href="${BASE}/settings?tab=plan-usage"]`,
-      ) as HTMLAnchorElement | null;
-      expect(upgradeLink).not.toBeNull();
-      expect(upgradeLink!.getAttribute("target")).toBeNull();
-      expect(upgradeLink!.textContent).toContain(t(locale, "onboarding.upgradePro"));
+      const upgradeButton = tooNewCard.querySelector(
+        '[data-slot="upgrade-pro"]',
+      ) as HTMLButtonElement | null;
+      expect(upgradeButton).not.toBeNull();
+      expect(upgradeButton!.tagName).toBe("BUTTON");
+      expect(upgradeButton!.type).toBe("button");
+      expect(upgradeButton!.disabled).toBe(false);
+      expect(upgradeButton!.textContent).toContain(t(locale, "onboarding.upgradePro"));
+      await click(upgradeButton);
+      expect(upgraded).toBe(1);
+      expect(choices).toEqual([]);
       await click(tooNewCard);
       expect(choices).toEqual([]);
+
+      const readOnlyTooNew = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: eligibilityFor("account_too_new"),
+          estimates: makeEstimates(),
+          selected: "byok",
+          onSelect: (c) => choices.push(c),
+          onUpgrade: () => {
+            upgraded += 1;
+          },
+          readOnly: true,
+        }),
+      );
+      const readOnlyUpgrade = readOnlyTooNew.container.querySelector(
+        '[data-slot="upgrade-pro"]',
+      ) as HTMLButtonElement | null;
+      expect(readOnlyUpgrade).not.toBeNull();
+      expect(readOnlyUpgrade!.disabled).toBe(true);
+      await click(readOnlyUpgrade);
+      expect(upgraded).toBe(1);
 
       const unverified = await mountTracked(
         createElement(BotCompareCards, {

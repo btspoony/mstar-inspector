@@ -220,7 +220,10 @@ const ELIGIBLE: SharedBotEligibility = {
 };
 
 function makeEstimates(sharedStandard: number): ReviewEstimates {
-  const byokStandard = Math.round((sharedStandard * 10000) / byokRateBps);
+  const spendable = sharedStandard * 1_000_000;
+  const quickCostMicros = Math.round((500_000 * byokRateBps) / 10_000);
+  const standardCostMicros = Math.round((1_000_000 * byokRateBps) / 10_000);
+  const deepCostMicros = Math.round((4_000_000 * byokRateBps) / 10_000);
   return {
     byokRateBps,
     shared: {
@@ -229,9 +232,9 @@ function makeEstimates(sharedStandard: number): ReviewEstimates {
       deep: { costMicros: 4_000_000, reviews: Math.floor(sharedStandard / 4) },
     },
     byok: {
-      quick: { costMicros: 40_000, reviews: byokStandard * 2 },
-      standard: { costMicros: 80_000, reviews: byokStandard },
-      deep: { costMicros: 320_000, reviews: Math.floor(byokStandard / 4) },
+      quick: { costMicros: quickCostMicros, reviews: Math.floor(spendable / quickCostMicros) },
+      standard: { costMicros: standardCostMicros, reviews: Math.floor(spendable / standardCostMicros) },
+      deep: { costMicros: deepCostMicros, reviews: Math.floor(spendable / deepCostMicros) },
     },
   };
 }
@@ -315,7 +318,11 @@ function ownedChoice(id: string, name: string, ready = true): InstallationBotCho
 
 function setupBots(): InstallationBotChoice[] {
   // B1 listUsableBots serves owned + shared rows with eligible = owned || eligibility.allowed.
-  if (scenario === "self-hosted") return [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", true), sharedChoice()];
+  if (scenario === "self-hosted") {
+    return view === "complete-setup"
+      ? [sharedChoice()]
+      : [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", true), sharedChoice()];
+  }
   if (scenario === "free-existing-byok") {
     return [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")];
   }
@@ -517,7 +524,7 @@ const allChainRows: AppChainEntry[] = [
     owned: false,
     available: true,
     multiplier: 0.6,
-    month_used_rp: 45,
+    month_used_rp: 40,
     effective_monthly_rp: null,
     archived: false,
     default_chain: "gpt-4o, gpt-4o-mini",
@@ -724,7 +731,48 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       defaultChain: "model-alpha",
     });
   }
-  if (path.endsWith("/api/targets")) return json({ targets: [] });
+  if (path.endsWith(`/api/apps/${APP_ID}/chain`) && method === "PATCH") {
+    const body = (init?.body ? JSON.parse(String(init.body)) : {}) as { botIds?: unknown };
+    const botIds = Array.isArray(body.botIds) ? body.botIds.filter((id): id is string => typeof id === "string") : [];
+    return json({
+      saved: true,
+      refresh_needed: false,
+      chain: botIds.map((botId, index) => ({
+        position: index + 1,
+        bot_id: botId,
+        name: botId === BOT_SHARED_ID ? "Official Shared Reviewer" : botId,
+        description: "Synthetic review bot",
+        provider_workspace: "Synth Visual",
+        owned: botId !== BOT_SHARED_ID,
+        available: true,
+        multiplier: 1,
+        month_used_rp: 0,
+        effective_monthly_rp: null,
+        archived: false,
+        default_chain: "model-alpha",
+        runtime: "omp",
+      })),
+      installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: botIds.length },
+    });
+  }
+  if (path.endsWith("/api/targets")) {
+    if (setupCompleteRequests === 0) return json({ targets: [] });
+    return json({
+      targets: admitRepositories().slice(0, 3).map((repo, index) => ({
+        target_id: `target-${index + 1}`,
+        repo_id: repo.repo_id,
+        repo_owner: repo.owner,
+        repo_name: repo.name,
+        bot_id: BOT_SHARED_ID,
+        app_name: "mstar-inspector",
+        review_enabled: 1,
+        follow_workspace_defaults: 0,
+        last_reviewed_at: null,
+        reviews_total: 0,
+        reviews_7d: 0,
+      })),
+    });
+  }
   if (path.endsWith("/api/apps")) return json(appsWirePayload);
   if (path.endsWith("/api/review-bots") && method === "GET") return json(usableBotsPayload());
   if (path.endsWith(`/api/review-bots/${BOT_OWNED_ID}/bot`)) {
@@ -798,14 +846,18 @@ function SurfaceBody({ landed }: { landed: string | null }) {
     case "bot-settings":
       return (
         <div data-overflow-probe="bot-settings" className="flex min-w-0 flex-col gap-6">
-          <BotSettingsView
-            locale={locale}
-            base={BASE}
-            payload={botSettingsForMount}
-            groups={MODEL_GROUPS}
-            notice={null}
-            onReload={async () => true}
-          />
+          {canManage ? (
+            <BotSettingsView
+              locale={locale}
+              base={BASE}
+              payload={botSettingsForMount}
+              groups={MODEL_GROUPS}
+              notice={null}
+              onReload={async () => true}
+            />
+          ) : (
+            <BotDetailPage boot={boot} botId={BOT_OWNED_ID} />
+          )}
         </div>
       );
     case "bot-detail":
@@ -822,7 +874,10 @@ function SurfaceBody({ landed }: { landed: string | null }) {
             appId="app-row-1"
             payload={settingsPayloadForDetail}
             notice={null}
-            usableBots={[{ id: BOT_OWNED_ID, name: "studio-byok-bot", provider: "Synth Visual" }]}
+            usableBots={[
+              { id: BOT_OWNED_ID, name: "studio-byok-bot", provider: "Synth Visual" },
+              { id: "bot-owned-2", name: "second-byok-bot", provider: "Synth Visual" },
+            ]}
             deploymentMode={deploymentMode}
             onReload={async () => true}
           />

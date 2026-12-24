@@ -2638,7 +2638,7 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
     }
   });
 
-  test("selecting the shared card adds the eligible shared Bot to draft without duplicates", async () => {
+  test("selecting the shared card replaces draft with the eligible shared Bot without duplicates", async () => {
     const payload = streamlinedPending({
       eligibility: ELIGIBLE,
       estimates: ESTIMATES,
@@ -2650,11 +2650,117 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
     });
     try {
       await page.click(page.node('[data-choice="byok"]'));
+      expect(selectedDraft(page)).toEqual(["ready-bot"]);
       expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
       await page.click(page.node('[data-choice="shared"]'));
-      expect(selectedDraft(page)).toEqual(["ready-bot", "official-shared"]);
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
       await page.click(page.node('[data-choice="shared"]'));
-      expect(selectedDraft(page)).toEqual(["ready-bot", "official-shared"]);
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("BYOK click on a shared-preselected draft drops bot-shared and keeps Confirm disabled until BYOK creation", async () => {
+    const sharedBot = readyChoice("bot-shared", {
+      name: "Shared Reviewer",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      bots: [sharedBot],
+      selected: ["bot-shared"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      post: (url) => {
+        if (url.endsWith("/api/review-bots/quick-setup/verify")) {
+          return json({ ok: true, models: ["deepseek-chat"], defaultModel: "deepseek-chat" });
+        }
+        if (url.endsWith("/api/review-bots/quick-setup")) {
+          return json({
+            id: "byok-created-1",
+            name: "Created BYOK",
+            readiness: { ready: true, reason: null },
+            defaultChain: "deepseek/deepseek-chat",
+          });
+        }
+        return json({}, 404);
+      },
+      patch: () => json(chainAnswer(["byok-created-1"])),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["bot-shared"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+
+      await page.click(page.node('[data-choice="byok"]'));
+      expect(selectedDraft(page)).toEqual([]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(true);
+
+      const keyInput = page.node('[data-slot="quick-setup-api-key"]') as HTMLInputElement | null;
+      expect(keyInput).not.toBeNull();
+      const setValue = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(keyInput, "sk-test-byok-reconcile");
+        keyInput?.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      await page.click(page.node('[data-slot="quick-setup-create"]'));
+
+      expect(selectedDraft(page)).toEqual(["byok-created-1"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("QuickSetupPanel onReady replaces a pre-existing bot-shared draft with the created bot id", async () => {
+    const sharedBot = { ...sharedReadyBot, id: "bot-shared" };
+    const payload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: ESTIMATES,
+      bots: [sharedBot],
+      selected: ["bot-shared"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      post: (url) => {
+        if (url.endsWith("/api/review-bots/quick-setup/verify")) {
+          return json({ ok: true, models: ["deepseek-chat"], defaultModel: "deepseek-chat" });
+        }
+        if (url.endsWith("/api/review-bots/quick-setup")) {
+          return json({
+            id: "quick-bot-replace",
+            name: "Replacement BYOK",
+            readiness: { ready: true, reason: null },
+            defaultChain: "deepseek/deepseek-chat",
+          });
+        }
+        return json({}, 404);
+      },
+      patch: () => json(chainAnswer(["quick-bot-replace"])),
+    });
+    try {
+      expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(selectedDraft(page)).toEqual(["bot-shared"]);
+
+      const keyInput = page.node('[data-slot="quick-setup-api-key"]') as HTMLInputElement | null;
+      expect(keyInput).not.toBeNull();
+      const setValue = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(keyInput, "sk-test-quick-replace");
+        keyInput?.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      await page.click(page.node('[data-slot="quick-setup-create"]'));
+
+      expect(selectedDraft(page)).toEqual(["quick-bot-replace"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
     } finally {
       await page.cleanup();
     }
