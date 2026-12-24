@@ -359,16 +359,37 @@ describe("BotCompareCards", () => {
           showFreeHint: true,
         }),
       );
+      expect(m.container.querySelector('[role="radiogroup"]')).not.toBeNull();
       expect(m.container.querySelector('[data-choice="shared"]')).toBeNull();
       const radios = m.container.querySelectorAll('[role="radio"]');
       expect(radios.length).toBe(1);
       expect(m.container.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
+      const ownCard = m.container.querySelector('[data-slot="own-bot-card"]');
+      expect(ownCard).not.toBeNull();
+      expect(ownCard?.getAttribute("role")).toBe("radio");
+      expect(ownCard?.getAttribute("data-bot")).toBe("byok");
+      expect(ownCard?.getAttribute("aria-checked")).toBe("true");
       expect(m.container.textContent).toContain(t(locale, "onboarding.byokBotTitleSelfHosted"));
       expect(m.container.textContent).not.toContain(t(locale, "onboarding.byokBotTitle"));
       expect(m.container.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
       expect(m.container.querySelector('[data-slot="byok-advantage-badge"]')).toBeNull();
       expect(m.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
       expect(m.container.textContent).not.toContain("Credits");
+
+      const readOnlyCard = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          selfHosted: true,
+          eligibility: { allowed: true, reason: "not_in_plan", minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null },
+          estimates: null,
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: true,
+        }),
+      );
+      expect(readOnlyCard.container.querySelector('[data-slot="own-bot-card"]')?.getAttribute("aria-disabled")).toBe("true");
+      expect(readOnlyCard.container.querySelector('[data-slot="own-bot-card"]')?.getAttribute("aria-checked")).toBe("true");
     });
 
     test(`existing-byok-row stays hidden while shared is selected and shows only for BYOK in ${locale}`, async () => {

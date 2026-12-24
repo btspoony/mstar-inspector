@@ -817,11 +817,15 @@ describe("OnboardingPage scenarios", () => {
     expect(m2.container.textContent).toContain(t("en", "onboarding.page.errorGeneric"));
   });
 
-  test("initial admit status expired and fallback_required render recovery slots", async () => {
+  test("initial admit status expired and fallback_required render recovery slots and ticket-expired hint only", async () => {
     defaultFetch({ admit: makeAdmitBody(threeRepos(), { status: "expired", precheckDefault: false }) });
     const m = await mount(makeBoot());
     expect(m.container.querySelector('[data-slot="onboarding-expired"]')).not.toBeNull();
     expect(submitButton(m.container).disabled).toBe(true);
+    expect(m.container.querySelectorAll('[data-slot="onboarding-submit-hint"]')).toHaveLength(1);
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+      "Ticket expired — re-verify repositories first",
+    );
 
     defaultFetch({
       admit: makeAdmitBody([], { status: "fallback_required", precheckDefault: false }),
@@ -833,6 +837,37 @@ describe("OnboardingPage scenarios", () => {
     expect(link.getAttribute("href")).toBe(`${BASE}/apps?install=${APP_ID}`);
     expect(link.getAttribute("target")).toBeNull();
     expect(submitButton(m2.container).disabled).toBe(true);
+    expect(m2.container.querySelectorAll('[data-slot="onboarding-submit-hint"]')).toHaveLength(1);
+    expect(m2.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+      "Ticket expired — re-verify repositories first",
+    );
+  });
+
+  test("expired and fallback_required hints suppress bot hint even when bot not ready; Member gets no hint", async () => {
+    for (const status of ["expired", "fallback_required"] as const) {
+      defaultFetch({
+        setup: { bots: [] },
+        admit: makeAdmitBody([], { status, precheckDefault: false }),
+      });
+      const m = await mount(makeBoot());
+      const hints = m.container.querySelectorAll('[data-slot="onboarding-submit-hint"]');
+      expect(hints).toHaveLength(1);
+      expect(hints[0]?.textContent).toBe("Ticket expired — re-verify repositories first");
+      expect(m.container.textContent).not.toContain(t("en", "onboarding.page.submitHintByokNotReady"));
+      expect(m.container.textContent).not.toContain(t("en", "onboarding.page.submitHintSharedUnavailable"));
+    }
+
+    stubFetch((call) => {
+      if (call.url.includes("/api/setup/admit-state")) {
+        return { status: 200, body: makeAdmitBody(threeRepos(), { status: "expired", precheckDefault: false }) };
+      }
+      return { status: 200, body: makeSetupBody({ canManage: false }) };
+    });
+    const member = await mount(
+      makeBoot({ memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }] }),
+    );
+    expect(member.container.querySelector('[data-slot="onboarding-expired"]')).not.toBeNull();
+    expect(member.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
   });
 
   test("member-readonly (admit-state 401/403 for member): read-only notice, all inputs/buttons disabled, zero writes", async () => {
@@ -975,6 +1010,15 @@ describe("OnboardingPage scenarios", () => {
     });
     const m = await mount(makeBoot({ deploymentMode: "self-hosted" }));
     expect(m.container.querySelector('[data-choice="shared"]')).toBeNull();
+    expect(m.container.querySelectorAll('[role="radiogroup"]')).toHaveLength(1);
+    expect(m.container.querySelectorAll('[role="radio"]')).toHaveLength(1);
+    const ownCard = m.container.querySelector('[data-slot="own-bot-card"]');
+    expect(ownCard).not.toBeNull();
+    expect(ownCard?.getAttribute("role")).toBe("radio");
+    expect(ownCard?.getAttribute("data-bot")).toBe("byok");
+    expect(ownCard?.getAttribute("aria-checked")).toBe("true");
+    expect(ownCard?.getAttribute("aria-disabled")).toBe("false");
+    expect(ownCard?.textContent).toContain("Own Bot (API Key)");
     expect(m.container.textContent).toContain("Own Bot (API Key)");
     expect(m.container.textContent).not.toContain("Own Bot (BYOK)");
     expect(m.container.querySelectorAll('[data-slot="review-estimate-strip"]')).toHaveLength(0);
@@ -984,6 +1028,40 @@ describe("OnboardingPage scenarios", () => {
     expect(submitButton(m.container).disabled).toBe(true);
     expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).not.toBeNull();
     expect(calls.every((c) => !c.url.includes("/api/billing"))).toBe(true);
+  });
+
+  test("self-hosted own-Bot radio card is aria-disabled for read-only Member and localized in ZH", async () => {
+    stubFetch((call) => {
+      if (call.url.includes("/api/setup/admit-state")) {
+        return { status: 403, body: { error: "forbidden" } };
+      }
+      if (call.url.includes("/installation-setup")) {
+        return {
+          status: 200,
+          body: makeSetupBody({
+            canManage: false,
+            bots: [],
+            estimates: null,
+            eligibility: { allowed: true, reason: "not_in_plan", minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null },
+          }),
+        };
+      }
+      return { status: 200, body: {} };
+    });
+    const member = await mount(
+      makeBoot({
+        locale: "zh_CN",
+        deploymentMode: "self-hosted",
+        memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
+      }),
+    );
+    const ownCard = member.container.querySelector('[data-slot="own-bot-card"]');
+    expect(ownCard?.getAttribute("role")).toBe("radio");
+    expect(ownCard?.getAttribute("aria-checked")).toBe("true");
+    expect(ownCard?.getAttribute("aria-disabled")).toBe("true");
+    expect(ownCard?.textContent).toContain("自有 Bot（API Key）");
+    expect(member.container.querySelectorAll('[role="radio"]')).toHaveLength(1);
+    expect(submitButton(member.container).disabled).toBe(true);
   });
 });
 
@@ -1107,20 +1185,23 @@ describe("OnboardingPage locale parity on key copy", () => {
     expect(text).toContain(t("zh_CN", "onboarding.page.selectFiltered"));
   });
 
-  test("zh_CN expired face renders re-verify copy", async () => {
+  test("zh_CN expired face renders re-verify copy and ticket-expired submit hint", async () => {
     defaultFetch({ admit: makeAdmitBody(threeRepos(), { status: "expired" }) });
     const m = await mount(makeBoot({ locale: "zh_CN" }));
     expect(m.container.querySelector('[data-slot="onboarding-expired"]')?.textContent).toContain(
       t("zh_CN", "onboarding.page.reverifyRepos"),
+    );
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+      "授权票据已过期，请先重新验证仓库权限",
     );
   });
 });
 
 type VisualHarnessWin = Omit<Window, "fetch"> & {
   __ONBOARDING_HARNESS__: {
-    state: Record<string, unknown>;
+    state: Record<string, unknown> & { landedPath?: string | null };
     ready: Promise<void>;
-    measure: () => { billingRequests: number; setupCompleteRequests: number };
+    measure: () => { billingRequests: number; setupCompleteRequests: number; landedPath: string | null };
     unmount?: () => void;
   };
   __onboardingVisual: { billingRequests: number; setupCompleteRequests: number };
@@ -1248,12 +1329,13 @@ describe("onboarding-visual harness fixtures", () => {
     });
   });
 
-  test("free-existing-byok harness captures BYOK-selected state and one-click completion", async () => {
+  test("free-existing-byok harness submit lands on rendered TargetsPage without leaving the harness page", async () => {
     await withVisualHarness("view=complete-setup&scenario=free-existing-byok", async (win, doc) => {
       const assigned: string[] = [];
       win.location.assign = ((url: string | URL) => {
         assigned.push(String(url));
       }) as typeof win.location.assign;
+      const beforePath = win.location.pathname;
       expect(win.__onboardingVisual.setupCompleteRequests).toBe(0);
       expect(doc.querySelector('[data-slot="existing-byok-row"]')).toBeNull();
 
@@ -1264,8 +1346,137 @@ describe("onboarding-visual harness fixtures", () => {
       expect(submit.disabled).toBe(false);
       await click(submit);
       expect(win.__onboardingVisual.setupCompleteRequests).toBe(1);
-      expect(assigned).toEqual(["/dashboard/ws_synth_visual/repos"]);
+      expect(win.__ONBOARDING_HARNESS__.measure().setupCompleteRequests).toBe(1);
+      // Intercepted landing keeps the page on the harness URL and records the target path.
+      expect(assigned).toEqual([]);
+      expect(win.location.pathname).toBe(beforePath);
+      expect(win.__ONBOARDING_HARNESS__.measure().landedPath).toBe("/dashboard/ws_synth_visual/repos");
+      expect(win.__ONBOARDING_HARNESS__.state.landedPath).toBe("/dashboard/ws_synth_visual/repos");
+
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        await act(async () => {
+          await Bun.sleep(0);
+        });
+        if (doc.querySelector('[data-slot="repos-onboarding-card"]') !== null) break;
+      }
+      expect(doc.querySelector('[data-slot="onboarding-submit"]')).toBeNull();
+      expect(doc.querySelector('[data-slot="onboarding-landed-targets"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).not.toBeNull();
+      expect(doc.body.textContent).toContain(t("en", "targets.allRepositories"));
     });
+  });
+
+  test("submit from shared-eligible scenario posts once and renders TargetsPage landing in place", async () => {
+    await withVisualHarness("view=complete-setup&scenario=free-eligible-3repos", async (win, doc) => {
+      expect(win.__onboardingVisual.setupCompleteRequests).toBe(0);
+      const submit = doc.querySelector<HTMLButtonElement>('[data-slot="onboarding-submit"]')!;
+      expect(submit.disabled).toBe(false);
+      await click(submit);
+      expect(win.__ONBOARDING_HARNESS__.measure().setupCompleteRequests).toBe(1);
+      expect(win.__ONBOARDING_HARNESS__.measure().landedPath).toBe("/dashboard/ws_synth_visual/repos");
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        await act(async () => {
+          await Bun.sleep(0);
+        });
+        if (doc.querySelector('[data-slot="repos-onboarding-card"]') !== null) break;
+      }
+      expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="repos-onboarding-pill"]')?.textContent).toBe("< 30s · 1 OAuth");
+      expect(doc.querySelector('[data-slot="onboarding-submit"]')).toBeNull();
+      expect(win.location.pathname).toBe("/dashboard/ws_synth_visual/onboarding");
+    });
+  });
+
+  test("failure-recovery harness fixture is shared-eligible, byok-false, expired, and drives invalid_key recovery in place", async () => {
+    await withVisualHarness("view=complete-setup&scenario=failure-recovery", async (win, doc) => {
+      const setup = (await (
+        await win.fetch(`/dashboard/ws_synth_visual/api/apps/${APP_ID}/installation-setup`)
+      ).json()) as { shared_bot_eligibility: { allowed: boolean; reason: string }; bots: InstallationBotChoice[] };
+      expect(setup.shared_bot_eligibility.allowed).toBe(true);
+      expect(setup.shared_bot_eligibility.reason).toBe("eligible");
+      expect(setup.bots.filter((b) => b.owned && b.readiness.ready)).toHaveLength(0);
+
+      const admit = await (
+        await win.fetch("/dashboard/ws_synth_visual/api/setup/admit-state")
+      ).json() as SetupAdmitState;
+      expect(admit.status).toBe("expired");
+      expect(admit.precheckDefault).toBe(false);
+      expect(admit.repositories).toHaveLength(3);
+
+      // Shared is eligible (no 30/20/10 lock), admit expired drives the ticket hint only.
+      expect(doc.querySelector('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(doc.body.textContent).not.toContain("25 days remaining");
+      expect(doc.body.textContent).not.toContain("10 days remaining");
+      expect(doc.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+        "Ticket expired — re-verify repositories first",
+      );
+
+      // Collector-driven Quick Setup: select BYOK -> paste key -> verify -> invalid_key -> retry -> models.
+      await click(doc.querySelector('[data-choice="byok"]'));
+      const keyInput = doc.querySelector<HTMLInputElement>('[data-slot="quick-setup-api-key"]')!;
+      expect(keyInput).not.toBeNull();
+      await setInput({ win } as unknown as Mounted, keyInput, "sk-synthetic-invalid-key");
+
+      await click(doc.querySelector('[data-slot="quick-setup-verify"]'));
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (doc.querySelector('[role="alert"]')?.textContent?.includes(t("en", "onboarding.failureInvalidKeyTitle"))) break;
+        await act(async () => {
+          await Bun.sleep(0);
+        });
+      }
+      expect(doc.querySelector('[role="alert"]')?.textContent).toContain(
+        t("en", "onboarding.failureInvalidKeyTitle"),
+      );
+      expect(doc.querySelector<HTMLInputElement>('[data-slot="quick-setup-api-key"]')?.value).toBe(
+        "sk-synthetic-invalid-key",
+      );
+
+      await click(doc.querySelector('[data-slot="quick-setup-retry-verify"]'));
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (doc.querySelector('[data-slot="quick-setup-models"]') !== null) break;
+        await act(async () => {
+          await Bun.sleep(0);
+        });
+      }
+      expect(doc.querySelector('[data-slot="quick-setup-models"]')).not.toBeNull();
+      await click(doc.querySelector('[data-slot="quick-setup-create"]'));
+      await flush();
+      // Created BYOK bot becomes ready, but expired admit still gates submit with the ticket hint.
+      expect(doc.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+        "Ticket expired — re-verify repositories first",
+      );
+      expect(doc.body.textContent).not.toContain(t("en", "onboarding.page.submitHintByokNotReady"));
+    });
+  });
+
+  test("byokRateBps query parameter drives non-12.5 estimate ratios while default stays 800 (12.5×)", async () => {
+    await withVisualHarness("view=complete-setup&scenario=free-eligible-3repos", async (win) => {
+      const est = win.__ONBOARDING_HARNESS__.state.estimates as ReviewEstimates;
+      expect(est.byokRateBps).toBe(800);
+      expect(est.byok.standard.reviews).toBe(125);
+      expect(est.shared.standard.reviews).toBe(10);
+    });
+    for (const [bps, byokStandard] of [[1000, 100], [500, 200]] as const) {
+      await withVisualHarness(
+        `view=complete-setup&scenario=free-eligible-3repos&byokRateBps=${bps}`,
+        async (win, doc) => {
+          const est = win.__ONBOARDING_HARNESS__.state.estimates as ReviewEstimates;
+          expect(est.byokRateBps).toBe(bps);
+          expect(est.byok.standard.reviews).toBe(byokStandard);
+          expect(byokStandard / est.shared.standard.reviews).toBeCloseTo(10000 / bps, 2);
+          expect(doc.querySelector('[data-slot="byok-advantage-badge"]')?.textContent).not.toContain("12.5");
+        },
+      );
+    }
+    await withVisualHarness("view=plan-usage&scenario=free-eligible-3repos&byokRateBps=1000", async (_win, doc) => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (doc.querySelector('[data-slot="plan-usage-byok-advantage"]') !== null) break;
+        await act(async () => {
+          await Bun.sleep(0);
+        });
+      }
+      expect(doc.querySelector('[data-slot="plan-usage-byok-advantage"]')?.textContent).toBe("BYOK ~10×");
+    }, "/dashboard/ws_synth_visual/settings");
   });
 
   test("fallback_required admit selector and quota_exhausted / unreachable verify error selectors", async () => {
@@ -1326,10 +1537,14 @@ describe("onboarding-visual harness fixtures", () => {
     }, "/dashboard/ws_synth_visual/repos");
 
     await withVisualHarness("view=app-detail&scenario=self-hosted", async (win, doc) => {
-      // Real InstalledChainSection markup (header + table grid), fed chain={allChainRows} incl. a shared row.
+      // Real InstalledAppFace mounts header metric band + InstalledChainSection fed chain={allChainRows}.
       const chain = doc.querySelector('[data-slot="installed-chain"]')!;
       expect(chain).not.toBeNull();
       expect(doc.querySelector('[data-slot="installed-chain-header"]')).not.toBeNull();
+      const band = doc.querySelector('[data-slot="metric-band"]');
+      expect(band?.textContent).toContain(t("en", "appDetail.installed.metricMounted"));
+      expect(band?.textContent).not.toContain(t("en", "appDetail.installed.metricSpend"));
+      expect(doc.querySelectorAll('[data-slot="metric-value"]')[0]?.textContent).toBe("1");
       const text = chain.textContent ?? "";
       expect(text).toContain("studio-byok-bot");
       expect(text).not.toContain("Official Shared Reviewer");
@@ -1379,9 +1594,29 @@ describe("onboarding-visual harness fixtures", () => {
     await withVisualHarness("view=bots-install&scenario=self-hosted", async (win, doc) => {
       expect(doc.querySelector('[data-slot="install-bot-choice"]')).not.toBeNull();
       expect(doc.querySelector('[data-choice="shared"]')).toBeNull();
+      const botsList = doc.querySelector('[data-overflow-probe="bots-list"]');
+      for (let attempt = 0; attempt < 100 && !(botsList?.textContent ?? "").includes("studio-byok-bot"); attempt += 1) {
+        await act(async () => {
+          await Bun.sleep(0);
+        });
+      }
+      expect(botsList?.textContent).toContain("studio-byok-bot");
+      expect(botsList?.textContent).not.toContain("Official Shared Reviewer");
+      expect(botsList?.textContent).not.toContain(t("en", "bots.list.sharedSection"));
       expect(win.__onboardingVisual.billingRequests).toBe(0);
       expect(win.__ONBOARDING_HARNESS__.measure().billingRequests).toBe(0);
     }, "/dashboard/ws_synth_visual/bots");
+
+    // Ready owned bot drives AppInstallationFlow self-hosted draft/confirm and header metrics on SaaS.
+    await withVisualHarness("view=app-install&scenario=self-hosted", async (_win, doc) => {
+      expect(doc.querySelector('[data-slot="own-bot-card"], [data-choice="byok"]')).not.toBeNull();
+    });
+    await withVisualHarness("view=app-detail&scenario=free-eligible-3repos", async (_win, doc) => {
+      const band = doc.querySelector('[data-slot="metric-band"]');
+      expect(band?.textContent).toContain(t("en", "appDetail.installed.metricMounted"));
+      expect(band?.textContent).toContain(t("en", "appDetail.installed.metricSpend"));
+      expect(doc.querySelectorAll('[data-slot="metric-value"]')[0]?.textContent).toBe("2");
+    }, "/dashboard/ws_synth_visual/apps/app-row-1");
   });
 
   test("member-readonly sharedChoice eligible follows plan eligibility, not viewer role", async () => {

@@ -376,6 +376,7 @@ export const en = {
       submitHintByokNotReady: "Verify an API Key or select an existing ready BYOK Bot first",
       submitHintSharedUnavailable: "Shared Bot is unavailable — choose your own Bot",
       submitHintNoRepo: "Select at least 1 repository",
+      submitHintTicketExpired: "Ticket expired — re-verify repositories first",
       sharedNotInPlan:
         "The official shared Bot is not included in your plan. Switched to BYOK — verify a key or choose an existing ready Bot.",
       errorRepoNotAdmitted:
@@ -549,6 +550,7 @@ export const en = {
       stepGroupLabel: "Setup steps",
       stepInstall: "Install GitHub App",
       stepConfigure: "Pick Bot & enable repos",
+      pill: "< 30s · 1 OAuth",
       title: "Install the official app and start reviewing in 1 step",
       description:
         "Install in the same tab on GitHub and return via a single OAuth to a 1-screen finish page to choose your Bot and confirm repositories.",
@@ -1118,6 +1120,7 @@ export const en = {
     planUsageRecordsHeading: "Billing and credit records",
     planUsageMoreActions: "More subscription actions",
     planUsageEstimateHeading: "Estimated review capacity",
+    planUsageByokAdvantage: "BYOK ~{multiple}×",
     planUsageEligibilityEligible: "Shared Bot: Eligible ({minDays} days met)",
     planUsageEligibilityTooNew:
       "Shared Bot: under {minDays} days · {remainingDays} days remaining",

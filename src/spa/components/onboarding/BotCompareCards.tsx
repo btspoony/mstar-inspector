@@ -229,6 +229,8 @@ export function BotCompareCards({
       <div
         role="radio"
         data-choice="byok"
+        data-bot="byok"
+        data-slot={selfHosted ? "own-bot-card" : undefined}
         aria-checked={selected === "byok"}
         aria-disabled={readOnly}
         tabIndex={readOnly ? -1 : 0}

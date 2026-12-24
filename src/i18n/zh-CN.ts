@@ -339,6 +339,7 @@ export const zhCN: WorkspaceDictionary = {
       submitHintByokNotReady: "请先验证 API Key 或选用已就绪的 BYOK Bot",
       submitHintSharedUnavailable: "官方共享 Bot 当前不可用，请切换自有 Bot",
       submitHintNoRepo: "请至少勾选 1 个仓库",
+      submitHintTicketExpired: "授权票据已过期，请先重新验证仓库权限",
       sharedNotInPlan: "当前套餐不含官方共享 Bot，已切换为自有 Bot（BYOK）。请验证 Key 或选用已就绪的 Bot。",
       errorRepoNotAdmitted: "所选仓库已不在当前工作区可接入列表中。您的选择已保留，请调整后重试。",
       errorInvalidSelection: "Bot 或仓库选择未被接受，请检查选择后重试。",
@@ -499,6 +500,7 @@ export const zhCN: WorkspaceDictionary = {
       stepGroupLabel: "安装步骤",
       stepInstall: "安装 GitHub App",
       stepConfigure: "选 Bot 并启用仓库",
+      pill: "< 30s · 1 次授权",
       title: "安装官方应用，1 步完成首装",
       description:
         "同标签页跳转 GitHub 完成安装后，自动通过单次 OAuth 返回 1 屏完成页：选择官方共享 Bot 或自带 Key，并确认要启用的仓库。",
@@ -1040,6 +1042,7 @@ export const zhCN: WorkspaceDictionary = {
     planUsageRecordsHeading: "账单与额度记录",
     planUsageMoreActions: "更多订阅操作",
     planUsageEstimateHeading: "可用审查次数估算",
+    planUsageByokAdvantage: "BYOK 约 {multiple}×",
     planUsageEligibilityEligible: "共享 Bot：已满足 {minDays} 天",
     planUsageEligibilityTooNew: "共享 Bot：未满 {minDays} 天 · 还差 {remainingDays} 天",
     planUsageEligibilityUnverified: "共享 Bot：需重新验证 GitHub 登录",

@@ -186,6 +186,13 @@ export function OnboardingPage({ boot }: { boot: SpaBoot }) {
 
 type Notice = { kind: "error" | "warn" | "success"; message: string };
 
+/** Indirection point so non-browser harnesses can intercept post-submit landing. */
+export const onboardingNavigation = {
+  assign(href: string): void {
+    window.location.assign(href);
+  },
+};
+
 function OnboardingView({
   boot,
   base,
@@ -313,7 +320,7 @@ function OnboardingView({
       if (status === 200) {
         try {
           if (parseSetupComplete(JSON.parse(body)) !== null) {
-            window.location.assign(`${base}/repos`);
+            onboardingNavigation.assign(`${base}/repos`);
             return;
           }
         } catch {
@@ -416,28 +423,22 @@ function OnboardingView({
         </h2>
 
         {isSelfHosted ? (
-          <div className="flex flex-col gap-3 rounded-xl border border-(--border-subtle) bg-card p-4 text-card-foreground">
-            <h3 className="text-sm font-semibold">{t(locale, "onboarding.byokBotTitleSelfHosted")}</h3>
-            <p className="text-xs text-muted-foreground">{t(locale, "onboarding.byokBotSubtitle")}</p>
-            {existingByokBot !== null ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-xs">
-                <span className="font-medium">{existingByokBot.name}</span>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={useExisting ? "default" : "outline"}
-                  data-slot="use-existing-byok"
-                  disabled={!canManage}
-                  onClick={() => {
-                    setUseExisting(true);
-                    setChoice("byok");
-                  }}
-                >
-                  {t(locale, "onboarding.useExistingByok")}
-                </Button>
-              </div>
-            ) : null}
-          </div>
+          <BotCompareCards
+            locale={locale}
+            base={base}
+            selfHosted
+            eligibility={eligibility}
+            estimates={estimates}
+            selected={choice}
+            onSelect={selectChoice}
+            readOnly={!canManage}
+            existingByokBot={existingByokBot}
+            onUseExistingByok={() => {
+              if (!canManage) return;
+              setUseExisting(true);
+              setChoice("byok");
+            }}
+          />
         ) : (
           <BotCompareCards
             locale={locale}
@@ -633,7 +634,11 @@ function OnboardingView({
       </section>
 
       <div className="flex flex-wrap items-center justify-end gap-3 border-t border-(--border-subtle) pt-4">
-        {canManage && (!botReady || (admit?.status === "ready" && repoIds.length === 0)) ? (
+        {canManage && (admit?.status === "expired" || admit?.status === "fallback_required") ? (
+          <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
+            {t(locale, "onboarding.page.submitHintTicketExpired")}
+          </p>
+        ) : canManage && (!botReady || (admit?.status === "ready" && repoIds.length === 0)) ? (
           <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
             {botReady
               ? t(locale, "onboarding.page.submitHintNoRepo")

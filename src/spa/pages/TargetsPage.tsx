@@ -371,6 +371,14 @@ export function TargetsView({
                     </span>
                     <span>{t(locale, "targets.emptyOnboarding.stepConfigure")}</span>
                   </span>
+                  {!isSelfHosted ? (
+                    <span
+                      data-slot="repos-onboarding-pill"
+                      className="ml-auto inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
+                    >
+                      {t(locale, "targets.emptyOnboarding.pill")}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="flex flex-col gap-1">
                   <h2 className="text-base font-semibold">

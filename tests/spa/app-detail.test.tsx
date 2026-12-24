@@ -21,7 +21,7 @@ import {
   type SettingsPayload,
   type SettingsUntargetedPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailPage, AppDetailView, loadAppDetail } from "../../src/spa/pages/AppDetailPage";
+import { AppDetailPage, AppDetailView, loadAppDetail, TargetHeader } from "../../src/spa/pages/AppDetailPage";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { apiBase } from "../../src/spa/workspace-base";
 import { APP_VERSION } from "../../src/version";
@@ -198,6 +198,52 @@ function renderDetail(payload: SettingsPayload, tab: AppDetailTab = "settings") 
     }),
   );
 }
+
+describe("TargetHeader mounted bots metric on self-hosted", () => {
+  const chain = [
+    chainRow({ position: 1, bot_id: "bot-shared-1", name: "Shared", owned: false }),
+    chainRow({ position: 2, bot_id: "bot-own-1", name: "Owned One", owned: true }),
+    chainRow({ position: 3, bot_id: "bot-own-2", name: "Owned Two", owned: true }),
+  ];
+  const base = { ...managePayload, chain, installations: [] };
+
+  test("self-hosted counts only owned chain rows; SaaS counts the full chain", async () => {
+    for (const [deploymentMode, expected] of [["self-hosted", "2"], ["saas", "3"]] as const) {
+      await withMarkup(
+        renderToStaticMarkup(
+          createElement(TargetHeader, {
+            locale: "en",
+            appId: "app-demo",
+            payload: base,
+            deploymentMode,
+          }),
+        ),
+        (container) => {
+          const band = container.querySelector('[data-slot="metric-band"]');
+          expect(band?.textContent).toContain(t("en", "appDetail.metricMountedBots"));
+          const values = [...container.querySelectorAll('[data-slot="metric-value"]')].map((el) => el.textContent);
+          expect(values).toEqual(["0", expected]);
+        },
+      );
+
+      // AppDetailView forwards deploymentMode to TargetHeader on the creator face.
+      const full = renderToStaticMarkup(
+        createElement(AppDetailView, {
+          locale: "en",
+          appId: "app-demo",
+          payload: base,
+          notice: null,
+          search,
+          deploymentMode,
+          onReload: noReload,
+          onSearch: noSearch,
+        }),
+      );
+      expect(full).toContain(`data-slot="metric-value"`);
+      expect(full).toContain(`>${expected}</span>`);
+    }
+  });
+});
 
 describe("settings payload parser — the target-owned slice is all-or-nothing", () => {
   test("a face naming a target carries its pause state; a target-less face carries neither, and a half slice is refused", () => {

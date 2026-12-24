@@ -504,6 +504,14 @@ function SaasPlanUsage({
   });
   const checkout = actions.checkout;
   const labels = billingActionLabels(locale, workspaceName, checkout);
+  const advantageMultiple =
+    usage.review_estimates != null && usage.review_estimates.shared.standard.reviews > 0
+      ? Number(
+          (
+            usage.review_estimates.byok.standard.reviews / usage.review_estimates.shared.standard.reviews
+          ).toFixed(2),
+        )
+      : null;
   const heroSubtitle =
     view.kind === "free"
       ? t(locale, "workspace.planUsageResetOn", { date: nextUtcMonthStart(usage.month) })
@@ -655,6 +663,19 @@ function SaasPlanUsage({
           aria-label={t(locale, "workspace.planUsageEstimateHeading")}
           className="flex flex-col gap-(--spacing-4)"
         >
+          {advantageMultiple !== null ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-semibold text-foreground">
+                {t(locale, "workspace.planUsageEstimateHeading")}
+              </span>
+              <span
+                data-slot="plan-usage-byok-advantage"
+                className="inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
+              >
+                {t(locale, "workspace.planUsageByokAdvantage", { multiple: advantageMultiple })}
+              </span>
+            </div>
+          ) : null}
           <ReviewEstimateStrip locale={locale} estimates={usage.review_estimates} variant="full" />
         </section>
       ) : null}

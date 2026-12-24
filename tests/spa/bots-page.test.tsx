@@ -782,6 +782,31 @@ describe("CP2 memo-002 Bots list parity", () => {
     }
   });
 
+  test("self-hosted BotsSections renders owned group only — no shared group band or shared rows", () => {
+    const p: UsableBotsPayload = {
+      ...payload([OWNED, SHARED]),
+      shared_bot_allowed: true,
+      shared_bot_eligibility: {
+        allowed: true,
+        reason: "not_in_plan",
+        minGithubAgeDays: 0,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
+    };
+    const html = render(p, true, "en", { deploymentMode: "self-hosted", planId: null });
+    expect(html).toContain(OWNED.name);
+    expect(html).toContain(t("en", "bots.list.ownedSection"));
+    expect(html).not.toContain(SHARED.name);
+    expect(html).not.toContain(t("en", "bots.list.sharedSection"));
+    expect(html).not.toContain('data-slot="shared-free-notice"');
+
+    // Control: SaaS with the same payload keeps the shared band and row.
+    const saas = render(p, true, "en", { deploymentMode: "saas", planId: "pro" });
+    expect(saas).toContain(t("en", "bots.list.sharedSection"));
+    expect(saas).toContain(SHARED.name);
+  });
+
   test("self-hosted and Unlimited suppress the Free/Pro shared upgrade notice", async () => {
     const legacyLocked = { ...payload([OWNED]), shared_bot_allowed: false };
     for (const extra of [

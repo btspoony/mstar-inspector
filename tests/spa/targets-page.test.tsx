@@ -445,7 +445,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
 
   test("renders the 2-step card alongside the fixed row and the existing EmptyState semantics", () => {
     const raw = renderEmpty({ installHref: installUrl, canManage: true });
-    const markup = raw.replaceAll("&amp;", "&");
+    const markup = raw.replaceAll("&amp;", "&").replaceAll("&lt;", "<");
     expect(markup).toContain('data-slot="repos-onboarding-card"');
     expect(markup).toContain(`aria-label="${t("en", "targets.emptyOnboarding.stepGroupLabel")}"`);
     expect(markup).toContain(t("en", "targets.emptyOnboarding.stepInstall"));
@@ -460,6 +460,44 @@ describe("the zero-target onboarding card (Task 3)", () => {
     expect(primary?.[0]).not.toContain("target=");
     expect(markup).toContain('data-slot="repos-onboarding-manage" href="/dashboard/acme/apps"');
     expect(markup).toContain(t("en", "targets.emptyOnboarding.manage"));
+    const pill = /<span [^>]*data-slot="repos-onboarding-pill"[^>]*>([\s\S]*?)<\/span>/.exec(markup);
+    expect(pill).not.toBeNull();
+    expect(pill?.[1]).toBe("< 30s · 1 OAuth");
+    expect(pill?.[0]).toContain("ml-auto");
+  });
+
+  test("SaaS empty card renders the ZH < 30s · 1 次授权 pill in the stepper; self-hosted renders no pill", () => {
+    const zhMarkup = withLocation("/dashboard/acme/repos", () =>
+      renderToStaticMarkup(
+        createElement(TargetsView, {
+          locale: "zh_CN",
+          state: "ok",
+          targets: [],
+          onRetry: () => {},
+          deploymentMode: "saas",
+          onboarding: { installHref: installUrl, canManage: true },
+        }),
+      ),
+    ).replaceAll("&lt;", "<");
+    expect(zhMarkup).toContain('data-slot="repos-onboarding-pill"');
+    expect(zhMarkup).toContain("< 30s · 1 次授权");
+
+    for (const locale of ["en", "zh_CN"] as const) {
+      const shMarkup = withLocation("/dashboard/acme/repos", () =>
+        renderToStaticMarkup(
+          createElement(TargetsView, {
+            locale,
+            state: "ok",
+            targets: [],
+            onRetry: () => {},
+            deploymentMode: "self-hosted",
+            onboarding: { installHref: installUrl, canManage: true },
+          }),
+        ),
+      ).replaceAll("&lt;", "<");
+      expect(shMarkup).not.toContain('data-slot="repos-onboarding-pill"');
+      expect(shMarkup).not.toContain("< 30s");
+    }
   });
 
   test("renders a fallback button instead of an install link when installHref is null", () => {
@@ -666,6 +704,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
         expect(text).toContain(expected.title);
         expect(text).toContain(expected.description);
         expect(text).not.toContain("< 30s");
+        expect(card?.querySelector('[data-slot="repos-onboarding-pill"]')).toBeNull();
         expect(text).not.toContain(t(locale, "targets.emptyOnboarding.title"));
         expect(text).not.toContain(t(locale, "targets.emptyOnboarding.primary"));
         expect(text).not.toContain("Credits");

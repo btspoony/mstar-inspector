@@ -1174,10 +1174,12 @@ const BLOCKED_REASON_KEYS = {
 export function TargetHeader({
   locale,
   payload,
+  deploymentMode = "saas",
 }: {
   locale: SpaBoot["locale"];
   appId: string;
   payload: SettingsPayload;
+  deploymentMode?: SpaBoot["deploymentMode"];
 }) {
   const pill = appStatusPill(locale, payload.app);
   const blockedMessage =
@@ -1185,10 +1187,11 @@ export function TargetHeader({
       ? t(locale, BLOCKED_REASON_KEYS[payload.blocked_reason])
       : null;
   const chain = payload.chain ?? [];
+  const visibleChain = deploymentMode === "self-hosted" ? chain.filter((row) => row.owned) : chain;
   const metrics: Metric[] = payload.can_manage && !payload.blocked
     ? [
         { key: t(locale, "settings.installations"), value: payload.installations.length },
-        { key: t(locale, "appDetail.metricMountedBots"), value: mountedBotCount(chain) },
+        { key: t(locale, "appDetail.metricMountedBots"), value: mountedBotCount(visibleChain) },
       ]
     : [];
   return (
@@ -1340,7 +1343,12 @@ export function AppDetailView({
   if (!payload.can_manage) {
     return (
       <div className="flex flex-col gap-6">
-        <TargetHeader locale={locale} appId={appId} payload={payload} />
+        <TargetHeader
+          locale={locale}
+          appId={appId}
+          payload={payload}
+          deploymentMode={deploymentMode}
+        />
         {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
         <SettingsView locale={locale} payload={payload} />
       </div>
@@ -1354,7 +1362,12 @@ export function AppDetailView({
   }
   return (
     <div className="flex flex-col gap-6">
-      <TargetHeader locale={locale} appId={appId} payload={payload} />
+      <TargetHeader
+        locale={locale}
+        appId={appId}
+        payload={payload}
+        deploymentMode={deploymentMode}
+      />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       <Tabs value={search.tab} onValueChange={onTabChange} className="gap-(--spacing-4)">
         <TabsList

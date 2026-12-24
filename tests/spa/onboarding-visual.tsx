@@ -1,20 +1,21 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { initLocaleMessages } from "../../src/i18n/load";
 import type { Locale } from "../../src/i18n/resolve";
 import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
 import { clearQueryCache } from "../../src/spa/query-cache";
-import { OnboardingPage } from "../../src/spa/pages/OnboardingPage";
+import { OnboardingPage, onboardingNavigation } from "../../src/spa/pages/OnboardingPage";
 import { TargetsPage } from "../../src/spa/pages/TargetsPage";
 import { WorkspacePlanUsage } from "../../src/spa/pages/WorkspacePlanUsage";
 import { BotsPage } from "../../src/spa/pages/BotsPage";
 import { AppInstallationFlow } from "../../src/spa/pages/AppInstallationFlow";
 import { BotSettingsView } from "../../src/spa/pages/BotSettingsPage";
 import { BotDetailPage } from "../../src/spa/pages/BotDetailPage";
-import { InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
+import { InstalledAppFace } from "../../src/spa/pages/AppDetailPage";
 import {
   parseBotSettings,
+  parseSettings,
   type AppChainEntry,
   type InstallationBotChoice,
   type ReviewEstimates,
@@ -27,6 +28,7 @@ type OnboardingHarnessMeasure = {
   containerOverflows: Array<{ slot: string; overflow: number }>;
   billingRequests: number;
   setupCompleteRequests: number;
+  landedPath: string | null;
 };
 
 type OnboardingHarness = {
@@ -117,6 +119,8 @@ const viewportMatch = /^(\d+)x(\d+)$/.exec(viewportParam);
 const viewport = viewportMatch
   ? { width: Number(viewportMatch[1]), height: Number(viewportMatch[2]) }
   : { width: 1440, height: 900 };
+const byokRateParam = Number(params.get("byokRateBps"));
+const byokRateBps = Number.isFinite(byokRateParam) && byokRateParam > 0 ? byokRateParam : 800;
 
 const workspaceRef = "ws_synth_visual";
 const BASE = `/dashboard/${workspaceRef}`;
@@ -206,9 +210,10 @@ const ELIGIBLE: SharedBotEligibility = {
   remainingDays: null,
 };
 
-function makeEstimates(sharedStandard: number, byokStandard: number): ReviewEstimates {
+function makeEstimates(sharedStandard: number): ReviewEstimates {
+  const byokStandard = Math.round((sharedStandard * 10000) / byokRateBps);
   return {
-    byokRateBps: 800,
+    byokRateBps,
     shared: {
       quick: { costMicros: 500_000, reviews: sharedStandard * 2 },
       standard: { costMicros: 1_000_000, reviews: sharedStandard },
@@ -232,14 +237,6 @@ const eligibility: SharedBotEligibility = ((): SharedBotEligibility => {
         minGithubAgeDays: 30,
         currentAccountAgeDays: 5,
         remainingDays: 25,
-      };
-    case "failure-recovery":
-      return {
-        allowed: false,
-        reason: "account_too_new",
-        minGithubAgeDays: 30,
-        currentAccountAgeDays: 20,
-        remainingDays: 10,
       };
     case "free-age-unverified":
       return {
@@ -274,10 +271,10 @@ const eligibility: SharedBotEligibility = ((): SharedBotEligibility => {
 const estimates: ReviewEstimates | null = noEstimates
   ? null
   : scenario === "pro-topup-240"
-    ? makeEstimates(240, 3_000)
+    ? makeEstimates(240)
     : scenario.startsWith("pro-")
-      ? makeEstimates(100, 1_250)
-      : makeEstimates(10, 125);
+      ? makeEstimates(100)
+      : makeEstimates(10);
 
 function sharedChoice(): InstallationBotChoice {
   return {
@@ -308,7 +305,7 @@ function ownedChoice(id: string, name: string, ready = true): InstallationBotCho
 
 function setupBots(): InstallationBotChoice[] {
   // B1 listUsableBots serves owned + shared rows with eligible = owned || eligibility.allowed.
-  if (scenario === "self-hosted") return [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", false), sharedChoice()];
+  if (scenario === "self-hosted") return [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", true), sharedChoice()];
   if (scenario === "free-existing-byok") {
     return [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")];
   }
@@ -619,9 +616,58 @@ const botSettingsForMount = (() => {
   return parsed;
 })();
 
+const settingsPayloadForDetail = (() => {
+  const parsed = parseSettings({
+    viewer_relation: "installed",
+    can_manage: canManage,
+    can_edit_chain: canManage,
+    workspace_id: workspaceRef,
+    rp_per_credit: 1000,
+    blocked: false,
+    blocked_reason: null,
+    installation: null,
+    installations: [],
+    chain: allChainRows,
+    app: {
+      id: "app-row-1",
+      github_app_id: APP_ID,
+      name: "mstar-inspector",
+      status: "active",
+      created_by: "synthetic.visual",
+      created_at: "2026-12-01 00:00:00",
+      github_name: "mstar-inspector",
+      github_slug: "mstar-inspector",
+      github_description: null,
+      github_html_url: null,
+      github_avatar_url: null,
+      github_metadata_synced_at: null,
+      github_visibility: "unknown",
+      scope: "owned",
+      sandbox_image_id: "omp",
+    },
+    official_workspace: true,
+    can_configure_bot: true,
+    keys: [],
+    model_chain: null,
+    model_roles: {},
+    model_chains: [],
+    custom_providers: [],
+    configured_providers: [],
+    provider_catalog_version: "fixture-catalog",
+    provider_eligibility: {},
+    model_role_ids: [],
+    custom_provider_api_ids: [],
+    sandbox_images: [{ id: "omp", enabled: true }],
+  });
+  if (parsed === null) throw new Error("synthetic SettingsPayload fixture failed to parse");
+  return parsed;
+})();
+
 let billingRequests = 0;
 let setupCompleteRequests = 0;
 let verifyAttempts = 0;
+let landedPath: string | null = null;
+const landingListeners = new Set<(path: string | null) => void>();
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -689,7 +735,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 clearQueryCache();
 
-function SurfaceBody() {
+function SurfaceBody({ landed }: { landed: string | null }) {
   switch (view) {
     case "repos-empty":
       return (
@@ -700,7 +746,13 @@ function SurfaceBody() {
     case "complete-setup":
       return (
         <div data-overflow-probe="complete-setup" className="flex min-w-0 flex-col gap-6">
-          <OnboardingPage boot={boot} />
+          {landed !== null ? (
+            <div data-slot="onboarding-landed-targets" data-landed-path={landed}>
+              <TargetsPage boot={boot} />
+            </div>
+          ) : (
+            <OnboardingPage boot={boot} />
+          )}
         </div>
       );
     case "plan-usage":
@@ -755,15 +807,14 @@ function SurfaceBody() {
     case "app-detail":
       return (
         <div data-overflow-probe="app-detail" className="flex min-w-0 flex-col gap-6">
-          <InstalledChainSection
+          <InstalledAppFace
             locale={locale}
             appId="app-row-1"
-            chain={allChainRows}
-            canEditChain={canManage}
+            payload={settingsPayloadForDetail}
+            notice={null}
             usableBots={[]}
-            rpPerCredit={1000}
             deploymentMode={deploymentMode}
-            onReordered={async () => true}
+            onReload={async () => true}
           />
         </div>
       );
@@ -785,19 +836,24 @@ function SurfaceBody() {
 const mountedGate = Promise.withResolvers<void>();
 
 function App() {
+  const [landed, setLanded] = useState<string | null>(landedPath);
   useEffect(() => {
     mountedGate.resolve();
+    landingListeners.add(setLanded);
+    return () => {
+      landingListeners.delete(setLanded);
+    };
   }, []);
   return (
     <div data-overflow-probe="harness-page" className="min-h-svh bg-(--surface-page) text-(--text-primary)">
       <Layout boot={boot} pathname={window.location.pathname} flash={null}>
-        <SurfaceBody />
+        <SurfaceBody landed={landed} />
       </Layout>
     </div>
   );
 }
 
-const state = {
+const state: Record<string, unknown> & { landedPath: string | null } = {
   view,
   scenario,
   viewport,
@@ -808,13 +864,24 @@ const state = {
   role,
   estimates,
   eligibility,
+  landedPath,
+};
+
+const defaultAssign = onboardingNavigation.assign;
+onboardingNavigation.assign = (href: string) => {
+  landedPath = new URL(href, window.location.origin).pathname;
+  state.landedPath = landedPath;
+  for (const listener of landingListeners) listener(landedPath);
 };
 
 let unmountHarness: () => void = () => {};
 window.__ONBOARDING_HARNESS__ = {
   state,
   ready: mountedGate.promise,
-  unmount: () => unmountHarness(),
+  unmount: () => {
+    onboardingNavigation.assign = defaultAssign;
+    unmountHarness();
+  },
   measure: () => {
     const root = document.documentElement;
     return {
@@ -825,6 +892,7 @@ window.__ONBOARDING_HARNESS__ = {
       })),
       billingRequests,
       setupCompleteRequests,
+      landedPath,
     };
   },
 };

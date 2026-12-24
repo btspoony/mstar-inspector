@@ -2185,6 +2185,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
       try {
         expect(view.node.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
         expect(view.node.querySelector('[data-slot="plan-usage-estimate"]')).toBeNull();
+        expect(view.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
         expect(view.text()).not.toContain("Credits/review");
         expect(view.text()).not.toContain("单次");
       } finally {
@@ -2206,6 +2207,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
     });
     try {
       expect(unlimited.node.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+      expect(unlimited.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
       expect(unlimited.text()).not.toContain("Credits");
       expect(unlimited.text()).not.toMatch(/\bRP\b/);
     } finally {
@@ -2225,12 +2227,84 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
     });
     try {
       expect(selfHosted.node.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+      expect(selfHosted.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
       expect(selfHosted.text()).not.toContain("Credits");
       expect(selfHosted.text()).not.toMatch(/\bRP\b/);
       expect(selfHosted.calls.filter((call) => call.url.includes("/api/billing"))).toEqual([]);
       expect(selfHosted.calls.map((call) => call.url)).toEqual([`${BASE}/api/settings/review-usage`]);
     } finally {
       await selfHosted.close();
+    }
+  });
+
+  test("Plan & Usage renders server-derived BYOK advantage pill and omits it when shared Standard count is 0", async () => {
+    const free = await mount({
+      locale: "en",
+      planId: "free",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "free", name: "Free" },
+          review_estimates: estimatesFixture(),
+          shared_bot_eligibility: eligibilityFixture(),
+        }),
+        billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+      }),
+    });
+    try {
+      const pill = free.node.querySelector('[data-slot="plan-usage-byok-advantage"]');
+      expect(pill).not.toBeNull();
+      expect(pill?.textContent).toBe("BYOK ~12.5×");
+      expect(pill?.closest('[data-slot="plan-usage-estimate"]')).not.toBeNull();
+    } finally {
+      await free.close();
+    }
+
+    const nonStandard = await mount({
+      locale: "zh_CN",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          review_estimates: {
+            ...estimatesFixture(),
+            shared: {
+              ...estimatesFixture().shared,
+              standard: { costMicros: 2_000_000, reviews: 100 },
+            },
+            byok: {
+              ...estimatesFixture().byok,
+              standard: { costMicros: 160_000, reviews: 333 },
+            },
+          },
+        }),
+      }),
+    });
+    try {
+      const pill = nonStandard.node.querySelector('[data-slot="plan-usage-byok-advantage"]');
+      expect(pill?.textContent).toBe("BYOK 约 3.33×");
+    } finally {
+      await nonStandard.close();
+    }
+
+    const zeroShared = await mount({
+      locale: "en",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          review_estimates: {
+            ...estimatesFixture(),
+            shared: {
+              ...estimatesFixture().shared,
+              standard: { costMicros: 2_000_000, reviews: 0 },
+            },
+          },
+        }),
+      }),
+    });
+    try {
+      expect(zeroShared.node.querySelector('[data-slot="review-estimate-strip"]')).not.toBeNull();
+      expect(zeroShared.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
+    } finally {
+      await zeroShared.close();
     }
   });
 

@@ -150,8 +150,11 @@ function BotsSections({
 }) {
   const columns = botColumns(locale, base, payload);
   // With the B1 eligibility contract the server still lists shared rows when
-  // locked (shared_bot_allowed false); only legacy payloads hide them.
-  const showSharedRows = payload.shared_bot_allowed || payload.shared_bot_eligibility !== undefined;
+  // locked (shared_bot_allowed false); only legacy payloads hide them. Self-hosted
+  // omits the shared group entirely (owned Bots only, matching the install flow).
+  const isSelfHosted = deploymentMode === "self-hosted";
+  const showSharedRows =
+    !isSelfHosted && (payload.shared_bot_allowed || payload.shared_bot_eligibility !== undefined);
   const groups = [
     {
       key: "owned",
@@ -159,12 +162,16 @@ function BotsSections({
       emptyTitle: t(locale, "apps.bots.emptyMineTitle"),
       rows: payload.bots.filter((bot) => bot.owned),
     },
-    {
-      key: "shared",
-      title: t(locale, "bots.list.sharedSection"),
-      emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
-      rows: showSharedRows ? payload.bots.filter((bot) => !bot.owned) : [],
-    },
+    ...(!isSelfHosted
+      ? [
+          {
+            key: "shared",
+            title: t(locale, "bots.list.sharedSection"),
+            emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
+            rows: showSharedRows ? payload.bots.filter((bot) => !bot.owned) : [],
+          },
+        ]
+      : []),
   ];
   return (
     <div className="overflow-hidden rounded-md border border-(--border-default)">
