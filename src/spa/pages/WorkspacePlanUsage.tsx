@@ -13,6 +13,7 @@ import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { postJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
+import { ReviewEstimateStrip } from "../components/onboarding/ReviewEstimateStrip";
 import { ErrorState } from "../components/state/ErrorState";
 import { workspaceRefOf } from "../routes";
 import { apiBase } from "../workspace-base";
@@ -29,6 +30,7 @@ import {
   type BillingHandoffResponse,
   type BillingRead,
   type ReviewUsage,
+  type SharedBotEligibility,
 } from "./data";
 import { LoadingNotice, NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
 import {
@@ -516,6 +518,7 @@ function SaasPlanUsage({
         planName={view.planName}
         status={subscription.status}
         pastDue={subscription.paymentStatus === "past_due"}
+        eligibility={planId === "free" ? usage.shared_bot_eligibility : undefined}
         subtitle={heroSubtitle}
         actions={
           !canManage ? (
@@ -646,6 +649,15 @@ function SaasPlanUsage({
         onOpenTopUp={onOpenTopUp}
         canManage={canManage}
       />
+      {usage.review_estimates != null ? (
+        <section
+          data-slot="plan-usage-estimate"
+          aria-label={t(locale, "workspace.planUsageEstimateHeading")}
+          className="flex flex-col gap-(--spacing-4)"
+        >
+          <ReviewEstimateStrip locale={locale} estimates={usage.review_estimates} variant="full" />
+        </section>
+      ) : null}
       <UsageBreakdownCard locale={locale} usage={usage} view={view} />
       <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
         {t(locale, "workspace.planUsageCompactNote")}
@@ -654,11 +666,57 @@ function SaasPlanUsage({
   );
 }
 
+function FreeEligibilityPill({
+  locale,
+  eligibility,
+}: {
+  locale: Locale;
+  eligibility: SharedBotEligibility;
+}) {
+  let tone: StatusTone;
+  let text: string;
+  switch (eligibility.reason) {
+    case "eligible":
+      tone = "success";
+      text = t(locale, "workspace.planUsageEligibilityEligible", { minDays: eligibility.minGithubAgeDays });
+      break;
+    case "account_too_new":
+      tone = "warn";
+      text = t(locale, "workspace.planUsageEligibilityTooNew", {
+        minDays: eligibility.minGithubAgeDays,
+        remainingDays:
+          eligibility.remainingDays ??
+          Math.max(0, eligibility.minGithubAgeDays - (eligibility.currentAccountAgeDays ?? 0)),
+      });
+      break;
+    case "account_age_unverified":
+      tone = "warn";
+      text = t(locale, "workspace.planUsageEligibilityUnverified");
+      break;
+    case "disabled_by_platform":
+      tone = "neutral";
+      text = t(locale, "workspace.planUsageEligibilityPaused");
+      break;
+    case "not_in_plan":
+      tone = "neutral";
+      text = t(locale, "workspace.usageNotInPlan");
+      break;
+  }
+  return (
+    <span data-slot="plan-usage-eligibility" className="inline-flex">
+      <StatusBadge tone={tone} strength="soft">
+        {text}
+      </StatusBadge>
+    </span>
+  );
+}
+
 function PlanHero({
   locale,
   planName,
   status,
   pastDue = false,
+  eligibility,
   subtitle,
   actions,
 }: {
@@ -666,6 +724,7 @@ function PlanHero({
   planName: string;
   status?: BillingRead["subscription"]["status"];
   pastDue?: boolean;
+  eligibility?: SharedBotEligibility;
   subtitle: string;
   actions?: ReactNode;
 }) {
@@ -675,15 +734,20 @@ function PlanHero({
       <GroupCardHeader
         title={planName}
         badge={
-          pastDue ? (
-            <StatusBadge tone="danger" strength="soft">
-              {t(locale, "workspace.billingStatusPastDue")}
-            </StatusBadge>
-          ) : face !== null ? (
-            <StatusBadge tone={face.tone} strength="soft">
-              {t(locale, face.copy)}
-            </StatusBadge>
-          ) : undefined
+          <>
+            {pastDue ? (
+              <StatusBadge tone="danger" strength="soft">
+                {t(locale, "workspace.billingStatusPastDue")}
+              </StatusBadge>
+            ) : face !== null ? (
+              <StatusBadge tone={face.tone} strength="soft">
+                {t(locale, face.copy)}
+              </StatusBadge>
+            ) : null}
+            {eligibility !== undefined ? (
+              <FreeEligibilityPill locale={locale} eligibility={eligibility} />
+            ) : null}
+          </>
         }
         summary={subtitle}
         actions={actions}

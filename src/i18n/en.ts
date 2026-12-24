@@ -1098,6 +1098,12 @@ export const en = {
       "Credit lots and recent credit activity live in the separate Billing tab, keeping this page compact as history grows.",
     planUsageRecordsHeading: "Billing and credit records",
     planUsageMoreActions: "More subscription actions",
+    planUsageEstimateHeading: "Estimated review capacity",
+    planUsageEligibilityEligible: "Shared Bot: Eligible ({minDays} days met)",
+    planUsageEligibilityTooNew:
+      "Shared Bot: under {minDays} days · {remainingDays} days remaining",
+    planUsageEligibilityUnverified: "Shared Bot: GitHub re-verification needed",
+    planUsageEligibilityPaused: "Shared Bot: paused by platform",
     billingStatusActive: "Active",
     billingStatusPastDue: "Past due",
     billingStatusCanceled: "Cancelled",
