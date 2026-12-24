@@ -968,14 +968,17 @@ describe("credentialed attach and connect use installation visibility", () => {
     const minted = await mint({ intent: "attach" });
     const res = await run(db, minted);
     expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toBe(`/dashboard/${CALLER_WS}/apps?install=${GITHUB_APP_ID}`);
+    expect(res.headers.get("location")).toBe(
+      `/dashboard/${CALLER_WS}/onboarding?app=${GITHUB_APP_ID}&installation=${INSTALLATION}`,
+    );
+    expect(res.headers.getSetCookie().some((value) => value.startsWith("__Host-mstar-setup-admit="))).toBe(true);
     expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION]);
     expect(installStateRows(db, CALLER_WS)).toBe(1);
     expect(claimCount(db)).toBe(0);
     expect(targetRepoIds(db)).toEqual([]);
     expect(boundTo(db)).toBeNull();
     expect(github.calls.some((url) => /\/user\/memberships|\/orgs\//.test(url))).toBe(false);
-    expect(github.calls.some((url) => url.includes("/repositories"))).toBe(false);
+    expect(github.calls.some((url) => url.includes("/repositories"))).toBe(true);
   });
 
   test("a successful callback persists the GitHub account creation instant", async () => {

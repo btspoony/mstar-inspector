@@ -33,6 +33,7 @@ const PAGE_LABELS: Record<SpaPageId, DictionaryKey> = {
   login: "login.heading",
   "app-detail": "appDetail.documentPage",
   "bot-detail": "bots.overviewTitle",
+  onboarding: "manifest.onboarding.title",
 };
 
 export function pageDocumentTitle(

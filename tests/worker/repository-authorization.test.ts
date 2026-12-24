@@ -717,7 +717,12 @@ describe("attach and connect", () => {
     const res = await finish(db, minted.state, minted.cookie, LOGIN, "code-attach");
 
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe(`/dashboard/default/apps?install=${GITHUB_APP_ID}`);
+    expect(res.headers.get("Location")).toBe(
+      `/dashboard/default/onboarding?app=${GITHUB_APP_ID}&installation=${FRESH_INSTALLATION}`,
+    );
+    expect(
+      res.headers.getSetCookie().some((value) => value.startsWith("__Host-mstar-setup-admit=")),
+    ).toBe(true);
     expect(attached(db, "default")).toEqual([INSTALLATION, OTHER_INSTALLATION, FRESH_INSTALLATION]);
     expect(targetRows(db)).toEqual([]);
     expect(legacyClaimRows(db)).toEqual([{ repo_id: 9010, workspace_id: "default", installation_id: INSTALLATION }]);

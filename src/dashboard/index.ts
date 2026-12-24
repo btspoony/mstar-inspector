@@ -71,6 +71,8 @@ import {
   createReviewBotsStore,
   type AppInstallationSetupFacts,
   type DeliveryFilters,
+  type GuardedCreateOutcome,
+  type ReplaceInstallChainOutcome,
   type DeliverySummary,
   type GithubAppRow,
   type GithubAppTenantRow,
@@ -2494,7 +2496,7 @@ function servedChainProduct(factors: readonly number[]): number | null {
   return Number.isFinite(product) && product > 0 ? product : null;
 }
 
-type AppInstallationProjection = {
+export type AppInstallationProjection = {
   state: "not_installed" | "pending" | "installed";
   next_step: "github" | "bots" | null;
   confirmed: boolean;
@@ -6448,6 +6450,168 @@ function isPositiveSafeInteger(value: unknown): value is number {
 }
 
 /**
+ * Single-OAuth setup admit ticket: the `attach` callback signs the admin-only,
+ * unoccupied repository snapshot into this cookie; onboarding reads it once and
+ * completes against the same signed proof without a second OAuth round trip.
+ */
+export const SETUP_ADMIT_COOKIE = "__Host-mstar-setup-admit";
+export const SETUP_ADMIT_MAX_AGE_SEC = 300;
+/** Larger serializations degrade to a compact fallback marker, never a truncated list. */
+export const SETUP_ADMIT_MAX_COOKIE_BYTES = 4096;
+const SETUP_ADMIT_KIND = "setup-admit";
+
+export type SetupAdmitRepository = {
+  repo_id: number;
+  owner: string;
+  name: string;
+  alreadyAdded: boolean;
+};
+
+export type SetupAdmitTicket = {
+  login: string;
+  workspaceId: string;
+  appId: string;
+  githubAppId: number;
+  installationId: number;
+  exp: number;
+  adminRepoIds: number[];
+  repositories: SetupAdmitRepository[];
+  excludedNonAdminCount: number;
+  excludedOtherWorkspaceCount: number;
+  fallbackRequired: boolean;
+};
+
+type SetupAdmitPayload = SetupAdmitTicket & { kind: typeof SETUP_ADMIT_KIND };
+
+export type SetupAdmitTicketRead =
+  | { status: "valid"; ticket: SetupAdmitTicket }
+  | { status: "expired"; ticket: SetupAdmitTicket }
+  | { status: "invalid" };
+
+function parseSetupAdmitRepository(value: unknown): SetupAdmitRepository | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (
+    !isPositiveSafeInteger(row.repo_id) ||
+    typeof row.owner !== "string" ||
+    row.owner === "" ||
+    typeof row.name !== "string" ||
+    row.name === "" ||
+    typeof row.alreadyAdded !== "boolean"
+  ) {
+    return null;
+  }
+  return { repo_id: row.repo_id, owner: row.owner, name: row.name, alreadyAdded: row.alreadyAdded };
+}
+
+export async function encodeSetupAdmitCookie(
+  input: Omit<SetupAdmitTicket, "fallbackRequired">,
+  secret: string,
+): Promise<string> {
+  const payload: SetupAdmitPayload = { kind: SETUP_ADMIT_KIND, ...input, fallbackRequired: false };
+  const serialized = serializeCookie(
+    SETUP_ADMIT_COOKIE,
+    await signValue(JSON.stringify(payload), secret),
+    SETUP_ADMIT_MAX_AGE_SEC,
+  );
+  if (new TextEncoder().encode(serialized).byteLength <= SETUP_ADMIT_MAX_COOKIE_BYTES) {
+    return serialized;
+  }
+  const compact: SetupAdmitPayload = {
+    kind: SETUP_ADMIT_KIND,
+    login: payload.login,
+    workspaceId: payload.workspaceId,
+    appId: payload.appId,
+    githubAppId: payload.githubAppId,
+    installationId: payload.installationId,
+    exp: payload.exp,
+    adminRepoIds: [],
+    repositories: [],
+    excludedNonAdminCount: payload.excludedNonAdminCount,
+    excludedOtherWorkspaceCount: payload.excludedOtherWorkspaceCount,
+    fallbackRequired: true,
+  };
+  return serializeCookie(
+    SETUP_ADMIT_COOKIE,
+    await signValue(JSON.stringify(compact), secret),
+    SETUP_ADMIT_MAX_AGE_SEC,
+  );
+}
+
+export async function readSetupAdmitTicket(
+  cookieValue: string | undefined,
+  secret: string,
+  nowMs: number = Date.now(),
+): Promise<SetupAdmitTicketRead> {
+  if (cookieValue === undefined || cookieValue === "") return { status: "invalid" };
+  const raw = await verifyValue(cookieValue, secret);
+  if (raw === null) return { status: "invalid" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: "invalid" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { status: "invalid" };
+  }
+  const row = parsed as Record<string, unknown>;
+  if (
+    row.kind !== SETUP_ADMIT_KIND ||
+    typeof row.login !== "string" ||
+    row.login === "" ||
+    typeof row.workspaceId !== "string" ||
+    row.workspaceId === "" ||
+    typeof row.appId !== "string" ||
+    row.appId === "" ||
+    !isPositiveSafeInteger(row.githubAppId) ||
+    !isPositiveSafeInteger(row.installationId) ||
+    typeof row.exp !== "number" ||
+    !Number.isFinite(row.exp) ||
+    typeof row.excludedNonAdminCount !== "number" ||
+    !Number.isSafeInteger(row.excludedNonAdminCount) ||
+    row.excludedNonAdminCount < 0 ||
+    typeof row.excludedOtherWorkspaceCount !== "number" ||
+    !Number.isSafeInteger(row.excludedOtherWorkspaceCount) ||
+    row.excludedOtherWorkspaceCount < 0 ||
+    (row.fallbackRequired !== undefined && typeof row.fallbackRequired !== "boolean") ||
+    !Array.isArray(row.adminRepoIds) ||
+    !Array.isArray(row.repositories)
+  ) {
+    return { status: "invalid" };
+  }
+  const adminRepoIds: number[] = [];
+  for (const value of row.adminRepoIds) {
+    if (!isPositiveSafeInteger(value) || adminRepoIds.includes(value)) return { status: "invalid" };
+    adminRepoIds.push(value);
+  }
+  const repositories: SetupAdmitRepository[] = [];
+  const seen = new Set<number>();
+  for (const value of row.repositories) {
+    const repository = parseSetupAdmitRepository(value);
+    if (repository === null || seen.has(repository.repo_id)) return { status: "invalid" };
+    seen.add(repository.repo_id);
+    repositories.push(repository);
+  }
+  const ticket: SetupAdmitTicket = {
+    login: row.login,
+    workspaceId: row.workspaceId,
+    appId: row.appId,
+    githubAppId: row.githubAppId,
+    installationId: row.installationId,
+    exp: row.exp,
+    adminRepoIds,
+    repositories,
+    excludedNonAdminCount: row.excludedNonAdminCount,
+    excludedOtherWorkspaceCount: row.excludedOtherWorkspaceCount,
+    fallbackRequired: row.fallbackRequired === true,
+  };
+  return row.exp <= Math.floor(nowMs / 1000)
+    ? { status: "expired", ticket }
+    : { status: "valid", ticket };
+}
+
+/**
  * What an App-user authorization was started FOR. There is no free-form
  * landing URL: the callback derives its destination from these signed fields,
  * so a tampered state can never redirect the browser elsewhere.
@@ -6708,6 +6872,225 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
   } catch {
     return installationError(c, "saveFailed", 503);
   }
+};
+
+const setupAdmitStateRoute = async (c: DashboardContext): Promise<Response> => {
+  c.header("Cache-Control", "private, no-store");
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const githubAppId = parseGithubAppId(c.req.query("app") ?? "");
+  const installationRaw = c.req.query("installation") ?? "";
+  const installationId = /^[0-9]+$/.test(installationRaw) ? Number(installationRaw) : NaN;
+  if (githubAppId === null || !isPositiveSafeInteger(installationId)) {
+    return c.json({ error: "invalid_request" }, 400);
+  }
+  const read = await readSetupAdmitTicket(getCookie(c, SETUP_ADMIT_COOKIE), secrets.sessionSecret);
+  if (read.status === "invalid") return c.json({ error: "invalid_setup_ticket" }, 401);
+  const ticket = read.ticket;
+  if (
+    ticket.login.toLowerCase() !== member.session.login.toLowerCase() ||
+    ticket.workspaceId !== member.scope.workspaceId
+  ) {
+    return c.json({ error: "invalid_setup_ticket" }, 403);
+  }
+  if (ticket.githubAppId !== githubAppId || ticket.installationId !== installationId) {
+    return c.json({ error: "invalid_setup_ticket" }, 400);
+  }
+  const apps = createReviewBotsStore(member.db);
+  const app = await apps.getClaimableAppById(
+    ticket.appId,
+    ticket.githubAppId,
+    member.scope.workspaceId,
+  );
+  if (app === null) return c.json({ error: "invalid_setup_ticket" }, 403);
+  const status =
+    read.status === "expired" ? "expired" : ticket.fallbackRequired ? "fallback_required" : "ready";
+  return c.json({
+    status,
+    repositories: ticket.repositories,
+    excludedNonAdminCount: ticket.excludedNonAdminCount,
+    excludedOtherWorkspaceCount: ticket.excludedOtherWorkspaceCount,
+    precheckDefault: ticket.repositories.length <= 5,
+  });
+};
+
+const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
+  c.header("Cache-Control", "private, no-store");
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const body = (await c.req.json().catch(() => null)) as {
+    githubAppId?: unknown;
+    installationId?: unknown;
+    botIds?: unknown;
+    repoIds?: unknown;
+  } | null;
+  const githubAppId = body?.githubAppId;
+  const installationId = body?.installationId;
+  const rawBotIds = body?.botIds;
+  const rawRepoIds = body?.repoIds;
+  if (
+    !isPositiveSafeInteger(githubAppId) ||
+    !isPositiveSafeInteger(installationId) ||
+    !Array.isArray(rawBotIds) ||
+    rawBotIds.length === 0 ||
+    !rawBotIds.every((id): id is string => typeof id === "string" && id.trim() !== "") ||
+    new Set(rawBotIds).size !== rawBotIds.length ||
+    !Array.isArray(rawRepoIds) ||
+    !rawRepoIds.every((id): id is number => isPositiveSafeInteger(id)) ||
+    new Set(rawRepoIds).size !== rawRepoIds.length
+  ) {
+    return c.json({ error: "invalid_request" }, 400);
+  }
+  const botIds = rawBotIds as string[];
+  const repoIds = rawRepoIds as number[];
+  const secrets = dashboardSecrets(c.env);
+  if (!secrets) return c.text("dashboard OAuth is not configured", 500);
+  const read = await readSetupAdmitTicket(getCookie(c, SETUP_ADMIT_COOKIE), secrets.sessionSecret);
+  if (read.status === "invalid") return c.json({ error: "invalid_setup_ticket" }, 401);
+  const ticket = read.ticket;
+  if (
+    ticket.login.toLowerCase() !== member.session.login.toLowerCase() ||
+    ticket.workspaceId !== member.scope.workspaceId
+  ) {
+    return c.json({ error: "invalid_setup_ticket" }, 403);
+  }
+  if (ticket.githubAppId !== githubAppId || ticket.installationId !== installationId) {
+    return c.json({ error: "invalid_setup_ticket" }, 400);
+  }
+  if (read.status === "expired") return c.json({ error: "setup_ticket_expired" }, 400);
+  if (ticket.fallbackRequired) return c.json({ error: "setup_fallback_required" }, 409);
+  const adminRepoIds = new Set(ticket.adminRepoIds);
+  const repoMeta = new Map(ticket.repositories.map((repository) => [repository.repo_id, repository]));
+  for (const repoId of repoIds) {
+    if (!adminRepoIds.has(repoId) || !repoMeta.has(repoId)) {
+      return c.json({ error: "repo_not_admitted" }, 403);
+    }
+  }
+  const apps = createReviewBotsStore(member.db);
+  const app = await apps.getClaimableAppById(ticket.appId, githubAppId, member.scope.workspaceId);
+  if (app === null) return c.json({ error: "unknown app" }, 404);
+  const now = new Date();
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const plan = await resolveWorkspacePlan(member.db, member.scope.workspaceId, mode, {
+    includeAppCaps: false,
+    now,
+  });
+  const eligibility = await resolveSharedBotEligibilityForPlan(
+    member.db,
+    member.scope.workspaceId,
+    plan,
+    mode,
+    now,
+  );
+  let chainOutcome: ReplaceInstallChainOutcome;
+  try {
+    chainOutcome = await apps.replaceInstallChain({
+      appId: app.id,
+      workspaceId: member.scope.workspaceId,
+      botIds,
+      sharedBotEligibility: eligibility,
+      confirmInstallation: true,
+      actorUserId: member.user.id,
+    });
+  } catch (err) {
+    logSettingsFailure("setup_complete_chain", app.id, err);
+    return c.json({ error: "complete_failed" }, 500);
+  }
+  if (chainOutcome !== "ok") {
+    switch (chainOutcome) {
+      case "not_manager":
+        return c.json({ error: "forbidden" }, 403);
+      case "not_installer":
+        return c.json({ error: "unknown_app" }, 404);
+      case "not_connected":
+        return c.json({ error: "not_connected" }, 409);
+      case "invalid_selection":
+        return c.json({ error: "invalid_selection" }, 400);
+      case "bot_not_ready":
+      case "bot_unavailable":
+        return c.json({ error: "bot_not_ready" }, 409);
+      case "chain_too_large":
+        return c.json({ error: "chain_too_large" }, 400);
+      case "shared_bot_not_in_plan":
+        return c.json(
+          {
+            error: "shared_bot_not_in_plan",
+            shared_bot_allowed: eligibility.allowed,
+            shared_bot_eligibility: eligibility,
+          },
+          400,
+        );
+      default:
+        return c.json({ error: "complete_failed" }, 500);
+    }
+  }
+  const created: Array<{
+    target_id: string;
+    repo_id: number;
+    repo_owner: string;
+    repo_name: string;
+  }> = [];
+  const duplicates: Array<{ repo_id: number; owner: string; name: string }> = [];
+  const refused: Array<{ repo_id: number; owner: string; name: string; reason: string }> = [];
+  for (const repoId of repoIds) {
+    const repository = repoMeta.get(repoId);
+    if (repository === undefined) return c.json({ error: "repo_not_admitted" }, 403);
+    let outcome: GuardedCreateOutcome;
+    try {
+      outcome = await apps.createAdmittedTarget({
+        appId: app.id,
+        installationId,
+        workspaceId: member.scope.workspaceId,
+        actorUserId: member.user.id,
+        actorLogin: member.session.login,
+        repo: { repoId, owner: repository.owner, name: repository.name },
+        mode,
+        recheckAppClaimability: true,
+        repositoryProven: true,
+      });
+    } catch (err) {
+      logSettingsFailure("setup_complete_target", app.id, err);
+      return c.json({ error: "complete_failed" }, 500);
+    }
+    if (outcome.outcome === "created") {
+      created.push({
+        target_id: outcome.target.id,
+        repo_id: repoId,
+        repo_owner: repository.owner,
+        repo_name: repository.name,
+      });
+    } else if (outcome.outcome === "duplicate") {
+      duplicates.push({ repo_id: repoId, owner: repository.owner, name: repository.name });
+    } else if (outcome.outcome === "not_manager") {
+      return c.json({ error: "forbidden" }, 403);
+    } else if (outcome.outcome === "app_unavailable") {
+      return c.json({ error: "app_unavailable" }, 404);
+    } else {
+      refused.push({
+        repo_id: repoId,
+        owner: repository.owner,
+        name: repository.name,
+        reason: outcome.outcome,
+      });
+    }
+  }
+  let installation: AppInstallationProjection | null = null;
+  try {
+    const facts = (await apps.readInstallationSetupFacts(member.scope.workspaceId)).get(app.id);
+    if (facts !== undefined) {
+      const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId, facts.botIds);
+      installation = installationProjection(facts, readiness);
+    }
+  } catch (err) {
+    logSettingsFailure("setup_complete_readback", app.id, err);
+    return c.json({ error: "complete_failed" }, 500);
+  }
+  c.header("Set-Cookie", expireCookie(SETUP_ADMIT_COOKIE));
+  return c.json({ completed: true, installation, created, duplicates, refused });
 };
 
 /**
@@ -7857,11 +8240,60 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     if (refusal === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unavailable");
     if (refusal === "legacy_bound") return fail("common.oauth.bindConflict", 409, "legacy_bound");
     if (refusal === "removed") return fail("common.oauth.bindUnavailable", 404, "installation_removed");
+    // The token is still in memory here and nowhere else: one repository
+    // listing, then it is dropped as the branch returns. A listing failure is
+    // fail-closed; GitHub's admin bit alone admits a repository.
+    const listing = await fetchUserInstallationRepositories(token, state.installationId);
+    if (!listing.ok) {
+      if (listing.reason === "too_large") return tooLarge(state.installationId);
+      return fail("common.oauth.bindUnavailable", 502, "installation_listing");
+    }
+    const occupancy = await apps.listRepoOccupancy(app.id, state.workspaceId);
+    const repositories: SetupAdmitRepository[] = [];
+    let excludedNonAdminCount = 0;
+    let excludedOtherWorkspaceCount = 0;
+    for (const repository of listing.repositories) {
+      if (!repository.admin) {
+        excludedNonAdminCount += 1;
+        continue;
+      }
+      const key = `${repository.owner}/${repository.name}`.toLowerCase();
+      const alreadyAdded =
+        occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
+      if (
+        !alreadyAdded &&
+        (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
+      ) {
+        excludedOtherWorkspaceCount += 1;
+        continue;
+      }
+      repositories.push({
+        repo_id: repository.repo_id,
+        owner: repository.owner,
+        name: repository.name,
+        alreadyAdded,
+      });
+    }
+    const admitCookie = await encodeSetupAdmitCookie(
+      {
+        login: state.login,
+        workspaceId: state.workspaceId,
+        appId: app.id,
+        githubAppId: state.githubAppId,
+        installationId: state.installationId,
+        exp: Math.floor(Date.now() / 1000) + SETUP_ADMIT_MAX_AGE_SEC,
+        adminRepoIds: repositories.map((repository) => repository.repo_id),
+        repositories,
+        excludedNonAdminCount,
+        excludedOtherWorkspaceCount,
+      },
+      secrets.sessionSecret,
+    );
     invalidateInstallationReposCache(c, app.id);
     appendD1BookmarkCookie(c, db);
-    // Attach/connect land on the workspace's Apps page, on this App.
+    c.header("Set-Cookie", admitCookie, { append: true });
     return c.redirect(
-      `/dashboard/${encodeURIComponent(state.workspaceId)}/apps?install=${state.githubAppId}`,
+      `/dashboard/${encodeURIComponent(state.workspaceId)}/onboarding?app=${state.githubAppId}&installation=${state.installationId}`,
       302,
     );
   }
@@ -9496,6 +9928,8 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
     access: "write",
   },
   { method: "post", path: "/api/review-bots/quick-setup", handler: quickSetupCreateRoute, access: "write" },
+  { method: "get", path: "/api/setup/admit-state", handler: setupAdmitStateRoute, access: "write" },
+  { method: "post", path: "/api/setup/complete", handler: setupCompleteRoute, access: "write" },
   { method: "get", path: "/api/apps/:appId", handler: appDetailSettingsRoute, access: "write" },
   { method: "get", path: "/api/review-bots/:botId/settings", handler: appSettingsRoute, access: "write" },
   { method: "get", path: "/api/review-bots/:botId/bot", handler: appBotRoute, access: "write" },
