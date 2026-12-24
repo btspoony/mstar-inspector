@@ -36,7 +36,7 @@ function makeEstimates(sharedStandard = 80, byokStandard = 1000): ReviewEstimate
     byok: {
       quick: { costMicros: 40_000, reviews: byokStandard * 2 },
       standard: { costMicros: 80_000, reviews: byokStandard },
-      deep: { costMicros: 320_000, reviews: byokStandard * 4 },
+      deep: { costMicros: 320_000, reviews: Math.floor(byokStandard / 4) },
     },
   };
 }
@@ -310,6 +310,37 @@ describe("BotCompareCards", () => {
       expect(hint?.textContent).toBe(
         t(locale, "onboarding.freeSharedCreditsHint", { shared: 37, byok: 640 }),
       );
+
+      const nonFree = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(100, 1250),
+          selected: "shared",
+          onSelect: () => {},
+          readOnly: false,
+          showFreeHint: false,
+        }),
+      );
+      expect(nonFree.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+    });
+
+    test(`existing-byok-row stays hidden while shared is selected and shows only for BYOK in ${locale}`, async () => {
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(),
+          selected: "shared",
+          onSelect: () => {},
+          readOnly: false,
+          existingByokBot: { id: "bot-ready-1", name: "my-ready-bot" },
+        }),
+      );
+      expect(m.container.querySelector('[data-slot="existing-byok-row"]')).toBeNull();
+      expect(m.container.querySelector('[data-slot="use-existing-byok"]')).toBeNull();
     });
 
     test(`existingByokBot renders ready row + use existing button in ${locale}`, async () => {

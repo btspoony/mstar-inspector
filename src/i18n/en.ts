@@ -371,6 +371,8 @@ export const en = {
       fallbackAction: "Continue to App installation",
       submit: "Confirm & enable reviews ({count} selected)",
       submitting: "Enabling reviews…",
+      submitHintByokNotReady: "Verify an API Key or select an existing ready BYOK Bot first",
+      submitHintSharedUnavailable: "Shared Bot is unavailable — choose your own Bot",
       sharedNotInPlan:
         "The official shared Bot is not included in your plan. Switched to BYOK — verify a key or choose an existing ready Bot.",
       errorRepoNotAdmitted:

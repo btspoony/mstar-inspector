@@ -12,6 +12,18 @@ export function defaultBotChoice(eligibility: SharedBotEligibility | undefined):
   return eligibility?.allowed === true ? "shared" : "byok";
 }
 
+export function isSelectedBotReady(input: {
+  choice: BotChoice;
+  sharedEligible: boolean;
+  hasSharedBot: boolean;
+  useExisting: boolean;
+  hasExistingByok: boolean;
+  hasCreatedBot: boolean;
+}): boolean {
+  if (input.choice === "shared") return input.sharedEligible && input.hasSharedBot;
+  return (input.useExisting && input.hasExistingByok) || input.hasCreatedBot;
+}
+
 export function initialRepoSelection(input: {
   status: SetupAdmitState["status"];
   repositories: SetupAdmitState["repositories"];

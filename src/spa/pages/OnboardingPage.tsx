@@ -6,7 +6,7 @@ import { ApiError, fetchJson, postForm, postJson } from "../api";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { workspaceRefOf } from "../routes";
-import { BotCompareCards } from "../components/onboarding/BotCompareCards";
+import { BotCompareCards, ExistingByokRow } from "../components/onboarding/BotCompareCards";
 import { QuickSetupPanel } from "../components/onboarding/QuickSetupPanel";
 import { ErrorState } from "../components/state/ErrorState";
 import { appInstallHref } from "../components/AppInstallIdentity";
@@ -24,6 +24,7 @@ import {
 import {
   defaultBotChoice,
   initialRepoSelection,
+  isSelectedBotReady,
   type BotChoice,
 } from "./onboarding-model";
 
@@ -237,6 +238,7 @@ function OnboardingView({
   const ref = boot.workspaceRef ?? workspaceRefOf(window.location.pathname);
   const membership = boot.memberships?.find((m) => m.id === ref || m.slug === ref);
   const isUnlimited = membership?.planId === "unlimited";
+  const isFreePlan = membership?.planId === "free";
   const estimates: ReviewEstimates | null =
     isSelfHosted || isUnlimited ? null : (setup.review_estimates ?? null);
 
@@ -255,7 +257,15 @@ function OnboardingView({
     admit?.status === "ready"
       ? admit.repositories.filter((r) => selectedRepoIds.has(r.repo_id)).map((r) => r.repo_id)
       : [];
-  const submitDisabled = !canManage || busy || repoIds.length === 0 || botIds.length === 0;
+  const botReady = isSelectedBotReady({
+    choice,
+    sharedEligible: eligibility.allowed,
+    hasSharedBot: sharedBot !== null,
+    useExisting,
+    hasExistingByok: existingByokBot !== null,
+    hasCreatedBot: createdBot !== null,
+  });
+  const submitDisabled = !canManage || busy || repoIds.length === 0 || !botReady;
 
   async function startAgeReverify(): Promise<void> {
     if (!canManage || oauthBusy) return;
@@ -373,6 +383,9 @@ function OnboardingView({
   const selectChoice = (next: BotChoice) => {
     if (!canManage) return;
     setChoice(next);
+    if (next === "byok" && existingByokBot !== null && createdBot === null) {
+      setUseExisting(true);
+    }
   };
 
   return (
@@ -434,28 +447,37 @@ function OnboardingView({
             selected={choice}
             onSelect={selectChoice}
             readOnly={!canManage}
-            existingByokBot={existingByokBot}
             sharedBotName={sharedBot?.name}
-            onUseExistingByok={() => {
-              if (!canManage) return;
-              setUseExisting(true);
-              setChoice("byok");
-            }}
+            showFreeHint={isFreePlan}
             onReverify={() => void startAgeReverify()}
           />
         )}
 
         {choice === "byok" ? (
-          <QuickSetupPanel
-            locale={locale}
-            base={base}
-            readOnly={!canManage}
-            onReady={(result: QuickSetupCreateResult) => {
-              setCreatedBot({ id: result.id, name: result.name });
-              setUseExisting(false);
-              setChoice("byok");
-            }}
-          />
+          <>
+            {!isSelfHosted && existingByokBot !== null ? (
+              <ExistingByokRow
+                locale={locale}
+                bot={existingByokBot}
+                readOnly={!canManage}
+                onUse={() => {
+                  if (!canManage) return;
+                  setUseExisting(true);
+                  setChoice("byok");
+                }}
+              />
+            ) : null}
+            <QuickSetupPanel
+              locale={locale}
+              base={base}
+              readOnly={!canManage}
+              onReady={(result: QuickSetupCreateResult) => {
+                setCreatedBot({ id: result.id, name: result.name });
+                setUseExisting(false);
+                setChoice("byok");
+              }}
+            />
+          </>
         ) : null}
       </section>
 
@@ -611,6 +633,16 @@ function OnboardingView({
       </section>
 
       <div className="flex flex-wrap items-center justify-end gap-3 border-t border-(--border-subtle) pt-4">
+        {canManage && !botReady ? (
+          <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
+            {t(
+              locale,
+              choice === "byok"
+                ? "onboarding.page.submitHintByokNotReady"
+                : "onboarding.page.submitHintSharedUnavailable",
+            )}
+          </p>
+        ) : null}
         <Button
           type="button"
           data-slot="onboarding-submit"

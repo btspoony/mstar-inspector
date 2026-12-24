@@ -22,7 +22,46 @@ export type BotCompareCardsProps = {
   sharedBotName?: string;
   onUseExistingByok?: () => void;
   onReverify?: () => void;
+  /** Only Free plans show the shared-Credits depletion hint. Defaults to true for callers without plan facts. */
+  showFreeHint?: boolean;
 };
+
+export function ExistingByokRow({
+  locale,
+  bot,
+  readOnly,
+  onUse,
+}: {
+  locale: Locale;
+  bot: { id: string; name: string };
+  readOnly: boolean;
+  onUse?: () => void;
+}) {
+  return (
+    <div
+      data-slot="existing-byok-row"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-xs"
+      onClick={(event) => event.stopPropagation()}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <Pill tone="accent">{t(locale, "onboarding.readyLabel")}</Pill>
+        <strong className="font-medium">{bot.name}</strong>
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        data-slot="use-existing-byok"
+        disabled={readOnly}
+        onClick={() => {
+          if (!readOnly) onUse?.();
+        }}
+      >
+        {t(locale, "onboarding.useExistingByok")}
+      </Button>
+    </div>
+  );
+}
 
 function cardClass(active: boolean, disabled: boolean): string {
   return cn(
@@ -71,6 +110,7 @@ export function BotCompareCards({
   sharedBotName,
   onUseExistingByok,
   onReverify,
+  showFreeHint = true,
 }: BotCompareCardsProps) {
   const sharedLocked = !eligibility.allowed;
   const sharedDisabled = readOnly || sharedLocked;
@@ -109,7 +149,7 @@ export function BotCompareCards({
         <p className="text-xs text-muted-foreground">{t(locale, "onboarding.sharedBotSubtitle")}</p>
 
         {estimates !== null ? <ReviewEstimateStrip locale={locale} estimates={estimates} variant="compact" /> : null}
-        {estimates !== null ? (
+        {estimates !== null && showFreeHint ? (
           <p data-slot="free-honest-hint" className="text-xs text-muted-foreground">
             {t(locale, "onboarding.freeSharedCreditsHint", {
               shared: estimates.shared.standard.reviews,
@@ -193,29 +233,8 @@ export function BotCompareCards({
         </div>
         <p className="text-xs text-muted-foreground">{t(locale, "onboarding.byokBotSubtitle")}</p>
 
-        {existingByokBot ? (
-          <div
-            data-slot="existing-byok-row"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-xs"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <Pill tone="accent">{t(locale, "onboarding.readyLabel")}</Pill>
-              <strong className="font-medium">{existingByokBot.name}</strong>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-slot="use-existing-byok"
-              disabled={readOnly}
-              onClick={() => {
-                if (!readOnly) onUseExistingByok?.();
-              }}
-            >
-              {t(locale, "onboarding.useExistingByok")}
-            </Button>
-          </div>
+        {selected === "byok" && existingByokBot ? (
+          <ExistingByokRow locale={locale} bot={existingByokBot} readOnly={readOnly} onUse={onUseExistingByok} />
         ) : null}
 
         {estimates !== null ? (

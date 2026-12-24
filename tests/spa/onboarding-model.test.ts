@@ -9,6 +9,7 @@ import {
   defaultBotChoice,
   estimateTierRows,
   initialRepoSelection,
+  isSelectedBotReady,
   QUICK_SETUP_PROVIDERS,
   quickSetupFailureClass,
   reviewMultiple,
@@ -191,6 +192,34 @@ describe("reviewMultiple and estimateTierRows dynamic math", () => {
       advantage: null,
     });
   });
+
+describe("isSelectedBotReady", () => {
+  const base = {
+    choice: "byok" as BotChoice,
+    sharedEligible: false,
+    hasSharedBot: false,
+    useExisting: false,
+    hasExistingByok: false,
+    hasCreatedBot: false,
+  };
+
+  test("shared requires a selected shared bot and allowed eligibility", () => {
+    expect(isSelectedBotReady({ ...base, choice: "shared" })).toBe(false);
+    expect(isSelectedBotReady({ ...base, choice: "shared", hasSharedBot: true })).toBe(false);
+    expect(isSelectedBotReady({ ...base, choice: "shared", sharedEligible: true })).toBe(false);
+    expect(
+      isSelectedBotReady({ ...base, choice: "shared", sharedEligible: true, hasSharedBot: true }),
+    ).toBe(true);
+  });
+
+  test("byok requires either an explicitly used existing bot or a created bot", () => {
+    expect(isSelectedBotReady(base)).toBe(false);
+    expect(isSelectedBotReady({ ...base, useExisting: true })).toBe(false);
+    expect(isSelectedBotReady({ ...base, hasExistingByok: true, useExisting: false })).toBe(false);
+    expect(isSelectedBotReady({ ...base, hasExistingByok: true, useExisting: true })).toBe(true);
+    expect(isSelectedBotReady({ ...base, hasCreatedBot: true })).toBe(true);
+  });
+});
 
   test("estimateTierRows returns quick, standard and deep rows from the payload", () => {
     const input = estimates(20, 250);

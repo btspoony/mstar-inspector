@@ -39,7 +39,7 @@ function makeEstimates(sharedStandard = 240, byokStandard = 3000): ReviewEstimat
     byok: {
       quick: { costMicros: 40_000, reviews: byokStandard * 2 },
       standard: { costMicros: 80_000, reviews: byokStandard },
-      deep: { costMicros: 320_000, reviews: byokStandard * 4 },
+      deep: { costMicros: 320_000, reviews: Math.floor(byokStandard / 4) },
     },
   };
 }
@@ -446,24 +446,134 @@ describe("OnboardingPage scenarios", () => {
     expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
   });
 
-  test("free-existing-byok: surfaces existing ready BYOK bot, one-key use submits its id", async () => {
+  test("free-existing-byok: row hidden in default shared state, shown above Quick Setup in BYOK with default selection", async () => {
     const calls = defaultFetch({
       setup: { bots: [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")] },
       onPost: (call) =>
         call.url.endsWith("/api/setup/complete") ? { status: 200, body: completeOk() } : undefined,
     });
     const m = await mount(makeBoot());
+    expect(m.container.querySelector('[data-slot="existing-byok-row"]')).toBeNull();
+    expect(m.container.querySelector('[data-slot="use-existing-byok"]')).toBeNull();
+    expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+    expect(submitButton(m.container).disabled).toBe(false);
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+
+    await click(m.container.querySelector('[data-choice="byok"]'));
+    expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
     const row = m.container.querySelector('[data-slot="existing-byok-row"]');
     expect(row?.textContent).toContain("my-deepseek-bot");
     expect(row?.textContent).toContain(t("en", "onboarding.readyLabel"));
-
-    await click(m.container.querySelector('[data-slot="use-existing-byok"]'));
-    expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
+    const rowOrder = [...m.container.querySelectorAll("[data-slot], section")].filter(
+      (el) =>
+        el.hasAttribute("data-slot") &&
+        (el.getAttribute("data-slot") === "existing-byok-row" ||
+          el.querySelector('[data-slot="quick-setup-api-key"]') !== null),
+    );
+    expect(rowOrder[0]).toBe(row!);
     expect(submitButton(m.container).disabled).toBe(false);
+
     await click(submitButton(m.container));
     const complete = calls.find((c) => c.url.endsWith("/api/setup/complete"));
     expect(complete?.body).toMatchObject({ botIds: ["bot-existing-1"] });
     expect(m.assigned).toEqual([`${BASE}/repos`]);
+  });
+
+  test("locked BYOK without a ready bot disables submit with the BYOK hint in en and zh_CN; Member sees no hint", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      defaultFetch({
+        setup: {
+          bots: [sharedChoice({ eligible: false })],
+          eligibility: {
+            allowed: false,
+            reason: "account_too_new",
+            minGithubAgeDays: 30,
+            currentAccountAgeDays: 5,
+            remainingDays: 25,
+          },
+        },
+      });
+      const m = await mount(makeBoot({ locale }));
+      expect(submitButton(m.container).disabled).toBe(true);
+      const hint = m.container.querySelector('[data-slot="onboarding-submit-hint"]');
+      expect(hint?.textContent).toBe(
+        locale === "en"
+          ? "Verify an API Key or select an existing ready BYOK Bot first"
+          : "请先验证 API Key 或选用已就绪的 BYOK Bot",
+      );
+      expect(hint?.textContent).toBe(t(locale, "onboarding.page.submitHintByokNotReady"));
+    }
+
+    defaultFetch({
+      setup: {
+        canManage: false,
+        bots: [sharedChoice({ eligible: false })],
+        eligibility: {
+          allowed: false,
+          reason: "account_too_new",
+          minGithubAgeDays: 30,
+          currentAccountAgeDays: 5,
+          remainingDays: 25,
+        },
+      },
+    });
+    const member = await mount(
+      makeBoot({ memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }] }),
+    );
+    expect(member.container.querySelector('[data-slot="onboarding-readonly"]')).not.toBeNull();
+    expect(submitButton(member.container).disabled).toBe(true);
+    expect(member.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+  });
+
+  test("locked BYOK with an existing ready bot auto-selects it by default and enables submit", async () => {
+    const calls = defaultFetch({
+      setup: {
+        bots: [sharedChoice({ eligible: false }), ownedChoice("bot-existing-1", "my-deepseek-bot")],
+        eligibility: {
+          allowed: false,
+          reason: "account_age_unverified",
+          minGithubAgeDays: 30,
+          currentAccountAgeDays: null,
+          remainingDays: null,
+        },
+      },
+    });
+    const m = await mount(makeBoot());
+    expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
+    expect(m.container.querySelector('[data-slot="existing-byok-row"]')).not.toBeNull();
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+    expect(submitButton(m.container).disabled).toBe(false);
+    await click(submitButton(m.container));
+    const complete = calls.find((c) => c.url.endsWith("/api/setup/complete"));
+    expect(complete?.body).toMatchObject({ botIds: ["bot-existing-1"] });
+  });
+
+  test("shared selected with no shared bot renders the shared-unavailable hint and disables submit", async () => {
+    defaultFetch({ setup: { bots: [], eligibility: ELIGIBLE } });
+    const m = await mount(makeBoot());
+    expect(m.container.querySelector('[data-choice="shared"]')!.getAttribute("aria-checked")).toBe("true");
+    expect(submitButton(m.container).disabled).toBe(true);
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+      "Shared Bot is unavailable — choose your own Bot",
+    );
+
+    defaultFetch({ setup: { bots: [], eligibility: ELIGIBLE } });
+    const zh = await mount(makeBoot({ locale: "zh_CN" }));
+    expect(zh.container.querySelector('[data-slot="onboarding-submit-hint"]')?.textContent).toBe(
+      "官方共享 Bot 当前不可用，请切换自有 Bot",
+    );
+  });
+
+  test("free-honest-hint renders on Free OnboardingPage and stays hidden on Pro", async () => {
+    defaultFetch({});
+    const free = await mount(makeBoot());
+    expect(free.container.querySelector('[data-slot="free-honest-hint"]')).not.toBeNull();
+
+    defaultFetch({ setup: { eligibility: ELIGIBLE } });
+    const pro = await mount(
+      makeBoot({ memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }] }),
+    );
+    expect(pro.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
   });
 
   test("pro-org-14repos: zero pre-checked, search filter, select filtered and clear, excluded counts", async () => {
@@ -827,9 +937,10 @@ describe("OnboardingPage scenarios", () => {
     expect(m.assigned).toEqual([`${BASE}/repos`]);
   });
 
-  test("self-hosted: no shared card, no estimates, BYOK Quick Setup shown, zero /api/billing* requests", async () => {
+  test("self-hosted: no shared card, no estimates, BYOK Quick Setup shown, unverified bot disables submit, zero /api/billing* requests", async () => {
     const calls = defaultFetch({
       setup: {
+        bots: [],
         estimates: null,
         eligibility: { allowed: true, reason: "not_in_plan", minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null },
       },
@@ -840,6 +951,8 @@ describe("OnboardingPage scenarios", () => {
     expect(m.container.textContent).not.toContain("Credits");
     expect(m.container.textContent).not.toContain("Sandbox Runtime");
     expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+    expect(submitButton(m.container).disabled).toBe(true);
+    expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).not.toBeNull();
     expect(calls.every((c) => !c.url.includes("/api/billing"))).toBe(true);
   });
 });
@@ -954,5 +1067,194 @@ describe("OnboardingPage locale parity on key copy", () => {
     expect(m.container.querySelector('[data-slot="onboarding-expired"]')?.textContent).toContain(
       t("zh_CN", "onboarding.page.reverifyRepos"),
     );
+  });
+});
+
+type VisualHarnessWin = Omit<Window, "fetch"> & {
+  __ONBOARDING_HARNESS__: {
+    state: Record<string, unknown>;
+    measure: () => { billingRequests: number; setupCompleteRequests: number };
+    unmount?: () => void;
+  };
+  __onboardingVisual: { billingRequests: number; setupCompleteRequests: number };
+  fetch: (input: string, init?: RequestInit) => Promise<Response>;
+};
+
+let harnessImportSeq = 0;
+
+async function withVisualHarness<T>(
+  search: string,
+  run: (win: VisualHarnessWin, doc: Document) => Promise<T>,
+  pathname = "/dashboard/ws_synth_visual/onboarding",
+): Promise<T> {
+  const baseQuery = `app=${APP_ID}&installation=${INSTALLATION_ID}`;
+  const { win, cleanup } = installDom(
+    `http://localhost${pathname}?${baseQuery}&${search}`,
+  );
+  const prevFetch = globalThis.fetch;
+  win.document.body.innerHTML = '<div id="harness-root"></div>';
+  const harnessWin = win as unknown as VisualHarnessWin;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+    harnessWin.fetch(String(input), init)) as typeof fetch;
+  try {
+    await act(async () => {
+      // Runtime query suffix per case: the harness reads location.search once at module evaluation.
+      await import(`./onboarding-visual.tsx?harnessCase=${++harnessImportSeq}`);
+    });
+    await act(async () => {
+      await Bun.sleep(25);
+    });
+    return await run(harnessWin, win.document as unknown as Document);
+  } finally {
+    await act(async () => {
+      harnessWin.__ONBOARDING_HARNESS__?.unmount?.();
+    });
+    globalThis.fetch = prevFetch;
+    cleanup();
+  }
+}
+
+describe("onboarding-visual harness fixtures", () => {
+  test("estimates deep counts, billing balances, setupBots hasExistingByok and setupCompleteRequests counter", async () => {
+    const scenarios: Array<[string, number, number, string | null, number | null]> = [
+      ["free-eligible-3repos", 2, 31, null, null],
+      ["pro-org-14repos", 25, 312, null, null],
+      ["pro-topup-240", 60, 750, "studio-byok-bot", 240_000_000],
+      ["unlimited", 0, 0, "studio-byok-bot", null],
+    ];
+    for (const [id, sharedDeep, byokDeep, ownedReadyName, balance] of scenarios) {
+      await withVisualHarness(`view=complete-setup&scenario=${id}`, async (win, doc) => {
+        const est = win.__ONBOARDING_HARNESS__.state.estimates as ReviewEstimates | null;
+        if (id === "unlimited") {
+          expect(est).toBeNull();
+        } else {
+          expect(est?.shared.deep.reviews).toBe(sharedDeep);
+          expect(est?.byok.deep.reviews).toBe(byokDeep);
+        }
+        const setup = (await (
+          await win.fetch(`/dashboard/ws_synth_visual/api/apps/${APP_ID}/installation-setup`)
+        ).json()) as { bots: InstallationBotChoice[]; shared_bot_eligibility?: unknown };
+        const readyOwned = setup.bots.filter((b) => b.owned && b.readiness.ready);
+        if (ownedReadyName === null) {
+          expect(readyOwned).toEqual([]);
+        } else {
+          expect(readyOwned.map((b) => b.name)).toEqual([ownedReadyName]);
+        }
+        if (balance !== null) {
+          const billing = (await (await win.fetch("/dashboard/ws_synth_visual/api/billing")).json()) as {
+            credits: { balanceMicros: number; includedRemainingMicros: number };
+          };
+          expect(billing.credits.balanceMicros).toBe(balance);
+          expect(billing.credits.includedRemainingMicros).toBe(id === "pro-topup-240" ? 100_000_000 : balance);
+        }
+        if (id === "free-eligible-3repos") {
+          const beforeBilling = win.__onboardingVisual.billingRequests;
+          await win.fetch("/dashboard/ws_synth_visual/api/billing");
+          expect(win.__onboardingVisual.billingRequests).toBe(beforeBilling + 1);
+          expect(win.__onboardingVisual.setupCompleteRequests).toBe(0);
+          expect(doc.querySelector<HTMLButtonElement>('[data-slot="onboarding-submit"]')?.disabled).toBe(false);
+          await win.fetch("/dashboard/ws_synth_visual/api/setup/complete", { method: "POST", body: "{}" });
+          expect(win.__onboardingVisual.setupCompleteRequests).toBe(1);
+          expect(win.__ONBOARDING_HARNESS__.measure().setupCompleteRequests).toBe(1);
+        }
+        if (id === "pro-org-14repos" || id === "pro-topup-240") {
+          expect(doc.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+        }
+      });
+    }
+
+    await withVisualHarness("view=complete-setup&scenario=free-existing-byok", async (_win, doc) => {
+      const setup = (await (
+        await _win.fetch(`/dashboard/ws_synth_visual/api/apps/${APP_ID}/installation-setup`)
+      ).json()) as { bots: InstallationBotChoice[] };
+      expect(setup.bots.some((b) => b.owned && b.name === "my-deepseek-bot" && b.readiness.ready)).toBe(true);
+      expect(doc.querySelector('[data-slot="existing-byok-row"]')).toBeNull();
+    });
+  });
+
+  test("free-existing-byok harness captures BYOK-selected state and one-click completion", async () => {
+    await withVisualHarness("view=complete-setup&scenario=free-existing-byok", async (win, doc) => {
+      const assigned: string[] = [];
+      win.location.assign = ((url: string | URL) => {
+        assigned.push(String(url));
+      }) as typeof win.location.assign;
+      expect(win.__onboardingVisual.setupCompleteRequests).toBe(0);
+      expect(doc.querySelector('[data-slot="existing-byok-row"]')).toBeNull();
+
+      await click(doc.querySelector('[data-choice="byok"]'));
+      const row = doc.querySelector('[data-slot="existing-byok-row"]');
+      expect(row?.textContent).toContain("my-deepseek-bot");
+      const submit = doc.querySelector<HTMLButtonElement>('[data-slot="onboarding-submit"]')!;
+      expect(submit.disabled).toBe(false);
+      await click(submit);
+      expect(win.__onboardingVisual.setupCompleteRequests).toBe(1);
+      expect(assigned).toEqual(["/dashboard/ws_synth_visual/repos"]);
+    });
+  });
+
+  test("fallback_required admit selector and quota_exhausted / unreachable verify error selectors", async () => {
+    await withVisualHarness("view=complete-setup&scenario=free-eligible-3repos&admit=fallback_required", async (win, doc) => {
+      const admit = await (await win.fetch("/dashboard/ws_synth_visual/api/setup/admit-state")).json();
+      expect(admit).toEqual({
+        status: "fallback_required",
+        repositories: [],
+        excludedNonAdminCount: 0,
+        excludedOtherWorkspaceCount: 0,
+        precheckDefault: false,
+      });
+      expect(doc.querySelector('[data-slot="onboarding-fallback"]')).not.toBeNull();
+      expect(doc.querySelector<HTMLButtonElement>('[data-slot="onboarding-submit"]')?.disabled).toBe(true);
+    });
+
+    for (const reason of ["quota_exhausted", "unreachable"] as const) {
+      await withVisualHarness(`view=complete-setup&scenario=free-existing-byok&verifyError=${reason}`, async (win) => {
+        const first = await (
+          await win.fetch("/dashboard/ws_synth_visual/api/review-bots/quick-setup/verify", { method: "POST" })
+        ).json();
+        expect(first).toEqual({ ok: false, reason });
+        const retry = await (
+          await win.fetch("/dashboard/ws_synth_visual/api/review-bots/quick-setup/verify", { method: "POST" })
+        ).json();
+        expect(retry).toMatchObject({ ok: true });
+      });
+    }
+  });
+
+  test("self-hosted repos-empty, setup and app-detail fixtures carry no shared/Credits copy", async () => {
+    await withVisualHarness("view=repos-empty&scenario=self-hosted", async (win, doc) => {
+      const card = doc.querySelector('[data-slot="repos-onboarding-card"]')!;
+      expect(card).not.toBeNull();
+      const text = card.textContent ?? "";
+      expect(text).toContain("Connect your own GitHub App to start reviewing");
+      expect(text).toContain("Configure own GitHub App");
+      expect(text).not.toContain("< 30s");
+      expect(text).not.toContain("Install the official app");
+      expect(text).not.toContain("shared Bot");
+      const primary = card.querySelector<HTMLAnchorElement>('[data-slot="repos-onboarding-primary"]')!;
+      expect(primary.getAttribute("href")).toBe("/dashboard/ws_synth_visual/apps");
+      expect(primary.getAttribute("target")).toBeNull();
+      expect(win.__onboardingVisual.billingRequests).toBe(0);
+    }, "/dashboard/ws_synth_visual/repos");
+
+    await withVisualHarness("view=app-detail&scenario=self-hosted", async (_win, doc) => {
+      const chain = doc.querySelector('[data-slot="installed-chain"]')!;
+      expect(chain).not.toBeNull();
+      const text = chain.textContent ?? "";
+      expect(text).toContain("studio-byok-bot");
+      expect(text).not.toContain("Official Shared Reviewer");
+      expect(text).not.toContain("0.6");
+      expect(text).not.toContain("Credits");
+    }, "/dashboard/ws_synth_visual/apps/app-row-1");
+
+    await withVisualHarness("view=app-install&scenario=self-hosted", async (win) => {
+      const setup = (await (
+        await win.fetch(`/dashboard/ws_synth_visual/api/apps/${APP_ID}/installation-setup`)
+      ).json()) as Record<string, unknown> & { bots: InstallationBotChoice[] };
+      expect(setup.bots.every((b) => b.owned)).toBe(true);
+      expect(setup.bots.some((b) => b.readiness.ready)).toBe(false);
+      expect("shared_bot_eligibility" in setup).toBe(false);
+      expect("review_estimates" in setup).toBe(false);
+      expect(setup.shared_bot_allowed).toBe(false);
+    });
   });
 });

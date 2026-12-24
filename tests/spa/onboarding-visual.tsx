@@ -1,4 +1,6 @@
+import { Button, Card } from "@design-system";
 import { createRoot } from "react-dom/client";
+import { t } from "../../src/i18n";
 import { initLocaleMessages } from "../../src/i18n/load";
 import type { Locale } from "../../src/i18n/resolve";
 import type { SpaBoot } from "../../src/spa/boot";
@@ -25,17 +27,23 @@ type OnboardingHarnessMeasure = {
   documentOverflow: number;
   containerOverflows: Array<{ slot: string; overflow: number }>;
   billingRequests: number;
+  setupCompleteRequests: number;
 };
 
 type OnboardingHarness = {
   state: Record<string, unknown>;
   measure: () => OnboardingHarnessMeasure;
+  unmount: () => void;
 };
 
 declare global {
   interface Window {
     __BOOT__: SpaBoot;
     __ONBOARDING_HARNESS__: OnboardingHarness;
+    __onboardingVisual: {
+      readonly billingRequests: number;
+      readonly setupCompleteRequests: number;
+    };
   }
 }
 
@@ -119,6 +127,13 @@ const BOT_SHARED_ID = "bot-shared";
 
 const isMember = scenario === "member-readonly";
 const canManage = !isMember;
+const verifyErrorParam = params.get("verifyError");
+const initialVerifyFailure: "invalid_key" | "quota_exhausted" | "unreachable" | null =
+  verifyErrorParam === "invalid_key" || verifyErrorParam === "quota_exhausted" || verifyErrorParam === "unreachable"
+    ? verifyErrorParam
+    : scenario === "failure-recovery"
+      ? "invalid_key"
+      : null;
 const deploymentMode = scenario === "self-hosted" ? "self-hosted" : "saas";
 const planId: string | null =
   scenario === "unlimited"
@@ -197,12 +212,12 @@ function makeEstimates(sharedStandard: number, byokStandard: number): ReviewEsti
     shared: {
       quick: { costMicros: 500_000, reviews: sharedStandard * 2 },
       standard: { costMicros: 1_000_000, reviews: sharedStandard },
-      deep: { costMicros: 4_000_000, reviews: Math.max(1, Math.floor(sharedStandard / 4)) },
+      deep: { costMicros: 4_000_000, reviews: Math.floor(sharedStandard / 4) },
     },
     byok: {
       quick: { costMicros: 40_000, reviews: byokStandard * 2 },
       standard: { costMicros: 80_000, reviews: byokStandard },
-      deep: { costMicros: 320_000, reviews: byokStandard * 4 },
+      deep: { costMicros: 320_000, reviews: Math.floor(byokStandard / 4) },
     },
   };
 }
@@ -289,14 +304,15 @@ function ownedChoice(id: string, name: string, ready = true): InstallationBotCho
   };
 }
 
-function setupBots() {
-  if (scenario === "self-hosted") return [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", true)];
-  const bots: InstallationBotChoice[] = [sharedChoice()];
-  if (scenario === "free-existing-byok") bots.push(ownedChoice("bot-existing-1", "my-deepseek-bot"));
-  else if (scenario !== "free-eligible-3repos" && scenario !== "pro-org-14repos" && scenario !== "pro-topup-240") {
-    bots.push(ownedChoice(BOT_OWNED_ID, "studio-byok-bot", true));
+function setupBots(): InstallationBotChoice[] {
+  if (scenario === "self-hosted") return [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", false)];
+  if (scenario === "free-existing-byok") {
+    return [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")];
   }
-  return bots;
+  if (scenario === "pro-topup-240" || scenario === "unlimited") {
+    return [sharedChoice(), ownedChoice(BOT_OWNED_ID, "studio-byok-bot")];
+  }
+  return [sharedChoice()];
 }
 
 function admitRepositories() {
@@ -317,6 +333,15 @@ function admitRepositories() {
 }
 
 function makeAdmitBody(): Record<string, unknown> {
+  if (params.get("admit") === "fallback_required") {
+    return {
+      status: "fallback_required",
+      repositories: [],
+      excludedNonAdminCount: 0,
+      excludedOtherWorkspaceCount: 0,
+      precheckDefault: false,
+    };
+  }
   const repos = admitRepositories();
   const overrides: Partial<SetupAdmitState> =
     scenario === "failure-recovery"
@@ -480,7 +505,7 @@ const usableBotsPayload = () => {
   return body;
 };
 
-const chainRows: AppChainEntry[] = [
+const allChainRows: AppChainEntry[] = [
   {
     position: 1,
     bot_id: BOT_SHARED_ID,
@@ -513,7 +538,11 @@ const chainRows: AppChainEntry[] = [
   },
 ];
 
-const billingBalanceMicros = scenario === "pro-topup-240" ? 240_000_000 : 100_000_000;
+const chainRows: AppChainEntry[] =
+  scenario === "self-hosted" ? allChainRows.filter((row) => row.owned) : allChainRows;
+
+const billingBalanceMicros =
+  planId === "free" ? 10_000_000 : scenario === "pro-topup-240" ? 240_000_000 : 100_000_000;
 const billingBody = {
   workspaceId: workspaceRef,
   plan: { id: planId ?? "pro", name: planId === "free" ? "Free" : planId === "unlimited" ? "Unlimited" : "Pro" },
@@ -601,6 +630,7 @@ const botSettingsForMount = (() => {
 })();
 
 let billingRequests = 0;
+let setupCompleteRequests = 0;
 let verifyAttempts = 0;
 
 const json = (body: unknown, status = 200): Response =>
@@ -621,6 +651,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (path.endsWith(`/api/apps/${APP_ID}/installation-setup`)) return json(makeSetupBody());
   if (path.endsWith("/api/setup/complete") && method === "POST") {
+    setupCompleteRequests += 1;
     return json({
       completed: true,
       installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: 1 },
@@ -634,8 +665,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (path.endsWith("/api/review-bots/quick-setup/verify") && method === "POST") {
     verifyAttempts += 1;
-    if (scenario === "failure-recovery" && verifyAttempts === 1) {
-      return json({ ok: false, reason: "invalid_key" });
+    if (initialVerifyFailure !== null && verifyAttempts === 1) {
+      return json({ ok: false, reason: initialVerifyFailure });
     }
     return json({ ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-alpha" });
   }
@@ -668,9 +699,53 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 clearQueryCache();
 
+function SelfHostedReposEmpty() {
+  return (
+    <div data-overflow-probe="repos-empty" className="flex min-w-0 flex-col gap-6">
+      <h1 className="text-lg font-semibold text-foreground">{t(locale, "targets.heading")}</h1>
+      <Card data-slot="repos-onboarding-card" className="gap-4 p-6">
+        <div
+          role="group"
+          aria-label={t(locale, "targets.emptyOnboarding.stepGroupLabel")}
+          className="flex flex-wrap items-center gap-2 text-sm font-medium"
+        >
+          <span>{t(locale, "targets.emptyOnboarding.stepInstall")}</span>
+          <span aria-hidden="true" className="text-muted-foreground">→</span>
+          <span>{t(locale, "targets.emptyOnboarding.stepConfigure")}</span>
+        </div>
+        <div className="flex flex-col gap-1">
+          <h2 className="text-base font-semibold">
+            {locale === "zh_CN" ? "连接自有 GitHub App 开始审查" : "Connect your own GitHub App to start reviewing"}
+          </h2>
+          <p className="text-sm text-muted-foreground">
+            {locale === "zh_CN"
+              ? "自托管模式下仅使用您自己的 GitHub App 与自有 Bot API Key，无任何商业计费或共享配额依赖。"
+              : "Self-hosted mode uses only your own GitHub App and your own Bot API Key, with zero billing or shared-quota dependencies."}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button asChild>
+            <a data-slot="repos-onboarding-primary" href={`${BASE}/apps`}>
+              {locale === "zh_CN" ? "配置自有 GitHub App" : "Configure own GitHub App"}
+            </a>
+          </Button>
+          <a
+            data-slot="repos-onboarding-manage"
+            href={`${BASE}/apps`}
+            className="text-sm text-muted-foreground no-underline hover:text-foreground hover:underline"
+          >
+            {t(locale, "targets.emptyOnboarding.manage")}
+          </a>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
 function SurfaceBody() {
   switch (view) {
     case "repos-empty":
+      if (scenario === "self-hosted") return <SelfHostedReposEmpty />;
       return (
         <div data-overflow-probe="repos-empty" className="flex min-w-0 flex-col gap-6">
           <TargetsPage boot={boot} />
@@ -732,6 +807,29 @@ function SurfaceBody() {
         </div>
       );
     case "app-detail":
+      if (scenario === "self-hosted") {
+        return (
+          <div data-overflow-probe="app-detail" className="flex min-w-0 flex-col gap-6">
+            <section data-slot="installed-chain" className="flex flex-col gap-3">
+              <h2 className="text-base font-semibold text-foreground">
+                {t(locale, "appDetail.installed.chainTitle")}
+              </h2>
+              <ul className="flex flex-col gap-2">
+                {chainRows.map((row) => (
+                  <li
+                    key={row.bot_id}
+                    data-bot-id={row.bot_id}
+                    className="rounded-md border border-(--border-subtle) bg-card p-3 text-sm"
+                  >
+                    <span className="font-medium">{row.name}</span>
+                    <span className="ml-2 text-xs text-muted-foreground">{row.provider_workspace}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          </div>
+        );
+      }
       return (
         <div data-overflow-probe="app-detail" className="flex min-w-0 flex-col gap-6">
           <InstalledChainSection
@@ -783,8 +881,10 @@ const state = {
   eligibility,
 };
 
+let unmountHarness: () => void = () => {};
 window.__ONBOARDING_HARNESS__ = {
   state,
+  unmount: () => unmountHarness(),
   measure: () => {
     const root = document.documentElement;
     return {
@@ -794,11 +894,23 @@ window.__ONBOARDING_HARNESS__ = {
         overflow: node.scrollWidth - node.clientWidth,
       })),
       billingRequests,
+      setupCompleteRequests,
     };
+  },
+};
+
+window.__onboardingVisual = {
+  get billingRequests() {
+    return billingRequests;
+  },
+  get setupCompleteRequests() {
+    return setupCompleteRequests;
   },
 };
 
 await initLocaleMessages(locale, "workspace");
 
 const container = document.getElementById("harness-root")!;
-createRoot(container).render(<App />);
+const harnessRoot = createRoot(container);
+unmountHarness = () => harnessRoot.unmount();
+harnessRoot.render(<App />);
