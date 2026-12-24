@@ -2360,11 +2360,13 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
     mode === "saas" ? readWorkspaceQuota(db, scope.workspaceId, plan.id, now) : Promise.resolve(null),
     readReviewEstimateBasis(db, scope.workspaceId, plan.id, mode, now).then(reviewEstimatesFor),
   ]);
+  const eligibility = await resolveSharedBotEligibilityForPlan(db, scope.workspaceId, plan, mode, now);
   return c.json({
     month: window.month,
     sharedReviews: row.sharedReviews,
     ownReviews: row.ownReviews,
-    sharedBot: sharedBotAvailability(plan, sharedBots.length > 0),
+    sharedBot: eligibility.allowed ? sharedBotAvailability(plan, sharedBots.length > 0) : "not-in-plan",
+    shared_bot_eligibility: eligibility,
     plan: { id: plan.id, name: plan.name },
     usageBreakdown,
     quota,

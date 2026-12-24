@@ -163,6 +163,13 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       sharedReviews: 2,
       ownReviews: 1,
       sharedBot: "available",
+      shared_bot_eligibility: {
+        allowed: true,
+        reason: "eligible",
+        minGithubAgeDays: 30,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
       plan: { id: "pro", name: "Pro" },
       usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
       review_estimates: null,
@@ -277,6 +284,14 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       quota: null,
       sharedReviews: 2,
       ownReviews: 1,
+      sharedBot: "available",
+      shared_bot_eligibility: {
+        allowed: true,
+        reason: "not_in_plan",
+        minGithubAgeDays: 0,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
       plan: { id: "unlimited", name: "Unlimited" },
       usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
       review_estimates: null,
@@ -314,6 +329,74 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
        VALUES ('platform.free_shared_bot_allowed', '0', datetime('now'), 'fixture')`,
     );
     expect(await stateOf("ws-acme")).toBe("not-in-plan");
+  });
+
+  test("Free shared-bot eligibility gates the usage card state for new or unverified owners", async () => {
+    const db = fixture();
+    seed(db, "DELETE FROM workspace_subscriptions WHERE workspace_id = 'ws-acme'");
+    const usage = async (): Promise<{
+      sharedBot: unknown;
+      shared_bot_eligibility: {
+        allowed: boolean;
+        reason: string;
+        minGithubAgeDays: number;
+        currentAccountAgeDays: number | null;
+        remainingDays: number | null;
+      };
+    }> => {
+      const res = await getUsage(db, "ws-acme", "frank");
+      expect(res.status).toBe(200);
+      return (await res.json()) as never;
+    };
+
+    seed(
+      db,
+      "UPDATE users SET github_created_at = ? WHERE github_login = 'dana'",
+      new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const tooNew = await usage();
+    expect(tooNew.sharedBot).toBe("not-in-plan");
+    expect(tooNew.shared_bot_eligibility).toMatchObject({
+      allowed: false,
+      reason: "account_too_new",
+      minGithubAgeDays: 30,
+      currentAccountAgeDays: 5,
+    });
+
+    seed(db, "UPDATE users SET github_created_at = NULL WHERE github_login = 'dana'");
+    const unverified = await usage();
+    expect(unverified.sharedBot).toBe("not-in-plan");
+    expect(unverified.shared_bot_eligibility).toMatchObject({
+      allowed: false,
+      reason: "account_age_unverified",
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    });
+
+    seed(
+      db,
+      "UPDATE users SET github_created_at = ? WHERE github_login = 'dana'",
+      new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const eligible = await usage();
+    expect(eligible.sharedBot).toBe("available");
+    expect(eligible.shared_bot_eligibility).toMatchObject({ allowed: true, reason: "eligible" });
+  });
+
+  test("Pro stays available and eligible regardless of owner account age", async () => {
+    const db = fixture();
+    seed(
+      db,
+      "UPDATE users SET github_created_at = ? WHERE github_login = 'dana'",
+      new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const res = await getUsage(db, "ws-acme", "frank");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      sharedBot: "available",
+      shared_bot_eligibility: { allowed: true, reason: "eligible" },
+      plan: { id: "pro", name: "Pro" },
+    });
   });
 
   test("review_estimates follow live terms and Top-Up spendable Credits; multiplier moves the shared side", async () => {
