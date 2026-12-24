@@ -452,12 +452,12 @@ describe("installed face — manager", () => {
     expect(t("zh_CN", "appDetail.installed.archivedSkipped")).toContain("已归档");
   });
 
-  test("each row states its default model chain and its runtime", async () => {
+  test("each row states its default model chain without the hidden runtime harness", async () => {
     expect(markup).toContain("Default chain");
-    expect(markup).toContain("Runtime harness");
+    expect(markup).not.toContain("Runtime harness");
     expect(markup).toContain("deepseek/deepseek-chat, anthropic/claude-sonnet");
     expect(markup).toContain("openai/gpt-5-mini");
-    expect(markup).toContain("omp-1.4");
+    expect(markup).not.toContain("omp-1.4");
     // A bot with no default chain configured reads the dash, not a blank cell.
     await withMarkup(markup, (container) => {
       const row = Array.from(container.querySelectorAll('[data-slot="installed-chain"] li')).find((tr) =>

@@ -23,10 +23,15 @@ import type { AppsPayload, InsightsSummary, SettingsManagePayload, TokenUsagePay
 import { AppsView } from "../../src/spa/pages/AppsPage";
 import { LoginPage } from "../../src/spa/pages/LoginPage";
 import { MembersList, SeatChip } from "../../src/spa/pages/MembersPage";
+import { OnboardingPage } from "../../src/spa/pages/OnboardingPage";
 import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
 import { SettingsView, WorkspaceNameCard } from "../../src/spa/pages/SettingsPage";
 import { SupportPage } from "../../src/spa/pages/SupportPage";
 import { WorkspaceSetupPage } from "../../src/spa/pages/WorkspaceSetupPage";
+import { BotCompareCards } from "../../src/spa/components/onboarding/BotCompareCards";
+import { QuickSetupPanel } from "../../src/spa/components/onboarding/QuickSetupPanel";
+import { ReviewEstimateStrip } from "../../src/spa/components/onboarding/ReviewEstimateStrip";
+import type { ReviewEstimates, SharedBotEligibility } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
 import { DETAIL, ROW_OPEN, recordsOf } from "./pull-request-fixtures";
@@ -417,6 +422,119 @@ async function mountAdmin(
   }
 }
 
+const ONBOARDING_ELIGIBLE: SharedBotEligibility = {
+  allowed: true,
+  reason: "eligible",
+  minGithubAgeDays: 30,
+  currentAccountAgeDays: 45,
+  remainingDays: 0,
+};
+
+const ONBOARDING_ESTIMATES: ReviewEstimates = {
+  byokRateBps: 800,
+  shared: {
+    quick: { costMicros: 500_000, reviews: 20 },
+    standard: { costMicros: 1_000_000, reviews: 10 },
+    deep: { costMicros: 4_000_000, reviews: 2 },
+  },
+  byok: {
+    quick: { costMicros: 40_000, reviews: 250 },
+    standard: { costMicros: 80_000, reviews: 125 },
+    deep: { costMicros: 320_000, reviews: 500 },
+  },
+};
+
+async function mountOnboardingComplete(): Promise<string> {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+    const body = url.includes("/api/setup/admit-state")
+      ? {
+          status: "ready",
+          repositories: [1, 2, 3].map((n) => ({ repo_id: n, owner: "acme", name: `repo-${n}`, alreadyAdded: false })),
+          excludedNonAdminCount: 1,
+          excludedOtherWorkspaceCount: 0,
+          precheckDefault: true,
+        }
+      : url.includes("/installation-setup")
+        ? {
+            app: {
+              id: "app-row-1",
+              github_app_id: 12345,
+              name: "mstar-inspector",
+              slug: "mstar-inspector",
+              avatar_url: null,
+              description: null,
+              owner_workspace_name: null,
+              owned: false,
+              is_platform: true,
+              installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+            },
+            can_manage: true,
+            connect_available: true,
+            legacy_bind_available: false,
+            shared_bot_allowed: true,
+            selected_bot_ids: [],
+            bots: [
+              {
+                id: "bot-shared",
+                name: "Official Shared Reviewer",
+                description: null,
+                owned: false,
+                can_manage: false,
+                readiness: { ready: true, reason: null },
+                eligible: true,
+              },
+            ],
+            retained_bots: [],
+            review_estimates: ONBOARDING_ESTIMATES,
+            shared_bot_eligibility: ONBOARDING_ELIGIBLE,
+          }
+        : {};
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  const { win, cleanup } = installDom("http://localhost/dashboard/acme/onboarding?app=12345&installation=777");
+  try {
+    win.document.documentElement.dataset.theme = "light";
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const marker = t("en", "onboarding.page.title");
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    };
+    await act(async () => {
+      root.render(
+        createElement(OnboardingPage, {
+          boot: {
+            locale: "en",
+            login: "octocat",
+            name: "Octo",
+            workspaceRef: "acme",
+            deploymentMode: "saas",
+            memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
+          },
+        }),
+      );
+      await flushMicrotasks();
+    });
+    for (let round = 0; round < 20 && !container.textContent?.includes(marker); round += 1) {
+      await act(async () => {
+        await flushMicrotasks();
+      });
+    }
+    const html = `<div data-theme="light">${container.innerHTML}</div>`;
+    await act(async () => root.unmount());
+    return html;
+  } finally {
+    globalThis.fetch = realFetch;
+    cleanup();
+  }
+}
+
 type Surface = {
   readonly name: string;
   readonly marker: string;
@@ -593,6 +711,72 @@ const SURFACES: readonly Surface[] = [
     name: "Login",
     marker: t("en", "login.signIn"),
     render: () => renderLight(createElement(LoginPage, { boot: { locale: "en", login: null, name: null } })),
+  },
+  {
+    name: "Onboarding — complete setup",
+    marker: t("en", "onboarding.page.title"),
+    render: () => mountOnboardingComplete(),
+  },
+  {
+    name: "Onboarding — ReviewEstimateStrip",
+    marker: t("en", "onboarding.compareStandardTitle"),
+    render: () =>
+      renderLight(
+        createElement(ReviewEstimateStrip, {
+          locale: "en",
+          estimates: ONBOARDING_ESTIMATES,
+          variant: "full",
+          spendableCredits: 240,
+        }),
+      ),
+  },
+  {
+    name: "Onboarding — BotCompareCards",
+    marker: t("en", "onboarding.sharedRecommended"),
+    render: () =>
+      renderLight(
+        createElement(
+          "div",
+          { className: "flex flex-col gap-4" },
+          createElement(BotCompareCards, {
+            locale: "en",
+            base: "/dashboard/acme",
+            eligibility: ONBOARDING_ELIGIBLE,
+            estimates: ONBOARDING_ESTIMATES,
+            selected: "shared",
+            onSelect: () => {},
+            readOnly: false,
+          }),
+          createElement(BotCompareCards, {
+            locale: "en",
+            base: "/dashboard/acme",
+            eligibility: {
+              allowed: false,
+              reason: "account_too_new",
+              minGithubAgeDays: 30,
+              currentAccountAgeDays: 5,
+              remainingDays: 25,
+            },
+            estimates: ONBOARDING_ESTIMATES,
+            selected: "byok",
+            onSelect: () => {},
+            readOnly: false,
+          }),
+        ),
+      ),
+  },
+  {
+    name: "Onboarding — QuickSetupPanel",
+    marker: t("en", "onboarding.quickSetupTitle"),
+    render: () =>
+      renderLight(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: "/dashboard/acme",
+          readOnly: false,
+          onReady: () => {},
+        }),
+      ),
   },
   {
     name: "Console — shell",
