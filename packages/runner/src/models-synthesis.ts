@@ -5,6 +5,18 @@ import { type CapabilityHost, type CustomProviderDeclaration } from "../../share
 
 const MODELS_YAML_NAME = "models.yml";
 
+/** Proxy-mode synthesis: every provider block points at the LLM proxy host
+ * instead of its real upstream and pins SSE-only models. */
+export type ModelsProxyMode = { host: string };
+
+function proxyProviderBaseUrl(proxyMode: ModelsProxyMode, providerId: string): string {
+  const host = proxyMode.host.trim().replace(/\/+$/, "");
+  if (host === "") {
+    throw new Error("models-synthesis: proxy mode requires a non-empty host");
+  }
+  return `https://${host}/${encodeURIComponent(providerId)}`;
+}
+
 const TOP_LEVEL_KEY_RE = /^[A-Za-z0-9_-]+:\s*(?:#.*)?$/;
 
 const PROVIDER_KEY_RE = /^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/;
@@ -19,9 +31,13 @@ function yamlQuote(value: string): string {
   return `"${escaped}"`;
 }
 
-function capabilityHostBlock(host: CapabilityHost): string {
+function capabilityHostBlock(host: CapabilityHost, proxyMode?: ModelsProxyMode): string {
   const lines = [`  ${host.id}:`];
-  lines.push(`    baseUrl: ${host.baseUrl}`);
+  lines.push(
+    proxyMode === undefined
+      ? `    baseUrl: ${host.baseUrl}`
+      : `    baseUrl: ${yamlQuote(proxyProviderBaseUrl(proxyMode, host.id))}`,
+  );
   lines.push(`    api: ${host.api}`);
   lines.push("    auth: oauth");
   lines.push("    models:");
@@ -32,6 +48,7 @@ function capabilityHostBlock(host: CapabilityHost): string {
     lines.push(`        input: [${[...model.input].join(", ")}]`);
     lines.push(`        contextWindow: ${model.contextWindow}`);
     lines.push(`        maxTokens: ${model.maxTokens}`);
+    if (proxyMode !== undefined) lines.push("        preferWebsockets: false");
   }
   return lines.join("\n");
 }
@@ -43,30 +60,140 @@ function capabilityHostBlock(host: CapabilityHost): string {
  * the custom-provider merge lands in — capability hosts are runtime
  * capabilities of the image, never App configuration.
  */
-export function capabilityHostsYaml(hosts: readonly CapabilityHost[]): string {
-  const blocks = hosts.map(capabilityHostBlock);
+export function capabilityHostsYaml(hosts: readonly CapabilityHost[], proxyMode?: ModelsProxyMode): string {
+  const blocks = hosts.map((host) => capabilityHostBlock(host, proxyMode));
   return ["providers:", ...blocks].join("\n") + "\n";
 }
 
-function providerBlock(decl: CustomProviderDeclaration): string {
+function providerBlock(decl: CustomProviderDeclaration, proxyMode?: ModelsProxyMode): string {
   const lines = [`  ${yamlQuote(decl.provider_id)}:`];
-  lines.push(`    baseUrl: ${yamlQuote(decl.base_url)}`);
+  const baseUrl =
+    proxyMode === undefined ? decl.base_url : proxyProviderBaseUrl(proxyMode, decl.provider_id);
+  lines.push(`    baseUrl: ${yamlQuote(baseUrl)}`);
   lines.push(`    api: ${yamlQuote(decl.api)}`);
   lines.push("    auth: oauth");
   lines.push("    models:");
   for (const id of decl.model_ids) {
     lines.push(`      - id: ${yamlQuote(id)}`);
     const meta = decl.models_meta?.[id];
-    if (meta === undefined) continue;
-    if (meta.name !== undefined) lines.push(`        name: ${yamlQuote(meta.name)}`);
-    if (meta.reasoning !== undefined) lines.push(`        reasoning: ${meta.reasoning}`);
-    if (meta.input !== undefined) {
-      lines.push(`        input: [${meta.input.map((modality) => yamlQuote(modality)).join(", ")}]`);
+    if (meta !== undefined) {
+      if (meta.name !== undefined) lines.push(`        name: ${yamlQuote(meta.name)}`);
+      if (meta.reasoning !== undefined) lines.push(`        reasoning: ${meta.reasoning}`);
+      if (meta.input !== undefined) {
+        lines.push(`        input: [${meta.input.map((modality) => yamlQuote(modality)).join(", ")}]`);
+      }
+      if (meta.contextWindow !== undefined) lines.push(`        contextWindow: ${meta.contextWindow}`);
+      if (meta.maxTokens !== undefined) lines.push(`        maxTokens: ${meta.maxTokens}`);
     }
-    if (meta.contextWindow !== undefined) lines.push(`        contextWindow: ${meta.contextWindow}`);
-    if (meta.maxTokens !== undefined) lines.push(`        maxTokens: ${meta.maxTokens}`);
+    if (proxyMode !== undefined) lines.push("        preferWebsockets: false");
   }
   return lines.join("\n");
+}
+
+function parseProviderKeyLine(line: string): string | undefined {
+  const unquoted = PROVIDER_KEY_RE.exec(line)?.[1];
+  if (unquoted !== undefined) return unquoted;
+  const quoted = /^  "((?:[^"\\]|\\.)*)":\s*(?:#.*)?$/.exec(line)?.[1];
+  if (quoted === undefined) return undefined;
+  return quoted.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+}
+
+function rewriteProviderBlockLines(
+  providerId: string,
+  block: readonly string[],
+  proxyMode: ModelsProxyMode,
+): string[] {
+  const proxyUrl = proxyProviderBaseUrl(proxyMode, providerId);
+  const out: string[] = [];
+  let sawBaseUrl = false;
+  let sawApi = false;
+  let sawAuth = false;
+  let modelsIndex = -1;
+  let pendingModel: string[] | null = null;
+
+  const flushModel = (): void => {
+    if (pendingModel === null) return;
+    if (!pendingModel.some((line) => /^        preferWebsockets:/.test(line))) {
+      pendingModel.push("        preferWebsockets: false");
+    }
+    out.push(...pendingModel);
+    pendingModel = null;
+  };
+
+  for (const line of block) {
+    if (/^      - /.test(line)) {
+      flushModel();
+      pendingModel = [line];
+      continue;
+    }
+    if (pendingModel !== null) {
+      if (line.startsWith("        ")) {
+        pendingModel.push(line);
+        continue;
+      }
+      flushModel();
+    }
+    if (/^    baseUrl:/.test(line)) {
+      out.push(`    baseUrl: ${yamlQuote(proxyUrl)}`);
+      sawBaseUrl = true;
+      continue;
+    }
+    if (/^    api:/.test(line)) {
+      out.push(line);
+      sawApi = true;
+      continue;
+    }
+    if (/^    auth:/.test(line)) {
+      out.push("    auth: oauth");
+      sawAuth = true;
+      continue;
+    }
+    if (/^    apiKey:/.test(line)) continue;
+    if (/^    models:/.test(line)) modelsIndex = out.length;
+    out.push(line);
+  }
+  flushModel();
+  if (!sawBaseUrl) out.unshift(`    baseUrl: ${yamlQuote(proxyUrl)}`);
+  if (!sawApi) {
+    throw new Error(`synthesizeModelsYaml: provider ${providerId} has no api for proxy mode`);
+  }
+  if (!sawAuth) {
+    out.splice(modelsIndex === -1 ? out.length : modelsIndex, 0, "    auth: oauth");
+  }
+  return out;
+}
+
+/** Rewrite the capability base into proxy mode: proxy baseUrl per provider,
+ * explicit api/auth, `preferWebsockets: false` on every model, no apiKey. */
+function proxyRewriteBaseYaml(baseYaml: string, providersIndex: number, proxyMode: ModelsProxyMode): string {
+  const lines = baseYaml.split("\n");
+  let sectionEnd = lines.length;
+  for (let index = providersIndex + 1; index < lines.length; index++) {
+    if (TOP_LEVEL_KEY_RE.test(lines[index] ?? "")) {
+      sectionEnd = index;
+      break;
+    }
+  }
+  const out: string[] = lines.slice(0, providersIndex + 1);
+  let index = providersIndex + 1;
+  while (index < sectionEnd) {
+    const line = lines[index] ?? "";
+    const providerId = parseProviderKeyLine(line);
+    if (providerId === undefined) {
+      out.push(line);
+      index += 1;
+      continue;
+    }
+    let blockEnd = index + 1;
+    while (blockEnd < sectionEnd && parseProviderKeyLine(lines[blockEnd] ?? "") === undefined) {
+      blockEnd += 1;
+    }
+    out.push(line);
+    out.push(...rewriteProviderBlockLines(providerId, lines.slice(index + 1, blockEnd), proxyMode));
+    index = blockEnd;
+  }
+  out.push(...lines.slice(sectionEnd));
+  return out.join("\n");
 }
 
 /**
@@ -79,20 +206,27 @@ function providerBlock(decl: CustomProviderDeclaration): string {
  * (never a partial merge). Colliding custom ids are skipped (capability/base
  * wins, AL-23-1) and reported through `onCollision` (the runner emits a
  * structured warn — a colliding declaration is never silently dead); no
- * declarations → base text unchanged (byte-identical).
+ * declarations → base text unchanged (byte-identical). In proxy mode both the
+ * base blocks and the custom blocks point at the proxy host and pin
+ * `preferWebsockets: false`.
  */
 export function synthesizeModelsYaml(
   baseYaml: string,
   customProviders: readonly CustomProviderDeclaration[],
   onCollision?: (providerId: string) => void,
+  proxyMode?: ModelsProxyMode,
 ): string {
-  const lines = baseYaml.split("\n");
-  const providersIndex = lines.findIndex((line) => /^providers:\s*(?:#.*)?$/.test(line));
-  if (providersIndex === -1) {
+  const rawLines = baseYaml.split("\n");
+  const rawProvidersIndex = rawLines.findIndex((line) => /^providers:\s*(?:#.*)?$/.test(line));
+  if (rawProvidersIndex === -1) {
     throw new Error(
-      `synthesizeModelsYaml: base models.yml has no top-level \`providers:\` map (${lines.length} lines)`,
+      `synthesizeModelsYaml: base models.yml has no top-level \`providers:\` map (${rawLines.length} lines)`,
     );
   }
+  const baseForMerge =
+    proxyMode === undefined ? baseYaml : proxyRewriteBaseYaml(baseYaml, rawProvidersIndex, proxyMode);
+  const lines = baseForMerge.split("\n");
+  const providersIndex = lines.findIndex((line) => /^providers:\s*(?:#.*)?$/.test(line));
 
   const baseProviderIds = new Set<string>();
   for (let index = providersIndex + 1; index < lines.length; index++) {
@@ -119,9 +253,9 @@ export function synthesizeModelsYaml(
       onCollision?.(decl.provider_id);
       continue;
     }
-    blocks.push(providerBlock(decl));
+    blocks.push(providerBlock(decl, proxyMode));
   }
-  if (blocks.length === 0) return baseYaml;
+  if (blocks.length === 0) return baseForMerge;
 
   const insertion: string[] = [];
   if ((lines[insertAt - 1] ?? "").trim() !== "") insertion.push("");
@@ -150,12 +284,16 @@ export async function writePerReviewModelsYaml(
   capabilityHosts: readonly CapabilityHost[],
   customProviders: readonly CustomProviderDeclaration[] = [],
   onCollision?: (providerId: string) => void,
+  proxyMode?: ModelsProxyMode,
 ): Promise<string> {
-  const baseYaml = capabilityHostsYaml(capabilityHosts);
+  const baseYaml = capabilityHostsYaml(capabilityHosts, proxyMode);
   const dir = join("/tmp", `omp-agent-${crypto.randomUUID()}`);
   try {
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, MODELS_YAML_NAME), synthesizeModelsYaml(baseYaml, customProviders, onCollision));
+    await writeFile(
+      join(dir, MODELS_YAML_NAME),
+      synthesizeModelsYaml(baseYaml, customProviders, onCollision, proxyMode),
+    );
   } catch (err) {
     await rm(dir, { recursive: true, force: true });
     throw err;
