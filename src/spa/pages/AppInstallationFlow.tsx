@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ExternalLink } from "lucide-react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { Button, FlowSection, StatusBadge, type StatusTone } from "@design-system";
 import { fetchJson, patchJson, postForm } from "../api";
@@ -130,6 +129,16 @@ function InstallationStep({
 function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
   return [...payload.bots, ...payload.retained_bots]
     .filter((bot) => bot.readiness.ready).map((bot) => bot.id);
+}
+
+/** On a fresh streamlined install the default shared card preselects its draft id. */
+function initialInstallationDraft(payload: AppInstallationSetupPayload): string[] {
+  if (payload.selected_bot_ids.length > 0) return payload.selected_bot_ids;
+  if (payload.shared_bot_eligibility?.allowed !== true) return payload.selected_bot_ids;
+  const shared = payload.bots.find(
+    (bot) => !bot.owned && bot.eligible !== false && bot.readiness.ready,
+  );
+  return shared !== undefined ? [shared.id] : payload.selected_bot_ids;
 }
 
 // ------------------------------------------------------------------ the view
@@ -344,7 +353,6 @@ export function InstallationFlowView({
               <a
                 data-slot="install-github"
                 href={installHref}
-                rel="noopener noreferrer"
                 className="inline-flex w-fit items-center gap-1.5 text-sm text-primary hover:underline"
                 aria-label={t(locale, "settings.installLinkAria", {
                   link: t(locale, "settings.installLink"),
@@ -352,7 +360,6 @@ export function InstallationFlowView({
                 })}
               >
                 {t(locale, "settings.installLink")}
-                <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               </a>
               <span className="text-xs text-muted-foreground">
                 {t(locale, "apps.installReturnHint")}
@@ -961,7 +968,7 @@ export function AppInstallationFlow({
     setRead({ kind: "ok", payload });
     // The served chain preselects the draft; nothing is written until the
     // reader confirms.
-    setDraft(payload.selected_bot_ids);
+    setDraft(initialInstallationDraft(payload));
   }, [base, githubAppId, readOwnership]);
   useEffect(() => {
     void load();
@@ -1023,7 +1030,7 @@ export function AppInstallationFlow({
     }
     servedReady.current = new Set(readyIdsOf(payload));
     setRead({ kind: "ok", payload });
-    setDraft(payload.selected_bot_ids);
+    setDraft(initialInstallationDraft(payload));
     setNotice(null);
   }, [applyReadiness, base, busy, githubAppId, read, readOwnership]);
   const seenReturnTick = useRef(returnTick);

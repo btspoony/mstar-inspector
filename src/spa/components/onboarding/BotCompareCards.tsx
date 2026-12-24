@@ -76,8 +76,7 @@ export function BotCompareCards({
   const sharedDisabled = readOnly || sharedLocked;
   const advantage = estimates !== null ? reviewMultiple(estimates).advantage : null;
   const currentAge = eligibility.currentAccountAgeDays ?? 0;
-  const remainingDays =
-    eligibility.remainingDays ?? Math.max(0, eligibility.minGithubAgeDays - currentAge);
+  const remainingDays = eligibility.remainingDays ?? "—";
 
   return (
     <div role="radiogroup" aria-label={t(locale, "onboarding.botChoiceLabel")} className="grid gap-4 md:grid-cols-2">
@@ -110,6 +109,14 @@ export function BotCompareCards({
         <p className="text-xs text-muted-foreground">{t(locale, "onboarding.sharedBotSubtitle")}</p>
 
         {estimates !== null ? <ReviewEstimateStrip locale={locale} estimates={estimates} variant="compact" /> : null}
+        {estimates !== null ? (
+          <p data-slot="free-honest-hint" className="text-xs text-muted-foreground">
+            {t(locale, "onboarding.freeSharedCreditsHint", {
+              shared: estimates.shared.standard.reviews,
+              byok: estimates.byok.standard.reviews,
+            })}
+          </p>
+        ) : null}
 
         {!eligibility.allowed ? (
           <div

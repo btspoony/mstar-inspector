@@ -248,9 +248,7 @@ function sharedLockBadge(
         : null;
   if (reason === null) return null;
   if (reason === "account_too_new") {
-    const days =
-      eligibility?.remainingDays ??
-      (eligibility ? Math.max(0, eligibility.minGithubAgeDays - (eligibility.currentAccountAgeDays ?? 0)) : 0);
+    const days = eligibility?.remainingDays ?? "—";
     return { reason, label: t(locale, "bots.list.lockedTooNew", { days }) };
   }
   if (reason === "account_age_unverified") {
@@ -270,19 +268,24 @@ function botColumns(
   const columns: DataTableColumn<UsableBotRow>[] = [
     {
       header: t(locale, "bots.fieldName"),
-      cell: (bot) => (
-        <a
-          className={
-            bot.archived
-              ? "text-sm font-semibold text-muted-foreground no-underline hover:underline"
-              : "text-sm font-semibold text-foreground no-underline hover:underline"
-          }
-          href={hrefOf(bot.id)}
-          onClick={(event) => spaClick(hrefOf(bot.id), event)}
-        >
-          {bot.name}
-        </a>
-      ),
+      cell: (bot) => {
+        if (sharedLockBadge(locale, bot, payload.shared_bot_eligibility) !== null) {
+          return <span className="text-sm font-semibold text-muted-foreground">{bot.name}</span>;
+        }
+        return (
+          <a
+            className={
+              bot.archived
+                ? "text-sm font-semibold text-muted-foreground no-underline hover:underline"
+                : "text-sm font-semibold text-foreground no-underline hover:underline"
+            }
+            href={hrefOf(bot.id)}
+            onClick={(event) => spaClick(hrefOf(bot.id), event)}
+          >
+            {bot.name}
+          </a>
+        );
+      },
       meta: (bot) => bot.description,
     },
     {

@@ -664,31 +664,49 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
       const row = badges[0]!.closest("tr");
       expect(row?.textContent).toContain(shared.name);
       expect(row?.textContent).not.toContain(OWNED.name);
+      // Locked shared rows are plain text (their detail route would 404).
+      expect(row?.querySelector("a")).toBeNull();
       // Shared rows were not collapsed into the old Free upgrade notice row.
       expect(container.querySelector('[data-slot="shared-free-notice"]')).toBeNull();
     });
   });
 
-  test("computes account_too_new remaining days when remainingDays is null, and localizes zh_CN", async () => {
-    const eligibility: SharedBotEligibility = {
-      allowed: false,
-      reason: "account_too_new",
-      minGithubAgeDays: 30,
-      currentAccountAgeDays: 22,
-      remainingDays: null,
-    };
+  test("reads account_too_new remainingDays from the server (— when absent) and localizes zh_CN", async () => {
     const shared = { ...SHARED, eligible: false };
     for (const locale of ["en", "zh_CN"] as const) {
-      const html = render(
+      const withDays = render(
         {
           ...payload([shared]),
           shared_bot_allowed: false,
-          shared_bot_eligibility: eligibility,
+          shared_bot_eligibility: {
+            allowed: false,
+            reason: "account_too_new",
+            minGithubAgeDays: 30,
+            currentAccountAgeDays: 22,
+            remainingDays: 8,
+          } satisfies SharedBotEligibility,
         },
         false,
         locale,
       );
-      expect(html).toContain(t(locale, "bots.list.lockedTooNew", { days: 8 }));
+      expect(withDays).toContain(t(locale, "bots.list.lockedTooNew", { days: 8 }));
+
+      const absentDays = render(
+        {
+          ...payload([shared]),
+          shared_bot_allowed: false,
+          shared_bot_eligibility: {
+            allowed: false,
+            reason: "account_too_new",
+            minGithubAgeDays: 30,
+            currentAccountAgeDays: 22,
+            remainingDays: null,
+          } satisfies SharedBotEligibility,
+        },
+        false,
+        locale,
+      );
+      expect(absentDays).toContain(t(locale, "bots.list.lockedTooNew", { days: "—" }));
     }
   });
 

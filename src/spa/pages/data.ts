@@ -581,23 +581,6 @@ export function installationStepFacts(installation: AppInstallation): {
   }
   return { github: "proven", bots: "current" };
 }
-/**
- * Whether this draft may be confirmed: the caller manages the workspace, the
- * draft is nonempty, and every drafted Bot is one the server reports ready.
- * Readiness — not `can_manage` — is the gate: a shared Bot this workspace does
- * not configure is still mountable once its owner made it ready.
- */
-export function installationConfirmable(
-  payload: AppInstallationSetupPayload,
-  draft: string[],
-): boolean {
-  if (!payload.can_manage || draft.length === 0) return false;
-  const ready = new Set(
-    [...payload.bots, ...payload.retained_bots].filter((bot) => bot.readiness.ready).map((bot) => bot.id),
-  );
-  return draft.every((id) => ready.has(id));
-}
-
 function isSharedBotRow(value: unknown): value is SharedBotRow {
   return (
     isRecord(value) &&

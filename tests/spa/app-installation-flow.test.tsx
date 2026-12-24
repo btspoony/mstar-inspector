@@ -506,6 +506,7 @@ describe("the three steps", () => {
       expect(link).not.toBeNull();
       expect(link?.getAttribute("href")).toBe("https://github.com/apps/demo-app/installations/new");
       expect(link?.getAttribute("target")).toBeNull();
+      expect(link?.querySelector("svg")).toBeNull();
     });
   });
 
@@ -2604,6 +2605,34 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
         botIds: ["quick-bot-1"],
         confirmInstallation: true,
       });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("fresh install with eligible shared bot checks card, preselects draft and enables Confirm at once", async () => {
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      selected: [],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      patch: () => json(chainAnswer(["official-shared"])),
+    });
+    try {
+      expect(page.node('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
+      expect(page.node('[data-slot="install-draft-empty"]')).toBeNull();
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      const confirm = confirmButton(page);
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+
+      await page.click(confirm);
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches).toHaveLength(1);
+      expect(patches[0]?.body).toMatchObject({ botIds: ["official-shared"] });
     } finally {
       await page.cleanup();
     }

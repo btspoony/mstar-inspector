@@ -187,8 +187,8 @@ const ELIGIBLE: SharedBotEligibility = {
   allowed: true,
   reason: "eligible",
   minGithubAgeDays: 30,
-  currentAccountAgeDays: 45,
-  remainingDays: 0,
+  currentAccountAgeDays: null,
+  remainingDays: null,
 };
 
 function makeEstimates(sharedStandard: number, byokStandard: number): ReviewEstimates {
@@ -375,9 +375,11 @@ function makeSetupBody(options: { githubAppId?: number; slug?: string; appId?: s
     bots: setupBots(),
     retained_bots: [],
   };
+  if (scenario !== "self-hosted") {
+    body.shared_bot_eligibility = eligibility;
+  }
   if (!noEstimates) {
     body.review_estimates = estimates;
-    body.shared_bot_eligibility = eligibility;
   }
   return body;
 }
@@ -469,9 +471,11 @@ const usableBotsPayload = () => {
     shared_bot_allowed: eligibility.allowed,
     bots: eligibility.allowed || scenario === "self-hosted" || scenario === "unlimited" ? [ownedRow, sharedRow] : [ownedRow, { ...sharedRow, eligible: false }],
   };
+  if (scenario !== "self-hosted") {
+    body.shared_bot_eligibility = eligibility;
+  }
   if (!noEstimates) {
     body.review_estimates = estimates;
-    body.shared_bot_eligibility = eligibility;
   }
   return body;
 };
@@ -552,9 +556,11 @@ const usageBody = () => {
     usageBreakdown: { sharedCreditsMicros: 4_000_000, ownCreditsMicros: 1_500_000 },
     quota: null,
   };
+  if (scenario !== "self-hosted") {
+    body.shared_bot_eligibility = eligibility;
+  }
   if (!noEstimates) {
     body.review_estimates = estimates;
-    body.shared_bot_eligibility = eligibility;
   }
   return body;
 };
@@ -615,7 +621,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (path.endsWith(`/api/apps/${APP_ID}/installation-setup`)) return json(makeSetupBody());
   if (path.endsWith("/api/setup/complete") && method === "POST") {
-    return json({ ok: true, created: [1, 2, 3], targetIds: ["t1", "t2", "t3"] });
+    return json({
+      completed: true,
+      installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: 1 },
+      created: [],
+      duplicates: [],
+      refused: [],
+    });
   }
   if (path.endsWith("/connect-installations") && method === "POST") {
     return json({ authorize_url: "https://github.com/login/oauth/authorize?client_id=synthetic" });
@@ -628,7 +640,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({ ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-alpha" });
   }
   if (path.endsWith("/api/review-bots/quick-setup") && method === "POST") {
-    return json({ id: "bot-quick-1", name: "Quick Setup Bot", model: "model-alpha" });
+    return json({
+      id: "bot-quick-1",
+      name: "Quick Setup Bot",
+      readiness: { ready: true, reason: null },
+      defaultChain: "model-alpha",
+    });
   }
   if (path.endsWith("/api/targets")) return json({ targets: [] });
   if (path.endsWith("/api/apps")) return json(appsWirePayload);

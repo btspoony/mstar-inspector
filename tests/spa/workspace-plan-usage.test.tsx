@@ -1494,16 +1494,49 @@ describe("WorkspacePlanUsage — p1 parity", () => {
         await click(view.win, trigger);
         const tooltip = view.win.document.querySelector('[role="tooltip"]');
         expect(tooltip).not.toBeNull();
+        expect(tooltip?.textContent).not.toContain("excludes shared bots");
+        expect(tooltip?.textContent).not.toContain("不包含共享机器人");
         if (locale === "zh_CN") {
-          expect(tooltip?.textContent).toContain("免费版不包含共享机器人");
+          expect(tooltip?.textContent).toContain("共享机器人");
           expect(tooltip?.textContent).not.toContain("0.25");
         } else {
           expect(tooltip?.textContent).toContain("reserved");
-          expect(tooltip?.textContent).toMatch(/Free.*not include shared bots|Free excludes shared bots/);
+          expect(tooltip?.textContent).toContain("eligible");
           expect(tooltip?.textContent).not.toContain("0.25");
         }
       } finally {
         await view.close();
+      }
+
+      // Free with eligible shared_bot_eligibility renders the Eligible pill and no exclusion copy.
+      const eligibleView = await mount({
+        locale,
+        planId: "free",
+        respond: defaultHandler({
+          usage: usagePayload({
+            plan: { id: "free", name: "Free" },
+            shared_bot_eligibility: {
+              allowed: true,
+              reason: "eligible",
+              minGithubAgeDays: 30,
+              currentAccountAgeDays: 45,
+              remainingDays: 0,
+            },
+          }),
+          billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+        }),
+      });
+      try {
+        expect(eligibleView.node.querySelector('[data-slot="plan-usage-eligibility"]')).not.toBeNull();
+        const trigger = eligibleView.buttonByText(t(locale, "workspace.planUsageAccountingButton"));
+        expect(trigger).not.toBeNull();
+        await click(eligibleView.win, trigger);
+        const tooltip = eligibleView.win.document.querySelector('[role="tooltip"]');
+        expect(tooltip).not.toBeNull();
+        expect(tooltip?.textContent).not.toContain("excludes shared bots");
+        expect(tooltip?.textContent).not.toContain("不包含共享机器人");
+      } finally {
+        await eligibleView.close();
       }
     }
 

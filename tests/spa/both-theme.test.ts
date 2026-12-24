@@ -726,7 +726,6 @@ const SURFACES: readonly Surface[] = [
           locale: "en",
           estimates: ONBOARDING_ESTIMATES,
           variant: "full",
-          spendableCredits: 240,
         }),
       ),
   },

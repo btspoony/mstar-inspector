@@ -575,10 +575,9 @@ describe("OnboardingPage scenarios", () => {
     }
   });
 
-  test("failure-recovery: expired ticket submit mapping + re-verify restores precheck", async () => {
-    // First submit fails expired, then re-verify reads ready admit-state and clears failure.
+  test("failure-recovery: 400 setup_ticket_expired shows expired face whose re-verify navigates same-tab to GitHub install", async () => {
     let postCount = 0;
-    const calls2 = stubFetch((call) => {
+    const calls = stubFetch((call) => {
       if (call.method === "GET" && call.url.includes("/api/setup/admit-state")) {
         return { status: 200, body: makeAdmitBody(threeRepos()) };
       }
@@ -587,8 +586,7 @@ describe("OnboardingPage scenarios", () => {
       }
       if (call.url.endsWith("/api/setup/complete")) {
         postCount += 1;
-        if (postCount === 1) return { status: 400, body: { error: "setup_ticket_expired" } };
-        return { status: 200, body: completeOk() };
+        return { status: 400, body: { error: "setup_ticket_expired" } };
       }
       return { status: 404, body: {} };
     });
@@ -598,15 +596,87 @@ describe("OnboardingPage scenarios", () => {
     expect(m.container.querySelector('[data-slot="onboarding-expired"]')).not.toBeNull();
     expect(submitButton(m.container).disabled).toBe(true);
 
-    await click(m.container.querySelector('[data-slot="onboarding-reverify-ticket"]'));
-    expect(m.container.querySelector('[data-slot="onboarding-expired"]')).toBeNull();
-    expect(checkedIds(m.container)).toEqual([1, 2, 3]);
-    expect(submitButton(m.container).disabled).toBe(false);
+    const reverify = m.container.querySelector(
+      '[data-slot="onboarding-reverify-ticket"]',
+    ) as HTMLButtonElement;
+    expect(reverify).not.toBeNull();
+    expect(reverify.disabled).toBe(false);
+    expect(reverify.getAttribute("target")).toBeNull();
 
+    await click(reverify);
+    expect(m.assigned).toEqual([`https://github.com/apps/mstar-inspector/installations/new`]);
+    // Recovery re-enters attach OAuth instead of re-reading admit-state or reposting complete.
+    expect(calls.filter((c) => c.method === "GET" && c.url.includes("admit-state"))).toHaveLength(1);
+    expect(postCount).toBe(1);
+  });
+
+  test("expired re-verify falls back to /apps?install=<app> without slug and is disabled for Member", async () => {
+    stubFetch((call) => {
+      if (call.url.includes("/api/setup/admit-state")) {
+        return { status: 200, body: makeAdmitBody(threeRepos(), { status: "expired" }) };
+      }
+      const body = makeSetupBody({ canManage: false });
+      return { status: 200, body: { ...body, app: { ...(body.app as Record<string, unknown>), slug: null } } };
+    });
+    const member = await mount(
+      makeBoot({ memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }] }),
+    );
+    const memberBtn = member.container.querySelector(
+      '[data-slot="onboarding-reverify-ticket"]',
+    ) as HTMLButtonElement;
+    expect(memberBtn.disabled).toBe(true);
+    await click(memberBtn);
+    expect(member.assigned).toEqual([]);
+
+    const managerCalls = stubFetch((call) => {
+      if (call.url.includes("/api/setup/admit-state")) {
+        return { status: 200, body: makeAdmitBody(threeRepos(), { status: "expired" }) };
+      }
+      const body = makeSetupBody({});
+      return { status: 200, body: { ...body, app: { ...(body.app as Record<string, unknown>), slug: null } } };
+    });
+    const manager = await mount(makeBoot());
+    const managerBtn = manager.container.querySelector(
+      '[data-slot="onboarding-reverify-ticket"]',
+    ) as HTMLButtonElement;
+    await click(managerBtn);
+    expect(manager.assigned).toEqual([`${BASE}/apps?install=${APP_ID}`]);
+    expect(managerCalls.filter((c) => c.method === "GET" && c.url.includes("admit-state"))).toHaveLength(1);
+  });
+
+  test("admit-state 401 for a manager renders the expired face instead of generic error", async () => {
+    stubFetch((call) => {
+      if (call.url.includes("/api/setup/admit-state")) {
+        return { status: 401, body: { error: "invalid_setup_ticket" } };
+      }
+      return { status: 200, body: makeSetupBody({}) };
+    });
+    const m = await mount(makeBoot());
+    expect(m.container.querySelector('[data-slot="onboarding-expired"]')).not.toBeNull();
+    expect(m.container.querySelector('[data-slot="error-state"]')).toBeNull();
+    expect((m.container.querySelector('[data-slot="onboarding-reverify-ticket"]') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  test("setup/complete 401 invalid_setup_ticket maps to the expired face; malformed 200 body never navigates", async () => {
+    defaultFetch({
+      onPost: (call) =>
+        call.url.endsWith("/api/setup/complete")
+          ? { status: 401, body: { error: "invalid_setup_ticket" } }
+          : undefined,
+    });
+    const m = await mount(makeBoot());
     await click(submitButton(m.container));
-    expect(postCount).toBe(2);
-    expect(m.assigned).toEqual([`${BASE}/repos`]);
-    expect(calls2.filter((c) => c.method === "POST" && c.url.includes("quick-setup"))).toHaveLength(0);
+    expect(m.container.querySelector('[data-slot="onboarding-expired"]')).not.toBeNull();
+    expect(m.assigned).toEqual([]);
+
+    defaultFetch({
+      onPost: (call) =>
+        call.url.endsWith("/api/setup/complete") ? { status: 200, body: { ok: true } } : undefined,
+    });
+    const m2 = await mount(makeBoot());
+    await click(submitButton(m2.container));
+    expect(m2.assigned).toEqual([]);
+    expect(m2.container.textContent).toContain(t("en", "onboarding.page.errorGeneric"));
   });
 
   test("initial admit status expired and fallback_required render recovery slots", async () => {
@@ -665,8 +735,8 @@ describe("OnboardingPage scenarios", () => {
     expect(calls.filter((c) => c.method !== "GET")).toHaveLength(0);
   });
 
-  test("unlimited: renders no estimates and no Credits numbers", async () => {
-    defaultFetch({ setup: { estimates: null } });
+  test("unlimited: suppresses non-null estimates, renders no Credits numbers, and defaults to shared", async () => {
+    defaultFetch({ setup: { estimates: makeEstimates(300, 5000) } });
     const m = await mount(
       makeBoot({
         memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "owner", plan: "Unlimited", planId: "unlimited" }],
@@ -674,7 +744,87 @@ describe("OnboardingPage scenarios", () => {
     );
     expect(m.container.querySelectorAll('[data-slot="review-estimate-strip"]')).toHaveLength(0);
     expect(m.container.querySelector('[data-slot="byok-advantage-badge"]')).toBeNull();
+    expect(m.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
     expect(m.container.textContent).not.toContain("Credits");
+    expect(m.container.querySelector('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(m.container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+  });
+
+  test("large-repo search branches on precheckDefault false rather than literal count > 5", async () => {
+    defaultFetch({
+      admit: makeAdmitBody(threeRepos(), { precheckDefault: false }),
+    });
+    const m = await mount(makeBoot());
+    expect(checkedIds(m.container)).toEqual([]);
+    expect(m.container.querySelector('[data-slot="onboarding-repo-search"]')).not.toBeNull();
+    const notice = m.container.querySelector('[data-slot="onboarding-repos"] p');
+    expect(notice?.textContent).toContain(t("en", "onboarding.page.largeReposNotice", { count: 3 }));
+    expect(notice?.textContent).not.toContain("> 5");
+  });
+
+  test("startAgeReverify rejects non-GitHub https authorize_url", async () => {
+    defaultFetch({
+      setup: {
+        eligibility: {
+          allowed: false,
+          reason: "account_age_unverified",
+          minGithubAgeDays: 30,
+          currentAccountAgeDays: null,
+          remainingDays: null,
+        },
+      },
+      onPost: (call) =>
+        call.url.endsWith("/connect-installations")
+          ? { status: 200, body: { authorize_url: "https://evil.example.com/login/oauth/authorize?client_id=x" } }
+          : undefined,
+    });
+    const m = await mount(makeBoot());
+    await click(buttonByText(m.container, t("en", "onboarding.reverifyGithub")));
+    expect(m.assigned).toEqual([]);
+    expect(m.container.textContent).toContain(t("en", "onboarding.page.reverifyFailed"));
+  });
+
+  test("double-activating onboarding-submit while the first POST is in flight sends no second request", async () => {
+    let completeCalls = 0;
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/setup/admit-state")) {
+        return new Response(JSON.stringify(makeAdmitBody(threeRepos())), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/installation-setup")) {
+        return new Response(JSON.stringify(makeSetupBody({})), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/setup/complete")) {
+        completeCalls += 1;
+        await gate;
+        return new Response(JSON.stringify(completeOk()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const m = await mount(makeBoot());
+    await act(async () => {
+      submitButton(m.container).click();
+    });
+    expect(submitButton(m.container).disabled).toBe(true);
+    await act(async () => {
+      submitButton(m.container).click();
+    });
+    expect(completeCalls).toBe(1);
+    release();
+    await flush();
+    expect(completeCalls).toBe(1);
+    expect(m.assigned).toEqual([`${BASE}/repos`]);
   });
 
   test("self-hosted: no shared card, no estimates, BYOK Quick Setup shown, zero /api/billing* requests", async () => {

@@ -259,6 +259,8 @@ export const zhCN: WorkspaceDictionary = {
       "当前平台暂未对 Free 套餐开放官方共享 Bot，请使用自有 API Key 或升级 Pro。",
     sharedLockedGeneric: "当前工作区暂不可使用官方共享 Bot，请选择自有 Bot。",
     advantageBadge: "约 {multiple}× 审查次数",
+    freeSharedCreditsHint:
+      "免费版共享 Bot 的 Credits 消耗较快：约 {shared} 次 Standard 审查，而自有 Key 约可完成 {byok} 次。",
     breakdownSummary: "查看 Quick / Standard / Deep 三档明算",
     tierQuick: "快速 Quick",
     tierStandard: "标准 Standard",
@@ -277,14 +279,14 @@ export const zhCN: WorkspaceDictionary = {
     byokReviewsColumn: "BYOK 可用次数",
     sharedCostColumn: "共享单次 Credits",
     byokCostColumn: "BYOK 单次 Credits",
-    spendableCreditsLabel: "可用 {credits} Credits",
     quickSetupTitle: "1-Paste 快速配置自有 Key",
-    quickSetupSubtitle: "只读验证实时拉取可用模型，Key 加密存储。",
+    quickSetupSubtitle: "验证仅发送只读 GET 请求、不存储 Key；只有创建 Bot 时才会加密保存你的 Key。",
     providerGroupLabel: "选择 Provider",
     providerCustom: "自定义兼容端点",
     protocolLabel: "兼容协议",
     baseUrlLabel: "Base URL",
     baseUrlPlaceholder: "https://api.example.com/v1",
+    baseUrlInvalid: "请先输入以 https:// 开头的非空 Base URL 再验证。",
     apiKeyLabel: "{provider} API Key",
     showKey: "显示",
     hideKey: "隐藏",
@@ -316,7 +318,7 @@ export const zhCN: WorkspaceDictionary = {
       selectedCount: "已选 {selected} / {total}",
       readOnlyNotice: "当前为 Member 只读视图：您可以查看 Bot 选项与仓库列表，但无法确认启用。",
       largeReposNotice:
-        "检测到 {count} 个管理员仓库（> 5 个）：默认不预勾选，请搜索并选择要启用的仓库。",
+        "检测到 {count} 个管理员仓库：默认不预勾选，请搜索并选择要启用的仓库。",
       filterRepos: "搜索仓库名称",
       filterReposPlaceholder: "搜索仓库名称…",
       selectFiltered: "全选当前筛选",
@@ -1024,7 +1026,7 @@ export const zhCN: WorkspaceDictionary = {
     planUsageAccountingTooltip:
       "额度在审查开始时预留，完成后按实际用量结算。共享机器人与自有密钥审查按各自的费率计算 Credits。",
     planUsageAccountingTooltipFree:
-      "额度在审查开始时预留，完成后按实际用量结算。免费版不包含共享机器人，自有密钥（BYOK）审查按各自费率计算 Credits。",
+      "额度在审查开始时预留，完成后按实际用量结算。账号符合共享资格后，共享机器人与自有密钥（BYOK）审查分别按各自费率计算 Credits。",
     planUsageCompactNote: "说明：额度批次与近期额度变动已拆至独立「账单」Tab，使本页始终保持紧凑、不随历史增长。",
     planUsageRecordsHeading: "账单与额度记录",
     planUsageMoreActions: "更多订阅操作",

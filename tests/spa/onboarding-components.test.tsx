@@ -290,7 +290,26 @@ describe("BotCompareCards", () => {
       );
       expect(m.container.querySelector('[data-slot="byok-advantage-badge"]')).toBeNull();
       expect(m.container.textContent ?? "").not.toContain("Credits");
-      expect(m.container.textContent ?? "").not.toContain("creditPerReview");
+      expect(m.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+    });
+
+    test(`Free honest hint uses review_estimates counts without hardcoded numbers in ${locale}`, async () => {
+      const m = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(37, 640),
+          selected: "shared",
+          onSelect: () => {},
+          readOnly: false,
+        }),
+      );
+      const hint = m.container.querySelector('[data-slot="free-honest-hint"]');
+      expect(hint).not.toBeNull();
+      expect(hint?.textContent).toBe(
+        t(locale, "onboarding.freeSharedCreditsHint", { shared: 37, byok: 640 }),
+      );
     });
 
     test(`existingByokBot renders ready row + use existing button in ${locale}`, async () => {
@@ -584,6 +603,129 @@ describe("QuickSetupPanel", () => {
     } finally {
       fetchMock.restore();
     }
+  });
+
+  test("changing provider, API key, protocol or Base URL after verify clears models and blocks create", async () => {
+    const okBody = { ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-alpha" };
+    const fetchMock = stubFetchQueue([
+      { body: okBody },
+      { body: okBody },
+      { body: okBody },
+      { body: okBody },
+    ]);
+    try {
+      const ready: QuickSetupCreateResult[] = [];
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: BASE,
+          readOnly: false,
+          onReady: (r) => ready.push(r),
+        }),
+      );
+      const verify = async () => {
+        await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+        expect(m.container.querySelector('select[data-slot="quick-setup-models"]')).not.toBeNull();
+      };
+      const keyInput = m.container.querySelector('input[data-slot="quick-setup-api-key"]') as HTMLInputElement;
+
+      await setInput(m, keyInput, "sk-openai-key");
+      await verify();
+      expect((m.container.querySelector('select[data-slot="quick-setup-models"]') as HTMLSelectElement).value).toBe("model-alpha");
+      expect(m.container.querySelector('button[data-slot="quick-setup-create"]')).not.toBeNull();
+
+      // 1. Provider change clears models/modelId and removes Create.
+      await click(m.container.querySelector('button[data-provider="anthropic"]'));
+      expect(m.container.querySelector('select[data-slot="quick-setup-models"]')).toBeNull();
+      expect(m.container.querySelector('button[data-slot="quick-setup-create"]')).toBeNull();
+      expect(ready).toEqual([]);
+      expect(fetchMock.calls).toHaveLength(1);
+
+      await verify();
+      // 2. API key change clears models.
+      await setInput(m, keyInput, "sk-anthropic-key-2");
+      expect(m.container.querySelector('select[data-slot="quick-setup-models"]')).toBeNull();
+      expect(m.container.querySelector('button[data-slot="quick-setup-create"]')).toBeNull();
+
+      // 3. Switch to custom and verify, then protocol change clears models.
+      await click(m.container.querySelector('button[data-provider="custom"]'));
+      await setInput(m, m.container.querySelector('input[data-slot="quick-setup-base-url"]'), "https://custom.example.test/v1");
+      await verify();
+      await setInput(
+        m,
+        m.container.querySelector('select[data-slot="quick-setup-protocol"]'),
+        "anthropic-messages",
+      );
+      expect(m.container.querySelector('select[data-slot="quick-setup-models"]')).toBeNull();
+      expect(m.container.querySelector('button[data-slot="quick-setup-create"]')).toBeNull();
+
+      // 4. Base URL change clears models.
+      await verify();
+      await setInput(m, m.container.querySelector('input[data-slot="quick-setup-base-url"]'), "https://custom.example.test/v2");
+      expect(m.container.querySelector('select[data-slot="quick-setup-models"]')).toBeNull();
+      expect(m.container.querySelector('button[data-slot="quick-setup-create"]')).toBeNull();
+      expect(fetchMock.calls).toHaveLength(4);
+      expect(fetchMock.calls.every((c) => c.url.endsWith("/quick-setup/verify"))).toBe(true);
+      expect(ready).toEqual([]);
+    } finally {
+      fetchMock.restore();
+    }
+  });
+
+  test("custom Base URL is validated locally (non-empty https://) before any request", async () => {
+    const fetchMock = stubFetchQueue([
+      { body: { ok: true, models: ["m1"], defaultModel: "m1" } },
+    ]);
+    try {
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: BASE,
+          readOnly: false,
+          onReady: () => {},
+        }),
+      );
+      await click(m.container.querySelector('button[data-provider="custom"]'));
+      await setInput(m, m.container.querySelector('input[data-slot="quick-setup-api-key"]'), "sk-custom");
+
+      const verifyBtn = m.container.querySelector('button[data-slot="quick-setup-verify"]');
+      await click(verifyBtn);
+      expect(fetchMock.calls).toHaveLength(0);
+      expect(m.container.querySelector('[role="alert"]')?.textContent).toContain(
+        t("en", "onboarding.baseUrlInvalid"),
+      );
+
+      await setInput(m, m.container.querySelector('input[data-slot="quick-setup-base-url"]'), "http://insecure.example.test/v1");
+      await click(verifyBtn);
+      expect(fetchMock.calls).toHaveLength(0);
+      expect(m.container.querySelector('[role="alert"]')?.textContent).toContain(
+        t("en", "onboarding.baseUrlInvalid"),
+      );
+
+      await setInput(m, m.container.querySelector('input[data-slot="quick-setup-base-url"]'), "https://secure.example.test/v1");
+      expect(m.container.querySelector('[role="alert"]')).toBeNull();
+      await click(verifyBtn);
+      expect(fetchMock.calls).toHaveLength(1);
+      expect(fetchMock.calls[0]).toMatchObject({
+        url: `${BASE}/api/review-bots/quick-setup/verify`,
+        body: {
+          providerId: "custom",
+          apiKey: "sk-custom",
+          custom: { api: "openai-completions", baseUrl: "https://secure.example.test/v1" },
+        },
+      });
+    } finally {
+      fetchMock.restore();
+    }
+  });
+
+  test("quick setup subtitle states read-only verification and encrypted storage only on create", () => {
+    const en = t("en", "onboarding.quickSetupSubtitle");
+    const zh = t("zh_CN", "onboarding.quickSetupSubtitle");
+    expect(en).toContain("read-only GET");
+    expect(en).toContain("only when you create");
+    expect(zh).toContain("只读 GET");
+    expect(zh).toContain("创建 Bot 时");
   });
 
   test("readOnly disables every input/button/select and fires no requests", async () => {

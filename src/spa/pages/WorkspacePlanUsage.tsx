@@ -684,9 +684,7 @@ function FreeEligibilityPill({
       tone = "warn";
       text = t(locale, "workspace.planUsageEligibilityTooNew", {
         minDays: eligibility.minGithubAgeDays,
-        remainingDays:
-          eligibility.remainingDays ??
-          Math.max(0, eligibility.minGithubAgeDays - (eligibility.currentAccountAgeDays ?? 0)),
+        remainingDays: eligibility.remainingDays ?? "—",
       });
       break;
     case "account_age_unverified":

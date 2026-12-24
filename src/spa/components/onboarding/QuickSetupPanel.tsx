@@ -1,6 +1,7 @@
 import { Button, Input } from "@design-system";
 import { useId, useState } from "react";
 import { t, type Locale } from "../../../i18n";
+import { postJson } from "../../api";
 import {
   parseQuickSetupCreate,
   parseQuickSetupVerify,
@@ -12,7 +13,7 @@ type ProviderId = (typeof QUICK_SETUP_PROVIDERS)[number]["id"];
 type CustomProtocol = "openai-completions" | "anthropic-messages";
 type FailureClass = "invalid_key" | "quota_exhausted" | "unreachable" | "other";
 
-type PanelError = { source: "verify"; kind: FailureClass } | { source: "create" };
+type PanelError = { source: "verify"; kind: FailureClass } | { source: "create" } | { source: "baseUrl" };
 
 export type QuickSetupPanelProps = {
   locale: Locale;
@@ -53,17 +54,33 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
   const isCustom = providerId === "custom";
   const customBody = isCustom ? { custom: { api: customApi, baseUrl } } : {};
 
+  function resetVerified(): void {
+    setModels(null);
+    setModelId("");
+    setError(null);
+  }
+
   async function runVerify() {
     if (readOnly || busy !== null) return;
+    if (isCustom && !baseUrl.trim().startsWith("https://")) {
+      setError({ source: "baseUrl" });
+      return;
+    }
     setBusy("verify");
     try {
-      const response = await fetch(`${base}/api/review-bots/quick-setup/verify`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerId, apiKey, ...customBody }),
+      const { status, body } = await postJson(`${base}/api/review-bots/quick-setup/verify`, {
+        providerId,
+        apiKey,
+        ...customBody,
       });
-      const parsed = parseQuickSetupVerify(await response.json().catch(() => null));
-      if (response.ok && parsed?.ok === true) {
+      let raw: unknown = null;
+      try {
+        raw = JSON.parse(body);
+      } catch {
+        raw = null;
+      }
+      const parsed = parseQuickSetupVerify(raw);
+      if (status >= 200 && status < 300 && parsed?.ok === true) {
         setModels(parsed.models);
         setModelId(parsed.defaultModel);
         setError(null);
@@ -82,13 +99,20 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
     if (readOnly || busy !== null) return;
     setBusy("create");
     try {
-      const response = await fetch(`${base}/api/review-bots/quick-setup`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerId, apiKey, modelId, ...customBody }),
+      const { status, body } = await postJson(`${base}/api/review-bots/quick-setup`, {
+        providerId,
+        apiKey,
+        modelId,
+        ...customBody,
       });
-      const parsed = parseQuickSetupCreate(await response.json().catch(() => null));
-      if (response.ok && parsed !== null) {
+      let raw: unknown = null;
+      try {
+        raw = JSON.parse(body);
+      } catch {
+        raw = null;
+      }
+      const parsed = parseQuickSetupCreate(raw);
+      if (status >= 200 && status < 300 && parsed !== null) {
         setError(null);
         onReady(parsed);
       } else {
@@ -124,7 +148,10 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
             data-provider={provider.id}
             aria-pressed={providerId === provider.id}
             disabled={readOnly}
-            onClick={() => setProviderId(provider.id)}
+            onClick={() => {
+              setProviderId(provider.id);
+              resetVerified();
+            }}
           >
             {providerLabel(locale, provider.id)}
           </Button>
@@ -140,7 +167,10 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
               data-slot="quick-setup-protocol"
               value={customApi}
               disabled={readOnly}
-              onChange={(event) => setCustomApi(event.target.value as CustomProtocol)}
+              onChange={(event) => {
+                setCustomApi(event.target.value as CustomProtocol);
+                resetVerified();
+              }}
               className="h-(--control-h-md) w-full rounded-sm border border-input bg-background px-3 py-1 text-sm text-foreground outline-none focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-50"
             >
               <option value="openai-completions">OpenAI-compatible</option>
@@ -157,7 +187,10 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
               placeholder={t(locale, "onboarding.baseUrlPlaceholder")}
               autoComplete="off"
               disabled={readOnly}
-              onChange={(event) => setBaseUrl(event.target.value)}
+              onChange={(event) => {
+                setBaseUrl(event.target.value);
+                resetVerified();
+              }}
             />
           </div>
         </div>
@@ -176,7 +209,10 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
               value={apiKey}
               autoComplete="off"
               disabled={readOnly}
-              onChange={(event) => setApiKey(event.target.value)}
+              onChange={(event) => {
+                setApiKey(event.target.value);
+                resetVerified();
+              }}
             />
             <Button
               type="button"
@@ -221,6 +257,8 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
                 {t(locale, "onboarding.retryVerify")}
               </Button>
             </>
+          ) : error.source === "baseUrl" ? (
+            <p>{t(locale, "onboarding.baseUrlInvalid")}</p>
           ) : (
             <p>{t(locale, "onboarding.createFailed")}</p>
           )}

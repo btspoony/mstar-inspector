@@ -9,10 +9,12 @@ import { workspaceRefOf } from "../routes";
 import { BotCompareCards } from "../components/onboarding/BotCompareCards";
 import { QuickSetupPanel } from "../components/onboarding/QuickSetupPanel";
 import { ErrorState } from "../components/state/ErrorState";
+import { appInstallHref } from "../components/AppInstallIdentity";
 import { PageNotice } from "./PageNotice";
 import {
   parseAppInstallationSetup,
   parseSetupAdmitState,
+  parseSetupComplete,
   type AppInstallationSetupPayload,
   type QuickSetupCreateResult,
   type ReviewEstimates,
@@ -83,6 +85,21 @@ export function OnboardingPage({ boot }: { boot: SpaBoot }) {
         const status = reason instanceof ApiError ? reason.status : 0;
         if (!canManage && (status === 401 || status === 403)) {
           setLoad({ kind: "ready", setup, admit: null, canManage: false });
+          return;
+        }
+        if (canManage && status === 401) {
+          setLoad({
+            kind: "ready",
+            setup,
+            admit: {
+              status: "expired",
+              repositories: [],
+              excludedNonAdminCount: 0,
+              excludedOtherWorkspaceCount: 0,
+              precheckDefault: false,
+            },
+            canManage,
+          });
           return;
         }
         setLoad({ kind: "error", error: reason });
@@ -206,7 +223,6 @@ function OnboardingView({
   const [useExisting, setUseExisting] = useState(existingByokBot !== null);
   const [createdBot, setCreatedBot] = useState<{ id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [ticketBusy, setTicketBusy] = useState(false);
   const [oauthBusy, setOauthBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
 
@@ -241,28 +257,6 @@ function OnboardingView({
       : [];
   const submitDisabled = !canManage || busy || repoIds.length === 0 || botIds.length === 0;
 
-  async function reloadAdmitState(): Promise<void> {
-    if (!canManage || ticketBusy) return;
-    setTicketBusy(true);
-    try {
-      const raw = await fetchJson(
-        `${base}/api/setup/admit-state?app=${app}&installation=${installation}`,
-      );
-      const next = parseSetupAdmitState(raw);
-      if (next === null) {
-        setNotice({ kind: "error", message: t(locale, "onboarding.page.errorGeneric") });
-        return;
-      }
-      setAdmit(next);
-      setSelectedRepoIds(new Set(initialRepoSelection(next)));
-      setNotice(null);
-    } catch {
-      setNotice({ kind: "error", message: t(locale, "onboarding.page.errorGeneric") });
-    } finally {
-      setTicketBusy(false);
-    }
-  }
-
   async function startAgeReverify(): Promise<void> {
     if (!canManage || oauthBusy) return;
     setOauthBusy(true);
@@ -274,7 +268,10 @@ function OnboardingView({
       let href: string | null = null;
       try {
         const parsed = JSON.parse(body) as { authorize_url?: unknown };
-        if (typeof parsed.authorize_url === "string" && parsed.authorize_url.startsWith("https://")) {
+        if (
+          typeof parsed.authorize_url === "string" &&
+          parsed.authorize_url.startsWith("https://github.com/login/oauth/authorize")
+        ) {
           href = parsed.authorize_url;
         }
       } catch {
@@ -304,8 +301,14 @@ function OnboardingView({
         repoIds,
       });
       if (status === 200) {
-        window.location.assign(`${base}/repos`);
-        return;
+        try {
+          if (parseSetupComplete(JSON.parse(body)) !== null) {
+            window.location.assign(`${base}/repos`);
+            return;
+          }
+        } catch {
+          // Malformed completion body falls through to the generic error notice.
+        }
       }
       let code = "";
       try {
@@ -314,11 +317,27 @@ function OnboardingView({
       } catch {
         code = "";
       }
-      if (status === 400 && code === "setup_ticket_expired") {
-        setAdmit((prev) => (prev !== null ? { ...prev, status: "expired" } : prev));
+      if (status === 401 || (status === 400 && code === "setup_ticket_expired")) {
+        setAdmit((prev) => ({
+          status: "expired",
+          repositories: prev?.repositories ?? [],
+          excludedNonAdminCount: prev?.excludedNonAdminCount ?? 0,
+          excludedOtherWorkspaceCount: prev?.excludedOtherWorkspaceCount ?? 0,
+          precheckDefault: false,
+        }));
         setSelectedRepoIds(new Set());
       } else if (status === 409 && code === "setup_fallback_required") {
-        setAdmit((prev) => (prev !== null ? { ...prev, status: "fallback_required" } : prev));
+        setAdmit((prev) =>
+          prev !== null
+            ? { ...prev, status: "fallback_required" }
+            : {
+                status: "fallback_required",
+                repositories: [],
+                excludedNonAdminCount: 0,
+                excludedOtherWorkspaceCount: 0,
+                precheckDefault: false,
+              },
+        );
         setSelectedRepoIds(new Set());
       } else if (status === 400 && code === "shared_bot_not_in_plan") {
         setChoice("byok");
@@ -348,7 +367,8 @@ function OnboardingView({
   const filteredRepos = query
     ? repos.filter((r) => repoFullName(r).toLowerCase().includes(query))
     : repos;
-  const isLargeList = repos.length > 5;
+  const isLargeList = admit !== null && admit.status === "ready" && admit.precheckDefault === false;
+  const reverifyHref = appInstallHref(setup.app.slug) ?? `${base}/apps?install=${app}`;
 
   const selectChoice = (next: BotChoice) => {
     if (!canManage) return;
@@ -470,8 +490,10 @@ function OnboardingView({
               type="button"
               size="sm"
               data-slot="onboarding-reverify-ticket"
-              disabled={!canManage || ticketBusy}
-              onClick={() => void reloadAdmitState()}
+              disabled={!canManage}
+              onClick={() => {
+                if (canManage) window.location.assign(reverifyHref);
+              }}
             >
               {t(locale, "onboarding.page.reverifyRepos")}
             </Button>

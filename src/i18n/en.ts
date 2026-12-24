@@ -288,6 +288,8 @@ export const en = {
       "The platform currently pauses the official shared Bot on the Free plan. Please use your own API Key or upgrade to Pro.",
     sharedLockedGeneric: "The official shared Bot is currently unavailable for this workspace. Choose your own Bot.",
     advantageBadge: "~{multiple}× more reviews",
+    freeSharedCreditsHint:
+      "Free shared Bot Credits run out fast: ~{shared} Standard reviews vs ~{byok} with your own key.",
     breakdownSummary: "View Quick / Standard / Deep breakdown",
     tierQuick: "Quick",
     tierStandard: "Standard",
@@ -306,14 +308,15 @@ export const en = {
     byokReviewsColumn: "BYOK reviews",
     sharedCostColumn: "Shared Credits/review",
     byokCostColumn: "BYOK Credits/review",
-    spendableCreditsLabel: "{credits} Credits available",
     quickSetupTitle: "1-Paste Quick Setup (BYOK)",
-    quickSetupSubtitle: "Read-only verification loads live models and stores your Key encrypted.",
+    quickSetupSubtitle:
+      "Verification runs a read-only GET and never stores your Key; the Key is stored encrypted only when you create the Bot.",
     providerGroupLabel: "Choose provider",
     providerCustom: "Custom compatible endpoint",
     protocolLabel: "Protocol",
     baseUrlLabel: "Base URL",
     baseUrlPlaceholder: "https://api.example.com/v1",
+    baseUrlInvalid: "Enter a non-empty Base URL starting with https:// before verifying.",
     apiKeyLabel: "{provider} API Key",
     showKey: "Show",
     hideKey: "Hide",
@@ -349,7 +352,7 @@ export const en = {
       readOnlyNotice:
         "Read-only Member view: you can view Bot options and repositories, but cannot confirm setup.",
       largeReposNotice:
-        "Detected {count} admin repositories (> 5): none pre-checked by default. Search and select the repositories to enable.",
+        "Detected {count} admin repositories: none pre-checked by default. Search and select the repositories to enable.",
       filterRepos: "Filter repositories",
       filterReposPlaceholder: "Filter repositories…",
       selectFiltered: "Select filtered",
@@ -1100,7 +1103,7 @@ export const en = {
     planUsageAccountingTooltip:
       "Credits are reserved when a review starts and settled at actual usage when it completes. Shared-bot and own-key reviews are charged at their respective rates.",
     planUsageAccountingTooltipFree:
-      "Credits are reserved when a review starts and settled at actual usage when it completes. Free excludes shared bots, and own-key (BYOK) reviews are charged at their rate.",
+      "Credits are reserved when a review starts and settled at actual usage when it completes. When your account is eligible, shared-bot and own-key (BYOK) reviews are each charged at their respective rates.",
     planUsageCompactNote:
       "Credit lots and recent credit activity live in the separate Billing tab, keeping this page compact as history grows.",
     planUsageRecordsHeading: "Billing and credit records",

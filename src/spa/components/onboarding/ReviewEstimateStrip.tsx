@@ -15,15 +15,9 @@ export type ReviewEstimateStripProps = {
   locale: Locale;
   estimates: ReviewEstimates | null;
   variant: "compact" | "full";
-  spendableCredits?: number;
 };
 
-export function ReviewEstimateStrip({
-  locale,
-  estimates,
-  variant,
-  spendableCredits,
-}: ReviewEstimateStripProps) {
+export function ReviewEstimateStrip({ locale, estimates, variant }: ReviewEstimateStripProps) {
   if (estimates === null) return null;
   const rows = estimateTierRows(estimates);
 
@@ -32,11 +26,6 @@ export function ReviewEstimateStrip({
       <div data-slot="review-estimate-strip" data-variant="compact" className="flex flex-col gap-2 text-sm">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <span className="text-xs text-muted-foreground">{t(locale, "onboarding.estimateStripLabel")}</span>
-          {spendableCredits !== undefined ? (
-            <span className="text-xs text-muted-foreground">
-              {t(locale, "onboarding.spendableCreditsLabel", { credits: spendableCredits })}
-            </span>
-          ) : null}
         </div>
         <div className="flex flex-wrap items-baseline gap-2">
           <strong className="text-lg font-semibold text-foreground">
@@ -79,11 +68,6 @@ export function ReviewEstimateStrip({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{t(locale, "onboarding.compareStandardTitle")}</h3>
-        {spendableCredits !== undefined ? (
-          <span className="text-xs text-muted-foreground">
-            {t(locale, "onboarding.spendableCreditsLabel", { credits: spendableCredits })}
-          </span>
-        ) : null}
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3">
