@@ -68,7 +68,7 @@ export type ModelOptionGroup = {
  * listCustomProviders (`has_keys` derived from the pool); a declaration whose
  * pool is drained still exists and stays editable, but offers nothing.
  */
-export type CustomDeclarationView = {
+type CustomDeclarationView = {
   provider_id: string;
   model_ids: string[];
   has_keys: boolean;
