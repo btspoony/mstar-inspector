@@ -38,7 +38,7 @@ export { reducedMotionDurations } from "./semantic";
 
 export const THEMES: readonly ThemeName[] = ["dark", "light"];
 
-export type ResolvedLayers = Readonly<Record<string, string>>;
+type ResolvedLayers = Readonly<Record<string, string>>;
 
 export interface TokenLayers {
   readonly primitive: ResolvedLayers;

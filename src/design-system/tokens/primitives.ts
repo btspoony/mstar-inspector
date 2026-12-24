@@ -135,7 +135,7 @@ const invariant = {
 } as const;
 
 /** Every palette step the source declares: the survivors, plus any transitional step. */
-export type PrimitiveColorStep = SurvivorStep | TransitionalStep;
+type PrimitiveColorStep = SurvivorStep | TransitionalStep;
 export type PrimitiveName = PrimitiveColorStep | keyof typeof invariant;
 export type PrimitiveTokens = Readonly<Record<PrimitiveName, string>>;
 

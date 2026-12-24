@@ -154,7 +154,7 @@ const darkSemantics = {
   "shadow-pop": "0 8px 24px #02061799, 0 2px 6px #02061766",
 } as const;
 
-export type SemanticColorName = keyof typeof darkSemantics;
+type SemanticColorName = keyof typeof darkSemantics;
 export type SemanticName = SemanticColorName | keyof typeof commonSemantics;
 
 const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
