@@ -12,8 +12,9 @@ import { settingsErrorMessage } from "./settings-helpers";
 import { appInstallHref } from "../components/AppInstallIdentity";
 import { CreateBotDialog } from "./BotsPage";
 import { BotSettingsView } from "./BotSettingsPage";
+import { BotCompareCards } from "../components/onboarding/BotCompareCards";
+import { QuickSetupPanel } from "../components/onboarding/QuickSetupPanel";
 import {
-  installationConfirmable,
   installationStepFacts,
   parseAppChainSave,
   parseAppInstallationSetup,
@@ -25,7 +26,10 @@ import {
   type InstallationBotChoice,
   type InstallationStep,
   type ModelOptionGroup,
+  type QuickSetupCreateResult,
+  type SharedBotEligibility,
 } from "./data";
+import { defaultBotChoice, type BotChoice } from "./onboarding-model";
 import { installationContinueHref } from "./app-install-intent";
 /**
  * The C4 setup read: what this App's installation needs NEXT and the Bots the
@@ -152,9 +156,11 @@ export function InstallationFlowView({
   onConfirm,
   onRetryRead,
   onClose,
+  base: baseProp,
 }: {
   locale: Locale;
   payload: AppInstallationSetupPayload;
+  base?: string;
   draft: string[];
   busy: boolean;
   notice: InstallationFlowNotice | null;
@@ -186,6 +192,18 @@ export function InstallationFlowView({
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryFailed, setRecoveryFailed] = useState(false);
   const [bindInstallationId, setBindInstallationId] = useState("");
+  const base = baseProp ?? apiBase();
+  const streamlined =
+    payload.shared_bot_eligibility !== undefined || payload.review_estimates !== undefined;
+  const sharedEligibility: SharedBotEligibility = payload.shared_bot_eligibility ?? {
+    allowed: payload.shared_bot_allowed,
+    reason: payload.shared_bot_allowed ? "eligible" : "not_in_plan",
+    minGithubAgeDays: 0,
+    currentAccountAgeDays: null,
+    remainingDays: null,
+  };
+  const [botChoice, setBotChoice] = useState<BotChoice>(() => defaultBotChoice(sharedEligibility));
+  const [createdBot, setCreatedBot] = useState<QuickSetupCreateResult | null>(null);
   const authorizeHref = (body: string, key: "authorize_url"): string | null => {
     try {
       const value = (JSON.parse(body) as Record<string, unknown>)[key];
@@ -259,9 +277,23 @@ export function InstallationFlowView({
     (payload.connect_available || payload.legacy_bind_available);
   const installHref = appInstallHref(app.slug);
   const readyBots = payload.bots.filter((bot) => bot.readiness.ready);
-  const addable = readyBots.filter((bot) => !draft.includes(bot.id));
-  const confirmable = installationConfirmable(payload, draft) && !busy;
+  const isLockedShared = (bot: InstallationBotChoice): boolean =>
+    !bot.owned &&
+    payload.shared_bot_eligibility !== undefined &&
+    (payload.shared_bot_eligibility.allowed === false || bot.eligible === false);
+  const addable = readyBots.filter((bot) => !draft.includes(bot.id) && !isLockedShared(bot));
+  const confirmReadyIds = new Set(
+    [...payload.bots, ...payload.retained_bots].filter((bot) => bot.readiness.ready).map((bot) => bot.id),
+  );
+  // A just-created 1-Paste Bot is ready by its create response; its id joins the
+  // server's list on the refresh onRetryRead starts, without gating on that read.
+  if (createdBot !== null && createdBot.readiness.ready) confirmReadyIds.add(createdBot.id);
+  const confirmable =
+    canManage && !busy && draft.length > 0 && draft.every((id) => confirmReadyIds.has(id));
   const byId = new Map([...payload.bots, ...payload.retained_bots].map((bot) => [bot.id, bot]));
+  const existingByokBot = payload.bots.find((bot) => bot.owned && bot.readiness.ready) ?? null;
+  const firstSharedBot = payload.bots.find((bot) => !bot.owned) ?? null;
+  const configurableOwnedBot = payload.bots.find((bot) => bot.owned && bot.can_manage) ?? null;
   return (
     <div
       data-slot="installation-flow"
@@ -312,7 +344,6 @@ export function InstallationFlowView({
               <a
                 data-slot="install-github"
                 href={installHref}
-                target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex w-fit items-center gap-1.5 text-sm text-primary hover:underline"
                 aria-label={t(locale, "settings.installLinkAria", {
@@ -384,7 +415,7 @@ export function InstallationFlowView({
           status={steps.bots}
           title={t(locale, "apps.installFlow.stepBots")}
         >
-          {payload.shared_bot_allowed ? null : (
+          {streamlined || payload.shared_bot_allowed ? null : (
             <div
               data-slot="install-free-callout"
               role="note"
@@ -437,8 +468,76 @@ export function InstallationFlowView({
                   {t(locale, "apps.installFlow.refreshRead")}
                 </Button>
               </div>
+              {streamlined ? (
+                <div data-slot="install-bot-choice" className="flex flex-col gap-3">
+                  <p className="text-xs text-muted-foreground">
+                    {t(locale, "apps.installFlow.streamlinedHint")}
+                  </p>
+                  <BotCompareCards
+                    locale={locale}
+                    base={base}
+                    eligibility={sharedEligibility}
+                    estimates={payload.review_estimates ?? null}
+                    selected={botChoice}
+                    onSelect={(next) => {
+                      setBotChoice(next);
+                      if (next === "shared" && canManage) {
+                        const target = payload.bots.find(
+                          (bot) => !bot.owned && bot.readiness.ready && !isLockedShared(bot),
+                        );
+                        if (target !== undefined && !draft.includes(target.id)) onAdd(target.id);
+                      }
+                    }}
+                    readOnly={!canManage}
+                    existingByokBot={existingByokBot === null ? null : { id: existingByokBot.id, name: existingByokBot.name }}
+                    sharedBotName={firstSharedBot?.name}
+                    onUseExistingByok={() => {
+                      setBotChoice("byok");
+                      if (existingByokBot !== null && canManage && !draft.includes(existingByokBot.id)) {
+                        onAdd(existingByokBot.id);
+                      }
+                    }}
+                    onReverify={() => void startConnect()}
+                  />
+                  {recoveryFailed && !githubRecovery ? (
+                    <p role="status" className="text-sm text-(--tone-warn-fg)">
+                      {t(locale, "settings.installConnectFailed")}
+                    </p>
+                  ) : null}
+                  {botChoice === "byok" ? (
+                    <QuickSetupPanel
+                      locale={locale}
+                      base={base}
+                      readOnly={!canManage || busy}
+                      onReady={(result) => {
+                        setCreatedBot(result);
+                        if (!draft.includes(result.id)) onAdd(result.id);
+                        onRetryRead();
+                      }}
+                      onAdvanced={
+                        configurableOwnedBot === null
+                          ? undefined
+                          : () => onConfigure(configurableOwnedBot.id)
+                      }
+                    />
+                  ) : null}
+                </div>
+              ) : null}
               {configPanel}
-              {readyBots.length === 0 && configPanel === null ? (
+              {streamlined && configPanel === null ? (
+                <details
+                  data-slot="install-advanced-config"
+                  className="rounded-md border border-border p-3"
+                >
+                  <summary className="cursor-pointer text-sm font-medium">
+                    {t(locale, "apps.installFlow.advancedConfig")}
+                  </summary>
+                  <div className="mt-3 flex flex-col gap-2">
+                    {createEntry}
+                  </div>
+                </details>
+              ) : null}
+              {!streamlined && readyBots.length === 0 && configPanel === null ? (
                 // Nothing to mount yet: creation and configuration happen
                 // HERE, in place. The entry creates a Bot (or resumes one of
                 // this workspace's own unready Bots the read already lists)
@@ -495,7 +594,9 @@ export function InstallationFlowView({
                           <span className="text-xs text-muted-foreground tabular-nums">
                             {index + 1}
                           </span>
-                          <span className="text-sm font-medium">{bot?.name ?? id}</span>
+                          <span className="text-sm font-medium">
+                            {bot?.name ?? (createdBot?.id === id ? createdBot.name : id)}
+                          </span>
                           {reason === null ? (
                             <StatusBadge tone="success">
                               {t(locale, "apps.installFlow.ready")}
@@ -1115,6 +1216,7 @@ export function AppInstallationFlow({
     >
       <InstallationFlowView
         locale={locale}
+        base={base}
         payload={read.payload}
         draft={draft}
         busy={busy}

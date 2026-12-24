@@ -31,7 +31,9 @@ import {
   type AppsPayload,
   type AvailableAppCard,
   type InstallationBotChoice,
+  type ReviewEstimates,
   type SettingsManagePayload,
+  type SharedBotEligibility,
 } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
@@ -473,6 +475,17 @@ describe("the three steps", () => {
     const html = view(NOT_INSTALLED);
     expect(html).toContain("https://github.com/apps/demo-app/installations/new");
     expect(html).toContain(t("en", "apps.installReturnHint"));
+  });
+
+  test("install-github opens GitHub in the same tab (no target=_blank)", async () => {
+    const html = view(NOT_INSTALLED);
+    expect(html).not.toContain('target="_blank"');
+    await withMarkup(html, (container) => {
+      const link = container.querySelector('a[data-slot="install-github"]');
+      expect(link).not.toBeNull();
+      expect(link?.getAttribute("href")).toBe("https://github.com/apps/demo-app/installations/new");
+      expect(link?.getAttribute("target")).toBeNull();
+    });
   });
 
   test("an App with no slug states the metadata recovery instead of a malformed link", async () => {
@@ -2331,6 +2344,349 @@ describe("returning to the page", () => {
       });
       await page.settle();
       expect(listReads).toBe(1);
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
+  const ESTIMATES: ReviewEstimates = {
+    byokRateBps: 10000,
+    shared: {
+      quick: { costMicros: 800_000, reviews: 123 },
+      standard: { costMicros: 1_200_000, reviews: 87 },
+      deep: { costMicros: 2_400_000, reviews: 41 },
+    },
+    byok: {
+      quick: { costMicros: 1_600_000, reviews: 300 },
+      standard: { costMicros: 2_500_000, reviews: 217 },
+      deep: { costMicros: 5_000_000, reviews: 108 },
+    },
+  };
+
+  const ELIGIBLE: SharedBotEligibility = {
+    allowed: true,
+    reason: "eligible",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 60,
+    remainingDays: 0,
+  };
+
+  const LOCKED_NEW_ACCOUNT: SharedBotEligibility = {
+    allowed: false,
+    reason: "account_too_new",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 5,
+    remainingDays: 25,
+  };
+
+  const sharedReadyBot = readyChoice("official-shared", {
+    name: "Official Shared",
+    owned: false,
+    can_manage: false,
+    eligible: true,
+  });
+
+  const renderView = (payload: AppInstallationSetupPayload, locale: "en" | "zh_CN" = "en"): string =>
+    withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale,
+          payload,
+          draft: payload.selected_bot_ids,
+          busy: false,
+          notice: null,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+
+  const streamlinedPending = (input: {
+    eligibility?: SharedBotEligibility;
+    estimates?: ReviewEstimates | null;
+    bots?: InstallationBotChoice[];
+    selected?: string[];
+    canManage?: boolean;
+  }) => {
+    const bots = input.bots ?? [readyChoice("ready-bot"), sharedReadyBot];
+    const selected = input.selected ?? ["ready-bot"];
+    return servedSetup({
+      app: card({
+        installation: {
+          state: "pending",
+          next_step: "bots",
+          confirmed: false,
+          ready_bot_count: selected.length,
+        },
+      }),
+      can_manage: input.canManage ?? true,
+      shared_bot_allowed: input.eligibility?.allowed ?? true,
+      ...(input.eligibility === undefined ? {} : { shared_bot_eligibility: input.eligibility }),
+      ...(input.estimates === undefined ? {} : { review_estimates: input.estimates }),
+      selected_bot_ids: selected,
+      bots: input.canManage === false
+        ? bots.map((bot) => ({ ...bot, can_manage: false }))
+        : bots,
+    });
+  };
+
+  test("reuses BotCompareCards and live review_estimates without the legacy Free callout", async () => {
+    const payload = streamlinedPending({ eligibility: ELIGIBLE, estimates: ESTIMATES });
+    const html = renderView(payload);
+    await withMarkup(html, (container) => {
+      const group = container.querySelector('[role="radiogroup"]');
+      expect(group).not.toBeNull();
+      expect(group?.querySelector('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector('[data-slot="install-free-callout"]')).toBeNull();
+      // Live numbers come straight from review_estimates, never hardcoded.
+      expect(container.textContent).toContain("87");
+      expect(container.textContent).toContain("217");
+      expect(container.querySelector('[data-slot="byok-advantage-badge"]')).not.toBeNull();
+      expect(container.textContent).not.toMatch(/\bRP\b/);
+      // Existing draft list and confirm stay mounted.
+      expect(container.querySelectorAll('[data-slot="install-draft-row"]')).toHaveLength(1);
+      // Streamlined advanced entry is folded, not four inline sections up front.
+      expect(container.querySelector('[data-slot="install-advanced-config"]')).not.toBeNull();
+    });
+  });
+
+  test("renders zero Credits estimate UI when review_estimates is null", async () => {
+    const html = renderView(streamlinedPending({ eligibility: ELIGIBLE, estimates: null }));
+    expect(html).not.toContain('data-slot="review-estimate-strip"');
+    expect(html).not.toContain('data-slot="byok-advantage-badge"');
+    expect(html).not.toContain("Credits/review");
+    expect(html).not.toMatch(/\bRP\b/);
+  });
+
+  test("locked shared eligibility selects BYOK, opens QuickSetupPanel, and locks the shared card", async () => {
+    const html = renderView(
+      streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: ESTIMATES, selected: [] }),
+    );
+    await withMarkup(html, (container) => {
+      const sharedCard = container.querySelector('[data-choice="shared"]');
+      const byokCard = container.querySelector('[data-choice="byok"]');
+      expect(sharedCard?.getAttribute("aria-disabled")).toBe("true");
+      expect(sharedCard?.getAttribute("aria-checked")).toBe("false");
+      expect(sharedCard?.textContent).toContain("25");
+      expect(byokCard?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      // Provider allowlist: no google/Gemini/openrouter buttons.
+      const providers = [...container.querySelectorAll('[data-slot="quick-setup-provider"]')].map(
+        (node) => node.getAttribute("data-provider"),
+      );
+      expect(providers).not.toContain("google");
+      expect(providers).not.toContain("openrouter");
+      // Shared rows are never offered as addable while locked.
+      expect(container.textContent).not.toContain(
+        t("en", "apps.chain.addNamed", { bot: "Official Shared" }),
+      );
+      const addButtons = [...container.querySelectorAll('[data-slot="install-add-bots"] button')].map(
+        (node) => node.getAttribute("aria-label"),
+      );
+      expect(addButtons).not.toContain(t("en", "apps.chain.addNamed", { bot: "Official Shared" }));
+      expect(container.querySelector('[data-slot="install-advanced-config"]')?.textContent).toContain(
+        t("en", "apps.installFlow.advancedConfig"),
+      );
+    });
+  });
+
+  test("zh_CN renders the locked card and quick setup copy", () => {
+    const html = renderView(
+      streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: null, selected: [] }),
+      "zh_CN",
+    );
+    expect(html).toContain(t("zh_CN", "onboarding.quickSetupTitle"));
+    expect(html).not.toContain('data-slot="review-estimate-strip"');
+  });
+
+  test("member read-only disables compare radios and quick setup inputs", async () => {
+    const html = renderView(
+      streamlinedPending({
+        eligibility: LOCKED_NEW_ACCOUNT,
+        estimates: ESTIMATES,
+        canManage: false,
+        selected: [],
+      }),
+    );
+    await withMarkup(html, (container) => {
+      expect(container.querySelector('[data-choice="byok"]')?.getAttribute("aria-disabled")).toBe("true");
+      const verify = container.querySelector('[data-slot="quick-setup-verify"]') as HTMLButtonElement | null;
+      expect(verify?.disabled).toBe(true);
+    });
+  });
+
+  test("a QuickSetupPanel onReady bot joins the draft and is confirmable via PATCH chain", async () => {
+    const payload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: ESTIMATES,
+      bots: [],
+      selected: [],
+    });
+    let listReads = 0;
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => {
+        listReads += 1;
+        return json(listPayload(listReads === 1 ? payload.app.installation : INSTALLED));
+      },
+      setup: () => {
+        setupReads += 1;
+        return json(payload);
+      },
+      post: (url) => {
+        if (url.endsWith("/api/review-bots/quick-setup/verify")) {
+          return json({ ok: true, models: ["deepseek-chat", "deepseek-reasoner"], defaultModel: "deepseek-chat" });
+        }
+        if (url.endsWith("/api/review-bots/quick-setup")) {
+          return json({
+            id: "quick-bot-1",
+            name: "Quick Reviewer",
+            readiness: { ready: true, reason: null },
+            defaultChain: "deepseek/deepseek-chat",
+          });
+        }
+        return json({}, 404);
+      },
+      patch: () => json(chainAnswer(["quick-bot-1"])),
+    });
+    try {
+      const keyInput = page.node('[data-slot="quick-setup-api-key"]') as HTMLInputElement | null;
+      expect(keyInput).not.toBeNull();
+      const setValue = Object.getOwnPropertyDescriptor(
+        page.win.HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      await act(async () => {
+        setValue?.call(keyInput, "sk-test-quick-setup");
+        keyInput?.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      expect(page.node('[data-slot="quick-setup-models"]')).not.toBeNull();
+      await page.click(page.node('[data-slot="quick-setup-create"]'));
+
+      expect(selectedDraft(page)).toEqual(["quick-bot-1"]);
+      expect(page.text()).toContain("Quick Reviewer");
+      expect(setupReads).toBeGreaterThanOrEqual(2);
+      const confirm = confirmButton(page);
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+      await page.click(confirm);
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches).toHaveLength(1);
+      expect(patches[0]?.body).toEqual({
+        botIds: ["quick-bot-1"],
+        confirmInstallation: true,
+      });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("selecting the shared card adds the eligible shared Bot to draft without duplicates", async () => {
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      selected: ["ready-bot"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      await page.click(page.node('[data-choice="byok"]'));
+      expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      await page.click(page.node('[data-choice="shared"]'));
+      expect(selectedDraft(page)).toEqual(["ready-bot", "official-shared"]);
+      await page.click(page.node('[data-choice="shared"]'));
+      expect(selectedDraft(page)).toEqual(["ready-bot", "official-shared"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("locked shared Bots cannot be added to draft, while owned Bots still can", async () => {
+    const shared = { ...sharedReadyBot, eligible: false };
+    const payload = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: false,
+      shared_bot_eligibility: LOCKED_NEW_ACCOUNT,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: [],
+      bots: [shared, readyChoice("owned-ready")],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      expect(page.button(t("en", "apps.chain.addNamed", { bot: shared.name }))).toBeUndefined();
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "owned-ready" })));
+      expect(selectedDraft(page)).toEqual(["owned-ready"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("QuickSetupPanel advanced entry opens FlowBotConfigurator in place", async () => {
+    const payload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: null,
+      bots: [unreadyChoice("draft-bot", "provider_configuration_missing")],
+      selected: [],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      bot: () =>
+        json({
+          can_manage: true,
+          archived: false,
+          owned: true,
+          app: {
+            id: "draft-bot",
+            name: "draft-bot",
+            github_app_id: null,
+            status: "active",
+            scope: "owned",
+            sandbox_image_id: "omp",
+            last_webhook_at: null,
+            github_name: null,
+            github_slug: null,
+            github_description: null,
+            github_html_url: null,
+            github_avatar_url: null,
+            github_metadata_synced_at: null,
+          },
+          installations: [],
+          keys: [],
+          model_chain: "gpt-4o",
+          model_roles: {},
+          model_chains: [],
+          custom_providers: [],
+          configured_providers: [],
+          provider_catalog_version: "catalog-1",
+          provider_eligibility: {},
+          model_role_ids: [],
+          custom_provider_api_ids: [],
+          sandbox_images: [{ id: "omp", enabled: true }],
+        }),
+      models: () => json({ groups: [{ provider: "openai", source: "verified", selectors: ["gpt-4o"] }] }),
+    });
+    try {
+      await page.click(page.node('[data-slot="quick-setup-advanced"]'));
+      await page.settle();
+      expect(page.node('[data-slot="install-configure"]')?.getAttribute("data-bot-id")).toBe("draft-bot");
+      expect(page.win.location.pathname).toBe(`/dashboard/${WORKSPACE_REF}/apps`);
     } finally {
       await page.cleanup();
     }

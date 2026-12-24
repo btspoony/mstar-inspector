@@ -163,6 +163,11 @@ export const en = {
       metricBots: "Bots",
       metricOwned: "Created by me",
       metricShared: "Shared with me",
+      costStandardColumn: "Cost / rev (Standard)",
+      lockedTooNew: "Locked · {days}d left",
+      lockedReverify: "Re-verify needed",
+      lockedPaused: "Paused",
+      lockedGeneric: "Locked",
     },
     sharedFree: {
       title: "Free does not include platform-provided shared bots",
@@ -914,6 +919,8 @@ export const en = {
       configReadFailed:
         "This Bot's configuration could not be loaded. Retry, or continue with another Bot.",
       refreshRead: "Re-read installation",
+      streamlinedHint: "Pick the official shared Bot or verify your own API key in one paste. Confirm below to apply the draft.",
+      advancedConfig: "Advanced Bot configuration",
       readiness: {
         archived: "Archived — the owner must restore it",
         unavailable: "No longer shared with this workspace",

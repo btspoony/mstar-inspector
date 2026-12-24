@@ -139,6 +139,11 @@ export const zhCN: WorkspaceDictionary = {
       metricBots: "机器人",
       metricOwned: "我创建的",
       metricShared: "共享给我的",
+      costStandardColumn: "单次估算 (Standard)",
+      lockedTooNew: "锁定 · 还差 {days} 天",
+      lockedReverify: "需重新验证",
+      lockedPaused: "平台已暂停",
+      lockedGeneric: "已锁定",
     },
     sharedFree: {
       title: "免费版不含平台提供的共享机器人",
@@ -849,6 +854,8 @@ export const zhCN: WorkspaceDictionary = {
       configDone: "配置完成",
       configReadFailed: "无法加载该 Bot 的配置。请重试，或改用其他 Bot 继续。",
       refreshRead: "重新读取安装状态",
+      streamlinedHint: "选择官方共享 Bot，或粘贴自有 API Key 一键验证。点击下方按钮确认后才会应用当前草稿。",
+      advancedConfig: "高级 Bot 配置",
       readiness: {
         archived: "已归档——需由所有者恢复",
         unavailable: "已不再共享给此工作区",

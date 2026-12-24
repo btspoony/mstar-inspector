@@ -31,7 +31,7 @@ import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
 import { effectiveMultiplier, usageCeilingDisplay } from "./credits";
-import type { UsableBotRow, UsableBotsPayload } from "./data";
+import { formatCreditMicros, type SharedBotEligibility, type UsableBotRow, type UsableBotsPayload } from "./data";
 export type BotsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: UsableBotsPayload }
@@ -129,6 +129,9 @@ function BotsSections({
   canCreate: boolean;
 }) {
   const columns = botColumns(locale, base, payload);
+  // With the B1 eligibility contract the server still lists shared rows when
+  // locked (shared_bot_allowed false); only legacy payloads hide them.
+  const showSharedRows = payload.shared_bot_allowed || payload.shared_bot_eligibility !== undefined;
   const groups = [
     {
       key: "owned",
@@ -140,7 +143,7 @@ function BotsSections({
       key: "shared",
       title: t(locale, "bots.list.sharedSection"),
       emptyTitle: t(locale, "apps.bots.emptySharedTitle"),
-      rows: payload.shared_bot_allowed ? payload.bots.filter((bot) => !bot.owned) : [],
+      rows: showSharedRows ? payload.bots.filter((bot) => !bot.owned) : [],
     },
   ];
   return (
@@ -164,7 +167,7 @@ function BotsSections({
           {groups.map((group) => (
             <Fragment key={group.key}>
               <TableGroupRow colSpan={columns.length} title={group.title} count={group.rows.length} />
-              {group.key === "shared" && !payload.shared_bot_allowed ? (
+              {group.key === "shared" && !payload.shared_bot_allowed && payload.shared_bot_eligibility === undefined ? (
                 <TableRow data-slot="shared-free-notice" className="hover:bg-inherit">
                   <TableCell colSpan={columns.length} className="py-3 whitespace-normal">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -231,13 +234,40 @@ function BotsSections({
     </div>
   );
 }
+function sharedLockBadge(
+  locale: SpaBoot["locale"],
+  bot: UsableBotRow,
+  eligibility: SharedBotEligibility | undefined,
+): { reason: string; label: string } | null {
+  if (bot.owned) return null;
+  const reason =
+    eligibility?.allowed === false
+      ? eligibility.reason
+      : bot.eligible === false
+        ? (eligibility?.reason ?? "not_in_plan")
+        : null;
+  if (reason === null) return null;
+  if (reason === "account_too_new") {
+    const days =
+      eligibility?.remainingDays ??
+      (eligibility ? Math.max(0, eligibility.minGithubAgeDays - (eligibility.currentAccountAgeDays ?? 0)) : 0);
+    return { reason, label: t(locale, "bots.list.lockedTooNew", { days }) };
+  }
+  if (reason === "account_age_unverified") {
+    return { reason, label: t(locale, "bots.list.lockedReverify") };
+  }
+  if (reason === "disabled_by_platform") {
+    return { reason, label: t(locale, "bots.list.lockedPaused") };
+  }
+  return { reason, label: t(locale, "bots.list.lockedGeneric") };
+}
 function botColumns(
   locale: SpaBoot["locale"],
   base: string,
   payload: UsableBotsPayload,
 ): DataTableColumn<UsableBotRow>[] {
   const hrefOf = (botId: string): string => `${base}/bots/${encodeURIComponent(botId)}`;
-  return [
+  const columns: DataTableColumn<UsableBotRow>[] = [
     {
       header: t(locale, "bots.fieldName"),
       cell: (bot) => (
@@ -261,14 +291,25 @@ function botColumns(
     },
     {
       header: t(locale, "bots.fieldSharing"),
-      cell: (bot) =>
-        bot.archived ? (
-          <StatusBadge tone="neutral">{t(locale, "bots.list.archived")}</StatusBadge>
-        ) : (
-          <StatusBadge tone={bot.scope === "shared" ? "accent" : "neutral"}>
-            {t(locale, bot.scope === "shared" ? "bots.stateShared" : "bots.stateOwn")}
-          </StatusBadge>
-        ),
+      cell: (bot) => {
+        const lock = sharedLockBadge(locale, bot, payload.shared_bot_eligibility);
+        return (
+          <span className="flex flex-wrap items-center gap-1.5">
+            {bot.archived ? (
+              <StatusBadge tone="neutral">{t(locale, "bots.list.archived")}</StatusBadge>
+            ) : (
+              <StatusBadge tone={bot.scope === "shared" ? "accent" : "neutral"}>
+                {t(locale, bot.scope === "shared" ? "bots.stateShared" : "bots.stateOwn")}
+              </StatusBadge>
+            )}
+            {lock !== null ? (
+              <StatusBadge tone="warn" data-locked="true" data-reason={lock.reason}>
+                {lock.label}
+              </StatusBadge>
+            ) : null}
+          </span>
+        );
+      },
     },
     {
       header: t(locale, "bots.fieldMultiplier"),
@@ -302,6 +343,20 @@ function botColumns(
       },
     },
   ];
+  if (payload.review_estimates !== undefined && payload.review_estimates !== null) {
+    columns.splice(4, 0, {
+      header: t(locale, "bots.list.costStandardColumn"),
+      align: "right",
+      cell: (bot) => (
+        <span data-slot="bot-cost-standard" className="text-muted-foreground tabular-nums">
+          {bot.standardCostMicros !== undefined && bot.standardCostMicros !== null
+            ? formatCreditMicros(bot.standardCostMicros)
+            : "—"}
+        </span>
+      ),
+    });
+  }
+  return columns;
 }
 /**
  * The created Bot's id, as the 201 body states it. A body without a usable id
