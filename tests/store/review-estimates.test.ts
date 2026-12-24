@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 import { buildReviewEstimates } from "../../src/store/review-credits";
-import { readReviewEstimateBasis } from "../../src/dashboard/quota-faces";
+import { botStandardCostMicros, readReviewEstimateBasis } from "../../src/dashboard/quota-faces";
 import { createMigratedTestD1, seedBot, type TestD1 } from "./helpers";
 
 // Staging-shaped live terms: 1 Credit = 100 RP, BYOK 8%, base 50 / 100 / 400.
@@ -168,5 +168,57 @@ describe("readReviewEstimateBasis — live quota, covering catalog, bot multipli
     const now = new Date();
     expect(await readReviewEstimateBasis(db, "default", "unlimited", "saas", now)).toBeNull();
     expect(await readReviewEstimateBasis(db, "default", "pro", "self-hosted", now)).toBeNull();
+  });
+
+  test("Free with no lot or snapshot derives the planned terms and pending grant without writing", async () => {
+    const db = createMigratedTestD1();
+    const now = new Date();
+    db.raw.run(
+      `INSERT INTO workspaces (id, slug, name, created_at) VALUES ('ws-free', 'ws-free', 'Free', datetime('now'))`,
+    );
+    db.raw.run(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES ('ws-free', 'free', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')`,
+    );
+    seedLiveProfile(db, now);
+    const planBefore = db.raw.query("SELECT * FROM plans WHERE id = 'free'").get();
+
+    const basis = await readReviewEstimateBasis(db, "ws-free", "free", "saas", now);
+    expect(basis).not.toBeNull();
+    expect(basis!.terms).toEqual({ rpPerCredit: 100, byokRateBps: 800 });
+    expect(basis!.includedCreditMicros).toBe(10_000_000);
+    expect(basis!.spendableMicros).toBe(10_000_000);
+    const result = buildReviewEstimates({ ...basis!, multiplier: basis!.multiplier })!;
+    expect(result.shared.standard).toEqual({ costMicros: 1_000_000, reviews: 10 });
+    expect(result.byok.standard).toEqual({ costMicros: 80_000, reviews: 125 });
+    expect(botStandardCostMicros(basis, "shared", basis!.multiplier)).toBe(1_000_000);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions").get()).toEqual({ n: 0 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_credit_lots").get()).toEqual({ n: 0 });
+    expect(db.raw.query("SELECT * FROM plans WHERE id = 'free'").get()).toEqual(planBefore);
+  });
+
+  test("Pro with no lot or snapshot returns a non-null estimate with zero reviews and writes nothing", async () => {
+    const db = createMigratedTestD1();
+    const now = new Date();
+    db.raw.run(
+      `INSERT INTO workspaces (id, slug, name, created_at) VALUES ('ws-pro', 'ws-pro', 'Pro', datetime('now'))`,
+    );
+    db.raw.run(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES ('ws-pro', 'pro', 'active', datetime('now'), datetime('now'), '2099-01-01T00:00:00.000Z')`,
+    );
+    seedLiveProfile(db, now);
+    const planBefore = db.raw.query("SELECT * FROM plans WHERE id = 'pro'").get();
+
+    const basis = await readReviewEstimateBasis(db, "ws-pro", "pro", "saas", now);
+    expect(basis).not.toBeNull();
+    expect(basis!.includedCreditMicros).toBe(100_000_000);
+    expect(basis!.spendableMicros).toBe(0);
+    const result = buildReviewEstimates({ ...basis!, multiplier: basis!.multiplier })!;
+    expect(result.shared.standard.reviews).toBe(0);
+    expect(result.byok.standard.reviews).toBe(0);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions").get()).toEqual({ n: 0 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_credit_lots").get()).toEqual({ n: 0 });
+    expect(db.raw.query("SELECT * FROM plans WHERE id = 'pro'").get()).toEqual(planBefore);
   });
 });

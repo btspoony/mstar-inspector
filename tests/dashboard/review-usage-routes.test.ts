@@ -172,7 +172,19 @@ describe("GET /dashboard/<ref>/api/settings/review-usage", () => {
       },
       plan: { id: "pro", name: "Pro" },
       usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 },
-      review_estimates: null,
+      review_estimates: {
+        byokRateBps: 500,
+        shared: {
+          quick: { costMicros: 50_000, reviews: 1_000 },
+          standard: { costMicros: 100_000, reviews: 500 },
+          deep: { costMicros: 300_000, reviews: 166 },
+        },
+        byok: {
+          quick: { costMicros: 2_500, reviews: 20_000 },
+          standard: { costMicros: 5_000, reviews: 10_000 },
+          deep: { costMicros: 15_000, reviews: 3_333 },
+        },
+      },
       quota: {
         usedRp: 0,
         limitRp: 20000,

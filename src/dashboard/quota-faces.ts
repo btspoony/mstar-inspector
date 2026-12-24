@@ -1,4 +1,7 @@
-import { listCoveringCatalogVersions } from "../store/billing-catalog";
+import {
+  listCoveringCatalogVersions,
+  planBillingCatalogSnapshot,
+} from "../store/billing-catalog";
 import { resolveEffectiveCreditPosition } from "../store/billing-credits";
 import { quotaMonth, resolveWorkspaceMonthlyQuota, type QuotaProfile } from "../store/quota-store";
 import {
@@ -78,8 +81,8 @@ export type ReviewEstimateBasis = {
  * Read the live basis for a SaaS commercial plan: the judging quota profile's
  * level weights, the covering catalog snapshot's conversion/BYOK terms, the
  * designated shared bot's multiplier, and the zero-write spendable Credit
- * position. Unlimited, self-hosted and a plan with no covering snapshot have
- * no estimate.
+ * position. Unlimited and self-hosted have no estimate; a SaaS plan with no
+ * covering snapshot uses its read-only planned version.
  */
 export async function readReviewEstimateBasis(
   db: DashboardD1,
@@ -90,10 +93,9 @@ export async function readReviewEstimateBasis(
 ): Promise<ReviewEstimateBasis | null> {
   if (mode !== "saas" || planId === UNLIMITED_PLAN_ID) return null;
   const at = now.toISOString();
-  const covering = (await listCoveringCatalogVersions(db, at)).find(
-    (version) => version.planId === planId,
-  );
-  if (covering === undefined) return null;
+  const covering =
+    (await listCoveringCatalogVersions(db, at)).find((version) => version.planId === planId) ??
+    (await planBillingCatalogSnapshot(db, planId, at, now)).version;
   const [quota, position, multiplier] = await Promise.all([
     resolveWorkspaceMonthlyQuota(db, workspaceId, planId, now),
     resolveEffectiveCreditPosition(db, workspaceId, planId, now),
