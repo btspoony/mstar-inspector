@@ -36,8 +36,8 @@ single-setting body on `PATCH /_internal_admin/api/runtime`
 (`src/admin/index.ts:446`, `src/admin/index.ts:1104`,
 `src/admin/index.ts:1117`); the Runtime console renders a toggle card and a
 bounded integer card with refusal feedback and degraded-read retry
-(`src/spa/admin/RuntimePage.tsx:1150`, `src/spa/admin/RuntimePage.tsx:1915`,
-`src/spa/admin/RuntimePage.tsx:1987`). `resolveWorkspacePlans` and
+(`src/spa/admin/RuntimePage.tsx:1150`, `src/spa/admin/RuntimePage.tsx:1916`,
+`src/spa/admin/RuntimePage.tsx:1988`). `resolveWorkspacePlans` and
 `workspacePlanStatement` read the switch as the live `sharedBotAllowed` for a
 `free` plan only; `Pro` and `unlimited` keep their catalogue row and
 `self-hosted` returns `UNLIMITED_LIMITS` before any read
@@ -167,14 +167,18 @@ claimable App lookup; `POST /api/setup/complete` (`src/dashboard/index.ts:6905`)
 rejects an empty `repoIds` with `400 invalid_request` and zero writes, rejects
 any `repoId` outside the signed `adminRepoIds` with zero writes, creates
 targets sequentially with `createAdmittedTarget({ repositoryProven: true })`
-(`src/dashboard/index.ts:6988`), and only after the target loop completes runs
-`replaceInstallChain({ confirmInstallation: true })` with the eligibility
-verdict (`src/dashboard/index.ts:7027`), returning the created/duplicate/refused
-lists and expiring the ticket on success. Any failure keeps the ticket cookie
-and leaves the chain unconfirmed; retrying converges because already-created
+(`src/dashboard/index.ts:6988`) and, once the target loop completes without a
+thrown error, runs `replaceInstallChain({ confirmInstallation: true })` with the
+eligibility verdict (`src/dashboard/index.ts:7027`); non-created/refused target
+outcomes are reported in `refused` and do not block the chain call, returning
+the created/duplicate/refused lists and expiring the ticket on success.
+Failures before chain confirmation keep the ticket cookie and leave the chain
+unconfirmed; a readback failure after confirmation keeps the ticket and may
+leave the chain confirmed. Retrying converges because already-created
 repositories report in `duplicates`, and replaying after success with a
 still-valid old ticket returns `200 { completed: true, created: [],
-duplicates: [...] }` with zero writes.
+duplicates: [...] }` with row values unchanged though the chain phase may
+rewrite identical rows.
 
 ## Alternatives considered
 
@@ -247,11 +251,15 @@ duplicates: [...] }` with zero writes.
   `fallback_required` and `setup/complete` refuses it with `409
   setup_fallback_required`; both read no OAuth token and refuse forged, expired,
   cross-user or non-admin repository mutations without writing. `setup/complete`
-  creates targets sequentially first and confirms the chain only after the
-  target loop completes; any failure keeps the ticket cookie with the chain
-  unconfirmed, and a retry converges, reporting already-created repositories as
-  `duplicates`. A replay after success with a still-valid old ticket answers
-  `200 { completed: true, created: [], duplicates: [...] }` with zero writes.
+  creates targets sequentially first and confirms the chain once the target loop
+  completes without a thrown error (refused target outcomes are reported and do
+  not block); failures before confirmation keep the ticket cookie with the chain
+  unconfirmed, a readback failure after confirmation keeps the ticket though the
+  chain may already be confirmed, and a retry converges, reporting
+  already-created repositories as `duplicates`. A replay after success with a
+  still-valid old ticket answers `200 { completed: true, created: [],
+  duplicates: [...] }` with row values unchanged though the chain phase may
+  rewrite identical rows.
   SPA onboarding admission is wired for Track B2's page.
 - Migration `0176_user_github_created_at.sql` must land before the Worker that
   reads `users.github_created_at`; the column is nullable for rows that never

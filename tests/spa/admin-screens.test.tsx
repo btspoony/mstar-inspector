@@ -813,14 +813,18 @@ describe("Runtime screen", () => {
         ? json({ error: "free_shared_bot_allowed must be a boolean" }, 400)
         : json({ ...RUNTIME, freeSharedBotAllowed: FREE_SHARED_BOT_ALLOWED }),
     );
-    await surface.click(surface.container.querySelector("#free-shared-bot-allowed"));
-    const form = surface.container.querySelector("#free-shared-bot-allowed")!.closest("form")!;
+    const toggle = surface.container.querySelector("#free-shared-bot-allowed")!;
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    await surface.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    const form = toggle.closest("form")!;
     await act(async () => {
       form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
     });
 
     expect(surface.text()).toContain("Could not change the Free shared bot switch.");
     expect(surface.text()).toContain("free_shared_bot_allowed must be a boolean");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
     expect(
       surface.container.querySelector('[data-free-shared-bot-allowed="current"]')?.textContent,
     ).toBe("On — Free workspaces may use the shared bot");

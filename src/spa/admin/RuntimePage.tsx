@@ -1169,6 +1169,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       });
       freeSharedBotAllowedSignal.succeed();
     } catch (error) {
+      setFreeSharedBotAllowedTarget(null);
       const generic = t(locale, "admin.runtime.freeSharedBotAllowedFailed");
       setNotice({
         kind: "error",

@@ -228,7 +228,9 @@ describe("POST /api/setup/complete refusals write nothing", () => {
     const missing = await postComplete(db, "dana", "", validBody);
     expect(missing.status).toBe(401);
 
-    const tamperedValue = `${ticket.value[0] === "A" ? "B" : "A"}${ticket.value.slice(1)}`;
+    const eq = ticket.value.indexOf("=");
+    const signedFirst = ticket.value[eq + 1] === "A" ? "B" : "A";
+    const tamperedValue = `${ticket.value.slice(0, eq + 1)}${signedFirst}${ticket.value.slice(eq + 2)}`;
     const tampered = await postComplete(db, "dana", tamperedValue, validBody);
     expect(tampered.status).toBe(401);
 

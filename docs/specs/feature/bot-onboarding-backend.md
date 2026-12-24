@@ -139,7 +139,7 @@ keep shared rows visible and mark each row's `eligible` (`true` for own bots,
 | `GET /api/apps/:appId/installation-setup` (`appInstallationSetupRoute`) | Keeps shared Bot rows with per-row `eligible: false` for a gated Free owner (own bots `eligible: true`); `retained_bots` is a legacy always-empty compatibility field. Returns `shared_bot_allowed`, `shared_bot_eligibility` and `review_estimates`. |
 | `GET /api/review-bots/:botId/bot` (`appBotRoute`) | Evaluates the same verdict from the batched plan, min-age and owner reads. A non-owned shared bot when ineligible answers `404 { error: "unknown app" }`; an owned bot is always readable. |
 | `PATCH /api/apps/:appId/chain` (`appChainRoute`) and `replaceInstallChain` | Passes `sharedBotEligibility` to the store; `ReplaceInstallChainInput.sharedBotEligibility` is required (no fail-open default). `replaceInstallChain` uses its `allowed` as `sharedBotAllowed`; a new non-owned shared bot mount is refused with `shared_bot_not_in_plan` both before the batch and inside the in-batch `unadmitted` predicate, while an already-mounted shared bot stays admitted. An ineligible request answers `400 { error: "shared_bot_not_in_plan", key: "apps.installation.sharedBotNotInPlan", shared_bot_allowed: false, shared_bot_eligibility }`. A successful save returns both fields. |
-| `POST /api/setup/complete` (`setupCompleteRoute`) | Rejects an empty `repoIds` with `400 { error: "invalid_request" }` and zero writes. Resolves the same eligibility, creates targets sequentially first with `createAdmittedTarget({ repositoryProven: true })`, then calls `replaceInstallChain({ confirmInstallation: true })` only after all targets succeed; any failure retains the ticket cookie and leaves the chain unconfirmed, and a refused shared bot answers `400 { error: "shared_bot_not_in_plan", shared_bot_allowed, shared_bot_eligibility }`. Retry converges via `duplicates`; replay after success with a still-valid old ticket answers `200 { completed: true, created: [], duplicates: [...] }` with zero writes. |
+| `POST /api/setup/complete` (`setupCompleteRoute`) | Rejects an empty `repoIds` with `400 { error: "invalid_request" }` and zero writes. Resolves the same eligibility, creates targets sequentially first with `createAdmittedTarget({ repositoryProven: true })`, and calls `replaceInstallChain({ confirmInstallation: true })` once the target loop completes without a thrown error (non-created/refused target outcomes are reported and do not block); failures before chain confirmation retain the ticket cookie and leave the chain unconfirmed, a readback failure after confirmation may leave the chain confirmed, and a refused shared bot answers `400 { error: "shared_bot_not_in_plan", shared_bot_allowed, shared_bot_eligibility }`. Retry converges via `duplicates`; replay after success with a still-valid old ticket answers `200 { completed: true, created: [], duplicates: [...] }` with row values unchanged though the chain phase may rewrite identical rows. |
 | `GET /api/settings/review-usage` (`reviewUsageReadRoute`) | Returns `shared_bot_eligibility` and `review_estimates`; `sharedBot` is `not-in-plan` when gated, otherwise `sharedBotAvailability(plan, ...)`. |
 | Webhook `selectReviewBot` | Selects an own bot or a `self-hosted` shared bot before any commercial read. For a non-own shared bot it checks `plan.sharedBotAllowed` and then `resolveSharedBotEligibilityForPlan`; a refusal sets `capabilityBlocked` and the final outcome is `{ kind: "refused", refusal: { kind: "shared-bot-not-included" } }` (the existing refusal type; no age-specific refusal is added). `Pro` and `Unlimited` pass the evaluator and continue to credit admission unchanged. |
 | Repository target creation (`POST /api/targets`, `addRepositories`) | Keeps the existing `checkEntitlement({ kind: "shared-bot" })` gate over the resolved plan's `sharedBotAllowed` (the live Free switch); own-bot chains short-circuit and no age input is read here. |
@@ -367,20 +367,24 @@ It resolves the plan and `shared_bot_eligibility`, then creates targets
 sequentially first with `createAdmittedTarget({ ..., mode,
 recheckAppClaimability: true, repositoryProven: true })` and collects `created`,
 `duplicates` and `refused` outcomes (a thrown target write answers `500
-complete_failed`; manager/app failures abort with the mapped error). Only after
-all targets succeed does it call `replaceInstallChain({ appId, workspaceId,
-botIds, sharedBotEligibility, confirmInstallation: true, actorUserId })`;
-refusals map to `403 forbidden`, `404 unknown_app`, `409 not_connected`, `400
-invalid_selection`, `409 bot_not_ready`, `400 chain_too_large`, `400
-shared_bot_not_in_plan` (with `shared_bot_allowed` and
-`shared_bot_eligibility`) or `500 complete_failed`. Any failure retains the
-ticket cookie and leaves the chain unconfirmed (any targets already created stay
-in place). On success it reads back the installation projection, expires the
-ticket cookie (`Max-Age=0`), and answers `200 { completed: true, installation,
-created, duplicates, refused }`. Retrying the same signed request converges:
+complete_failed`; manager/app failures abort with the mapped error). Once the
+target loop completes without a thrown error, it calls `replaceInstallChain({
+appId, workspaceId, botIds, sharedBotEligibility, confirmInstallation: true,
+actorUserId })`; non-created/refused target outcomes are reported in `refused`
+and do not block the chain call. Chain refusals map to `403 forbidden`, `404
+unknown_app`, `409 not_connected`, `400 invalid_selection`, `409 bot_not_ready`,
+`400 chain_too_large`, `400 shared_bot_not_in_plan` (with `shared_bot_allowed`
+and `shared_bot_eligibility`) or `500 complete_failed`. Failures before chain
+confirmation retain the ticket cookie and leave the chain unconfirmed (any
+targets already created stay in place). On success it reads back the
+installation projection, expires the ticket cookie (`Max-Age=0`), and answers
+`200 { completed: true, installation, created, duplicates, refused }`; a
+readback failure answers `500 complete_failed`, retains the ticket, and may
+leave the chain confirmed. Retrying the same signed request converges:
 already-created repositories report in `duplicates` and the chain replace
 confirms; a replay after success with a still-valid old ticket answers `200 {
-completed: true, created: [], duplicates: [...] }` with zero writes.
+completed: true, created: [], duplicates: [...] }` with row values unchanged
+though the chain phase may rewrite identical rows.
 
 ## Invariants
 
