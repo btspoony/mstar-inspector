@@ -384,6 +384,8 @@ describe("OnboardingPage scenarios", () => {
     const upgrade = m.container.querySelector('[data-slot="upgrade-pro"]') as HTMLButtonElement | null;
     expect(upgrade).not.toBeNull();
     expect(upgrade?.tagName).toBe("BUTTON");
+    await click(upgrade);
+    expect(m.assigned).toEqual([`${BASE}/settings?tab=plan-usage`]);
 
     expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
     expect(m.container.querySelector('[data-choice="shared"]')!.getAttribute("aria-checked")).toBe("false");

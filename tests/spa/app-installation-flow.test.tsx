@@ -2661,6 +2661,32 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
     }
   });
 
+  test("re-clicking the already-selected shared card keeps a customized draft while switching cards replaces it", async () => {
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      bots: [readyChoice("ready-bot"), sharedReadyBot],
+      selected: ["official-shared"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "ready-bot" })));
+      expect(selectedDraft(page)).toEqual(["official-shared", "ready-bot"]);
+
+      await page.click(page.node('[data-choice="shared"]'));
+      expect(selectedDraft(page)).toEqual(["official-shared", "ready-bot"]);
+
+      await page.click(page.node('[data-choice="byok"]'));
+      expect(selectedDraft(page)).toEqual(["ready-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
   test("BYOK click on a shared-preselected draft drops bot-shared and keeps Confirm disabled until BYOK creation", async () => {
     const sharedBot = readyChoice("bot-shared", {
       name: "Shared Reviewer",

@@ -541,6 +541,7 @@ export function InstallationFlowView({
                     showFreeHint={!isSelfHosted && planId === "free"}
                     selected={activeChoice}
                     onSelect={(next) => {
+                      if (next === activeChoice) return;
                       setBotChoice(next);
                       if (!canManage) return;
                       if (next === "shared") {

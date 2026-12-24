@@ -331,10 +331,10 @@ export const en = {
     verifyKey: "Verify Key & load models",
     verifying: "Verifying…",
     retryVerify: "Retry verification",
-    failureInvalidKeyTitle: "API Key verification failed (401 invalid_key)",
+    failureInvalidKeyTitle: "API Key verification failed (invalid_key)",
     failureInvalidKeyDesc:
       "The provider rejected this credential. Check for extra spaces or a revoked key; your input is preserved.",
-    failureQuotaTitle: "Account quota exhausted (402 quota_exhausted)",
+    failureQuotaTitle: "Account quota exhausted (quota_exhausted)",
     failureQuotaDesc:
       "The key is valid, but the provider account has insufficient balance. Top up and retry, or switch provider.",
     failureUnreachableTitle: "Network timeout / endpoint unreachable (unreachable)",
