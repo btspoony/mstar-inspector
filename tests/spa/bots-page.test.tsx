@@ -270,6 +270,20 @@ describe("row facts", () => {
     expect(archivedRow).not.toContain(t("en", "bots.stateShared"));
   });
 
+  test("owner-shared rows show stored 0.6 and 3 while unshared rows stay ×1", () => {
+    const published06 = { ...OWNED, id: "bot-published-06", name: "Published 06", scope: "shared" as const, multiplier: 0.6 };
+    const published3 = { ...OWNED, id: "bot-published-3", name: "Published 3", scope: "shared" as const, multiplier: 3 };
+    const unshared3 = { ...OWNED, id: "bot-unshared-3", name: "Unshared 3", scope: "owned" as const, multiplier: 3 };
+    const html = render(payload([unshared3, published06, published3, SHARED]));
+    const rowFor = (name: string) => html.split("<tr ").find((part) => part.includes(name)) ?? "";
+    expect(rowFor(published06.name)).toContain("×0.6");
+    expect(rowFor(published3.name)).toContain("×3");
+    expect(rowFor(unshared3.name)).toContain("×1");
+    expect(rowFor(unshared3.name)).not.toContain("×3");
+    // A consumer's shared row continues to show the stored multiplier.
+    expect(rowFor(SHARED.name)).toContain("×4");
+  });
+
   test("an owned bot published as shared reads 共享, not 未共享", () => {
     const published = { ...OWNED, scope: "shared" as const };
     const html = render(payload([published, SHARED]));

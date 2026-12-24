@@ -5,14 +5,13 @@ export function creditAmount(rp: number, rpPerCredit?: number): string {
   return formatCredits(rp, rpPerCredit).slice(0, -" Credits".length);
 }
 /**
- * The effective multiplier as the surface presents it: a bot is priced only
- * for the workspaces that CONSUME it through sharing — the owner never pays
- * its own multiplier, and an unshared bot has no consumer at all, so both
- * read ×1 wherever an effective figure is stated. The stored value survives
- * in the owner's pricing editor as what it is: a stored value.
+ * The multiplier a surface presents: a shared bot shows its stored multiplier
+ * to owner and consumer alike (owner billing itself is unchanged), while an
+ * unshared bot has no consumer and reads ×1. The stored value also survives in
+ * the owner's disabled pricing input as the draft it binds once shared again.
  */
-export function effectiveMultiplier(owned: boolean, scope: "owned" | "shared", stored: number): number {
-  return owned || scope !== "shared" ? 1 : stored;
+export function effectiveMultiplier(_owned: boolean, scope: "owned" | "shared", stored: number): number {
+  return scope === "shared" ? stored : 1;
 }
 export type UsageCeilingDisplay =
   | { kind: "text"; text: string }
