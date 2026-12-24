@@ -4597,6 +4597,23 @@ export async function readBotOwnerWorkspace(
   return (await readBotWriteTarget(db, botId))?.workspaceId ?? null;
 }
 
+const QUICK_SETUP_BOT_TABLES = [
+  "bot_provider_models",
+  "bot_provider_keys",
+  "bot_custom_provider_keys",
+  "bot_custom_providers",
+  "bot_model_chains",
+  "bot_model_chain_seats",
+] as const;
+
+/** Remove every row a failed Quick Setup write could have left behind. */
+export async function deleteQuickSetupBot(db: AppsStoreD1, botId: string): Promise<void> {
+  await db.batch([
+    ...QUICK_SETUP_BOT_TABLES.map((table) => db.prepare(`DELETE FROM ${table} WHERE bot_id = ?`).bind(botId)),
+    db.prepare("DELETE FROM review_bots WHERE id = ?").bind(botId),
+  ]);
+}
+
 /** One Admin page of live bots, plus the matching total the pager counts against. */
 export async function listBotScopes(
   db: AppsStoreD1,

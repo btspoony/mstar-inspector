@@ -720,6 +720,15 @@ describe("POST /dashboard/:workspaceRef/api/targets", () => {
     // The Free add-repository gate only admits the platform App; make this one
     // it, so the refusal under test is the shared-bot entitlement itself.
     makePlatformApp(db, botId);
+    // The runtime switch now defaults Free shared bots ON; turn it off so the
+    // refusal under test is the absent plan capability itself.
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES ('platform.free_shared_bot_allowed', '0', datetime('now'), 'fixture')
+         ON CONFLICT(key) DO UPDATE SET value = '0'`,
+      )
+      .run();
     mountSharedBotOnly(db, botId);
     // The fixture's point: the chain really does need the plan's capability.
     expect(await createReviewBotsStore(db).chainNeedsSharedBot(botId, "default")).toBe(true);

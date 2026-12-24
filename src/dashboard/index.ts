@@ -69,6 +69,7 @@ import {
   AppCountExceededError,
   AppPlanRefusedError,
   createReviewBotsStore,
+  deleteQuickSetupBot,
   type AppInstallationSetupFacts,
   type DeliveryFilters,
   type GuardedCreateOutcome,
@@ -5029,23 +5030,6 @@ function quickSetupGate(c: DashboardContext, body: Record<string, unknown>): Qui
   };
 }
 
-const QUICK_SETUP_BOT_TABLES = [
-  "bot_provider_models",
-  "bot_provider_keys",
-  "bot_custom_provider_keys",
-  "bot_custom_providers",
-  "bot_model_chains",
-  "bot_model_chain_seats",
-] as const;
-
-/** Remove every row a failed Quick Setup write could have left behind. */
-async function discardQuickSetupBot(db: DashboardDb, botId: string): Promise<void> {
-  await db.batch([
-    ...QUICK_SETUP_BOT_TABLES.map((table) => db.prepare(`DELETE FROM ${table} WHERE bot_id = ?`).bind(botId)),
-    db.prepare("DELETE FROM review_bots WHERE id = ?").bind(botId),
-  ]);
-}
-
 function quickSetupLog(stage: string, botId: string, err: unknown): void {
   console.warn(
     JSON.stringify({
@@ -5158,14 +5142,14 @@ const quickSetupCreateRoute = async (c: DashboardContext): Promise<Response> => 
       reason: "unavailable" as const,
     };
     if (!readiness.ready) {
-      await discardQuickSetupBot(gate.db, id);
+      await deleteQuickSetupBot(gate.db, id);
       return c.json({ error: "the quick-setup Bot did not become ready", readiness }, 500);
     }
     c.header("Cache-Control", "private, no-store");
     return c.json({ id, name, readiness, defaultChain }, 201);
   } catch (err) {
     try {
-      await discardQuickSetupBot(gate.db, id);
+      await deleteQuickSetupBot(gate.db, id);
     } catch (cleanupErr) {
       quickSetupLog("cleanup", id, cleanupErr);
     }

@@ -2777,8 +2777,9 @@ describe("the add-repository gate reads only what it needs (F5)", () => {
   test("a free workspace's verdict asks only the platform row", async () => {
     const db = createMigratedTestD1();
     seedPlatformApp(db);
-    // Three reads: the absent subscription, the seeded Free plan, the platform row.
-    const gate = () => readsAtMost(db, 3);
+    // Four reads: the absent subscription, the seeded Free plan, the Free
+    // shared-bot switch, the platform row.
+    const gate = () => readsAtMost(db, 4);
 
     expect(await resolveAddRepositoryApp(gate(), WS, "saas", "app-platform")).toEqual({
       ok: false,
