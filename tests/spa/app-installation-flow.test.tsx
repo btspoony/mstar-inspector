@@ -2742,3 +2742,255 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
     }
   });
 });
+
+describe("CP2 memo-002 installation flow parity", () => {
+  const ELIGIBLE_SHARED: SharedBotEligibility = {
+    allowed: true,
+    reason: "eligible",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 90,
+    remainingDays: 0,
+  };
+  const ESTIMATES: ReviewEstimates = {
+    byokRateBps: 800,
+    shared: {
+      quick: { costMicros: 500_000, reviews: 20 },
+      standard: { costMicros: 1_000_000, reviews: 10 },
+      deep: { costMicros: 4_000_000, reviews: 2 },
+    },
+    byok: {
+      quick: { costMicros: 40_000, reviews: 250 },
+      standard: { costMicros: 80_000, reviews: 125 },
+      deep: { costMicros: 320_000, reviews: 31 },
+    },
+  };
+  const MEMBER_SHARED = readyChoice("official-shared", {
+    name: "Official Shared",
+    owned: false,
+    can_manage: false,
+    eligible: false,
+  });
+
+  const memberStreamlinedRaw = () => ({
+    app: card({
+      installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+    }),
+    can_manage: false,
+    connect_available: false,
+    legacy_bind_available: false,
+    shared_bot_allowed: true,
+    shared_bot_eligibility: ELIGIBLE_SHARED,
+    review_estimates: ESTIMATES,
+    selected_bot_ids: [],
+    bots: [MEMBER_SHARED],
+  });
+
+  const renderView = (
+    payload: AppInstallationSetupPayload,
+    draft: string[],
+    extra: { planId?: string | null; deploymentMode?: "self-hosted" | "saas" } = {},
+  ): string =>
+    withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale: "en",
+          payload,
+          draft,
+          busy: false,
+          notice: null,
+          planId: extra.planId,
+          deploymentMode: extra.deploymentMode,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+
+  async function mountController(raw: Record<string, unknown>, boot: SpaBoot) {
+    const { win, cleanup } = installDom(
+      `http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`,
+    );
+    Object.assign(win, { __BOOT__: boot });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("/installation-setup")) return Response.json(raw);
+      return Response.json({}, { status: 404 });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    return {
+      container,
+      close: async () => {
+        await act(async () => root.unmount());
+        cleanup();
+        globalThis.fetch = realFetch;
+      },
+      mount: async () => {
+        await act(async () =>
+          root.render(
+            createElement(AppInstallationFlow, {
+              locale: "en",
+              base: `/dashboard/${WORKSPACE_REF}`,
+              githubAppId: GITHUB_ID,
+              onClose: () => {},
+              onInstalled: () => {},
+            }),
+          ),
+        );
+        for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+      },
+    };
+  }
+
+  test("free-honest-hint renders only for plan free in InstallationFlowView", async () => {
+    const payload = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: ELIGIBLE_SHARED,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: ["ready-bot"],
+      bots: [readyChoice("ready-bot")],
+    });
+    for (const extra of [
+      { planId: "free" as const, deploymentMode: "saas" as const, show: true },
+      { planId: "pro" as const, deploymentMode: "saas" as const, show: false },
+      { planId: "unlimited" as const, deploymentMode: "saas" as const, show: false },
+      { planId: null, deploymentMode: "self-hosted" as const, show: false },
+    ]) {
+      const html = renderView(payload, ["ready-bot"], extra);
+      await withMarkup(html, (container) => {
+        expect(container.querySelector('[data-slot="free-honest-hint"]') !== null).toBe(extra.show);
+      });
+    }
+  });
+
+  test("AppInstallationFlow controller passes boot plan so Pro/self-hosted show no Free hint", async () => {
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      selected_bot_ids: ["official-shared"],
+      bots: [{ ...MEMBER_SHARED, eligible: true, can_manage: false }],
+    };
+    for (const testCase of [
+      {
+        boot: {
+          ...BOOT,
+          deploymentMode: "saas" as const,
+          memberships: [
+            { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner" as const, plan: "Free", planId: "free" },
+          ],
+        },
+        show: true,
+      },
+      {
+        boot: {
+          ...BOOT,
+          deploymentMode: "saas" as const,
+          memberships: [
+            { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner" as const, plan: "Pro", planId: "pro" },
+          ],
+        },
+        show: false,
+      },
+      {
+        boot: { ...BOOT, deploymentMode: "self-hosted" as const, memberships: [] },
+        show: false,
+      },
+    ]) {
+      const page = await mountController(raw, testCase.boot);
+      try {
+        await page.mount();
+        expect(page.container.querySelector('[data-slot="free-honest-hint"]') !== null).toBe(testCase.show);
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("self-hosted and Unlimited legacy branches render no Free/Pro upgrade callout", async () => {
+    const legacyLocked = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: false,
+      selected_bot_ids: [],
+      bots: [],
+    });
+    for (const extra of [
+      { deploymentMode: "self-hosted" as const, planId: null },
+      { deploymentMode: "saas" as const, planId: "unlimited" },
+    ]) {
+      const html = renderView(legacyLocked, [], extra);
+      expect(html).not.toContain('data-slot="install-free-callout"');
+      expect(html).not.toContain(t("en", "bots.sharedFree.body"));
+      expect(html).not.toContain(t("en", "bots.sharedFree.upgradeAction"));
+    }
+    // Control: legacy Free keeps the callout.
+    expect(renderView(legacyLocked, [], { deploymentMode: "saas", planId: "free" })).toContain(
+      'data-slot="install-free-callout"',
+    );
+  });
+
+  test("member-readonly keeps the checked shared card with no empty draft line in both branches", async () => {
+    const streamlined = renderView(servedSetup(memberStreamlinedRaw()), []);
+    await withMarkup(streamlined, (container) => {
+      const shared = container.querySelector('[data-choice="shared"]');
+      expect(shared?.getAttribute("aria-checked")).toBe("true");
+      expect(shared?.getAttribute("aria-disabled")).toBe("true");
+      expect(container.querySelector('[data-slot="install-draft-empty"]')).toBeNull();
+      expect(container.textContent).not.toContain(t("en", "apps.installFlow.draftEmpty"));
+    });
+
+    const legacy = renderView(
+      servedSetup({
+        app: card({
+          installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+        }),
+        can_manage: false,
+        shared_bot_allowed: true,
+        selected_bot_ids: [],
+        bots: [MEMBER_SHARED],
+      }),
+      [],
+    );
+    await withMarkup(legacy, (container) => {
+      expect(container.querySelector('[data-slot="install-draft"]')).toBeNull();
+      expect(container.textContent).not.toContain(t("en", "apps.installFlow.draftEmpty"));
+    });
+  });
+
+  test("member-readonly streamlined advanced-config Create bot trigger is disabled", async () => {
+    const page = await mountController(memberStreamlinedRaw(), MEMBER_BOOT);
+    try {
+      await page.mount();
+      const details = page.container.querySelector('[data-slot="install-advanced-config"]');
+      expect(details).not.toBeNull();
+      expect((details?.querySelector("fieldset") as HTMLFieldSetElement | null)?.disabled).toBe(true);
+      const trigger = [...details!.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "bots.create.open"),
+      ) as HTMLButtonElement | undefined;
+      expect(trigger).toBeDefined();
+      expect(trigger!.disabled).toBe(true);
+      await act(async () => {
+        trigger!.click();
+      });
+      expect(page.container.ownerDocument.querySelectorAll('[role="dialog"]')).toHaveLength(0);
+    } finally {
+      await page.close();
+    }
+  });
+});

@@ -192,7 +192,9 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       <div className="flex flex-col gap-6">
         {header}
         {archived ? <PageNotice kind="warn" message={t(locale, "botDetail.archive.consumerBanner")} /> : null}
-        <p className="text-sm text-muted-foreground">{t(locale, "botDetail.consumer.readOnlyNotice")}</p>
+        {owned ? null : (
+          <p className="text-sm text-muted-foreground">{t(locale, "botDetail.consumer.readOnlyNotice")}</p>
+        )}
         {readOnlySections}
       </div>
     );

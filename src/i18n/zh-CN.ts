@@ -140,6 +140,7 @@ export const zhCN: WorkspaceDictionary = {
       metricOwned: "我创建的",
       metricShared: "共享给我的",
       costStandardColumn: "单次估算 (Standard)",
+      estReviewsColumn: "当前余额可审",
       lockedTooNew: "锁定 · 还差 {days} 天",
       lockedReverify: "需重新验证",
       lockedPaused: "平台已暂停",

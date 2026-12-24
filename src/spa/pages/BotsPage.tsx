@@ -20,7 +20,7 @@ import {
 } from "@design-system";
 import { t } from "../../i18n";
 import { postJson } from "../api";
-import type { SpaBoot } from "../boot";
+import { readBoot, type SpaBoot } from "../boot";
 import type { DataTableColumn } from "@/components/DataTable";
 import { PageHeader } from "@/components/PageHeader";
 import { TableGroupRow } from "@/components/TableGroupRow";
@@ -30,6 +30,7 @@ import { PageNotice } from "./PageNotice";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
+import { effectiveMembership } from "../workspace-memberships";
 import { effectiveMultiplier, usageCeilingDisplay } from "./credits";
 import { formatCreditMicros, type SharedBotEligibility, type UsableBotRow, type UsableBotsPayload } from "./data";
 export type BotsReadState =
@@ -45,7 +46,9 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
   });
   const [notice, setNotice] = useState<string | null>(null);
   // Bot creation is role-gated: Free managers may create one to mount.
-  const canCreate = canManageWorkspaceFor(boot, base === "/dashboard" ? null : base.slice("/dashboard/".length));
+  const workspaceRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
+  const canCreate = canManageWorkspaceFor(boot, workspaceRef);
+  const planId = effectiveMembership(boot, workspaceRef)?.planId ?? null;
   const load = useCallback(
     async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
       const snapshot = cachedUsableBots(base);
@@ -73,6 +76,8 @@ export function BotsPage({ boot }: { boot: SpaBoot }) {
       base={base}
       state={state}
       canCreate={canCreate}
+      deploymentMode={boot.deploymentMode}
+      planId={planId}
       notice={notice}
       onRetry={() => void load()}
       onCreated={() => void load({ background: true })}
@@ -84,6 +89,8 @@ export function BotsView({
   base,
   state,
   canCreate,
+  deploymentMode,
+  planId,
   notice,
   onRetry,
   onCreated,
@@ -92,6 +99,8 @@ export function BotsView({
   base: string;
   state: BotsReadState;
   canCreate: boolean;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
   notice?: string | null;
   onRetry?: () => void;
   onCreated: () => void;
@@ -112,7 +121,14 @@ export function BotsView({
         <ErrorState locale={locale} message={state.message} onRetry={onRetry} />
       ) : null}
       {state.kind === "ok" ? (
-        <BotsSections locale={locale} base={base} payload={state.payload} canCreate={canCreate} />
+        <BotsSections
+          locale={locale}
+          base={base}
+          payload={state.payload}
+          canCreate={canCreate}
+          deploymentMode={deploymentMode}
+          planId={planId}
+        />
       ) : null}
     </div>
   );
@@ -122,11 +138,15 @@ function BotsSections({
   base,
   payload,
   canCreate,
+  deploymentMode = readBoot().deploymentMode,
+  planId = null,
 }: {
   locale: SpaBoot["locale"];
   base: string;
   payload: UsableBotsPayload;
   canCreate: boolean;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
 }) {
   const columns = botColumns(locale, base, payload);
   // With the B1 eligibility contract the server still lists shared rows when
@@ -167,7 +187,12 @@ function BotsSections({
           {groups.map((group) => (
             <Fragment key={group.key}>
               <TableGroupRow colSpan={columns.length} title={group.title} count={group.rows.length} />
-              {group.key === "shared" && !payload.shared_bot_allowed && payload.shared_bot_eligibility === undefined ? (
+              {group.key === "shared" &&
+              !payload.shared_bot_allowed &&
+              payload.shared_bot_eligibility === undefined &&
+              deploymentMode !== "self-hosted" &&
+              planId !== "unlimited" &&
+              payload.review_estimates !== null ? (
                 <TableRow data-slot="shared-free-notice" className="hover:bg-inherit">
                   <TableCell colSpan={columns.length} className="py-3 whitespace-normal">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -347,17 +372,31 @@ function botColumns(
     },
   ];
   if (payload.review_estimates !== undefined && payload.review_estimates !== null) {
-    columns.splice(4, 0, {
-      header: t(locale, "bots.list.costStandardColumn"),
-      align: "right",
-      cell: (bot) => (
-        <span data-slot="bot-cost-standard" className="text-muted-foreground tabular-nums">
-          {bot.standardCostMicros !== undefined && bot.standardCostMicros !== null
-            ? formatCreditMicros(bot.standardCostMicros)
-            : "—"}
-        </span>
-      ),
-    });
+    const estimates = payload.review_estimates;
+    columns.splice(
+      4,
+      0,
+      {
+        header: t(locale, "bots.list.costStandardColumn"),
+        align: "right",
+        cell: (bot) => (
+          <span data-slot="bot-cost-standard" className="text-muted-foreground tabular-nums">
+            {bot.standardCostMicros !== undefined && bot.standardCostMicros !== null
+              ? formatCreditMicros(bot.standardCostMicros)
+              : "—"}
+          </span>
+        ),
+      },
+      {
+        header: t(locale, "bots.list.estReviewsColumn"),
+        align: "right",
+        cell: (bot) => (
+          <span data-slot="bot-reviews-standard" className="text-muted-foreground tabular-nums">
+            ≈ {bot.owned ? estimates.byok.standard.reviews : estimates.shared.standard.reviews}
+          </span>
+        ),
+      },
+    );
   }
   return columns;
 }
@@ -378,11 +417,13 @@ function createdBotId(body: string): string | null {
 export function CreateBotDialog({
   locale,
   base,
+  disabled = false,
   onCreateStart,
   onCreated,
 }: {
   locale: SpaBoot["locale"];
   base: string;
+  disabled?: boolean;
   /**
    * Fired as the submit leaves, before the write is sent. A caller holding an
    * ownership token opens its request here, so the answer is later judged
@@ -441,7 +482,7 @@ export function CreateBotDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button>{t(locale, "bots.create.open")}</Button>
+        <Button disabled={disabled}>{t(locale, "bots.create.open")}</Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>

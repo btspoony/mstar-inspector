@@ -5,6 +5,8 @@ import { fetchJson, patchJson, postForm } from "../api";
 import { requestOwnership } from "../request-ownership";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
+import { readBoot, type SpaBoot } from "../boot";
+import { effectiveMembership } from "../workspace-memberships";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice, type NoticeKind } from "./PageNotice";
 import { settingsErrorMessage } from "./settings-helpers";
@@ -158,6 +160,8 @@ export function InstallationFlowView({
   notice,
   createEntry = null,
   configPanel = null,
+  deploymentMode: deploymentModeProp,
+  planId: planIdProp,
   onAdd,
   onRemove,
   onMove,
@@ -170,6 +174,8 @@ export function InstallationFlowView({
   locale: Locale;
   payload: AppInstallationSetupPayload;
   base?: string;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
   draft: string[];
   busy: boolean;
   notice: InstallationFlowNotice | null;
@@ -202,6 +208,15 @@ export function InstallationFlowView({
   const [recoveryFailed, setRecoveryFailed] = useState(false);
   const [bindInstallationId, setBindInstallationId] = useState("");
   const base = baseProp ?? apiBase();
+  const boot = readBoot();
+  const deploymentMode = deploymentModeProp ?? boot.deploymentMode;
+  const workspaceRef = base.startsWith("/dashboard/") ? base.slice("/dashboard/".length) : null;
+  const planId =
+    planIdProp !== undefined
+      ? planIdProp
+      : deploymentMode === "self-hosted"
+        ? null
+        : (effectiveMembership(boot, workspaceRef)?.planId ?? effectiveMembership(boot, null)?.planId ?? null);
   const streamlined =
     payload.shared_bot_eligibility !== undefined || payload.review_estimates !== undefined;
   const sharedEligibility: SharedBotEligibility = payload.shared_bot_eligibility ?? {
@@ -422,7 +437,11 @@ export function InstallationFlowView({
           status={steps.bots}
           title={t(locale, "apps.installFlow.stepBots")}
         >
-          {streamlined || payload.shared_bot_allowed ? null : (
+          {streamlined ||
+          payload.shared_bot_allowed ||
+          deploymentMode === "self-hosted" ||
+          planId === "unlimited" ||
+          payload.review_estimates === null ? null : (
             <div
               data-slot="install-free-callout"
               role="note"
@@ -485,6 +504,7 @@ export function InstallationFlowView({
                     base={base}
                     eligibility={sharedEligibility}
                     estimates={payload.review_estimates ?? null}
+                    showFreeHint={deploymentMode !== "self-hosted" && planId === "free"}
                     selected={botChoice}
                     onSelect={(next) => {
                       setBotChoice(next);
@@ -539,9 +559,12 @@ export function InstallationFlowView({
                   <summary className="cursor-pointer text-sm font-medium">
                     {t(locale, "apps.installFlow.advancedConfig")}
                   </summary>
-                  <div className="mt-3 flex flex-col gap-2">
+                  <fieldset
+                    disabled={!canManage}
+                    className="m-0 mt-3 flex min-w-0 flex-col gap-2 border-0 p-0"
+                  >
                     {createEntry}
-                  </div>
+                  </fieldset>
                 </details>
               ) : null}
               {!streamlined && readyBots.length === 0 && configPanel === null ? (
@@ -577,6 +600,7 @@ export function InstallationFlowView({
                   </ul>
                 </div>
               ) : null}
+              {canManage || draft.length > 0 ? (
               <div data-slot="install-draft" className="flex flex-col gap-2">
                 <p className="text-sm font-medium">{t(locale, "apps.installFlow.draftTitle")}</p>
                 <p className="text-xs text-muted-foreground">
@@ -688,6 +712,7 @@ export function InstallationFlowView({
                   </div>
                 ) : null}
               </div>
+              ) : null}
             </div>
           )}
         </InstallationStep>
@@ -1131,6 +1156,16 @@ export function AppInstallationFlow({
   // same embedded editor — neither navigates away from the installation. A Bot
   // already in the draft is skipped: its own row carries that action, so the
   // reader never sees two controls for one Bot.
+  const canManageSetup = read.kind === "ok" && read.payload.can_manage;
+  const boot = readBoot();
+  const deploymentMode = boot.deploymentMode;
+  const workspaceRef = base.startsWith("/dashboard/") ? base.slice("/dashboard/".length) : null;
+  const setupPlanId =
+    deploymentMode === "self-hosted"
+      ? null
+      : (effectiveMembership(boot, workspaceRef)?.planId ??
+        effectiveMembership(boot, null)?.planId ??
+        null);
   const resumable =
     read.kind === "ok"
       ? read.payload.bots.filter((bot) => configurableHere(bot) && !draft.includes(bot.id))
@@ -1148,6 +1183,7 @@ export function AppInstallationFlow({
       <CreateBotDialog
         locale={locale}
         base={base}
+        disabled={!canManageSetup}
         onCreateStart={() => {
           createRequest.current = ownership.begin();
         }}
@@ -1169,7 +1205,7 @@ export function AppInstallationFlow({
           type="button"
           variant="secondary"
           size="sm"
-          disabled={busy}
+          disabled={busy || !canManageSetup}
           onClick={() => configure(bot.id)}
         >
           {t(locale, "apps.installFlow.configureNamed", { bot: bot.name })}
@@ -1230,6 +1266,8 @@ export function AppInstallationFlow({
         notice={notice}
         createEntry={createEntry}
         configPanel={configPanel}
+        deploymentMode={deploymentMode}
+        planId={setupPlanId}
         onAdd={(botId) => edit([...draft, botId])}
         onRemove={(botId) => edit(draft.filter((id) => id !== botId))}
         onConfigure={configure}

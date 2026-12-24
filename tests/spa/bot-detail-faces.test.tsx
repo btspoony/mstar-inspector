@@ -3,8 +3,8 @@
  * stubbed network and assert the face contract end to end:
  *
  *   owner    — 概览/配置 tabs, the full config machinery, pricing and archive;
- *   consumer — no tab bar, a read-only notice, and NONE of the owner's
- *              provider/seat/chain/pricing machinery (absence, not disabled);
+ *   consumer — no tab bar, a read-only notice for shared bots, and NONE of the
+ *              owner's provider/seat/chain/pricing machinery (absence, not disabled);
  *   unshared — the multiplier is ×1, disabled, with the shared-only note;
  *   archived — the banner to both faces, restore for the owner, a locked
  *              config face, and nothing at all for the consumer.
@@ -386,7 +386,7 @@ describe("the consumer face", () => {
       expect(face.container.querySelector('[role="tablist"]')).toBeNull();
       expect(face.container.querySelector(`input[aria-label="${t("en", "botDetail.share.multiplier")}"]`)).toBeNull();
       expect(face.text()).not.toContain(t("en", "botDetail.share.switch"));
-      expect(face.text()).toContain(t("en", "botDetail.consumer.readOnlyNotice"));
+      expect(face.text()).not.toContain(t("en", "botDetail.consumer.readOnlyNotice"));
     } finally {
       await face.close();
     }
@@ -736,7 +736,7 @@ describe("ceiling semantics follow ownership, not manage permission", () => {
       expect(text).not.toContain(t("en", "bots.monthUnknown"));
       // Still the read-only face: the ceiling fact does not hand out controls.
       expect(face.container.querySelector('[role="tablist"]')).toBeNull();
-      expect(text).toContain(t("en", "botDetail.consumer.readOnlyNotice"));
+      expect(text).not.toContain(t("en", "botDetail.consumer.readOnlyNotice"));
     } finally {
       await face.close();
     }

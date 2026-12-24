@@ -681,7 +681,7 @@ function FreeEligibilityPill({
       text = t(locale, "workspace.planUsageEligibilityEligible", { minDays: eligibility.minGithubAgeDays });
       break;
     case "account_too_new":
-      tone = "warn";
+      tone = "danger";
       text = t(locale, "workspace.planUsageEligibilityTooNew", {
         minDays: eligibility.minGithubAgeDays,
         remainingDays: eligibility.remainingDays ?? "—",
@@ -864,7 +864,8 @@ function UsageBreakdownCard({
       />
       <GroupCardBody>
         <div className="flex flex-col gap-(--spacing-3)">
-          <div className="flex flex-col gap-(--spacing-1)">
+          {view.kind === "free" && !model.shared.available ? null : (
+          <div data-slot="plan-usage-breakdown-shared" className="flex flex-col gap-(--spacing-1)">
             <div className="flex flex-wrap items-baseline gap-(--spacing-3)">
               <span className="text-sm font-medium text-(--text-primary)">
                 {t(locale, "workspace.planUsageSharedLabel")}
@@ -891,6 +892,7 @@ function UsageBreakdownCard({
               </p>
             ) : null}
           </div>
+          )}
           <div className="flex flex-wrap items-baseline gap-(--spacing-3)">
             <span className="text-sm font-medium text-(--text-primary)">
               {t(locale, "workspace.planUsageOwnLabel")}

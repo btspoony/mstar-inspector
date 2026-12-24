@@ -164,6 +164,7 @@ export const en = {
       metricOwned: "Created by me",
       metricShared: "Shared with me",
       costStandardColumn: "Cost / rev (Standard)",
+      estReviewsColumn: "Est. reviews",
       lockedTooNew: "Locked · {days}d left",
       lockedReverify: "Re-verify needed",
       lockedPaused: "Paused",

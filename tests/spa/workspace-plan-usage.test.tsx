@@ -259,8 +259,9 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("zh_CN", "workspace.planUsageAllowanceHeading"));
       expect(text).toContain("68.00 Credits");
       expect(text).toContain(t("zh_CN", "workspace.planUsageUsedOfTotal", { used: "32.00", total: "100.00" }));
-      expect(text).toContain(t("zh_CN", "workspace.usageNotInPlan"));
-      expect(text).toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
+      expect(text).not.toContain(t("zh_CN", "workspace.usageNotInPlan"));
+      expect(text).not.toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
+      expect(view.node.querySelector('[data-slot="plan-usage-breakdown-shared"]')).toBeNull();
       expect(text).toContain(t("zh_CN", "workspace.planUsageOwnLabel"));
       expect(text).toContain("640");
       expect(text).toContain("32.00 Credits");
@@ -2249,7 +2250,7 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
         allowed: false,
         currentAccountAgeDays: 25,
         remainingDays: 5,
-        tone: "warn",
+        tone: "danger",
         copy: (locale: Locale) =>
           t(locale, "workspace.planUsageEligibilityTooNew", { minDays: 30, remainingDays: 5 }),
       },
@@ -2330,6 +2331,56 @@ describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pil
       expect(freeAbsent.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
     } finally {
       await freeAbsent.close();
+    }
+  });
+
+  test("ineligible Free omits the shared breakdown row and uses danger tone for account_too_new while Pro keeps it", async () => {
+    const tooNew = await mount({
+      locale: "en",
+      planId: "free",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "free", name: "Free" },
+          sharedBot: "not-in-plan",
+          sharedReviews: 0,
+          shared_bot_eligibility: eligibilityFixture({
+            allowed: false,
+            reason: "account_too_new",
+            currentAccountAgeDays: 5,
+            remainingDays: 25,
+          }),
+        }),
+        billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+      }),
+    });
+    try {
+      expect(tooNew.node.querySelector('[data-slot="plan-usage-breakdown"]')).not.toBeNull();
+      expect(tooNew.node.querySelector('[data-slot="plan-usage-breakdown-shared"]')).toBeNull();
+      expect(tooNew.text()).not.toContain(t("en", "workspace.usageNotInPlan"));
+      expect(tooNew.text()).not.toContain(t("en", "workspace.usageNotInPlanHint"));
+      expect(tooNew.text()).toContain(t("en", "workspace.planUsageOwnLabel"));
+      const pill = tooNew.node.querySelector('[data-slot="plan-usage-eligibility"]');
+      expect(pill?.querySelector('[data-slot="status-badge"][data-tone="danger"]')).not.toBeNull();
+      expect(pill?.textContent).toBe(
+        t("en", "workspace.planUsageEligibilityTooNew", { minDays: 30, remainingDays: 25 }),
+      );
+    } finally {
+      await tooNew.close();
+    }
+
+    const pro = await mount({
+      locale: "en",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({ sharedBot: "not-in-plan", sharedReviews: 0 }),
+      }),
+    });
+    try {
+      expect(pro.node.querySelector('[data-slot="plan-usage-breakdown-shared"]')).not.toBeNull();
+      expect(pro.text()).toContain(t("en", "workspace.usageNotInPlan"));
+      expect(pro.text()).toContain(t("en", "workspace.usageNotInPlanHint"));
+    } finally {
+      await pro.close();
     }
   });
 });
