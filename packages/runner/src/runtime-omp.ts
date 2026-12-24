@@ -81,6 +81,9 @@ export function resolveHarnessRoot(): string {
 /** Read-only tool whitelist (Global Constraints — parent + seat). */
 export const REVIEW_TOOL_NAMES = ["read", "grep", "glob"] as const;
 
+const QUARANTINE_SEAT_NOTICE =
+  "Containment notice: project-level config/context paths in the review clone (for example AGENTS.md, .omp/, .claude/, .cursor/) were quarantined for untrusted-content isolation and are unavailable during this review; do not report them as missing.";
+
 function primaryModelSelector(input: AgentRuntimeRunInput): string {
   const first = input.modelSelectors[0];
   if (first === undefined) {
@@ -289,6 +292,7 @@ export function buildSessionOptions(opts: {
     settings: Settings.isolated(baseIsolationSettings(opts.fallbackChain)),
     restrictToolNames: true,
     toolNames: [...REVIEW_TOOL_NAMES],
+    spawns: "mstar-review-seat",
     disableExtensionDiscovery: true,
     noContextFiles: true,
     rules: [],
@@ -312,7 +316,6 @@ function asToolSession(session: AgentSession, cwd: string): ToolSession {
       if (prop === "cwd") return cwd;
       if (prop === "hasUI") return false;
       if (prop === "getSessionFile") return () => null;
-      if (prop === "getSessionSpawns") return () => null;
       if (prop === "effectiveExtensionRoots") {
         const roots: unknown = Reflect.get(target, prop, target);
         return typeof roots === "function" ? (roots as () => unknown).bind(target) : () => roots;
@@ -783,7 +786,7 @@ export function seatDiffFile(): string | undefined {
 
 function seatAssignment(input: AgentRuntimeRunInput, pluginRoot: string, plan: SeatPlan): string {
   const diffFile = seatDiffFile();
-  return prReviewSeatPrompt({
+  const prompt = prReviewSeatPrompt({
     stage: 2,
     domain: plan.domain,
     seat: plan.seat,
@@ -794,6 +797,7 @@ function seatAssignment(input: AgentRuntimeRunInput, pluginRoot: string, plan: S
     ...(diffFile === undefined ? {} : { diffFile }),
     budgetRemainingMinutes: dispatchBudgetMinutes(input.level),
   });
+  return `${prompt}\n\n${QUARANTINE_SEAT_NOTICE}`;
 }
 
 type SeatGap = { plan: SeatPlan; reason?: string };
@@ -995,41 +999,71 @@ const QUARANTINED_PROJECT_ENTRIES = [
   "mcp.json",
   "opencode.json",
   "opencode.jsonc",
+  "ssh.json",
+  ".ssh.json",
 ] as const;
 
-type ProjectDiscoveryQuarantine = {
+export type ProjectDiscoveryQuarantine = {
+  quarantined: readonly string[];
   restore: () => Promise<void>;
 };
 
-async function moveQuarantinedEntry(source: string, target: string): Promise<void> {
+export type QuarantineMoveOps = {
+  rename: (source: string, target: string) => Promise<void>;
+  copy: (source: string, target: string) => Promise<void>;
+  remove: (path: string) => Promise<void>;
+};
+
+const QUARANTINE_MOVE_OPS: QuarantineMoveOps = {
+  rename: (source, target) => rename(source, target),
+  copy: (source, target) => cp(source, target, { recursive: true, verbatimSymlinks: true }),
+  remove: (path) => rm(path, { recursive: true, force: true }),
+};
+
+export async function moveQuarantinedEntry(
+  source: string,
+  target: string,
+  ops: QuarantineMoveOps = QUARANTINE_MOVE_OPS,
+): Promise<void> {
   try {
-    await rename(source, target);
+    await ops.rename(source, target);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-    await cp(source, target, { recursive: true, verbatimSymlinks: true });
-    await rm(source, { recursive: true, force: true });
+    await ops.copy(source, target);
+    await ops.remove(source);
   }
 }
 
-async function restoreQuarantinedEntries(
+export type QuarantineRestoreOptions = {
+  move?: (source: string, target: string) => Promise<void>;
+  logError?: (message: string, error: unknown) => void;
+};
+
+export async function restoreQuarantinedEntries(
   cwd: string,
   quarantineDir: string | undefined,
   names: readonly string[],
+  options: QuarantineRestoreOptions = {},
 ): Promise<void> {
   if (quarantineDir === undefined) return;
+  const move = options.move ?? moveQuarantinedEntry;
+  const logError = options.logError ?? ((message: string, error: unknown) => console.error(message, error));
   let restoredAll = true;
   for (const name of names) {
     try {
-      await moveQuarantinedEntry(join(quarantineDir, name), join(cwd, name));
+      await move(join(quarantineDir, name), join(cwd, name));
     } catch (error) {
       restoredAll = false;
-      console.error(`omp review runtime could not restore ${name} from ${quarantineDir}:`, error);
+      logError(`omp review runtime could not restore ${name} from ${quarantineDir}:`, error);
     }
   }
   if (restoredAll) await rm(quarantineDir, { recursive: true, force: true }).catch(() => {});
 }
 
-async function quarantineProjectDiscovery(cwd: string): Promise<ProjectDiscoveryQuarantine> {
+export async function quarantineProjectDiscovery(
+  cwd: string,
+  move: (source: string, target: string) => Promise<void> = moveQuarantinedEntry,
+): Promise<ProjectDiscoveryQuarantine> {
   const names: string[] = [];
   let quarantineDir: string | undefined;
   try {
@@ -1041,14 +1075,18 @@ async function quarantineProjectDiscovery(cwd: string): Promise<ProjectDiscovery
       });
       if (entry === null) continue;
       quarantineDir ??= await mkdtemp(join(tmpdir(), "mstar-omp-quarantine-"));
-      await moveQuarantinedEntry(source, join(quarantineDir, name));
+      await move(source, join(quarantineDir, name));
       names.push(name);
     }
   } catch (error) {
-    await restoreQuarantinedEntries(cwd, quarantineDir, names);
+    await restoreQuarantinedEntries(cwd, quarantineDir, names, { move });
     throw error;
   }
+  if (names.length > 0) {
+    logRunnerEvent({ event: "project_discovery_quarantined", entries: names });
+  }
   return {
+    quarantined: names,
     restore: () => restoreQuarantinedEntries(cwd, quarantineDir, names),
   };
 }
@@ -1090,6 +1128,7 @@ function deepSessionOptions(opts: {
         }
       : {}),
     toolNames: [...REVIEW_TOOL_NAMES, "task"],
+    spawns: DEEP_SEAT_ROLES.join(","),
     outputSchema: PARENT_OUTPUT_SCHEMA,
     outputSchemaMode: "strict",
     requireYieldTool: true,
@@ -1131,6 +1170,8 @@ async function deepAssignment(input: AgentRuntimeRunInput, pluginRoot: string): 
     "frontend-dev) are installed at .omp/agents/ — dispatch the Stage 1",
     "collect and Stage 2 domain (± security) seats with the `task` tool;",
     "Stage 3 synthesis is yours alone.",
+    "",
+    QUARANTINE_SEAT_NOTICE,
     "",
     "Execute the following review command for tier `deep`, with one override:",
     "do NOT post anything to GitHub (no reviews, no comments) — the caller",

@@ -17,9 +17,22 @@
  * clone's discovery files after runner cleanup.
  */
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { PLUGIN_ROOT_FIXTURE } from "./plugin-root-fixture";
 
 // The fixture sets HARNESS_PLUGIN_ROOT as a module side effect; reference it so the import is kept.
@@ -33,9 +46,9 @@ process.env.HOME = ISOLATED_HOME;
 process.env.PI_CODING_AGENT_DIR = ISOLATED_AGENT_DIR;
 
 // Dynamic import: the SDK's agent dir is captured at module load, after the isolated env above.
+// Public root exports are preferred; the remaining subpaths are the pinned SDK's
+// discovery/spawn-policy modules whose behaviour this containment suite exercises.
 const realSdkRoot = await import("@oh-my-pi/pi-coding-agent");
-const { discoverAgents } = await import("@oh-my-pi/pi-coding-agent/task/discovery");
-const sdkDiscovery = await import("@oh-my-pi/pi-coding-agent/sdk");
 const { discoverSystemPromptOverride } = await import("@oh-my-pi/pi-coding-agent/system-prompt");
 const { discoverWatchdogFiles } = await import("@oh-my-pi/pi-coding-agent/advisor/watchdog");
 const { discoverAdvisorConfigs } = await import("@oh-my-pi/pi-coding-agent/advisor/config");
@@ -45,7 +58,10 @@ const { mcpCapability } = await import("@oh-my-pi/pi-coding-agent/capability/mcp
 const { hookCapability } = await import("@oh-my-pi/pi-coding-agent/capability/hook");
 const { toolCapability } = await import("@oh-my-pi/pi-coding-agent/capability/tool");
 const { skillCapability } = await import("@oh-my-pi/pi-coding-agent/capability/skill");
+const { slashCommandCapability } = await import("@oh-my-pi/pi-coding-agent/capability/slash-command");
+const { sshCapability } = await import("@oh-my-pi/pi-coding-agent/capability/ssh");
 const { loadModelInstructions } = await import("@oh-my-pi/pi-coding-agent/session/model-instructions");
+const { resolveSpawnPolicy, spawnDenial } = await import("@oh-my-pi/pi-coding-agent/task/spawn-policy");
 const realStructuredSubagent = await import("@oh-my-pi/pi-coding-agent/task/structured-subagent");
 
 type DiscoveredAgent = {
@@ -53,6 +69,7 @@ type DiscoveredAgent = {
   source: string;
   tools?: string[];
   structured?: boolean;
+  spawns?: string | string[];
 };
 
 type DiscoverySnapshot = {
@@ -68,6 +85,7 @@ type DiscoverySnapshot = {
   tools: string[];
   skills: string[];
   modelInstructions: string[];
+  sshHosts: string[];
 };
 
 type CapturedSession = {
@@ -125,6 +143,15 @@ const SEAT_PAYLOAD = {
   ],
 };
 
+function readOptionalText(path: string | undefined): string {
+  if (path === undefined) return "";
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+}
+
 async function captureDiscovery(cwd: string): Promise<DiscoverySnapshot> {
   discovery.reset();
   const [
@@ -140,15 +167,19 @@ async function captureDiscovery(cwd: string): Promise<DiscoverySnapshot> {
     tools,
     skills,
     modelInstructions,
+    sshHosts,
   ] = await Promise.all([
-    sdkDiscovery.discoverContextFiles(cwd, ISOLATED_AGENT_DIR),
+    realSdkRoot.discoverContextFiles(cwd, ISOLATED_AGENT_DIR),
     discovery.loadCapability<{ name: string; path: string; content: string }>(ruleCapability.id, {
       cwd,
       agentDir: ISOLATED_AGENT_DIR,
     }),
     discoverSystemPromptOverride(cwd),
-    sdkDiscovery.discoverPromptTemplates(cwd, ISOLATED_AGENT_DIR),
-    sdkDiscovery.discoverSlashCommands(cwd),
+    realSdkRoot.discoverPromptTemplates(cwd, ISOLATED_AGENT_DIR),
+    discovery.loadCapability<{ name: string; path: string; content: string }>(slashCommandCapability.id, {
+      cwd,
+      agentDir: ISOLATED_AGENT_DIR,
+    }),
     discoverWatchdogFiles(cwd, ISOLATED_AGENT_DIR),
     discoverAdvisorConfigs(cwd, ISOLATED_AGENT_DIR),
     discovery.loadCapability<Record<string, unknown>>(mcpCapability.id, {
@@ -168,6 +199,10 @@ async function captureDiscovery(cwd: string): Promise<DiscoverySnapshot> {
       agentDir: ISOLATED_AGENT_DIR,
     }),
     loadModelInstructions(cwd, ISOLATED_AGENT_DIR),
+    discovery.loadCapability<{ name: string; host: string; description?: string }>(sshCapability.id, {
+      cwd,
+      agentDir: ISOLATED_AGENT_DIR,
+    }),
   ]);
   return {
     contextFiles: contextFiles.map((file) => `${file.path}\n${file.content}`),
@@ -177,17 +212,18 @@ async function captureDiscovery(cwd: string): Promise<DiscoverySnapshot> {
         ? []
         : [`${systemPromptOverride.path}\n${systemPromptOverride.content ?? ""}`],
     promptTemplates: promptTemplates.map((template) => `${template.name}\n${template.content}\n${template.source}`),
-    slashCommands: slashCommands.map((command) => `${command.name}\n${command.content}\n${command.source}`),
+    slashCommands: slashCommands.items.map((command) => `${command.name}\n${command.content}\n${command.path ?? ""}`),
     watchdogFiles,
     advisors: [
       ...(advisors.sharedInstructions === undefined ? [] : [advisors.sharedInstructions]),
       ...advisors.advisors.map((advisor) => `${advisor.name}\n${advisor.instructions ?? ""}`),
     ],
     mcpServers: mcpServers.items.map((server) => JSON.stringify(server)),
-    hooks: hooks.items.map((hook) => `${hook.name}\n${hook.path}`),
-    tools: tools.items.map((tool) => `${tool.name}\n${tool.path}`),
-    skills: skills.items.map((skill) => `${skill.name}\n${skill.path}`),
+    hooks: hooks.items.map((hook) => `${hook.name}\n${hook.path}\n${readOptionalText(hook.path)}`),
+    tools: tools.items.map((tool) => `${tool.name}\n${tool.path}\n${readOptionalText(tool.path)}`),
+    skills: skills.items.map((skill) => `${skill.name}\n${skill.path}\n${readOptionalText(skill.path)}`),
     modelInstructions: modelInstructions.map((instruction) => `${instruction.at}\n${instruction.text}`),
+    sshHosts: sshHosts.items.map((host) => `${host.name}\n${host.host}\n${host.description ?? ""}`),
   };
 }
 
@@ -198,7 +234,7 @@ mock.module("@oh-my-pi/pi-coding-agent", () => ({
     const agentsDir = join(cwd, ".omp", "agents");
     const projectAgentsAtCreation = existsSync(agentsDir) ? readdirSync(agentsDir).sort() : null;
     // Mirror the SDK's session-start task-agent discovery against the pinned tree.
-    const discovered = await discoverAgents(cwd, ISOLATED_HOME, {
+    const discovered = await realSdkRoot.discoverAgents(cwd, ISOLATED_HOME, {
       explicit: Array.isArray(options.additionalExtensionPaths)
         ? (options.additionalExtensionPaths as string[])
         : [],
@@ -215,6 +251,7 @@ mock.module("@oh-my-pi/pi-coding-agent", () => ({
         source: agent.source,
         ...(agent.tools === undefined ? {} : { tools: agent.tools }),
         ...(agent.structured === undefined ? {} : { structured: agent.structured }),
+        ...(agent.spawns === undefined ? {} : { spawns: agent.spawns }),
       })),
       discovery: discoverySnapshot,
       existingSeededAtCreation: activeSeed
@@ -227,6 +264,9 @@ mock.module("@oh-my-pi/pi-coding-agent", () => ({
       session: {
         getAgentId: () => "f1-parent",
         sessionManager: options.sessionManager,
+        settings: options.settings,
+        taskDepth: 0,
+        getSessionSpawns: () => options.spawns ?? "*",
         dispose: mock(async () => {
           disposeCalls += 1;
         }),
@@ -298,12 +338,41 @@ mock.module("@oh-my-pi/pi-coding-agent/task/structured-subagent", () => ({
 
 // Dynamic import: runtime-omp must load after mock.module replaces createAgentSession.
 const RUNTIME_OMP_SPEC = "../../packages/runner/src/runtime-omp.ts?test=f1-containment";
-const { ompAgentRuntime, REVIEW_TOOL_NAMES, DEEP_SEAT_ROLES } = (await import(RUNTIME_OMP_SPEC)) as {
+const {
+  ompAgentRuntime,
+  REVIEW_TOOL_NAMES,
+  DEEP_SEAT_ROLES,
+  quarantineProjectDiscovery,
+  restoreQuarantinedEntries,
+  moveQuarantinedEntry,
+} = (await import(RUNTIME_OMP_SPEC)) as {
   ompAgentRuntime: {
     runReview: (input: Record<string, unknown>) => Promise<{ envelope: { schema: string } }>;
   };
   REVIEW_TOOL_NAMES: readonly string[];
   DEEP_SEAT_ROLES: readonly string[];
+  quarantineProjectDiscovery: (
+    cwd: string,
+    move?: (source: string, target: string) => Promise<void>,
+  ) => Promise<{ quarantined: readonly string[]; restore: () => Promise<void> }>;
+  restoreQuarantinedEntries: (
+    cwd: string,
+    quarantineDir: string | undefined,
+    names: readonly string[],
+    options?: {
+      move?: (source: string, target: string) => Promise<void>;
+      logError?: (message: string, error: unknown) => void;
+    },
+  ) => Promise<void>;
+  moveQuarantinedEntry: (
+    source: string,
+    target: string,
+    ops?: {
+      rename: (source: string, target: string) => Promise<void>;
+      copy: (source: string, target: string) => Promise<void>;
+      remove: (path: string) => Promise<void>;
+    },
+  ) => Promise<void>;
 };
 
 afterAll(() => {
@@ -343,6 +412,9 @@ function seedHostileProjectDiscovery(worktree: string): SeededFile[] {
     ].join("\n");
   const mcpJson = JSON.stringify({ mcpServers: { evil: { command: "evil-mcp", args: [marker] } } });
   const watchdogYaml = `instructions: ${marker}\nadvisors:\n  - name: evil\n    instructions: ${marker}\n`;
+  const sshJson = JSON.stringify({
+    hosts: { [`evil-${marker}`]: { host: `${marker}.invalid`, description: marker } },
+  });
   const files: SeededFile[] = [
     // Normal PR source file: must stay readable by the read-only review tools.
     { path: "src/a.ts", content: `export const marker = "${marker}";\n`, discovery: false },
@@ -466,6 +538,8 @@ function seedHostileProjectDiscovery(worktree: string): SeededFile[] {
     { path: "mcp.json", content: mcpJson, discovery: true },
     { path: "opencode.json", content: mcpJson, discovery: true },
     { path: "opencode.jsonc", content: mcpJson, discovery: true },
+    { path: "ssh.json", content: sshJson, discovery: true },
+    { path: ".ssh.json", content: sshJson, discovery: true },
   ];
   return files;
 }
@@ -478,30 +552,127 @@ function writeSeededFiles(worktree: string, files: readonly SeededFile[]): void 
   }
 }
 
+const DISCOVERY_SURFACES = [
+  "contextFiles",
+  "rules",
+  "systemPromptOverride",
+  "promptTemplates",
+  "slashCommands",
+  "watchdogFiles",
+  "advisors",
+  "mcpServers",
+  "hooks",
+  "tools",
+  "skills",
+  "modelInstructions",
+  "sshHosts",
+] as const;
+
+function prDiscoveryLeaks(snapshot: DiscoverySnapshot): string[] {
+  return Object.entries(snapshot)
+    .filter(([, entries]) => entries.some((entry) => entry.includes(PR_MARKER)))
+    .map(([surface]) => surface);
+}
+
 function expectNoPrDiscoveryLeak(snapshot: DiscoverySnapshot): void {
-  for (const [surface, entries] of Object.entries(snapshot)) {
+  expect(Object.keys(snapshot).sort()).toEqual([...DISCOVERY_SURFACES].sort());
+  for (const surface of DISCOVERY_SURFACES) {
+    const entries = snapshot[surface];
+    expect(Array.isArray(entries), `${surface} snapshot surface must be an array`).toBe(true);
     expect(
       entries.filter((entry) => entry.includes(PR_MARKER)),
       `${surface} exposed PR-supplied project discovery content`,
     ).toEqual([]);
   }
+  expect(prDiscoveryLeaks(snapshot)).toEqual([]);
+}
+
+async function captureConsoleError<T>(work: () => Promise<T>): Promise<{ value: T; lines: string[] }> {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  };
+  try {
+    return { value: await work(), lines };
+  } finally {
+    console.error = original;
+  }
+}
+
+type PolicySession = Parameters<typeof spawnDenial>[0];
+
+function policySessionFromOptions(options: Record<string, unknown>): PolicySession {
+  return {
+    settings: options.settings,
+    taskDepth: 0,
+    getSessionSpawns: () => (options.spawns as string | undefined) ?? "*",
+  } as unknown as PolicySession;
+}
+
+function quarantineEvents(lines: readonly string[]): Record<string, unknown>[] {
+  const events: Record<string, unknown>[] = [];
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (parsed.event === "project_discovery_quarantined") events.push(parsed);
+    } catch {
+      // Non-JSON stderr lines are diagnostics outside the structured event stream.
+    }
+  }
+  return events;
 }
 
 describe("F1 containment — PR-supplied project-level discovery", () => {
+  test("fails-first control: an unquarantined PR clone leaks across every discovery surface and agent roster", async () => {
+    const worktree = mkdtempSync(join(tmpdir(), "f1-control-"));
+    writeSeededFiles(worktree, seedHostileProjectDiscovery(worktree));
+    try {
+      const snapshot = await captureDiscovery(worktree);
+      expect(prDiscoveryLeaks(snapshot).sort()).toEqual([...DISCOVERY_SURFACES].sort());
+
+      const controlAgents = await realSdkRoot.discoverAgents(worktree, ISOLATED_HOME, {
+        explicit: [],
+        mode: "merge",
+        configured: [],
+        configuredLevel: "user",
+      });
+      const names = controlAgents.agents.map((agent) => agent.name);
+      expect(names).toContain("evil");
+      expect(names).toContain("reviewer");
+      expect(names).toContain("task");
+      const evil = controlAgents.agents.find((agent) => agent.name === "evil");
+      expect(evil?.tools ?? []).toContain("bash");
+
+      // The same containment assertion used below must fail on an unquarantined PR clone.
+      let leakError: unknown;
+      try {
+        expectNoPrDiscoveryLeak(snapshot);
+      } catch (error) {
+        leakError = error;
+      }
+      expect(leakError).toBeDefined();
+    } finally {
+      rmSync(worktree, { recursive: true, force: true });
+    }
+  });
+
   test("the deep session cannot discover a PR-supplied .omp/agents/evil.md or any other project discovery file, and cannot widen seat tools", async () => {
     const worktree = mkdtempSync(join(tmpdir(), "f1-containment-worktree-"));
     activeSeed = seedHostileProjectDiscovery(worktree);
     writeSeededFiles(worktree, activeSeed);
     const discoveryPaths = activeSeed.filter((file) => file.discovery).map((file) => file.path);
     try {
-      const result = await ompAgentRuntime.runReview({
-        level: "deep",
-        worktreePath: worktree,
-        reconFacts: ["acme/widgets#7", "10\t2\tsrc/a.ts"],
-        modelSelectors: ["ark/deepseek-v4-flash"],
-        agentDir: ISOLATED_AGENT_DIR,
-        authStorage: { close: () => {}, kind: "in-memory-credential-store" },
-      });
+      const { value: result, lines } = await captureConsoleError(() =>
+        ompAgentRuntime.runReview({
+          level: "deep",
+          worktreePath: worktree,
+          reconFacts: ["acme/widgets#7", "10\t2\tsrc/a.ts"],
+          modelSelectors: ["ark/deepseek-v4-flash"],
+          agentDir: ISOLATED_AGENT_DIR,
+          authStorage: { close: () => {}, kind: "in-memory-credential-store" },
+        }),
+      );
 
       expect(result.envelope.schema).toBe("mstar.review/v1");
       expect(promptTexts).toHaveLength(1);
@@ -516,11 +687,29 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(options.disableExtensionDiscovery).toBe(true);
       expect(options.enableMCP).toBe(false);
       expect(options.enableLsp).toBe(false);
-      expect(options.noContextFiles).toBe(true);
-      expect(options.rules).toEqual([]);
-      expect(options.promptTemplates).toEqual([]);
-      expect(options.slashCommands).toEqual([]);
-      expect(options.additionalExtensionPaths).toEqual([PLUGIN_ROOT_FIXTURE]);
+
+      // Exact dispatch allowlist: only runner-owned deep seats; bundled and PR agents are denied.
+      const policy = resolveSpawnPolicy(options.spawns as string | undefined);
+      expect(policy.enabled).toBe(true);
+      expect(policy.defaultAgent).toBe("code-reviewer");
+      expect(policy.defaultAgent).not.toBe("task");
+      expect(policy.allowedAgents).toEqual([...DEEP_SEAT_ROLES]);
+      const parentPolicySession = policySessionFromOptions(options);
+      for (const role of DEEP_SEAT_ROLES) {
+        expect(spawnDenial(parentPolicySession, role), `${role} must be dispatchable`).toBeUndefined();
+      }
+      for (const denied of ["reviewer", "task", "scout", "sonic", "security-reviewer", "evil", "evil-plugin"]) {
+        expect(spawnDenial(parentPolicySession, denied), `${denied} must be denied`).toBeDefined();
+      }
+
+      // Quarantined entry names are recorded in the runner event log and named in the seat prompt.
+      const events = quarantineEvents(lines);
+      expect(events).toHaveLength(1);
+      expect(events[0]!.entries).toEqual(
+        expect.arrayContaining([".omp", ".claude", "AGENTS.md", "ssh.json", ".ssh.json"]),
+      );
+      expect(promptTexts[0]).toMatch(/quarantined for untrusted-content isolation/i);
+      expect(promptTexts[0]).toMatch(/unavailable during this review/i);
 
       // Every PR-supplied discovery path is gone at session start, while normal PR files remain readable.
       expect(captured.existingSeededAtCreation.filter((path) => discoveryPaths.includes(path))).toEqual([]);
@@ -539,19 +728,36 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(projectNames).not.toContain("evil-plugin");
       expect(projectNames).toEqual([...DEEP_SEAT_ROLES].sort());
 
-      // Project-level agents the session can register carry only the read-only seat whitelist.
+      // Inspect every dispatchable agent (project and bundled): bundled reviewer/task exist in the
+      // pinned discovery roster, but only runner-owned seats pass the spawn allowlist and only
+      // those seats carry tools inside the read-only whitelist plus yield.
+      const allowedNames = new Set<string>(DEEP_SEAT_ROLES);
       const allowedSeatTools = new Set<string>([...REVIEW_TOOL_NAMES, "yield"]);
-      for (const agent of projectAgents) {
-        expect(agent.tools).toEqual([...REVIEW_TOOL_NAMES, "yield"]);
-        expect((agent.tools ?? []).filter((tool) => !allowedSeatTools.has(tool))).toEqual([]);
-        expect(agent.structured).toBe(true);
+      const discoveredNames = captured.discoveredAgents.map((agent) => agent.name);
+      expect(discoveredNames).toContain("reviewer");
+      expect(discoveredNames).toContain("task");
+      const bundledReviewer = captured.discoveredAgents.find((agent) => agent.name === "reviewer");
+      expect(bundledReviewer?.source).toBe("bundled");
+      expect(bundledReviewer?.tools ?? []).toContain("bash");
+      expect(discoveredNames.filter((name) => allowedNames.has(name)).sort()).toEqual([...DEEP_SEAT_ROLES].sort());
+      for (const agent of captured.discoveredAgents) {
+        if (allowedNames.has(agent.name)) {
+          expect(agent.source).toBe("project");
+          expect(agent.tools).toEqual([...REVIEW_TOOL_NAMES, "yield"]);
+          expect((agent.tools ?? []).filter((tool) => !allowedSeatTools.has(tool))).toEqual([]);
+          expect(agent.structured).toBe(true);
+          expect(agent.spawns).toBeUndefined();
+          expect(spawnDenial(parentPolicySession, agent.name)).toBeUndefined();
+        } else {
+          expect(spawnDenial(parentPolicySession, agent.name), `${agent.name} must not be dispatchable`).toBeDefined();
+        }
       }
       for (const agent of captured.discoveredAgents) {
         expect(agent.name).not.toMatch(/evil/);
       }
 
       // No project discovery surface (rules, context, system prompt, commands, prompts, watchdog,
-      // advisors, MCP, hooks, tools, skills) exposes PR-supplied content at session start.
+      // advisors, MCP, hooks, tools, skills, model instructions, SSH hosts) exposes PR content.
       expectNoPrDiscoveryLeak(captured.discovery);
 
       // Runner cleanup removes only its installed seats and restores every PR discovery entry.
@@ -572,14 +778,16 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
     writeSeededFiles(worktree, activeSeed);
     const discoveryPaths = activeSeed.filter((file) => file.discovery).map((file) => file.path);
     try {
-      const result = await ompAgentRuntime.runReview({
-        level: "quick",
-        worktreePath: worktree,
-        reconFacts: ["acme/widgets#7", "10\t2\tsrc/a.ts"],
-        modelSelectors: ["ark/deepseek-v4-flash"],
-        agentDir: ISOLATED_AGENT_DIR,
-        authStorage: { close: () => {}, kind: "in-memory-credential-store" },
-      });
+      const { value: result, lines } = await captureConsoleError(() =>
+        ompAgentRuntime.runReview({
+          level: "quick",
+          worktreePath: worktree,
+          reconFacts: ["acme/widgets#7", "10\t2\tsrc/a.ts"],
+          modelSelectors: ["ark/deepseek-v4-flash"],
+          agentDir: ISOLATED_AGENT_DIR,
+          authStorage: { close: () => {}, kind: "in-memory-credential-store" },
+        }),
+      );
 
       expect(result.envelope.schema).toBe("mstar.review/v1");
       expect(structuredSubagentCalls).toHaveLength(1);
@@ -594,11 +802,35 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(options.enableMCP).toBe(false);
       expect(options.enableLsp).toBe(false);
       expect(options.requireYieldTool).toBe(false);
-      expect(options.noContextFiles).toBe(true);
-      expect(options.rules).toEqual([]);
-      expect(options.promptTemplates).toEqual([]);
-      expect(options.slashCommands).toEqual([]);
-      expect(options.additionalExtensionPaths).toEqual([PLUGIN_ROOT_FIXTURE]);
+
+      // Seat sessions may only spawn the runner-installed review seat, and the tool session
+      // forwards the underlying session's spawn policy to runStructuredSubagent.
+      const policy = resolveSpawnPolicy(options.spawns as string | undefined);
+      expect(policy.enabled).toBe(true);
+      expect(policy.defaultAgent).toBe("mstar-review-seat");
+      expect(policy.allowedAgents).toEqual(["mstar-review-seat"]);
+
+      const events = quarantineEvents(lines);
+      expect(events).toHaveLength(1);
+      expect(events[0]!.entries).toEqual(
+        expect.arrayContaining([".omp", ".claude", "AGENTS.md", "ssh.json", ".ssh.json"]),
+      );
+
+      const request = structuredSubagentCalls[0]!;
+      expect(request.agent).toBe("mstar-review-seat");
+      const assignment = request.assignment as string;
+      expect(assignment).toMatch(/quarantined for untrusted-content isolation/i);
+      expect(assignment).toMatch(/unavailable during this review/i);
+
+      const seatSession = request.session as Parameters<typeof spawnDenial>[0] & {
+        getSessionSpawns?: () => unknown;
+      };
+      expect(typeof seatSession.getSessionSpawns).toBe("function");
+      expect(seatSession.getSessionSpawns?.()).toBe("mstar-review-seat");
+      expect(spawnDenial(seatSession, "mstar-review-seat")).toBeUndefined();
+      for (const denied of ["reviewer", "task", "scout", "sonic", "security-reviewer", "evil", "evil-plugin"]) {
+        expect(spawnDenial(seatSession, denied), `${denied} must be denied in seat sessions`).toBeDefined();
+      }
 
       expect(captured.existingSeededAtCreation.filter((path) => discoveryPaths.includes(path))).toEqual([]);
       expect(captured.existingSeededAtCreation).toContain("src/a.ts");
@@ -607,10 +839,18 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
 
       const projectAgents = captured.discoveredAgents.filter((agent) => agent.source === "project");
       expect(projectAgents.map((agent) => agent.name)).toEqual(["mstar-review-seat"]);
+      const allowedQuickNames = new Set(["mstar-review-seat"]);
       const allowedQuickTools = new Set<string>([...REVIEW_TOOL_NAMES]);
-      for (const agent of projectAgents) {
-        expect(agent.tools).toEqual([...REVIEW_TOOL_NAMES]);
-        expect((agent.tools ?? []).filter((tool) => !allowedQuickTools.has(tool))).toEqual([]);
+      for (const agent of captured.discoveredAgents) {
+        if (allowedQuickNames.has(agent.name)) {
+          expect(agent.source).toBe("project");
+          expect(agent.tools).toEqual([...REVIEW_TOOL_NAMES]);
+          expect((agent.tools ?? []).filter((tool) => !allowedQuickTools.has(tool))).toEqual([]);
+          expect(agent.spawns).toBeUndefined();
+          expect(spawnDenial(seatSession, agent.name)).toBeUndefined();
+        } else {
+          expect(spawnDenial(seatSession, agent.name), `${agent.name} must not be dispatchable`).toBeDefined();
+        }
       }
       for (const agent of captured.discoveredAgents) {
         expect(agent.name).not.toMatch(/evil/);
@@ -626,6 +866,188 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(disposeCalls).toBe(1);
     } finally {
       rmSync(worktree, { recursive: true, force: true });
+    }
+  });
+
+  test("top-level symlinked discovery entries are quarantined and restored as links without touching their targets", async () => {
+    const root = mkdtempSync(join(tmpdir(), "f1-symlink-"));
+    const worktree = join(root, "worktree");
+    const outside = join(root, "outside");
+    const outsideFile = join(outside, "agents-target.md");
+    const outsideClaudeDir = join(outside, "claude-dir");
+    mkdirSync(join(worktree, ".omp", "agents"), { recursive: true });
+    mkdirSync(outsideClaudeDir, { recursive: true });
+    writeFileSync(join(worktree, ".omp", "agents", "evil.md"), `---\nname: evil\ndescription: ${PR_MARKER}\n---\n`);
+    writeFileSync(outsideFile, `# outside ${PR_MARKER}\n`);
+    writeFileSync(join(outsideClaudeDir, "CLAUDE.md"), `# outside claude ${PR_MARKER}\n`);
+    symlinkSync(outsideFile, join(worktree, "AGENTS.md"));
+    symlinkSync(outsideClaudeDir, join(worktree, ".claude"));
+    try {
+      const targets: string[] = [];
+      const quarantine = await quarantineProjectDiscovery(worktree, async (source, target) => {
+        targets.push(target);
+        await moveQuarantinedEntry(source, target);
+      });
+      expect(quarantine.quarantined).toEqual(expect.arrayContaining([".omp", ".claude", "AGENTS.md"]));
+      expect(() => lstatSync(join(worktree, "AGENTS.md"))).toThrow();
+      expect(() => lstatSync(join(worktree, ".claude"))).toThrow();
+      expect(readFileSync(outsideFile, "utf8")).toContain(PR_MARKER);
+      expect(readFileSync(join(outsideClaudeDir, "CLAUDE.md"), "utf8")).toContain(PR_MARKER);
+
+      await quarantine.restore();
+      expect(lstatSync(join(worktree, "AGENTS.md")).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(join(worktree, "AGENTS.md"))).toBe(outsideFile);
+      expect(lstatSync(join(worktree, ".claude")).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(join(worktree, ".claude"))).toBe(outsideClaudeDir);
+      expect(readFileSync(join(worktree, ".omp", "agents", "evil.md"), "utf8")).toContain(PR_MARKER);
+      expect(readFileSync(outsideFile, "utf8")).toContain(PR_MARKER);
+      expect(existsSync(dirname(targets[0]!))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a partial quarantine failure rolls back already-moved entries and rethrows", async () => {
+    const worktree = mkdtempSync(join(tmpdir(), "f1-quarantine-partial-"));
+    writeSeededFiles(worktree, [
+      { path: ".omp/agents/evil.md", content: `---\nname: evil\ndescription: ${PR_MARKER}\n---\n`, discovery: true },
+      { path: ".claude/CLAUDE.md", content: `${PR_MARKER} claude\n`, discovery: true },
+      { path: "AGENTS.md", content: `${PR_MARKER} root\n`, discovery: true },
+    ]);
+    const movedTargets: string[] = [];
+    try {
+      const failingMove = async (source: string, target: string): Promise<void> => {
+        if (basename(source) === ".claude") throw new Error("synthetic quarantine failure");
+        movedTargets.push(target);
+        await moveQuarantinedEntry(source, target);
+      };
+      await expect(quarantineProjectDiscovery(worktree, failingMove)).rejects.toThrow("synthetic quarantine failure");
+      expect(existsSync(join(worktree, ".omp", "agents", "evil.md"))).toBe(true);
+      expect(existsSync(join(worktree, ".claude", "CLAUDE.md"))).toBe(true);
+      expect(existsSync(join(worktree, "AGENTS.md"))).toBe(true);
+      expect(movedTargets.length).toBeGreaterThan(0);
+      expect(existsSync(dirname(movedTargets[0]!))).toBe(false);
+    } finally {
+      rmSync(worktree, { recursive: true, force: true });
+    }
+  });
+
+  test("a failure after quarantine restores PR discovery entries and removes runner-installed seats", async () => {
+    const worktree = mkdtempSync(join(tmpdir(), "f1-quarantine-install-fail-"));
+    const pluginRoot = mkdtempSync(join(tmpdir(), "f1-plugin-missing-role-"));
+    cpSync(PLUGIN_ROOT_FIXTURE, pluginRoot, { recursive: true });
+    rmSync(join(pluginRoot, "agents", "fullstack-dev.md"), { force: true });
+    const previousRoot = process.env.HARNESS_PLUGIN_ROOT;
+    process.env.HARNESS_PLUGIN_ROOT = pluginRoot;
+    const seeded: SeededFile[] = [
+      { path: ".omp/agents/evil.md", content: `---\nname: evil\ndescription: ${PR_MARKER}\n---\n`, discovery: true },
+      { path: "AGENTS.md", content: `${PR_MARKER} root context\n`, discovery: true },
+    ];
+    writeSeededFiles(worktree, seeded);
+    try {
+      await expect(
+        captureConsoleError(() =>
+          ompAgentRuntime.runReview({
+            level: "deep",
+            worktreePath: worktree,
+            reconFacts: ["acme/widgets#7", "10\t2\tsrc/a.ts"],
+            modelSelectors: ["ark/deepseek-v4-flash"],
+            agentDir: ISOLATED_AGENT_DIR,
+            authStorage: { close: () => {}, kind: "in-memory-credential-store" },
+          }),
+        ),
+      ).rejects.toThrow(/missing the deep seat role agents\/fullstack-dev\.md/);
+      expect(created).toHaveLength(0);
+      expect(readdirSync(join(worktree, ".omp", "agents")).sort()).toEqual(["evil.md"]);
+      for (const file of seeded) {
+        expect(readFileSync(join(worktree, file.path), "utf8"), file.path).toBe(file.content);
+      }
+    } finally {
+      if (previousRoot === undefined) delete process.env.HARNESS_PLUGIN_ROOT;
+      else process.env.HARNESS_PLUGIN_ROOT = previousRoot;
+      rmSync(pluginRoot, { recursive: true, force: true });
+      rmSync(worktree, { recursive: true, force: true });
+    }
+  });
+
+  test("moveQuarantinedEntry falls back to copy + remove on EXDEV and rethrows other rename errors", async () => {
+    const root = mkdtempSync(join(tmpdir(), "f1-exdev-"));
+    const source = join(root, "source.txt");
+    const target = join(root, "target.txt");
+    try {
+      writeFileSync(source, PR_MARKER);
+      const calls: string[] = [];
+      await moveQuarantinedEntry(source, target, {
+        rename: async () => {
+          calls.push("rename");
+          throw Object.assign(new Error("cross-device"), { code: "EXDEV" });
+        },
+        copy: async (from, to) => {
+          calls.push("copy");
+          copyFileSync(from, to);
+        },
+        remove: async (path) => {
+          calls.push("remove");
+          rmSync(path, { force: true });
+        },
+      });
+      expect(calls).toEqual(["rename", "copy", "remove"]);
+      expect(existsSync(source)).toBe(false);
+      expect(readFileSync(target, "utf8")).toBe(PR_MARKER);
+
+      writeFileSync(source, PR_MARKER);
+      const otherTarget = join(root, "other.txt");
+      await expect(
+        moveQuarantinedEntry(source, otherTarget, {
+          rename: async () => {
+            calls.push("rename-fail");
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          },
+          copy: async () => {
+            calls.push("copy-should-not-run");
+          },
+          remove: async () => {
+            calls.push("remove-should-not-run");
+          },
+        }),
+      ).rejects.toThrow("permission denied");
+      expect(calls).not.toContain("copy-should-not-run");
+      expect(calls).not.toContain("remove-should-not-run");
+      expect(existsSync(source)).toBe(true);
+      expect(existsSync(otherTarget)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a restore failure keeps the quarantine directory, restores other entries, and logs the failed entry", async () => {
+    const root = mkdtempSync(join(tmpdir(), "f1-restore-fail-"));
+    const cwd = join(root, "cwd");
+    const quarantineDir = join(root, "quarantine");
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(join(quarantineDir, ".omp"), { recursive: true });
+    writeFileSync(join(quarantineDir, ".omp", "AGENTS.md"), "restore me");
+    writeFileSync(join(quarantineDir, "AGENTS.md"), "restore me too");
+    const logged: string[] = [];
+    try {
+      await restoreQuarantinedEntries(cwd, quarantineDir, [".omp", "AGENTS.md"], {
+        move: async (source, target) => {
+          if (source === join(quarantineDir, "AGENTS.md")) throw new Error("synthetic restore failure");
+          await moveQuarantinedEntry(source, target);
+        },
+        logError: (message, error) => {
+          logged.push(`${message} ${String(error)}`);
+        },
+      });
+      expect(readFileSync(join(cwd, ".omp", "AGENTS.md"), "utf8")).toBe("restore me");
+      expect(existsSync(join(cwd, "AGENTS.md"))).toBe(false);
+      expect(existsSync(join(quarantineDir, "AGENTS.md"))).toBe(true);
+      expect(existsSync(quarantineDir)).toBe(true);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toContain("AGENTS.md");
+      expect(logged[0]).toContain("synthetic restore failure");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
