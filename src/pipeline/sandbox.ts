@@ -2,8 +2,21 @@
 import { DurableObject } from "cloudflare:workers";
 import { Files } from "@cloudflare/sandbox";
 import type { SandboxObservation, SandboxProcessState } from "./sandbox-observation";
-import type { Container, DurableObjectState, ExecProcess, Workflow } from "@cloudflare/workers-types";
+import type {
+  Container,
+  D1Database,
+  DurableObjectState,
+  ExecProcess,
+  Fetcher,
+  Workflow,
+} from "@cloudflare/workers-types";
 import { REDACTED, redactCompleteJsonLine, redactExactSecrets, redactSecrets } from "./redact";
+import type { CapabilityRecord } from "../../packages/shared/src/capability-token";
+import {
+  handleLlmProxyRequest,
+  LLM_PROXY_CALLS_KEY,
+  LLM_PROXY_RECORD_KEY,
+} from "../worker/llm-proxy";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import {
   PROCESS_RESULT_MAX_BYTES,
@@ -544,7 +557,10 @@ function writeFailureCause(openedAtMs: number): string {
 
 /** Locked contract (compass contracts B). */
 export type ReviewSandbox = {
-  provision(marker: string, opts: { deadlineEpochMs: number }): Promise<ProvisionOutcome>;
+  provision(
+    marker: string,
+    opts: { deadlineEpochMs: number; llmProxy?: { host: string } },
+  ): Promise<ProvisionOutcome>;
   runCommand(
     command: ShellCommand,
     opts?: CommandOpts,
@@ -587,6 +603,14 @@ export type ReviewSandbox = {
    * slot is destroyed only after the process exits or the grace forces it.
    */
   preempt?(marker: string, attemptId: string, opts: { graceMs: number }): Promise<PreemptOutcome>;
+  /**
+   * Freeze one capability record and reset the call counter in DO storage
+   * before the paid step starts. The container never sees the real upstream
+   * credentials; the proxy reads them on its behalf.
+   */
+  armLlmProxy?(record: CapabilityRecord): Promise<void>;
+  /** Container-facing LLM proxy entrypoint, reached through `LlmProxyGateway`. */
+  fetch?(request: Request): Promise<Response>;
 };
 
 /**
@@ -1089,7 +1113,27 @@ export class SandboxV1 extends DurableObject {
     return env?.REVIEW_WORKFLOW;
   }
 
-  async provision(marker: string, opts: { deadlineEpochMs: number }): Promise<ProvisionOutcome> {
+  async armLlmProxy(record: CapabilityRecord): Promise<void> {
+    await this.ctx.storage.put(LLM_PROXY_RECORD_KEY, record);
+    await this.ctx.storage.put(LLM_PROXY_CALLS_KEY, 0);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    // The DO env is the deployment binding map; narrow to the two optional
+    // bindings the proxy reads.
+    const env = this.env as { DB?: D1Database; DASHBOARD_ENCRYPTION_KEY?: string };
+    return handleLlmProxyRequest(request, {
+      storage: this.ctx.storage,
+      revoked: this.revoked,
+      db: env.DB,
+      encryptionKey: env.DASHBOARD_ENCRYPTION_KEY,
+    });
+  }
+
+  async provision(
+    marker: string,
+    opts: { deadlineEpochMs: number; llmProxy?: { host: string } },
+  ): Promise<ProvisionOutcome> {
     const markerOpts = { env: { MSTAR_ATTEMPT_MARKER: marker } };
     this.assertBounds(MARKER_WRITE_COMMAND, markerOpts);
     return this.exclusive(async () => {
@@ -1102,6 +1146,26 @@ export class SandboxV1 extends DurableObject {
           // A missing image is a terminal setup fault, never a transient start
           // failure: RETURN it (a throw here would be caught as `unavailable`).
           if (image === undefined) return { kind: "misconfigured" };
+          if (opts.llmProxy !== undefined) {
+            // Loopback Fetcher for the intercepted proxy host: the DO's own
+            // name is the sandbox id the gateway forwards back to this slot.
+            const sandboxId = this.ctx.id?.name;
+            const exports = this.ctx.exports as unknown as
+              | { LlmProxyGateway?: (opts: { props: { sandboxId: string } }) => Fetcher }
+              | undefined;
+            const gateway = exports?.LlmProxyGateway;
+            if (sandboxId === undefined || sandboxId === "" || gateway === undefined) {
+              return { kind: "misconfigured" };
+            }
+            try {
+              await container.interceptOutboundHttps(
+                opts.llmProxy.host,
+                gateway({ props: { sandboxId } }),
+              );
+            } catch {
+              return { kind: "misconfigured" };
+            }
+          }
           container.start({ image, instance: CONTAINER_INSTANCE, enableInternet: true });
           const armed = await boundedAwait(
             container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS),
