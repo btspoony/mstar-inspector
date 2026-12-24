@@ -831,6 +831,57 @@ describe("Runtime screen", () => {
     await surface.close();
   });
 
+  const LLM_PROXY_ENABLED = { value: false, degraded: false };
+
+  test("the LLM proxy switch shows the stored value and one save fires exactly one PATCH", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ llmProxyEnabled: true })
+        : json({ ...RUNTIME, llmProxyEnabled: LLM_PROXY_ENABLED }),
+    );
+    expect(
+      surface.container.querySelector('[data-llm-proxy-enabled="current"]')?.textContent,
+    ).toBe("Off — Reviews use provider keys directly");
+    await surface.click(surface.container.querySelector("#llm-proxy-enabled"));
+
+    await surface.click(
+      surface.container.querySelector("#llm-proxy-enabled")!.closest("form")!.querySelector('button[type="submit"]'),
+    );
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      { url: "/_internal_admin/api/runtime", method: "PATCH", body: { llmProxyEnabled: true } },
+    ]);
+    expect(surface.text()).toContain("Saved.");
+    expect(
+      surface.container.querySelector('[data-llm-proxy-enabled="current"]')?.textContent,
+    ).toBe("On — Reviews use the platform LLM proxy");
+    await surface.close();
+  });
+
+  test("a refused LLM proxy switch shows the server's detail and keeps the stored value", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ error: "llm_proxy_enabled must be a boolean" }, 400)
+        : json({ ...RUNTIME, llmProxyEnabled: LLM_PROXY_ENABLED }),
+    );
+    const toggle = surface.container.querySelector("#llm-proxy-enabled")!;
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    await surface.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    const form = toggle.closest("form")!;
+    await act(async () => {
+      form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(surface.text()).toContain("Could not change the LLM proxy switch.");
+    expect(surface.text()).toContain("llm_proxy_enabled must be a boolean");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(
+      surface.container.querySelector('[data-llm-proxy-enabled="current"]')?.textContent,
+    ).toBe("Off — Reviews use provider keys directly");
+    await surface.close();
+  });
+
   test("the Free shared bot minimum age shows the stored value and one save fires exactly one PATCH", async () => {
     const surface = await runtimeScreen((request) =>
       request.method === "PATCH"

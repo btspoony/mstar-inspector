@@ -38,6 +38,7 @@ import {
   setFreeSharedBotAllowed,
   setFreeSharedBotMinGithubAgeDays,
   setLivenessHeartbeatTimeoutMs,
+  setLlmProxyEnabled,
   setLostReplySettleMs,
   setMaintenance,
   setPreemptionGraceMs,
@@ -62,6 +63,7 @@ import {
   type FreeSharedBotAllowedConfig,
   type FreeSharedBotMinGithubAgeDaysConfig,
   type LivenessHeartbeatConfig,
+  type LlmProxyEnabledConfig,
   type Loaded,
   type LostReplySettleConfig,
   type MaintenanceConfig,
@@ -447,6 +449,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [checkProgressDraft, setCheckProgressDraft] = useState<string | null>(null);
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
   const [freeSharedBotAllowedTarget, setFreeSharedBotAllowedTarget] = useState<boolean | null>(null);
+  const [llmProxyEnabledTarget, setLlmProxyEnabledTarget] = useState<boolean | null>(null);
   const [freeSharedBotMinAgeDraft, setFreeSharedBotMinAgeDraft] = useState<string | null>(null);
   const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
   const [billingLowBalanceDraft, setBillingLowBalanceDraft] = useState<string | null>(null);
@@ -475,6 +478,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const checkProgressSignal = useSaveSignal();
   const proLimitSignal = useSaveSignal();
   const freeSharedBotAllowedSignal = useSaveSignal();
+  const llmProxyEnabledSignal = useSaveSignal();
   const freeSharedBotMinAgeSignal = useSaveSignal();
   const billingGraceSignal = useSaveSignal();
   const billingLowBalanceSignal = useSaveSignal();
@@ -501,6 +505,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "checkProgress"
       | "proAppLimit"
       | "freeSharedBotAllowed"
+      | "llmProxyEnabled"
       | "freeSharedBotMinGithubAgeDays"
       | "billingPastDueGraceHours"
       | "billingLowBalanceWarnPercent"
@@ -1184,6 +1189,43 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveLlmProxyEnabled(
+    stored: LlmProxyEnabledConfig,
+    value: boolean,
+  ): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setNotice(null);
+    llmProxyEnabledSignal.start();
+    try {
+      const saved = await setLlmProxyEnabled(value);
+      update((data) => ({
+        ...data,
+        llmProxyEnabled: { ...stored, value: saved, degraded: false },
+      }));
+      setLlmProxyEnabledTarget(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.llmProxyEnabledSaved"),
+        source: "llmProxyEnabled",
+      });
+      llmProxyEnabledSignal.succeed();
+    } catch (error) {
+      setLlmProxyEnabledTarget(null);
+      const generic = t(locale, "admin.runtime.llmProxyEnabledFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "llmProxyEnabled",
+      });
+      llmProxyEnabledSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onSaveFreeSharedBotMinGithubAgeDays(
     event: SubmitEvent<HTMLFormElement>,
     stored: FreeSharedBotMinGithubAgeDaysConfig,
@@ -1434,6 +1476,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const checkProgress = data.checkProgress;
           const proAppLimit = data.proAppLimit;
           const freeSharedBotAllowed = data.freeSharedBotAllowed;
+          const llmProxyEnabled = data.llmProxyEnabled;
           const freeSharedBotMinAgeDays = data.freeSharedBotMinGithubAgeDays;
           const billingGrace = data.billingPastDueGraceHours;
           const billingLowBalance = data.billingLowBalanceWarnPercent;
@@ -1445,6 +1488,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const maintenanceOn = maintenanceTarget ?? maintenance?.enabled ?? false;
           const freeSharedBotAllowedOn =
             freeSharedBotAllowedTarget ?? freeSharedBotAllowed?.value ?? false;
+          const llmProxyEnabledOn = llmProxyEnabledTarget ?? llmProxyEnabled?.value ?? false;
           const workspaceStoredText = workspaceConcurrency?.degraded
             ? ""
             : workspaceConcurrency === null
@@ -1976,6 +2020,75 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                       freeSharedBotAllowed.value
                         ? "admin.runtime.freeSharedBotAllowedOn"
                         : "admin.runtime.freeSharedBotAllowedOff",
+                    )}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {llmProxyEnabled === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.llmProxyEnabledTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.llmProxyEnabledDescription")}
+                </p>
+                {notice?.source === "llmProxyEnabled" ? (
+                  <CardOutcome notice={notice} status={llmProxyEnabledSignal.status} />
+                ) : null}
+                {llmProxyEnabled.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.llmProxyEnabledUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void onSaveLlmProxyEnabled(llmProxyEnabled, llmProxyEnabledOn);
+                  }}
+                >
+                  <Toggle
+                    id="llm-proxy-enabled"
+                    variant="outline"
+                    pressed={llmProxyEnabledOn}
+                    disabled={busy}
+                    aria-label={t(locale, "admin.flags.stateAria", {
+                      flag: t(locale, "admin.runtime.llmProxyEnabledTitle"),
+                      state: t(
+                        locale,
+                        llmProxyEnabledOn
+                          ? "admin.runtime.llmProxyEnabledOn"
+                          : "admin.runtime.llmProxyEnabledOff",
+                      ),
+                    })}
+                    onPressedChange={(next) => setLlmProxyEnabledTarget(next)}
+                  >
+                    {t(locale, llmProxyEnabledOn ? "admin.flags.stateOn" : "admin.flags.stateOff")}
+                  </Toggle>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={llmProxyEnabledSignal.status === "idle" ? undefined : llmProxyEnabledSignal.status}
+                  >
+                    {t(locale, "admin.runtime.llmProxyEnabledSave")}
+                  </Button>
+                  <SaveInFlight show={llmProxyEnabledSignal.status === "loading"} locale={locale} />
+                  {llmProxyEnabled.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {llmProxyEnabled.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-llm-proxy-enabled="current">
+                    {t(
+                      locale,
+                      llmProxyEnabled.value
+                        ? "admin.runtime.llmProxyEnabledOn"
+                        : "admin.runtime.llmProxyEnabledOff",
                     )}
                   </p>
                 )}
