@@ -31,7 +31,7 @@ import {
 
 
 /** The window segments the tab offers, in whole days; "all" is the whole history. */
-export const DELIVERY_WINDOWS = ["1", "7", "30", "90"] as const;
+const DELIVERY_WINDOWS = ["1", "7", "30", "90"] as const;
 
 const EMPTY_FILTERS: DeliveryFilters = { repo: "", since: "", type: "" };
 
@@ -40,12 +40,12 @@ const ALL = "all";
 /** The last-verified line the credentials panel used to carry, now this tab's.
  * The ADR bans a 24h rejection figure on every surface, so the line is the
  * webhook stamp alone. */
-export type DeliverySummaryLine = {
+type DeliverySummaryLine = {
   last_webhook_at: string | null;
 };
 
 /** The repo/type filter vocabulary read once from the facet-bearing payload. */
-export type DeliveryFacets = { repos: string[]; types: string[] };
+type DeliveryFacets = { repos: string[]; types: string[] };
 
 /**
  * A page read with `include_facets=0` carries empty repo/type lists; the

@@ -80,13 +80,13 @@ export function derivePlanUsageView(input: {
   return { kind: "metered", planName: usage.plan.name };
 }
 
-export type CheckoutTarget = {
+type CheckoutTarget = {
   planId: string;
   planName: string;
   priceCents: number;
 };
 
-export type BillingActions = {
+type BillingActions = {
   portal: boolean;
   cancel: boolean;
   checkout: CheckoutTarget | null;
@@ -276,7 +276,7 @@ export function deriveAllowanceSummary(
   };
 }
 
-export type UsageBreakdownModel = {
+type UsageBreakdownModel = {
   showCredits: boolean;
   showTooltip: boolean;
   shared: {
