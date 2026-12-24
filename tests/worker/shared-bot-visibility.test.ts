@@ -27,6 +27,8 @@ async function world(mode: "saas" | "self-hosted" = "saas") {
     INSERT INTO workspaces (id, slug, name, created_at) VALUES ('official', 'official', 'Official', datetime('now'));
     INSERT INTO workspaces (id, slug, name, created_at) VALUES ('ws-provider', 'ws-provider', 'Provider', datetime('now'));
     DELETE FROM workspace_subscriptions WHERE workspace_id = 'default';`);
+  db.raw.run(`INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+    VALUES ('platform.free_shared_bot_allowed', '0', datetime('now'), 'fixture')`);
   const env = {
     DB: db,
     DEPLOYMENT_MODE: mode,
@@ -179,7 +181,7 @@ function botIds(db: TestD1, appId: string): string[] {
 
 describe("visible-bot list and payload", () => {
   test.each([
-    ["free", undefined, false, ["own-bot"]],
+    ["free", undefined, false, ["own-bot", "shared-bot"]],
     ["pro", "pro", true, ["own-bot", "shared-bot"]],
     ["unlimited", "unlimited", true, ["own-bot", "shared-bot"]],
   ] as const)("%s applies shared_bot_allowed to the payload and bots", async (_name, plan, allowed, ids) => {
@@ -192,10 +194,12 @@ describe("visible-bot list and payload", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       shared_bot_allowed: boolean;
-      bots: Array<{ id: string }>;
+      bots: Array<{ id: string; eligible: boolean }>;
     };
     expect(body.shared_bot_allowed).toBe(allowed);
     expect(body.bots.map((bot) => bot.id)).toEqual([...ids]);
+    expect(body.bots.find((bot) => bot.id === "own-bot")?.eligible).toBe(true);
+    expect(body.bots.find((bot) => bot.id === "shared-bot")?.eligible).toBe(allowed);
     const parsed = parseUsableBots(body);
     expect(parsed?.shared_bot_allowed).toBe(allowed);
     expect(parsed?.bots.map((bot) => bot.id)).toEqual([...ids]);
@@ -210,20 +214,21 @@ describe("visible-bot list and payload", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       shared_bot_allowed: boolean;
-      bots: Array<{ id: string }>;
+      bots: Array<{ id: string; eligible: boolean }>;
     };
     expect(body.shared_bot_allowed).toBe(true);
     expect(body.bots.map((bot) => bot.id)).toEqual(["own-bot", "shared-bot"]);
+    expect(body.bots.every((bot) => bot.eligible)).toBe(true);
   });
 });
 
 describe("installation setup bot choices", () => {
   test.each([
-    ["free", "saas", undefined, false, ["own-bot"]],
+    ["free", "saas", undefined, false, ["own-bot", "shared-bot"]],
     ["pro", "saas", "pro", true, ["own-bot", "shared-bot"]],
     ["self-hosted", "self-hosted", undefined, true, ["own-bot", "shared-bot"]],
   ] as const)(
-    "%s exposes shared_bot_allowed and filters only non-owned shared bots",
+    "%s exposes shared_bot_allowed and marks shared bot eligibility",
     async (_name, mode, plan, allowed, ids) => {
       const { db, env } = await world(mode);
       seedApp(db, OWN_APP, OWN_APP_GH, "default");
@@ -235,12 +240,12 @@ describe("installation setup bot choices", () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as {
         shared_bot_allowed: boolean;
-        bots: Array<{ id: string; owned: boolean }>;
+        bots: Array<{ id: string; owned: boolean; eligible: boolean }>;
       };
       expect(body.shared_bot_allowed).toBe(allowed);
       expect(body.bots.map((bot) => bot.id)).toEqual([...ids]);
-      expect(body.bots.find((bot) => bot.id === "own-bot")?.owned).toBe(true);
-      if (!allowed) expect(body.bots.some((bot) => !bot.owned)).toBe(false);
+      expect(body.bots.find((bot) => bot.id === "own-bot")).toMatchObject({ owned: true, eligible: true });
+      expect(body.bots.find((bot) => bot.id === "shared-bot")).toMatchObject({ owned: false, eligible: allowed });
       expect(parseAppInstallationSetup(body)?.shared_bot_allowed).toBe(allowed);
     },
   );
@@ -258,28 +263,22 @@ describe("installation setup bot choices", () => {
     const res = await get(env, setupPath(OWN_APP_GH));
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
-      bots: Array<{ id: string }>;
+      bots: Array<{ id: string; eligible: boolean }>;
       retained_bots: Array<{ id: string; owned: boolean; can_manage: boolean; readiness: { ready: boolean } }>;
       selected_bot_ids: string[];
       app: { installation: { ready_bot_count: number } };
     };
-    expect(body.bots.map((bot) => bot.id)).toEqual(["own-bot"]);
-    expect(body.retained_bots).toEqual([
-      expect.objectContaining({
-        id: "shared-bot",
-        name: "shared-bot",
-        owned: false,
-        can_manage: false,
-        readiness: { ready: true, reason: null },
-      }),
-    ]);
+    expect(body.bots.map((bot) => bot.id)).toEqual(["own-bot", "shared-bot"]);
+    expect(body.bots.find((bot) => bot.id === "own-bot")?.eligible).toBe(true);
+    expect(body.bots.find((bot) => bot.id === "shared-bot")?.eligible).toBe(false);
+    expect(body.retained_bots).toEqual([]);
     expect(body.selected_bot_ids).toEqual(["own-bot", "shared-bot"]);
     expect(body.app.installation.ready_bot_count).toBe(2);
     const parsed = parseAppInstallationSetup(body);
     expect(parsed).not.toBeNull();
     expect(parsed?.shared_bot_allowed).toBe(false);
-    expect(parsed?.bots.map((bot) => bot.id)).toEqual(["own-bot"]);
-    expect(parsed?.retained_bots.map((bot) => bot.id)).toEqual(["shared-bot"]);
+    expect(parsed?.bots.map((bot) => bot.id)).toEqual(["own-bot", "shared-bot"]);
+    expect(parsed?.retained_bots).toEqual([]);
 
     const kept = await patchChain(env, OWN_APP_GH, {
       botIds: ["own-bot", "shared-bot"],
@@ -463,10 +462,13 @@ describe("chain write entitlement", () => {
     expect(setupRes.status).toBe(200);
     const setup = (await setupRes.json()) as {
       app: { id: string; is_platform: boolean };
-      bots: Array<{ id: string }>;
+      shared_bot_allowed: boolean;
+      bots: Array<{ id: string; eligible: boolean }>;
     };
     expect(setup.app).toMatchObject({ id: PLATFORM_APP, is_platform: true });
-    expect(setup.bots.map((bot) => bot.id)).toEqual(["own-bot"]);
+    expect(setup.shared_bot_allowed).toBe(false);
+    expect(setup.bots.map((bot) => bot.id)).toEqual(["own-bot", "shared-bot"]);
+    expect(setup.bots.find((bot) => bot.id === "shared-bot")?.eligible).toBe(false);
 
     const installed = await patchChain(env, PLATFORM_APP_GH, { botIds: ["own-bot"] });
     expect(installed.status).toBe(200);

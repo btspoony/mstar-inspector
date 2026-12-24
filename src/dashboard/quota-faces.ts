@@ -82,7 +82,8 @@ export type ReviewEstimateBasis = {
  * level weights, the covering catalog snapshot's conversion/BYOK terms, the
  * designated shared bot's multiplier, and the zero-write spendable Credit
  * position. Unlimited and self-hosted have no estimate; a SaaS plan with no
- * covering snapshot uses its read-only planned version.
+ * covering snapshot uses its read-only planned version. The read is fail-soft:
+ * when quota/catalog derivation cannot price the plan, the projection is omitted.
  */
 export async function readReviewEstimateBasis(
   db: DashboardD1,
@@ -92,23 +93,27 @@ export async function readReviewEstimateBasis(
   now: Date,
 ): Promise<ReviewEstimateBasis | null> {
   if (mode !== "saas" || planId === UNLIMITED_PLAN_ID) return null;
-  const at = now.toISOString();
-  const covering =
-    (await listCoveringCatalogVersions(db, at)).find((version) => version.planId === planId) ??
-    (await planBillingCatalogSnapshot(db, planId, at, now)).version;
-  const [quota, position, multiplier] = await Promise.all([
-    resolveWorkspaceMonthlyQuota(db, workspaceId, planId, now),
-    resolveEffectiveCreditPosition(db, workspaceId, planId, now),
-    readSharedBotMultiplier(db, workspaceId),
-  ]);
-  return {
-    planId,
-    profile: quota.profile,
-    terms: { rpPerCredit: covering.rpPerCredit, byokRateBps: covering.byokRateBps },
-    multiplier,
-    spendableMicros: position.balanceMicros - position.reservedMicros,
-    includedCreditMicros: covering.includedCreditMicros,
-  };
+  try {
+    const at = now.toISOString();
+    const covering =
+      (await listCoveringCatalogVersions(db, at)).find((version) => version.planId === planId) ??
+      (await planBillingCatalogSnapshot(db, planId, at, now)).version;
+    const [quota, position, multiplier] = await Promise.all([
+      resolveWorkspaceMonthlyQuota(db, workspaceId, planId, now),
+      resolveEffectiveCreditPosition(db, workspaceId, planId, now),
+      readSharedBotMultiplier(db, workspaceId),
+    ]);
+    return {
+      planId,
+      profile: quota.profile,
+      terms: { rpPerCredit: covering.rpPerCredit, byokRateBps: covering.byokRateBps },
+      multiplier,
+      spendableMicros: position.balanceMicros - position.reservedMicros,
+      includedCreditMicros: covering.includedCreditMicros,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** The tenant-facing projection for a basis; null when the plan has none. */
