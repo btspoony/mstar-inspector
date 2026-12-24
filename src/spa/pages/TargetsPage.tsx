@@ -393,7 +393,11 @@ export function TargetsView({
                 <div className="flex flex-wrap items-center gap-3">
                   {isSelfHosted && onboardingCanManage ? (
                     <Button asChild>
-                      <a data-slot="repos-onboarding-primary" href={appsHref}>
+                      <a
+                        data-slot="repos-onboarding-primary"
+                        href={appsHref}
+                        onClick={(event) => spaClick(appsHref, event)}
+                      >
                         {t(locale, "targets.emptyOnboarding.selfHostedPrimary")}
                       </a>
                     </Button>

@@ -615,6 +615,34 @@ describe("OnboardingPage scenarios", () => {
     expect(submitButton(m.container).disabled).toBe(true);
   });
 
+  test("botReady with zero selected repos shows the p1 repository hint in en and zh_CN until a repo is checked", async () => {
+    for (const [locale, expected] of [
+      ["en", "Select at least 1 repository"],
+      ["zh_CN", "请至少勾选 1 个仓库"],
+    ] as const) {
+      defaultFetch({
+        setup: { eligibility: ELIGIBLE },
+        admit: makeAdmitBody(fourteenRepos(), { precheckDefault: false }),
+      });
+      const m = await mount(
+        makeBoot({
+          locale,
+          memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }],
+        }),
+      );
+      expect(checkedIds(m.container)).toEqual([]);
+      expect(submitButton(m.container).disabled).toBe(true);
+      const hint = m.container.querySelector('[data-slot="onboarding-submit-hint"]');
+      expect(hint?.textContent).toBe(expected);
+      expect(hint?.textContent).toBe(t(locale, "onboarding.page.submitHintNoRepo"));
+
+      await click(m.container.querySelector('[data-slot="onboarding-select-filtered"]'));
+      expect(checkedIds(m.container).length).toBeGreaterThan(0);
+      expect(submitButton(m.container).disabled).toBe(false);
+      expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+    }
+  });
+
   test("pro-topup-240: renders live estimates from fixture and zero billing reads", async () => {
     const calls = defaultFetch({ setup: { estimates: makeEstimates(240, 3000) } });
     const m = await mount(
@@ -1354,5 +1382,21 @@ describe("onboarding-visual harness fixtures", () => {
       expect(win.__onboardingVisual.billingRequests).toBe(0);
       expect(win.__ONBOARDING_HARNESS__.measure().billingRequests).toBe(0);
     }, "/dashboard/ws_synth_visual/bots");
+  });
+
+  test("member-readonly sharedChoice eligible follows plan eligibility, not viewer role", async () => {
+    await withVisualHarness("view=complete-setup&scenario=member-readonly", async (win) => {
+      const setup = (await (
+        await win.fetch(`/dashboard/ws_synth_visual/api/apps/${APP_ID}/installation-setup`)
+      ).json()) as {
+        can_manage: boolean;
+        shared_bot_eligibility?: { allowed: boolean };
+        bots: InstallationBotChoice[];
+      };
+      const shared = setup.bots.find((b) => !b.owned);
+      expect(setup.can_manage).toBe(false);
+      expect(setup.shared_bot_eligibility?.allowed).toBe(true);
+      expect(shared?.eligible).toBe(true);
+    });
   });
 });

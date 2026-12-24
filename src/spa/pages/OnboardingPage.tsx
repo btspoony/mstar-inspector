@@ -633,14 +633,16 @@ function OnboardingView({
       </section>
 
       <div className="flex flex-wrap items-center justify-end gap-3 border-t border-(--border-subtle) pt-4">
-        {canManage && !botReady ? (
+        {canManage && (!botReady || (admit?.status === "ready" && repoIds.length === 0)) ? (
           <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
-            {t(
-              locale,
-              choice === "byok"
-                ? "onboarding.page.submitHintByokNotReady"
-                : "onboarding.page.submitHintSharedUnavailable",
-            )}
+            {botReady
+              ? t(locale, "onboarding.page.submitHintNoRepo")
+              : t(
+                  locale,
+                  choice === "byok"
+                    ? "onboarding.page.submitHintByokNotReady"
+                    : "onboarding.page.submitHintSharedUnavailable",
+                )}
           </p>
         ) : null}
         <Button

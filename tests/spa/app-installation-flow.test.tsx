@@ -3243,6 +3243,102 @@ describe("CP2 memo-002 installation flow parity", () => {
     }
   });
 
+  test("self-hosted applyReadiness joins only newly-ready owned ids into the draft and Confirm", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedFields = { owned: false, can_manage: false, eligible: true };
+    const before = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: [],
+      bots: [
+        unreadyChoice("own-new", "provider_configuration_missing"),
+        { ...unreadyChoice("shared-new", "unavailable"), ...sharedFields },
+      ],
+    };
+    const after = {
+      ...before,
+      bots: [readyChoice("own-new"), readyChoice("shared-new", sharedFields)],
+    };
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", memberships: [] };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: boot });
+    let setupReads = 0;
+    let patchBody: unknown = null;
+    const stub = stubFetch({
+      setup: () => json(setupReads++ === 0 ? before : after),
+      patch: (_url, body) => {
+        patchBody = body;
+        return json(chainAnswer(["own-new"]));
+      },
+    });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const draftIds = () =>
+      [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) =>
+        row.getAttribute("data-bot-id"),
+      );
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      await settle();
+      expect(draftIds()).toEqual([]);
+
+      const refresh = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === t("en", "apps.installFlow.refreshRead"),
+      );
+      expect(refresh).toBeDefined();
+      await clickNode(refresh);
+      expect(setupReads).toBe(2);
+      // The shared Bot that became ready stays out; the owned ready Bot joins.
+      expect(draftIds()).toEqual(["own-new"]);
+      const confirm = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      );
+      expect((confirm as HTMLButtonElement | undefined)?.disabled).toBe(false);
+
+      await clickNode(confirm);
+      expect(patchBody).toEqual({ botIds: ["own-new"], confirmInstallation: true });
+      expect(stub.sent.every((req) => !req.url.includes("/api/billing"))).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
   test("InstalledChainSection self-hosted hides shared rows and the Credits column", () => {
     const chain = [
       {

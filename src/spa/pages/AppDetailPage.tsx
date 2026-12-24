@@ -305,6 +305,7 @@ function useChainOrderEditor(
   locale: SpaBoot["locale"],
   appId: string,
   chain: readonly AppChainEntry[],
+  visibleChain: readonly AppChainEntry[],
   onReordered: () => Promise<unknown>,
 ) {
   const [busy, setBusy] = useState(false);
@@ -328,11 +329,15 @@ function useChainOrderEditor(
     }
   }
   function move(from: number, to: number): void {
-    if (to < 0 || to >= chain.length) return;
-    const order = chain.map((row) => row.bot_id);
-    const [moved] = order.splice(from, 1);
+    if (to < 0 || to >= visibleChain.length) return;
+    const visibleOrder = visibleChain.map((row) => row.bot_id);
+    const [moved] = visibleOrder.splice(from, 1);
     if (moved === undefined) return;
-    order.splice(to, 0, moved);
+    visibleOrder.splice(to, 0, moved);
+    // Refill only the visible slots so hidden rows keep their full-chain positions.
+    const visibleIds = new Set(visibleChain.map((row) => row.bot_id));
+    let next = 0;
+    const order = chain.map((row) => (visibleIds.has(row.bot_id) ? visibleOrder[next++]! : row.bot_id));
     void save(order);
   }
   function remove(botId: string): void {
@@ -379,7 +384,7 @@ export function InstalledChainSection({
 }) {
   const isSelfHosted = deploymentMode === "self-hosted";
   const visibleChain = isSelfHosted ? chain.filter((row) => row.owned) : chain;
-  const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, visibleChain, onReordered);
+  const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, chain, visibleChain, onReordered);
   const [addOpen, setAddOpen] = useState(false);
   const [removalId, setRemovalId] = useState<string | null>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
@@ -1043,18 +1048,24 @@ export function InstalledAppFace({
 }) {
   const pill = appStatusPill(locale, payload.app);
   const chain = payload.chain ?? [];
+  const isSelfHosted = deploymentMode === "self-hosted";
+  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned) : chain;
   const installations = payload.installations ?? [];
-  const monthSpendRp = chain.reduce((sum, row) => sum + row.month_used_rp, 0);
+  const monthSpendRp = visibleChain.reduce((sum, row) => sum + row.month_used_rp, 0);
   const monthValue =
-    chain.length === 0
+    visibleChain.length === 0
       ? t(locale, "bots.monthNone")
       : formatCredits(monthSpendRp, payload.rp_per_credit);
   const metrics: Metric[] = [
-    { key: t(locale, "appDetail.installed.metricMounted"), value: chain.length },
-    {
-      key: t(locale, "appDetail.installed.metricSpend"),
-      value: monthValue,
-    },
+    { key: t(locale, "appDetail.installed.metricMounted"), value: visibleChain.length },
+    ...(isSelfHosted
+      ? []
+      : [
+          {
+            key: t(locale, "appDetail.installed.metricSpend"),
+            value: monthValue,
+          },
+        ]),
   ];
   return (
     <div className="flex flex-col gap-6">

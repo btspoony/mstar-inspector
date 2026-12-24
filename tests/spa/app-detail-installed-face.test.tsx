@@ -12,7 +12,7 @@ import {
   type SettingsPayload,
   type SettingsReadOnlyPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailPage, AppDetailView, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
+import { AppDetailPage, AppDetailView, InstalledAppFace, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
 import { AppInstallationsSection } from "../../src/spa/pages/SettingsPage";
 import { apiBase } from "../../src/spa/workspace-base";
 import { installDom, withMarkup } from "./dom";
@@ -775,6 +775,7 @@ describe("the installed chain's write path", () => {
     sharedBotAllowed?: boolean;
     canManage?: boolean;
     locale?: "en" | "zh_CN";
+    deploymentMode?: "self-hosted" | "saas";
     onRetryUsableBots?: () => void;
     pendingPatches?: boolean;
   }) {
@@ -813,6 +814,7 @@ describe("the installed chain's write path", () => {
           usableBots: input.usableBots ?? [],
           usableBotsStatus: input.usableBotsStatus ?? "ok",
           onRetryUsableBots: input.onRetryUsableBots,
+          deploymentMode: input.deploymentMode,
           onReordered: async () => {
             reloads += 1;
           },
@@ -1268,6 +1270,110 @@ describe("the installed chain's write path", () => {
     // The FIRST bot: an empty list becomes one id.
     expect(surface.sent.find((request) => request.method === "PATCH")?.body).toEqual({ botIds: ["bot-c"] });
     await surface.close();
+  });
+
+  test("self-hosted move/remove/add keep hidden shared rows in full-chain PATCH botIds", async () => {
+    const shChain: AppChainEntry[] = [
+      chainRow({ position: 1, bot_id: "bot-own-a", name: "Own Alpha", owned: true }),
+      chainRow({ position: 2, bot_id: "bot-shared", name: "Shared Hidden", owned: false }),
+      chainRow({ position: 3, bot_id: "bot-own-b", name: "Own Beta", owned: true }),
+    ];
+    const surface = await mountEditor({
+      canEditChain: true,
+      chain: shChain,
+      deploymentMode: "self-hosted",
+      usableBots: [{ id: "bot-c", name: "Gamma", provider: "Acme" }],
+    });
+    try {
+      expect(surface.text()).toContain("Own Alpha");
+      expect(surface.text()).toContain("Own Beta");
+      expect(surface.text()).not.toContain("Shared Hidden");
+      expect(surface.labelled(t("en", "apps.chain.removeBot", { bot: "Shared Hidden" }))).toHaveLength(0);
+
+      await surface.click(surface.labelled(t("en", "apps.chain.moveUp", { bot: "Own Beta" }))[0]!);
+      await surface.click(surface.labelled(t("en", "apps.chain.removeBot", { bot: "Own Alpha" }))[0]!);
+      await surface.click(surface.buttonByText(t("en", "appDetail.installed.removeConfirm")));
+      await surface.openAdd();
+      await surface.click(surface.option("bot-c"));
+      await surface.click(surface.buttonByText(t("en", "appDetail.installed.confirmAdd")));
+
+      const patches = surface.sent.filter((request) => request.method === "PATCH");
+      expect(patches.map((request) => request.body)).toEqual([
+        { botIds: ["bot-own-b", "bot-shared", "bot-own-a"] },
+        { botIds: ["bot-shared", "bot-own-b"] },
+        { botIds: ["bot-own-a", "bot-shared", "bot-own-b", "bot-c"] },
+      ]);
+    } finally {
+      await surface.close();
+    }
+  });
+
+  test("InstalledAppFace self-hosted header counts owned rows and hides Credits spend; SaaS unchanged", async () => {
+    const base = managerPayload();
+    const payload: SettingsManagePayload = {
+      ...base,
+      chain: [
+        chainRow({ position: 1, bot_id: "bot-own-1", name: "Own One", owned: true, month_used_rp: 1000 }),
+        chainRow({ position: 2, bot_id: "bot-sh-1", name: "Shared One", owned: false, month_used_rp: 500 }),
+      ],
+    };
+    const mountFace = async (deploymentMode: "self-hosted" | "saas") => {
+      const { win, cleanup } = installDom("http://localhost/dashboard/ws/apps/app-demo");
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ chain: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as unknown as typeof fetch;
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          createElement(InstalledAppFace, {
+            locale: "en",
+            appId: "app-demo",
+            payload,
+            notice: null,
+            deploymentMode,
+            onReload: async () => true,
+          }),
+        );
+      });
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      return {
+        container,
+        async close() {
+          await act(async () => root.unmount());
+          globalThis.fetch = realFetch;
+          cleanup();
+        },
+      };
+    };
+
+    const sh = await mountFace("self-hosted");
+    try {
+      const metrics = sh.container.querySelectorAll('[data-slot="metric"]');
+      expect(metrics).toHaveLength(1);
+      expect(sh.container.querySelector('[data-slot="metric-value"]')?.textContent).toBe("1");
+      expect(sh.container.querySelector('[data-slot="metric-band"]')?.textContent).not.toContain(
+        t("en", "appDetail.installed.metricSpend"),
+      );
+      expect(sh.container.textContent).not.toContain("Credits");
+      // Hidden shared row is still absent from the chain section below.
+      expect(sh.container.querySelector('[data-slot="installed-chain"]')?.textContent).not.toContain("Shared One");
+    } finally {
+      await sh.close();
+    }
+
+    const saas = await mountFace("saas");
+    try {
+      const metrics = saas.container.querySelectorAll('[data-slot="metric"]');
+      expect(metrics).toHaveLength(2);
+      expect(saas.container.querySelectorAll('[data-slot="metric-value"]')[0]?.textContent).toBe("2");
+      expect(saas.container.querySelector('[data-slot="metric-band"]')?.textContent).toContain("3.00 Credits");
+    } finally {
+      await saas.close();
+    }
   });
 
   test("a refused reorder says so and re-reads nothing", async () => {

@@ -287,7 +287,8 @@ function sharedChoice(): InstallationBotChoice {
     owned: false,
     can_manage: false,
     readiness: { ready: true, reason: null },
-    eligible: !isMember && eligibility.allowed,
+    // B1 listUsableBots: eligible = owned || eligibility.allowed, independent of viewer role.
+    eligible: eligibility.allowed,
   };
 }
 

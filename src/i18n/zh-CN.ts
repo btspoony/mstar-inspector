@@ -338,6 +338,7 @@ export const zhCN: WorkspaceDictionary = {
       submitting: "正在启用审查…",
       submitHintByokNotReady: "请先验证 API Key 或选用已就绪的 BYOK Bot",
       submitHintSharedUnavailable: "官方共享 Bot 当前不可用，请切换自有 Bot",
+      submitHintNoRepo: "请至少勾选 1 个仓库",
       sharedNotInPlan: "当前套餐不含官方共享 Bot，已切换为自有 Bot（BYOK）。请验证 Key 或选用已就绪的 Bot。",
       errorRepoNotAdmitted: "所选仓库已不在当前工作区可接入列表中。您的选择已保留，请调整后重试。",
       errorInvalidSelection: "Bot 或仓库选择未被接受，请检查选择后重试。",

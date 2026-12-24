@@ -375,6 +375,7 @@ export const en = {
       submitting: "Enabling reviews…",
       submitHintByokNotReady: "Verify an API Key or select an existing ready BYOK Bot first",
       submitHintSharedUnavailable: "Shared Bot is unavailable — choose your own Bot",
+      submitHintNoRepo: "Select at least 1 repository",
       sharedNotInPlan:
         "The official shared Bot is not included in your plan. Switched to BYOK — verify a key or choose an existing ready Bot.",
       errorRepoNotAdmitted:

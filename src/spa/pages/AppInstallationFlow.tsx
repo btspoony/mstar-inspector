@@ -1028,9 +1028,16 @@ export function AppInstallationFlow({
    */
   const applyReadiness = useCallback((payload: AppInstallationSetupPayload): void => {
     const ready = readyIdsOf(payload);
+    const selfHosted = readBoot().deploymentMode === "self-hosted";
+    const ownedIds = selfHosted
+      ? new Set([...payload.bots, ...payload.retained_bots].filter((bot) => bot.owned).map((bot) => bot.id))
+      : null;
     // Only what BECAME ready joins the draft: an id the server already offered
     // and the reader left out is the reader's decision, not a new arrival.
-    const arrived = ready.filter((id) => !servedReady.current.has(id));
+    // Self-hosted admits owned ids only, matching initialInstallationDraft.
+    const arrived = ready.filter(
+      (id) => !servedReady.current.has(id) && (ownedIds === null || ownedIds.has(id)),
+    );
     servedReady.current = new Set(ready);
     setRead({ kind: "ok", payload });
     setDraft((current) => [...current, ...arrived.filter((id) => !current.includes(id))]);

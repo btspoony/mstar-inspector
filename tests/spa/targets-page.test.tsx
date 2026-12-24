@@ -681,6 +681,30 @@ describe("the zero-target onboarding card (Task 3)", () => {
     }
   });
 
+  test("self-hosted primary CTA link navigates in the same tab to /apps via spaClick", async () => {
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted" };
+    const view = await mountTargets(createElement(TargetsPage, { boot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) return appsWirePayload([availableCard()], null);
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+    scope.PopStateEvent = (view.win as unknown as Record<string, unknown>).PopStateEvent ?? view.win.Event;
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const primary = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+      expect(primary?.tagName).toBe("A");
+      expect(primary?.getAttribute("href")).toBe("/dashboard/acme/apps");
+      await view.click(primary as unknown as DomElement | undefined);
+      expect(view.win.location.pathname).toBe("/dashboard/acme/apps");
+    } finally {
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+      await view.unmount();
+    }
+  });
+
   test("self-hosted TargetsPage member gets the disabled self-hosted CTA with note and no link", async () => {
     const memberBoot: SpaBoot = {
       ...BOOT,
