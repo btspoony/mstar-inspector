@@ -278,6 +278,8 @@ import {
   modelIdsForProtocol,
   verifyFetch,
   verifyProviderKey,
+  verifyQuickSetupProviderKey,
+  type QuickSetupVerifyTarget,
   type VerifyFailureReason,
 } from "./provider-verify";
 import { endpointHost, probeProviderUsage, usageProbeHosts } from "./provider-usage";
@@ -4827,6 +4829,365 @@ const appProviderModelsPreviewRoute = async (c: DashboardContext): Promise<Respo
   }
 };
 
+/** The two custom protocols Quick Setup accepts for a fresh declaration. */
+const QUICK_SETUP_CUSTOM_APIS: readonly CustomProviderApi[] = ["openai-completions", "anthropic-messages"];
+
+type QuickSetupCustomInput = { api?: string; baseUrl?: string };
+
+type QuickSetupGate =
+  | { ok: true; target: QuickSetupVerifyTarget; apiKey: string }
+  | { ok: false; response: Response };
+
+async function readQuickSetupBody(c: DashboardContext): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = (await c.req.json()) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseQuickSetupCustom(
+  c: DashboardContext,
+  raw: unknown,
+): { ok: true; value: QuickSetupCustomInput } | { ok: false; response: Response } {
+  if (raw === undefined || raw === null) return { ok: true, value: {} };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.customProviderDeclRejected) };
+  }
+  const record = raw as Record<string, unknown>;
+  const read = (field: "api" | "baseUrl"): string | undefined | null => {
+    const value = record[field];
+    if (value === undefined || value === null) return undefined;
+    return typeof value === "string" ? value.trim() : null;
+  };
+  const api = read("api");
+  const baseUrl = read("baseUrl");
+  if (api === null || baseUrl === null) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.customProviderDeclRejected) };
+  }
+  return { ok: true, value: { ...(api === undefined ? {} : { api }), ...(baseUrl === undefined ? {} : { baseUrl }) } };
+}
+
+/**
+ * The one materializable-provider gate both Quick Setup routes share:
+ * builtin `opencode`; a non-catalogOnly catalog template (with its own
+ * protocol/base URL/models, overridable through `custom`); or a custom
+ * declaration using one of the two supported protocols and a valid HTTPS
+ * base URL. Explicit catalogOnly rows stay refused with a keyed 400.
+ */
+function quickSetupGate(c: DashboardContext, body: Record<string, unknown>): QuickSetupGate {
+  const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
+  if (providerId === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerRequired) };
+  }
+  const custom = parseQuickSetupCustom(c, body.custom);
+  if (!custom.ok) return custom;
+  const { api: customApi, baseUrl: customBaseUrl } = custom.value;
+  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  if (apiKey === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiKeyRequired) };
+  }
+  if (apiKey.length > MAX_PROVIDER_KEY_LENGTH) {
+    return {
+      ok: false,
+      response: keyed400(c, SETTINGS_400_KEYS.apiKeyTooLong, {
+        count: apiKey.length,
+        limit: MAX_PROVIDER_KEY_LENGTH,
+      }),
+    };
+  }
+  if (isCommandConfigKey(apiKey)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiKeyCommandPrefix) };
+  }
+  if (PROVIDER_IDS.includes(providerId)) {
+    return { ok: true, target: { kind: "builtin", providerId }, apiKey };
+  }
+  const template = PROVIDER_META[providerId];
+  if (template !== undefined && template.tier === "template") {
+    if (template.catalogOnly === true) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.templateApiUnsupported, {
+          api: String(template.api ?? ""),
+        }),
+      };
+    }
+    if (PROVIDER_IDS.includes(providerId)) {
+      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.templateIdBuiltin, { template: providerId }) };
+    }
+    const protocolOptions =
+      template.protocols ??
+      [{ api: template.api, baseUrl: template.baseUrl, models: template.models }];
+    const protocol =
+      customApi === undefined || customApi === ""
+        ? protocolOptions[0]
+        : protocolOptions.find((option) => option.api === customApi);
+    if (protocol === undefined) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.templateApiUnsupported, { api: customApi ?? "" }),
+      };
+    }
+    if (protocol.api === null || !CUSTOM_PROVIDER_API_IDS.includes(protocol.api as CustomProviderApi)) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.templateApiUnsupported, {
+          api: String(protocol.api ?? ""),
+        }),
+      };
+    }
+    const baseUrlTemplate =
+      customBaseUrl !== undefined && customBaseUrl !== "" ? customBaseUrl : protocol.baseUrl;
+    if (
+      baseUrlTemplate === null ||
+      baseUrlTemplate === undefined ||
+      baseUrlTemplate === "" ||
+      baseUrlTemplate.includes("{") ||
+      baseUrlTemplate.includes("<")
+    ) {
+      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.templateIncomplete) };
+    }
+    if (!isValidCustomProviderBaseUrl(baseUrlTemplate)) {
+      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.materializedBaseUrlInvalid) };
+    }
+    if (baseUrlTemplate.length > MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.baseUrlTooLong, {
+          count: baseUrlTemplate.length,
+          limit: MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+        }),
+      };
+    }
+    const modelIds = [...protocol.models].slice(0, MAX_CUSTOM_PROVIDER_MODEL_IDS);
+    if (modelIds.length === 0) {
+      return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.templateNoModels) };
+    }
+    if (modelIds.some((id) => id.length > MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH)) {
+      return {
+        ok: false,
+        response: keyed400(c, SETTINGS_400_KEYS.modelIdTooLong, {
+          limit: MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+        }),
+      };
+    }
+    return {
+      ok: true,
+      target: {
+        kind: "template",
+        providerId,
+        baseUrl: baseUrlTemplate,
+        api: protocol.api as CustomProviderApi,
+        modelIds,
+      },
+      apiKey,
+    };
+  }
+  if (customApi === undefined && customBaseUrl === undefined) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerUnknown, { provider: providerId }) };
+  }
+  if (!CUSTOM_PROVIDER_ID_PATTERN.test(providerId)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerIdInvalid) };
+  }
+  if (Object.values(PROVIDER_RUNTIME_IDS).includes(providerId)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.providerIdBuiltin, { provider: providerId }) };
+  }
+  const api = customApi ?? "";
+  if (api === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiProtocolRequired) };
+  }
+  if (!QUICK_SETUP_CUSTOM_APIS.includes(api as CustomProviderApi)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.apiProtocolUnknown, { api }) };
+  }
+  const baseUrl = customBaseUrl ?? "";
+  if (baseUrl === "") {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.baseUrlRequired) };
+  }
+  if (!isValidCustomProviderBaseUrl(baseUrl)) {
+    return { ok: false, response: keyed400(c, SETTINGS_400_KEYS.baseUrlInvalid) };
+  }
+  if (baseUrl.length > MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH) {
+    return {
+      ok: false,
+      response: keyed400(c, SETTINGS_400_KEYS.baseUrlTooLong, {
+        count: baseUrl.length,
+        limit: MAX_CUSTOM_PROVIDER_BASE_URL_LENGTH,
+      }),
+    };
+  }
+  return {
+    ok: true,
+    target: { kind: "custom", providerId, baseUrl, api: api as CustomProviderApi },
+    apiKey,
+  };
+}
+
+const QUICK_SETUP_BOT_TABLES = [
+  "bot_provider_models",
+  "bot_provider_keys",
+  "bot_custom_provider_keys",
+  "bot_custom_providers",
+  "bot_model_chains",
+  "bot_model_chain_seats",
+] as const;
+
+/** Remove every row a failed Quick Setup write could have left behind. */
+async function discardQuickSetupBot(db: DashboardDb, botId: string): Promise<void> {
+  await db.batch([
+    ...QUICK_SETUP_BOT_TABLES.map((table) => db.prepare(`DELETE FROM ${table} WHERE bot_id = ?`).bind(botId)),
+    db.prepare("DELETE FROM review_bots WHERE id = ?").bind(botId),
+  ]);
+}
+
+function quickSetupLog(stage: string, botId: string, err: unknown): void {
+  console.warn(
+    JSON.stringify({
+      event: "dashboard_quick_setup",
+      stage,
+      bot_id: botId,
+      error_type: errorTypeName(err),
+    }),
+  );
+}
+
+const quickSetupVerifyRoute = async (c: DashboardContext): Promise<Response> => {
+  const gate = await requireMember(c);
+  if (!gate.ok) return gate.response;
+  if (!canManageRole(gate.scope.role)) return c.json({ error: "forbidden" }, 403);
+  const body = await readQuickSetupBody(c);
+  if (body === null) return c.json({ error: "body must be a JSON object" }, 400);
+  const resolved = quickSetupGate(c, body);
+  if (!resolved.ok) return resolved.response;
+  const verified = await verifyQuickSetupProviderKey({ fetch: verifyFetch }, resolved.target, resolved.apiKey);
+  c.header("Cache-Control", "private, no-store");
+  if (!verified.ok) return c.json({ ok: false, reason: verified.reason });
+  if (verified.models.length === 0) {
+    return c.json({ ok: false, reason: "unexpected_response" as const });
+  }
+  return c.json({ ok: true, models: verified.models, defaultModel: verified.models[0] });
+};
+
+const quickSetupCreateRoute = async (c: DashboardContext): Promise<Response> => {
+  const gate = await requireMember(c);
+  if (!gate.ok) return gate.response;
+  if (!canManageRole(gate.scope.role)) return c.json({ error: "forbidden" }, 403);
+  if (!c.env.DASHBOARD_ENCRYPTION_KEY) {
+    return c.text("quick setup needs a configured DASHBOARD_ENCRYPTION_KEY", 500);
+  }
+  const body = await readQuickSetupBody(c);
+  if (body === null) return c.json({ error: "body must be a JSON object" }, 400);
+  const resolved = quickSetupGate(c, body);
+  if (!resolved.ok) return resolved.response;
+  const { target, apiKey } = resolved;
+  if (body.name !== undefined && body.name !== null && typeof body.name !== "string") {
+    return c.json({ error: "name must be a string" }, 400);
+  }
+  if (body.modelId !== undefined && body.modelId !== null && typeof body.modelId !== "string") {
+    return c.json({ error: "modelId must be a string" }, 400);
+  }
+  const requestedName = typeof body.name === "string" ? body.name.trim() : "";
+  const name =
+    requestedName !== "" ? requestedName : (PROVIDER_META[target.providerId]?.label ?? target.providerId);
+  const requestedModelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
+  const verified = await verifyQuickSetupProviderKey({ fetch: verifyFetch }, target, apiKey);
+  if (!verified.ok) return c.json({ ok: false, reason: verified.reason }, 400);
+  if (verified.models.length === 0) {
+    return c.json({ ok: false, reason: "unexpected_response" as const }, 400);
+  }
+  if (target.kind === "custom") {
+    if (verified.models.length > MAX_CUSTOM_PROVIDER_MODEL_IDS) {
+      return keyed400(c, SETTINGS_400_KEYS.modelIdsTooMany, {
+        count: verified.models.length,
+        limit: MAX_CUSTOM_PROVIDER_MODEL_IDS,
+      });
+    }
+    if (verified.models.some((id) => id.length > MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH)) {
+      return keyed400(c, SETTINGS_400_KEYS.modelIdTooLong, {
+        limit: MAX_CUSTOM_PROVIDER_MODEL_ID_LENGTH,
+      });
+    }
+  }
+  const modelId = requestedModelId === "" ? verified.models[0]! : requestedModelId;
+  const defaultChain = `${target.providerId}/${modelId}`;
+  if (!verified.models.includes(modelId)) {
+    return keyed400(c, "settings.membership.not_in_verified_models", { selector: defaultChain });
+  }
+  const id = crypto.randomUUID();
+  if (
+    !(await createReviewBotsStore(gate.db).createBot({
+      id,
+      workspaceId: gate.scope.workspaceId,
+      name,
+      description: null,
+    }))
+  ) {
+    return c.json({ error: "the workspace is no longer live" }, 409);
+  }
+  try {
+    const store = createAppConfigStore(gate.db, c.env.DASHBOARD_ENCRYPTION_KEY);
+    const authority: BotWriteAuthority = {
+      botId: id,
+      workspaceId: gate.scope.workspaceId,
+      role: gate.scope.role,
+    };
+    if (target.kind === "builtin") {
+      await store.saveVerifiedKey(authority, id, target.providerId, apiKey, verified.models);
+    } else {
+      await store.upsertCustomProvider(
+        authority,
+        id,
+        {
+          provider_id: target.providerId,
+          base_url: target.baseUrl,
+          api: target.api,
+          model_ids: verified.models,
+        },
+        apiKey,
+      );
+    }
+    await store.setModelChain(authority, id, defaultChain);
+    const readiness = (await readBotSetupReadiness(gate.db, gate.scope.workspaceId, [id])).get(id) ?? {
+      ready: false,
+      reason: "unavailable" as const,
+    };
+    if (!readiness.ready) {
+      await discardQuickSetupBot(gate.db, id);
+      return c.json({ error: "the quick-setup Bot did not become ready", readiness }, 500);
+    }
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ id, name, readiness, defaultChain }, 201);
+  } catch (err) {
+    try {
+      await discardQuickSetupBot(gate.db, id);
+    } catch (cleanupErr) {
+      quickSetupLog("cleanup", id, cleanupErr);
+    }
+    if (err instanceof InvalidCustomProviderError) {
+      return keyed400(c, SETTINGS_400_KEYS.customProviderDeclRejected);
+    }
+    if (err instanceof LegacyProviderIdInUseError) {
+      return keyed400(c, SETTINGS_400_KEYS.providerIdLegacyInUse, {
+        provider: target.providerId,
+        legacy: err.legacyProviderId,
+      });
+    }
+    if (err instanceof ProviderEndpointLockedError) {
+      return keyed400(c, SETTINGS_400_KEYS.providerEndpointLocked, { provider: target.providerId });
+    }
+    if (err instanceof ProviderKeyLimitError) {
+      return keyed400(c, SETTINGS_400_KEYS.providerKeyLimit, {
+        provider: target.providerId,
+        limit: MAX_KEYS_PER_PROVIDER,
+      });
+    }
+    quickSetupLog("create", id, err);
+    return c.json({ error: "quick setup failed — nothing was stored" }, 500);
+  }
+};
+
 const providerCatalogRoute = async (c: DashboardContext) => {
   if (c.get("tenant")?.principal !== "operator-granted") {
     const member = await requireMember(c);
@@ -9128,6 +9489,13 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   },
   { method: "get", path: "/api/review-bots", handler: usableBotsRoute, access: "write" },
   { method: "post", path: "/api/review-bots", handler: botCreateRoute, access: "write" },
+  {
+    method: "post",
+    path: "/api/review-bots/quick-setup/verify",
+    handler: quickSetupVerifyRoute,
+    access: "write",
+  },
+  { method: "post", path: "/api/review-bots/quick-setup", handler: quickSetupCreateRoute, access: "write" },
   { method: "get", path: "/api/apps/:appId", handler: appDetailSettingsRoute, access: "write" },
   { method: "get", path: "/api/review-bots/:botId/settings", handler: appSettingsRoute, access: "write" },
   { method: "get", path: "/api/review-bots/:botId/bot", handler: appBotRoute, access: "write" },
