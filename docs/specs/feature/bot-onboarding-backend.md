@@ -139,7 +139,7 @@ keep shared rows visible and mark each row's `eligible` (`true` for own bots,
 | `GET /api/apps/:appId/installation-setup` (`appInstallationSetupRoute`) | Keeps shared Bot rows with per-row `eligible: false` for a gated Free owner (own bots `eligible: true`); `retained_bots` is a legacy always-empty compatibility field. Returns `shared_bot_allowed`, `shared_bot_eligibility` and `review_estimates`. |
 | `GET /api/review-bots/:botId/bot` (`appBotRoute`) | Evaluates the same verdict from the batched plan, min-age and owner reads. A non-owned shared bot when ineligible answers `404 { error: "unknown app" }`; an owned bot is always readable. |
 | `PATCH /api/apps/:appId/chain` (`appChainRoute`) and `replaceInstallChain` | Passes `sharedBotEligibility` to the store; `ReplaceInstallChainInput.sharedBotEligibility` is required (no fail-open default). `replaceInstallChain` uses its `allowed` as `sharedBotAllowed`; a new non-owned shared bot mount is refused with `shared_bot_not_in_plan` both before the batch and inside the in-batch `unadmitted` predicate, while an already-mounted shared bot stays admitted. An ineligible request answers `400 { error: "shared_bot_not_in_plan", key: "apps.installation.sharedBotNotInPlan", shared_bot_allowed: false, shared_bot_eligibility }`. A successful save returns both fields. |
-| `POST /api/setup/complete` (`setupCompleteRoute`) | Resolves the same eligibility and passes it to `replaceInstallChain({ confirmInstallation: true })`, then creates targets sequentially with `createAdmittedTarget`; a refused shared bot answers `400 { error: "shared_bot_not_in_plan", shared_bot_allowed, shared_bot_eligibility }` before any target write. A target-phase failure keeps the ticket cookie, and retrying the same request is idempotent: the chain replace converges and already-created repositories report in `duplicates`. |
+| `POST /api/setup/complete` (`setupCompleteRoute`) | Rejects an empty `repoIds` with `400 { error: "invalid_request" }` and zero writes. Resolves the same eligibility, creates targets sequentially first with `createAdmittedTarget({ repositoryProven: true })`, then calls `replaceInstallChain({ confirmInstallation: true })` only after all targets succeed; any failure retains the ticket cookie and leaves the chain unconfirmed, and a refused shared bot answers `400 { error: "shared_bot_not_in_plan", shared_bot_allowed, shared_bot_eligibility }`. Retry converges via `duplicates`; replay after success with a still-valid old ticket answers `200 { completed: true, created: [], duplicates: [...] }` with zero writes. |
 | `GET /api/settings/review-usage` (`reviewUsageReadRoute`) | Returns `shared_bot_eligibility` and `review_estimates`; `sharedBot` is `not-in-plan` when gated, otherwise `sharedBotAvailability(plan, ...)`. |
 | Webhook `selectReviewBot` | Selects an own bot or a `self-hosted` shared bot before any commercial read. For a non-own shared bot it checks `plan.sharedBotAllowed` and then `resolveSharedBotEligibilityForPlan`; a refusal sets `capabilityBlocked` and the final outcome is `{ kind: "refused", refusal: { kind: "shared-bot-not-included" } }` (the existing refusal type; no age-specific refusal is added). `Pro` and `Unlimited` pass the evaluator and continue to credit admission unchanged. |
 | Repository target creation (`POST /api/targets`, `addRepositories`) | Keeps the existing `checkEntitlement({ kind: "shared-bot" })` gate over the resolved plan's `sharedBotAllowed` (the live Free switch); own-bot chains short-circuit and no age input is read here. |
@@ -254,7 +254,7 @@ outside this set with a keyed `400` before any provider request or write:
 | builtin | `providerId` is a builtin runtime id (`PROVIDER_IDS`, i.e. `opencode`); its declared protocol/base URL/models are used through `verifyProviderKey` |
 | catalog template | `PROVIDER_META[providerId].tier === "template"` and `catalogOnly !== true`; its protocol(s) and base URL come from the template (optionally narrowed/overridden by `custom.api` / `custom.baseUrl`), must be a supported custom API (`openai-completions` or `anthropic-messages`), an un-templated valid HTTPS URL within the length limit, and carry catalog models |
 | custom declaration | `custom.api` is `openai-completions` or `anthropic-messages`, `custom.baseUrl` is a valid HTTPS URL, and `providerId` matches `CUSTOM_PROVIDER_ID_PATTERN`, is not builtin, and is not a runtime id |
-| explicitly `catalogOnly` | Always refused with a keyed `400` (`settings.error.*`), including `google`, `openrouter`, `cloudflare-ai-gateway`, `liquid`, `ollama-cloud` and `azure` |
+| explicitly `catalogOnly` | Always refused with a keyed `400` `settings.error.catalogOnlyUnsupported` (params `{ provider }`), including `google`, `openrouter`, `cloudflare-ai-gateway`, `liquid`, `ollama-cloud` and `azure` |
 
 Additional body validation: `providerId` must be non-empty after trimming;
 `apiKey` must be non-empty, within `MAX_PROVIDER_KEY_LENGTH` and not a command
@@ -271,12 +271,16 @@ or logged by verification. Failure reasons are the existing
 `VerifyFailureReason` union: `invalid_key`, `quota_exhausted`, `rate_limited`,
 `unreachable`, `unexpected_response`, `unsupported_provider`. The verify route
 answers `{ ok: false, reason }` with no model list when verification fails, and
-`defaultModel` is the first returned model.
+`defaultModel` is the first returned model whose id does not match
+`/image|embed|audio|tts|whisper|moderation|realtime|search/i`, falling back to
+`models[0]`.
 
 **Atomic create.** The create route verifies the key again through the same
 target gate. It chooses `modelId` from the request when supplied (and requires
 it to be among the verified models, else `400` with
-`settings.membership.not_in_verified_models`) or the first verified model.
+`settings.membership.not_in_verified_models`) or the first chat-capable
+verified model (same non-chat pattern as `defaultModel`, falling back to
+`models[0]`).
 `defaultChain` is `<providerId>/<modelId>`. It then creates the workspace-owned
 bot with `createReviewBotsStore.createBot` (stored `sandbox_image_id = 'omp'`,
 `scope = 'owned'`, multiplier `1`), stores the key/materialized provider through
@@ -351,29 +355,32 @@ otherwise.
 **`POST /dashboard/:workspaceRef/api/setup/complete`** (`setupCompleteRoute`,
 manager-only) sets `Cache-Control: private, no-store` and accepts `{ githubAppId,
 installationId, botIds, repoIds }`: positive safe integers for both ids,
-non-empty unique non-blank `botIds`, and unique positive safe integers in
-`repoIds`; malformed input is `400 invalid_request`. It verifies the same
-signed ticket (invalid `401`, login/workspace mismatch `403`, id mismatch `400`,
-expired `400 setup_ticket_expired`, `fallbackRequired` `409
+non-empty unique non-blank `botIds`, and a non-empty array of unique positive
+safe integers in `repoIds`; malformed input — including empty `repoIds` — is
+`400 { error: "invalid_request" }` with zero writes and the ticket retained. It
+verifies the same signed ticket (invalid `401`, login/workspace mismatch `403`,
+id mismatch `400`, expired `400 setup_ticket_expired`, `fallbackRequired` `409
 setup_fallback_required`). Every `repoId` must be both in the ticket's
 `adminRepoIds` and in its `repositories`; otherwise `403 repo_not_admitted`
 with zero writes. The claimable App lookup failing answers `404 unknown app`.
-It resolves the plan and `shared_bot_eligibility`, then calls
-`replaceInstallChain({ appId, workspaceId, botIds, sharedBotEligibility,
-confirmInstallation: true, actorUserId })`; refusals map to `403 forbidden`,
-`404 unknown_app`, `409 not_connected`, `400 invalid_selection`, `409
-bot_not_ready`, `400 chain_too_large`, `400 shared_bot_not_in_plan` (with
-`shared_bot_allowed` and `shared_bot_eligibility`) or `500 complete_failed`.
-After the chain save succeeds, it creates targets sequentially with
-`createAdmittedTarget({ ..., mode, recheckAppClaimability: true,
-repositoryProven: true })` and collects `created`, `duplicates` and `refused`
-outcomes (a thrown target write answers `500 complete_failed`; manager/app
-failures abort with the mapped error). On success it reads back the installation
-projection, expires the ticket cookie (`Max-Age=0`), and answers `200 {
-completed: true, installation, created, duplicates, refused }`. A failure
-before success — including a target-phase failure — leaves the ticket cookie
-intact; retrying the same signed request is idempotent because the chain replace
-converges and already-created repositories report in `duplicates`.
+It resolves the plan and `shared_bot_eligibility`, then creates targets
+sequentially first with `createAdmittedTarget({ ..., mode,
+recheckAppClaimability: true, repositoryProven: true })` and collects `created`,
+`duplicates` and `refused` outcomes (a thrown target write answers `500
+complete_failed`; manager/app failures abort with the mapped error). Only after
+all targets succeed does it call `replaceInstallChain({ appId, workspaceId,
+botIds, sharedBotEligibility, confirmInstallation: true, actorUserId })`;
+refusals map to `403 forbidden`, `404 unknown_app`, `409 not_connected`, `400
+invalid_selection`, `409 bot_not_ready`, `400 chain_too_large`, `400
+shared_bot_not_in_plan` (with `shared_bot_allowed` and
+`shared_bot_eligibility`) or `500 complete_failed`. Any failure retains the
+ticket cookie and leaves the chain unconfirmed (any targets already created stay
+in place). On success it reads back the installation projection, expires the
+ticket cookie (`Max-Age=0`), and answers `200 { completed: true, installation,
+created, duplicates, refused }`. Retrying the same signed request converges:
+already-created repositories report in `duplicates` and the chain replace
+confirms; a replay after success with a still-valid old ticket answers `200 {
+completed: true, created: [], duplicates: [...] }` with zero writes.
 
 ## Invariants
 

@@ -70,8 +70,8 @@ only for SaaS `Free` (`src/dashboard/entitlement.ts:271`). Dashboard responses
 carry `shared_bot_eligibility` and `shared_bot_allowed` from that verdict
 (`usableBotsRead`, `appInstallationSetupRoute`, `appBotRoute`, `appChainRoute`
 and `setupCompleteRoute` in `src/dashboard/index.ts:2961`,
-`src/dashboard/index.ts:2568`, `src/dashboard/index.ts:4222`,
-`src/dashboard/index.ts:6777`, `src/dashboard/index.ts:6897`);
+`src/dashboard/index.ts:2568`, `src/dashboard/index.ts:4223`,
+`src/dashboard/index.ts:6785`, `src/dashboard/index.ts:6905`);
 `reviewUsageReadRoute` also returns `shared_bot_eligibility` and
 `sharedBot: "not-in-plan"` when gated (`src/dashboard/index.ts:2338`). List and
 setup responses keep shared Bot rows for gated Free owners with per-row
@@ -119,15 +119,19 @@ The projection is mounted on `GET /api/review-bots` (plus per-row
 RP key.
 
 **Quick Setup accepts only materializable providers and writes atomically.**
-One gate (`quickSetupGate`, `src/dashboard/index.ts:4879`) admits builtin
+One gate (`quickSetupGate`, `src/dashboard/index.ts:4887`) admits builtin
 `opencode`, a catalog template with `catalogOnly !== true`, or a custom
 declaration using `openai-completions` / `anthropic-messages` with a valid
 HTTPS base URL; explicitly `catalogOnly` entries are refused with a keyed
-`400` before any provider traffic. Both manager-only routes
-(`src/dashboard/index.ts:5034`, `src/dashboard/index.ts:5051`) verify through
+`400` (`settings.error.catalogOnlyUnsupported`, params `{ provider }`) before
+any provider traffic. Both manager-only routes
+(`src/dashboard/index.ts:5042`, `src/dashboard/index.ts:5059`) verify through
 `verifyQuickSetupProviderKey` (`src/dashboard/provider-verify.ts:666`, GET
 only for builtin/template via `verifyProviderKey` and custom via
 `fetchDeclaredProviderModels` at `src/dashboard/provider-verify.ts:577`).
+Verify picks `defaultModel` and create picks the default `modelId` as the first
+model id not matching `/image|embed|audio|tts|whisper|moderation|realtime|search/i`
+(falling back to `models[0]`).
 Create stores the encrypted key, creates a `sandbox_image_id = 'omp'` owned
 Bot, writes the `default` model chain, reads `readBotSetupReadiness` and
 deletes every row on failure (`deleteQuickSetupBot` in
@@ -137,7 +141,7 @@ declaration before retired builtin ids
 
 **One OAuth issues a signed admit ticket.** The attach branch of
 `appUserOAuthCallback` uses the in-memory user token once for
-`fetchUserInstallationRepositories` (`src/dashboard/index.ts:8224`), filters to
+`fetchUserInstallationRepositories` (`src/dashboard/index.ts:8233`), filters to
 `admin === true`, excludes repositories occupied by another live workspace (via
 `listRepoOccupancy`, `src/dashboard/apps-store.ts:2693`), marks `alreadyAdded`,
 and drops the token without persisting or logging it. An unlistable
@@ -145,29 +149,32 @@ installation after the attachment persists degrades to a compact
 `fallbackRequired: true` ticket with empty `adminRepoIds` / `repositories`,
 preserved identity and expiry, and zero exclusion counts, then still answers
 the `302` onboarding redirect — never the 413/502 "nothing was attached" error
-page (`src/dashboard/index.ts:8253`). It signs the ticket with `signValue` into
+page (`src/dashboard/index.ts:8262`). It signs the ticket with `signValue` into
 `__Host-mstar-setup-admit` (`HttpOnly; Secure; SameSite=Lax; Path=/;
 Max-Age=300`, `SETUP_ADMIT_MAX_COOKIE_BYTES = 4096`; over-limit payloads or a
 failed listing become a compact `fallbackRequired: true` marker, never a
-truncated repository list) (`src/dashboard/index.ts:6433`,
-`src/dashboard/index.ts:6436`, `src/dashboard/index.ts:6483`,
-`src/dashboard/index.ts:6494`, `src/dashboard/index.ts:6509`,
-`src/dashboard/index.ts:8272`) and redirects `302` to
+truncated repository list) (`src/dashboard/index.ts:6441`,
+`src/dashboard/index.ts:6444`, `src/dashboard/index.ts:6491`,
+`src/dashboard/index.ts:6502`, `src/dashboard/index.ts:6517`,
+`src/dashboard/index.ts:8281`) and redirects `302` to
 `/dashboard/<workspaceRef>/onboarding?app=<githubAppId>&installation=<installationId>`.
 `onboarding` joins the SPA pages and the Worker route-family gate
 (`src/spa/routes.ts:13`, `src/spa/routes.ts:63`, `src/spa/routes.ts:102`,
 `src/spa/routes.ts:193`). `GET /api/setup/admit-state`
-(`src/dashboard/index.ts:6854`) reports `ready` / `expired` /
+(`src/dashboard/index.ts:6862`) reports `ready` / `expired` /
 `fallback_required` and counts from the verified cookie alone plus the
-claimable App lookup; `POST /api/setup/complete` (`src/dashboard/index.ts:6897`)
-rejects any `repoId` outside the signed `adminRepoIds` with zero writes, runs
+claimable App lookup; `POST /api/setup/complete` (`src/dashboard/index.ts:6905`)
+rejects an empty `repoIds` with `400 invalid_request` and zero writes, rejects
+any `repoId` outside the signed `adminRepoIds` with zero writes, creates
+targets sequentially with `createAdmittedTarget({ repositoryProven: true })`
+(`src/dashboard/index.ts:6988`), and only after the target loop completes runs
 `replaceInstallChain({ confirmInstallation: true })` with the eligibility
-verdict (`src/dashboard/index.ts:6968`) and then calls
-`createAdmittedTarget({ repositoryProven: true })` sequentially per repository
-(`src/dashboard/index.ts:7021`), returning the created/duplicate/refused lists
-and expiring the ticket on success. A target-phase failure keeps the ticket
-cookie; retrying the same signed request converges because the chain replace
-is idempotent and already-created repositories report in `duplicates`.
+verdict (`src/dashboard/index.ts:7027`), returning the created/duplicate/refused
+lists and expiring the ticket on success. Any failure keeps the ticket cookie
+and leaves the chain unconfirmed; retrying converges because already-created
+repositories report in `duplicates`, and replaying after success with a
+still-valid old ticket returns `200 { completed: true, created: [],
+duplicates: [...] }` with zero writes.
 
 ## Alternatives considered
 
@@ -240,10 +247,12 @@ is idempotent and already-created repositories report in `duplicates`.
   `fallback_required` and `setup/complete` refuses it with `409
   setup_fallback_required`; both read no OAuth token and refuse forged, expired,
   cross-user or non-admin repository mutations without writing. `setup/complete`
-  runs the chain save then sequential target creation; a target-phase failure
-  keeps the ticket cookie and a retry converges, reporting already-created
-  repositories as `duplicates`. SPA onboarding admission is wired for Track
-  B2's page.
+  creates targets sequentially first and confirms the chain only after the
+  target loop completes; any failure keeps the ticket cookie with the chain
+  unconfirmed, and a retry converges, reporting already-created repositories as
+  `duplicates`. A replay after success with a still-valid old ticket answers
+  `200 { completed: true, created: [], duplicates: [...] }` with zero writes.
+  SPA onboarding admission is wired for Track B2's page.
 - Migration `0176_user_github_created_at.sql` must land before the Worker that
   reads `users.github_created_at`; the column is nullable for rows that never
   completed OAuth, and no backfill populates it, so the unverified-owner window
