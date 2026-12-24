@@ -23,7 +23,7 @@ import {
 } from "../store/quota-store";
 
 /** One row of the install's chain, as the relay walks it. */
-export type ChainBot = {
+type ChainBot = {
   botId: string;
   position: number;
   workspaceId: string;
