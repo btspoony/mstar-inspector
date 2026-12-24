@@ -20,8 +20,11 @@ export type BotCompareCardsProps = {
   onSelect: (choice: BotChoice) => void;
   readOnly: boolean;
   existingByokBot?: { id: string; name: string } | null;
+  existingByokSelected?: boolean;
+  existingByokShowNewForm?: boolean;
   sharedBotName?: string;
   onUseExistingByok?: () => void;
+  onToggleExistingByokNew?: () => void;
   onUpgrade?: () => void;
   onReverify?: () => void;
   /** Only Free plans show the shared-Credits depletion hint. Fail-closed: defaults to false. */
@@ -193,8 +196,11 @@ export function BotCompareCards({
   onSelect,
   readOnly,
   existingByokBot,
+  existingByokSelected,
+  existingByokShowNewForm,
   sharedBotName,
   onUseExistingByok,
+  onToggleExistingByokNew,
   onUpgrade,
   onReverify,
   showFreeHint = false,
@@ -341,7 +347,15 @@ export function BotCompareCards({
         <p className="text-xs text-muted-foreground">{t(locale, "onboarding.byokBotSubtitle")}</p>
 
         {selected === "byok" && existingByokBot ? (
-          <ExistingByokRow locale={locale} bot={existingByokBot} readOnly={readOnly} onUse={onUseExistingByok} />
+          <ExistingByokRow
+            locale={locale}
+            bot={existingByokBot}
+            readOnly={readOnly}
+            onUse={onUseExistingByok}
+            selected={existingByokSelected}
+            showNewForm={existingByokShowNewForm}
+            onToggleNew={onToggleExistingByokNew}
+          />
         ) : null}
 
         {!selfHosted && estimates !== null ? (

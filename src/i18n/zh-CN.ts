@@ -304,7 +304,7 @@ export const zhCN: WorkspaceDictionary = {
     failureInvalidKeyTitle: "API Key 校验失败 (invalid_key)",
     failureInvalidKeyDesc: "Provider 拒绝了此凭证。请确认未粘贴多余空格或已撤销的 Key，输入已保留。",
     failureQuotaTitle: "账号额度耗尽 (quota_exhausted)",
-    failureQuotaDesc: "Key 格式有效，但该 Provider 账户余额不足。充值后点击重试，或切换其他 Provider。",
+    failureQuotaDesc: "Key 格式有效，但该 Provider 账户余额不足。充值后点击重试，或更换其他 Provider。",
     failureUnreachableTitle: "网络超时 / 端点不可达 (unreachable)",
     failureUnreachableDesc: "未能连接到校验端点（仅发送只读 GET 请求，未产生推理费用）。请检查网络或 Base URL 后重试。",
     failureOtherTitle: "验证失败",
@@ -323,7 +323,7 @@ export const zhCN: WorkspaceDictionary = {
       sectionBotOwn: "A. 配置自有审查 Bot",
       sectionRepos: "B. 确认启用审查的仓库",
       selectedCount: "已选 {selected} / {total}",
-      readOnlyNotice: "当前为 Member 只读视图：您可以查看 Bot 选项与仓库列表，但无法确认启用。",
+      readOnlyNotice: "当前为 Member 只读视图：您可以查看 Bot 选项，但仅工作区所有者或管理员可以确认启用。",
       largeReposNotice:
         "检测到 {count} 个管理员仓库：默认不预勾选，请搜索并选择要启用的仓库。",
       filterRepos: "搜索仓库名称",

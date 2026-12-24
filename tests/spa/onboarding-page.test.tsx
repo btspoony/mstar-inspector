@@ -981,6 +981,9 @@ describe("OnboardingPage scenarios", () => {
     });
     const m = await mount(makeBoot({ memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }] }));
     expect(m.container.querySelector('[data-slot="onboarding-readonly"]')).not.toBeNull();
+    const notice = m.container.querySelector('[data-slot="onboarding-readonly"]')?.textContent ?? "";
+    expect(notice).toContain(t("en", "onboarding.page.readOnlyNotice"));
+    expect(notice).not.toMatch(/repositories/i);
     expect(submitButton(m.container).disabled).toBe(true);
     for (const input of [...m.container.querySelectorAll("input")]) {
       expect((input as HTMLInputElement).disabled).toBe(true);
@@ -1674,7 +1677,12 @@ describe("onboarding-visual harness fixtures", () => {
       expect(doc.querySelector('[data-slot="install-bot-choice"]')).not.toBeNull();
       expect(doc.querySelector('[data-choice="shared"]')).toBeNull();
       expect(doc.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
-      expect(doc.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+      expect(doc.querySelector('[data-slot="toggle-new-byok-form"]')).not.toBeNull();
+      expect(doc.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
       expect(doc.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
       expect(doc.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
       expect(doc.querySelector('[data-slot="install-free-callout"]')).toBeNull();

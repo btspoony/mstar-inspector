@@ -136,7 +136,8 @@ function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
 
 /**
  * On a fresh streamlined SaaS install the default shared card preselects its draft
- * id. Self-hosted never mounts a shared Bot: only served owned ids enter the draft.
+ * id. Self-hosted never mounts a shared Bot: only served owned ids enter the draft,
+ * defaulting to an already-ready owned Bot when the served chain is empty.
  */
 function initialInstallationDraft(payload: AppInstallationSetupPayload, selfHosted = false): string[] {
   if (selfHosted) {
@@ -145,7 +146,10 @@ function initialInstallationDraft(payload: AppInstallationSetupPayload, selfHost
         .filter((bot) => bot.owned)
         .map((bot) => bot.id),
     );
-    return payload.selected_bot_ids.filter((id) => ownedIds.has(id));
+    const selected = payload.selected_bot_ids.filter((id) => ownedIds.has(id));
+    if (selected.length > 0) return selected;
+    const readyOwned = payload.bots.find((bot) => bot.owned && bot.readiness.ready);
+    return readyOwned !== undefined ? [readyOwned.id] : selected;
   }
   if (payload.selected_bot_ids.length > 0) return payload.selected_bot_ids;
   if (payload.shared_bot_eligibility?.allowed !== true) return payload.selected_bot_ids;
@@ -221,6 +225,10 @@ export function InstallationFlowView({
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryFailed, setRecoveryFailed] = useState(false);
   const [bindInstallationId, setBindInstallationId] = useState("");
+  // Self-hosted parity with OnboardingPage: an existing ready owned Bot is
+  // selected by default and the new-Bot form stays collapsed until toggled.
+  const [useExistingByok, setUseExistingByok] = useState(true);
+  const [showNewByokForm, setShowNewByokForm] = useState(false);
   const base = baseProp ?? apiBase();
   const boot = readBoot();
   const deploymentMode = deploymentModeProp ?? boot.deploymentMode;
@@ -323,8 +331,13 @@ export function InstallationFlowView({
     !bot.owned &&
     payload.shared_bot_eligibility !== undefined &&
     (payload.shared_bot_eligibility.allowed === false || bot.eligible === false);
+  const existingByokBot = payload.bots.find((bot) => bot.owned && bot.readiness.ready) ?? null;
   const addable = readyBots.filter(
-    (bot) => !draft.includes(bot.id) && !isLockedShared(bot) && (!isSelfHosted || bot.owned),
+    (bot) =>
+      !draft.includes(bot.id) &&
+      !isLockedShared(bot) &&
+      (!isSelfHosted || bot.owned) &&
+      !(isSelfHosted && existingByokBot !== null && bot.id === existingByokBot.id),
   );
   const confirmReadyIds = new Set(
     [...payload.bots, ...payload.retained_bots]
@@ -337,7 +350,6 @@ export function InstallationFlowView({
   const confirmable =
     canManage && !busy && draft.length > 0 && draft.every((id) => confirmReadyIds.has(id));
   const byId = new Map([...payload.bots, ...payload.retained_bots].map((bot) => [bot.id, bot]));
-  const existingByokBot = payload.bots.find((bot) => bot.owned && bot.readiness.ready) ?? null;
   const firstSharedBot = payload.bots.find((bot) => !bot.owned) ?? null;
   const configurableOwnedBot = payload.bots.find((bot) => bot.owned && bot.can_manage) ?? null;
   const replaceDraft = (next: string[]): void => {
@@ -555,11 +567,29 @@ export function InstallationFlowView({
                     }}
                     readOnly={!canManage}
                     existingByokBot={existingByokBot === null ? null : { id: existingByokBot.id, name: existingByokBot.name }}
+                    existingByokSelected={isSelfHosted && existingByokBot !== null ? useExistingByok : undefined}
+                    existingByokShowNewForm={isSelfHosted && existingByokBot !== null ? showNewByokForm : undefined}
                     sharedBotName={isSelfHosted ? undefined : firstSharedBot?.name}
                     onUseExistingByok={() => {
                       setBotChoice("byok");
                       if (existingByokBot !== null) replaceDraft([existingByokBot.id]);
+                      if (isSelfHosted) {
+                        setUseExistingByok(true);
+                        setShowNewByokForm(false);
+                      }
                     }}
+                    onToggleExistingByokNew={
+                      isSelfHosted && existingByokBot !== null
+                        ? () => {
+                            if (!canManage) return;
+                            setShowNewByokForm((prev) => {
+                              const next = !prev;
+                              setUseExistingByok(!next);
+                              return next;
+                            });
+                          }
+                        : undefined
+                    }
                     onUpgrade={() => onboardingNavigation.assign(`${base}/settings?tab=plan-usage`)}
                     onReverify={() => void startConnect()}
                   />
@@ -568,7 +598,7 @@ export function InstallationFlowView({
                       {t(locale, "settings.installConnectFailed")}
                     </p>
                   ) : null}
-                  {activeChoice === "byok" ? (
+                  {activeChoice === "byok" && (!isSelfHosted || existingByokBot === null || showNewByokForm) ? (
                     <QuickSetupPanel
                       locale={locale}
                       base={base}
@@ -576,6 +606,10 @@ export function InstallationFlowView({
                       onReady={(result) => {
                         setCreatedBot(result);
                         replaceDraft([result.id]);
+                        if (isSelfHosted) {
+                          setUseExistingByok(false);
+                          setShowNewByokForm(true);
+                        }
                         onRetryRead();
                       }}
                       onAdvanced={

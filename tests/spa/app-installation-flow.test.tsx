@@ -3177,6 +3177,91 @@ describe("CP2 memo-002 installation flow parity", () => {
     });
   });
 
+  test("self-hosted existing ready Bot row is Selected, collapses the new-Bot form, and shows no duplicate add chip", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedBot = readyChoice("shared-row", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const ownedBot = readyChoice("own-ready", { name: "Studio Bot" });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: [],
+      bots: [sharedBot, ownedBot],
+    };
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", memberships: [] };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: boot });
+    const stub = stubFetch({ setup: () => json(raw) });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const useButton = () => container.querySelector('[data-slot="use-existing-byok"]') as unknown as HTMLButtonElement | null;
+    const toggle = () =>
+      container.querySelector('[data-slot="toggle-new-byok-form"]') as unknown as HTMLButtonElement | null;
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      await settle();
+      expect(container.querySelector('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(toggle()?.textContent).toBe(t("en", "onboarding.createNewByok"));
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      expect(container.querySelector('[data-slot="install-add-bots"]')).toBeNull();
+      const draftIds = () =>
+        [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) => row.getAttribute("data-bot-id"));
+      expect(draftIds()).toEqual(["own-ready"]);
+
+      await clickNode(toggle());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.useExistingByok"));
+
+      await clickNode(useButton());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(draftIds()).toEqual(["own-ready"]);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
   test("planId derivation fails closed for an unmatched addressed workspace ref (view and controller)", async () => {
     const freeBoot: SpaBoot = {
       ...BOOT,

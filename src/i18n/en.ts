@@ -357,7 +357,7 @@ export const en = {
       sectionRepos: "B. Confirm repositories to enable",
       selectedCount: "Selected {selected} / {total}",
       readOnlyNotice:
-        "Read-only Member view: you can view Bot options and repositories, but cannot confirm setup.",
+        "Read-only Member view: you can view Bot options, but only workspace owners and admins can confirm setup.",
       largeReposNotice:
         "Detected {count} admin repositories: none pre-checked by default. Search and select the repositories to enable.",
       filterRepos: "Filter repositories",
