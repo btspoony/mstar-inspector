@@ -57,6 +57,12 @@ const repo = (id: number, admin: unknown = true, name = `repo-${id}`): RepoRow =
   ...(admin === "absent" ? {} : { permissions: { admin } }),
 });
 
+/** Deterministic tamper: flip the first character of the signed token payload. */
+function tamperSignedValue(signed: string): string {
+  const first = signed[0] === "A" ? "B" : "A";
+  return `${first}${signed.slice(1)}`;
+}
+
 function makeEnv(db: TestD1): Env {
   return {
     REVIEW_QUEUE: { send: async () => {} },
@@ -440,7 +446,7 @@ describe("setup admit ticket codec", () => {
     const afterExp = await readSetupAdmitTicket(value, SESSION_SECRET, (baseTicket.exp + 1) * 1000);
     expect(afterExp.status).toBe("expired");
 
-    const tampered = `${value.slice(0, -1)}${value.endsWith("A") ? "B" : "A"}`;
+    const tampered = tamperSignedValue(value);
     expect((await readSetupAdmitTicket(tampered, SESSION_SECRET)).status).toBe("invalid");
     expect((await readSetupAdmitTicket(value, `${SESSION_SECRET}-other`)).status).toBe("invalid");
     expect((await readSetupAdmitTicket(undefined, SESSION_SECRET)).status).toBe("invalid");
@@ -576,7 +582,8 @@ describe("GET /api/setup/admit-state", () => {
     const setCookie = admitCookieOf(callback);
     const ticketCookie = setCookie.split(";", 1)[0] ?? "";
 
-    const tampered = `${ticketCookie.slice(0, -1)}${ticketCookie.endsWith("A") ? "B" : "A"}`;
+    const eq = ticketCookie.indexOf("=");
+    const tampered = `${ticketCookie.slice(0, eq + 1)}${tamperSignedValue(ticketCookie.slice(eq + 1))}`;
     expect((await getAdmitState(db, "alice", tampered)).status).toBe(401);
 
     expect((await getAdmitState(db, "bob", ticketCookie)).status).toBe(403);

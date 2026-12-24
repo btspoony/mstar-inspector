@@ -1,7 +1,8 @@
 /**
  * Behavioural proof for the two manager-only 1-Paste BYOK Quick Setup routes
  * (AC-B1-6): the materializable-provider gate, GET-only verification, the
- * catalogOnly keyed 400s, and the atomic ready-Bot creation with rollback.
+ * catalogOnly keyed 400s, the defaultModel suitability pick, and the atomic
+ * ready-Bot creation with rollback.
  * Provider traffic is stubbed at `globalThis.fetch`; storage is the in-memory
  * migrated D1 double.
  */
@@ -18,6 +19,12 @@ import { withSpaAssets } from "../helpers/spa";
 const SESSION_SECRET = ["test", "quick", "setup", "session", "32-bytes!"].join("-");
 const TEST_KEY = Buffer.alloc(32, 17).toString("base64");
 const API_KEY = "sk-quick-setup-secret-1234";
+const NON_CHAT_MODEL_PATTERN = /image|embed|audio|tts|whisper|moderation|realtime|search/i;
+
+function firstChatModel(models: readonly string[]): string {
+  return models.find((id) => !NON_CHAT_MODEL_PATTERN.test(id)) ?? models[0]!;
+}
+
 const CATALOG_ONLY_PROVIDERS = [
   "google",
   "openrouter",
@@ -236,7 +243,7 @@ describe("POST quick-setup/verify success and model discovery", () => {
     expect(quickSetupCounts(db)).toEqual(zeroQuickSetupCounts());
   });
 
-  test("templates openai/anthropic/deepseek return their catalog model list, first as defaultModel", async () => {
+  test("templates openai/anthropic/deepseek return their catalog model list, first chat model as defaultModel", async () => {
     for (const providerId of ["openai", "anthropic", "deepseek"] as const) {
       calls = [];
       fetchHandler = () => json(200, {});
@@ -244,7 +251,7 @@ describe("POST quick-setup/verify success and model discovery", () => {
       const models = [...PROVIDER_CATALOG[providerId]!.models];
       const res = await post(db, verifyPath(), "dana", { providerId, apiKey: API_KEY });
       expect(res.status, providerId).toBe(200);
-      expect(await res.json()).toEqual({ ok: true, models, defaultModel: models[0] });
+      expect(await res.json()).toEqual({ ok: true, models, defaultModel: firstChatModel(models) });
       expect(calls).toHaveLength(1);
       expect(calls[0]!.method).toBe("GET");
       expect(calls[0]!.body).toBeNull();
@@ -297,6 +304,27 @@ describe("POST quick-setup/verify success and model discovery", () => {
     }
   });
 
+  test("defaultModel skips non-chat models and falls back to the first model when none look like chat", async () => {
+    fetchHandler = () => json(200, { data: [{ id: "text-embedding-3-large" }, { id: "gpt-chat" }] });
+    const db = world();
+    const res = await post(db, verifyPath(), "dana", { providerId: "opencode", apiKey: API_KEY });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      models: ["text-embedding-3-large", "gpt-chat"],
+      defaultModel: "gpt-chat",
+    });
+
+    fetchHandler = () => json(200, { data: [{ id: "auto-image-1" }, { id: "auto-tts-1" }] });
+    const fallback = await post(db, verifyPath(), "dana", { providerId: "opencode", apiKey: API_KEY });
+    expect(fallback.status).toBe(200);
+    expect(await fallback.json()).toEqual({
+      ok: true,
+      models: ["auto-image-1", "auto-tts-1"],
+      defaultModel: "auto-image-1",
+    });
+  });
+
   test("invalid custom declarations are keyed 400 before any provider traffic", async () => {
     const db = world();
     for (const body of [
@@ -333,9 +361,14 @@ describe("catalogOnly providers are refused with a keyed 400 on both routes", ()
       ] as const) {
         const res = await post(db, path, "dana", body);
         expect(res.status, `${path} ${providerId}`).toBe(400);
-        const payload = (await res.json()) as { key?: unknown; message?: unknown };
-        expect(typeof payload.key).toBe("string");
+        const payload = (await res.json()) as {
+          key?: unknown;
+          message?: unknown;
+          params?: unknown;
+        };
+        expect(payload.key).toBe("settings.error.catalogOnlyUnsupported");
         expect(typeof payload.message).toBe("string");
+        expect(payload.params).toEqual({ provider: providerId });
       }
       expect(calls).toHaveLength(0);
       expect(quickSetupCounts(db)).toEqual(zeroQuickSetupCounts());
@@ -411,6 +444,15 @@ describe("POST quick-setup creates a ready Bot atomically", () => {
     expect(calls.every((call) => call.method === "GET" && call.body === null)).toBe(true);
   });
 
+  test("create picks the first chat model for the default chain when a non-chat model comes first", async () => {
+    fetchHandler = () => json(200, { data: [{ id: "auto-embed" }, { id: "auto-chat" }] });
+    const db = world();
+    const res = await post(db, createPath(), "dana", { providerId: "opencode", apiKey: API_KEY });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { defaultChain: string };
+    expect(body.defaultChain).toBe("opencode/auto-chat");
+  });
+
   test("an explicit modelId writes that model into the default chain", async () => {
     fetchHandler = () => json(200, { data: [{ id: "auto-alpha" }, { id: "auto-beta" }] });
     const db = world();
@@ -449,7 +491,7 @@ describe("POST quick-setup creates a ready Bot atomically", () => {
         defaultChain: string;
       };
       expect(body.readiness).toEqual({ ready: true, reason: null });
-      expect(body.defaultChain).toBe(`${providerId}/${models[0]}`);
+      expect(body.defaultChain).toBe(`${providerId}/${firstChatModel(models)}`);
       const declaration = db.raw
         .query("SELECT provider_id, base_url, api, model_ids FROM bot_custom_providers WHERE bot_id = ?")
         .get(body.id) as { provider_id: string; base_url: string; api: string; model_ids: string };
@@ -461,7 +503,7 @@ describe("POST quick-setup creates a ready Bot atomically", () => {
       const chain = db.raw
         .query("SELECT chain, is_default FROM bot_model_chains WHERE bot_id = ? AND name = 'default'")
         .get(body.id) as { chain: string; is_default: number };
-      expect(chain).toEqual({ chain: `${providerId}/${models[0]}`, is_default: 1 });
+      expect(chain).toEqual({ chain: `${providerId}/${firstChatModel(models)}`, is_default: 1 });
       expect(calls.every((call) => call.method === "GET" && call.body === null)).toBe(true);
     }
   });

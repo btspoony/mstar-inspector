@@ -3680,6 +3680,7 @@ const SETTINGS_400_KEYS = {
   templateApiUnsupported: "settings.error.templateApiUnsupported",
   templateNoModels: "settings.error.templateNoModels",
   templateMaterializeMax: "settings.error.templateMaterializeMax",
+  catalogOnlyUnsupported: "settings.error.catalogOnlyUnsupported",
   runtimeHarnessUnknown: "settings.error.runtimeHarnessUnknown",
   triggerModeUnknown: "settings.error.triggerModeUnknown",
   reviewLevelUnknown: "settings.error.reviewLevelUnknown",
@@ -4869,6 +4870,13 @@ function parseQuickSetupCustom(
   return { ok: true, value: { ...(api === undefined ? {} : { api }), ...(baseUrl === undefined ? {} : { baseUrl }) } };
 }
 
+const NON_CHAT_MODEL_PATTERN = /image|embed|audio|tts|whisper|moderation|realtime|search/i;
+
+/** First chat-capable model, falling back to the first listed model. */
+function pickQuickSetupDefaultModel(models: readonly string[]): string {
+  return models.find((id) => !NON_CHAT_MODEL_PATTERN.test(id)) ?? models[0]!;
+}
+
 /**
  * The one materializable-provider gate both Quick Setup routes share:
  * builtin `opencode`; a non-catalogOnly catalog template (with its own
@@ -4908,8 +4916,8 @@ function quickSetupGate(c: DashboardContext, body: Record<string, unknown>): Qui
     if (template.catalogOnly === true) {
       return {
         ok: false,
-        response: keyed400(c, SETTINGS_400_KEYS.templateApiUnsupported, {
-          api: String(template.api ?? ""),
+        response: keyed400(c, SETTINGS_400_KEYS.catalogOnlyUnsupported, {
+          provider: providerId,
         }),
       };
     }
@@ -5045,7 +5053,7 @@ const quickSetupVerifyRoute = async (c: DashboardContext): Promise<Response> => 
   if (verified.models.length === 0) {
     return c.json({ ok: false, reason: "unexpected_response" as const });
   }
-  return c.json({ ok: true, models: verified.models, defaultModel: verified.models[0] });
+  return c.json({ ok: true, models: verified.models, defaultModel: pickQuickSetupDefaultModel(verified.models) });
 };
 
 const quickSetupCreateRoute = async (c: DashboardContext): Promise<Response> => {
@@ -5088,7 +5096,7 @@ const quickSetupCreateRoute = async (c: DashboardContext): Promise<Response> => 
       });
     }
   }
-  const modelId = requestedModelId === "" ? verified.models[0]! : requestedModelId;
+  const modelId = requestedModelId === "" ? pickQuickSetupDefaultModel(verified.models) : requestedModelId;
   const defaultChain = `${target.providerId}/${modelId}`;
   if (!verified.models.includes(modelId)) {
     return keyed400(c, "settings.membership.not_in_verified_models", { selector: defaultChain });
@@ -6917,6 +6925,7 @@ const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
     !rawBotIds.every((id): id is string => typeof id === "string" && id.trim() !== "") ||
     new Set(rawBotIds).size !== rawBotIds.length ||
     !Array.isArray(rawRepoIds) ||
+    rawRepoIds.length === 0 ||
     !rawRepoIds.every((id): id is number => isPositiveSafeInteger(id)) ||
     new Set(rawRepoIds).size !== rawRepoIds.length
   ) {
@@ -6963,48 +6972,6 @@ const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
     mode,
     now,
   );
-  let chainOutcome: ReplaceInstallChainOutcome;
-  try {
-    chainOutcome = await apps.replaceInstallChain({
-      appId: app.id,
-      workspaceId: member.scope.workspaceId,
-      botIds,
-      sharedBotEligibility: eligibility,
-      confirmInstallation: true,
-      actorUserId: member.user.id,
-    });
-  } catch (err) {
-    logSettingsFailure("setup_complete_chain", app.id, err);
-    return c.json({ error: "complete_failed" }, 500);
-  }
-  if (chainOutcome !== "ok") {
-    switch (chainOutcome) {
-      case "not_manager":
-        return c.json({ error: "forbidden" }, 403);
-      case "not_installer":
-        return c.json({ error: "unknown_app" }, 404);
-      case "not_connected":
-        return c.json({ error: "not_connected" }, 409);
-      case "invalid_selection":
-        return c.json({ error: "invalid_selection" }, 400);
-      case "bot_not_ready":
-      case "bot_unavailable":
-        return c.json({ error: "bot_not_ready" }, 409);
-      case "chain_too_large":
-        return c.json({ error: "chain_too_large" }, 400);
-      case "shared_bot_not_in_plan":
-        return c.json(
-          {
-            error: "shared_bot_not_in_plan",
-            shared_bot_allowed: eligibility.allowed,
-            shared_bot_eligibility: eligibility,
-          },
-          400,
-        );
-      default:
-        return c.json({ error: "complete_failed" }, 500);
-    }
-  }
   const created: Array<{
     target_id: string;
     repo_id: number;
@@ -7053,6 +7020,48 @@ const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
         name: repository.name,
         reason: outcome.outcome,
       });
+    }
+  }
+  let chainOutcome: ReplaceInstallChainOutcome;
+  try {
+    chainOutcome = await apps.replaceInstallChain({
+      appId: app.id,
+      workspaceId: member.scope.workspaceId,
+      botIds,
+      sharedBotEligibility: eligibility,
+      confirmInstallation: true,
+      actorUserId: member.user.id,
+    });
+  } catch (err) {
+    logSettingsFailure("setup_complete_chain", app.id, err);
+    return c.json({ error: "complete_failed" }, 500);
+  }
+  if (chainOutcome !== "ok") {
+    switch (chainOutcome) {
+      case "not_manager":
+        return c.json({ error: "forbidden" }, 403);
+      case "not_installer":
+        return c.json({ error: "unknown_app" }, 404);
+      case "not_connected":
+        return c.json({ error: "not_connected" }, 409);
+      case "invalid_selection":
+        return c.json({ error: "invalid_selection" }, 400);
+      case "bot_not_ready":
+      case "bot_unavailable":
+        return c.json({ error: "bot_not_ready" }, 409);
+      case "chain_too_large":
+        return c.json({ error: "chain_too_large" }, 400);
+      case "shared_bot_not_in_plan":
+        return c.json(
+          {
+            error: "shared_bot_not_in_plan",
+            shared_bot_allowed: eligibility.allowed,
+            shared_bot_eligibility: eligibility,
+          },
+          400,
+        );
+      default:
+        return c.json({ error: "complete_failed" }, 500);
     }
   }
   let installation: AppInstallationProjection | null = null;

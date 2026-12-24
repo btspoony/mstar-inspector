@@ -1202,6 +1202,8 @@ export const en = {
       templateNoModels: "This provider template has no model ids — nothing was stored.",
       templateMaterializeMax:
         "This App already has the maximum of {limit} custom providers — remove one before materializing another (updating an existing declaration is always allowed). Nothing was stored.",
+      catalogOnlyUnsupported:
+        "{provider} is not supported in Quick Setup — configure it in advanced settings instead. Nothing was stored.",
       runtimeHarnessUnknown: "Unknown or disabled runtime harness — nothing was stored.",
       triggerModeUnknown: "{mode} is not a review trigger mode — use open, every_push, or manual. Nothing was stored.",
       reviewLevelUnknown:

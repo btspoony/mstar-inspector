@@ -4,9 +4,10 @@
  * A signed admit ticket is the only authorization for the repository list:
  * the route re-verifies signature, login, workspace, App/installation and
  * expiry, refuses any repo id outside the ticket's proven `adminRepoIds` with
- * zero writes, confirms the Bot chain with readiness + shared-bot eligibility,
- * creates the admitted targets with `repositoryProven: true`, and expires the
- * ticket only on success (a retryable 5xx keeps it).
+ * zero writes, creates the admitted targets with `repositoryProven: true`,
+ * confirms the Bot chain with readiness + shared-bot eligibility, and expires the
+ * ticket only on success (a retryable 5xx keeps it). Targets are created
+ * first; the chain is confirmed only after every target succeeds.
  */
 import { describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
@@ -227,7 +228,7 @@ describe("POST /api/setup/complete refusals write nothing", () => {
     const missing = await postComplete(db, "dana", "", validBody);
     expect(missing.status).toBe(401);
 
-    const tamperedValue = `${ticket.value.slice(0, -1)}${ticket.value.endsWith("A") ? "B" : "A"}`;
+    const tamperedValue = `${ticket.value[0] === "A" ? "B" : "A"}${ticket.value.slice(1)}`;
     const tampered = await postComplete(db, "dana", tamperedValue, validBody);
     expect(tampered.status).toBe(401);
 
@@ -261,6 +262,17 @@ describe("POST /api/setup/complete refusals write nothing", () => {
     expect(stateOf(db)).toEqual(before);
   });
 
+  test("an empty repoIds list is refused 400 with the ticket retained and zero writes", async () => {
+    const db = await world();
+    const ticket = await ticketCookie();
+    const before = stateOf(db);
+    const res = await postComplete(db, "dana", ticket.value, { ...validBody, repoIds: [] });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "invalid_request" });
+    expect(expiredCookie(res)).toBe(false);
+    expect(stateOf(db)).toEqual(before);
+  });
+
   test("a fallback_required marker ticket cannot complete", async () => {
     const db = await world();
     // Re-encode a large payload so the codec emits the compact fallback marker.
@@ -275,7 +287,7 @@ describe("POST /api/setup/complete refusals write nothing", () => {
       adminRepoIds: large.map((row) => row.repo_id),
     });
     const before = stateOf(db);
-    const res = await postComplete(db, "dana", fallback.value, { ...validBody, repoIds: [] });
+    const res = await postComplete(db, "dana", fallback.value, validBody);
     expect(res.status).toBe(409);
     expect(expiredCookie(res)).toBe(false);
     expect(stateOf(db)).toEqual(before);
@@ -348,7 +360,7 @@ describe("POST /api/setup/complete success", () => {
     expect(expiredCookie(res)).toBe(true);
   });
 
-  test("a retryable 5xx keeps the ticket and a retry succeeds", async () => {
+  test("a chain-phase 5xx keeps the ticket and targets, and a retry confirms the chain", async () => {
     const db = await world();
     const ticket = await ticketCookie();
     const queryOf = new WeakMap<object, string>();
@@ -373,12 +385,45 @@ describe("POST /api/setup/complete success", () => {
     const failedRes = await postComplete(failingDb, "dana", ticket.value, validBody);
     expect(failedRes.status).toBe(500);
     expect(expiredCookie(failedRes)).toBe(false);
-    expect(stateOf(db)).toEqual({ targets: [], chain: [], confirmed: null });
+    expect(stateOf(db)).toEqual({
+      targets: [
+        { repo_id: 8001, workspace_id: "default" },
+        { repo_id: 8002, workspace_id: "default" },
+      ],
+      chain: [],
+      confirmed: null,
+    });
 
     const retry = await postComplete(db, "dana", ticket.value, validBody);
     expect(retry.status).toBe(200);
     expect(expiredCookie(retry)).toBe(true);
-    expect(stateOf(db).targets.map((row) => row.repo_id)).toEqual([8001, 8002]);
+    const afterRetry = stateOf(db);
+    expect(afterRetry.targets.map((row) => row.repo_id)).toEqual([8001, 8002]);
+    expect(afterRetry.chain).toEqual([
+      { position: 1, bot_id: "ready-two" },
+      { position: 2, bot_id: "ready-one" },
+    ]);
+    expect(afterRetry.confirmed).not.toBeNull();
+  });
+
+  test("a replay with the still-valid old ticket reports duplicates and writes nothing", async () => {
+    const db = await world();
+    const ticket = await ticketCookie();
+    const first = await postComplete(db, "dana", ticket.value, validBody);
+    expect(first.status).toBe(200);
+    const before = stateOf(db);
+    const replay = await postComplete(db, "dana", ticket.value, validBody);
+    expect(replay.status).toBe(200);
+    const body = (await replay.json()) as {
+      completed: boolean;
+      created: unknown[];
+      duplicates: Array<{ repo_id: number }>;
+    };
+    expect(body.completed).toBe(true);
+    expect(body.created).toEqual([]);
+    expect(body.duplicates.map((row) => row.repo_id)).toEqual([8001, 8002]);
+    expect(expiredCookie(replay)).toBe(true);
+    expect(stateOf(db)).toEqual(before);
   });
 
   test("a target-phase failure keeps the ticket and a retry reports created and duplicates without re-creating", async () => {
@@ -407,11 +452,8 @@ describe("POST /api/setup/complete success", () => {
     expect(expiredCookie(failedRes)).toBe(false);
     const afterFailure = stateOf(db);
     expect(afterFailure.targets.map((row) => row.repo_id)).toEqual([8001]);
-    expect(afterFailure.chain).toEqual([
-      { position: 1, bot_id: "ready-two" },
-      { position: 2, bot_id: "ready-one" },
-    ]);
-    expect(afterFailure.confirmed).not.toBeNull();
+    expect(afterFailure.chain).toEqual([]);
+    expect(afterFailure.confirmed).toBeNull();
 
     const retry = await postComplete(db, "dana", ticket.value, validBody);
     expect(retry.status).toBe(200);
@@ -424,16 +466,28 @@ describe("POST /api/setup/complete success", () => {
     expect(body.completed).toBe(true);
     expect(body.created.map((row) => row.repo_id)).toEqual([8002]);
     expect(body.duplicates.map((row) => row.repo_id)).toEqual([8001]);
-    expect(stateOf(db).targets.map((row) => row.repo_id)).toEqual([8001, 8002]);
+    const afterRetry = stateOf(db);
+    expect(afterRetry.targets.map((row) => row.repo_id)).toEqual([8001, 8002]);
+    expect(afterRetry.chain).toEqual([
+      { position: 1, bot_id: "ready-two" },
+      { position: 2, bot_id: "ready-one" },
+    ]);
+    expect(afterRetry.confirmed).not.toBeNull();
   });
 
-  test("an unready Bot refuses the completion with no target writes", async () => {
+  test("an unready Bot refuses chain confirmation and keeps the ticket with targets retained", async () => {
     const db = await world();
     const ticket = await ticketCookie();
-    const before = stateOf(db);
     const res = await postComplete(db, "dana", ticket.value, { ...validBody, botIds: ["missing-bot"] });
     expect(res.status).toBe(409);
     expect(expiredCookie(res)).toBe(false);
-    expect(stateOf(db)).toEqual(before);
+    expect(stateOf(db)).toEqual({
+      targets: [
+        { repo_id: 8001, workspace_id: "default" },
+        { repo_id: 8002, workspace_id: "default" },
+      ],
+      chain: [],
+      confirmed: null,
+    });
   });
 });
