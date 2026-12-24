@@ -332,6 +332,52 @@ export const en = {
     creating: "Creating…",
     createFailed: "Bot creation failed. Your input is preserved — try again.",
     advancedSetup: "Advanced setup (Model chain / Seats)",
+    page: {
+      title: "Finish initial setup",
+      subtitle: "Pick a review Bot and confirm repositories to enable — one click to start.",
+      authorized: "Authorized",
+      backToRepos: "Back to /repos",
+      sectionBot: "A. Choose a review Bot",
+      sectionBotOwn: "A. Configure your own Bot",
+      sectionRepos: "B. Confirm repositories to enable",
+      selectedCount: "Selected {selected} / {total}",
+      readOnlyNotice:
+        "Read-only Member view: you can view Bot options and repositories, but cannot confirm setup.",
+      largeReposNotice:
+        "Detected {count} admin repositories (> 5): none pre-checked by default. Search and select the repositories to enable.",
+      filterRepos: "Filter repositories",
+      filterReposPlaceholder: "Filter repositories…",
+      selectFiltered: "Select filtered",
+      clearRepos: "Clear",
+      noMatchingRepos: "No matching repositories",
+      reposGroupLabel: "Eligible repositories",
+      excludedSummary:
+        "Excluded {nonAdmin} repositories without admin permission · {otherWorkspace} already in another workspace",
+      expiredTitle: "Authorization ticket expired",
+      expiredBody:
+        "Your repository selection session has expired. Re-verify repository access without reinstalling the App.",
+      reverifyRepos: "Re-verify repository access",
+      fallbackTitle: "Repository list needs GitHub re-authorization",
+      fallbackBody:
+        "This installation has too many repositories to list in a short ticket. Continue on the Apps page to authorize repository access.",
+      fallbackAction: "Continue to App installation",
+      submit: "Confirm & enable reviews ({count} selected)",
+      submitting: "Enabling reviews…",
+      sharedNotInPlan:
+        "The official shared Bot is not included in your plan. Switched to BYOK — verify a key or choose an existing ready Bot.",
+      errorRepoNotAdmitted:
+        "A selected repository is no longer admitted to this workspace. Your selection is preserved — adjust it and retry.",
+      errorInvalidSelection:
+        "The Bot or repository selection could not be accepted. Review your selection and try again.",
+      errorBotNotReady:
+        "The selected Bot is not ready yet. Finish verifying or configuring the Bot, then retry.",
+      errorGeneric:
+        "Setup could not be completed. Your selection and inputs are preserved — please retry.",
+      reverifyFailed: "Could not start GitHub re-authorization. Reload and try again.",
+      invalidParamsTitle: "Invalid setup link",
+      invalidParamsBody:
+        "This setup link is missing a valid App or installation identifier. Open setup from your App installation.",
+    },
   },
   appDetail: {
     documentPage: "App",
