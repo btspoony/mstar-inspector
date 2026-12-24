@@ -1010,7 +1010,7 @@ const QUARANTINED_PROJECT_ENTRIES = [
 
 export type ProjectDiscoveryQuarantine = {
   quarantined: readonly string[];
-  restore: () => Promise<void>;
+  restore: (options?: QuarantineRestoreOptions) => Promise<void>;
 };
 
 export type QuarantineMoveOps = {
@@ -1071,22 +1071,6 @@ async function restoreQuarantineMoves(
   if (restoredAll) await rm(quarantineDir, { recursive: true, force: true }).catch(() => {});
 }
 
-export async function restoreQuarantinedEntries(
-  cwd: string,
-  quarantineDir: string | undefined,
-  names: readonly string[],
-  options: QuarantineRestoreOptions = {},
-): Promise<void> {
-  if (quarantineDir === undefined) return;
-  const moves = names.map((name) => ({
-    dir: cwd,
-    name,
-    label: name,
-    target: join(quarantineDir, name),
-  }));
-  await restoreQuarantineMoves(moves, quarantineDir, options);
-}
-
 function comparablePath(path: string): string {
   const resolved = resolve(path);
   try {
@@ -1096,10 +1080,10 @@ function comparablePath(path: string): string {
   }
 }
 
-function projectDiscoveryCeilings(): ReadonlySet<string> {
+function projectDiscoveryCeilings(): readonly string[] {
   const roots = [homedir(), tmpdir()];
   if (process.platform !== "win32") roots.push("/tmp", "/var/tmp");
-  return new Set(roots.map(comparablePath));
+  return roots;
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -1118,13 +1102,13 @@ async function pathExists(path: string): Promise<boolean> {
  * unanchored). Only directories strictly above cwd are walked; a cwd that is
  * itself the git root has no project ancestors.
  */
-async function discoveryAncestors(cwd: string): Promise<string[]> {
+async function discoveryAncestors(cwd: string, ceilings: readonly string[] = projectDiscoveryCeilings()): Promise<string[]> {
   const root = resolve(cwd);
   if (await pathExists(join(root, ".git"))) return [];
-  const ceilings = projectDiscoveryCeilings();
+  const ceilingSet = new Set(ceilings.map(comparablePath));
   const ancestors: string[] = [];
   for (let current = dirname(root); current !== dirname(current); current = dirname(current)) {
-    if (ceilings.has(comparablePath(current))) break;
+    if (ceilingSet.has(comparablePath(current))) break;
     ancestors.push(current);
     if (await pathExists(join(current, ".git"))) break;
   }
@@ -1134,9 +1118,10 @@ async function discoveryAncestors(cwd: string): Promise<string[]> {
 export async function quarantineProjectDiscovery(
   cwd: string,
   move: (source: string, target: string) => Promise<void> = moveQuarantinedEntry,
+  ceilings?: readonly string[],
 ): Promise<ProjectDiscoveryQuarantine> {
   const root = resolve(cwd);
-  const dirs = [root, ...(await discoveryAncestors(root))];
+  const dirs = [root, ...(await discoveryAncestors(root, ceilings))];
   const moves: QuarantinedMove[] = [];
   let quarantineDir: string | undefined;
   try {
@@ -1165,7 +1150,7 @@ export async function quarantineProjectDiscovery(
   }
   return {
     quarantined: moves.map((entry) => entry.label),
-    restore: () => restoreQuarantineMoves(moves, quarantineDir),
+    restore: (options?: QuarantineRestoreOptions) => restoreQuarantineMoves(moves, quarantineDir, options),
   };
 }
 

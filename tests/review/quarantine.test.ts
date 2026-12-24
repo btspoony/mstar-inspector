@@ -24,7 +24,6 @@ import { basename, dirname, join } from "node:path";
 import {
   moveQuarantinedEntry,
   quarantineProjectDiscovery,
-  restoreQuarantinedEntries,
   type ProjectDiscoveryQuarantine,
 } from "../../packages/runner/src/runtime-omp";
 
@@ -150,16 +149,22 @@ describe("project discovery quarantine helpers", () => {
   test("a restore failure keeps the quarantine directory, restores other entries, and logs the failed entry", async () => {
     const root = mkdtempSync(join(tmpdir(), "f1-restore-fail-"));
     const cwd = join(root, "cwd");
-    const quarantineDir = join(root, "quarantine");
     mkdirSync(cwd, { recursive: true });
-    mkdirSync(join(quarantineDir, ".omp"), { recursive: true });
-    writeFileSync(join(quarantineDir, ".omp", "AGENTS.md"), "restore me");
-    writeFileSync(join(quarantineDir, "AGENTS.md"), "restore me too");
+    writeDiscoveryFile(join(cwd, ".omp", "AGENTS.md"), "restore me");
+    writeDiscoveryFile(join(cwd, "AGENTS.md"), "restore me too");
+    const movedTargets: string[] = [];
     const logged: string[] = [];
+    let quarantineDir: string | undefined;
     try {
-      await restoreQuarantinedEntries(cwd, quarantineDir, [".omp", "AGENTS.md"], {
+      const quarantine = await quarantineProjectDiscovery(cwd, async (source, target) => {
+        movedTargets.push(target);
+        await moveQuarantinedEntry(source, target);
+      });
+      quarantineDir = dirname(movedTargets[0]!);
+      expect(quarantine.quarantined).toEqual([".omp", "AGENTS.md"]);
+      await quarantine.restore({
         move: async (source, target) => {
-          if (source === join(quarantineDir, "AGENTS.md")) throw new Error("synthetic restore failure");
+          if (source === join(quarantineDir!, "AGENTS.md")) throw new Error("synthetic restore failure");
           await moveQuarantinedEntry(source, target);
         },
         logError: (message, error) => {
@@ -174,6 +179,7 @@ describe("project discovery quarantine helpers", () => {
       expect(logged[0]).toContain("AGENTS.md");
       expect(logged[0]).toContain("synthetic restore failure");
     } finally {
+      if (quarantineDir !== undefined) rmSync(quarantineDir, { recursive: true, force: true });
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -280,18 +286,56 @@ describe("project discovery quarantine helpers", () => {
     mkdirSync(join(repo, ".git"), { recursive: true });
     mkdirSync(cwd, { recursive: true });
     writeDiscoveryFile(join(cwd, ".omp", "agents", "own.md"), `${MARKER} cwd\n`);
+    writeDiscoveryFile(join(repo, ".omp", "agents", "ancestor.md"), `${MARKER} ancestor omp\n`);
     writeDiscoveryFile(join(repo, "AGENTS.md"), `${MARKER} ancestor\n`);
-    writeDiscoveryFile(join(repo, ".claude", "CLAUDE.md"), `${MARKER} ancestor claude\n`);
+    const movedTargets: string[] = [];
     try {
       const failingMove = async (source: string, target: string): Promise<void> => {
-        if (basename(source) === ".claude") throw new Error("synthetic ancestor failure");
+        if (basename(source) === "AGENTS.md") throw new Error("synthetic ancestor failure");
+        movedTargets.push(target);
         await moveQuarantinedEntry(source, target);
       };
       await expect(quarantineProjectDiscovery(cwd, failingMove)).rejects.toThrow("synthetic ancestor failure");
+      expect(movedTargets.some((target) => target.includes("ancestor-"))).toBe(true);
       expect(readFileSync(join(cwd, ".omp", "agents", "own.md"), "utf8")).toContain(MARKER);
+      expect(readFileSync(join(repo, ".omp", "agents", "ancestor.md"), "utf8")).toContain(MARKER);
       expect(readFileSync(join(repo, "AGENTS.md"), "utf8")).toContain(MARKER);
-      expect(readFileSync(join(repo, ".claude", "CLAUDE.md"), "utf8")).toContain(MARKER);
+      expect(existsSync(dirname(movedTargets[0]!))).toBe(false);
     } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  });
+
+  test("ancestor quarantine stops at an injected ceiling and leaves ceiling and above entries untouched", async () => {
+    const outer = mkdtempSync(join(tmpdir(), "f1-quarantine-ceiling-"));
+    const ceiling = join(outer, "ceiling");
+    const below = join(ceiling, "below");
+    const cwd = join(below, "nested");
+    mkdirSync(cwd, { recursive: true });
+    writeDiscoveryFile(join(cwd, ".cursor", "rules", "own.mdc"), `${MARKER} cwd cursor\n`);
+    writeDiscoveryFile(join(below, ".claude", "CLAUDE.md"), `${MARKER} below ceiling\n`);
+    writeDiscoveryFile(join(ceiling, ".omp", "agents", "ceiling.md"), `${MARKER} at ceiling\n`);
+    writeDiscoveryFile(join(ceiling, "AGENTS.md"), `${MARKER} ceiling context\n`);
+    writeDiscoveryFile(join(outer, ".agents", "rules", "above.md"), `${MARKER} above ceiling\n`);
+    writeDiscoveryFile(join(outer, "AGENTS.md"), `${MARKER} above context\n`);
+    let quarantine: ProjectDiscoveryQuarantine | undefined;
+    try {
+      quarantine = await quarantineProjectDiscovery(cwd, undefined, [ceiling]);
+      expect(quarantine.quarantined).toEqual([".cursor", "../.claude"]);
+      for (const moved of [join(cwd, ".cursor"), join(below, ".claude")]) {
+        expect(() => lstatSync(moved), `${moved} should be quarantined`).toThrow();
+      }
+      expect(readFileSync(join(ceiling, ".omp", "agents", "ceiling.md"), "utf8")).toContain(MARKER);
+      expect(readFileSync(join(ceiling, "AGENTS.md"), "utf8")).toContain(MARKER);
+      expect(readFileSync(join(outer, ".agents", "rules", "above.md"), "utf8")).toContain(MARKER);
+      expect(readFileSync(join(outer, "AGENTS.md"), "utf8")).toContain(MARKER);
+
+      await quarantine.restore();
+      quarantine = undefined;
+      expect(readFileSync(join(cwd, ".cursor", "rules", "own.mdc"), "utf8")).toContain(MARKER);
+      expect(readFileSync(join(below, ".claude", "CLAUDE.md"), "utf8")).toContain(MARKER);
+    } finally {
+      await quarantine?.restore();
       rmSync(outer, { recursive: true, force: true });
     }
   });
