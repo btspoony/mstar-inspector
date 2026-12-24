@@ -2,8 +2,10 @@ import type { BotScope } from "../dashboard/apps-store";
 import type { DashboardD1 } from "../dashboard/users";
 import {
   decodeWorkspacePlanRows,
+  resolveSharedBotEligibilityForPlan,
   UNLIMITED_PLAN_ID,
   workspacePlanStatement,
+  type FreeSharedBotEligibility,
   type PlanLimits,
 } from "../dashboard/entitlement";
 import type { ReviewTargetRow } from "../dashboard/targets-store";
@@ -243,6 +245,7 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
 
   let reads: SharedBotReads | null = null;
   let plan: PlanLimits | null = null;
+  let eligibility: FreeSharedBotEligibility | null = null;
   let planBlocked = false;
   let capabilityBlocked = false;
   let botBlocked: string | null = null;
@@ -260,6 +263,18 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
 
     plan ??= await readSharedBotPlan(db, target.workspace_id, now);
     if (!plan.sharedBotAllowed) {
+      capabilityBlocked = true;
+      continue;
+    }
+
+    eligibility ??= await resolveSharedBotEligibilityForPlan(
+      db,
+      target.workspace_id,
+      plan,
+      mode,
+      now,
+    );
+    if (!eligibility.allowed) {
       capabilityBlocked = true;
       continue;
     }

@@ -8,6 +8,7 @@ import {
   PRO_PLAN_ID,
   isFreeTierPlan,
   resolveWorkspacePlan,
+  type FreeSharedBotEligibility,
   type PlanLimits,
 } from "./entitlement";
 import {
@@ -228,7 +229,8 @@ export type ReplaceInstallChainInput = {
   appId: string;
   workspaceId: string;
   botIds: readonly string[];
-  // Routes pass the resolved plan capability; older store callers default to allowed.
+  // Routes pass the evaluator's verdict; direct store callers may pass the flag.
+  sharedBotEligibility?: Pick<FreeSharedBotEligibility, "allowed">;
   sharedBotAllowed?: boolean;
 } & ({ confirmInstallation: true; actorUserId: string } | { confirmInstallation?: false });
 
@@ -2918,7 +2920,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .first<{ present: number }>();
       if (own === null) return "not_installer";
 
-      const sharedBotAllowed = input.sharedBotAllowed ?? true;
+      const sharedBotAllowed = input.sharedBotEligibility?.allowed ?? input.sharedBotAllowed ?? true;
       if (!sharedBotAllowed) {
         const unownedShared = await db
           .prepare(
