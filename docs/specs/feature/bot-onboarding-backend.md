@@ -109,7 +109,6 @@ type FreeSharedBotEligibility = {
 | `mode === "self-hosted"` | `{ allowed: true, reason: "not_in_plan", minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null }` — no setting read |
 | any plan other than `free` | `allowed` is the resolved plan's `sharedBotAllowed`; `reason` is `eligible` when allowed, else `not_in_plan`; `currentAccountAgeDays` and `remainingDays` are `null`; `minGithubAgeDays` is the input (the loader supplies `30` for SaaS `Pro` / `Unlimited`) |
 | SaaS `free`, platform switch off | `disabled_by_platform` (takes precedence over age, plan capability and unverified age) |
-| SaaS `free`, plan capability off | `not_in_plan` |
 | SaaS `free`, `minGithubAgeDays <= 0` | `eligible` (age check disabled) |
 | SaaS `free`, owner `github_created_at` missing/malformed | `account_age_unverified`, `currentAccountAgeDays: null`, `remainingDays: null` |
 | SaaS `free`, `currentAccountAgeDays >= minGithubAgeDays` | `eligible`, `remainingDays: 0` |
@@ -119,19 +118,29 @@ type FreeSharedBotEligibility = {
 the min-age setting and the owner's `github_created_at` only when
 `mode === "saas" && plan.id === "free"`. The owner is the earliest workspace
 member with `role = 'owner'` (`WORKSPACE_OWNER_GITHUB_CREATED_AT_SQL`). The
-platform switch input is the already-resolved `plan.sharedBotAllowed`.
+platform switch input is the already-resolved `plan.sharedBotAllowed`. For SaaS
+`free`, `plan.sharedBotAllowed` is the live platform switch, so a separate
+plan-capability `not_in_plan` verdict is unreachable.
 
-**Boundaries.** Every surface returns `shared_bot_eligibility` alongside
-`shared_bot_allowed` (`eligibility.allowed`) and filters inventory by the same
-verdict; `own` bots are never gated.
+**Rollout.** Existing Free workspaces whose owner's `users.github_created_at`
+is `NULL` fail closed as `account_age_unverified` until that owner's next OAuth
+sign-in captures it; this change ships no backfill.
+
+**Boundaries.** Every boundary applies the same verdict. Gated read responses
+and `shared_bot_not_in_plan` refusals carry `shared_bot_eligibility`;
+capability-carrying responses also carry `shared_bot_allowed`
+(`eligibility.allowed`). `own` bots are never gated; list and setup surfaces
+keep shared rows visible and mark each row's `eligible` (`true` for own bots,
+`eligibility.allowed` for shared rows).
 
 | Surface | Behaviour |
 |---|---|
-| `GET /api/review-bots` (`usableBotsRead`) | When ineligible, drops non-owned shared bots from `bots` (`workspace_id === workspaceId` only). Returns top-level `shared_bot_allowed`, `shared_bot_eligibility` and `review_estimates`; each bot row carries `standardCostMicros`. |
-| `GET /api/apps/:appId/installation-setup` (`appInstallationSetupRoute`) | Offers only the workspace's own bots when ineligible; already-selected shared bots stay in `retained_bots` so a downgraded/blocked workspace can keep or remove them. Returns `shared_bot_allowed`, `shared_bot_eligibility` and `review_estimates`. |
+| `GET /api/review-bots` (`usableBotsRead`) | Keeps shared Bot rows for a gated Free owner with per-row `eligible: false` (own bots `eligible: true`); `shared_bot_allowed` is `eligibility.allowed`. Returns top-level `shared_bot_eligibility` and `review_estimates`; each bot row carries `standardCostMicros`. |
+| `GET /api/apps/:appId/installation-setup` (`appInstallationSetupRoute`) | Keeps shared Bot rows with per-row `eligible: false` for a gated Free owner (own bots `eligible: true`); `retained_bots` is a legacy always-empty compatibility field. Returns `shared_bot_allowed`, `shared_bot_eligibility` and `review_estimates`. |
 | `GET /api/review-bots/:botId/bot` (`appBotRoute`) | Evaluates the same verdict from the batched plan, min-age and owner reads. A non-owned shared bot when ineligible answers `404 { error: "unknown app" }`; an owned bot is always readable. |
-| `PATCH /api/apps/:appId/chain` (`appChainRoute`) and `replaceInstallChain` | Passes `sharedBotEligibility` to the store. `replaceInstallChain` uses its `allowed` as `sharedBotAllowed`; a new non-owned shared bot mount is refused with `shared_bot_not_in_plan` both before the batch and inside the in-batch `unadmitted` predicate, while an already-mounted shared bot stays admitted. An ineligible request answers `400 { error: "shared_bot_not_in_plan", key: "apps.installation.sharedBotNotInPlan", shared_bot_allowed: false, shared_bot_eligibility }`. A successful save returns both fields. |
-| `POST /api/setup/complete` (`setupCompleteRoute`) | Resolves the same eligibility and passes it to `replaceInstallChain({ confirmInstallation: true })`; a refused shared bot answers `400 { error: "shared_bot_not_in_plan", shared_bot_allowed, shared_bot_eligibility }` before any target write. |
+| `PATCH /api/apps/:appId/chain` (`appChainRoute`) and `replaceInstallChain` | Passes `sharedBotEligibility` to the store; `ReplaceInstallChainInput.sharedBotEligibility` is required (no fail-open default). `replaceInstallChain` uses its `allowed` as `sharedBotAllowed`; a new non-owned shared bot mount is refused with `shared_bot_not_in_plan` both before the batch and inside the in-batch `unadmitted` predicate, while an already-mounted shared bot stays admitted. An ineligible request answers `400 { error: "shared_bot_not_in_plan", key: "apps.installation.sharedBotNotInPlan", shared_bot_allowed: false, shared_bot_eligibility }`. A successful save returns both fields. |
+| `POST /api/setup/complete` (`setupCompleteRoute`) | Resolves the same eligibility and passes it to `replaceInstallChain({ confirmInstallation: true })`, then creates targets sequentially with `createAdmittedTarget`; a refused shared bot answers `400 { error: "shared_bot_not_in_plan", shared_bot_allowed, shared_bot_eligibility }` before any target write. A target-phase failure keeps the ticket cookie, and retrying the same request is idempotent: the chain replace converges and already-created repositories report in `duplicates`. |
+| `GET /api/settings/review-usage` (`reviewUsageReadRoute`) | Returns `shared_bot_eligibility` and `review_estimates`; `sharedBot` is `not-in-plan` when gated, otherwise `sharedBotAvailability(plan, ...)`. |
 | Webhook `selectReviewBot` | Selects an own bot or a `self-hosted` shared bot before any commercial read. For a non-own shared bot it checks `plan.sharedBotAllowed` and then `resolveSharedBotEligibilityForPlan`; a refusal sets `capabilityBlocked` and the final outcome is `{ kind: "refused", refusal: { kind: "shared-bot-not-included" } }` (the existing refusal type; no age-specific refusal is added). `Pro` and `Unlimited` pass the evaluator and continue to credit admission unchanged. |
 | Repository target creation (`POST /api/targets`, `addRepositories`) | Keeps the existing `checkEntitlement({ kind: "shared-bot" })` gate over the resolved plan's `sharedBotAllowed` (the live Free switch); own-bot chains short-circuit and no age input is read here. |
 
@@ -199,14 +208,17 @@ type ReviewEstimates = {
   `reviews = costMicros > 0 ? floor(spendable / costMicros) : 0`. Any invalid
   term or weight returns `null`.
 - Live basis: only `mode === "saas"` and a non-`unlimited` plan has a basis.
-  `readReviewEstimateBasis` finds the plan's covering catalog version at `now`
-  (returning `null` when absent), reads the live monthly quota profile
-  (`resolveWorkspaceMonthlyQuota`), the effective Credit position
-  (`resolveEffectiveCreditPosition`, with `spendableMicros = balanceMicros -
-  reservedMicros`) and the designated shared bot's multiplier (`1` for the
-  workspace's own bot, otherwise `review_bots.multiplier`; `1` when no shared
-  bot exists). Its terms and `includedCreditMicros` come from the covering
-  catalog version.
+  `readReviewEstimateBasis` uses the plan's covering `billing_catalog_versions`
+  row at `now`; when no covering row exists it derives the read-only planned
+  snapshot terms through `planBillingCatalogSnapshot` without writing. It reads
+  the live monthly quota profile (`resolveWorkspaceMonthlyQuota`), the effective
+  Credit position (`resolveEffectiveCreditPosition`, with `spendableMicros =
+  balanceMicros - reservedMicros`) and the designated shared bot's multiplier
+  (`1` for the workspace's own bot, otherwise `review_bots.multiplier`; `1`
+  when no shared bot exists). Its terms and `includedCreditMicros` come from the
+  covering or planned snapshot. The read is fail-soft: when quota or catalog
+  derivation cannot price the plan it returns `null` and logs a
+  `dashboard_settings` failure at stage `api_review_estimates`.
 - Mounting: `GET /api/review-bots` returns top-level `review_estimates` and a
   per-row `standardCostMicros` (`botStandardCostMicros` uses source `shared`
   for a shared bot and `byok` otherwise, with multiplier `1` for an own bot and
@@ -273,10 +285,11 @@ for a template/custom declaration, encrypted with the dashboard secretbox and
 existing AAD), writes the `default` model chain with `setModelChain`, and reads
 `readBotSetupReadiness`. Only `{ ready: true }` answers `201 { id, name,
 readiness, defaultChain }`; an unready bot or any error discards every row the
-attempt created (`discardQuickSetupBot` deletes `bot_provider_models`,
-`bot_provider_keys`, `bot_custom_provider_keys`, `bot_custom_providers`,
-`bot_model_chains`, `bot_model_chain_seats` and the `review_bots` row) before
-answering `500`/`400`, so a failed create leaves no orphan bot or key row. A
+attempt created (`deleteQuickSetupBot` in `src/dashboard/apps-store.ts` deletes
+`bot_provider_models`, `bot_provider_keys`, `bot_custom_provider_keys`,
+`bot_custom_providers`, `bot_model_chains`, `bot_model_chain_seats` and the
+`review_bots` row) before answering `500`/`400`, so a failed create leaves no
+orphan bot or key row. A
 custom/template declaration owns its provider id in readiness classification
 even when that id matches a retired builtin.
 
@@ -286,12 +299,16 @@ even when that id matches a retired builtin.
 `proveInstallationVisible` and `attachInstallations`, the callback still holds
 the in-memory `userToken` and calls `fetchUserInstallationRepositories(token,
 installationId)` once. It then drops the token; the token is never persisted,
-logged or echoed. A listing failure fails closed (`too_large` maps to the
-existing too-large response, others to `502`). Using `listRepoOccupancy`, the
-callback keeps repositories where `admin === true`: non-admin rows count toward
-`excludedNonAdminCount`; repositories already admitted to this workspace are
-marked `alreadyAdded` and kept; repositories occupied by another live workspace
-count toward `excludedOtherWorkspaceCount` and are omitted.
+logged or echoed. A listing failure does not fail the attach: after the
+attachment persists, the callback signs a compact `fallbackRequired: true`
+ticket with empty `adminRepoIds` and `repositories`, preserved identity and
+expiry, and zero exclusion counts, then answers the same `302` onboarding
+redirect — never the 413/502 "nothing was attached" error page. When the
+listing succeeds, using `listRepoOccupancy`, the callback keeps repositories
+where `admin === true`: non-admin rows count toward `excludedNonAdminCount`;
+repositories already admitted to this workspace are marked `alreadyAdded` and
+kept; repositories occupied by another live workspace count toward
+`excludedOtherWorkspaceCount` and are omitted.
 
 **Admit ticket cookie.** The callback signs the ticket into
 `__Host-mstar-setup-admit` (`SETUP_ADMIT_COOKIE`) and answers `302` to
@@ -304,10 +321,10 @@ workspaceId, appId, githubAppId, installationId, exp, adminRepoIds,
 repositories, excludedNonAdminCount, excludedOtherWorkspaceCount,
 fallbackRequired }`, with each repository `{ repo_id, owner, name,
 alreadyAdded }` and `exp` in epoch seconds. If the serialized cookie exceeds
-`SETUP_ADMIT_MAX_COOKIE_BYTES` (4096 bytes), the callback writes a compact
-signed ticket with `fallbackRequired: true`, empty `adminRepoIds` and
-`repositories`, and preserved identity, expiry and exclusion counts — it never
-truncates a repository list. `readSetupAdmitTicket` verifies the signature and
+`SETUP_ADMIT_MAX_COOKIE_BYTES` (4096 bytes), or the attach listing failed, the
+callback writes a compact signed ticket with `fallbackRequired: true`, empty
+`adminRepoIds` and `repositories`, and preserved identity, expiry and exclusion
+counts — it never truncates a repository list. `readSetupAdmitTicket` verifies the signature and
 validates every field and uniqueness constraint; it returns `invalid`,
 `expired` (expiry `<= floor(now/1000)`) or `valid` with the ticket.
 
@@ -347,14 +364,16 @@ confirmInstallation: true, actorUserId })`; refusals map to `403 forbidden`,
 `404 unknown_app`, `409 not_connected`, `400 invalid_selection`, `409
 bot_not_ready`, `400 chain_too_large`, `400 shared_bot_not_in_plan` (with
 `shared_bot_allowed` and `shared_bot_eligibility`) or `500 complete_failed`.
-For every `repoId` it calls `createAdmittedTarget({ ..., mode,
-recheckAppClaimability: true, repositoryProven: true })` and collects
-`created`, `duplicates` and `refused` outcomes (manager/app failures abort with
-the mapped error). On success it reads back the installation projection, expires
-the ticket cookie (`Max-Age=0`), and answers `200 { completed: true,
-installation, created, duplicates, refused }`. A failure before success leaves
-the ticket cookie intact so a retryable server failure can be retried with the
-same signed proof.
+After the chain save succeeds, it creates targets sequentially with
+`createAdmittedTarget({ ..., mode, recheckAppClaimability: true,
+repositoryProven: true })` and collects `created`, `duplicates` and `refused`
+outcomes (a thrown target write answers `500 complete_failed`; manager/app
+failures abort with the mapped error). On success it reads back the installation
+projection, expires the ticket cookie (`Max-Age=0`), and answers `200 {
+completed: true, installation, created, duplicates, refused }`. A failure
+before success — including a target-phase failure — leaves the ticket cookie
+intact; retrying the same signed request is idempotent because the chain replace
+converges and already-created repositories report in `duplicates`.
 
 ## Invariants
 
@@ -375,7 +394,12 @@ same signed proof.
   runtime switch changes append immutable catalog versions.
 - Tenant `review_estimates` payloads contain only Credits-domain fields
   (`byokRateBps`, `shared`, `byok`, `costMicros`, `reviews`) and never `rp`,
-  `rp_per_credit` or `base_*`; `Unlimited` and `self-hosted` return `null`.
+  `rp_per_credit` or `base_*`; `Unlimited` and `self-hosted` return `null`, a
+  SaaS plan without a covering snapshot uses read-only planned terms, and an
+  unpriceable plan fails soft to `null` with `api_review_estimates` logging.
+- List and setup responses keep shared Bot rows for a gated Free owner with
+  per-row `eligible: false` (own bots `eligible: true`); chain save, bot detail
+  and the webhook still refuse non-owned shared bots.
 - Quick Setup provider requests are `GET` only; the API key is never logged or
   persisted by verification, and a failed create leaves zero bot/key/chain rows.
 - `permissions.admin === true` is never weakened; the attach callback's
@@ -429,16 +453,16 @@ same signed proof.
   `appBotRoute`, `appChainRoute`, `reviewUsageReadRoute` (estimates and
   eligibility fields); `quickSetupGate`, `parseQuickSetupCustom`,
   `readQuickSetupBody`, `quickSetupVerifyRoute`, `quickSetupCreateRoute`,
-  `discardQuickSetupBot`, `QUICK_SETUP_CUSTOM_APIS`,
-  `QUICK_SETUP_BOT_TABLES`; `SETUP_ADMIT_COOKIE`,
+  `QUICK_SETUP_CUSTOM_APIS`; `SETUP_ADMIT_COOKIE`,
   `SETUP_ADMIT_MAX_AGE_SEC`, `SETUP_ADMIT_MAX_COOKIE_BYTES`,
   `encodeSetupAdmitCookie`, `readSetupAdmitTicket`, `setupAdmitStateRoute`,
   `setupCompleteRoute`; the attach branch of `appUserOAuthCallback`.
 - `src/dashboard/provider-verify.ts`: `QuickSetupVerifyTarget`,
   `verifyQuickSetupProviderKey`, `fetchDeclaredProviderModels`.
-- `src/dashboard/apps-store.ts`: `listRepoOccupancy`,
-  `ReplaceInstallChainInput.sharedBotEligibility` and the
-  `replaceInstallChain` shared-bot guard.
+- `src/dashboard/apps-store.ts`: `listRepoOccupancy`, `deleteQuickSetupBot`,
+  `QUICK_SETUP_BOT_TABLES`, `ReplaceInstallChainInput.sharedBotEligibility`
+  (required, no fail-open default) and the `replaceInstallChain` shared-bot
+  guard.
 - `src/dashboard/bot-setup-readiness.ts`: declaration-first custom/template
   provider validation in `classifyBotSetupReadiness`.
 - `src/worker/select-review-bot.ts`: the shared-bot eligibility check in
@@ -457,8 +481,9 @@ boundary changes; when the catalog materialization anchor or copy fields change;
 when the `review_estimates` field set, formula or mounted endpoint changes; when
 the Quick Setup allowlist, verification transport, readiness or rollback
 changes; or when the admit ticket payload, cookie attributes, expiry,
-`fallbackRequired` threshold, `admit-state` / `complete` request or response,
-or onboarding SPA admission changes. Billing and catalog rules also update
+`fallbackRequired` threshold or attach listing-failure fallback, `admit-state`
+/ `complete` request or response, or onboarding SPA admission changes. Billing
+and catalog rules also update
 `docs/specs/architecture/billing-and-credits.md`; plan resolution, shared-bot
 capability and deployment-mode behavior also update
 `docs/specs/architecture/entitlement-and-deployment-modes.md`; operator

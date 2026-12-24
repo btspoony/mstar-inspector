@@ -881,7 +881,9 @@ toggle card and a bounded numeric card with save, in-flight, success/error
 EN/ZH dictionary keys. The settings drive
 `resolveWorkspacePlan(s)` / `workspacePlanStatement` and the shared-bot
 eligibility in [entitlement and deployment modes](entitlement-and-deployment-modes.md)
-§ 5; the catalog append is in [billing and Credits](billing-and-credits.md).
+§ 5; an owner whose `users.github_created_at` is `NULL` fails closed as
+`account_age_unverified` until the next OAuth sign-in, with no backfill. The
+catalog append is in [billing and Credits](billing-and-credits.md).
 
 ### 4. Platform audit
 

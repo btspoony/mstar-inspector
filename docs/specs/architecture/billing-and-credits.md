@@ -269,12 +269,17 @@ pure Credits projection over the live monthly quota profile weights, the
 covering catalog version's `rp_per_credit` and `byok_rate_bps`, the designated
 shared bot's multiplier and the workspace's spendable Credits (`balanceMicros -
 reservedMicros`), computed by `buildReviewEstimates` with the shared
-`creditPriceMicros` BigInt arithmetic. The same `review_estimates` payload is
-mounted on `GET /api/settings/review-usage`, `GET /api/apps/:appId/installation-setup`
-and `GET /api/review-bots` (the bot list additionally carries each row's
-`standardCostMicros`). `Unlimited` and `self-hosted` report `null`; the
-projection contains only `byokRateBps`, `shared` and `byok` with `costMicros` /
-`reviews` and no `rp`, `rp_per_credit` or `base_*` key.
+`creditPriceMicros` BigInt arithmetic. When no covering `billing_catalog_versions`
+row exists, `readReviewEstimateBasis` derives the read-only planned snapshot
+terms through `planBillingCatalogSnapshot` without writing; when quota or
+catalog derivation cannot price the plan the basis fails soft to `null` and logs
+a `dashboard_settings` failure at stage `api_review_estimates`. The same
+`review_estimates` payload is mounted on `GET /api/settings/review-usage`,
+`GET /api/apps/:appId/installation-setup` and `GET /api/review-bots` (the bot
+list additionally carries each row's `standardCostMicros`). `Unlimited` and
+`self-hosted` report `null`; the projection contains only `byokRateBps`, `shared`
+and `byok` with `costMicros` / `reviews` and no `rp`, `rp_per_credit` or `base_*`
+key.
 
 On `GET /api/billing/catalog`, `free`'s `sharedBotAllowed` is the live
 `platform.free_shared_bot_allowed` switch. `billingCatalogRoute` first calls
@@ -380,7 +385,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `/api/billing/ledger` and `/api/billing/lots` are additive, bounded and zero-write: each returns at most `limit` rows, a `nextCursor` only when a further row exists and no total, and neither changes `GET /api/billing`'s shape. A lots row's `status` and the `status` filter are decided at one instant, expiry first.
 - The commercial catalog is immutable once sold; no spec, route or writer reprices a historical period.
 - The Free shared-bot switch reaches the catalog only as an appended immutable version (`materializeFreeSharedBotAllowed`); `plans` and historical `billing_catalog_versions` rows are never updated, and `GET /api/billing` stays zero-write.
-- `review_estimates` is a pure Credits-domain projection: `Unlimited` and `self-hosted` report `null`, and no `rp`, `rp_per_credit` or `base_*` key appears in it.
+- `review_estimates` is a pure Credits-domain projection: `Unlimited` and `self-hosted` report `null`, a SaaS plan without a covering snapshot uses read-only planned terms, an unpriceable plan fails soft to `null` with `api_review_estimates` logging, and no `rp`, `rp_per_credit` or `base_*` key appears in it.
 - Self-hosted performs no billing read, issues no outbound billing call, mounts no handoff or webhook route and debits no Credits. Operator `unlimited` is non-commercial in every deployment.
 - An Ops control-plane credential exists in plaintext only in the `201` answer that minted it: `ops_control_plane_keys` stores a `secretbox` envelope bound to its row id, and no list, audit row, log or error answer carries the secret or the ciphertext.
 - A Top-Up purchase is granted only from a pinned `billing_topup_catalog_versions` row with `amountCents === priceCents × quantity`; a pack price reaches the database only through the signed catalog webhook, never through an operator route or a client body.
@@ -430,7 +435,7 @@ The financial split is structural: `InsufficientCreditsError` and `BillingAuthor
 - `migrations/0175_billing_topup_packs.sql`: `billing_topup_packs` (seeded `topup_100`), the immutable `billing_topup_catalog_versions`, `billing_topup_purchases`, and the rebuilt `billing_gateway_commands` whose `kind` admits `credit.top_up_checkout` with all eleven existing columns preserved.
 
 - `src/store/billing-catalog.ts`: `materializeFreeSharedBotAllowed` and `FreeSharedBotCatalogOutcome` — the Free shared-bot switch append into `billing_catalog_versions`.
-- `src/store/review-credits.ts`, `src/dashboard/quota-faces.ts`: `buildReviewEstimates`, `ReviewEstimates`, `readReviewEstimateBasis`, `reviewEstimatesFor`, `botStandardCostMicros` behind the tenant `review_estimates` payload.
+- `src/store/review-credits.ts`, `src/dashboard/quota-faces.ts`: `buildReviewEstimates`, `ReviewEstimates`, `readReviewEstimateBasis` (covering or read-only planned snapshot terms; fail-soft `null` with `api_review_estimates` logging), `reviewEstimatesFor`, `botStandardCostMicros` behind the tenant `review_estimates` payload.
 
 ## Change obligations
 

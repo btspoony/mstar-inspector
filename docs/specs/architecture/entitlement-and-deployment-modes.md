@@ -278,29 +278,33 @@ currentAccountAgeDays, remainingDays }` with reasons `eligible`,
 `unlimited` and own bots are never age-blocked, and `self-hosted` always answers
 `{ allowed: true, reason: "not_in_plan", minGithubAgeDays: 0,
 currentAccountAgeDays: null, remainingDays: null }` without reading the
-settings. Every gated dashboard response carries `shared_bot_allowed`
-(`eligibility.allowed`) and `shared_bot_eligibility` (the full verdict); the
-webhook enqueue gate applies the same verdict after the capability and returns
-the existing `shared-bot-not-included` refusal when either fails.
+settings. Every boundary applies the same verdict: gated read responses and
+`shared_bot_not_in_plan` refusals carry `shared_bot_eligibility` (the full
+verdict), capability-carrying responses also carry `shared_bot_allowed`
+(`eligibility.allowed`), and `reviewUsageReadRoute` reports
+`sharedBot: "not-in-plan"` when gated. The webhook enqueue gate applies the
+same verdict after the capability and returns the existing
+`shared-bot-not-included` refusal when either fails.
 
 The same resolved capability and Free eligibility verdict gate the dashboard's
 shared-bot reads and mounts, with no second plan check:
 
 - **List and setup.** `usableBotsRead` (`GET /api/review-bots`) and
   `appInstallationSetupRoute` (`GET /api/apps/:appId/installation-setup`) resolve
-  the plan and eligibility with the request mode and, when the verdict is not
-  allowed, drop every row whose `workspace_id` is not the calling workspace.
-  The list response carries `shared_bot_allowed` and `shared_bot_eligibility`,
-  which the SPA parser requires; the setup response carries the same keys plus
-  `review_estimates`, and `retained_bots` keeps an already-selected shared bot
-  visible for downgrade keep/remove. A workspace's own bots stay listed either
-  way.
+  the plan and eligibility with the request mode and keep shared Bot rows
+  visible for a gated Free owner, marking each row `eligible: false` (own bots
+  are `eligible: true`). The list response carries `shared_bot_allowed` and
+  `shared_bot_eligibility`, which the SPA parser requires; the setup response
+  carries the same keys plus `review_estimates`, with `retained_bots` kept as a
+  legacy always-empty compatibility field. A workspace's own bots stay listed
+  either way.
 - **Bot detail.** `appBotRoute` (`GET /api/review-bots/:botId/bot`) answers the
   same `404 { error: "unknown app" }` as an absent bot for a non-owned
   `scope = 'shared'` bot when the verdict is not allowed; an owned bot is never
   gated.
 - **Chain writes.** `appChainRoute` passes the eligibility verdict into
-  `replaceInstallChain` (`sharedBotEligibility`). A NEW non-owned shared bot
+  `replaceInstallChain` (`sharedBotEligibility`); the input is required with no
+  fail-open default. A NEW non-owned shared bot
   mount is refused with `400 { error: "shared_bot_not_in_plan", key:
   "apps.installation.sharedBotNotInPlan", shared_bot_allowed: false,
   shared_bot_eligibility }`, checked by a pre-batch refusal and by the in-batch
@@ -308,12 +312,14 @@ shared-bot reads and mounts, with no second plan check:
   already-mounted shared bot (mounted before a downgrade or before the age gate)
   stays admitted in both, so the chain can still be read, kept or reduced to
   remove it; owned bots keep their existing rules.
-- **SPA.** No Free surface lists a non-owned shared bot: `BotsPage`, the App
-  detail add-bot dialog and the installation flow read the filtered endpoints
-  above, so with `shared_bot_allowed === false` the shared group holds zero
-  non-owned rows and the owned section stays. The boundary is explained, not
-  hidden. `BotsPage` always renders the shared section header (count `0` on
-  Free) and renders one full-width notice row (`shared-free-notice`) in it;
+- **SPA.** `BotsPage` reads `shared_bot_allowed` and hides the shared group when
+  it is false, so the shared section holds zero rendered non-owned rows and the
+  owned section stays; the App detail add-bot dialog and the installation flow
+  also read `shared_bot_allowed` for their Free notes. The server list/setup
+  endpoints keep shared rows marked `eligible: false` for a gated Free owner
+  while chain save, bot detail and the webhook stay fail-closed. The boundary is
+  explained, not hidden. `BotsPage` always renders the shared section header
+  (count `0` on Free) and renders one full-width notice row (`shared-free-notice`) in it;
   the installation flow's Bots step renders a `role="note"` callout
   (`install-free-callout`) above the step body; the App detail add-bot dialog
   renders a footer note (`add-bot-free-note`). Each states that Free excludes
@@ -353,10 +359,14 @@ never from the plan display name or the usage payload. `GET /api/settings/review
   micro-Credits, never count × illustrative rate). It also carries
   `review_estimates`: the pure Credits projection defined in
   [bot onboarding backend](../feature/bot-onboarding-backend.md), `null` for
-  `unlimited` and `self-hosted`. Legacy `quota`, counts and
-  `sharedBot` fields stay on the payload for compatibility; the tenant view never
-  renders the RP `quota` block, and self-hosted returns a zero breakdown without
-  reading billing data.
+  `unlimited` and `self-hosted`; `readReviewEstimateBasis` uses the covering
+  catalog row or, when absent, the read-only planned snapshot terms, and fails
+  soft to `null` with `api_review_estimates` logging when the plan cannot be
+  priced. The payload also carries `shared_bot_eligibility`; legacy `quota`,
+  counts and `sharedBot` fields stay on the payload for compatibility, with
+  `sharedBot: "not-in-plan"` when the Free verdict is gated. The tenant view
+  never renders the RP `quota` block, and self-hosted returns a zero breakdown
+  without reading billing data.
 
 `entitlement` stays outside both `ATTRIBUTION_EXCLUDED_STAGES` and
 `PAGING_EXCLUDED_STAGES`: its rows remain visible on the dashboard and count
@@ -690,8 +700,10 @@ Credit authorization decides whether a SaaS review may start and what it costs.
   disables). `Pro`, `unlimited`, `self-hosted` and own bots are never
   age-blocked; `self-hosted` answers `{ allowed: true, reason: "not_in_plan",
   minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null }`
-  without a commercial read; every gated response carries both
-  `shared_bot_allowed` and `shared_bot_eligibility`.
+  without a commercial read; gated read responses and `shared_bot_not_in_plan`
+  refusals carry `shared_bot_eligibility`, capability-carrying responses also
+  carry `shared_bot_allowed`, and list/setup rows carry per-row `eligible`
+  (`true` for own bots, `eligibility.allowed` for shared rows).
 - Workspace soft deletion and `PLATFORM_OPERATORS` / `isPlatformOperator` parsing are unchanged.
 - Unlimited means `null`, never a numeric sentinel.
 - Every plan verdict is minted by `checkEntitlement` in
@@ -713,26 +725,26 @@ Credit authorization decides whether a SaaS review may start and what it costs.
 - `src/worker/index.ts` + `src/worker/handlers.ts`: the enqueue refusal (`deliveryOutcomeFromWebhook`, `handleReviewJob`, `DeliveryRefusal`).
 - `src/dashboard/invite-store.ts`: `createInvite`, `acceptInvite`, seat/free-slot SQL guards.
 - `src/dashboard/workspace-store.ts`: `createWorkspace` and subscription writes.
-- `src/dashboard/index.ts`: members/invite routes, the target creation refusal (`targetCreateRoute`) and plan rendering; the shared-bot eligibility boundaries (`usableBotsRead`, `appInstallationSetupRoute`, `appBotRoute`, `appChainRoute`, `setupCompleteRoute`), `review_estimates` mounting (`reviewUsageReadRoute`, `usableBotsRead`, `appInstallationSetupRoute`), Quick Setup (`quickSetupGate`, `quickSetupVerifyRoute`, `quickSetupCreateRoute`, `discardQuickSetupBot`) and single-OAuth admission (`encodeSetupAdmitCookie`, `readSetupAdmitTicket`, `setupAdmitStateRoute`, `setupCompleteRoute`).
+- `src/dashboard/index.ts`: members/invite routes, the target creation refusal (`targetCreateRoute`) and plan rendering; the shared-bot eligibility boundaries (`usableBotsRead`, `appInstallationSetupRoute`, `appBotRoute`, `appChainRoute`, `setupCompleteRoute`), `review_estimates` mounting (`reviewUsageReadRoute`, `usableBotsRead`, `appInstallationSetupRoute`), Quick Setup (`quickSetupGate`, `quickSetupVerifyRoute`, `quickSetupCreateRoute`) and single-OAuth admission (`encodeSetupAdmitCookie`, `readSetupAdmitTicket`, `setupAdmitStateRoute`, `setupCompleteRoute`).
 - `src/spa/pages/WorkspacePlanUsage.tsx` and `src/spa/pages/workspace-plan-usage-model.ts`: the adaptive Plan & Usage tab (plan hero, allowance, usage breakdown, subscription controls and the workspace-targeted `billingActionLabels` / `deriveBillingReturnNotice`) and its pure commercial-state discriminator `derivePlanUsageView`.
 - `src/spa/pages/WorkspaceSettingsPage.tsx`: the URL-synced tab matrix (`WorkspaceSettingsTab`, `parseWorkspaceSettingsTab`).
 - `src/spa/components/SettingsRow.tsx` and `src/spa/pages/WorkspaceSettingsPage.tsx`: the shared inline-edit configuration row, the read-only default-policy row, and the separate danger section.
 - `src/spa/components/WorkspaceSwitcher.tsx`: the top-bar plan chip and the per-workspace option pills; `switchWorkspace` drops the billing return keys on a switch and keeps `tab`.
-- `src/spa/pages/BotsPage.tsx`, `src/spa/pages/AppInstallationFlow.tsx` and `src/spa/pages/AppDetailPage.tsx`: the Free shared-bot explanatory notes (`bots.sharedFree.*`) over the filtered lists.
+- `src/spa/pages/BotsPage.tsx`, `src/spa/pages/AppInstallationFlow.tsx` and `src/spa/pages/AppDetailPage.tsx`: the Free shared-bot explanatory notes (`bots.sharedFree.*`) over the list/setup payloads and `shared_bot_allowed`.
 - `src/worker/env.ts`: `deploymentModeOf`.
 - `src/store/usage-store.ts`: `chargeUsage` (the one batch: the month's binding plus the priced row), `sumMonthlyRp` (a month's RP, whole or per bot), `readMonthlyRp` and `readMonthlyRpByWorkspace` (the month aggregate and its shared/own split).
 - `src/store/review-credits.ts`: `authorizeReviewExecution` (the pre-start commercial reservation), `releaseCreditAuthorization` and the pure `buildReviewEstimates` / `ReviewEstimates` projection.
 - `src/pipeline/review-attempt-execution.ts`: `preflightPrepareCredit`, `InsufficientCreditsError` and `BillingAuthorizationError` (the financial split from the non-blocking metering boundary).
 - `src/store/quota-store.ts`: `resolveQuotaProfile` (the profile in force), `resolveWorkspaceQuotaProfile` (THE resolver over the binding), `resolveWorkspaceMonthlyQuota`, `readBotMultiplier`, `rpFor`, `quotaMonth`, `quotaSpent`, `quotaStartsOn`.
 - `src/worker/select-review-bot.ts`: `selectReviewBot` (the relay: chain order, the own-bot zero-read shortcut, then for a shared bot the plan capability, `resolveSharedBotEligibilityForPlan`, Credit admission by the covering catalog rate against spendable Credits, and the bot month), `readChain`, `RelayRefusal`, `RelayOutcome`.
-- `src/dashboard/quota-faces.ts`: the tenant quota face's read of the same resolver; `readReviewEstimateBasis`, `reviewEstimatesFor` and `botStandardCostMicros` for the `review_estimates` projection.
+- `src/dashboard/quota-faces.ts`: the tenant quota face's read of the same resolver; `readReviewEstimateBasis` (covering or read-only planned snapshot terms; fail-soft `null` with `api_review_estimates` logging), `reviewEstimatesFor` and `botStandardCostMicros` for the `review_estimates` projection.
 - `src/admin/quota-versions.ts`: the version list, `uncoveredPlanIds`, `previewQuotaImpact` (which counts only unbound workspaces).
 - `migrations/0031_plans_usage.sql`, `migrations/0032_unlimited_plan.sql`, `migrations/0061_plan_shared_bot_allowed.sql`: catalogue, nullable column, capability.
 - `migrations/0176_user_github_created_at.sql`: nullable `users.github_created_at`; `src/dashboard/oauth.ts` `fetchGitHubUser` captures it and `src/dashboard/users.ts` `updateUserGithubCreatedAt` persists it with `COALESCE`.
 - `migrations/0063_quota_profiles.sql`, `migrations/0064_usage_events_rp.sql`: the profile tables, the `apps_per_workspace` seed (the live cap for plans other than `free`/`pro` — §1), and the metered ledger column.
 - `migrations/0117_usage_events_bot_id.sql`, `migrations/0119_workspace_quota_binding.sql`, `migrations/0120_quota_profile_source_drop.sql`, `migrations/0121_quota_base_large.sql`, `migrations/0122_bot_quota_overrides.sql`, `migrations/0123_review_failures_quota_scope.sql`: bot attribution, the per-workspace month binding and its backfill, the dropped source multipliers, the large base and 1000-RP credit, the per-workspace bot ceiling, and the quota refusal's `quota_scope`/`quota_bot_id`.
 - `migrations/0065_usage_events_source.sql`: the charge-time source; older NULL sources remain unattributed in the monthly split.
-- `src/dashboard/apps-store.ts`: `createApp` write-time App cap and conditional ownership insert.
+- `src/dashboard/apps-store.ts`: `createApp` write-time App cap and conditional ownership insert; `deleteQuickSetupBot` / `QUICK_SETUP_BOT_TABLES` for failed Quick Setup cleanup; `listRepoOccupancy`, `ReplaceInstallChainInput.sharedBotEligibility` (required) and the `replaceInstallChain` shared-bot guard.
 - `src/contracts/failure-stages.ts` + `src/worker/sweep.ts`: separate dashboard/paging exclusions and the grouped infrastructure failure read.
 
 ## Change obligations
