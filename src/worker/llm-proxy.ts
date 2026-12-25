@@ -46,11 +46,12 @@ import {
   DEFAULT_LLM_PROXY_POLICY,
   type LlmProxyPolicy,
 } from "../../packages/shared/src/llm-proxy-policy";
-import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
+import { REDACTED, redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { redactSecretShapes } from "../../packages/shared/src/secret-shapes";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import {
   chargeUsage,
+  hasUsageEventForExecutionToken,
   segmentExecutionToken,
   type AuthorizedCredit,
   type ChargeRefusal,
@@ -283,6 +284,63 @@ function concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
   return out;
 }
 
+type ChunkScrubState = { pending: Uint8Array };
+
+function findFormAt(buf: Uint8Array, index: number, forms: readonly Uint8Array[]): number {
+  for (const form of forms) {
+    if (index + form.byteLength > buf.length) continue;
+    let matches = true;
+    for (let j = 0; j < form.byteLength; j += 1) {
+      if (buf[index + j] !== form[j]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return form.byteLength;
+  }
+  return 0;
+}
+
+/**
+ * Streaming-safe exact-secret scrub: keeps at most (longest form - 1) bytes of
+ * carry-over so a secret split across chunks is still replaced.
+ */
+function scrubChunkBytes(
+  state: ChunkScrubState,
+  chunk: Uint8Array,
+  forms: readonly Uint8Array[],
+  replacement: Uint8Array,
+): Uint8Array[] {
+  const buf = concatBytes(state.pending, chunk);
+  const maxLen = forms.reduce((max, form) => Math.max(max, form.byteLength), 0);
+  const out: Uint8Array[] = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    let foundIndex = -1;
+    let foundLen = 0;
+    for (let i = pos; i < buf.length; i += 1) {
+      const len = findFormAt(buf, i, forms);
+      if (len > 0) {
+        foundIndex = i;
+        foundLen = len;
+        break;
+      }
+    }
+    if (foundIndex >= 0) {
+      if (foundIndex > pos) out.push(buf.slice(pos, foundIndex));
+      out.push(replacement);
+      pos = foundIndex + foundLen;
+      continue;
+    }
+    const safeEnd = Math.max(pos, buf.length - Math.max(0, maxLen - 1));
+    if (safeEnd > pos) out.push(buf.slice(pos, safeEnd));
+    pos = safeEnd;
+    break;
+  }
+  state.pending = pos >= buf.length ? new Uint8Array(0) : buf.slice(pos);
+  return out;
+}
+
 type SseReadState = { pending: Uint8Array };
 
 type SseFrameRead =
@@ -344,6 +402,8 @@ type FirstByteOptions = {
   forms: readonly string[];
   isSse: boolean;
   maxFrameBytes: number;
+  /** Scrub non-SSE chunks with bounded carry-over (alias mode); legacy forwards raw. */
+  scrubChunks?: boolean;
   onPostFirstByteError: (reason: "post_first_byte") => Promise<void>;
   /** Best-effort usage capture: each complete SSE frame, or the first non-SSE chunk. */
   onResponseText?: (text: string) => void;
@@ -465,6 +525,64 @@ async function createFirstByteStream(
     return { ok: false, reason: "connect_reset", timeout: false };
   }
   opts.onResponseText?.(decoder.decode(firstChunk));
+  if (opts.scrubChunks === true) {
+    const formsBytes = opts.forms
+      .filter((form) => form !== "")
+      .map((form) => encoder.encode(form));
+    const replacement = encoder.encode(REDACTED);
+    const scrubState: ChunkScrubState = { pending: new Uint8Array(0) };
+    const queued: Uint8Array[] = [];
+    const pushChunk = (chunk: Uint8Array): void => {
+      for (const piece of scrubChunkBytes(scrubState, chunk, formsBytes, replacement)) {
+        if (piece.byteLength > 0) queued.push(piece);
+      }
+    };
+    pushChunk(firstChunk);
+    let finished = false;
+    let ended = false;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        while (!finished) {
+          if (queued.length > 0) {
+            controller.enqueue(queued.shift()!);
+            return;
+          }
+          if (ended) {
+            finished = true;
+            await opts.onStreamClosed?.();
+            controller.close();
+            return;
+          }
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              ended = true;
+              if (scrubState.pending.byteLength > 0) {
+                queued.push(scrubState.pending);
+                scrubState.pending = new Uint8Array(0);
+              }
+              continue;
+            }
+            if (value !== undefined && value.byteLength > 0) pushChunk(value);
+          } catch (error) {
+            if (finished) return;
+            finished = true;
+            await cancelReader(reader);
+            await opts.onPostFirstByteError("post_first_byte");
+            controller.error(error instanceof Error ? error : new Error("upstream stream error"));
+            return;
+          }
+        }
+      },
+      async cancel() {
+        const wasFinished = finished;
+        finished = true;
+        await cancelReader(reader);
+        if (!wasFinished) await opts.onStreamClosed?.();
+      },
+    });
+    return { ok: true, body: stream };
+  }
   const first = firstChunk;
   let firstSent = false;
   let finished = false;
@@ -601,8 +719,40 @@ type ProxyCallLedgerRow = {
   tokenUsageJson: string | null;
 };
 
+const USAGE_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+/**
+ * Keep only validated numeric token-usage fields (finite, non-negative) and
+ * nested usage-like maps; every string/array/other value is dropped so an
+ * upstream can never smuggle arbitrary text into the ledger.
+ */
+function sanitizeTokenUsage(value: unknown, depth: number): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || depth > 4) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!USAGE_KEY_RE.test(key)) continue;
+    if (typeof entry === "number") {
+      if (!Number.isFinite(entry) || entry < 0 || !/token/i.test(key)) continue;
+      out[key] = entry;
+      continue;
+    }
+    if (
+      entry !== null &&
+      typeof entry === "object" &&
+      !Array.isArray(entry) &&
+      /token|usage|cache|detail/i.test(key)
+    ) {
+      const nested = sanitizeTokenUsage(entry, depth + 1);
+      if (nested !== undefined) out[key] = nested;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Best-effort, unbuffered usage extraction from a complete SSE frame or JSON chunk. */
-function extractUsageJson(text: string): string | null {
+function extractUsageJson(text: string, forms: readonly string[]): string | null {
   const parse = (raw: string): string | null => {
     const trimmed = raw.trim();
     if (trimmed === "" || trimmed === "[DONE]") return null;
@@ -612,7 +762,9 @@ function extractUsageJson(text: string): string | null {
       if (!("usage" in parsed)) return null;
       const usage = parsed.usage;
       if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return null;
-      return JSON.stringify(usage);
+      const sanitized = sanitizeTokenUsage(usage, 0);
+      if (sanitized === undefined) return null;
+      return redactExactSecrets(JSON.stringify(sanitized), forms);
     } catch {
       return null;
     }
@@ -712,6 +864,24 @@ async function ensureSegmentCharged(
 
   let authorization: AuthorizedCredit | undefined;
   let charge: { charged: boolean; refused?: ChargeRefusal };
+  const logBillingFailure = (event: string, error?: unknown): void => {
+    try {
+      deps.log?.(
+        {
+          event,
+          attempt_id: record.attemptId,
+          bot_id: alias.botId,
+          segment_id: segmentId,
+          ...(error === undefined
+            ? {}
+            : { error: error instanceof Error ? error.message : String(error) }),
+        },
+        "llm proxy segment billing failed",
+      );
+    } catch {
+      // Diagnostic only: a log failure never changes the proxy response.
+    }
+  };
   try {
     if (mode === "saas") {
       const decision = await authorizeReviewExecution(db, {
@@ -748,21 +918,41 @@ async function ensureSegmentCharged(
       ...(authorization === undefined ? {} : { creditAuthorization: authorization }),
       decision: { attemptId: record.attemptId, providerConfigDigest: record.configDigest },
     });
-  } catch {
+  } catch (error) {
+    logBillingFailure("proxy_segment_billing_failed", error);
     if (authorization !== undefined) {
       await releaseCreditAuthorization(db, executionToken).catch(() => undefined);
     }
     return { ok: false, status: 503, code: "billing_unavailable" };
   }
 
-  if (!charge.charged && charge.refused !== undefined) {
-    if (authorization !== undefined) await releaseCreditAuthorization(db, executionToken);
-    const insufficient = charge.refused === "insufficient-credits";
-    return {
-      ok: false,
-      status: insufficient ? 402 : 503,
-      code: insufficient ? "billing_refused" : "billing_unavailable",
-    };
+  if (!charge.charged) {
+    if (charge.refused === undefined) {
+      // Unproven non-charge: only a durable usage row proves a replay landed.
+      let proven = false;
+      try {
+        proven = await hasUsageEventForExecutionToken(db, executionToken);
+      } catch (error) {
+        logBillingFailure("proxy_segment_billing_unproven_error", error);
+      }
+      if (!proven) {
+        logBillingFailure("proxy_segment_billing_unproven");
+        if (authorization !== undefined) {
+          await releaseCreditAuthorization(db, executionToken).catch(() => undefined);
+        }
+        return { ok: false, status: 503, code: "billing_unavailable" };
+      }
+    } else {
+      if (authorization !== undefined) {
+        await releaseCreditAuthorization(db, executionToken).catch(() => undefined);
+      }
+      const insufficient = charge.refused === "insufficient-credits";
+      return {
+        ok: false,
+        status: insufficient ? 402 : 503,
+        code: insufficient ? "billing_refused" : "billing_unavailable",
+      };
+    }
   }
 
   await deps.storage.transaction(async (txn) => {
@@ -959,6 +1149,7 @@ export async function handleLlmProxyRequest(
   let telemetryExtra: Record<string, string> | undefined;
   let ledgerHook: ((entry: ProxyAttemptLedgerEntry) => Promise<void>) | undefined;
   let beforeFirstUpstream: (() => Promise<Response | null>) | undefined;
+  let aliasRecord: ProxyAliasRecord | undefined;
 
   if (record.aliases !== undefined) {
     const aliasCheck = validateCapabilityAliasRequest(record, requestStartedMs, 0, {
@@ -970,6 +1161,7 @@ export async function handleLlmProxyRequest(
     if (!aliasCheck.ok) return refuse(aliasCheck.code === "max_calls" ? 429 : 403, aliasCheck.code);
     const alias = resolveCapabilityAlias(record, providerId);
     if (alias === null) return refuse(403, "scope");
+    aliasRecord = alias;
     const lane = alias.lanes.find((entry) =>
       endpointMatches(
         { runtimeId: alias.runtimeId, api: entry.api, custom: alias.custom },
@@ -1061,6 +1253,19 @@ export async function handleLlmProxyRequest(
     pool = await resolveKeyPool(deps.db, deps.encryptionKey, poolBotId, providerRecordForPool);
   } catch {
     return refuse(502, "upstream_key_missing");
+  }
+
+  if (aliasRecord !== undefined) {
+    const alias = aliasRecord;
+    const frozenKeyIds = record.bots?.find((bot) => bot.botId === alias.botId)?.keyIds?.[
+      alias.providerId
+    ];
+    const resolvedKeyIds = pool.map((entry) => entry.keyId);
+    const frozenMatches =
+      frozenKeyIds !== undefined &&
+      frozenKeyIds.length === resolvedKeyIds.length &&
+      frozenKeyIds.every((keyId, index) => keyId === resolvedKeyIds[index]);
+    if (!frozenMatches) return refuse(403, "config_drift");
   }
 
   const emitAttempt = (data: ProxyAttemptData): Promise<void> =>
@@ -1161,6 +1366,28 @@ export async function handleLlmProxyRequest(
   }
 
   if (beforeFirstUpstream !== undefined) {
+    const feasibilityAtMs = now();
+    const attemptTimeoutMs = Math.min(
+      policy.preFirstByteAttemptTimeoutMs,
+      keyDeadlineMs - feasibilityAtMs,
+      requestBudgetMs - (feasibilityAtMs - requestStartedMs),
+    );
+    if (attemptTimeoutMs <= 0) {
+      await emitAttempt({
+        key_id: null,
+        key_index: 0,
+        key_attempt: 0,
+        pool_size: pool.length,
+        status: null,
+        reason: "deadline",
+        first_byte_forwarded: false,
+        will_retry: false,
+        cooldown_until_ms: null,
+        fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
+        scrubbed: false,
+      });
+      return refuse(504, "deadline");
+    }
     const refused = await beforeFirstUpstream();
     if (refused !== null) return refused;
   }
@@ -1250,6 +1477,8 @@ export async function handleLlmProxyRequest(
     };
     const forms = exactSecretForms(entry.plainKey);
     const headers = buildUpstreamHeaders(request.headers, auth, entry.plainKey);
+    // Alias mode scrubs non-SSE 2xx bodies, so ask for an unencoded response.
+    if (aliasRecord !== undefined) headers.set("accept-encoding", "identity");
     // The timer bounds only fetch -> first forwardable byte; it is cleared on
     // every exit so a committed 2xx stream can run until the capability expires.
     const controller = new AbortController();
@@ -1317,11 +1546,39 @@ export async function handleLlmProxyRequest(
       }
       const contentType = upstream.headers.get("content-type") ?? "";
       const isSse = contentType.toLowerCase().includes("text/event-stream");
+      if (aliasRecord !== undefined && !isSse) {
+        const contentEncoding = upstream.headers.get("content-encoding");
+        const encoding = contentEncoding?.trim().toLowerCase() ?? "";
+        if (encoding !== "" && encoding !== "identity") {
+          clearTimeout(timer);
+          try {
+            await upstream.body?.cancel();
+          } catch {
+            // The upstream body is abandoned; cancellation is best effort.
+          }
+          await emitAttempt({
+            key_id: entry.keyId,
+            key_index: index,
+            key_attempt: keyAttempt,
+            pool_size: pool.length,
+            status,
+            reason: "scrub_failed",
+            first_byte_forwarded: false,
+            will_retry: false,
+            cooldown_until_ms: null,
+            fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
+            scrubbed: true,
+          });
+          await recordAttemptLedger("scrub_failed");
+          return refuse(502, "unscrubbable_encoding");
+        }
+      }
       let first: FirstByteResult;
       try {
         first = await createFirstByteStream(upstream.body, {
           forms,
           isSse,
+          ...(aliasRecord === undefined ? {} : { scrubChunks: true }),
           maxFrameBytes: SSE_FRAME_MAX_BYTES,
           onPostFirstByteError: async (reason) => {
             await emitAttempt({
@@ -1335,7 +1592,7 @@ export async function handleLlmProxyRequest(
               will_retry: false,
               cooldown_until_ms: null,
               fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
-              scrubbed: isSse,
+              scrubbed: isSse || aliasRecord !== undefined,
             });
             await recordAttemptLedger("post_first_byte");
           },
@@ -1343,7 +1600,7 @@ export async function handleLlmProxyRequest(
             ? {}
             : {
                 onResponseText: (text: string) => {
-                  const usage = extractUsageJson(text);
+                  const usage = extractUsageJson(text, forms);
                   if (usage !== null) tokenUsageJson = usage;
                 },
                 onStreamClosed: async () => {
@@ -1366,7 +1623,7 @@ export async function handleLlmProxyRequest(
           will_retry: false,
           cooldown_until_ms: null,
           fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
-          scrubbed: isSse,
+          scrubbed: isSse || aliasRecord !== undefined,
         });
         return new Response(first.body, {
           status,

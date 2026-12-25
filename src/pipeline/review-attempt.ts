@@ -2457,7 +2457,7 @@ export async function buildFallbackPlan(input: {
 }): Promise<
   { kind: "planned"; plan: FallbackPlan } | { kind: "refused"; refusal: RelayRefusal | { kind: "no-proxy-supported-bot" } }
 > {
-  const { db, mode, appId, workspaceId, level, now, encryptionKey, attemptId } = input;
+  const { db, mode, appId, workspaceId, level, now, encryptionKey, attemptId, admissionBotId } = input;
   const chainOutcome = await selectReviewBotChain({
     db: db as unknown as DashboardD1,
     mode,
@@ -2469,6 +2469,21 @@ export async function buildFallbackPlan(input: {
 
   const botsStore = createReviewBotsStore(db as unknown as Parameters<typeof createReviewBotsStore>[0]);
   const configStore = createAppConfigStore(db as unknown as AppConfigD1, encryptionKey);
+  if (admissionBotId !== undefined) {
+    const admissionConfig = await readFallbackBotConfig(configStore, admissionBotId);
+    if (admissionConfig !== null) {
+      const refusal = proxySupportRefusal(
+        admissionConfig.appCfg,
+        admissionConfig.customProviders,
+        admissionConfig.modelOverrides,
+      );
+      if (refusal !== null) {
+        throw new ConfigUnresolvedError(
+          `attempt ${attemptId}: provider ${refusal.provider} is not supported by the LLM proxy (${refusal.reason})`,
+        );
+      }
+    }
+  }
   const bots: FallbackPlanBot[] = [];
   for (const chainBot of chainOutcome.bots) {
     const imageId = await botsStore.getSandboxImageId(chainBot.botId);
@@ -2838,14 +2853,22 @@ async function prepareCapabilityPlan(
       reviewId: fallback.reviewId,
       level: fallback.level,
       deploymentMode: fallback.deploymentMode,
-      bots: fallback.plan.bots.map((bot) => ({
-        botId: bot.botId,
-        workspaceId: bot.workspaceId,
-        scope: bot.scope,
-        source: bot.source,
-        multiplier: bot.multiplier,
-        configDigest: fallback.plan.configDigest,
-      })),
+      bots: fallback.plan.bots.map((bot) => {
+        const customIds = new Set(bot.customProviders.map((provider) => provider.provider_id));
+        const keyIds: Record<string, readonly string[]> = {};
+        for (const [provider, ids] of Object.entries(bot.keyIds)) {
+          keyIds[customIds.has(provider) ? provider : runtimeProviderId(provider)] = ids;
+        }
+        return {
+          botId: bot.botId,
+          workspaceId: bot.workspaceId,
+          scope: bot.scope,
+          source: bot.source,
+          multiplier: bot.multiplier,
+          configDigest: fallback.plan.configDigest,
+          keyIds,
+        };
+      }),
       aliases: aliasPlan.aliases,
       configDigest: fallback.plan.configDigest,
     };

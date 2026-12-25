@@ -464,6 +464,79 @@ describe("selectReviewBotChain — shared capability, eligibility, Credit and qu
   });
 });
 
+describe("selectReviewBot — own-bot short-circuit and unreadable-entitlement preservation", () => {
+  function ownThenSharedDb(chain: readonly string[], withOwn: boolean): TestD1 {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedApp(db, "app-1");
+    if (withOwn) seedBot(db, { id: "bot-own", workspaceId: "default", scope: "owned" });
+    seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
+    mountChain(db, "app-1", "default", chain);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at)
+         VALUES ('default', 'pro', 'active', ?, ?)`,
+      )
+      .run(TS, TS);
+    // A catalog version that does not cover "now" leaves rp_per_credit unreadable.
+    db.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+         ) VALUES ('cat-pro-future', 'pro', '2999-01-01T00:00:00.000Z', 2900, 5, 10, 1, 1000000000, 0, 20, 500, ?)`,
+      )
+      .run(TS);
+    seedCreditLot(db, 3_000_000);
+    return db;
+  }
+
+  test("selectReviewBot returns the own bot without reading a later shared candidate", async () => {
+    const db = ownThenSharedDb(["bot-own", "bot-shared"], true);
+    const { d1, statements } = countingDb(db);
+    const outcome = await selectReviewBot({ ...relayInput(db, "app-1"), db: d1 });
+    expect(outcome).toEqual({ kind: "selected", botId: "bot-own" });
+    expect(statements()).toHaveLength(1);
+    db.raw.close();
+  });
+
+  test("full-chain evaluation keeps an already collected bot when a later candidate is unreadable", async () => {
+    const db = ownThenSharedDb(["bot-own", "bot-shared"], true);
+    const outcome = await selectReviewBotChain(relayInput(db, "app-1"));
+    expect(outcome.kind).toBe("selected");
+    if (outcome.kind === "selected") expect(outcome.bots.map((bot) => bot.botId)).toEqual(["bot-own"]);
+    db.raw.close();
+  });
+
+  test("refuses entitlement-unreadable when no eligible bot was collected", async () => {
+    const db = ownThenSharedDb(["bot-shared"], false);
+    expect(await selectReviewBotChain(relayInput(db, "app-1"))).toEqual({
+      kind: "refused",
+      refusal: { kind: "entitlement-unreadable" },
+    });
+    db.raw.close();
+  });
+
+  test("full-chain evaluation keeps a collected bot when a later shared read throws", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "provider");
+    seedApp(db, "app-1");
+    seedBot(db, { id: "bot-own", workspaceId: "default", scope: "owned" });
+    seedBot(db, { id: "bot-shared", workspaceId: "provider", scope: "shared" });
+    mountChain(db, "app-1", "default", ["bot-own", "bot-shared"]);
+    seedProBilling(db);
+    seedCreditLot(db, 3_000_000);
+    db.raw.prepare("DELETE FROM quota_profile_plans").run();
+    db.raw.prepare("DELETE FROM quota_profiles").run();
+
+    const outcome = await selectReviewBotChain(relayInput(db, "app-1"));
+    expect(outcome.kind).toBe("selected");
+    if (outcome.kind === "selected") expect(outcome.bots.map((bot) => bot.botId)).toEqual(["bot-own"]);
+    db.raw.close();
+  });
+});
+
 describe("readChain remains the ordered chain source", () => {
   test("answers the chain in position order", async () => {
     const db = createMigratedTestD1();

@@ -278,6 +278,7 @@ const proxyBot: ProxyBotRecord = {
   source: "byok",
   multiplier: 1,
   configDigest: "c".repeat(64),
+  keyIds: { "opencode-zen": ["key-id-1", "key-id-2"] },
 };
 
 const proxyAlias: ProxyAliasRecord = {
@@ -305,6 +306,12 @@ function aliasCapability(overrides: Partial<CapabilityRecord> = {}): CapabilityR
 }
 
 describe("resolveCapabilityAlias", () => {
+  test("carries the optional frozen keyIds on a bot record", () => {
+    expect(aliasCapability().bots?.[0]?.keyIds).toEqual({
+      "opencode-zen": ["key-id-1", "key-id-2"],
+    });
+  });
+
   test("resolves an alias declared on the record and ignores unknown aliases", () => {
     const record = aliasCapability();
     expect(resolveCapabilityAlias(record, "b0-opencode")).toEqual(proxyAlias);

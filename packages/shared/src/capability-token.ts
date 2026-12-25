@@ -99,6 +99,8 @@ export type ProxyBotRecord = {
   source: "byok" | "shared";
   multiplier: number;
   configDigest: string;
+  /** Frozen key ids per runtime/custom provider, in admitted pool order. */
+  keyIds?: Record<string, readonly string[]>;
 };
 
 /** One upstream lane behind a logical alias. */

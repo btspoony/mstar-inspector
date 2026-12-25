@@ -52,8 +52,13 @@ const {
   reviewIdForPayload,
   runnerProviderConfigJson,
 } = await import("../../src/pipeline/review-attempt");
-const { configBindingState, measureProviderConfig, resolveUnchargedDecision, WorkflowInputConfigChangedError } =
-  await import("../../src/pipeline/review-attempt-execution");
+const {
+  configBindingState,
+  launchReviewAttempt,
+  measureProviderConfig,
+  resolveUnchargedDecision,
+  WorkflowInputConfigChangedError,
+} = await import("../../src/pipeline/review-attempt-execution");
 const { readInputAdmission, recordInputAdmission, reserveAttemptHandoff, deliveryKeyOf } = await import(
   "../../src/store/review-route-store"
 );
@@ -1025,6 +1030,7 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
         source: "byok",
         multiplier: 1,
         configDigest: "digest-fixture",
+        keyIds: { "opencode-zen": ["key-id-1"], google: ["key-id-2"] },
       },
       {
         botId: "bot-2",
@@ -1033,6 +1039,7 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
         source: "shared",
         multiplier: 10,
         configDigest: "digest-fixture",
+        keyIds: { "my-custom": ["key-id-3"] },
       },
     ]);
     expect(record.aliases?.map((alias) => alias.alias)).toEqual([
@@ -1430,6 +1437,38 @@ describe("pipeline integration — proxy snapshot, plan digest and segment billi
     expect((await readInputAdmission(db, ATTEMPT))?.providerConfigDigest).toBe(providerConfig.digest);
     const usageRows = db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get() as { n: number };
     expect(usageRows.n).toBe(0);
+  });
+
+  test("launchReviewAttempt fails closed when the admitted fallback plan drifted", async () => {
+    const db = createMigratedTestD1();
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms)
+         VALUES (?, 'provisioned', ?)`,
+      )
+      .run(ATTEMPT, Date.now());
+    const deps = {
+      env: { DB: db, DASHBOARD_ENCRYPTION_KEY: TEST_KEY },
+    } as unknown as ProcessDeps;
+    const ref = {
+      payload: PAYLOAD,
+      attemptId: ATTEMPT,
+      level: "default",
+      usageWorkspaceId: "default",
+    } as unknown as AttemptRef;
+
+    await expect(
+      launchReviewAttempt(deps, ref, {} as never, undefined, {
+        enabled: true,
+        policy: DEFAULT_LLM_PROXY_POLICY,
+        plan: FALLBACK_PLAN,
+      }),
+    ).rejects.toThrow(
+      `attempt ${ATTEMPT}: the admitted multi-bot fallback chain changed (bot_missing) — nothing was launched`,
+    );
+    expect(await readInputAdmission(db, ATTEMPT)).toBeNull();
+    expect((db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get() as { n: number }).n).toBe(0);
+    db.raw.close();
   });
 
   test("a usage-segment row counts as charge evidence for the attempt", async () => {

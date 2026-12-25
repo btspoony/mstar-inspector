@@ -196,6 +196,7 @@ import {
   launchVerdict,
   readAttemptIdentity,
   freezeAttemptIdentity,
+  revalidateFallbackPlanDigest,
   type AttemptIdentity,
   checkKeyOf,
   MovedHeadError,
@@ -5599,6 +5600,18 @@ export async function launchReviewAttempt(
       fence.code,
     );
   }
+  if (llmProxy?.plan !== undefined) {
+    const revalidated = await revalidateFallbackPlanDigest({
+      db: deps.env.DB as unknown as D1Like,
+      encryptionKey: deps.env.DASHBOARD_ENCRYPTION_KEY,
+      plan: llmProxy.plan,
+    });
+    if (!revalidated.ok) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: the admitted multi-bot fallback chain changed (${revalidated.reason}) — nothing was launched`,
+      );
+    }
+  }
   const runner = requireRunnerConfig(deps, payload);
   // The provider configuration is part of the ADMITTED decision: a replay that
   // resolves a different one (or one that no longer fits beside the admitted
@@ -5772,6 +5785,18 @@ export async function reviewAttempt(
       `attempt ${attemptId}: the launch row records a non-payable outcome — no paid step may be taken`,
       fence.code,
     );
+  }
+  if (llmProxy?.plan !== undefined) {
+    const revalidated = await revalidateFallbackPlanDigest({
+      db: deps.env.DB as unknown as D1Like,
+      encryptionKey: deps.env.DASHBOARD_ENCRYPTION_KEY,
+      plan: llmProxy.plan,
+    });
+    if (!revalidated.ok) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: the admitted multi-bot fallback chain changed (${revalidated.reason}) — nothing was launched`,
+      );
+    }
   }
   const runner = requireRunnerConfig(deps, payload);
   // The provider configuration is part of the ADMITTED decision: a replay that

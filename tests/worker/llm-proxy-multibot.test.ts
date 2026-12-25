@@ -15,6 +15,7 @@ import { LLM_PROXY_HOST } from "../../packages/shared/src/provider-auth";
 import { createAppConfigStore, providerKeyId } from "../../src/dashboard/app-config-store";
 import type { AttemptEventInput } from "../../src/contracts/log-event";
 import { createMigratedTestD1, syncSplitPair, type TestD1 } from "../store/helpers";
+import type { D1StatementLike } from "../../src/store/types";
 
 const {
   handleLlmProxyRequest,
@@ -45,6 +46,9 @@ const PERIOD_START = "2020-01-01T00:00:00.000Z";
 const PERIOD_END = "2999-01-01T00:00:00.000Z";
 
 const { token: TOKEN, digest: TOKEN_DIGEST } = await mintCapabilityToken();
+const KEY1_ID = await providerKeyId(KEY1);
+const KEY1B_ID = await providerKeyId(KEY1B);
+const KEY2_ID = await providerKeyId(KEY2);
 
 function makeStorage(initial: Record<string, unknown> = {}): {
   storage: DurableObjectStorage;
@@ -218,6 +222,7 @@ function makeBots(overrides: { configDigest?: string } = {}): ProxyBotRecord[] {
       source: "byok",
       multiplier: 1,
       configDigest,
+      keyIds: { "opencode-zen": [KEY1_ID] },
     },
     {
       botId: BOT2,
@@ -226,8 +231,35 @@ function makeBots(overrides: { configDigest?: string } = {}): ProxyBotRecord[] {
       source: "shared",
       multiplier: 2,
       configDigest,
+      keyIds: { "opencode-zen": [KEY2_ID] },
     },
   ];
+}
+
+function guardedD1(db: TestD1, shouldThrow: (sql: string) => boolean): TestD1 {
+  const sqlByStatement = new WeakMap<object, string>();
+  const tag = (sql: string, statement: D1StatementLike): D1StatementLike => {
+    const wrapped: D1StatementLike = {
+      bind: (...values: unknown[]) => tag(sql, statement.bind(...values)),
+      first: <T>() => statement.first<T>(),
+      all: <T>() => statement.all<T>(),
+      run: <T>() => statement.run<T>(),
+    };
+    sqlByStatement.set(wrapped, sql);
+    return wrapped;
+  };
+  return {
+    prepare(sql: string) {
+      if (shouldThrow(sql)) throw new Error("d1 prepare fault");
+      return tag(sql, db.prepare(sql));
+    },
+    async batch(statements: D1StatementLike[]) {
+      if (statements.some((statement) => shouldThrow(sqlByStatement.get(statement) ?? ""))) {
+        throw new Error("d1 batch fault");
+      }
+      return db.batch(statements);
+    },
+  } as unknown as TestD1;
 }
 
 function makeAlias(overrides: Partial<ProxyAliasRecord> = {}): ProxyAliasRecord {
@@ -552,8 +584,9 @@ describe("alias routing and tenant isolation", () => {
     const emptyFetch = countingFetch(() => okResponse());
     const emptyDeps = makeDeps(emptyBot2, { fetchImpl: emptyFetch.fetchImpl });
     const refused = await handleLlmProxyRequest(aliasRequest(ALIAS2), emptyDeps.deps);
-    expect(refused.status).toBe(502);
-    expect(await refused.json()).toEqual({ error: "upstream_key_missing" });
+    expect(refused.status).toBe(403);
+    expect(refused.headers.get("x-should-retry")).toBe("false");
+    expect(await refused.json()).toEqual({ error: "config_drift" });
     expect(emptyFetch.calls).toHaveLength(0);
     expect(countOf(emptyBot2, "usage_events")).toBe(0);
     expect(countOf(emptyBot2, "proxy_call_ledger")).toBe(0);
@@ -612,7 +645,20 @@ describe("multi-bot fallback across alias requests", () => {
       const { fetchImpl, calls } = countingFetch((index) =>
         index <= 2 ? failure.respond() : okResponse(),
       );
-      const { deps } = makeDeps(db, { fetchImpl, cooldown: makeCooldownClient().client });
+      const storedIds = (
+        db.raw
+          .query(
+            "SELECT key_id FROM bot_provider_keys WHERE bot_id = ? AND provider = 'opencode' ORDER BY created_at, key_id",
+          )
+          .all(BOT1) as Array<{ key_id: string }>
+      ).map((row) => row.key_id);
+      expect([...storedIds].sort()).toEqual([KEY1_ID, KEY1B_ID].sort());
+      const record = makeRecord({
+        bots: makeBots().map((bot) =>
+          bot.botId === BOT1 ? { ...bot, keyIds: { "opencode-zen": storedIds } } : bot,
+        ),
+      });
+      const { deps } = makeDeps(db, { fetchImpl, cooldown: makeCooldownClient().client, record });
 
       const failed = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
       expect(failed.status).toBe(failure.expectedStatus);
@@ -795,7 +841,14 @@ describe("segment charging", () => {
 
     const poolEmptyDb = await seedWorld({ bot1Keys: [] });
     const poolEmptyFetch = countingFetch(() => okResponse());
-    const poolEmpty = makeDeps(poolEmptyDb, { fetchImpl: poolEmptyFetch.fetchImpl });
+    const poolEmpty = makeDeps(poolEmptyDb, {
+      fetchImpl: poolEmptyFetch.fetchImpl,
+      record: makeRecord({
+        bots: makeBots().map((bot) =>
+          bot.botId === BOT1 ? { ...bot, keyIds: { "opencode-zen": [] } } : bot,
+        ),
+      }),
+    });
     const poolEmptyResponse = await handleLlmProxyRequest(aliasRequest(ALIAS1), poolEmpty.deps);
     expect(poolEmptyResponse.status).toBe(502);
     expect(poolEmptyFetch.calls).toHaveLength(0);
@@ -993,5 +1046,202 @@ describe("per-call ledger and telemetry privacy", () => {
       input_tokens: 2,
       output_tokens: 4,
     });
+  });
+
+  test("persists only numeric token-usage fields and never upstream strings", async () => {
+    const db = await seedWorld();
+    const { fetchImpl } = countingFetch(
+      () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            usage: {
+              input_tokens: 3,
+              output_tokens: 5,
+              echo: KEY1,
+              nested: { prompt_tokens: 7, leaked: KEY1 },
+              prompt_tokens_details: { cached_tokens: 2, leaked: KEY1, list: [KEY1] },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const { deps } = makeDeps(db, { fetchImpl });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+    expect(response.status).toBe(200);
+    await response.text();
+
+    const rows = ledgerRows(db);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(String(rows[0]!.token_usage_json))).toEqual({
+      input_tokens: 3,
+      output_tokens: 5,
+      prompt_tokens_details: { cached_tokens: 2 },
+    });
+    expect(JSON.stringify(rows)).not.toContain(KEY1);
+  });
+});
+
+describe("frozen key ids drift", () => {
+  test("refuses config_drift when the live pool differs from the frozen key ids", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(() => okResponse());
+    const cases: Array<{ label: string; bots: ProxyBotRecord[] }> = [
+      {
+        label: "mismatched ids",
+        bots: makeBots().map((bot) =>
+          bot.botId === BOT1 ? { ...bot, keyIds: { "opencode-zen": ["0".repeat(16)] } } : bot,
+        ),
+      },
+      {
+        label: "missing frozen ids",
+        bots: makeBots().map((bot) => {
+          if (bot.botId !== BOT1) return bot;
+          const { keyIds: _keyIds, ...rest } = bot;
+          return rest;
+        }),
+      },
+    ];
+    for (const entry of cases) {
+      const { deps } = makeDeps(db, { fetchImpl, record: makeRecord({ bots: entry.bots }) });
+      const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+      expect(response.status, entry.label).toBe(403);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(await response.json()).toEqual({ error: "config_drift" });
+    }
+    expect(calls).toHaveLength(0);
+    expect(countOf(db, "usage_events")).toBe(0);
+    expect(countOf(db, "proxy_call_ledger")).toBe(0);
+  });
+});
+
+describe("alias non-SSE response scrubbing", () => {
+  test("scrubs exact secrets across JSON chunks and requests identity encoding", async () => {
+    const db = await seedWorld();
+    const payload = JSON.stringify({ ok: true, echo: KEY1, nested: { auth: `Bearer ${KEY1}` } });
+    const bytes = new TextEncoder().encode(payload);
+    const cut = payload.indexOf(KEY1) + Math.floor(KEY1.length / 2);
+    const { fetchImpl, calls } = countingFetch(() => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.slice(0, cut));
+          controller.enqueue(bytes.slice(cut));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const { deps } = makeDeps(db, { fetchImpl });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+    expect(response.status).toBe(200);
+    expect(new Headers(calls[0]!.init.headers).get("accept-encoding")).toBe("identity");
+    const text = await response.text();
+    expect(text).not.toContain(KEY1);
+    expect(JSON.parse(text)).toEqual({
+      ok: true,
+      echo: "[REDACTED]",
+      nested: { auth: "Bearer [REDACTED]" },
+    });
+  });
+
+  test("fails closed on a compressed non-SSE 2xx before forwarding any byte", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(
+      () =>
+        new Response(JSON.stringify({ echo: KEY1 }), {
+          status: 200,
+          headers: { "content-type": "application/json", "content-encoding": "gzip" },
+        }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+    expect(response.status).toBe(502);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const bodyText = await response.text();
+    expect(JSON.parse(bodyText)).toEqual({ error: "unscrubbable_encoding" });
+    expect(bodyText).not.toContain(KEY1);
+    expect(calls).toHaveLength(1);
+    expect(ledgerRows(db).map((row) => row.outcome)).toEqual(["scrub_failed"]);
+  });
+});
+
+describe("segment billing guard hardening", () => {
+  test("refuses 503 without marking the segment charged when a non-charge is unproven", async () => {
+    const db = await seedWorld();
+    db.raw.prepare("DELETE FROM quota_profile_plans").run();
+    db.raw.prepare("DELETE FROM quota_profiles").run();
+    const { fetchImpl, calls } = countingFetch(() => okResponse());
+    const { deps, map } = makeDeps(db, { fetchImpl });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.json()).toEqual({ error: "billing_unavailable" });
+    expect(calls).toHaveLength(0);
+    expect(countOf(db, "usage_events")).toBe(0);
+    expect(countOf(db, "proxy_call_ledger")).toBe(0);
+    expect(map.has(LLM_PROXY_SEGMENTS_KEY)).toBe(false);
+  });
+
+  test("checks budget feasibility before charging a segment", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(() => okResponse());
+    let callsToNow = 0;
+    const { deps, map } = makeDeps(db, {
+      fetchImpl,
+      nowMs: () => (callsToNow++ === 0 ? NOW : NOW + 10_000_000),
+    });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+    expect(response.status).toBe(504);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.json()).toEqual({ error: "deadline" });
+    expect(calls).toHaveLength(0);
+    expect(countOf(db, "usage_events")).toBe(0);
+    expect(countOf(db, "proxy_call_ledger")).toBe(0);
+    expect(map.has(LLM_PROXY_SEGMENTS_KEY)).toBe(false);
+  });
+
+  test("logs billing exceptions without secrets and returns billing_unavailable", async () => {
+    const db = await seedWorld();
+    const failing = guardedD1(db, (sql) => /INSERT INTO usage_events/.test(sql));
+    const { fetchImpl, calls } = countingFetch(() => okResponse());
+    const logs: Array<Record<string, unknown>> = [];
+    const { deps } = makeDeps(failing, {
+      fetchImpl,
+      log: (fields) => {
+        logs.push(fields);
+      },
+    });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "billing_unavailable" });
+    expect(calls).toHaveLength(0);
+    expect(
+      logs.some(
+        (entry) =>
+          entry.event === "proxy_segment_billing_failed" &&
+          entry.attempt_id === ATTEMPT_ID &&
+          entry.bot_id === BOT1 &&
+          entry.segment_id === `${ATTEMPT_ID}:${BOT1}`,
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(logs)).not.toContain(KEY1);
+    expect(JSON.stringify(logs)).not.toContain(KEY2);
+  });
+
+  test("a hold-release fault does not escape the refusal response", async () => {
+    const db = await seedWorld({ entitled: true, handoffDigest: "d".repeat(64) });
+    const failing = guardedD1(db, (sql) => sql.includes("SET status = 'released'"));
+    const saasNow = Date.now();
+    const { fetchImpl, calls } = countingFetch(() => okResponse());
+    const { deps } = makeDeps(failing, {
+      fetchImpl,
+      nowMs: () => saasNow,
+      record: makeRecord({ deploymentMode: "saas", expiresAt: saasNow + 3_600_000 }),
+    });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS2), deps);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.json()).toEqual({ error: "billing_unavailable" });
+    expect(calls).toHaveLength(0);
   });
 });

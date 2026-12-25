@@ -27,9 +27,12 @@ import "../helpers/cloudflare-workers-mock";
 
 // Dynamic import: the sandbox-image mock above must land before review-attempt
 // (and the readiness/store modules it imports) is evaluated.
-const { buildFallbackPlan, proxySupportRefusal, revalidateFallbackPlanDigest } = await import(
-  "../../src/pipeline/review-attempt"
-);
+const {
+  ConfigUnresolvedError,
+  buildFallbackPlan,
+  proxySupportRefusal,
+  revalidateFallbackPlanDigest,
+} = await import("../../src/pipeline/review-attempt");
 
 const TS = "2026-10-24T00:00:00.000Z";
 const TEST_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -343,6 +346,66 @@ describe("buildFallbackPlan — frozen multi-bot plan", () => {
       console.warn = warn;
       db.raw.close();
     }
+  });
+
+  test("fails closed when the admission bot's chain is proxy-unsupported", async () => {
+    const db = createMigratedTestD1();
+    await seedMainApp(db);
+    await expect(
+      buildFallbackPlan({
+        db,
+        mode: "self-hosted",
+        appId: "app-1",
+        workspaceId: "default",
+        level: "deep",
+        now: new Date(),
+        encryptionKey: TEST_KEY,
+        attemptId: ATTEMPT_ID,
+        admissionBotId: "bot-legacy",
+      }),
+    ).rejects.toThrow(ConfigUnresolvedError);
+    await expect(
+      buildFallbackPlan({
+        db,
+        mode: "self-hosted",
+        appId: "app-1",
+        workspaceId: "default",
+        level: "deep",
+        now: new Date(),
+        encryptionKey: TEST_KEY,
+        attemptId: ATTEMPT_ID,
+        admissionBotId: "bot-legacy",
+      }),
+    ).rejects.toThrow(
+      `attempt ${ATTEMPT_ID}: provider azure is not supported by the LLM proxy (invalid_base_url)`,
+    );
+    db.raw.close();
+  });
+
+  test("refuses an unsupported admission bot even when eligibility would skip it", async () => {
+    const db = createMigratedTestD1();
+    await seedMainApp(db);
+    await configureBot(db, {
+      botId: "bot-non-omp",
+      chain: "azure/gpt-4.1",
+      keys: { "azure-openai": [KEY_LEGACY] },
+    });
+    await expect(
+      buildFallbackPlan({
+        db,
+        mode: "self-hosted",
+        appId: "app-1",
+        workspaceId: "default",
+        level: "deep",
+        now: new Date(),
+        encryptionKey: TEST_KEY,
+        attemptId: ATTEMPT_ID,
+        admissionBotId: "bot-non-omp",
+      }),
+    ).rejects.toThrow(
+      `attempt ${ATTEMPT_ID}: provider azure is not supported by the LLM proxy (invalid_base_url)`,
+    );
+    db.raw.close();
   });
 });
 

@@ -61,6 +61,8 @@ export type RelayInput = {
 export type ChainEvalOptions = {
   afterBotId?: string;
   excludeBotIds?: ReadonlySet<string>;
+  /** Single-bot callers stop at the first eligible candidate without reading later ones. */
+  stopAfterFirst?: boolean;
 };
 
 /** The install's ordered chain. One statement; no per-row read. */
@@ -271,73 +273,89 @@ export async function selectReviewBotChain(
   let capabilityBlocked = false;
   let botBlocked: string | null = null;
   const eligible: ChainBot[] = [];
+  const stopAfterFirst = opts?.stopAfterFirst === true;
+  const collectedOr = (
+    refusal: RelayRefusal,
+  ): { kind: "selected"; bots: ChainBot[] } | { kind: "refused"; refusal: RelayRefusal } =>
+    eligible.length > 0
+      ? { kind: "selected", bots: eligible }
+      : { kind: "refused", refusal };
+  const collect = (bot: ChainBot): boolean => {
+    eligible.push(bot);
+    return stopAfterFirst;
+  };
 
   for (const bot of candidates) {
     if (bot.scope !== "shared" && bot.workspaceId !== target.workspace_id) {
       continue;
     }
     if (bot.workspaceId === target.workspace_id) {
-      eligible.push(bot);
+      if (collect(bot)) return { kind: "selected", bots: eligible };
       continue;
     }
     if (mode === "self-hosted") {
-      eligible.push(bot);
+      if (collect(bot)) return { kind: "selected", bots: eligible };
       continue;
     }
 
-    plan ??= await readSharedBotPlan(db, target.workspace_id, now);
-    if (!plan.sharedBotAllowed) {
-      capabilityBlocked = true;
-      continue;
-    }
-
-    eligibility ??= await resolveSharedBotEligibilityForPlan(
-      db,
-      target.workspace_id,
-      plan,
-      mode,
-      now,
-    );
-    if (!eligibility.allowed) {
-      capabilityBlocked = true;
-      continue;
-    }
-
-    reads ??= await readSharedBotReads(
-      db,
-      target.workspace_id,
-      month,
-      sharedBotIds,
-      now.toISOString(),
-      now,
-      plan,
-    );
-
-    const cost = rpFor(level, bot.multiplier, reads.profile);
-    if (cost === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-    // Unlimited is the non-commercial tier: no Credit admission read or price.
-    if (plan.id !== UNLIMITED_PLAN_ID) {
-      if (reads.rpPerCredit === null) {
-        return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-      }
-      const priceMicros = sharedCreditPriceMicros(cost, reads.rpPerCredit);
-      if (priceMicros === null) {
-        return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-      }
-      if (reads.spendableMicros < priceMicros) {
-        planBlocked = true;
+    try {
+      plan ??= await readSharedBotPlan(db, target.workspace_id, now);
+      if (!plan.sharedBotAllowed) {
+        capabilityBlocked = true;
         continue;
       }
+
+      eligibility ??= await resolveSharedBotEligibilityForPlan(
+        db,
+        target.workspace_id,
+        plan,
+        mode,
+        now,
+      );
+      if (!eligibility.allowed) {
+        capabilityBlocked = true;
+        continue;
+      }
+
+      reads ??= await readSharedBotReads(
+        db,
+        target.workspace_id,
+        month,
+        sharedBotIds,
+        now.toISOString(),
+        now,
+        plan,
+      );
+
+      const cost = rpFor(level, bot.multiplier, reads.profile);
+      if (cost === null) return collectedOr({ kind: "entitlement-unreadable" });
+      // Unlimited is the non-commercial tier: no Credit admission read or price.
+      if (plan.id !== UNLIMITED_PLAN_ID) {
+        if (reads.rpPerCredit === null) {
+          return collectedOr({ kind: "entitlement-unreadable" });
+        }
+        const priceMicros = sharedCreditPriceMicros(cost, reads.rpPerCredit);
+        if (priceMicros === null) {
+          return collectedOr({ kind: "entitlement-unreadable" });
+        }
+        if (reads.spendableMicros < priceMicros) {
+          planBlocked = true;
+          continue;
+        }
+      }
+
+      const ceiling = reads.overrides.has(bot.botId) ? reads.overrides.get(bot.botId)! : bot.monthlyRp;
+      const botUsed = reads.botUsage.get(bot.botId) ?? 0;
+      if (ceiling !== null && botUsed + cost > ceiling) {
+        botBlocked = botBlocked ?? bot.botId;
+        continue;
+      }
+    } catch (error) {
+      if (eligible.length > 0) return { kind: "selected", bots: eligible };
+      throw error;
     }
 
-    const ceiling = reads.overrides.has(bot.botId) ? reads.overrides.get(bot.botId)! : bot.monthlyRp;
-    const botUsed = reads.botUsage.get(bot.botId) ?? 0;
-    if (ceiling !== null && botUsed + cost > ceiling) {
-      botBlocked = botBlocked ?? bot.botId;
-      continue;
-    }
-
-    eligible.push(bot);
+    if (collect(bot)) return { kind: "selected", bots: eligible };
   }
 
   if (eligible.length > 0) return { kind: "selected", bots: eligible };
@@ -353,7 +371,7 @@ export async function selectReviewBotChain(
  * shape unchanged.
  */
 export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> {
-  const outcome = await selectReviewBotChain(input);
+  const outcome = await selectReviewBotChain(input, { stopAfterFirst: true });
   if (outcome.kind === "refused") return outcome;
   return { kind: "selected", botId: outcome.bots[0]!.botId };
 }
