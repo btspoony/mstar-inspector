@@ -10,6 +10,7 @@ import {
 } from "../../src/store/ops-control-plane-keys";
 import { quotaMonth } from "../../src/store/quota-store";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { CSP_STATIC } from "../../src/worker/security-headers";
 
 const SECRET = ["ops", "control", "plane", "secret", "32-bytes"].join("-");
 const MASTER_KEY = btoa("0123456789abcdef0123456789abcdef");
@@ -650,6 +651,27 @@ describe("Ops commercial signature boundary", () => {
 });
 
 describe("Ops commercial state", () => {
+  test("the state response carries the strict security headers", async () => {
+    await withSystemTime(NOW, async () => {
+      const db = createMigratedTestD1();
+      await seedActiveKey(db);
+      const response = await opsFetch({ env: envFor(db) });
+      expect(response.status).toBe(200);
+      expectNoStore(response);
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("x-frame-options")).toBe("DENY");
+      expect(response.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+      const csp = response.headers.get("content-security-policy") ?? "";
+      expect(csp).toBe(CSP_STATIC);
+      const scriptSrc =
+        csp
+          .split(";")
+          .map((part) => part.trim())
+          .find((part) => part.startsWith("script-src ")) ?? "";
+      expect(scriptSrc).not.toContain("'unsafe-inline'");
+    });
+  });
+
   test("state includes covering null-price rows, sync state and domain limits", async () => {
     await withSystemTime(NOW, async () => {
       const db = createMigratedTestD1();

@@ -1,9 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { type Element as DomElement, type Window } from "happy-dom";
 import { RuntimePage } from "../../src/spa/admin/RuntimePage";
 import { installDom } from "./dom";
+
+const realFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
 
 type Sent = { url: string; method: string; body: unknown };
 
@@ -88,6 +94,7 @@ async function mountPage(
     submit,
     close: async () => {
       await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
       cleanup();
     },
   };

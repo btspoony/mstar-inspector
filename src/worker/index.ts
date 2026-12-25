@@ -80,20 +80,11 @@ import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
 /**
- * The signed billing surface rides the SaaS app BEFORE the SPA fallback: the
- * canonical event intake and the inbound catalog webhook. Each answers 404 on
- * its own in self-hosted mode, so every other deployment shape is untouched.
- */
-app.route("/", billingApp);
-app.route("/", billingCatalogApp);
-app.route("/", opsCommercialApp);
-/**
- * Root-app responses (routing-gate 404s, /setup/* pages, maintenance pages,
- * health and webhook answers) bypass dashboardApp's middleware; any response
- * that still lacks a CSP gets the strict headers here. HTML is the dashboard
- * SSR shell (static theme script only), so it gets the static hash CSP with no
- * body rewrite. Responses that already carry a CSP (SPA/admin nonce CSP) are
- * left untouched.
+ * Registered before the mounted sub-apps so their terminal responses pass
+ * through it. Any response that still lacks a CSP gets the strict headers
+ * here. HTML is the dashboard SSR shell (static theme script only), so it gets
+ * the static hash CSP with no body rewrite. Responses that already carry a CSP
+ * (SPA/admin nonce CSP) are left untouched.
  */
 app.use("*", async (c, next) => {
   await next();
@@ -105,6 +96,14 @@ app.use("*", async (c, next) => {
   }
   applySecurityHeaders(c.res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
 });
+/**
+ * The signed billing surface rides the SaaS app BEFORE the SPA fallback: the
+ * canonical event intake and the inbound catalog webhook. Each answers 404 on
+ * its own in self-hosted mode, so every other deployment shape is untouched.
+ */
+app.route("/", billingApp);
+app.route("/", billingCatalogApp);
+app.route("/", opsCommercialApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);
