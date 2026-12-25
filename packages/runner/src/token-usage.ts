@@ -160,7 +160,7 @@ export function mergeBuckets(...sources: readonly (readonly TokenUsageBucket[])[
  * needs — all-optional so a missing field degrades to 0. `totalTokens` is the
  * stats' name for the bucket's `total`; `cost` carries USD.
  */
-export type UsageStatsSource = {
+type UsageStatsSource = {
   input?: number;
   output?: number;
   cacheRead?: number;

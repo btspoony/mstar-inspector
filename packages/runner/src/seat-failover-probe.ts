@@ -2,10 +2,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import { DEFAULT_COMPACTION_SETTINGS, resolveBudgetReserveTokens } from "@oh-my-pi/pi-agent-core/compaction";
 
 /** The runtime's gates, in the order the retry walk applies them. */
-export type ProbeGate = "registry" | "pool_key" | "context" | "eligible";
+type ProbeGate = "registry" | "pool_key" | "context" | "eligible";
 
 /** One resolved model, as the registry reports it. */
-export type ProbeModelMetadata = {
+type ProbeModelMetadata = {
   provider: string;
   id: string;
   name: string;
@@ -115,7 +115,7 @@ export function walkSeatGates(opts: {
 }
 
 /** One CONFIGURED chain selector, as the failed round's attribution reports it. */
-export type ChainAttribution = {
+type ChainAttribution = {
   selector: string;
   role: "served" | "candidate";
   verdict: "served" | "dropped" | "eligible";
@@ -201,7 +201,7 @@ export function attributeChain(
 export const FAILURE_BLOCK_BUDGET_CHARS = 500;
 
 /** The cause's share of that budget: enough for a provider's own message. */
-export const FAILURE_CAUSE_MAX_CHARS = 240;
+const FAILURE_CAUSE_MAX_CHARS = 240;
 
 /**
  * One entry's cap. An entry larger than this is TRUNCATED (with an ellipsis),
@@ -209,7 +209,7 @@ export const FAILURE_CAUSE_MAX_CHARS = 240;
  * multi-kilobyte message — must still say what failed, and folding it away
  * would leave the block naming no cause at all.
  */
-export const FAILURE_ENTRY_MAX_CHARS = 180;
+const FAILURE_ENTRY_MAX_CHARS = 180;
 
 /** The rendered form of one configured chain's attribution (the formatter takes plain lines). */
 export function attributionEntries(attributions: readonly ChainAttribution[]): string[] {
