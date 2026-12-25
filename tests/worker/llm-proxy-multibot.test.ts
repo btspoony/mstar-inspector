@@ -358,13 +358,14 @@ function makeDeps(
 
 function aliasRequest(
   alias: string,
-  opts: { model?: string; path?: string } = {},
+  opts: { model?: string; path?: string; headers?: Record<string, string> } = {},
 ): Request {
   return new Request(`https://${LLM_PROXY_HOST}/${alias}${opts.path ?? "/v1/messages"}`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${TOKEN}`,
       "content-type": "application/json",
+      ...opts.headers,
     },
     body: JSON.stringify({
       model: opts.model ?? MODEL,
@@ -425,6 +426,20 @@ function countOf(db: TestD1, table: string): number {
 }
 
 describe("alias routing and tenant isolation", () => {
+  test("preserves a caller-supplied x-opencode-session header on alias requests", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(() => okResponse());
+    const { deps } = makeDeps(db, { fetchImpl });
+    const response = await handleLlmProxyRequest(
+      aliasRequest(ALIAS1, { headers: { "x-opencode-session": "caller-session" } }),
+      deps,
+    );
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(calls).toHaveLength(1);
+    expect(new Headers(calls[0]!.init.headers).get("x-opencode-session")).toBe("caller-session");
+  });
+
   test("routes an alias to its real bot, provider lane, key pool and per-bot cooldown shard", async () => {
     const db = await seedWorld();
     const { events, recordEvent } = captureEvents();
@@ -456,6 +471,7 @@ describe("alias routing and tenant isolation", () => {
     expect(calls[0]!.url).toBe("https://opencode.example/v1/messages");
     const upstreamHeaders = new Headers(calls[0]!.init.headers);
     expect(upstreamHeaders.get("x-api-key")).toBe(KEY1);
+    expect(upstreamHeaders.get("x-opencode-session")).toBe(`mstar-${ATTEMPT_ID}`);
     expect(shardNames).toEqual([`key-cooldown:${BOT1}`]);
 
     const attemptEvents = events.filter((event) => event.event === "proxy_key_attempt");

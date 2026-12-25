@@ -2637,10 +2637,30 @@ export function buildAliasPlan(plan: FallbackPlan): AliasPlan {
       const usable = usableLegacyLanes(lanes);
       const builtin = builtinProxyProvider(runtimeId, usable);
       const models = [...new Set(usable.flatMap((lane) => lane.models))];
+      const sharedBaseUrl = usable.every((lane) => lane.baseUrl === usable[0]!.baseUrl)
+        ? usable[0]!.baseUrl
+        : undefined;
       const aliasProvider: Omit<ModelsProxyAliasProvider, "alias"> =
         "wideScope" in builtin
-          ? { api: null, wideScopeModelIds: [...builtin.modelIds] }
-          : { api: builtin.api, models: builtin.models.map(({ id, api }) => ({ id, api })) };
+          ? {
+              api: null,
+              wideScopeModelIds: [...builtin.modelIds],
+              upstreamProvider: runtimeId,
+              upstreamBaseUrl: sharedBaseUrl ?? usable[0]!.baseUrl,
+            }
+          : {
+              api: builtin.api,
+              upstreamProvider: runtimeId,
+              ...(sharedBaseUrl !== undefined ? { upstreamBaseUrl: sharedBaseUrl } : {}),
+              models: builtin.models.map(({ id, api }) => {
+                const model: ModelsProxyAliasModel = { id, api };
+                if (sharedBaseUrl === undefined) {
+                  const lane = usable.find((candidate) => candidate.models.includes(id));
+                  if (lane !== undefined) model.upstreamBaseUrl = lane.baseUrl;
+                }
+                return model;
+              }),
+            };
       pushAlias(
         botIndex,
         bot,
@@ -2693,7 +2713,12 @@ export function buildAliasPlan(plan: FallbackPlan): AliasPlan {
           source: bot.source,
           multiplier: bot.multiplier,
         },
-        { api: decl.api, models },
+        {
+          api: decl.api,
+          models,
+          upstreamProvider: decl.provider_id,
+          upstreamBaseUrl: decl.base_url,
+        },
       );
     }
   }

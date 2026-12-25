@@ -45,6 +45,7 @@ import "../helpers/cloudflare-workers-mock";
 // ahead of it (llm-proxy extends cloudflare:workers' WorkerEntrypoint).
 const {
   ConfigUnresolvedError,
+  buildAliasPlan,
   buildFallbackPlan,
   claimReviewAttempt,
   launchReviewRunner,
@@ -1151,6 +1152,8 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
           api: string | null;
           models?: Array<Record<string, unknown>>;
           wideScopeModelIds?: string[];
+          upstreamProvider?: string;
+          upstreamBaseUrl?: string;
         }>;
       };
       poolManifest?: unknown;
@@ -1163,6 +1166,16 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
       "b0-google",
       "b1-my-custom",
     ]);
+    expect(runtimeInput.proxyMode?.aliases?.[0]).toMatchObject({
+      alias: "b0-opencode-zen",
+      upstreamProvider: "opencode-zen",
+    });
+    expect(runtimeInput.proxyMode?.aliases?.[0]).not.toHaveProperty("upstreamBaseUrl");
+    expect(runtimeInput.proxyMode?.aliases?.[1]).toMatchObject({
+      alias: "b0-google",
+      upstreamProvider: "google",
+      upstreamBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    });
     expect(runtimeInput.proxyMode?.aliases?.[2]).toEqual({
       alias: "b1-my-custom",
       api: "openai-completions",
@@ -1176,6 +1189,8 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
           maxTokens: 8192,
         },
       ],
+      upstreamProvider: "my-custom",
+      upstreamBaseUrl: "https://api.example.com/v1",
     });
     expect(runtimeInput).not.toHaveProperty("customProviders");
     expect(runtimeInput.poolManifest).toEqual(
@@ -1187,8 +1202,67 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
       "mstar-review-seat":
         "b0-opencode-zen/deepseek-v4.1-flash,b1-my-custom/custom-model",
     });
-    expect(sandbox.state.writtenInput).not.toContain("https://api.example.com/v1");
+    expect(sandbox.state.writtenInput).not.toContain(CUSTOM_FIXTURE_KEY);
     expect(sandbox.state.writtenInput).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(sandbox.state.writtenInput).not.toContain("api_keys");
+  });
+
+  test("buildAliasPlan populates non-secret upstream metadata on builtin, wide-scope and custom aliases", () => {
+    const aliasPlan = buildAliasPlan(FALLBACK_PLAN);
+    const byAlias = new Map(aliasPlan.aliasProviders.map((provider) => [provider.alias, provider]));
+    const zen = byAlias.get("b0-opencode-zen");
+    expect(zen?.upstreamProvider).toBe("opencode-zen");
+    expect(zen).not.toHaveProperty("upstreamBaseUrl");
+    const zenModels = zen?.models ?? [];
+    expect(zenModels.length).toBeGreaterThan(0);
+    expect(zenModels.find((model) => model.id === "deepseek-v4.1-flash")?.upstreamBaseUrl).toBe(
+      "https://opencode.ai/inference/v1",
+    );
+    for (const model of zenModels) {
+      expect(model.upstreamBaseUrl).toMatch(/^https:\/\/opencode\.ai\//);
+    }
+    const google = byAlias.get("b0-google");
+    expect(google?.upstreamProvider).toBe("google");
+    expect(google?.upstreamBaseUrl).toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(google?.models?.every((model) => model.upstreamBaseUrl === undefined)).toBe(true);
+    const custom = byAlias.get("b1-my-custom");
+    expect(custom?.upstreamProvider).toBe("my-custom");
+    expect(custom?.upstreamBaseUrl).toBe("https://api.example.com/v1");
+
+    const widePlan: FallbackPlan = {
+      attemptId: ATTEMPT,
+      workspaceId: "default",
+      appId: "app-fixture",
+      configDigest: "digest-fixture",
+      bots: [
+        {
+          botId: "bot-wide",
+          position: 1,
+          scope: "own",
+          workspaceId: "default",
+          source: "byok",
+          multiplier: 1,
+          modelChain: "openrouter/openai/gpt-5",
+          modelOverrides: {},
+          customProviders: [],
+          keyIds: { openrouter: ["key-id-wide"] },
+          sandboxImageId: "omp",
+        },
+      ],
+    };
+    const wide = buildAliasPlan(widePlan).aliasProviders[0];
+    expect(wide?.alias).toBe("b0-openrouter");
+    expect(wide?.api).toBeNull();
+    expect(wide?.models).toBeUndefined();
+    expect(wide?.wideScopeModelIds).toContain("openai/gpt-5");
+    expect(wide?.upstreamProvider).toBe("openrouter");
+    expect(wide?.upstreamBaseUrl).toBe("https://openrouter.ai/api/v1");
+
+    const serialized = JSON.stringify(aliasPlan.aliasProviders);
+    expect(serialized).not.toContain("api_keys");
+    expect(serialized).not.toContain("key-id-");
+    expect(serialized).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(serialized).not.toContain(CUSTOM_FIXTURE_KEY);
   });
 
   test("flag off ignores the fallback plan and keeps the direct path", async () => {
