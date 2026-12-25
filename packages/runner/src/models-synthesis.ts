@@ -5,11 +5,19 @@ import { type CapabilityHost, type CustomProviderDeclaration } from "../../share
 
 const MODELS_YAML_NAME = "models.yml";
 
+/** One bundled omp provider whose bundled models must resolve through the
+ * proxy host. Explicit blocks pin each model's wire api; wide-scope blocks
+ * cover providers whose internal api is not in omp's models.yml api enum. */
+export type ModelsProxyBuiltinProvider =
+  | { id: string; api: string; models: readonly { id: string; api: string }[] }
+  | { id: string; wideScope: true; modelIds: readonly string[] };
+
 /** Proxy-mode synthesis: every provider block points at the LLM proxy host
- * instead of its real upstream and pins SSE-only models. `builtinProviders`
- * names bundled omp providers that need a models-less block so the runtime
- * resolves every bundled model through the proxy baseUrl. */
-export type ModelsProxyMode = { host: string; builtinProviders?: readonly string[] };
+ * instead of its real upstream and pins SSE-only models. */
+export type ModelsProxyMode = {
+  host: string;
+  builtinProviders?: readonly ModelsProxyBuiltinProvider[];
+};
 
 function proxyProviderBaseUrl(proxyMode: ModelsProxyMode, providerId: string): string {
   const host = proxyMode.host.trim().replace(/\/+$/, "");
@@ -62,22 +70,47 @@ function capabilityHostBlock(host: CapabilityHost, proxyMode?: ModelsProxyMode):
  * the custom-provider merge lands in — capability hosts are runtime
  * capabilities of the image, never App configuration.
  */
+function builtinProviderBlock(
+  provider: ModelsProxyBuiltinProvider,
+  proxyMode: ModelsProxyMode,
+): string {
+  const lines = [
+    `  ${provider.id}:`,
+    `    baseUrl: ${yamlQuote(proxyProviderBaseUrl(proxyMode, provider.id))}`,
+  ];
+  if ("wideScope" in provider) {
+    // why: omp's models.yml api enum omits this provider's internal api, so an
+    // explicit api:/models: block cannot be expressed; modelOverrides pins SSE-only.
+    lines.push("    auth: oauth");
+    const modelIds = [...new Set(provider.modelIds.filter((id) => id !== ""))];
+    if (modelIds.length > 0) {
+      lines.push("    modelOverrides:");
+      for (const modelId of modelIds) {
+        lines.push(`      ${yamlQuote(modelId)}:`);
+        lines.push("        preferWebsockets: false");
+      }
+    }
+    return lines.join("\n");
+  }
+  lines.push(`    api: ${provider.api}`);
+  lines.push("    auth: oauth");
+  lines.push("    models:");
+  for (const model of provider.models) {
+    lines.push(`      - id: ${model.id}`);
+    lines.push(`        api: ${model.api}`);
+    lines.push("        preferWebsockets: false");
+  }
+  return lines.join("\n");
+}
+
 export function capabilityHostsYaml(hosts: readonly CapabilityHost[], proxyMode?: ModelsProxyMode): string {
   const blocks: string[] = [];
   if (proxyMode?.builtinProviders !== undefined) {
     const seen = new Set<string>();
-    for (const providerId of proxyMode.builtinProviders) {
-      if (providerId === "" || seen.has(providerId)) continue;
-      seen.add(providerId);
-      // why: a block with no `api:` and no `models:` gives the runtime a wide
-      // baseUrlApis scope, so every bundled lane/model resolves through the proxy.
-      blocks.push(
-        [
-          `  ${providerId}:`,
-          `    baseUrl: ${yamlQuote(proxyProviderBaseUrl(proxyMode, providerId))}`,
-          "    auth: oauth",
-        ].join("\n"),
-      );
+    for (const provider of proxyMode.builtinProviders) {
+      if (provider.id === "" || seen.has(provider.id)) continue;
+      seen.add(provider.id);
+      blocks.push(builtinProviderBlock(provider, proxyMode));
     }
   }
   for (const host of hosts) blocks.push(capabilityHostBlock(host, proxyMode));

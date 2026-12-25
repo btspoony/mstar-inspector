@@ -122,7 +122,7 @@ import {
   formatFailureAttribution,
   walkSeatGates,
 } from "./seat-failover-probe";
-import { writePerReviewModelsYaml } from "./models-synthesis";
+import { type ModelsProxyMode, writePerReviewModelsYaml } from "./models-synthesis";
 import {
   ReviewNoOutputFailure,
   isReviewBudgetExhaustedSignal,
@@ -262,7 +262,7 @@ export type RunnerInputJson = {
   seats?: number;
   prContext?: PrContext;
   tokenUsageNonce?: string;
-  proxyMode?: { host: string; builtinProviders?: readonly string[] };
+  proxyMode?: ModelsProxyMode;
 };
 
 function parseArgs(argv: string[]): {
@@ -502,19 +502,60 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
     if (typeof mode.host !== "string" || mode.host.trim() === "") {
       throw new Error("input JSON field `proxyMode`.host must be a non-empty string when present");
     }
-    if (mode.builtinProviders !== undefined) {
-      const builtinProviders = mode.builtinProviders;
-      if (
-        !Array.isArray(builtinProviders) ||
-        builtinProviders.some((id: unknown) => typeof id !== "string" || id === "")
-      ) {
+    if (mode.builtinProviders === undefined) {
+      input.proxyMode = { host: mode.host };
+    } else {
+      const rawBuiltin = mode.builtinProviders;
+      if (!Array.isArray(rawBuiltin)) {
         throw new Error(
-          "input JSON field `proxyMode`.builtinProviders must be an array of non-empty strings when present",
+          "input JSON field `proxyMode.builtinProviders` must be an array when present",
         );
       }
-      input.proxyMode = { host: mode.host, builtinProviders: [...(builtinProviders as string[])] };
-    } else {
-      input.proxyMode = { host: mode.host };
+      const builtinProviders = rawBuiltin.map((entry, index) => {
+        const at = `input JSON field \`proxyMode.builtinProviders\`[${index}]`;
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+          throw new Error(`${at} must be an object`);
+        }
+        const value = entry as Record<string, unknown>;
+        if (typeof value.id !== "string" || value.id === "") {
+          throw new Error(`${at}.id must be a non-empty string`);
+        }
+        if (value.wideScope !== undefined && value.wideScope !== true) {
+          throw new Error(`${at}.wideScope must be true when present`);
+        }
+        if (value.wideScope === true) {
+          if (
+            !Array.isArray(value.modelIds) ||
+            value.modelIds.some((id: unknown) => typeof id !== "string" || id === "")
+          ) {
+            throw new Error(`${at}.modelIds must be an array of non-empty strings`);
+          }
+          return {
+            id: value.id,
+            wideScope: true as const,
+            modelIds: [...(value.modelIds as string[])],
+          };
+        }
+        if (typeof value.api !== "string" || value.api === "") {
+          throw new Error(`${at}.api must be a non-empty string`);
+        }
+        if (!Array.isArray(value.models)) {
+          throw new Error(`${at}.models must be an array`);
+        }
+        const models = value.models.map((model, modelIndex) => {
+          const modelAt = `${at}.models[${modelIndex}]`;
+          if (model === null || typeof model !== "object" || Array.isArray(model)) {
+            throw new Error(`${modelAt} must be an object`);
+          }
+          const m = model as Record<string, unknown>;
+          if (typeof m.id !== "string" || m.id === "" || typeof m.api !== "string" || m.api === "") {
+            throw new Error(`${modelAt}.id/.api must be non-empty strings`);
+          }
+          return { id: m.id, api: m.api };
+        });
+        return { id: value.id, api: value.api, models };
+      });
+      input.proxyMode = { host: mode.host, builtinProviders };
     }
   }
   if (record.artifact !== undefined) {

@@ -2090,6 +2090,59 @@ const CAPABILITY_SUPPORTED_APIS: Readonly<Record<string, true>> = {
   "google-generative-ai": true,
 };
 
+/** Api enum omp's models.yml schema accepts in a provider/model `api:` field. */
+const OMP_MODELS_YML_APIS: Readonly<Record<string, true>> = {
+  "openai-completions": true,
+  "openai-responses": true,
+  "openai-codex-responses": true,
+  "azure-openai-responses": true,
+  "anthropic-messages": true,
+  "bedrock-converse-stream": true,
+  "google-generative-ai": true,
+  "google-vertex": true,
+  "openrouter-decisions": true,
+  "openai-decisions": true,
+  "google-decisions": true,
+  "workers-ai-systemone": true,
+  "liquid-systemone": true,
+  "nace-systemone": true,
+  "ollama-systemone": true,
+  "subq-systemone": true,
+  "stencil-systemone": true,
+  typesafe: true,
+};
+
+type BuiltinProxyProvider =
+  | { id: string; api: string; models: Array<{ id: string; api: string }> }
+  | { id: string; wideScope: true; modelIds: string[] };
+
+/** Describe a bundled omp provider block for proxy-mode models.yml. */
+function builtinProxyProvider(
+  runtimeId: string,
+  usable: ReadonlyArray<{ api: string; baseUrl: string; models: readonly string[] }>,
+): BuiltinProxyProvider {
+  if (usable.every((lane) => OMP_MODELS_YML_APIS[lane.api] === true)) {
+    const modelsById = new Map<string, string>();
+    for (const lane of usable) {
+      for (const modelId of lane.models) {
+        if (!modelsById.has(modelId)) modelsById.set(modelId, lane.api);
+      }
+    }
+    return {
+      id: runtimeId,
+      api: usable[0]!.api,
+      models: [...modelsById].map(([id, api]) => ({ id, api })),
+    };
+  }
+  // why: the provider's internal api is outside omp's models.yml enum, so a
+  // models-less wide-scope block plus modelOverrides is the only valid shape.
+  return {
+    id: runtimeId,
+    wideScope: true,
+    modelIds: [...new Set(usable.flatMap((lane) => lane.models))],
+  };
+}
+
 const BUILTIN_PROVIDER_IDS: Readonly<Record<string, true>> = Object.fromEntries(
   [
     ...Object.keys(PROVIDER_RUNTIME_IDS),
@@ -2184,11 +2237,11 @@ function buildCapabilityProviders(
   fields: AttemptLogFields,
 ): {
   providers: ProxyProviderRecord[];
-  builtinRuntimeIds: string[];
+  builtinProviders: BuiltinProxyProvider[];
   skippedRuntimeIds: Set<string>;
 } {
   const providers: ProxyProviderRecord[] = [];
-  const builtinRuntimeIds: string[] = [];
+  const builtinProviders: BuiltinProxyProvider[] = [];
   const skippedRuntimeIds = new Set<string>();
   const seenBuiltin = new Set<string>();
   for (const [provider, keys] of Object.entries(appCfg.keys)) {
@@ -2218,8 +2271,8 @@ function buildCapabilityProviders(
       );
       continue;
     }
-    builtinRuntimeIds.push(runtimeId);
     const usable = usableLegacyLanes(lanes);
+    builtinProviders.push(builtinProxyProvider(runtimeId, usable));
     const models = [...new Set(usable.flatMap((lane) => lane.models))];
     const seenApi = new Set<string>();
     for (const lane of usable) {
@@ -2251,13 +2304,13 @@ function buildCapabilityProviders(
       custom: true,
     });
   }
-  return { providers, builtinRuntimeIds, skippedRuntimeIds };
+  return { providers, builtinProviders, skippedRuntimeIds };
 }
 
 type CapabilityPlan = {
   token: string;
   record: CapabilityRecord;
-  builtinRuntimeIds: string[];
+  builtinProviders: BuiltinProxyProvider[];
   credentialProviderIds: string[];
 };
 
@@ -2275,7 +2328,7 @@ async function prepareCapabilityPlan(
       `attempt ${attemptId}: the LLM proxy needs the selected bot id — nothing was launched`,
     );
   }
-  const { providers, builtinRuntimeIds, skippedRuntimeIds } = buildCapabilityProviders(
+  const { providers, builtinProviders, skippedRuntimeIds } = buildCapabilityProviders(
     appCfg,
     customProviders,
     attemptId,
@@ -2299,7 +2352,7 @@ async function prepareCapabilityPlan(
     maxCalls: CAPABILITY_MAX_CALLS,
     expiresAt: deadlineMs + CAPABILITY_EXPIRY_SKEW_MS,
   };
-  return { token, record, builtinRuntimeIds, credentialProviderIds };
+  return { token, record, builtinProviders, credentialProviderIds };
 }
 
 /**
@@ -3462,7 +3515,7 @@ export async function launchReviewRunner(
   const proxyMode =
     capability === undefined
       ? undefined
-      : { host: LLM_PROXY_HOST, builtinProviders: capability.builtinRuntimeIds };
+      : { host: LLM_PROXY_HOST, builtinProviders: capability.builtinProviders };
   const runtimeInput = {
     worktreePath: CLONE_DIR,
     reconFacts,

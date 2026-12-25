@@ -66,6 +66,18 @@ const CUSTOM_PROVIDER: CustomProviderConsumerConfig = {
 
 type WarnEntry = { fields: Record<string, unknown>; message: string | undefined };
 
+type BuiltinProxyProviderJson =
+  | { id: string; api: string; models: Array<{ id: string; api: string }> }
+  | { id: string; wideScope: true; modelIds: string[] };
+
+type ProxyModeJson = { host: string; builtinProviders?: BuiltinProxyProviderJson[] };
+
+function explicitModels(
+  provider: BuiltinProxyProviderJson | undefined,
+): Array<{ id: string; api: string }> | undefined {
+  return provider !== undefined && "models" in provider ? provider.models : undefined;
+}
+
 function log(warns: WarnEntry[] = []) {
   return {
     info: () => {},
@@ -299,6 +311,14 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
       "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
     );
     expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe("opencode-zen/deepseek-v4.1-flash");
+    expect(paidOpts?.env?.OPENCODE_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.OPENAI_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.GOOGLE_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.GEMINI_API_KEY).toBeUndefined();
+    const paidEnvJson = JSON.stringify(paidOpts?.env ?? {});
+    expect(paidEnvJson).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(paidEnvJson).not.toContain(CUSTOM_FIXTURE_KEY);
 
     const stdin = paidOpts?.stdin ?? "";
     expect(stdin).not.toContain(BUILTIN_FIXTURE_KEY);
@@ -347,14 +367,25 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(runtimeInputText).not.toContain("https://api.example.com/v1");
     const runtimeInput = JSON.parse(runtimeInputText) as {
       capabilityHosts: unknown[];
-      proxyMode?: { host: string; builtinProviders?: string[] };
+      proxyMode?: ProxyModeJson;
       customProviders?: Array<{ provider_id: string; base_url: string }>;
     };
     expect(runtimeInput.capabilityHosts).toEqual([]);
-    expect(runtimeInput.proxyMode).toEqual({
-      host: "llm-proxy.internal",
-      builtinProviders: ["opencode-zen"],
-    });
+    expect(runtimeInput.proxyMode?.host).toBe("llm-proxy.internal");
+    const builtinProviders = runtimeInput.proxyMode?.builtinProviders ?? [];
+    expect(builtinProviders).toHaveLength(1);
+    const opencodeProvider = builtinProviders[0];
+    expect(opencodeProvider?.id).toBe("opencode-zen");
+    expect(opencodeProvider).not.toHaveProperty("wideScope");
+    expect(opencodeProvider).toHaveProperty("api", "openai-completions");
+    const opencodeModels = explicitModels(opencodeProvider) ?? [];
+    expect([...new Set(opencodeModels.map((model) => model.api))].sort()).toEqual([
+      "anthropic-messages",
+      "openai-completions",
+      "openai-responses",
+      "typesafe",
+    ]);
+    expect(new Set(opencodeModels.map((model) => model.id)).size).toBe(opencodeModels.length);
     expect(runtimeInput.customProviders?.[0]?.base_url).toBe(
       "https://llm-proxy.internal/my-provider",
     );
@@ -387,7 +418,7 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(record.providers).toEqual([]);
     expect(record.models).toEqual([]);
     const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
-      proxyMode?: { host: string; builtinProviders?: string[] };
+      proxyMode?: ProxyModeJson;
     };
     expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
     expect(sandbox.state.paidOpts?.stdin).toBeUndefined();
@@ -453,12 +484,14 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     });
     expect(record.providers[0]!.models).toContain("gemini-2.5-flash");
     const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
-      proxyMode?: { host: string; builtinProviders?: string[] };
+      proxyMode?: ProxyModeJson;
     };
-    expect(runtimeInput.proxyMode).toEqual({
-      host: "llm-proxy.internal",
-      builtinProviders: ["google"],
-    });
+    expect(runtimeInput.proxyMode?.host).toBe("llm-proxy.internal");
+    const builtinProviders = runtimeInput.proxyMode?.builtinProviders ?? [];
+    expect(builtinProviders).toHaveLength(1);
+    expect(builtinProviders[0]).toMatchObject({ id: "google", api: "google-generative-ai" });
+    const googleModels = explicitModels(builtinProviders[0]) ?? [];
+    expect(googleModels.length).toBeGreaterThan(0);
     const decoded = decodeCredentialPayloadWithMode(sandbox.state.paidOpts?.stdin ?? "");
     expect(decoded.capability).toBe(true);
     expect(decoded.pools["google"]).toEqual([expect.stringMatching(/^mstcap_/)]);
@@ -491,7 +524,7 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
       ),
     ).toBe(true);
     const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
-      proxyMode?: { host: string; builtinProviders?: string[] };
+      proxyMode?: ProxyModeJson;
     };
     expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
   });

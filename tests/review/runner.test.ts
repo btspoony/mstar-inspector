@@ -1602,11 +1602,20 @@ describe("runner entry — transported credential pool", () => {
     expect(stderr).not.toContain(token);
   });
 
-  test("proxyMode input reaches models.yml synthesis: builtin models-less block plus custom proxy block", async () => {
+  test("proxyMode input reaches models.yml synthesis: explicit builtin block plus custom proxy block", async () => {
     const inputPath = writeInput({
       capabilityHosts: OMP_HOSTS,
       worktreePath: "/workspace/clone",
-      proxyMode: { host: "llm-proxy.internal", builtinProviders: ["opencode-zen"] },
+      proxyMode: {
+        host: "llm-proxy.internal",
+        builtinProviders: [
+          {
+            id: "opencode-zen",
+            api: "openai-completions",
+            models: [{ id: "zen-model", api: "openai-completions" }],
+          },
+        ],
+      },
       customProviders: [
         {
           provider_id: "my-provider",
@@ -1627,12 +1636,18 @@ describe("runner entry — transported credential pool", () => {
       [
         "  opencode-zen:",
         '    baseUrl: "https://llm-proxy.internal/opencode-zen"',
+        "    api: openai-completions",
         "    auth: oauth",
+        "    models:",
+        "      - id: zen-model",
+        "        api: openai-completions",
+        "        preferWebsockets: false",
       ].join("\n"),
     );
     const builtinBlock = yaml.slice(yaml.indexOf("  opencode-zen:"), yaml.indexOf('"my-provider":'));
-    expect(builtinBlock).not.toMatch(/^\s*api:/m);
-    expect(builtinBlock).not.toMatch(/^\s*models:/m);
+    expect(builtinBlock).toContain("    api: openai-completions");
+    expect(builtinBlock).toContain("        api: openai-completions");
+    expect(builtinBlock).toContain("        preferWebsockets: false");
     expect(yaml).toContain('    baseUrl: "https://llm-proxy.internal/my-provider"');
     expect(yaml).toContain('    api: "openai-completions"');
     expect(yaml).toContain("        preferWebsockets: false");
@@ -1643,16 +1658,25 @@ describe("runner entry — transported credential pool", () => {
 describe("runner input — proxyMode validation", () => {
   const base = { capabilityHosts: [] };
 
-  test("accepts a host and optional builtinProviders", () => {
+  test("accepts a host and optional structured builtinProviders", () => {
     expect(parseRunnerInput({ ...base, proxyMode: { host: "llm-proxy.internal" } }).proxyMode).toEqual({
       host: "llm-proxy.internal",
     });
+    const explicit = {
+      id: "opencode-zen",
+      api: "openai-completions",
+      models: [
+        { id: "zen-completions", api: "openai-completions" },
+        { id: "zen-anthropic", api: "anthropic-messages" },
+      ],
+    };
+    const wide = { id: "openrouter", wideScope: true as const, modelIds: ["openai/gpt-5"] };
     expect(
       parseRunnerInput({
         ...base,
-        proxyMode: { host: "llm-proxy.internal", builtinProviders: ["opencode-zen"] },
+        proxyMode: { host: "llm-proxy.internal", builtinProviders: [explicit, wide] },
       }).proxyMode,
-    ).toEqual({ host: "llm-proxy.internal", builtinProviders: ["opencode-zen"] });
+    ).toEqual({ host: "llm-proxy.internal", builtinProviders: [explicit, wide] });
   });
 
   test("absent proxyMode stays absent", () => {
@@ -1670,6 +1694,36 @@ describe("runner input — proxyMode validation", () => {
       { host: "llm-proxy.internal", builtinProviders: "opencode-zen" },
       { host: "llm-proxy.internal", builtinProviders: [""] },
       { host: "llm-proxy.internal", builtinProviders: [1] },
+      { host: "llm-proxy.internal", builtinProviders: [null] },
+      { host: "llm-proxy.internal", builtinProviders: [{ api: "openai-completions", models: [] }] },
+      {
+        host: "llm-proxy.internal",
+        builtinProviders: [{ id: "", api: "openai-completions", models: [] }],
+      },
+      {
+        host: "llm-proxy.internal",
+        builtinProviders: [{ id: "openai", api: "openai-responses", models: "gpt-5" }],
+      },
+      {
+        host: "llm-proxy.internal",
+        builtinProviders: [{ id: "openai", api: "openai-responses", models: [{}] }],
+      },
+      {
+        host: "llm-proxy.internal",
+        builtinProviders: [{ id: "openai", api: "openai-responses", models: [{ id: "gpt-5", api: "" }] }],
+      },
+      {
+        host: "llm-proxy.internal",
+        builtinProviders: [{ id: "openrouter", wideScope: true, modelIds: "m" }],
+      },
+      {
+        host: "llm-proxy.internal",
+        builtinProviders: [{ id: "openrouter", wideScope: true, modelIds: [""] }],
+      },
+      {
+        host: "llm-proxy.internal",
+        builtinProviders: [{ id: "openrouter", wideScope: false, modelIds: [] }],
+      },
     ]) {
       expect(() => parseRunnerInput({ ...base, proxyMode })).toThrow(/proxyMode/);
     }
