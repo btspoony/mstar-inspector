@@ -110,7 +110,7 @@ function withAppCap(limits: PlanLimits, proApps: number | null): PlanLimits {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-export type FreeSharedBotEligibilityReason =
+type FreeSharedBotEligibilityReason =
   | "eligible"
   | "disabled_by_platform"
   | "account_too_new"
@@ -131,7 +131,7 @@ export type FreeSharedBotEligibility = {
   remainingDays: number | null;
 };
 
-export type FreeSharedBotEligibilityInput = {
+type FreeSharedBotEligibilityInput = {
   planId: string;
   planSharedBotAllowed: boolean;
   platformAllowed: boolean;
@@ -520,7 +520,7 @@ type FreeSlotCtx = Omit<Base, "workspaceId"> & {
  * plan capability: an own bot is admitted without consulting the column, though
  * the verdict still carries the plan like every other kind.
  */
-export type EntitlementCtx =
+type EntitlementCtx =
   | (Base & { kind: "member-slot"; seats: number | null })
   | FreeSlotCtx
   | (Base & { kind: "shared-bot"; botScope: "shared" | "own" })
@@ -538,7 +538,7 @@ export type EntitlementRefusal =
  * limit into its own guarded SQL reads it here instead of resolving the plan
  * again.
  */
-export type EntitlementVerdict =
+type EntitlementVerdict =
   | { ok: true; plan: PlanLimits }
   | { ok: false; plan: PlanLimits; refusal: EntitlementRefusal };
 
@@ -549,7 +549,7 @@ export type EntitlementVerdict =
  * would pay it on every page load). The REFUSED case carries one — the named
  * workspace's — so the acceptance route can log which plan its copy blamed.
  */
-export type FreeSlotVerdict =
+type FreeSlotVerdict =
   | { ok: true }
   | {
       ok: false;
@@ -655,7 +655,7 @@ function assertSharedBotAllowed(plan: PlanLimits): SharedBotRefusal | null {
  * shared bot is not registered in that mode — so the row is absent there by
  * deployment, not a fourth state here.
  */
-export type SharedBotAvailability = "available" | "not-in-plan" | "not-designated";
+type SharedBotAvailability = "available" | "not-in-plan" | "not-designated";
 
 export function sharedBotAvailability(limits: PlanLimits, sharedBotExists: boolean): SharedBotAvailability {
   if (!limits.sharedBotAllowed) return "not-in-plan";
