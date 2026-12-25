@@ -8,10 +8,25 @@ export const CSP_STATIC =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://avatars.githubusercontent.com; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self' https://github.com";
 
 const CSP_NONCE_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
+const CSP_HASH_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
 
-export function contentSecurityPolicy(nonce?: string): string {
-  if (nonce === undefined || !CSP_NONCE_PATTERN.test(nonce)) return CSP_STATIC;
-  return CSP_STATIC.replace("script-src 'self'", `script-src 'self' 'nonce-${nonce}'`);
+export type CspOptions = { nonce?: string; scriptHashes?: readonly string[] };
+
+/**
+ * Strict CSP. `script-src` is `'self'` plus optional `'nonce-...'` and/or
+ * `'sha256-...'` entries — never `'unsafe-inline'`. A bare string is treated as
+ * the nonce for backwards compatibility with existing callers.
+ */
+export function contentSecurityPolicy(opts?: string | CspOptions): string {
+  const nonce = typeof opts === "string" ? opts : opts?.nonce;
+  const hashes = typeof opts === "string" ? undefined : opts?.scriptHashes;
+  const sources = ["'self'"];
+  if (nonce !== undefined && CSP_NONCE_PATTERN.test(nonce)) sources.push(`'nonce-${nonce}'`);
+  for (const hash of hashes ?? []) {
+    if (CSP_HASH_PATTERN.test(hash)) sources.push(`'sha256-${hash}'`);
+  }
+  if (sources.length === 1) return CSP_STATIC;
+  return CSP_STATIC.replace("script-src 'self'", `script-src ${sources.join(" ")}`);
 }
 
 export function generateCspNonce(): string {
@@ -22,11 +37,11 @@ export function generateCspNonce(): string {
   return btoa(binary);
 }
 
-export function applySecurityHeaders(headers: Headers, opts: { nonce?: string } = {}): Headers {
+export function applySecurityHeaders(headers: Headers, opts: CspOptions = {}): Headers {
   headers.set("x-content-type-options", SECURITY_HEADERS["x-content-type-options"]);
   headers.set("x-frame-options", SECURITY_HEADERS["x-frame-options"]);
   headers.set("referrer-policy", SECURITY_HEADERS["referrer-policy"]);
-  headers.set("content-security-policy", contentSecurityPolicy(opts.nonce));
+  headers.set("content-security-policy", contentSecurityPolicy(opts));
   return headers;
 }
 

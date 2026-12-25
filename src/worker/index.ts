@@ -70,7 +70,8 @@ import { adminApp } from "../admin/index";
 import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
-import { applySecurityHeaders, generateCspNonce, nonceInlineScripts } from "./security-headers";
+import { applySecurityHeaders } from "./security-headers";
+import { DASHBOARD_THEME_SCRIPT_SHA256 } from "../dashboard/views";
 import { billingApp } from "./billing-events";
 import { billingCatalogApp } from "./billing-catalog";
 import { opsCommercialApp } from "./ops-commercial";
@@ -89,9 +90,10 @@ app.route("/", opsCommercialApp);
 /**
  * Root-app responses (routing-gate 404s, /setup/* pages, maintenance pages,
  * health and webhook answers) bypass dashboardApp's middleware; any response
- * that still lacks a CSP gets the strict headers here, with a per-request
- * nonce for HTML inline scripts. Responses that already carry a CSP are left
- * untouched.
+ * that still lacks a CSP gets the strict headers here. HTML is the dashboard
+ * SSR shell (static theme script only), so it gets the static hash CSP with no
+ * body rewrite. Responses that already carry a CSP (SPA/admin nonce CSP) are
+ * left untouched.
  */
 app.use("*", async (c, next) => {
   await next();
@@ -101,13 +103,7 @@ app.use("*", async (c, next) => {
     applySecurityHeaders(c.res.headers);
     return;
   }
-  const nonce = generateCspNonce();
-  const html = nonceInlineScripts(await c.res.text(), nonce);
-  const headers = new Headers(c.res.headers);
-  headers.delete("content-length");
-  applySecurityHeaders(headers, { nonce });
-  c.res = new Response(html, { status: c.res.status, statusText: c.res.statusText, headers });
-  c.res.headers.delete("content-length");
+  applySecurityHeaders(c.res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
 });
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);

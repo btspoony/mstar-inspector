@@ -2292,7 +2292,10 @@ describe("runSweep — gate_secrets_enc retention lane", () => {
     return Object.fromEntries(rows.map((row) => [row.attempt_id, row.gate_secrets_enc]));
   }
 
-  test("clears only expired terminal envelopes and keeps every row a gate can still read", async () => {
+  // The terminal predicate has no revoked_ms condition: a revoked row past the
+  // retention window is purged like any other terminal row, while revoked rows
+  // with an open handoff, owed check or pending duty stay guarded.
+  test("clears expired terminal envelopes including revoked rows, and keeps every row a gate can still read", async () => {
     const db = failureDb();
     const now = Date.now();
     seedLaunch(db, "terminal-old", { persistedAtMs: now - 169 * HOUR_MS });
@@ -2304,7 +2307,21 @@ describe("runSweep — gate_secrets_enc retention lane", () => {
     seedLaunch(db, "open-handoff", { persistedAtMs: now - 200 * HOUR_MS });
     seedHandoff(db, "open-handoff");
     seedLaunch(db, "check-owed", { persistedAtMs: now - 200 * HOUR_MS, checkOwedMs: now });
-    seedLaunch(db, "revoked", { persistedAtMs: now - 200 * HOUR_MS, revokedMs: now });
+    seedLaunch(db, "revoked-expired", { persistedAtMs: now - 200 * HOUR_MS, revokedMs: now });
+    seedLaunch(db, "revoked-open-handoff", { persistedAtMs: now - 200 * HOUR_MS, revokedMs: now });
+    seedHandoff(db, "revoked-open-handoff");
+    seedLaunch(db, "revoked-check-owed", {
+      persistedAtMs: now - 200 * HOUR_MS,
+      revokedMs: now,
+      checkOwedMs: now,
+    });
+    seedLaunch(db, "revoked-recheck-duty", { persistedAtMs: now - 200 * HOUR_MS, revokedMs: now });
+    db.raw
+      .prepare(
+        `INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms)
+         VALUES (?, ?, NULL, 'ok', ?)`,
+      )
+      .run("revoked-recheck-duty", BASE.head_sha, now);
     seedLaunch(db, "refusal-pending", { persistedAtMs: now - 200 * HOUR_MS });
     db.raw
       .prepare("INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)")
@@ -2329,7 +2346,10 @@ describe("runSweep — gate_secrets_enc retention lane", () => {
       "terminal-dead-letter-handoff": null,
       "open-handoff": "env-open-handoff",
       "check-owed": "env-check-owed",
-      "revoked": "env-revoked",
+      "revoked-expired": null,
+      "revoked-open-handoff": "env-revoked-open-handoff",
+      "revoked-check-owed": "env-revoked-check-owed",
+      "revoked-recheck-duty": "env-revoked-recheck-duty",
       "refusal-pending": "env-refusal-pending",
       "recheck-duty": "env-recheck-duty",
       "launched-envelope": "env-launched-envelope",
@@ -2337,7 +2357,7 @@ describe("runSweep — gate_secrets_enc retention lane", () => {
     });
     expect(calls.find((call) => call.fields.event === "gate_secrets_swept")?.fields).toEqual({
       event: "gate_secrets_swept",
-      deleted: 3,
+      deleted: 4,
     });
   });
 

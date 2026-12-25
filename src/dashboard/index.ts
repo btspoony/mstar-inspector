@@ -14,11 +14,7 @@ import {
 import { billingTopupCheckoutRoute } from "./billing-topup-routes";
 import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine/review-qc";
 import { deploymentModeOf, type DeploymentMode, type Env } from "../worker/env";
-import {
-  applySecurityHeaders,
-  generateCspNonce,
-  nonceInlineScripts,
-} from "../worker/security-headers";
+import { applySecurityHeaders } from "../worker/security-headers";
 import {
   BIND_OAUTH_SCOPE,
   buildAppAuthorizeUrl,
@@ -312,6 +308,7 @@ import {
 } from "./operator-store";
 import { isFlagEnabled } from "../admin/flags";
 import {
+  DASHBOARD_THEME_SCRIPT_SHA256,
   errorPage,
   forbiddenPage,
   maintenancePage,
@@ -825,12 +822,8 @@ export function maintenanceResponse(c: DashboardContext, mode: MaintenanceMode):
     applySecurityHeaders(res.headers);
     return res;
   }
-  const nonce = generateCspNonce();
-  const res = c.html(
-    nonceInlineScripts(maintenancePage(mode.reason, mode.since, requestLocale(c)), nonce),
-    503,
-  );
-  applySecurityHeaders(res.headers, { nonce });
+  const res = c.html(maintenancePage(mode.reason, mode.since, requestLocale(c)), 503);
+  applySecurityHeaders(res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
   return res;
 }
 
@@ -1010,17 +1003,13 @@ dashboardApp.use("*", async (c, next) => {
   // Responses that already carry their own CSP (maintenance pages) keep it.
   if (c.res.headers.has("content-security-policy")) return;
   const contentType = c.res.headers.get("content-type") ?? "";
+  // SSR HTML carries only the static theme script, so a static hash keeps the
+  // body byte-identical across identical pages (no per-request nonce rewrite).
   if (!contentType.toLowerCase().includes("text/html")) {
     applySecurityHeaders(c.res.headers);
     return;
   }
-  const nonce = generateCspNonce();
-  const html = nonceInlineScripts(await c.res.text(), nonce);
-  const headers = new Headers(c.res.headers);
-  headers.delete("content-length");
-  applySecurityHeaders(headers, { nonce });
-  c.res = new Response(html, { status: c.res.status, statusText: c.res.statusText, headers });
-  c.res.headers.delete("content-length");
+  applySecurityHeaders(c.res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
 });
 dashboardApp.use("*", dashboardTenantGate);
 dashboardApp.use("*", sameOriginGuard);

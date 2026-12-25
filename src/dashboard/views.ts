@@ -538,14 +538,13 @@ ${body}
   );
 }
 
-function page(title: string, body: string, locale: Locale = "en"): string {
-  return `<!doctype html>
-<html lang="${htmlLang(locale)}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(t(locale, "common.pageTitle", { page: title, brand: t(locale, "nav.brand") }))}</title>
-<script>
+/**
+ * The one inline script SSR pages carry (pre-paint theme bootstrap). Its exact
+ * text content — including the leading and trailing newlines — is what the CSP
+ * hash covers, so the CSP can use a static `sha256-...` hash instead of a
+ * per-request nonce and identical pages keep byte-identical bodies.
+ */
+export const DASHBOARD_THEME_SCRIPT = `
 // Pre-paint theme bootstrap (the theme mechanism, SSR face):
 // apply the stored manual theme before first paint. Whitelist — unreadable
 // or invalid values stay unset and render dark (deterministic default).
@@ -553,7 +552,19 @@ try {
   const theme = localStorage.getItem("mstar.dashboard.theme");
   if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
 } catch {}
-</script>
+`;
+
+/** Base64 SHA-256 of {@link DASHBOARD_THEME_SCRIPT}; pinned by a test. */
+export const DASHBOARD_THEME_SCRIPT_SHA256 = "DZ3jdF1yvZ4Av1dMMmPZDE4Tj18+2Bvt7OPZurlz7k0=";
+
+function page(title: string, body: string, locale: Locale = "en"): string {
+  return `<!doctype html>
+<html lang="${htmlLang(locale)}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(t(locale, "common.pageTitle", { page: title, brand: t(locale, "nav.brand") }))}</title>
+<script>${DASHBOARD_THEME_SCRIPT}</script>
 ${STYLE}
 </head>
 <body>${body}</body>

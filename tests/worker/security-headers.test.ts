@@ -94,6 +94,34 @@ describe("security headers module", () => {
     expect(invalid.get("content-security-policy")).toBe(CSP_STATIC);
   });
 
+  test("script hashes are added to script-src only and never weaken the policy", () => {
+    const hash = "DZ3jdF1yvZ4Av1dMMmPZDE4Tj18+2Bvt7OPZurlz7k0=";
+    const csp = contentSecurityPolicy({ scriptHashes: [hash] });
+    expect(directive(csp, "script-src")).toBe(`script-src 'self' 'sha256-${hash}'`);
+    expect(directive(csp, "script-src")).not.toContain("unsafe-inline");
+    expect(csp.replace(` 'sha256-${hash}'`, "")).toBe(CSP_STATIC);
+  });
+
+  test("a nonce and script hashes can coexist; invalid hashes are ignored", () => {
+    const invalid = contentSecurityPolicy({ nonce: "abc123+/=", scriptHashes: ["bad hash", "also;bad"] });
+    expect(directive(invalid, "script-src")).toBe("script-src 'self' 'nonce-abc123+/='");
+    const both = contentSecurityPolicy({ nonce: "n1", scriptHashes: ["hashA="] });
+    expect(directive(both, "script-src")).toBe("script-src 'self' 'nonce-n1' 'sha256-hashA='");
+    expect(directive(both, "script-src")).not.toContain("unsafe-inline");
+  });
+
+  test("applySecurityHeaders applies script hashes and ignores invalid ones", () => {
+    const headers = new Headers();
+    applySecurityHeaders(headers, { scriptHashes: ["hashA="] });
+    expect(headers.get("content-security-policy")).toBe(
+      contentSecurityPolicy({ scriptHashes: ["hashA="] }),
+    );
+    expect(headers.get("content-security-policy")).toContain("script-src 'self' 'sha256-hashA='");
+    const invalid = new Headers();
+    applySecurityHeaders(invalid, { scriptHashes: ["bad hash"] });
+    expect(invalid.get("content-security-policy")).toBe(CSP_STATIC);
+  });
+
   test("nonceInlineScripts marks attribute-less scripts and leaves module scripts alone", () => {
     const html = '<script>theme()</script><script type="module" src="./main.tsx"></script>';
     expect(nonceInlineScripts(html, "n1")).toBe(

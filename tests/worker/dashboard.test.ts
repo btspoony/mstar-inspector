@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import worker from "../../src/worker/index";
@@ -45,6 +46,8 @@ import {
 } from "../../src/dashboard/manifest";
 import { createHoldValue } from "../helpers/hold-value";
 import {
+  DASHBOARD_THEME_SCRIPT,
+  DASHBOARD_THEME_SCRIPT_SHA256,
   errorPage,
   forbiddenPage,
   manifestConfirmPage,
@@ -2856,7 +2859,12 @@ describe("dashboard security headers", () => {
     }
   }
 
-  test("SSR HTML carries security headers and a nonce shared by the inline theme script", async () => {
+  test("the static theme-script hash matches the rendered script content", () => {
+    const digest = createHash("sha256").update(DASHBOARD_THEME_SCRIPT).digest("base64");
+    expect(digest).toBe(DASHBOARD_THEME_SCRIPT_SHA256);
+  });
+
+  test("SSR HTML carries security headers and the static theme-script hash (no nonce rewrite)", async () => {
     const session = await createSessionValue("octocat", null, SESSION_SECRET);
     const hold = await createHoldValue(CONVERSION, "octocat", SESSION_SECRET, START_APP_ID, "default");
     const res = await worker.fetch(
@@ -2870,15 +2878,16 @@ describe("dashboard security headers", () => {
     expect(res.headers.get("content-type")).toContain("text/html");
     expectBaseHeaders(res, "ssr");
     const csp = res.headers.get("content-security-policy") ?? "";
-    const nonce = /script-src 'self' 'nonce-([^']+)'/.exec(csp)?.[1];
-    expect(nonce).toBeDefined();
+    expect(csp).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+    expect(csp).not.toContain("nonce-");
+    expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
     expect(csp).toContain("style-src 'self' 'unsafe-inline'");
     expect(csp).toContain("form-action 'self' https://github.com");
     expect(csp).toContain("img-src 'self' https://avatars.githubusercontent.com");
     const body = await res.text();
-    expect(body).toContain(`<script nonce="${nonce}">`);
+    expect(body).toContain(`<script>${DASHBOARD_THEME_SCRIPT}</script>`);
     expect(body).toContain('localStorage.getItem("mstar.dashboard.theme")');
-    expect(body).not.toContain("<script>");
+    expect(body).not.toContain("<script nonce=");
   });
 
   test("API JSON carries the base headers with the static CSP and keeps cache-control", async () => {

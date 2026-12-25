@@ -29,6 +29,7 @@ import { RESERVED_WORKSPACE_SLUGS, WORKSPACE_FAMILY_SEGMENTS, matchSpaRoute } fr
 import { t } from "../../src/i18n";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { CSP_STATIC, SECURITY_HEADERS } from "../../src/worker/security-headers";
+import { DASHBOARD_THEME_SCRIPT, DASHBOARD_THEME_SCRIPT_SHA256 } from "../../src/dashboard/views";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
 const TEST_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -426,13 +427,14 @@ describe("workspace paths serve", () => {
     const pageHtml = await page.text();
     expect(pageHtml).toContain(t("en", "common.error.notFoundTitle"));
     const pageCsp = page.headers.get("content-security-policy") ?? "";
-    const pageNonce = /script-src 'self' 'nonce-([^']+)'/.exec(pageCsp)?.[1];
-    expect(pageNonce).toBeDefined();
+    expect(pageCsp).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+    expect(pageCsp).not.toContain("nonce-");
+    expect(pageCsp).not.toContain("script-src 'self' 'unsafe-inline'");
     expect(page.headers.get("x-content-type-options")).toBe("nosniff");
     expect(page.headers.get("x-frame-options")).toBe("DENY");
     expect(page.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
-    expect(pageHtml).toContain(`<script nonce="${pageNonce}">`);
-    expect(pageHtml).not.toContain("<script>");
+    expect(pageHtml).toContain(`<script>${DASHBOARD_THEME_SCRIPT}</script>`);
+    expect(pageHtml).not.toContain("<script nonce=");
     const api = await worker.fetch(
       await authedRequest("/dashboard/ghost/api/apps", "octocat", { accept: "application/json" }),
       env,
@@ -440,6 +442,36 @@ describe("workspace paths serve", () => {
     expect(api.status).toBe(404);
     expect(api.headers.get("Content-Type")).toStartWith("text/plain");
     expect(await api.text()).not.toContain(t("en", "common.error.notFoundTitle"));
+  });
+
+  test("hidden workspace 404 pages are byte-identical across unknown, soft-deleted and ambiguous refs", async () => {
+    const { db } = tenancyFixture();
+    seed(db, "UPDATE workspaces SET deleted_at = ? WHERE id = 'ws-other'", new Date().toISOString());
+    seedWorkspace(db, "dup", "dup-owner");
+    seed(db, "UPDATE workspaces SET slug = 'dup' WHERE id = 'ws-acme'");
+    const env = envFor(db);
+    const bodies: string[] = [];
+    const original = console.warn;
+    console.warn = () => {};
+    try {
+      for (const ref of ["ghost", "ws-other", "other", "dup"]) {
+        const res = await worker.fetch(
+          await authedRequest(`/dashboard/${ref}/apps/${ACME_APP_ID}/onboarding`, "octocat", {
+            accept: "text/html",
+          }),
+          env,
+        );
+        expect(res.status, ref).toBe(404);
+        const csp = res.headers.get("content-security-policy") ?? "";
+        expect(csp, ref).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+        expect(csp, ref).not.toContain("nonce-");
+        expect(csp, ref).not.toContain("script-src 'self' 'unsafe-inline'");
+        bodies.push(await res.text());
+      }
+    } finally {
+      console.warn = original;
+    }
+    expect(new Set(bodies).size).toBe(1);
   });
 
   test("the ROUTING gate's 404s carry the same styled page (N2)", async () => {
@@ -456,12 +488,13 @@ describe("workspace paths serve", () => {
       expect(page.headers.get(name), `page ${name}`).toBe(value);
     }
     const pageCsp = page.headers.get("content-security-policy") ?? "";
-    const pageNonce = /script-src 'self' 'nonce-([^']+)'/.exec(pageCsp)?.[1];
-    expect(pageNonce).toBeDefined();
+    expect(pageCsp, path).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+    expect(pageCsp, path).not.toContain("nonce-");
+    expect(pageCsp, path).not.toContain("script-src 'self' 'unsafe-inline'");
     const pageHtml = await page.text();
     expect(pageHtml, path).toContain(t("en", "common.error.notFoundTitle"));
-    expect(pageHtml).toContain(`<script nonce="${pageNonce}">`);
-    expect(pageHtml).not.toContain("<script>");
+    expect(pageHtml).toContain(`<script>${DASHBOARD_THEME_SCRIPT}</script>`);
+    expect(pageHtml).not.toContain("<script nonce=");
     const api = await worker.fetch(await authedRequest(path, "octocat"), env);
     expect(api.status, path).toBe(404);
     expect(api.headers.get("Content-Type"), path).toStartWith("text/plain");
@@ -472,7 +505,7 @@ describe("workspace paths serve", () => {
     expect(await api.text(), path).not.toContain(t("en", "common.error.notFoundTitle"));
   });
 
-  test("the /setup/:appId HTML answers carry security headers and a nonce CSP", async () => {
+  test("the /setup/:appId HTML answers carry security headers and the static hash CSP", async () => {
     const { db } = tenancyFixture();
     const env = envFor(db);
     for (const method of ["GET", "POST"] as const) {
@@ -489,16 +522,16 @@ describe("workspace paths serve", () => {
         expect(res.headers.get(name), `${method} ${name}`).toBe(value);
       }
       const csp = res.headers.get("content-security-policy") ?? "";
-      const nonce = /script-src 'self' 'nonce-([^']+)'/.exec(csp)?.[1];
-      expect(nonce, method).toBeDefined();
+      expect(csp, method).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+      expect(csp, method).not.toContain("nonce-");
       expect(csp, method).not.toContain("script-src 'self' 'unsafe-inline'");
       const html = await res.text();
-      expect(html, method).toContain(`<script nonce="${nonce}">`);
-      expect(html, method).not.toContain("<script>");
+      expect(html, method).toContain(`<script>${DASHBOARD_THEME_SCRIPT}</script>`);
+      expect(html, method).not.toContain("<script nonce=");
     }
   });
 
-  test("maintenance API and HTML answers carry security headers and a nonce CSP", async () => {
+  test("maintenance API and HTML answers carry security headers and the static hash CSP", async () => {
     const { db } = tenancyFixture();
     await setMaintenanceMode(
       db,
@@ -529,12 +562,13 @@ describe("workspace paths serve", () => {
     }
     expect(page.headers.get("cache-control")).toBe("private, no-store");
     const csp = page.headers.get("content-security-policy") ?? "";
-    const nonce = /script-src 'self' 'nonce-([^']+)'/.exec(csp)?.[1];
-    expect(nonce).toBeDefined();
+    expect(csp).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+    expect(csp).not.toContain("nonce-");
+    expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
     expect(csp).toContain("form-action 'self' https://github.com");
     const html = await page.text();
-    expect(html).toContain(`<script nonce="${nonce}">`);
-    expect(html).not.toContain("<script>");
+    expect(html).toContain(`<script>${DASHBOARD_THEME_SCRIPT}</script>`);
+    expect(html).not.toContain("<script nonce=");
   });
 
   test("non-App routes keep serving under strict; the retired root members API is gone", async () => {

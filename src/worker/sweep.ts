@@ -256,8 +256,8 @@ export const GATE_SECRETS_RETENTION_CAP = 500;
  * The terminal-state predicate for clearing `review_launches.gate_secrets_enc`.
  * A row is eligible only once its paid result is persisted past the retention
  * window AND no consumer can still read the envelope: no open settlement
- * handoff (same shape as `settlementOpenSql`), no owed Check, no revocation
- * stop proof, and no pending refusal/recheck duty (same completion condition as
+ * handoff (same shape as `settlementOpenSql`), no owed Check, and no pending
+ * refusal/recheck duty (same completion condition as
  * `finishSettlementCleanupStatement`). Binds: cutoffMs, limit.
  */
 export const GATE_SECRETS_RETENTION_SQL = `UPDATE review_launches SET gate_secrets_enc = NULL
@@ -268,7 +268,6 @@ export const GATE_SECRETS_RETENTION_SQL = `UPDATE review_launches SET gate_secre
        AND l.persisted_at_ms IS NOT NULL
        AND l.persisted_at_ms <= ?
        AND l.check_owed_ms IS NULL
-       AND l.revoked_ms IS NULL
        AND NOT EXISTS (
          SELECT 1 FROM review_attempt_handoffs h
           WHERE h.attempt_id = l.attempt_id AND ${settlementOpenSql("h")}
