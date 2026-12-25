@@ -136,6 +136,11 @@ import { LLM_PROXY_POLICY_FIELDS } from "../../packages/shared/src/llm-proxy-pol
 import { resolveLocale, t } from "../i18n/server";
 import { injectSpaBoot } from "../spa/boot";
 import { localizeDocument } from "../worker/document-locale";
+import {
+  applySecurityHeaders,
+  generateCspNonce,
+  nonceInlineScripts,
+} from "../worker/security-headers";
 import { ADMIN_PAGES } from "../spa/admin/pages";
 import { RESERVED_WORKSPACE_SLUGS } from "../spa/routes";
 import {
@@ -2051,14 +2056,22 @@ async function serveDocument(c: AdminContext): Promise<Response> {
   const document = await c.env.ASSETS?.fetch(new URL("/admin.html", c.req.url));
   if (!document?.ok) return c.notFound();
   const locale = resolveLocale(c.req.raw);
-  const html = localizeDocument(
-    injectSpaBoot(await document.text(), {
+  const nonce = c.get("cspNonce");
+  const html = nonceInlineScripts(
+    localizeDocument(
+      injectSpaBoot(
+        await document.text(),
+        {
+          locale,
+          login,
+          name: null,
+        },
+        nonce,
+      ),
       locale,
-      login,
-      name: null,
-    }),
-    locale,
-    t(locale, "admin.documentTitle"),
+      t(locale, "admin.documentTitle"),
+    ),
+    nonce,
   );
   return c.html(html, 200, { "cache-control": "private, no-store" });
 }
@@ -2101,6 +2114,12 @@ export const ADMIN_ROUTES: readonly AdminRoute[] = [
   ...ADMIN_PAGES.map((page) => ({ method: "get" as const, path: `/${page.id}`, handler: serveDocument })),
 ];
 
+declare module "hono" {
+  interface ContextVariableMap {
+    cspNonce: string;
+  }
+}
+
 /** The admin sub-app. Exported as a mountable Hono instance for `src/worker/index.ts`. */
 export const adminApp = new Hono<{ Bindings: Env }>();
 
@@ -2119,6 +2138,16 @@ adminApp.use("/api/ops-keys", async (c, next) => {
 adminApp.use("/api/ops-keys/*", async (c, next) => {
   c.header("cache-control", "private, no-store");
   await next();
+});
+adminApp.use("*", async (c, next) => {
+  const nonce = generateCspNonce();
+  c.set("cspNonce", nonce);
+  await next();
+  const contentType = c.res.headers.get("content-type") ?? "";
+  applySecurityHeaders(
+    c.res.headers,
+    contentType.toLowerCase().includes("text/html") ? { nonce } : {},
+  );
 });
 adminApp.use("*", sameOriginGuard);
 

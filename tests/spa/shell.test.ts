@@ -279,5 +279,19 @@ describe("injectSpaBoot", () => {
     expect(out).not.toContain("</script><b>");
     expect(out).toContain("\\u003c/script>");
   });
+
+  test("without a nonce the boot tag stays unchanged", () => {
+    const html = `<head>${SPA_BOOT_MARKER}</head>`;
+    expect(injectSpaBoot(html, member)).toBe(
+      `<head><script>window.__BOOT__=${JSON.stringify(member)};</script></head>`,
+    );
+  });
+
+  test("with a nonce the boot tag carries it", () => {
+    const html = `<head>${SPA_BOOT_MARKER}</head>`;
+    const out = injectSpaBoot(html, member, "abc123+/=");
+    expect(out).toContain('<script nonce="abc123+/=">window.__BOOT__=');
+    expect(out).not.toContain("<script>window.__BOOT__=");
+  });
 });
 

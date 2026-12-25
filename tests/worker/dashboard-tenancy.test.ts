@@ -27,6 +27,8 @@ import { buildWorkspaceSwitcherModel } from "../../src/spa/shell";
 import type { SpaBoot } from "../../src/spa/boot";
 import { RESERVED_WORKSPACE_SLUGS, WORKSPACE_FAMILY_SEGMENTS, matchSpaRoute } from "../../src/spa/routes";
 import { t } from "../../src/i18n";
+import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
+import { CSP_STATIC, SECURITY_HEADERS } from "../../src/worker/security-headers";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
 const TEST_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
@@ -332,6 +334,11 @@ describe("workspace paths serve", () => {
     const body = (await res.json()) as { viewer: { login: string }; apps: Array<{ github_app_id: number }> };
     expect(body.viewer.login).toBe("mallory");
     expect(body.apps.map((app) => app.github_app_id)).toEqual([appAcmeId(db)]);
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(res.headers.get(name), name).toBe(value);
+    }
+    expect(res.headers.get("content-security-policy")).toBe(CSP_STATIC);
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
   });
 
   test("the workspace onboarding page serves managers and 403s a plain member", async () => {
@@ -416,7 +423,16 @@ describe("workspace paths serve", () => {
     );
     expect(page.status).toBe(404);
     expect(page.headers.get("Content-Type")).toContain("text/html");
-    expect(await page.text()).toContain(t("en", "common.error.notFoundTitle"));
+    const pageHtml = await page.text();
+    expect(pageHtml).toContain(t("en", "common.error.notFoundTitle"));
+    const pageCsp = page.headers.get("content-security-policy") ?? "";
+    const pageNonce = /script-src 'self' 'nonce-([^']+)'/.exec(pageCsp)?.[1];
+    expect(pageNonce).toBeDefined();
+    expect(page.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(page.headers.get("x-frame-options")).toBe("DENY");
+    expect(page.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    expect(pageHtml).toContain(`<script nonce="${pageNonce}">`);
+    expect(pageHtml).not.toContain("<script>");
     const api = await worker.fetch(
       await authedRequest("/dashboard/ghost/api/apps", "octocat", { accept: "application/json" }),
       env,
@@ -441,6 +457,45 @@ describe("workspace paths serve", () => {
     expect(api.status, path).toBe(404);
     expect(api.headers.get("Content-Type"), path).toStartWith("text/plain");
     expect(await api.text(), path).not.toContain(t("en", "common.error.notFoundTitle"));
+  });
+
+  test("maintenance API and HTML answers carry security headers and a nonce CSP", async () => {
+    const { db } = tenancyFixture();
+    await setMaintenanceMode(
+      db,
+      { enabled: true, reason: "backfill", actor: "Support-Bot" },
+      "2026-11-17T09:00:00.000Z",
+    );
+    const env = envFor(db);
+    const api = await worker.fetch(
+      new Request("https://worker.local/dashboard/acme/api/apps", {
+        headers: { Accept: "application/json" },
+      }),
+      env,
+    );
+    expect(api.status).toBe(503);
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(api.headers.get(name), `api ${name}`).toBe(value);
+    }
+    expect(api.headers.get("content-security-policy")).toBe(CSP_STATIC);
+    expect(api.headers.get("cache-control")).toBe("private, no-store");
+
+    const page = await worker.fetch(
+      new Request("https://worker.local/dashboard/acme/apps", { headers: { Accept: "text/html" } }),
+      env,
+    );
+    expect(page.status).toBe(503);
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(page.headers.get(name), `page ${name}`).toBe(value);
+    }
+    expect(page.headers.get("cache-control")).toBe("private, no-store");
+    const csp = page.headers.get("content-security-policy") ?? "";
+    const nonce = /script-src 'self' 'nonce-([^']+)'/.exec(csp)?.[1];
+    expect(nonce).toBeDefined();
+    expect(csp).toContain("form-action 'self' https://github.com");
+    const html = await page.text();
+    expect(html).toContain(`<script nonce="${nonce}">`);
+    expect(html).not.toContain("<script>");
   });
 
   test("non-App routes keep serving under strict; the retired root members API is gone", async () => {

@@ -15,6 +15,11 @@ import { billingTopupCheckoutRoute } from "./billing-topup-routes";
 import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine/review-qc";
 import { deploymentModeOf, type DeploymentMode, type Env } from "../worker/env";
 import {
+  applySecurityHeaders,
+  generateCspNonce,
+  nonceInlineScripts,
+} from "../worker/security-headers";
+import {
   BIND_OAUTH_SCOPE,
   buildAppAuthorizeUrl,
   buildAuthorizeUrl,
@@ -815,9 +820,18 @@ export async function tenantNotFound(c: DashboardContext): Promise<Response> {
  */
 export function maintenanceResponse(c: DashboardContext, mode: MaintenanceMode): Response {
   c.header("Cache-Control", "private, no-store");
-  return /^\/dashboard\/(?:api\/|[^/]+\/api\/)/.test(c.req.path)
-    ? c.json({ maintenance: true, reason: mode.reason, since: mode.since }, 503)
-    : c.html(maintenancePage(mode.reason, mode.since, requestLocale(c)), 503);
+  if (/^\/dashboard\/(?:api\/|[^/]+\/api\/)/.test(c.req.path)) {
+    const res = c.json({ maintenance: true, reason: mode.reason, since: mode.since }, 503);
+    applySecurityHeaders(res.headers);
+    return res;
+  }
+  const nonce = generateCspNonce();
+  const res = c.html(
+    nonceInlineScripts(maintenancePage(mode.reason, mode.since, requestLocale(c)), nonce),
+    503,
+  );
+  applySecurityHeaders(res.headers, { nonce });
+  return res;
 }
 
 /**
@@ -991,6 +1005,23 @@ export const dashboardTenantGate: Handler<{
   return next();
 };
 
+dashboardApp.use("*", async (c, next) => {
+  await next();
+  // Responses that already carry their own CSP (maintenance pages) keep it.
+  if (c.res.headers.has("content-security-policy")) return;
+  const contentType = c.res.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("text/html")) {
+    applySecurityHeaders(c.res.headers);
+    return;
+  }
+  const nonce = generateCspNonce();
+  const html = nonceInlineScripts(await c.res.text(), nonce);
+  const headers = new Headers(c.res.headers);
+  headers.delete("content-length");
+  applySecurityHeaders(headers, { nonce });
+  c.res = new Response(html, { status: c.res.status, statusText: c.res.statusText, headers });
+  c.res.headers.delete("content-length");
+});
 dashboardApp.use("*", dashboardTenantGate);
 dashboardApp.use("*", sameOriginGuard);
 

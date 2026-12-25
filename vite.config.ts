@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
-import { APP_ASSET_CACHE_CONTROL } from "./src/spa/routes.ts";
+import { APP_ASSET_CACHE_CONTROL } from "./src/spa/routes";
+import { CSP_STATIC, SECURITY_HEADERS } from "./src/worker/security-headers";
 
 const spaRoot = fileURLToPath(new URL("./src/spa", import.meta.url));
 /** The module's single public entry; the alias resolves to this file, not the directory. */
@@ -22,16 +23,25 @@ const i18nFallbackStubPath = fileURLToPath(new URL("./src/i18n/fallback.stub.ts"
  * (route-scoped run_worker_first), so its immutable policy ships with the
  * static output instead of a Worker response.
  */
+export function appAssetHeadersContent(): string {
+  return [
+    "/app-assets/*",
+    `  Cache-Control: ${APP_ASSET_CACHE_CONTROL}`,
+    `  X-Content-Type-Options: ${SECURITY_HEADERS["x-content-type-options"]}`,
+    `  X-Frame-Options: ${SECURITY_HEADERS["x-frame-options"]}`,
+    `  Referrer-Policy: ${SECURITY_HEADERS["referrer-policy"]}`,
+    `  Content-Security-Policy: ${CSP_STATIC}`,
+    "",
+  ].join("\n");
+}
+
 function appAssetHeaders(): Plugin {
   return {
     name: "mstar-app-assets-headers",
     apply: "build",
     writeBundle(options) {
       if (!options.dir) return;
-      writeFileSync(
-        path.join(options.dir, "_headers"),
-        `/app-assets/*\n  Cache-Control: ${APP_ASSET_CACHE_CONTROL}\n`,
-      );
+      writeFileSync(path.join(options.dir, "_headers"), appAssetHeadersContent());
     },
   };
 }

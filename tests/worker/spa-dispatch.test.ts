@@ -15,6 +15,19 @@ import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { seedSupportGrant } from "../helpers/support-grants";
 import { SPA_INDEX_HTML, htmlGetRequest } from "../helpers/spa";
+import { CSP_STATIC, SECURITY_HEADERS } from "../../src/worker/security-headers";
+
+function expectBaseSecurityHeaders(headers: Headers, context = ""): void {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    expect(headers.get(name), `${context} ${name}`).toBe(value);
+  }
+}
+
+function nonceOf(csp: string | null): string {
+  const nonce = /script-src 'self' 'nonce-([^']+)'/.exec(csp ?? "")?.[1];
+  if (nonce === undefined) throw new Error(`no CSP nonce in ${csp ?? "<missing>"}`);
+  return nonce;
+}
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
 type AssetCall = { method: string; pathname: string };
@@ -228,6 +241,9 @@ describe("SPA dispatch", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("js");
     expect(res.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expectBaseSecurityHeaders(res.headers, "asset");
+    expect(res.headers.get("content-security-policy")).toBe(CSP_STATIC);
+    expect(res.headers.get("content-security-policy")).not.toContain("nonce-");
     expect(calls).toEqual([{ method: "GET", pathname: "/app-assets/app.js" }]);
   });
 
@@ -279,6 +295,51 @@ describe("SPA dispatch", () => {
     expect(bootstrapAt).toBeLessThan(body.indexOf("./main.tsx"));
     expect(body).toContain('if (t === "light" || t === "dark")');
     expect(body).not.toContain(SPA_BOOT_MARKER);
+  });
+
+  test("SPA HTML carries security headers and one nonce for the theme and boot scripts", async () => {
+    const shell = await Bun.file(new URL("../../src/spa/index.html", import.meta.url)).text();
+    const calls: AssetCall[] = [];
+    const { env } = makeEnv({ ASSETS: stubAssets({ "/index.html": shell }, calls) });
+    const res = await worker.fetch(htmlGetRequest("/dashboard/login"), env);
+    expect(res.status).toBe(200);
+    expectBaseSecurityHeaders(res.headers, "html");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const csp = res.headers.get("content-security-policy");
+    const nonce = nonceOf(csp);
+    const scriptSrc = (csp ?? "")
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("script-src "));
+    expect(scriptSrc).toBe(`script-src 'self' 'nonce-${nonce}'`);
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    expect(csp).toContain("style-src 'self' 'unsafe-inline'");
+    expect(csp).toContain("form-action 'self' https://github.com");
+    expect(csp).toContain("img-src 'self' https://avatars.githubusercontent.com");
+    const body = await res.text();
+    expect(body).toContain(`<script nonce="${nonce}">window.__BOOT__=`);
+    const themeAt = body.indexOf('localStorage.getItem("mstar.dashboard.theme")');
+    const themeTagAt = body.lastIndexOf("<script", themeAt);
+    expect(body.slice(themeTagAt, themeTagAt + 60)).toContain(`<script nonce="${nonce}">`);
+    expect(body).toContain('<script type="module" src="./main.tsx"></script>');
+    expect(body).not.toContain("<script>");
+  });
+
+  test("SPA redirects and errors carry at least the base security headers", async () => {
+    const { env } = makeEnv();
+    const redirect = await worker.fetch(htmlGetRequest("/dashboard/acme/apps"), env);
+    expect(redirect.status).toBe(302);
+    expectBaseSecurityHeaders(redirect.headers, "redirect");
+
+    const failed = await worker.fetch(
+      htmlGetRequest("/dashboard", {
+        Cookie: `${SESSION_COOKIE}=${await createSessionValue("octocat", null, SESSION_SECRET)}`,
+      }),
+      makeEnv({ DB: undefined }).env,
+    );
+    expect(failed.status).toBe(500);
+    expectBaseSecurityHeaders(failed.headers, "error");
   });
 
   test("webhook POST is untouched", async () => {
@@ -405,8 +466,12 @@ describe("SPA dispatch", () => {
       env,
     );
     expect(res.status).toBe(403);
+    expectBaseSecurityHeaders(res.headers, "removed");
+    const nonce = nonceOf(res.headers.get("content-security-policy"));
     const body = await res.text();
     expect(body).toContain("Your dashboard access was removed");
+    expect(body).toContain(`<script nonce="${nonce}">`);
+    expect(body).not.toContain("<script>");
     const setCookie = res.headers.getSetCookie();
     expect(setCookie).toHaveLength(2);
     for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
