@@ -39,7 +39,7 @@ const STATUS_LABELS: Record<DataUpgradeStatus, DictionaryKey> = {
 };
 
 /** The list plus the window the banner states. */
-export type DataUpgradePageData = {
+type DataUpgradePageData = {
   upgrades: DataUpgradeRow[];
   maintenance: MaintenanceConfig | null;
 };
@@ -49,9 +49,9 @@ export type DataUpgradePageData = {
  * reload after a run replaces the row, so a line reading the row's own total
  * would state whatever the refresh answered instead of what this run did.
  */
-export type RunOutcome = { id: string; kind: "done" | "stopped"; batch: number; count: number };
+type RunOutcome = { id: string; kind: "done" | "stopped"; batch: number; count: number };
 
-export type DataUpgradeViewProps = {
+type DataUpgradeViewProps = {
   locale: Locale;
   data: DataUpgradePageData;
   busyId: string | null;
