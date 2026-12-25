@@ -223,7 +223,7 @@ const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipe
 const { LLM_PROXY_CALLS_KEY, LLM_PROXY_RECORD_KEY } = await import("../../src/worker/llm-proxy");
 const { LLM_PROXY_HOST } = await import("../../packages/shared/src/provider-auth");
 const { mintCapabilityToken } = await import("../../packages/shared/src/capability-token");
-const { createAppConfigStore } = await import("../../src/dashboard/app-config-store");
+const { createAppConfigStore, providerKeyId } = await import("../../src/dashboard/app-config-store");
 const { fakeShimWriteProcess, isShimWrite, shimWritePath } = await import("../helpers/sandbox-shim");
 // The launcher's result cap is shared with the recovery read, so it lives beside
 // the audited in-image reads (./gitops) rather than in the container module.
@@ -5200,6 +5200,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
     ): Promise<Response> {
       const db = await seedProxyDb();
       const { token, digest } = await mintCapabilityToken();
+      const aliasKeyId = await providerKeyId("fixture-alias-key");
       const record: CapabilityRecord = {
         attemptId,
         botId,
@@ -5221,6 +5222,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
             source: "byok",
             multiplier: 1,
             configDigest,
+            keyIds: { "opencode-zen": [aliasKeyId] },
           },
         ],
         aliases: [

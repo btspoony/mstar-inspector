@@ -1113,6 +1113,20 @@ describe("frozen key ids drift", () => {
     expect(countOf(db, "usage_events")).toBe(0);
     expect(countOf(db, "proxy_call_ledger")).toBe(0);
   });
+
+  test("ignores whitespace-only stored keys so they cannot drift the frozen pool", async () => {
+    const db = await seedWorld({ bot1Keys: [KEY1, "   "] });
+    const { events, recordEvent } = captureEvents();
+    const { fetchImpl, calls } = countingFetch(() => okResponse());
+    const { deps } = makeDeps(db, { fetchImpl, recordEvent });
+    const response = await handleLlmProxyRequest(aliasRequest(ALIAS1), deps);
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(calls).toHaveLength(1);
+    expect(new Headers(calls[0]!.init.headers).get("x-api-key")).toBe(KEY1);
+    const attempt = events.find((event) => event.event === "proxy_key_attempt");
+    expect(attempt?.data).toMatchObject({ pool_size: 1, reason: "ok" });
+  });
 });
 
 describe("alias non-SSE response scrubbing", () => {

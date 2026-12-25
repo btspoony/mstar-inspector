@@ -656,13 +656,13 @@ async function resolveKeyPool(
     const config = await store.getAppConfig(botId);
     for (const candidate of storedKeyCandidates(provider)) {
       const keys = config.keys[candidate];
-      if (keys !== undefined && keys.some((key) => key !== "")) {
+      if (keys !== undefined && keys.some((key) => key.trim() !== "")) {
         plainKeys = keys;
         break;
       }
     }
   }
-  const nonEmpty = plainKeys.filter((key) => key !== "");
+  const nonEmpty = plainKeys.filter((key) => key.trim() !== "");
   return Promise.all(
     nonEmpty.map(async (plainKey) => ({ keyId: await providerKeyId(plainKey), plainKey })),
   );
