@@ -337,6 +337,25 @@ describe("SPA dispatch", () => {
     expect(body).not.toContain(SPA_BOOT_MARKER);
   });
 
+  test("removed member GET / → session and last-workspace cookies expired + 302 login", async () => {
+    const { env, calls } = makeEnv({ DB: removedMemberDbStub() });
+    const session = await createSessionValue("mallory", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      htmlGetRequest("/", { Cookie: `${SESSION_COOKIE}=${session}` }),
+      env,
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("/dashboard/login");
+    const setCookie = res.headers.getSetCookie();
+    expect(setCookie).toHaveLength(2);
+    for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
+      const cookie = setCookie.find((c) => c.startsWith(`${name}=;`));
+      expect(cookie, name).toBeDefined();
+      expect(cookie).toContain("Max-Age=0");
+    }
+    expect(calls).toEqual([]);
+  });
+
   test("HEAD / returns 200 with security headers", async () => {
     const { env } = makeEnv();
     const res = await worker.fetch(new Request("https://worker.local/", { method: "HEAD" }), env);

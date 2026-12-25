@@ -228,6 +228,25 @@ describe("EgressPassThroughGateway with R2 read-only limits", () => {
     }
   });
 
+  test("allows a presigned URL whose query carries percent-encoded slashes", async () => {
+    const request = new Request(
+      `https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261225%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261225T000000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host&X-Amz-Signature=sig`,
+      { method: "GET" },
+    );
+    await withFetchStub(
+      async () => new Response(null, { status: 200 }),
+      async (calls) => {
+        const response = await makeGateway(R2_PROPS).fetch(request);
+        expect(response.status).toBe(200);
+        expect(calls).toHaveLength(1);
+        const [forwardedInput, init] = calls[0]!;
+        expect(forwardedInput).toBe(request);
+        expect(init).toEqual({ redirect: "manual" });
+        expect((forwardedInput as Request).url).toBe(request.url);
+      },
+    );
+  });
+
   test("does not inject an authorization header on an R2 request that carries none", async () => {
     const request = new Request(`https://${R2_HOST}/${R2_BUCKET}/key?X-Amz-Signature=sig`, {
       method: "GET",

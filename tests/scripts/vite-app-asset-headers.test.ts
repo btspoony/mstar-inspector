@@ -25,6 +25,15 @@ function blockHeaderValue(block: string, name: string): string | undefined {
   return line?.slice(line.indexOf(":") + 1).trim();
 }
 
+function blockHeaderNames(block: string): string[] {
+  return block
+    .split("\n")
+    .slice(1)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => entry.slice(0, entry.indexOf(":")).toLowerCase());
+}
+
 describe("vite _headers app-asset block", () => {
   const content = appAssetHeadersContent();
 
@@ -69,5 +78,35 @@ describe("vite _headers app-asset block", () => {
     expect(blockHeaderValue(fallback, "Content-Security-Policy")).toBe(CSP_STATIC);
     expect(blockHeaderValue(fallback, "Cache-Control")).toBeUndefined();
     expect(fallback.toLowerCase()).not.toContain("cache-control");
+  });
+
+  test("keeps the /app-assets/* and /* header sets disjoint so no header is comma-joined", () => {
+    const blocks = headerBlocks(content);
+    const appAssets = blocks[0]!;
+    const fallback = blocks[1]!;
+    const securityHeaderNames = [
+      "X-Content-Type-Options",
+      "X-Frame-Options",
+      "Referrer-Policy",
+      "Content-Security-Policy",
+    ];
+
+    expect(blockHeaderValue(appAssets, "Cache-Control")).toBe("public, max-age=31536000, immutable");
+    for (const name of securityHeaderNames) {
+      expect(blockHeaderValue(appAssets, name), name).toBeUndefined();
+    }
+
+    for (const name of securityHeaderNames) {
+      expect(blockHeaderValue(fallback, name), name).toBeDefined();
+    }
+    expect(blockHeaderValue(fallback, "Cache-Control")).toBeUndefined();
+
+    const appAssetNames = blockHeaderNames(appAssets);
+    const fallbackNames = blockHeaderNames(fallback);
+    expect(appAssetNames).toEqual(["cache-control"]);
+    expect(fallbackNames.sort()).toEqual(
+      securityHeaderNames.map((name) => name.toLowerCase()).sort(),
+    );
+    expect(appAssetNames.filter((name) => fallbackNames.includes(name))).toEqual([]);
   });
 });

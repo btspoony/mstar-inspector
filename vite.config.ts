@@ -21,17 +21,16 @@ const i18nFallbackStubPath = fileURLToPath(new URL("./src/i18n/fallback.stub.ts"
 /**
  * The hashed bundle is served straight from the Workers assets edge
  * (route-scoped run_worker_first), so its immutable policy ships with the
- * static output instead of a Worker response. The `/*` fallback covers any
- * other static file the edge answers directly.
+ * static output instead of a Worker response. Workers assets run matching
+ * `_headers` rules in byte order (`/*` before `/app-assets/*`) and comma-join
+ * a header applied twice, so the two rules must not share a header name: the
+ * security headers live only in `/*`, and `/app-assets/*` only adds the
+ * immutable Cache-Control.
  */
 export function appAssetHeadersContent(): string {
   return [
     "/app-assets/*",
     `  Cache-Control: ${APP_ASSET_CACHE_CONTROL}`,
-    `  X-Content-Type-Options: ${SECURITY_HEADERS["x-content-type-options"]}`,
-    `  X-Frame-Options: ${SECURITY_HEADERS["x-frame-options"]}`,
-    `  Referrer-Policy: ${SECURITY_HEADERS["referrer-policy"]}`,
-    `  Content-Security-Policy: ${CSP_STATIC}`,
     "",
     "/*",
     `  X-Content-Type-Options: ${SECURITY_HEADERS["x-content-type-options"]}`,
