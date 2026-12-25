@@ -8,6 +8,7 @@
  */
 
 import type { LlmProxyPolicy } from "./llm-proxy-policy";
+import type { ReviewLevel } from "./runtime";
 
 const CAPABILITY_TOKEN_PREFIX = "mstcap_";
 const TOKEN_RANDOM_BYTES = 32;
@@ -38,6 +39,85 @@ export type CapabilityRecord = {
   maxCalls: number;
   expiresAt: number;
   policy?: LlmProxyPolicy;
+  workspaceId?: string;
+  appId?: string;
+  reviewId?: string;
+  level?: ReviewLevel;
+  deploymentMode?: "saas" | "self-hosted";
+  bots?: readonly ProxyBotRecord[];
+  aliases?: readonly ProxyAliasRecord[];
+  configDigest?: string;
+};
+
+/** One declared custom model as the frozen fallback plan carries it (no key). */
+export type FrozenCustomProviderModelMeta = {
+  name?: string;
+  reasoning?: boolean;
+  input?: readonly string[];
+  contextWindow?: number;
+  maxTokens?: number;
+};
+
+/** One declared custom provider as the frozen fallback plan carries it (no key). */
+export type FrozenCustomProvider = {
+  provider_id: string;
+  base_url: string;
+  api: string;
+  model_ids: readonly string[];
+  models_meta?: Record<string, FrozenCustomProviderModelMeta>;
+};
+
+/** One bot frozen into a fallback plan at admission: config only, key ids only. */
+export type FallbackPlanBot = {
+  botId: string;
+  position: number;
+  scope: "own" | "shared";
+  workspaceId: string;
+  source: "byok" | "shared";
+  multiplier: number;
+  modelChain: string;
+  modelOverrides: Record<string, string>;
+  customProviders: readonly FrozenCustomProvider[];
+  keyIds: Record<string, readonly string[]>;
+  sandboxImageId: string;
+};
+
+/** The ordered multi-bot fallback plan frozen at admission for one attempt. */
+export type FallbackPlan = {
+  attemptId: string;
+  workspaceId: string;
+  appId: string;
+  bots: readonly FallbackPlanBot[];
+  configDigest: string;
+};
+
+/** One bot the alias-mode capability record may route to. */
+export type ProxyBotRecord = {
+  botId: string;
+  workspaceId: string;
+  scope: "own" | "shared";
+  source: "byok" | "shared";
+  multiplier: number;
+  configDigest: string;
+};
+
+/** One upstream lane behind a logical alias. */
+export type ProxyAliasLane = { api: string; baseUrl: string };
+
+/** One logical provider alias bound to a bot and its provider lanes/models. */
+export type ProxyAliasRecord = {
+  alias: string;
+  botId: string;
+  providerId: string;
+  runtimeId: string;
+  custom: boolean;
+  lanes: readonly ProxyAliasLane[];
+  models: readonly string[];
+  scope: "own" | "shared";
+  source: "byok" | "shared";
+  multiplier: number;
+  configDigest: string;
+  workspaceId: string;
 };
 
 /**
@@ -154,6 +234,47 @@ export function validateCapabilityRequest(
     if (!record.models.includes(model) || !provider.models.includes(model)) {
       return { ok: false, code: "model" };
     }
+  }
+  const endpointOk =
+    request.method.toUpperCase() === "POST" &&
+    (CAPABILITY_ENDPOINT_PATHS.includes(request.pathname) || googleModel !== undefined);
+  if (!endpointOk) return { ok: false, code: "endpoint" };
+  return { ok: true };
+}
+
+/** The alias declaration a capability record carries for `alias`, or null. */
+export function resolveCapabilityAlias(
+  record: CapabilityRecord,
+  alias: string,
+): ProxyAliasRecord | null {
+  return record.aliases?.find((entry) => entry.alias === alias) ?? null;
+}
+
+/**
+ * Pure authorization check for one alias-mode proxied request, in fixed
+ * precedence: not armed → expired → max_calls → alias/bot/workspace scope →
+ * model whitelist (request model and Google path model) → endpoint. No IO, no
+ * clock read.
+ */
+export function validateCapabilityAliasRequest(
+  record: CapabilityRecord | null,
+  nowMs: number,
+  callsUsed: number,
+  request: { method: string; alias: string; pathname: string; model?: string },
+): CapabilityCheckResult {
+  if (record === null) return { ok: false, code: "not_armed" };
+  if (nowMs >= record.expiresAt) return { ok: false, code: "expired" };
+  if (callsUsed >= record.maxCalls) return { ok: false, code: "max_calls" };
+  const alias = resolveCapabilityAlias(record, request.alias);
+  if (alias === null) return { ok: false, code: "scope" };
+  if (!record.bots?.some((bot) => bot.botId === alias.botId)) return { ok: false, code: "scope" };
+  if (record.workspaceId !== undefined && alias.workspaceId !== record.workspaceId) {
+    return { ok: false, code: "scope" };
+  }
+  const googleModel = googleModelFromPath(request.pathname) ?? undefined;
+  for (const model of [request.model, googleModel]) {
+    if (model === undefined) continue;
+    if (!alias.models.includes(model)) return { ok: false, code: "model" };
   }
   const endpointOk =
     request.method.toUpperCase() === "POST" &&
