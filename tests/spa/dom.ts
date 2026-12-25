@@ -17,6 +17,7 @@ const DOM_CONSTRUCTORS = [
   "Text",
   "Node",
   "NodeFilter",
+  "EventTarget",
   "Event",
   "CustomEvent",
   "MouseEvent",

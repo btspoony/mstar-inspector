@@ -19,7 +19,7 @@ const SCRIPTS = join(import.meta.dir, "..", "..", "scripts");
 
 function runBash(scriptPath: string, args: string[]): { code: number; out: string; err: string } {
   const proc = Bun.spawnSync(["bash", scriptPath, ...args], { stdout: "pipe", stderr: "pipe" });
-  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
+  return { code: proc.exitCode ?? -1, out: proc.stdout.toString(), err: proc.stderr.toString() };
 }
 
 const SHA_A = "a".repeat(40);
@@ -128,4 +128,3 @@ describe("deploy-status.sh", () => {
     }
   });
 });
-
