@@ -2139,6 +2139,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           `apps-store: sandbox image ${JSON.stringify(imageId)} is not an enabled registry entry — zero rows written`,
         );
       }
+      if (image.runtime !== "omp") {
+        throw new Error(
+          `apps-store: sandbox image ${JSON.stringify(imageId)} is not an omp runtime entry — zero rows written`,
+        );
+      }
       const res = await db
         .prepare(
           `UPDATE review_bots SET sandbox_image_id = ?, updated_at = datetime('now')

@@ -6042,7 +6042,7 @@ const appSettingsSaveRoute = async (c: DashboardContext) => {
   if (op === "save-sandbox-image") {
     const imageId = typeof form.sandbox_image_id === "string" ? form.sandbox_image_id.trim() : "";
     const image = getSandboxImage(imageId);
-    if (!image || !image.enabled) {
+    if (!image || !image.enabled || image.runtime !== "omp") {
       return settings400Response(c, repositoryLandingPath(gate), SETTINGS_400_KEYS.runtimeHarnessUnknown);
     }
     try {

@@ -1090,14 +1090,18 @@ describe("apps-store sandbox image selection (migration 0018)", () => {
   test("setSandboxImage refuses a non-registry id BEFORE any write (the store-enforced value domain)", async () => {
     const db = createMigratedD1();
     const app = await seedApp(db);
+    rawRun(db, "UPDATE review_bots SET updated_at = '2026-01-01 00:00:00' WHERE id = ?", app.id);
     await expect(store(db).setSandboxImage(app.id, "not-a-registry-id")).rejects.toThrow(
       /not an enabled registry entry/,
     );
     await expect(store(db).setSandboxImage(app.id, "")).rejects.toThrow(/not an enabled registry entry/);
-    const botRow = db.raw.query("SELECT sandbox_image_id FROM review_bots WHERE id = ?").get(app.id) as {
+    await expect(store(db).setSandboxImage(app.id, "not-a-registry-id")).rejects.toThrow(/zero rows written/);
+    const botRow = db.raw.query("SELECT sandbox_image_id, updated_at FROM review_bots WHERE id = ?").get(app.id) as {
       sandbox_image_id: string;
+      updated_at: string;
     };
     expect(botRow.sandbox_image_id).toBe("omp");
+    expect(botRow.updated_at).toBe("2026-01-01 00:00:00");
   });
 
   test("setSandboxImage refuses soft-deleted apps (a deleted app is never mutated)", async () => {
