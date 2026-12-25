@@ -400,7 +400,7 @@ function botColumns(
         cell: (bot) => (
           <span data-slot="bot-cost-standard" className="text-muted-foreground tabular-nums">
             {bot.standardCostMicros !== undefined && bot.standardCostMicros !== null
-              ? creditPerReview(bot.standardCostMicros) + " Credits"
+              ? creditPerReview(bot.standardCostMicros) + " " + t(locale, "credits.unit")
               : "—"}
           </span>
         ),
