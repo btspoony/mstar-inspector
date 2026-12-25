@@ -139,18 +139,28 @@ function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
  * hidden non-owned rows on self-hosted keep their original positions without
  * duplicates. Newly added owned rows follow after the served slots.
  */
-function mergeHiddenSelectedIds(
+export function mergeHiddenSelectedIds(
   payload: AppInstallationSetupPayload,
   visibleDraft: readonly string[],
+  hiddenIdsOverride?: ReadonlySet<string>,
 ): string[] {
   const ownedIds = new Set(
     [...payload.bots, ...payload.retained_bots]
       .filter((bot) => bot.owned)
       .map((bot) => bot.id),
   );
-  const hiddenIds = new Set(payload.selected_bot_ids.filter((id) => !ownedIds.has(id)));
-  if (hiddenIds.size === 0) return [...visibleDraft];
-  const draftQueue = visibleDraft.filter((id) => !hiddenIds.has(id));
+  const hiddenIds =
+    hiddenIdsOverride ?? new Set(payload.selected_bot_ids.filter((id) => !ownedIds.has(id)));
+  const uniqueDraft: string[] = [];
+  const draftSeen = new Set<string>();
+  for (const id of visibleDraft) {
+    if (!draftSeen.has(id)) {
+      draftSeen.add(id);
+      uniqueDraft.push(id);
+    }
+  }
+  if (hiddenIds.size === 0) return uniqueDraft;
+  const draftQueue = uniqueDraft.filter((id) => !hiddenIds.has(id));
   const merged: string[] = [];
   const seen = new Set<string>();
   let draftIndex = 0;
@@ -1093,6 +1103,10 @@ export function AppInstallationFlow({
   // refresh compares against it, so a Bot the server already offered — and the
   // reader declined — is never mistaken for one that just became ready.
   const servedReady = useRef<Set<string>>(new Set());
+  // Hidden non-owned ids reported by the latest confirm response, preventing a
+  // newly created owned Bot (not yet in `payload.bots`) from being treated as
+  // hidden and resurrected if removed before the next confirm.
+  const confirmedHiddenIds = useRef<Set<string> | null>(null);
   const addressed = useRef(base);
   addressed.current = base;
   const load = useCallback(async (): Promise<void> => {
@@ -1105,6 +1119,7 @@ export function AppInstallationFlow({
       return;
     }
     servedReady.current = new Set(readyIdsOf(payload));
+    confirmedHiddenIds.current = null;
     setRead({ kind: "ok", payload });
     // The served chain preselects the draft; nothing is written until the
     // reader confirms.
@@ -1176,6 +1191,7 @@ export function AppInstallationFlow({
       return;
     }
     servedReady.current = new Set(readyIdsOf(payload));
+    confirmedHiddenIds.current = null;
     setRead({ kind: "ok", payload });
     setDraft(initialInstallationDraft(payload, readBoot().deploymentMode === "self-hosted"));
     setNotice(null);
@@ -1205,6 +1221,7 @@ export function AppInstallationFlow({
   // this panel nor clear the flag this visit owns.
   useEffect(() => {
     ownership.retire();
+    confirmedHiddenIds.current = null;
     setBusy(false);
     setNotice(null);
     setConfigBotId(null);
@@ -1220,7 +1237,9 @@ export function AppInstallationFlow({
   const confirm = useCallback(async (): Promise<void> => {
     if (read.kind !== "ok") return;
     const selfHosted = readBoot().deploymentMode === "self-hosted";
-    const botIds = selfHosted ? mergeHiddenSelectedIds(read.payload, draft) : draft;
+    const botIds = selfHosted
+      ? mergeHiddenSelectedIds(read.payload, draft, confirmedHiddenIds.current ?? undefined)
+      : draft;
     const request = ownership.begin();
     const isCurrent = (): boolean => ownership.owns(request) && apiBase() === addressed.current;
     setBusy(true);
@@ -1250,6 +1269,9 @@ export function AppInstallationFlow({
         });
         return;
       }
+      confirmedHiddenIds.current = new Set(
+        parsed.chain.filter((row) => !row.owned).map((row) => row.bot_id),
+      );
       setRead({
         kind: "ok",
         payload: {

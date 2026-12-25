@@ -1450,11 +1450,14 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
    * The App options feed the add dialog (read on open) and the empty state's
    * install CTA (read once on the zero-target face), never non-empty mount.
    */
-  const appsInFlightRef = useRef<Promise<void> | null>(null);
+  const appsInFlightRef = useRef<{ base: string; task: Promise<void> } | null>(null);
   const loadApps = useCallback(async (): Promise<void> => {
-    // Share one in-flight read: the empty-state card and a dialog opened while
-    // that read is pending must not consume the same response twice.
-    if (appsInFlightRef.current !== null) return appsInFlightRef.current;
+    // Share one in-flight read per workspace base: the empty-state card and a
+    // dialog opened while that read is pending must not consume the same response
+    // twice, while switching workspaces starts a fresh read for the new base.
+    if (appsInFlightRef.current !== null && appsInFlightRef.current.base === base) {
+      return appsInFlightRef.current.task;
+    }
     const task = (async () => {
       const stamp = ++appsRequestRef.current;
       setAppsLoading(true);
@@ -1475,11 +1478,11 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
         if (stamp === appsRequestRef.current) setAppsLoading(false);
       }
     })();
-    appsInFlightRef.current = task;
+    appsInFlightRef.current = { base, task };
     try {
       await task;
     } finally {
-      if (appsInFlightRef.current === task) appsInFlightRef.current = null;
+      if (appsInFlightRef.current?.task === task) appsInFlightRef.current = null;
     }
   }, [base]);
   useEffect(() => {

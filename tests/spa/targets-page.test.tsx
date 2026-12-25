@@ -795,6 +795,123 @@ describe("the zero-target onboarding card (Task 3)", () => {
     expect(markup).not.toContain('data-slot="repos-onboarding-primary" href=');
   });
 
+  test("switching empty workspaces mid-flight fetches the new workspace and unlocks its CTA with its own slug", async () => {
+    const makeBoot = (ref: string): SpaBoot => ({
+      locale: "en",
+      login: "mallory",
+      name: null,
+      workspaceRef: ref,
+      memberships: [
+        { id: "ws-a", slug: "ws-a", name: "WS A", role: "owner", plan: "Free", planId: "free" },
+        { id: "ws-b", slug: "ws-b", name: "WS B", role: "owner", plan: "Free", planId: "free" },
+      ],
+    });
+    const appsBody = (slug: string, id: string, appId: number) =>
+      appsWirePayload(
+        [
+          availableCard({
+            id,
+            github_app_id: appId,
+            name: slug,
+            slug,
+            is_platform: true,
+            owned: false,
+            state: "not_installed",
+          }),
+        ],
+        {
+          bot_id: id,
+          github_app_id: appId,
+          platform_app: {
+            id,
+            github_app_id: appId,
+            name: slug,
+            slug,
+            installed: false,
+          },
+        },
+      );
+
+    for (const order of ["A-then-B", "B-then-A"] as const) {
+      let resolveA!: (response: Response) => void;
+      let resolveB!: (response: Response) => void;
+      const pendingA = new Promise<Response>((resolve) => {
+        resolveA = resolve;
+      });
+      const pendingB = new Promise<Response>((resolve) => {
+        resolveB = resolve;
+      });
+      const view = await mountTargets(
+        createElement(TargetsPage, { boot: makeBoot("ws-a") }),
+        (wire) => {
+          if (wire.url.endsWith("/dashboard/ws-a/api/apps")) return pendingA;
+          if (wire.url.endsWith("/dashboard/ws-b/api/apps")) return pendingB;
+          if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+          return wireJson({});
+        },
+        "http://localhost/dashboard/ws-a/repos",
+      );
+      try {
+        // Workspace A is empty and its /api/apps read is still pending.
+        const pendingPrimaryA = view.win.document.querySelector(
+          '[data-slot="repos-onboarding-primary"]',
+        ) as HTMLButtonElement | null;
+        expect(pendingPrimaryA?.tagName, order).toBe("BUTTON");
+        expect(pendingPrimaryA?.disabled, order).toBe(true);
+        expect(pendingPrimaryA?.getAttribute("aria-busy"), order).toBe("true");
+        expect(view.sent.filter((w) => w.url.endsWith("/dashboard/ws-a/api/apps")), order).toHaveLength(1);
+
+        // Switch to empty workspace B while A's /api/apps is still in flight.
+        view.win.history.pushState(null, "", "/dashboard/ws-b/repos");
+        await view.rerender(createElement(TargetsPage, { boot: makeBoot("ws-b") }));
+        for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+        expect(view.sent.filter((w) => w.url.endsWith("/dashboard/ws-b/api/apps")), order).toHaveLength(1);
+        const pendingPrimaryB = view.win.document.querySelector(
+          '[data-slot="repos-onboarding-primary"]',
+        ) as HTMLButtonElement | null;
+        expect(pendingPrimaryB?.tagName, order).toBe("BUTTON");
+        expect(pendingPrimaryB?.disabled, order).toBe(true);
+        expect(pendingPrimaryB?.getAttribute("aria-busy"), order).toBe("true");
+
+        if (order === "A-then-B") {
+          resolveA(appsBody("slug-a", "plat-a", 9401));
+          for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+          // Stale A must be ignored: B's CTA stays busy and never shows slug-a.
+          const stillPendingB = view.win.document.querySelector(
+            '[data-slot="repos-onboarding-primary"]',
+          ) as HTMLButtonElement | null;
+          expect(stillPendingB?.tagName, order).toBe("BUTTON");
+          expect(stillPendingB?.disabled, order).toBe(true);
+          expect(stillPendingB?.getAttribute("href"), order).toBeNull();
+
+          resolveB(appsBody("slug-b", "plat-b", 9402));
+          for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+        } else {
+          resolveB(appsBody("slug-b", "plat-b", 9402));
+          for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+          const unlockedEarly = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+          expect(unlockedEarly?.tagName, order).toBe("A");
+          expect(unlockedEarly?.getAttribute("href"), order).toBe(
+            "https://github.com/apps/slug-b/installations/new",
+          );
+
+          resolveA(appsBody("slug-a", "plat-a", 9401));
+          for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+        }
+
+        const resolvedPrimaryB = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+        expect(resolvedPrimaryB?.tagName, order).toBe("A");
+        expect(resolvedPrimaryB?.getAttribute("href"), order).toBe(
+          "https://github.com/apps/slug-b/installations/new",
+        );
+        expect(resolvedPrimaryB?.getAttribute("target"), order).toBeNull();
+      } finally {
+        await view.unmount();
+      }
+    }
+  });
+
   test("parseRepositoryApps round-trips default_app.platform_app.slug from GET /api/apps payload", () => {
     const parsed = parseRepositoryApps({
       viewer: { login: "alice", role: "owner" },
