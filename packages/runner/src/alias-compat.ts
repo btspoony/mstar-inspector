@@ -1,6 +1,6 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { getModelsConfigSchemaBundle } from "@oh-my-pi/pi-coding-agent/config/models-config-schema-bundle";
 import type {
   ModelsProxyAliasModel,
@@ -130,13 +130,13 @@ function resolveUpstreamModel(
   if (upstreamProvider !== undefined) {
     try {
       const bundled = getBundledModel(upstreamProvider, model.id) as Model<Api> | undefined;
-      if (bundled !== undefined && bundled !== null) {
-        if (upstreamBaseUrl === undefined || upstreamBaseUrl === bundled.baseUrl) return bundled;
-        return buildModel({
-          ...bundled,
-          provider: upstreamProvider,
-          baseUrl: upstreamBaseUrl,
-        } as ModelSpec<Api>);
+      if (
+        bundled !== undefined &&
+        bundled !== null &&
+        (upstreamBaseUrl === undefined ||
+          upstreamBaseUrl.replace(/\/+$/, "") === bundled.baseUrl.replace(/\/+$/, ""))
+      ) {
+        return bundled;
       }
     } catch {
       return undefined;
@@ -148,7 +148,7 @@ function resolveUpstreamModel(
     return buildModel({
       id: model.id,
       name: model.name ?? model.id,
-      provider: upstreamProvider ?? alias.alias,
+      provider: alias.alias,
       api: api as Api,
       baseUrl: upstreamBaseUrl,
       reasoning: model.reasoning,
@@ -170,11 +170,14 @@ function enrichModel(
   const upstreamBaseUrl = model.upstreamBaseUrl ?? alias.upstreamBaseUrl;
   if (upstreamProvider === undefined && upstreamBaseUrl === undefined) return model;
   const real = resolveUpstreamModel(alias, model, upstreamProvider, upstreamBaseUrl);
-  if (real === undefined || real.thinking?.dialectUnverified === true) return model;
+  if (real === undefined || real.thinking === undefined || real.thinking.dialectUnverified === true) {
+    return model;
+  }
   const projected = projectCompat(real.compat, TOP_LEVEL_KEYS);
-  if (Object.keys(projected).length === 0) return model;
-  const compat: ModelsProxyCompat =
+  const merged: ModelsProxyCompat =
     model.compat === undefined ? projected : { ...projected, ...model.compat };
+  const compat = projectCompat(merged, TOP_LEVEL_KEYS);
+  if (Object.keys(compat).length === 0) return model;
   return { ...model, compat };
 }
 

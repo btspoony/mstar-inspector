@@ -2578,6 +2578,14 @@ function aliasChainForBot(
   return selectors;
 }
 
+/** Strip query and fragment so secret-bearing URL parts never reach runner input. */
+function stripUrlQueryAndFragment(raw: string): string {
+  const query = raw.indexOf("?");
+  const fragment = raw.indexOf("#");
+  const end = query === -1 ? fragment : fragment === -1 ? query : Math.min(query, fragment);
+  return end === -1 ? raw : raw.slice(0, end);
+}
+
 /**
  * Build the logical alias table and Bot-major selector chains from a frozen
  * multi-bot fallback plan: one alias per bot/provider with keys, and default
@@ -2646,17 +2654,21 @@ export function buildAliasPlan(plan: FallbackPlan): AliasPlan {
               api: null,
               wideScopeModelIds: [...builtin.modelIds],
               upstreamProvider: runtimeId,
-              upstreamBaseUrl: sharedBaseUrl ?? usable[0]!.baseUrl,
+              upstreamBaseUrl: stripUrlQueryAndFragment(sharedBaseUrl ?? usable[0]!.baseUrl),
             }
           : {
               api: builtin.api,
               upstreamProvider: runtimeId,
-              ...(sharedBaseUrl !== undefined ? { upstreamBaseUrl: sharedBaseUrl } : {}),
+              ...(sharedBaseUrl !== undefined
+                ? { upstreamBaseUrl: stripUrlQueryAndFragment(sharedBaseUrl) }
+                : {}),
               models: builtin.models.map(({ id, api }) => {
                 const model: ModelsProxyAliasModel = { id, api };
                 if (sharedBaseUrl === undefined) {
                   const lane = usable.find((candidate) => candidate.models.includes(id));
-                  if (lane !== undefined) model.upstreamBaseUrl = lane.baseUrl;
+                  if (lane !== undefined) {
+                    model.upstreamBaseUrl = stripUrlQueryAndFragment(lane.baseUrl);
+                  }
                 }
                 return model;
               }),
@@ -2717,7 +2729,7 @@ export function buildAliasPlan(plan: FallbackPlan): AliasPlan {
           api: decl.api,
           models,
           upstreamProvider: decl.provider_id,
-          upstreamBaseUrl: decl.base_url,
+          upstreamBaseUrl: stripUrlQueryAndFragment(decl.base_url),
         },
       );
     }

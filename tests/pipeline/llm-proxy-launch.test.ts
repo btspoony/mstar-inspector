@@ -1,6 +1,10 @@
 
 import { describe, expect, test } from "bun:test";
 import type { D1Database, DurableObjectStorage } from "@cloudflare/workers-types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import {
   createAppConfigStore,
@@ -22,6 +26,8 @@ import {
   synthesizeModelsYaml,
   type ModelsProxyMode,
 } from "../../packages/runner/src/models-synthesis";
+import { enrichProxyAliasesCompat } from "../../packages/runner/src/alias-compat";
+import { createInMemoryAuthStorage } from "../../packages/runner/src/runner";
 import type { CustomProviderDeclaration } from "../../packages/shared/src/runtime";
 import type { ProvisionOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { PaidLaunch } from "../../src/pipeline/review-attempt";
@@ -1263,6 +1269,70 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
     expect(serialized).not.toContain("key-id-");
     expect(serialized).not.toContain(BUILTIN_FIXTURE_KEY);
     expect(serialized).not.toContain(CUSTOM_FIXTURE_KEY);
+  });
+
+  test("buildAliasPlan strips query and fragment sentinels from custom upstreamBaseUrl", async () => {
+    const querySentinel = "SYNTHETIC_QUERY_SENTINEL";
+    const fragmentSentinel = "frag-sentinel";
+    const sentinelBaseUrl = `https://api.example.com/v1?token=${querySentinel}#${fragmentSentinel}`;
+    const plan: FallbackPlan = {
+      ...FALLBACK_PLAN,
+      bots: [
+        FALLBACK_PLAN.bots[0]!,
+        {
+          ...FALLBACK_PLAN.bots[1]!,
+          customProviders: [
+            { ...FALLBACK_PLAN.bots[1]!.customProviders[0]!, base_url: sentinelBaseUrl },
+          ],
+        },
+      ],
+    };
+    const aliasPlan = buildAliasPlan(plan);
+    const custom = aliasPlan.aliasProviders.find((provider) => provider.alias === "b1-my-custom");
+    expect(custom?.upstreamBaseUrl).toBe("https://api.example.com/v1");
+    const serialized = JSON.stringify(aliasPlan.aliasProviders);
+    expect(serialized).not.toContain(querySentinel);
+    expect(serialized).not.toContain(fragmentSentinel);
+
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        ...BILLING,
+        fallback: { plan, reviewId: "review-fixture-1", deploymentMode: "saas" },
+        llmProxy: { enabled: true, policy: DEFAULT_LLM_PROXY_POLICY },
+      }),
+    )) as PaidLaunch;
+    expect(launched.kind).toBe("launched");
+    const writtenInput = sandbox.state.writtenInput ?? "";
+    expect(writtenInput).not.toContain(querySentinel);
+    expect(writtenInput).not.toContain(fragmentSentinel);
+    const runtimeInput = JSON.parse(writtenInput) as {
+      proxyMode?: { aliases?: Array<{ alias: string; upstreamBaseUrl?: string }> };
+    };
+    expect(
+      runtimeInput.proxyMode?.aliases?.find((alias) => alias.alias === "b1-my-custom")
+        ?.upstreamBaseUrl,
+    ).toBe("https://api.example.com/v1");
+  });
+
+  test("buildAliasPlan output composes through enrichProxyAliasesCompat into a loadable models.yml", async () => {
+    const aliasProviders = buildAliasPlan(FALLBACK_PLAN).aliasProviders;
+    const enriched = enrichProxyAliasesCompat({ host: LLM_PROXY_HOST, aliases: aliasProviders });
+    const yaml = capabilityHostsYaml([], enriched);
+    const dir = await mkdtemp(join(tmpdir(), "alias-plan-models-"));
+    const authStorage = await createInMemoryAuthStorage();
+    try {
+      await writeFile(join(dir, "models.yml"), yaml, "utf8");
+      const registry = new ModelRegistry(authStorage, join(dir, "models.yml"));
+      expect(registry.getError()).toBeUndefined();
+      const model = registry.find("b0-opencode-zen", "deepseek-v4.1-flash");
+      expect(model).toBeDefined();
+      expect(model?.thinking?.dialectUnverified).toBeFalsy();
+    } finally {
+      authStorage.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("flag off ignores the fallback plan and keeps the direct path", async () => {

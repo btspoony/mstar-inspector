@@ -21,7 +21,7 @@ const OPENCODE_GO_ALIAS: ModelsProxyAliasProvider = {
   alias: "b0-opencode-go",
   api: "openai-completions",
   upstreamProvider: "opencode-go",
-  upstreamBaseUrl: "https://opencode.ai/zen/go/v1",
+  upstreamBaseUrl: "https://opencode.ai/inference/go/v1",
   models: [{ id: "deepseek-v4.1-flash", api: "openai-completions" }],
 };
 
@@ -171,6 +171,33 @@ describe("enrichProxyAliasesCompat (pure projection)", () => {
     expect(compat?.maxTokensField).toBe("max_completion_tokens");
   });
 
+  test("explicit model.compat is allowlist and schema gated after merging", () => {
+    const mode: ModelsProxyMode = {
+      host: PROXY_HOST,
+      aliases: [
+        {
+          ...OPENCODE_GO_ALIAS,
+          models: [
+            {
+              id: "deepseek-v4.1-flash",
+              api: "openai-completions",
+              compat: {
+                supportsStore: true,
+                toolStrictMode: "mixed",
+                temperature: 0.7,
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const compat = enrichProxyAliasesCompat(mode)?.aliases?.[0]?.models?.[0]?.compat;
+    expect(compat?.supportsStore).toBe(true);
+    expect(compat).not.toHaveProperty("toolStrictMode");
+    expect(compat).not.toHaveProperty("temperature");
+    expect(compat?.maxTokensField).toBe("max_completion_tokens");
+  });
+
   test("leaves aliases without upstream metadata untouched", () => {
     const mode: ModelsProxyMode = {
       host: PROXY_HOST,
@@ -210,6 +237,26 @@ describe("ModelRegistry loaded enriched alias models", () => {
       expect(model?.baseUrl).toBe(`https://${PROXY_HOST}/b0-opencode-go`);
       const compatConfig = model?.compatConfig as { thinkingFormat?: string } | undefined;
       expect(compatConfig?.thinkingFormat).toBe("openai");
+    });
+  });
+
+  test("opencode-go alias with a non-bundled base URL rebuilds via host dialect resolution", async () => {
+    const alias: ModelsProxyAliasProvider = {
+      alias: "b0-opencode-go",
+      api: "openai-completions",
+      upstreamProvider: "opencode-go",
+      upstreamBaseUrl: "https://opencode.ai/zen/go/v1",
+      models: [{ id: "deepseek-v4.1-flash", api: "openai-completions" }],
+    };
+    const enriched = requireEnriched({ host: PROXY_HOST, aliases: [alias] });
+    const yaml = capabilityHostsYaml([], enriched);
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      const model = registry.find("b0-opencode-go", "deepseek-v4.1-flash");
+      expect(model).toBeDefined();
+      expect(model?.thinking?.dialectUnverified).toBeFalsy();
+      expect(model?.baseUrl).toBe(`https://${PROXY_HOST}/b0-opencode-go`);
     });
   });
 
@@ -268,6 +315,51 @@ describe("ModelRegistry loaded enriched alias models", () => {
         expect(model?.thinking?.dialectUnverified).toBeFalsy();
         expect(model?.baseUrl).toBe(`https://${PROXY_HOST}/${alias}`);
       }
+    });
+  });
+
+  test("custom reasoning:false on unknown host gets no fabricated compat", async () => {
+    const alias: ModelsProxyAliasProvider = {
+      alias: "b0-acme",
+      api: "openai-completions",
+      upstreamProvider: "acme",
+      upstreamBaseUrl: "https://llm.acme.invalid/v1",
+      models: [{ id: "acme-model", api: "openai-completions", reasoning: false }],
+    };
+    const enriched = requireEnriched({ host: PROXY_HOST, aliases: [alias] });
+    expect(enriched.aliases?.[0]?.models?.[0]?.compat).toBeUndefined();
+    const yaml = capabilityHostsYaml([], enriched);
+    expect(yaml).not.toContain("compat:");
+    expect(yaml).not.toContain("thinkingFormat");
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      const model = registry.find("b0-acme", "acme-model");
+      expect(model).toBeDefined();
+      expect(model?.compatConfig).toBeUndefined();
+    });
+  });
+
+  test("custom provider id colliding with a catalog provider gets no fabricated compat", async () => {
+    const alias: ModelsProxyAliasProvider = {
+      alias: "b0-acme",
+      api: "openai-completions",
+      upstreamProvider: "openai",
+      upstreamBaseUrl: "https://llm.acme.invalid/v1",
+      models: [{ id: "gpt-5", api: "openai-completions" }],
+    };
+    const enriched = requireEnriched({ host: PROXY_HOST, aliases: [alias] });
+    expect(enriched.aliases?.[0]?.models?.[0]?.compat).toBeUndefined();
+    const yaml = capabilityHostsYaml([], enriched);
+    expect(yaml).not.toContain("compat:");
+    expect(yaml).not.toContain("thinkingFormat");
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      const model = registry.find("b0-acme", "gpt-5");
+      expect(model).toBeDefined();
+      expect(model?.thinking?.dialectUnverified).toBe(true);
+      expect(model?.compatConfig).toBeUndefined();
     });
   });
 

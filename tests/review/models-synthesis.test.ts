@@ -924,6 +924,38 @@ describe("proxy alias mode (alias-only models.yml)", () => {
     expect(withPartial).not.toContain("ignored");
   });
 
+  test("compat strings escape C0 controls, DEL, NEL and YAML line breaks", async () => {
+    const tricky = "line\u2028sep\u2029para\u0085nel\u007fdel\u0007bell\u0000nul";
+    const yaml = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b1-ctrl",
+          api: "openai-completions",
+          models: [
+            {
+              id: "m",
+              api: "openai-completions",
+              compat: { extraBody: { note: tricky } },
+            },
+          ],
+        },
+      ],
+    });
+    expect(yaml).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/);
+    expect(yaml).toContain(
+      'note: "line\\u2028sep\\u2029para\\u0085nel\\u007fdel\\u0007bell\\u0000nul"',
+    );
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      const compat = registry.find("b1-ctrl", "m")?.compat as
+        | { extraBody?: { note?: string } }
+        | undefined;
+      expect(compat?.extraBody?.note).toBe(tricky);
+    });
+  });
+
   test("alias block with compat is schema-valid to omp's models.yml parser", async () => {
     const yaml = capabilityHostsYaml([], {
       host: "llm-proxy.internal",
