@@ -833,7 +833,7 @@ printf 'Uploaded mstar-inspector-production\\nCurrent Version ID: %s\\n' "$WRANG
       });
       const file = join(dir, "version_id.txt");
       return {
-        code: proc.exitCode,
+        code: proc.exitCode ?? -1,
         out: proc.stdout.toString() + proc.stderr.toString(),
         recorded: existsSync(file) ? readFileSync(file, "utf8").trim() : "<absent>",
       };
