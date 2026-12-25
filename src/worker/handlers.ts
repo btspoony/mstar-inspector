@@ -23,7 +23,7 @@ import type { Env } from "./env";
 import { writeWorkerLog } from "../observability/workers-log";
 
 /** Seven-field structured event log (along M0 gateway semantics). */
-export type WorkerEventLog = {
+type WorkerEventLog = {
   event: ReviewJobPayload["triggered_by"];
   action: string;
   installation_id: number;
@@ -71,7 +71,7 @@ export type HandlerDeps = {
   events?: DiagnosticQueue;
 };
 
-export type HandleOutcome =
+type HandleOutcome =
   /** The payload the queue accepted — the delivery's FINAL admitted identity. */
   | { kind: "enqueued"; payload: ReviewJobPayload }
   | { kind: "skipped"; reason: string }
@@ -120,7 +120,7 @@ function queueWebhookEvents(
 }
 
 /** What a webhook-face diagnostic write needs: the store and the invocation's lifetime. */
-export type WebhookEventSink = Pick<HandlerDeps, "env" | "waitUntil" | "events">;
+type WebhookEventSink = Pick<HandlerDeps, "env" | "waitUntil" | "events">;
 
 /**
  * One cataloged webhook-face event. `appendAttemptEvents` never throws, so a
@@ -156,7 +156,7 @@ function toEventLog(payload: ReviewJobPayload): WorkerEventLog {
 }
 
 /** What the idempotency pre-check decides for one delivery. */
-export type IdempotencyDecision = { hit: boolean; abandonedDelivery: boolean };
+type IdempotencyDecision = { hit: boolean; abandonedDelivery: boolean };
 
 /**
  * The idempotency pre-check's answer: `hit` means this commit needs no new job
@@ -346,7 +346,7 @@ export type DeliveryRefusal =
   | { kind: "entitlement-unreadable" };
 
 /** The `review_failures.stage` a refusal is attributed to. */
-export function deliveryRefusalStage(refusal: DeliveryRefusal): FailureStage {
+function deliveryRefusalStage(refusal: DeliveryRefusal): FailureStage {
   switch (refusal.kind) {
     case "quota-exhausted":
     case "quota-plan":
@@ -387,7 +387,7 @@ export function deliveryRefusalReason(refusal: DeliveryRefusal): string {
  * deferred delivery the author reads, while a quota refusal and an unreadable
  * gate each say what actually happened.
  */
-export function deliveryRefusalCode(refusal: DeliveryRefusal): FailureCode {
+function deliveryRefusalCode(refusal: DeliveryRefusal): FailureCode {
   switch (refusal.kind) {
     case "quota-exhausted":
     case "quota-plan":
