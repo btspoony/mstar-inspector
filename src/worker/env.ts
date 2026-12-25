@@ -11,6 +11,8 @@ export type Env = {
   PR_COORDINATOR?: DurableObjectNamespace;
   /** The review sandbox DO namespace; LlmProxyGateway routes intercepted proxy requests through it. */
   SANDBOX?: DurableObjectNamespace;
+  /** Per-app LLM proxy key cooldown shard; absent fails open (no cooldown). */
+  KEY_COOLDOWN?: DurableObjectNamespace;
   GITHUB_OAUTH_CLIENT_ID?: string;
   GITHUB_OAUTH_CLIENT_SECRET?: string;
   DASHBOARD_SESSION_SECRET?: string;

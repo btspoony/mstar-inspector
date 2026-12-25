@@ -22,6 +22,7 @@ import {
 import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, capFindings, clampFindingSizes } from "../review/schema";
 import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../review/schema";
 import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
+import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
@@ -2957,7 +2958,10 @@ export function runnerSummaryOf(admission: { runnerSummary?: KnownRunnerSummary 
   };
 }
 
-export type PrepareStep = { kind: "prepared"; prepared: PreparedAttempt } | SettledAttempt | PhaseFailureStep;
+export type PrepareStep =
+  | { kind: "prepared"; prepared: PreparedAttempt; llmProxy?: { enabled: boolean; policy: LlmProxyPolicy } }
+  | SettledAttempt
+  | PhaseFailureStep;
 
 /**
  * The paid step's durable outcome: the launch row's own state, or the
@@ -5378,7 +5382,11 @@ async function preparePhase(
     }
   }
 
-  return { kind: "prepared", prepared: admission.prepared };
+  return {
+    kind: "prepared",
+    prepared: admission.prepared,
+    ...(prepared.llmProxy === undefined ? {} : { llmProxy: prepared.llmProxy }),
+  };
 }
 
 /**
@@ -5524,6 +5532,7 @@ export async function launchReviewAttempt(
   ref: AttemptRef,
   summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
   artifact?: ArtifactRef,
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy },
 ): Promise<ReviewOutcome | RunnerLaunch> {
   const { payload, attemptId, level } = ref;
   const { summary, preparedOnly } = reviewSummaryOf(summaryOrPrepared);
@@ -5609,6 +5618,7 @@ export async function launchReviewAttempt(
       summary,
       artifact: artifactRef,
       ...legacyInputOf(preparedOnly),
+      ...(llmProxy === undefined ? {} : { llmProxy }),
       runnerAnchor: runnerAnchorOf(summary),
       progress,
       attemptId,

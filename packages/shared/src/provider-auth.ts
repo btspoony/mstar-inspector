@@ -31,8 +31,10 @@
  * provider in proxy mode.
  */
 
-import { CAPABILITY_ENDPOINT_PATHS } from "./capability-token";
+import { CAPABILITY_ENDPOINT_PATHS, googleModelFromPath } from "./capability-token";
 import { validateUpstreamBaseUrl } from "./upstream-url";
+
+export { googleModelFromPath } from "./capability-token";
 
 export const LLM_PROXY_HOST = "llm-proxy.internal";
 
@@ -93,7 +95,6 @@ export function upstreamAuthFor(provider: {
   return { header: "Authorization", prefix: "Bearer " };
 }
 
-const AUTH_HEADER_NAMES = ["authorization", "x-api-key", "x-goog-api-key", "api-key"] as const;
 const TOKEN_QUERY_NAMES = ["key", "api_key", "api-key"] as const;
 const BEARER_RE = /^Bearer\s+(.+)$/i;
 
@@ -154,28 +155,11 @@ export function extractCapabilityToken(input: {
   return candidates.values().next().value ?? null;
 }
 
-/** Remove every capability-token header and query parameter in place. */
-export function stripCapabilityToken(headers: Headers, url: URL): void {
-  for (const name of AUTH_HEADER_NAMES) headers.delete(name);
-  for (const name of TOKEN_QUERY_NAMES) url.searchParams.delete(name);
-}
-
 function endpointFromCapabilitySet(path: string): string {
   if (!CAPABILITY_ENDPOINT_PATHS.includes(path)) {
     throw new Error(`provider-auth: endpoint ${path} is not in CAPABILITY_ENDPOINT_PATHS`);
   }
   return path;
-}
-
-/**
- * Shared wire shape of a Google Generative AI generate-content request:
- * `${base}/models/${model.id}:streamGenerateContent?alt=sse`.
- */
-const GOOGLE_GENERATE_CONTENT_PATH_RE = /^\/models\/([A-Za-z0-9._:-]+):streamGenerateContent$/;
-
-/** The model id a Google generate-content pathname carries, or null. */
-export function googleModelFromPath(pathname: string): string | null {
-  return GOOGLE_GENERATE_CONTENT_PATH_RE.exec(pathname)?.[1] ?? null;
 }
 
 /**
@@ -219,7 +203,7 @@ export function endpointMatches(
   pathname: string,
 ): boolean {
   if (provider.api === "google-generative-ai") {
-    return GOOGLE_GENERATE_CONTENT_PATH_RE.test(pathname);
+    return googleModelFromPath(pathname) !== null;
   }
   return pathname === expectedEndpointPath(provider);
 }
@@ -322,6 +306,13 @@ export function buildUpstreamInit(
   method: string,
   headers: Headers,
   body: RequestInit["body"],
+  signal?: AbortSignal,
 ): RequestInit {
-  return { method, headers, body, redirect: "manual" };
+  return {
+    method,
+    headers,
+    body,
+    redirect: "manual",
+    ...(signal === undefined ? {} : { signal }),
+  };
 }

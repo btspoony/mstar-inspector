@@ -57,6 +57,7 @@ import {
   sealedSecretValues,
 } from "../pipeline/review-attempt-execution";
 import { ConfigUnresolvedError } from "../pipeline/review-attempt";
+import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { RESULT_READ_NONCE_PLACEHOLDER } from "../pipeline/gitops";
 import { coordinatorOf, type PreemptionState, type RunnerSettledEvent } from "../pipeline/pr-coordinator";
@@ -105,7 +106,11 @@ export type ReviewWorkflowEnv = Env & PipelineEnv;
 export type WorkflowPrepareStep =
   | Extract<PrepareStep, { kind: "settled" }>
   | Extract<PrepareStep, { kind: "failed" }>
-  | { kind: "prepared"; artifact: ArtifactRef };
+  | {
+      kind: "prepared";
+      artifact: ArtifactRef;
+      llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
+    };
 
 /** How the workflow re-admits a head that displaced the frozen identity. */
 export type SuccessorQueue = (payload: ReviewJobPayload) => Promise<void>;
@@ -1329,6 +1334,7 @@ export async function runReviewAttemptWorkflow(
                 bytes: admission.bytes,
                 digest: admission.digest,
               },
+              ...(outcome.llmProxy === undefined ? {} : { llmProxy: outcome.llmProxy }),
             };
             return boundPrepareResult(deps, ref, artifactStep, drainSandboxDiagnostics(ref.attemptId));
           }
@@ -1535,6 +1541,7 @@ export async function runReviewAttemptWorkflow(
           ref,
           legacyPrepared ?? summary!,
           prepareOutcome.artifact,
+          prepareOutcome.llmProxy,
         );
       },
     );

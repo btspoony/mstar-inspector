@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
   CAPABILITY_ENDPOINT_PATHS,
+  googleModelFromPath,
   hashCapabilityToken,
   isCapabilityTokenShape,
   mintCapabilityToken,
   validateCapabilityRequest,
   type CapabilityRecord,
 } from "../../packages/shared/src/capability-token";
+import { DEFAULT_LLM_PROXY_POLICY } from "../../packages/shared/src/llm-proxy-policy";
 
 const ENV_NAME_RE = /^[A-Z][A-Z0-9_]*$/;
 
@@ -84,6 +86,40 @@ describe("isCapabilityTokenShape", () => {
   });
 });
 
+describe("googleModelFromPath", () => {
+  test("extracts the model id from a valid generate-content pathname", () => {
+    expect(googleModelFromPath("/models/gemini-2.5-flash:streamGenerateContent")).toBe(
+      "gemini-2.5-flash",
+    );
+    expect(googleModelFromPath("/models/gemini_2.5-pro:streamGenerateContent")).toBe(
+      "gemini_2.5-pro",
+    );
+  });
+
+  test("returns null when the pathname does not match", () => {
+    for (const pathname of [
+      "/models/gemini-2.5-flash",
+      "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+      "/models/gemini-2.5-flash:generateContent",
+      "/models/:streamGenerateContent",
+      "/v1/messages",
+    ]) {
+      expect(googleModelFromPath(pathname)).toBeNull();
+    }
+  });
+
+  test("returns null for illegal model characters", () => {
+    for (const pathname of [
+      "/models/gemini 2.5:streamGenerateContent",
+      "/models/gemini/2.5:streamGenerateContent",
+      "/models/gemini*:streamGenerateContent",
+      "/models/gemini%202.5:streamGenerateContent",
+    ]) {
+      expect(googleModelFromPath(pathname)).toBeNull();
+    }
+  });
+});
+
 describe("validateCapabilityRequest", () => {
   const base = {
     method: "POST",
@@ -91,6 +127,21 @@ describe("validateCapabilityRequest", () => {
     pathname: "/v1/chat/completions",
     model: "model-a",
   };
+
+  test("carries an optional policy snapshot without changing validation", () => {
+    expect(record().policy).toBeUndefined();
+    const withPolicy = record({ policy: DEFAULT_LLM_PROXY_POLICY });
+    expect(withPolicy.policy).toEqual(DEFAULT_LLM_PROXY_POLICY);
+    expect(validateCapabilityRequest(withPolicy, 1_000, 0, base)).toEqual({ ok: true });
+    expect(validateCapabilityRequest(withPolicy, 10_000, 0, base)).toEqual({
+      ok: false,
+      code: "expired",
+    });
+    expect(validateCapabilityRequest(withPolicy, 1_000, 2, base)).toEqual({
+      ok: false,
+      code: "max_calls",
+    });
+  });
 
   test("passes a scoped request, with or without a model", () => {
     expect(validateCapabilityRequest(record(), 1_000, 0, base)).toEqual({ ok: true });

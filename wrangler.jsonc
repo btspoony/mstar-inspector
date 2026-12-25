@@ -180,6 +180,10 @@
       {
         "class_name": "PrReviewCoordinator",
         "name": "PR_COORDINATOR"
+      },
+      {
+        "class_name": "KeyCooldownV1",
+        "name": "KEY_COOLDOWN"
       }
     ]
   },
@@ -195,6 +199,10 @@
     {
       "new_sqlite_classes": ["PrReviewCoordinator"],
       "tag": "v3"
+    },
+    {
+      "new_sqlite_classes": ["KeyCooldownV1"],
+      "tag": "v4"
     }
   ],
   // Observability (dashboard-managed; matched to the live Worker via
@@ -380,6 +388,10 @@
           {
             "class_name": "PrReviewCoordinator",
             "name": "PR_COORDINATOR"
+          },
+          {
+            "class_name": "KeyCooldownV1",
+            "name": "KEY_COOLDOWN"
           }
         ]
       },
@@ -398,6 +410,10 @@
         {
           "new_sqlite_classes": ["PrReviewCoordinator"],
           "tag": "v3"
+        },
+        {
+          "new_sqlite_classes": ["KeyCooldownV1"],
+          "tag": "v4"
         }
       ],
       "observability": {

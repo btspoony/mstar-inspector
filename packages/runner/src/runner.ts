@@ -123,6 +123,7 @@ import {
   walkSeatGates,
 } from "./seat-failover-probe";
 import { type ModelsProxyMode, writePerReviewModelsYaml } from "./models-synthesis";
+import type { PoolManifest } from "../../shared/src/pool-manifest";
 import {
   ReviewNoOutputFailure,
   isReviewBudgetExhaustedSignal,
@@ -263,6 +264,7 @@ export type RunnerInputJson = {
   prContext?: PrContext;
   tokenUsageNonce?: string;
   proxyMode?: ModelsProxyMode;
+  poolManifest?: PoolManifest;
 };
 
 function parseArgs(argv: string[]): {
@@ -557,6 +559,44 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       });
       input.proxyMode = { host: mode.host, builtinProviders };
     }
+  }
+  if (record.poolManifest !== undefined) {
+    const at = "input JSON field `poolManifest`";
+    const raw = record.poolManifest;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`${at} must be an object when present`);
+    }
+    const manifest = raw as Record<string, unknown>;
+    const manifestKeys = Object.keys(manifest);
+    if (manifestKeys.length !== 1 || manifestKeys[0] !== "providers") {
+      throw new Error(`${at} must contain only the \`providers\` key`);
+    }
+    if (!Array.isArray(manifest.providers)) {
+      throw new Error(`${at}.providers must be an array`);
+    }
+    const providers = manifest.providers.map((entry, index) => {
+      const entryAt = `${at}.providers[${index}]`;
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new Error(`${entryAt} must be an object`);
+      }
+      const value = entry as Record<string, unknown>;
+      const entryKeys = Object.keys(value);
+      if (
+        entryKeys.length !== 2 ||
+        !Object.hasOwn(value, "provider") ||
+        !Object.hasOwn(value, "configured")
+      ) {
+        throw new Error(`${entryAt} must contain only \`provider\` and \`configured\` keys`);
+      }
+      if (typeof value.provider !== "string" || value.provider.trim() === "") {
+        throw new Error(`${entryAt}.provider must be a non-empty string`);
+      }
+      if (typeof value.configured !== "boolean") {
+        throw new Error(`${entryAt}.configured must be a boolean`);
+      }
+      return { provider: value.provider, configured: value.configured };
+    });
+    input.poolManifest = { providers };
   }
   if (record.artifact !== undefined) {
     input.artifact = parseArtifactDescriptor(record.artifact);
@@ -974,12 +1014,21 @@ export function chainAttributionBlock(
   chain: readonly string[],
   agentDir: string,
   authStorage: AuthStorage,
+  poolManifest?: PoolManifest,
 ): string {
   try {
     const registry = new ModelRegistry(authStorage, join(agentDir, "models.yml"));
     return formatFailureAttribution(
       cause,
-      attributionEntries(attributeChain(walkSeatGates({ registry, chain }))),
+      attributionEntries(
+        attributeChain(
+          walkSeatGates({
+            registry,
+            chain,
+            ...(poolManifest === undefined ? {} : { poolManifest }),
+          }),
+        ),
+      ),
     );
   } catch (error) {
     return formatFailureAttribution(cause, [`chain attribution unavailable: ${(error as Error).message}`]);
@@ -1221,10 +1270,12 @@ export async function main(
 
   try {
     const chain = parseModelSelectors(Bun.env.OMP_REVIEW_MODEL);
+    let poolManifest: PoolManifest | undefined;
     let input: AgentRuntimeRunInput;
     try {
       const parsed: unknown = JSON.parse(readFileSync(inputPath, "utf8"));
       const json = parseRunnerInput(parsed);
+      poolManifest = json.poolManifest;
       await hydrateArtifact(json);
       tokenUsageNonce = json.tokenUsageNonce;
       anchorRecheckDeadline(Date.now(), level, json.outerDeadlineEpochMs);
@@ -1386,7 +1437,7 @@ export async function main(
       }
       const cause = (error as Error).message;
       if (agentDir !== undefined && authStorage !== undefined) {
-        console.error(chainAttributionBlock(cause, chain, agentDir, authStorage));
+        console.error(chainAttributionBlock(cause, chain, agentDir, authStorage, poolManifest));
       } else {
         console.error(formatFailureAttribution(cause, []));
       }

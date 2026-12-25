@@ -755,7 +755,7 @@ function legacyProviderKeyAad(appId: string, provider: string): string {
 function legacyCustomProviderAad(appId: string, providerId: string): string {
   return `app_custom_providers.api_key_enc:${appId}:${providerId}`;
 }
-async function providerKeyId(plainKey: string): Promise<string> {
+export async function providerKeyId(plainKey: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", keyIdEncoder.encode(plainKey));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 16);
 }

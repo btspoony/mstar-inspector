@@ -14,6 +14,7 @@ import {
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { RECONCILE_FIELDS, type ReconcileField, type ReconcileConfig, type ReconcileValues } from "../../contracts/reconcile-settings";
 import { SWEEP_FIELDS, type SweepField, type SweepConfig, type SweepValues } from "../../contracts/sweep-settings";
+import type { LlmProxyPolicy, LlmProxyPolicyField } from "../../../packages/shared/src/llm-proxy-policy";
 import { DURATION_REPORT_CAP_MAX_MS, DURATION_REPORT_CAP_MIN_MS } from "../../contracts/duration-report";
 import { APP_VERSION } from "../../version";
 import { PageHeader } from "../components/PageHeader";
@@ -39,6 +40,7 @@ import {
   setFreeSharedBotMinGithubAgeDays,
   setLivenessHeartbeatTimeoutMs,
   setLlmProxyEnabled,
+  setLlmProxyPolicy,
   setLostReplySettleMs,
   setMaintenance,
   setPreemptionGraceMs,
@@ -64,6 +66,7 @@ import {
   type FreeSharedBotMinGithubAgeDaysConfig,
   type LivenessHeartbeatConfig,
   type LlmProxyEnabledConfig,
+  type LlmProxyPolicyConfig,
   type Loaded,
   type LostReplySettleConfig,
   type MaintenanceConfig,
@@ -122,6 +125,27 @@ const REVIEWS_ANSWER_KEYS: Record<ReviewsRunningAnswer, DictionaryKey> = {
 const MULTI_PUSH_STRATEGY_KEYS: Record<MultiPushStrategy, DictionaryKey> = {
   preempt: "admin.runtime.multiPushStrategyPreempt",
   coalesce_wait: "admin.runtime.multiPushStrategyCoalesceWait",
+};
+const LLM_PROXY_POLICY_FIELD_KEYS: Record<LlmProxyPolicyField["key"], DictionaryKey> = {
+  maxCallsPerAttempt: "admin.runtime.llmProxyPolicyFieldMaxCallsPerAttempt",
+  maxKeyAttempts: "admin.runtime.llmProxyPolicyFieldMaxKeyAttempts",
+  preFirstByteAttemptTimeoutMs: "admin.runtime.llmProxyPolicyFieldPreFirstByteAttemptTimeoutMs",
+  preFirstByteTotalBudgetPerRequestMs:
+    "admin.runtime.llmProxyPolicyFieldPreFirstByteTotalBudgetPerRequestMs",
+  keyRetryTotalBudgetPerReviewAttemptMs:
+    "admin.runtime.llmProxyPolicyFieldKeyRetryTotalBudgetPerReviewAttemptMs",
+  fallbackReserveCapMs: "admin.runtime.llmProxyPolicyFieldFallbackReserveCapMs",
+  fallbackReservePct: "admin.runtime.llmProxyPolicyFieldFallbackReservePct",
+  maxRequestBodyBytes: "admin.runtime.llmProxyPolicyFieldMaxRequestBodyBytes",
+  cooldownUnauthorizedMs: "admin.runtime.llmProxyPolicyFieldCooldownUnauthorizedMs",
+  cooldownForbiddenGenericMs: "admin.runtime.llmProxyPolicyFieldCooldownForbiddenGenericMs",
+  cooldownForbiddenCredentialMs: "admin.runtime.llmProxyPolicyFieldCooldownForbiddenCredentialMs",
+  cooldownRateLimitDefaultMs: "admin.runtime.llmProxyPolicyFieldCooldownRateLimitDefaultMs",
+  cooldownRateLimitMinMs: "admin.runtime.llmProxyPolicyFieldCooldownRateLimitMinMs",
+  cooldownRateLimitMaxMs: "admin.runtime.llmProxyPolicyFieldCooldownRateLimitMaxMs",
+  cooldownServerErrorBaseMs: "admin.runtime.llmProxyPolicyFieldCooldownServerErrorBaseMs",
+  cooldownServerErrorMaxMs: "admin.runtime.llmProxyPolicyFieldCooldownServerErrorMaxMs",
+  cooldownRetentionMs: "admin.runtime.llmProxyPolicyFieldCooldownRetentionMs",
 };
 function multiPushStrategyLabel(locale: Locale, strategy: MultiPushStrategy): string {
   return t(locale, MULTI_PUSH_STRATEGY_KEYS[strategy]);
@@ -450,6 +474,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
   const [freeSharedBotAllowedTarget, setFreeSharedBotAllowedTarget] = useState<boolean | null>(null);
   const [llmProxyEnabledTarget, setLlmProxyEnabledTarget] = useState<boolean | null>(null);
+  const [llmProxyPolicyDraft, setLlmProxyPolicyDraft] = useState<
+    Partial<Record<keyof LlmProxyPolicy, string>>
+  >({});
   const [freeSharedBotMinAgeDraft, setFreeSharedBotMinAgeDraft] = useState<string | null>(null);
   const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
   const [billingLowBalanceDraft, setBillingLowBalanceDraft] = useState<string | null>(null);
@@ -479,6 +506,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const proLimitSignal = useSaveSignal();
   const freeSharedBotAllowedSignal = useSaveSignal();
   const llmProxyEnabledSignal = useSaveSignal();
+  const llmProxyPolicySignal = useSaveSignal();
   const freeSharedBotMinAgeSignal = useSaveSignal();
   const billingGraceSignal = useSaveSignal();
   const billingLowBalanceSignal = useSaveSignal();
@@ -506,6 +534,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "proAppLimit"
       | "freeSharedBotAllowed"
       | "llmProxyEnabled"
+      | "llmProxyPolicy"
       | "freeSharedBotMinGithubAgeDays"
       | "billingPastDueGraceHours"
       | "billingLowBalanceWarnPercent"
@@ -1226,6 +1255,51 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveLlmProxyPolicy(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: LlmProxyPolicyConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (
+      busy ||
+      stored.bounds.some((bound) =>
+        concurrencySubmitBlocked(stored.degraded, llmProxyPolicyDraft[bound.key] ?? null),
+      )
+    ) {
+      return;
+    }
+    const value = {} as LlmProxyPolicy;
+    for (const bound of stored.bounds) {
+      value[bound.key] = Number(llmProxyPolicyDraft[bound.key] ?? stored.value[bound.key]);
+    }
+    setBusy(true);
+    setNotice(null);
+    llmProxyPolicySignal.start();
+    try {
+      const saved = await setLlmProxyPolicy(value);
+      update((data) => ({ ...data, llmProxyPolicy: { ...stored, value: saved, degraded: false } }));
+      setLlmProxyPolicyDraft({});
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.llmProxyPolicySaved"),
+        source: "llmProxyPolicy",
+      });
+      llmProxyPolicySignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.llmProxyPolicyFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "llmProxyPolicy",
+      });
+      llmProxyPolicySignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onSaveFreeSharedBotMinGithubAgeDays(
     event: SubmitEvent<HTMLFormElement>,
     stored: FreeSharedBotMinGithubAgeDaysConfig,
@@ -1477,6 +1551,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const proAppLimit = data.proAppLimit;
           const freeSharedBotAllowed = data.freeSharedBotAllowed;
           const llmProxyEnabled = data.llmProxyEnabled;
+          const llmProxyPolicy = data.llmProxyPolicy;
           const freeSharedBotMinAgeDays = data.freeSharedBotMinGithubAgeDays;
           const billingGrace = data.billingPastDueGraceHours;
           const billingLowBalance = data.billingLowBalanceWarnPercent;
@@ -2091,6 +2166,99 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                         : "admin.runtime.llmProxyEnabledOff",
                     )}
                   </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {llmProxyPolicy === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.llmProxyPolicyTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.llmProxyPolicyDescription")}
+                </p>
+                {notice?.source === "llmProxyPolicy" ? (
+                  <CardOutcome notice={notice} status={llmProxyPolicySignal.status} />
+                ) : null}
+                {llmProxyPolicy.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice
+                      kind="warn"
+                      message={t(locale, "admin.runtime.llmProxyPolicyUnreadable")}
+                    />
+                  </div>
+                ) : null}
+                <form
+                  id="llm-proxy-policy"
+                  className="mt-4 space-y-4"
+                  onSubmit={(event) => void onSaveLlmProxyPolicy(event, llmProxyPolicy)}
+                >
+                  <div className="grid max-w-3xl gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {llmProxyPolicy.bounds.map((bound) => (
+                      <div className="flex flex-col gap-1.5" key={bound.key}>
+                        <label
+                          className="text-sm font-medium"
+                          htmlFor={`llm-proxy-policy-${bound.key}`}
+                        >
+                          {t(locale, LLM_PROXY_POLICY_FIELD_KEYS[bound.key])}
+                        </label>
+                        <Input
+                          id={`llm-proxy-policy-${bound.key}`}
+                          type="number"
+                          min={bound.min}
+                          max={bound.max}
+                          step={1}
+                          autoComplete="off"
+                          required
+                          disabled={busy}
+                          value={
+                            llmProxyPolicyDraft[bound.key] ??
+                            (llmProxyPolicy.degraded ? "" : String(llmProxyPolicy.value[bound.key]))
+                          }
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            setLlmProxyPolicyDraft((drafts) => ({ ...drafts, [bound.key]: value }));
+                          }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="submit"
+                      disabled={busy}
+                      status={
+                        llmProxyPolicySignal.status === "idle"
+                          ? undefined
+                          : llmProxyPolicySignal.status
+                      }
+                    >
+                      {t(locale, "admin.runtime.llmProxyPolicySave")}
+                    </Button>
+                    <SaveInFlight show={llmProxyPolicySignal.status === "loading"} locale={locale} />
+                    {llmProxyPolicy.degraded ? (
+                      <Button type="button" variant="secondary" onClick={reload}>
+                        {t(locale, "common.retry")}
+                      </Button>
+                    ) : null}
+                  </div>
+                </form>
+                {llmProxyPolicy.degraded ? null : (
+                  <dl
+                    className="mt-2 grid gap-x-6 gap-y-1 text-xs text-muted-foreground sm:grid-cols-2 lg:grid-cols-3"
+                    data-llm-proxy-policy="current"
+                  >
+                    {llmProxyPolicy.bounds.map((bound) => (
+                      <div className="flex gap-1" key={bound.key}>
+                        <dt>{t(locale, LLM_PROXY_POLICY_FIELD_KEYS[bound.key])}:</dt>
+                        <dd data-llm-proxy-policy-field={bound.key}>
+                          {llmProxyPolicy.value[bound.key]}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
                 )}
               </CardContent>
             </SectionCard>

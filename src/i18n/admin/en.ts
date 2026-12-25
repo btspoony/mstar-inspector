@@ -120,6 +120,33 @@ export const enAdmin = {
       llmProxyEnabledFailed: "Could not change the LLM proxy switch.",
       llmProxyEnabledUnreadable:
         "The stored LLM proxy switch could not be read, so the documented default is in use. Toggling and saving stores a new value, and retrying the read re-checks the row.",
+      llmProxyPolicyTitle: "LLM proxy policy",
+      llmProxyPolicyDescription:
+        "Retry, cooldown and budget bounds the platform LLM proxy applies to each review. A change is stored here and applies to the next review without a deploy.",
+      llmProxyPolicySave: "Save",
+      llmProxyPolicySaved: "Saved.",
+      llmProxyPolicyFailed: "Could not change the LLM proxy policy.",
+      llmProxyPolicyUnreadable:
+        "The stored LLM proxy policy could not be read, so the documented defaults are in use. Entering values in range saves a new policy, and retrying the read re-checks the row.",
+      llmProxyPolicyFieldMaxCallsPerAttempt: "Max proxy calls per attempt",
+      llmProxyPolicyFieldMaxKeyAttempts: "Max key attempts per request",
+      llmProxyPolicyFieldPreFirstByteAttemptTimeoutMs: "Per-key timeout before first byte (ms)",
+      llmProxyPolicyFieldPreFirstByteTotalBudgetPerRequestMs:
+        "Pre-first-byte budget per request (ms)",
+      llmProxyPolicyFieldKeyRetryTotalBudgetPerReviewAttemptMs:
+        "Key-retry budget per review attempt (ms)",
+      llmProxyPolicyFieldFallbackReserveCapMs: "Fallback reserve cap (ms)",
+      llmProxyPolicyFieldFallbackReservePct: "Fallback reserve (%)",
+      llmProxyPolicyFieldMaxRequestBodyBytes: "Max request body (bytes)",
+      llmProxyPolicyFieldCooldownUnauthorizedMs: "Cooldown after 401 (ms)",
+      llmProxyPolicyFieldCooldownForbiddenGenericMs: "Cooldown after generic 403 (ms)",
+      llmProxyPolicyFieldCooldownForbiddenCredentialMs: "Cooldown after credential 403 (ms)",
+      llmProxyPolicyFieldCooldownRateLimitDefaultMs: "Cooldown after 429 without Retry-After (ms)",
+      llmProxyPolicyFieldCooldownRateLimitMinMs: "Minimum 429 cooldown (ms)",
+      llmProxyPolicyFieldCooldownRateLimitMaxMs: "Maximum 429 cooldown (ms)",
+      llmProxyPolicyFieldCooldownServerErrorBaseMs: "5xx/connect cooldown base (ms)",
+      llmProxyPolicyFieldCooldownServerErrorMaxMs: "5xx/connect cooldown cap (ms)",
+      llmProxyPolicyFieldCooldownRetentionMs: "Expired cooldown retention (ms)",
       freeSharedBotMinGithubAgeDaysTitle: "Free shared bot GitHub age",
       freeSharedBotMinGithubAgeDaysDescription:
         "How many days a Free workspace owner's GitHub account must have existed before the shared bot is offered. A change is stored here and applies without a deploy.",

@@ -1,4 +1,9 @@
 import { RECONCILE_DEFAULTS, RECONCILE_LIMITS } from "../../src/contracts/reconcile-settings";
+import {
+  DEFAULT_LLM_PROXY_POLICY,
+  LLM_PROXY_POLICY_FIELDS,
+  parseLlmProxyPolicy,
+} from "../../packages/shared/src/llm-proxy-policy";
 import { describe, expect, jest, test } from "bun:test";
 import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
@@ -879,6 +884,121 @@ describe("Runtime screen", () => {
     expect(
       surface.container.querySelector('[data-llm-proxy-enabled="current"]')?.textContent,
     ).toBe("Off — Reviews use provider keys directly");
+    await surface.close();
+  });
+
+  const LLM_PROXY_POLICY = {
+    value: DEFAULT_LLM_PROXY_POLICY,
+    bounds: LLM_PROXY_POLICY_FIELDS,
+    degraded: false,
+  };
+
+  test("the LLM proxy policy renders 17 bounded inputs and one save PATCHes the full policy", async () => {
+    let storedPolicy = DEFAULT_LLM_PROXY_POLICY;
+    const surface = await runtimeScreen((request) => {
+      if (request.method === "PATCH") {
+        const body = request.body;
+        const parsed =
+          typeof body === "object" && body !== null && "llmProxyPolicy" in body
+            ? parseLlmProxyPolicy(body.llmProxyPolicy)
+            : null;
+        if (parsed?.ok) storedPolicy = parsed.policy;
+        return json({ llmProxyPolicy: storedPolicy });
+      }
+      return json({
+        ...RUNTIME,
+        llmProxyPolicy: { value: storedPolicy, bounds: LLM_PROXY_POLICY_FIELDS, degraded: false },
+      });
+    });
+    const form = surface.container.querySelector("#llm-proxy-policy")!;
+    expect(form).not.toBeNull();
+    const inputs = [...form.querySelectorAll('input[type="number"]')];
+    expect(inputs).toHaveLength(17);
+    for (const bound of LLM_PROXY_POLICY_FIELDS) {
+      const input = form.querySelector(
+        `#llm-proxy-policy-${bound.key}`,
+      ) as unknown as HTMLInputElement;
+      expect(input, bound.key).not.toBeNull();
+      expect(input.getAttribute("min"), bound.key).toBe(String(bound.min));
+      expect(input.getAttribute("max"), bound.key).toBe(String(bound.max));
+      expect(input.getAttribute("step"), bound.key).toBe("1");
+      expect(input.value, bound.key).toBe(String(DEFAULT_LLM_PROXY_POLICY[bound.key]));
+    }
+    expect(surface.container.querySelector('[data-llm-proxy-policy="current"]')).not.toBeNull();
+    expect(
+      surface.container.querySelector('[data-llm-proxy-policy-field="maxKeyAttempts"]')?.textContent,
+    ).toBe("3");
+
+    await surface.type("#llm-proxy-policy-maxKeyAttempts", "5");
+    await surface.click(form.querySelector('button[type="submit"]'));
+
+    expect(surface.sent.filter((request) => request.method === "PATCH")).toEqual([
+      {
+        url: "/_internal_admin/api/runtime",
+        method: "PATCH",
+        body: {
+          llmProxyPolicy: { ...DEFAULT_LLM_PROXY_POLICY, maxKeyAttempts: 5 },
+        },
+      },
+    ]);
+    expect(surface.text()).toContain("Saved.");
+    expect(
+      surface.container.querySelector('[data-llm-proxy-policy-field="maxKeyAttempts"]')?.textContent,
+    ).toBe("5");
+    await surface.close();
+  });
+
+  test("a refused LLM proxy policy shows the server's detail and keeps the stored policy", async () => {
+    const surface = await runtimeScreen((request) =>
+      request.method === "PATCH"
+        ? json({ error: "llm_proxy_policy: invalid_field" }, 400)
+        : json({ ...RUNTIME, llmProxyPolicy: LLM_PROXY_POLICY }),
+    );
+    await surface.type("#llm-proxy-policy-maxKeyAttempts", "99");
+    const form = surface.container.querySelector("#llm-proxy-policy")!;
+    await act(async () => {
+      form.dispatchEvent(new surface.win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(surface.text()).toContain("Could not change the LLM proxy policy.");
+    expect(surface.text()).toContain("llm_proxy_policy: invalid_field");
+    expect(
+      surface.container.querySelector('[data-llm-proxy-policy-field="maxKeyAttempts"]')?.textContent,
+    ).toBe("3");
+    await surface.close();
+  });
+
+  test("a degraded LLM proxy policy warns, blanks the inputs and offers Retry", async () => {
+    let degraded = true;
+    const surface = await runtimeScreen(() =>
+      json({
+        ...RUNTIME,
+        llmProxyPolicy: {
+          value: DEFAULT_LLM_PROXY_POLICY,
+          bounds: LLM_PROXY_POLICY_FIELDS,
+          degraded,
+        },
+      }),
+    );
+    const form = surface.container.querySelector("#llm-proxy-policy")!;
+    expect(
+      (form.querySelector("#llm-proxy-policy-maxKeyAttempts") as unknown as HTMLInputElement).value,
+    ).toBe("");
+    expect(surface.text()).toContain("The stored LLM proxy policy could not be read");
+    expect(surface.container.querySelector('[data-llm-proxy-policy="current"]')).toBeNull();
+
+    degraded = false;
+    const retry = [...form.querySelectorAll("button")].find(
+      (button) => button.textContent === "Retry",
+    );
+    expect(retry).toBeDefined();
+    await surface.click(retry as unknown as DomElement);
+    expect(
+      (surface.container.querySelector(
+        "#llm-proxy-policy-maxKeyAttempts",
+      ) as unknown as HTMLInputElement).value,
+    ).toBe("3");
+    expect(surface.text()).not.toContain("The stored LLM proxy policy could not be read");
     await surface.close();
   });
 

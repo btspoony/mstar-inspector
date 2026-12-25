@@ -853,6 +853,7 @@ describe("SandboxV1 Durable Object", () => {
     // a transient `unavailable`.
     expect(await sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 120_000 })).toEqual({
       kind: "misconfigured",
+      reason: "image_missing",
     });
     expect(execCalls).toEqual([]);
   });
@@ -4924,7 +4925,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
         deadlineEpochMs: Date.now() + 120_000,
         llmProxy: { host: LLM_PROXY_HOST },
       }),
-    ).toEqual({ kind: "misconfigured" });
+    ).toEqual({ kind: "misconfigured", reason: "proxy_gateway_missing" });
     expect(interceptCalls).toEqual([]);
     expect(startCalls).toEqual([]);
 
@@ -4937,7 +4938,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
         deadlineEpochMs: Date.now() + 120_000,
         llmProxy: { host: LLM_PROXY_HOST },
       }),
-    ).toEqual({ kind: "misconfigured" });
+    ).toEqual({ kind: "misconfigured", reason: "proxy_gateway_missing" });
     expect(interceptCalls).toEqual([]);
     expect(startCalls).toEqual([]);
 
@@ -4948,7 +4949,25 @@ describe("SandboxV1 LLM proxy wiring", () => {
         deadlineEpochMs: Date.now() + 120_000,
         llmProxy: { host: LLM_PROXY_HOST },
       }),
-    ).toEqual({ kind: "misconfigured" });
+    ).toEqual({ kind: "misconfigured", reason: "proxy_gateway_missing" });
+    expect(startCalls).toEqual([]);
+  });
+
+  test("provision with llmProxy reports image_missing when no container image is bound", async () => {
+    reset();
+    const { sandbox, container } = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+    });
+    delete container.images.sandbox;
+
+    expect(
+      await sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured", reason: "image_missing" });
+    expect(interceptCalls).toEqual([]);
     expect(startCalls).toEqual([]);
   });
 
@@ -4965,7 +4984,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
         deadlineEpochMs: Date.now() + 120_000,
         llmProxy: { host: LLM_PROXY_HOST },
       }),
-    ).toEqual({ kind: "misconfigured" });
+    ).toEqual({ kind: "misconfigured", reason: "proxy_intercept_failed" });
     expect(containerEvents).toEqual([]);
     expect(startCalls).toEqual([]);
   });
@@ -5057,9 +5076,25 @@ describe("SandboxV1 LLM proxy wiring", () => {
         };
       },
     };
+    const cooldownShards: string[] = [];
+    const keyCooldownNamespace = {
+      getByName(name: string) {
+        cooldownShards.push(name);
+        return {
+          getActiveMany: async () => ({}),
+          recordFailure: async () => {
+            throw new Error("not called");
+          },
+        };
+      },
+    };
     const { sandbox } = makeProxyDo({
       storage,
-      env: { DB: fakeDb, DASHBOARD_ENCRYPTION_KEY: "fixture-encryption-key" },
+      env: {
+        DB: fakeDb,
+        DASHBOARD_ENCRYPTION_KEY: "fixture-encryption-key",
+        KEY_COOLDOWN: keyCooldownNamespace,
+      },
     });
     const request = new Request(`https://${LLM_PROXY_HOST}/opencode-zen/v1/messages`, {
       method: "POST",
@@ -5074,6 +5109,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
     expect(response.status).toBe(403);
     expect(response.headers.get("x-should-retry")).toBe("false");
     expect(JSON.parse(await response.text())).toEqual({ error: "expired" });
+    expect(cooldownShards).toEqual(["key-cooldown:bot-proxy"]);
     expect(launchQueries).toHaveLength(1);
     expect(launchQueries[0]!.sql).toContain("review_launches");
     expect(launchQueries[0]!.params).toEqual(["attempt-proxy"]);

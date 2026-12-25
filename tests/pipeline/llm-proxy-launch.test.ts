@@ -6,9 +6,23 @@ import {
   createAppConfigStore,
   type CustomProviderConsumerConfig,
 } from "../../src/dashboard/app-config-store";
-import { LLM_PROXY_ENABLED_KEY } from "../../src/dashboard/runtime-config-store";
+import {
+  LLM_PROXY_ENABLED_KEY,
+  LLM_PROXY_POLICY_KEY,
+} from "../../src/dashboard/runtime-config-store";
 import { LLM_PROXY_HOST } from "../../packages/shared/src/provider-auth";
+import {
+  DEFAULT_LLM_PROXY_POLICY,
+  type LlmProxyPolicy,
+} from "../../packages/shared/src/llm-proxy-policy";
+import { buildPoolManifest } from "../../packages/shared/src/pool-manifest";
 import type { LlmProxyDeps } from "../../src/worker/llm-proxy";
+import {
+  capabilityHostsYaml,
+  synthesizeModelsYaml,
+  type ModelsProxyMode,
+} from "../../packages/runner/src/models-synthesis";
+import type { CustomProviderDeclaration } from "../../packages/shared/src/runtime";
 import type { ProvisionOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { PaidLaunch } from "../../src/pipeline/review-attempt";
 import { decodeCredentialPayloadWithMode } from "../../packages/shared/src/credential-payload";
@@ -104,6 +118,14 @@ function enableLlmProxy(db: TestD1): void {
     .run(LLM_PROXY_ENABLED_KEY, new Date().toISOString());
 }
 
+function setLlmProxyPolicy(db: TestD1, policy: LlmProxyPolicy): void {
+  db.raw
+    .prepare(
+      "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, 'fixture')",
+    )
+    .run(LLM_PROXY_POLICY_KEY, JSON.stringify(policy), new Date().toISOString());
+}
+
 type CapturedPaidOpts = {
   cwd?: string;
   env?: Record<string, string>;
@@ -122,7 +144,7 @@ type SandboxState = {
 
 type LaunchSandbox = { events: string[]; state: SandboxState };
 
-function sandboxDouble(options: { arm?: boolean } = {}) {
+function sandboxDouble(options: { arm?: boolean; provisionOutcome?: ProvisionOutcome } = {}) {
   const events: string[] = [];
   const state: SandboxState = { armed: [] };
   const sandbox = {
@@ -131,7 +153,7 @@ function sandboxDouble(options: { arm?: boolean } = {}) {
     async provision(_marker: string, opts: CapturedProvisionOpts): Promise<ProvisionOutcome> {
       events.push("provision");
       state.provisionOpts = opts;
-      return { kind: "provisioned" };
+      return options.provisionOutcome ?? { kind: "provisioned" };
     },
     async runCommand(command: string) {
       events.push(`run:${command.includes("rev-parse") ? "rev-parse" : "other"}`);
@@ -194,6 +216,8 @@ type LaunchOverrides = {
   customProviders?: CustomProviderConsumerConfig[];
   appCfg?: { keys: Record<string, string[]>; modelChain: string | null };
   log?: { info: () => void; warn: (fields: Record<string, unknown>, message?: string) => void };
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
+  modelOverrides?: Record<string, string>;
 };
 
 function launchInput(sandbox: LaunchSandbox, db: TestD1, overrides: LaunchOverrides = {}) {
@@ -240,22 +264,37 @@ async function claimedDb(withProxy: boolean): Promise<TestD1> {
 }
 
 describe("prepareReviewAttempt — LLM proxy flag gates provisioning", () => {
-  test("flag off: provision opts carry no llmProxy key", async () => {
+  test("flag off: provision opts carry no llmProxy key and the snapshot is disabled", async () => {
     const db = createMigratedTestD1();
     const sandbox = sandboxDouble();
-    await prepareReviewAttempt(prepareInput(db, sandbox));
+    const prepared = await prepareReviewAttempt(prepareInput(db, sandbox));
 
+    expect(prepared.llmProxy).toEqual({ enabled: false, policy: DEFAULT_LLM_PROXY_POLICY });
     expect(sandbox.state.provisionOpts).toBeDefined();
     expect(sandbox.state.provisionOpts).not.toHaveProperty("llmProxy");
   });
 
-  test("flag on: provision opts carry llmProxy { host: llm-proxy.internal }", async () => {
+  test("flag on: provision opts carry llmProxy { host: llm-proxy.internal } matching the snapshot", async () => {
     const db = createMigratedTestD1();
     enableLlmProxy(db);
     const sandbox = sandboxDouble();
-    await prepareReviewAttempt(prepareInput(db, sandbox));
+    const prepared = await prepareReviewAttempt(prepareInput(db, sandbox));
 
+    expect(prepared.llmProxy).toEqual({ enabled: true, policy: DEFAULT_LLM_PROXY_POLICY });
     expect(sandbox.state.provisionOpts?.llmProxy).toEqual({ host: "llm-proxy.internal" });
+  });
+
+  test("a misconfigured proxy_intercept_failed names the outbound intercept", async () => {
+    const db = createMigratedTestD1();
+    enableLlmProxy(db);
+    const sandbox = sandboxDouble({
+      provisionOutcome: { kind: "misconfigured", reason: "proxy_intercept_failed" },
+    });
+
+    const error = await prepareReviewAttempt(prepareInput(db, sandbox)).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ConfigUnresolvedError);
+    expect((error as Error).message).toContain("outbound intercept");
+    expect((error as Error).message).toContain("nothing was started");
   });
 });
 
@@ -282,14 +321,51 @@ describe("launchReviewRunner — LLM proxy flag off", () => {
 
     const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
       proxyMode?: unknown;
+      poolManifest?: unknown;
       customProviders?: Array<{ base_url: string }>;
     };
     expect(runtimeInput.proxyMode).toBeUndefined();
+    expect(runtimeInput.poolManifest).toBeUndefined();
     expect(runtimeInput.customProviders?.[0]?.base_url).toBe("https://api.example.com/v1");
 
     const secrets = await openGateSecrets(TEST_KEY, ATTEMPT, launched.gateSecretsEnc);
     expect(secrets).toContain(BUILTIN_FIXTURE_KEY);
     expect(secrets).toContain(CUSTOM_FIXTURE_KEY);
+  });
+
+  test("uses a passed snapshot: enabled true routes through the proxy even when the DB flag is 0", async () => {
+    const db = await claimedDb(true);
+    db.raw
+      .prepare("UPDATE review_runtime_settings SET value = '0' WHERE key = ?")
+      .run(LLM_PROXY_ENABLED_KEY);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        llmProxy: { enabled: true, policy: DEFAULT_LLM_PROXY_POLICY },
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(sandbox.events).toContain("arm");
+    expect(
+      decodeCredentialPayloadWithMode(sandbox.state.paidOpts?.stdin ?? "").capability,
+    ).toBe(true);
+  });
+
+  test("uses a passed snapshot: enabled false routes direct even when the DB flag is 1", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        llmProxy: { enabled: false, policy: DEFAULT_LLM_PROXY_POLICY },
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(sandbox.events).not.toContain("arm");
+    const decoded = decodeCredentialPayloadWithMode(sandbox.state.paidOpts?.stdin ?? "");
+    expect(decoded.capability).toBe(false);
+    expect(decoded.pools["opencode-zen"]).toEqual([BUILTIN_FIXTURE_KEY]);
   });
 });
 
@@ -335,7 +411,8 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(record.botId).toBe("app-fixture");
     expect(record.tokenDigest).toBe(await hashCapabilityToken(capabilityToken));
     expect(record.expiresAt).toBeGreaterThan(Date.now());
-    expect(record.maxCalls).toBeGreaterThan(0);
+    expect(record.maxCalls).toBe(DEFAULT_LLM_PROXY_POLICY.maxCallsPerAttempt);
+    expect(record.policy).toEqual(DEFAULT_LLM_PROXY_POLICY);
 
     const builtinRecords = record.providers.filter((provider) => provider.runtimeId === "opencode-zen");
     expect(builtinRecords.map((provider) => provider.api).sort()).toEqual([
@@ -368,10 +445,14 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     const runtimeInput = JSON.parse(runtimeInputText) as {
       capabilityHosts: unknown[];
       proxyMode?: ProxyModeJson;
+      poolManifest?: unknown;
       customProviders?: Array<{ provider_id: string; base_url: string }>;
     };
     expect(runtimeInput.capabilityHosts).toEqual([]);
     expect(runtimeInput.proxyMode?.host).toBe("llm-proxy.internal");
+    expect(runtimeInput.poolManifest).toEqual(
+      buildPoolManifest(["opencode-zen", "my-provider"]),
+    );
     const builtinProviders = runtimeInput.proxyMode?.builtinProviders ?? [];
     expect(builtinProviders).toHaveLength(1);
     const opencodeProvider = builtinProviders[0];
@@ -396,6 +477,130 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(secrets).not.toContain(CUSTOM_FIXTURE_KEY);
     expect(secrets.join("\n")).not.toContain(BUILTIN_FIXTURE_KEY);
     expect(secrets.join("\n")).not.toContain(CUSTOM_FIXTURE_KEY);
+  });
+
+  test("freezes the stored policy into the capability record and uses its maxCalls", async () => {
+    const db = await claimedDb(true);
+    const policy: LlmProxyPolicy = {
+      ...DEFAULT_LLM_PROXY_POLICY,
+      maxCallsPerAttempt: 77,
+      maxKeyAttempts: 2,
+    };
+    setLlmProxyPolicy(db, policy);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(launchInput(sandbox, db))) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.policy).toEqual(policy);
+    expect(record.maxCalls).toBe(77);
+  });
+
+  test("uses the passed policy snapshot instead of re-reading the stored policy", async () => {
+    const db = await claimedDb(true);
+    const storedPolicy: LlmProxyPolicy = {
+      ...DEFAULT_LLM_PROXY_POLICY,
+      maxCallsPerAttempt: 77,
+      maxKeyAttempts: 2,
+    };
+    const passedPolicy: LlmProxyPolicy = {
+      ...DEFAULT_LLM_PROXY_POLICY,
+      maxCallsPerAttempt: 33,
+      maxKeyAttempts: 1,
+    };
+    setLlmProxyPolicy(db, storedPolicy);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        llmProxy: { enabled: true, policy: passedPolicy },
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.policy).toEqual(passedPolicy);
+    expect(record.maxCalls).toBe(33);
+    expect(record.policy).not.toEqual(storedPolicy);
+    expect(record.maxCalls).not.toBe(storedPolicy.maxCallsPerAttempt);
+  });
+
+  test("flag on excludes azure, copilot and ai-gateway keys from every runner surface", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const azureKey = "sk-fixture-azure-legacy-0007";
+    const copilotKey = "sk-fixture-copilot-legacy-0008";
+    const aiGatewayKey = "sk-fixture-ai-gateway-legacy-0009";
+    const legacyKeys = [azureKey, copilotKey, aiGatewayKey];
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: {
+            opencode: [BUILTIN_FIXTURE_KEY],
+            "azure-openai": [azureKey],
+            copilot: [copilotKey],
+            "ai-gateway": [aiGatewayKey],
+          },
+          modelChain: "opencode/deepseek-v4.1-flash",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const paidOpts = sandbox.state.paidOpts;
+    const secrets = await openGateSecrets(TEST_KEY, ATTEMPT, launched.gateSecretsEnc);
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: ModelsProxyMode;
+      customProviders?: CustomProviderDeclaration[];
+    };
+    const modelsYaml = synthesizeModelsYaml(
+      capabilityHostsYaml([], runtimeInput.proxyMode),
+      runtimeInput.customProviders ?? [],
+      undefined,
+      runtimeInput.proxyMode,
+    );
+    const surfaces = [
+      paidOpts?.stdin ?? "",
+      JSON.stringify(paidOpts?.env ?? {}),
+      sandbox.state.writtenInput ?? "",
+      secrets.join("\n"),
+      modelsYaml,
+    ];
+    for (const key of legacyKeys) {
+      expect(surfaces.some((surface) => surface.includes(key))).toBe(false);
+    }
+    const record = sandbox.state.armed[0]!;
+    expect(record.providers.length).toBeGreaterThan(0);
+    expect(record.providers.every((provider) => provider.runtimeId === "opencode-zen")).toBe(true);
+    for (const provider of ["azure-openai", "copilot", "ai-gateway"]) {
+      expect(
+        warns.some(
+          (entry) =>
+            entry.message === "llm proxy: legacy provider lane unsupported — skipped" &&
+            entry.fields.provider === provider,
+        ),
+      ).toBe(true);
+    }
+  });
+
+  test("an App whose role override references azure/<model> fails closed with the named rejection", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const error = await launchReviewRunner(
+      launchInput(sandbox, db, {
+        modelOverrides: { "mstar-review-seat": "azure/gpt-4.1" },
+      }),
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ConfigUnresolvedError);
+    expect((error as Error).message).toBe(
+      `attempt ${ATTEMPT}: provider azure is not supported by the LLM proxy (invalid_base_url)`,
+    );
+    expect(sandbox.events).not.toContain("write");
+    expect(sandbox.events).not.toContain("arm");
+    expect(sandbox.events).not.toContain("exec");
   });
 
   test("an App with only an azure key skips the lane with a named warning and no proxy record", async () => {
@@ -637,11 +842,17 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
       [LLM_PROXY_RECORD_KEY, record],
       [LLM_PROXY_CALLS_KEY, 0],
     ]);
-    const storage = {
+    const txn = {
       get: async <T>(key: string) => stored.get(key) as T | undefined,
       put: async (key: string, value: unknown) => {
         stored.set(key, value);
       },
+    };
+    const storage = {
+      get: txn.get,
+      put: txn.put,
+      transaction: async <T>(closure: (transaction: typeof txn) => Promise<T>): Promise<T> =>
+        closure(txn),
     } as unknown as DurableObjectStorage;
     const upstream: Array<{ url: string; headers: Headers }> = [];
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {

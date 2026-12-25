@@ -7,6 +7,8 @@
  * can both import it.
  */
 
+import type { LlmProxyPolicy } from "./llm-proxy-policy";
+
 const CAPABILITY_TOKEN_PREFIX = "mstcap_";
 const TOKEN_RANDOM_BYTES = 32;
 const TOKEN_SHAPE_RE = /^mstcap_[A-Za-z0-9_-]{43}$/;
@@ -35,6 +37,7 @@ export type CapabilityRecord = {
   models: readonly string[];
   maxCalls: number;
   expiresAt: number;
+  policy?: LlmProxyPolicy;
 };
 
 /**
@@ -42,6 +45,11 @@ export type CapabilityRecord = {
  * (`provider-auth.ts` accepts the same shape): model-scoped request path.
  */
 const GOOGLE_GENERATE_CONTENT_PATH_RE = /^\/models\/([A-Za-z0-9._:-]+):streamGenerateContent$/;
+
+/** The model id a Google generate-content pathname carries, or null. */
+export function googleModelFromPath(pathname: string): string | null {
+  return GOOGLE_GENERATE_CONTENT_PATH_RE.exec(pathname)?.[1] ?? null;
+}
 
 /**
  * Endpoint pathnames the proxy may forward (POST only). Single source shared
@@ -140,7 +148,7 @@ export function validateCapabilityRequest(
   if (callsUsed >= record.maxCalls) return { ok: false, code: "max_calls" };
   const provider = record.providers.find((entry) => entry.id === request.providerId);
   if (provider === undefined) return { ok: false, code: "scope" };
-  const googleModel = GOOGLE_GENERATE_CONTENT_PATH_RE.exec(request.pathname)?.[1];
+  const googleModel = googleModelFromPath(request.pathname) ?? undefined;
   for (const model of [request.model, googleModel]) {
     if (model === undefined) continue;
     if (!record.models.includes(model) || !provider.models.includes(model)) {
