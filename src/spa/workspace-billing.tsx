@@ -22,7 +22,7 @@ import { workspaceRefOf } from "./routes";
 import { apiBase } from "./workspace-base";
 import { useLiveMemberships } from "./workspace-memberships";
 
-export type WorkspaceBillingResourcesValue = {
+type WorkspaceBillingResourcesValue = {
   billing: BillingRead | null;
   usage: ReviewUsage | null;
   catalog: BillingCatalogSnapshot | null;
