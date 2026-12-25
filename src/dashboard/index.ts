@@ -194,6 +194,7 @@ import {
   readReviewEstimateBasis,
   readWorkspaceQuota,
   reviewEstimatesFor,
+  spendableCreditMicrosFor,
 } from "./quota-faces";
 import type { ReviewEstimates } from "../store/review-credits";
 import {
@@ -2599,12 +2600,10 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       credentialApp.client_secret_enc === null &&
       (identity.owned === true || credentialApp.scope === "shared");
     const now = new Date();
-    const [eligibility, usableBots, reviewEstimates] = await Promise.all([
+    const [eligibility, usableBots, estimateBasis] = await Promise.all([
       resolveSharedBotEligibilityForPlan(member.db, member.scope.workspaceId, plan, mode, now),
       store.listUsableBots(member.scope.workspaceId),
-      readReviewEstimateBasis(member.db, member.scope.workspaceId, plan.id, mode, now).then(
-        reviewEstimatesFor,
-      ),
+      readReviewEstimateBasis(member.db, member.scope.workspaceId, plan.id, mode, now),
     ]);
     const choices = usableBots;
     const readiness = await readBotSetupReadiness(member.db, member.scope.workspaceId,
@@ -2627,7 +2626,8 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       connect_available: connectAvailable,
       legacy_bind_available: legacyBindAvailable,
       selected_bot_ids: appFacts.botIds,
-      review_estimates: reviewEstimates,
+      review_estimates: reviewEstimatesFor(estimateBasis),
+      spendable_credit_micros: spendableCreditMicrosFor(estimateBasis),
       bots: choices.map(toChoice),
       retained_bots: [],
     });
@@ -2774,12 +2774,46 @@ async function appListResponse(
     .map((app) => app.id);
   const botIds = [...new Set([...setupFacts.values()].flatMap((value) => value.botIds))];
 
+  const connectAvailableById = new Map<string, boolean>();
+  for (const app of workspaceApps) {
+    connectAvailableById.set(app.id, app.client_secret_enc !== null && app.client_id !== null);
+  }
+  if (platformRow !== null) {
+    connectAvailableById.set(
+      platformRow.id,
+      platformRow.client_secret_enc !== null && platformRow.client_id !== null,
+    );
+  }
+  const availableIdentities = availableAppIdentities(
+    gate.scope,
+    workspaceApps,
+    sharedApps,
+    setupFacts,
+    defaultApp,
+  );
+  const missingConnectIds = availableIdentities
+    .map((app) => app.id)
+    .filter((id) => !connectAvailableById.has(id));
+  const connectStmts =
+    missingConnectIds.length === 0
+      ? []
+      : [
+          gate.db
+            .prepare(
+              `SELECT id, (client_secret_enc IS NOT NULL AND client_id IS NOT NULL) AS connect_available
+                 FROM github_apps
+                WHERE deleted_at IS NULL AND scope = 'shared' AND id IN (SELECT value FROM json_each(?1))`,
+            )
+            .bind(JSON.stringify(missingConnectIds)),
+        ];
+
   const summariesPlan = apps.deliverySummariesPairPlan(ownedAppIds, consumedAppIds, workspaceId);
   const readinessStmts = botSetupReadinessStatements(gate.db, workspaceId, botIds);
+  const wave2Statements = [...summariesPlan.statements, ...readinessStmts, ...connectStmts];
   const wave2 =
-    summariesPlan.statements.length + readinessStmts.length === 0
+    wave2Statements.length === 0
       ? []
-      : await runD1Batch(gate.db, [...summariesPlan.statements, ...readinessStmts]);
+      : await runD1Batch(gate.db, wave2Statements);
   const summaries =
     summariesPlan.statements.length === 0
       ? {}
@@ -2787,7 +2821,16 @@ async function appListResponse(
   const readiness =
     readinessStmts.length === 0
       ? new Map<string, BotSetupReadiness>()
-      : decodeBotSetupReadiness(workspaceId, botIds, wave2.slice(summariesPlan.statements.length));
+      : decodeBotSetupReadiness(workspaceId, botIds, wave2.slice(summariesPlan.statements.length, summariesPlan.statements.length + readinessStmts.length));
+  if (connectStmts.length > 0) {
+    const connectRows = wave2[summariesPlan.statements.length + readinessStmts.length]!.results as Array<{
+      id: string;
+      connect_available: number;
+    }>;
+    for (const row of connectRows) {
+      connectAvailableById.set(row.id, row.connect_available === 1);
+    }
+  }
 
   const rows = workspaceApps.map((app) => ({ ...app, health: summaries[app.id]! }));
   const chainProducts = new Map<string, number | null>();
@@ -2803,16 +2846,11 @@ async function appListResponse(
       ),
     );
   }
-  const availableApps = availableAppIdentities(
-    gate.scope,
-    rows,
-    sharedApps,
-    setupFacts,
-    defaultApp,
-  )
-    .map((app) =>
-      availableAppProjection(app, setupFacts.get(app.id), readiness, defaultApp.platform?.app.id),
-    )
+  const availableApps = availableIdentities
+    .map((app) => ({
+      ...availableAppProjection(app, setupFacts.get(app.id), readiness, defaultApp.platform?.app.id),
+      connect_available: connectAvailableById.get(app.id) ?? false,
+    }))
     .sort(
       (a, b) =>
         Number(b.is_platform) - Number(a.is_platform) ||
@@ -8096,6 +8134,69 @@ export function repositoryAuthorizationResultPage(input: {
  * only; it is dropped here and never stored or logged. Neither is the App
  * secret.
  */
+/**
+ * Mint the signed setup-admit cookie for a single attached installation using
+ * the in-memory App user token. The token is dropped when this helper returns
+ * and never persisted or logged. An unlistable installation degrades to the
+ * compact `fallbackRequired: true` ticket instead of failing the attach.
+ */
+async function mintSetupAdmitCookie(input: {
+  apps: ReturnType<typeof createReviewBotsStore>;
+  token: string;
+  login: string;
+  workspaceId: string;
+  appId: string;
+  githubAppId: number;
+  installationId: number;
+  sessionSecret: string;
+}): Promise<string> {
+  const listing = await fetchUserInstallationRepositories(input.token, input.installationId);
+  const repositories: SetupAdmitRepository[] = [];
+  let excludedNonAdminCount = 0;
+  let excludedOtherWorkspaceCount = 0;
+  if (listing.ok) {
+    const occupancy = await input.apps.listRepoOccupancy(input.appId, input.workspaceId);
+    for (const repository of listing.repositories) {
+      if (!repository.admin) {
+        excludedNonAdminCount += 1;
+        continue;
+      }
+      const key = `${repository.owner}/${repository.name}`.toLowerCase();
+      const alreadyAdded =
+        occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
+      if (
+        !alreadyAdded &&
+        (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
+      ) {
+        excludedOtherWorkspaceCount += 1;
+        continue;
+      }
+      repositories.push({
+        repo_id: repository.repo_id,
+        owner: repository.owner,
+        name: repository.name,
+        alreadyAdded,
+      });
+    }
+  }
+  return encodeSetupAdmitCookie(
+    {
+      login: input.login,
+      workspaceId: input.workspaceId,
+      appId: input.appId,
+      githubAppId: input.githubAppId,
+      installationId: input.installationId,
+      exp: Math.floor(Date.now() / 1000) + SETUP_ADMIT_MAX_AGE_SEC,
+      adminRepoIds: repositories.map((repository) => repository.repo_id),
+      repositories,
+      excludedNonAdminCount,
+      excludedOtherWorkspaceCount,
+    },
+    input.sessionSecret,
+    !listing.ok,
+  );
+}
+
 export async function appUserOAuthCallback(c: DashboardContext): Promise<Response> {
   c.header("Set-Cookie", expireCookie(APP_USER_STATE_COOKIE));
   const secrets = dashboardSecrets(c.env);
@@ -8231,55 +8332,16 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
     if (refusal === "app_unavailable") return fail("common.oauth.bindUnavailable", 404, "app_unavailable");
     if (refusal === "legacy_bound") return fail("common.oauth.bindConflict", 409, "legacy_bound");
     if (refusal === "removed") return fail("common.oauth.bindUnavailable", 404, "installation_removed");
-    // The token is still in memory here and nowhere else: one repository
-    // listing, then it is dropped as the branch returns. An unlistable
-    // installation degrades to the compact fallback ticket instead of an
-    // error page, so the attachment stays useful for manual setup.
-    const listing = await fetchUserInstallationRepositories(token, state.installationId);
-    const repositories: SetupAdmitRepository[] = [];
-    let excludedNonAdminCount = 0;
-    let excludedOtherWorkspaceCount = 0;
-    if (listing.ok) {
-      const occupancy = await apps.listRepoOccupancy(app.id, state.workspaceId);
-      for (const repository of listing.repositories) {
-        if (!repository.admin) {
-          excludedNonAdminCount += 1;
-          continue;
-        }
-        const key = `${repository.owner}/${repository.name}`.toLowerCase();
-        const alreadyAdded =
-          occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
-        if (
-          !alreadyAdded &&
-          (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
-        ) {
-          excludedOtherWorkspaceCount += 1;
-          continue;
-        }
-        repositories.push({
-          repo_id: repository.repo_id,
-          owner: repository.owner,
-          name: repository.name,
-          alreadyAdded,
-        });
-      }
-    }
-    const admitCookie = await encodeSetupAdmitCookie(
-      {
-        login: state.login,
-        workspaceId: state.workspaceId,
-        appId: app.id,
-        githubAppId: state.githubAppId,
-        installationId: state.installationId,
-        exp: Math.floor(Date.now() / 1000) + SETUP_ADMIT_MAX_AGE_SEC,
-        adminRepoIds: repositories.map((repository) => repository.repo_id),
-        repositories,
-        excludedNonAdminCount,
-        excludedOtherWorkspaceCount,
-      },
-      secrets.sessionSecret,
-      !listing.ok,
-    );
+    const admitCookie = await mintSetupAdmitCookie({
+      apps,
+      token,
+      login: state.login,
+      workspaceId: state.workspaceId,
+      appId: app.id,
+      githubAppId: state.githubAppId,
+      installationId: state.installationId,
+      sessionSecret: secrets.sessionSecret,
+    });
     invalidateInstallationReposCache(c, app.id);
     appendD1BookmarkCookie(c, db);
     c.header("Set-Cookie", admitCookie, { append: true });
@@ -8340,6 +8402,26 @@ export async function appUserOAuthCallback(c: DashboardContext): Promise<Respons
         stamp: await apps.currentTimestamp(),
       });
       if (outcome.attached.length > 0) {
+        if (outcome.attached.length === 1) {
+          const installationId = outcome.attached[0]!;
+          const admitCookie = await mintSetupAdmitCookie({
+            apps,
+            token,
+            login: state.login,
+            workspaceId: state.workspaceId,
+            appId: app.id,
+            githubAppId: state.githubAppId,
+            installationId,
+            sessionSecret: secrets.sessionSecret,
+          });
+          invalidateInstallationReposCache(c, app.id);
+          appendD1BookmarkCookie(c, db);
+          c.header("Set-Cookie", admitCookie, { append: true });
+          return c.redirect(
+            `/dashboard/${encodeURIComponent(state.workspaceId)}/onboarding?app=${state.githubAppId}&installation=${installationId}`,
+            302,
+          );
+        }
         invalidateInstallationReposCache(c, app.id);
         appendD1BookmarkCookie(c, db);
       } else {

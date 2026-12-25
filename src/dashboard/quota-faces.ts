@@ -135,6 +135,11 @@ export function reviewEstimatesFor(basis: ReviewEstimateBasis | null): ReviewEst
   return basis === null ? null : buildReviewEstimates(basis);
 }
 
+/** The spendable Credit budget in micros behind a basis; null when the plan has none. */
+export function spendableCreditMicrosFor(basis: ReviewEstimateBasis | null): number | null {
+  return basis === null ? null : Math.max(0, basis.spendableMicros ?? basis.includedCreditMicros ?? 0);
+}
+
 /** One bot row's Standard review price under its own source and effective multiplier. */
 export function botStandardCostMicros(
   basis: ReviewEstimateBasis | null,

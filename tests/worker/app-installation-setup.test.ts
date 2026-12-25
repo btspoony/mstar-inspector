@@ -183,6 +183,63 @@ describe("GET App installation setup", () => {
     expect(planReads).toHaveLength(3);
   });
 
+  test("setup reports spendable_credit_micros for Free SaaS with shared multiplier and null for unlimited/self-hosted", async () => {
+    const { db, env } = await world();
+    app(db, "platform", 9401, "official", true);
+    platform(db, "platform");
+    bot(db, "shared-06x", true, "official", true);
+    db.raw.run("UPDATE review_bots SET shared_at = datetime('now'), multiplier = 0.6 WHERE id = 'shared-06x'");
+    db.raw.run(
+      `UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = 'default'`,
+    );
+    const effective = new Date(Date.now() - 60_000).toISOString();
+    const maxVersion = (db.raw.query("SELECT MAX(version) AS v FROM quota_profiles").get() as { v: number }).v;
+    db.raw
+      .prepare(
+        `INSERT INTO quota_profiles
+           (id, version, effective_from, base_quick, base_standard, base_deep,
+            rp_per_credit, byok_rate_bps, notes, created_at, created_by)
+         VALUES ('quota-setup-10', ?, ?, 50, 100, 400, 100, 800, 'fixture', ?, 'fixture')`,
+      )
+      .run(maxVersion + 1, effective, effective);
+    db.raw.run(
+      `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp)
+       VALUES ('quota-setup-10', 'free', 1000), ('quota-setup-10', 'pro', 10000), ('quota-setup-10', 'unlimited', NULL)`,
+    );
+    const freeRes = await setup(env, 9401);
+    expect(freeRes.status).toBe(200);
+    const freeBody = (await freeRes.json()) as {
+      spendable_credit_micros: number | null;
+      review_estimates: { shared: { standard: { costMicros: number; reviews: number } } } | null;
+    };
+    expect(freeBody.spendable_credit_micros).toBe(10_000_000);
+    expect(freeBody.review_estimates).not.toBeNull();
+    expect(freeBody.review_estimates!.shared.standard.costMicros).toBe(600_000);
+    expect(freeBody.review_estimates!.shared.standard.reviews).toBe(16);
+
+    // Unlimited returns null spendable_credit_micros and null review_estimates.
+    db.raw.run("UPDATE workspace_subscriptions SET plan_id = 'unlimited' WHERE workspace_id = 'default'");
+    const unlimRes = await setup(env, 9401);
+    expect(unlimRes.status).toBe(200);
+    const unlimBody = (await unlimRes.json()) as {
+      spendable_credit_micros: number | null;
+      review_estimates: unknown;
+    };
+    expect(unlimBody.spendable_credit_micros).toBeNull();
+    expect(unlimBody.review_estimates).toBeNull();
+
+    // Self-hosted returns null spendable_credit_micros and null review_estimates.
+    const selfHostedEnv = { ...env, DEPLOYMENT_MODE: "self-hosted" } as unknown as Env;
+    const shRes = await setup(selfHostedEnv, 9401);
+    expect(shRes.status).toBe(200);
+    const shBody = (await shRes.json()) as {
+      spendable_credit_micros: number | null;
+      review_estimates: unknown;
+    };
+    expect(shBody.spendable_credit_micros).toBeNull();
+    expect(shBody.review_estimates).toBeNull();
+  });
+
   test("the legacy bind recovery is offered for every secret-less App the route admits", async () => {
     const { db, env } = await world();
     // The owner keeps the installation-wide bind for its own secret-less App
@@ -402,6 +459,39 @@ describe("available App installation catalog", () => {
     db.raw.run("UPDATE workspace_installations SET workspace_id = 'default'");
     installation(db, "app", 101, null, true);
     expect((await catalog(env)).available_apps[0]?.installation.state).toBe("not_installed");
+  });
+
+  test("available_apps carries connect_available matching client_id and client_secret_enc across owned, platform, and unlinked shared Apps", async () => {
+    const { db, env } = await world();
+    app(db, "platform-cred", 9501, "official", true);
+    app(db, "shared-cred", 9502, "foreign", true);
+    app(db, "shared-no-secret", 9503, "foreign", true);
+    app(db, "shared-no-client-id", 9504, "foreign", true);
+    app(db, "own-cred", 9505, "default", false);
+    app(db, "own-secretless", 9506, "default", false);
+    platform(db, "platform-cred");
+
+    db.raw.run("UPDATE github_apps SET client_id = 'cid-p', client_secret_enc = 'enc-p' WHERE id = 'platform-cred'");
+    db.raw.run("UPDATE github_apps SET client_id = 'cid-s', client_secret_enc = 'enc-s' WHERE id = 'shared-cred'");
+    db.raw.run("UPDATE github_apps SET client_id = 'cid-ns', client_secret_enc = NULL WHERE id = 'shared-no-secret'");
+    db.raw.run("UPDATE github_apps SET client_id = NULL, client_secret_enc = 'enc-nc' WHERE id = 'shared-no-client-id'");
+    db.raw.run("UPDATE github_apps SET client_id = 'cid-o', client_secret_enc = 'enc-o' WHERE id = 'own-cred'");
+
+    const response = await list(env);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      available_apps: Array<{ id: string; connect_available: boolean }>;
+    };
+    const byId = Object.fromEntries(body.available_apps.map((row) => [row.id, row.connect_available]));
+    expect(byId).toEqual({
+      "platform-cred": true,
+      "shared-cred": true,
+      "shared-no-secret": false,
+      "shared-no-client-id": false,
+      "own-cred": true,
+      "own-secretless": false,
+    });
+    expect(JSON.stringify(body.available_apps)).not.toMatch(/enc-p|enc-s|enc-o|enc-nc|cid-p|cid-s/);
   });
 
   test("readiness storage failure is a safe retry response, not an empty or unavailable catalog", async () => {

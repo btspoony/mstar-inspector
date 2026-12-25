@@ -27,8 +27,8 @@ import { createUser } from "../../src/dashboard/users";
 import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
 import { fetchUserInstallationRepositories } from "../../src/dashboard/github-app-metadata";
 import { installationVisibility } from "../../src/dashboard/oauth";
-import { mintAppUserState } from "../../src/dashboard/index";
-import { createMigratedTestD1, seedDefaultMemberships, type TestD1 } from "../store/helpers";
+import { mintAppUserState, readSetupAdmitTicket } from "../../src/dashboard/index";
+import { createMigratedTestD1, seedDefaultMemberships, seedTarget, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import { t } from "../../src/i18n";
@@ -1087,24 +1087,154 @@ describe("credentialed attach and connect use installation visibility", () => {
     expect(boundTo(db)).toBe(OWNER_WS);
   });
 
-  test("connect attaches a visible live installation and skips an unreadable one", async () => {
+  test("connect attaches a single visible live installation, skips an unreadable one, and redirects to onboarding with admit cookie", async () => {
     const db = await world();
     const other = INSTALLATION + 1;
     const github = stubGithub({
       installations: [{ id: INSTALLATION }, { id: other }],
       missingAccounts: [other],
+      repos: [repo(11, true), repo(12, false), repo(13, true), repo(14, true)],
+    });
+    // Repo 13 is already added in caller workspace; repo 14 is occupied by owner workspace.
+    seedTarget(db, APP_ROW, {
+      id: "t-own",
+      workspaceId: CALLER_WS,
+      repoId: 13,
+      repoOwner: ACCOUNT,
+      repoName: "repo-13",
+    });
+    seedTarget(db, APP_ROW, {
+      id: "t-other",
+      workspaceId: OWNER_WS,
+      repoId: 14,
+      repoOwner: ACCOUNT,
+      repoName: "repo-14",
     });
     const minted = await mint({ intent: "connect" });
     const res = await run(db, minted);
     expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(
+      `/dashboard/${CALLER_WS}/onboarding?app=${GITHUB_APP_ID}&installation=${INSTALLATION}`,
+    );
+    const admitHeader = res.headers
+      .getSetCookie()
+      .find((value) => value.startsWith("__Host-mstar-setup-admit="));
+    expect(admitHeader).toBeDefined();
+    const pair = admitHeader!.split(";")[0]!;
+    const read = await readSetupAdmitTicket(pair.slice(pair.indexOf("=") + 1), SESSION_SECRET);
+    expect(read.status).toBe("valid");
+    if (read.status === "valid") {
+      expect(read.ticket.installationId).toBe(INSTALLATION);
+      expect(read.ticket.fallbackRequired).toBe(false);
+      expect(read.ticket.adminRepoIds).toEqual([11, 13]);
+      expect(read.ticket.repositories).toEqual([
+        { repo_id: 11, owner: ACCOUNT, name: "repo-11", alreadyAdded: false },
+        { repo_id: 13, owner: ACCOUNT, name: "repo-13", alreadyAdded: true },
+      ]);
+      expect(read.ticket.excludedNonAdminCount).toBe(1);
+      expect(read.ticket.excludedOtherWorkspaceCount).toBe(1);
+    }
     expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION]);
     expect(installStateRows(db, CALLER_WS)).toBe(1);
     expect(claimCount(db)).toBe(0);
-    expect(targetRepoIds(db)).toEqual([]);
+    expect(targetRepoIds(db)).toEqual([13, 14]);
     expect(boundTo(db)).toBeNull();
     expect(github.calls.some((url) => /\/user\/installations(\?|$)/.test(url))).toBe(true);
     expect(github.calls.some((url) => url.endsWith(`/app/installations/${other}`))).toBe(true);
     expect(github.calls.some((url) => /\/user\/memberships|\/orgs\//.test(url))).toBe(false);
+  });
+
+  test("connect with one attached installation degrades to fallbackRequired ticket when repo listing fails", async () => {
+    const db = await world();
+    stubGithub({ installations: [{ id: INSTALLATION }], repos: null });
+    const minted = await mint({ intent: "connect" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(
+      `/dashboard/${CALLER_WS}/onboarding?app=${GITHUB_APP_ID}&installation=${INSTALLATION}`,
+    );
+    const admitHeader = res.headers
+      .getSetCookie()
+      .find((value) => value.startsWith("__Host-mstar-setup-admit="));
+    expect(admitHeader).toBeDefined();
+    const pair = admitHeader!.split(";")[0]!;
+    const read = await readSetupAdmitTicket(pair.slice(pair.indexOf("=") + 1), SESSION_SECRET);
+    expect(read.status).toBe("valid");
+    if (read.status === "valid") {
+      expect(read.ticket.fallbackRequired).toBe(true);
+      expect(read.ticket.adminRepoIds).toEqual([]);
+      expect(read.ticket.repositories).toEqual([]);
+      expect(read.ticket.excludedNonAdminCount).toBe(0);
+      expect(read.ticket.excludedOtherWorkspaceCount).toBe(0);
+    }
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION]);
+  });
+
+  test("connect with multiple attached installations redirects to apps page with no admit cookie", async () => {
+    const db = await world();
+    const other = INSTALLATION + 1;
+    await createReviewBotsStore(db).upsertInstallation({
+      appId: APP_ROW,
+      installationId: other,
+      accountLogin: "other-org",
+      authoritative: true,
+    });
+    const github = stubGithub({ installations: [{ id: INSTALLATION }, { id: other }] });
+    const minted = await mint({ intent: "connect" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`/dashboard/${CALLER_WS}/apps?install=${GITHUB_APP_ID}`);
+    expect(res.headers.getSetCookie().some((value) => value.startsWith("__Host-mstar-setup-admit="))).toBe(false);
+    expect(github.calls.some((url) => url.includes("/repositories"))).toBe(false);
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION, other]);
+  });
+
+  test("connect with zero approved installations redirects to apps page with no admit cookie", async () => {
+    const db = await world();
+    const github = stubGithub({ installations: [] });
+    const minted = await mint({ intent: "connect" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(`/dashboard/${CALLER_WS}/apps?install=${GITHUB_APP_ID}`);
+    expect(res.headers.getSetCookie().some((value) => value.startsWith("__Host-mstar-setup-admit="))).toBe(false);
+    expect(github.calls.some((url) => url.includes("/repositories"))).toBe(false);
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([]);
+  });
+
+  test("connect excludes legacy bound_workspace_id installations owned by another workspace", async () => {
+    const db = await world({ boundLegacy: true });
+    const other = INSTALLATION + 1;
+    await createReviewBotsStore(db).upsertInstallation({
+      appId: APP_ROW,
+      installationId: other,
+      accountLogin: "second-org",
+      authoritative: true,
+    });
+    const orig = globalThis.fetch;
+    stubGithub({ installations: [{ id: INSTALLATION }, { id: other }] });
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (new RegExp(`^https://api\\.github\\.com/user/installations/${other}/repositories\\?`).test(url)) {
+        return new Response(JSON.stringify({ repositories: [repo(21, true)] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return baseFetch(input as Parameters<typeof fetch>[0], init);
+    }) as typeof fetch;
+    try {
+      const minted = await mint({ intent: "connect" });
+      const res = await run(db, minted);
+      expect(res.status).toBe(302);
+      expect(res.headers.get("location")).toBe(
+        `/dashboard/${CALLER_WS}/onboarding?app=${GITHUB_APP_ID}&installation=${other}`,
+      );
+      expect(workspaceInstallations(db, CALLER_WS)).toEqual([other]);
+      expect(boundTo(db)).toBe(OWNER_WS);
+    } finally {
+      globalThis.fetch = orig;
+    }
   });
 
   test("connect fails closed with zero writes when no candidate passes visibility", async () => {

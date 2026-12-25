@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { ensureBillingCatalogSnapshot } from "../../src/store/billing-catalog";
 import { buildReviewEstimates } from "../../src/store/review-credits";
-import { botStandardCostMicros, readReviewEstimateBasis } from "../../src/dashboard/quota-faces";
+import {
+  botStandardCostMicros,
+  readReviewEstimateBasis,
+  spendableCreditMicrosFor,
+  type ReviewEstimateBasis,
+} from "../../src/dashboard/quota-faces";
 import { createMigratedTestD1, seedBot, type TestD1 } from "./helpers";
 
 // Staging-shaped live terms: 1 Credit = 100 RP, BYOK 8%, base 50 / 100 / 400.
@@ -220,5 +225,38 @@ describe("readReviewEstimateBasis — live quota, covering catalog, bot multipli
     expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_catalog_versions").get()).toEqual({ n: 0 });
     expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_credit_lots").get()).toEqual({ n: 0 });
     expect(db.raw.query("SELECT * FROM plans WHERE id = 'pro'").get()).toEqual(planBefore);
+  });
+});
+
+describe("spendableCreditMicrosFor", () => {
+  const basisWith = (
+    spendableMicros: number,
+    includedCreditMicros: number | null,
+  ): ReviewEstimateBasis => ({
+    planId: "free",
+    profile: { base: { ...PROFILE } },
+    terms: { ...TERMS },
+    multiplier: 0.6,
+    spendableMicros,
+    includedCreditMicros,
+  });
+
+  test("returns spendable micros clamped at zero, falls back to includedCreditMicros, and returns null for null basis", () => {
+    expect(spendableCreditMicrosFor(null)).toBeNull();
+    expect(spendableCreditMicrosFor(basisWith(10_000_000, 10_000_000))).toBe(10_000_000);
+    expect(spendableCreditMicrosFor(basisWith(15_000_000, 10_000_000))).toBe(15_000_000);
+    expect(spendableCreditMicrosFor(basisWith(-500_000, 10_000_000))).toBe(0);
+    expect(
+      spendableCreditMicrosFor({
+        ...basisWith(0, 10_000_000),
+        spendableMicros: null as unknown as number,
+      }),
+    ).toBe(10_000_000);
+    expect(
+      spendableCreditMicrosFor({
+        ...basisWith(0, null),
+        spendableMicros: null as unknown as number,
+      }),
+    ).toBe(0);
   });
 });
