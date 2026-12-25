@@ -785,16 +785,28 @@ export function segmentExecutionToken(attemptId: string, botId: string): string 
 /**
  * Whether ANY usage row landed for this attempt — either the pre-launch attempt
  * token or any bot's serving-segment token.
+ *
+ * Uses a BINARY index range bound (`>` prefix and `<` next-code-point bound)
+ * instead of `LIKE`: Cloudflare D1 enforces a 50-byte LIKE pattern ceiling
+ * (`SQLITE_MAX_LIKE_PATTERN_LENGTH`), which `usage-segment:<uuid>:%` (52 bytes)
+ * overflows on every UUID attempt with `LIKE or GLOB pattern too complex`.
+ * ASCII `:` (0x3A) and `;` (0x3B) are adjacent, so `execution_token > ?2
+ * AND execution_token < ?3` matches every non-empty bot segment token for
+ * `attemptId` via covering seeks on `usage_events_execution_token`,
+ * case-sensitively and without LIKE wildcard interpretation (`_`, `%`).
  */
 export async function hasUsageEventForAttempt(db: D1Like, attemptId: string): Promise<boolean> {
+  const attemptToken = `usage-attempt:${attemptId}`;
+  const segmentPrefix = `usage-segment:${attemptId}:`;
+  const segmentUpperBound = `usage-segment:${attemptId};`;
   const row = await db
     .prepare(
       `SELECT 1 AS present FROM usage_events
-        WHERE execution_token = 'usage-attempt:' || ?1
-           OR execution_token LIKE 'usage-segment:' || ?1 || ':%'
+        WHERE execution_token = ?1
+           OR (execution_token > ?2 AND execution_token < ?3)
         LIMIT 1`,
     )
-    .bind(attemptId)
+    .bind(attemptToken, segmentPrefix, segmentUpperBound)
     .first<{ present: number }>();
   return row !== null;
 }
