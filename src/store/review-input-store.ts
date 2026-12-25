@@ -46,7 +46,7 @@ const DELETE_CAP = 100;
 /** D1 caps a statement at 100 bound parameters; the re-check stays under it. */
 const MAX_BINDS = 90;
 /** The persisted continuation cursors this store keeps. */
-export type ReviewInputSweepLane =
+type ReviewInputSweepLane =
   | "orphan"
   | "orphan-manifests"
   | "orphan-chunks"
@@ -54,12 +54,12 @@ export type ReviewInputSweepLane =
   | "claim-retirement";
 
 /** A fresh, never-before-used key for one attempt's input bytes. */
-export function reviewInputKey(attemptId: string, objectId = crypto.randomUUID()): string {
+function reviewInputKey(attemptId: string, objectId = crypto.randomUUID()): string {
   return `${OBJECT_PREFIX}${attemptId}/${objectId}`;
 }
 
 /** A stored row's pointer, decoded. `null` for anything this store never wrote. */
-export type ReviewInputPointer =
+type ReviewInputPointer =
   | { kind: "object"; key: string; attemptId: string; objectId: string }
   | { kind: "manifest"; key: string; attemptId: string };
 
@@ -83,7 +83,7 @@ export function parseReviewInputPointer(key: string): ReviewInputPointer | null 
  * row names bytes the store cannot produce, which is a fact about the store and
  * not a licence to run something else.
  */
-export type ReviewInputFault = "pointer-unreadable" | "object-missing" | "object-corrupt";
+type ReviewInputFault = "pointer-unreadable" | "object-missing" | "object-corrupt";
 
 export type ReviewInputRead =
   /**
@@ -120,7 +120,7 @@ async function digestOf(bytes: Uint8Array): Promise<string> {
  * never come to name one. It is the platform's retention setting, passed in —
  * never a second tunable of this module's own.
  */
-export type ReviewInputFreshness = { retentionMs: number; deadlineMs?: number };
+type ReviewInputFreshness = { retentionMs: number; deadlineMs?: number };
 /** Puts one transfer spends before the store refuses to publish anything. */
 const FRESH_ATTEMPTS = 3;
 
@@ -334,7 +334,7 @@ export async function readWorkflowInput(
  * bytes the store cannot produce — a store fault, never a different-bytes
  * conflict, so no caller may adopt either as input.
  */
-export type ReviewInputWriteOutcome = "stored" | "unchanged" | "conflict" | "missing" | "object-missing";
+type ReviewInputWriteOutcome = "stored" | "unchanged" | "conflict" | "missing" | "object-missing";
 
 /** A chunk publisher found a GC deletion lock: retry later, never write into it. */
 export class ReviewInputChunkGcError extends Error {
@@ -1193,7 +1193,7 @@ export async function releaseStaleChunkDeletions(
 }
 
 /** What the sandbox must download: the manifest's ordered chunks, or one legacy object. */
-export type StoredReviewInputDescriptor =
+type StoredReviewInputDescriptor =
   | { kind: "object"; key: string }
   | { kind: "manifest"; key: string; chunks: Array<{ key: string; bytes: number; digest: string }> };
 

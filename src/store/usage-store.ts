@@ -52,7 +52,7 @@ export type AuthorizedCredit = {
  * nullable for pre-split history but no production row may be written
  * unattributed — an unwired caller is a compile error, never a NULL.
  */
-export type ChargeUsageInput = {
+type ChargeUsageInput = {
   reviewId: string;
   executionToken: string;
   workspaceId: string;
@@ -170,7 +170,7 @@ export function countUsageEventsSinceStatement(
 }
 
 /** One workspace's month in RP, with the source split the card shows. */
-export type MonthlyRpUsage = {
+type MonthlyRpUsage = {
   workspaceId: string;
   total: number;
   sharedRp: number;

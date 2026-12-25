@@ -395,7 +395,7 @@ export type MaterializedCatalogPlan = {
 };
 
 /** The quota version a materialization is derived from: stored or staged. */
-export type QuotaMaterializationSource = {
+type QuotaMaterializationSource = {
   profileId: string;
   effectiveFrom: string;
   rpPerCredit: number;
@@ -410,7 +410,7 @@ export type CatalogMaterializationPlan = {
 };
 
 /** The covering catalog row an Ops state reader sees for one plan. */
-export type CoveringCatalogVersion = {
+type CoveringCatalogVersion = {
   planId: string;
   catalogVersionId: string;
   effectiveFrom: string;
@@ -422,7 +422,7 @@ export type CoveringCatalogVersion = {
 };
 
 /** The last accepted inbound Gateway snapshot, as read by the Ops state surface. */
-export type BillingCatalogSyncState = {
+type BillingCatalogSyncState = {
   generatedAt: string;
   receivedAt: string;
 };
@@ -801,7 +801,7 @@ export async function ensureBillingCatalogSnapshot(
 }
 
 /** One plan as the tenant catalog quotes it: its name plus its frozen terms. */
-export type BillingCatalogQuote = {
+type BillingCatalogQuote = {
   planId: string;
   name: string;
   catalogVersion: BillingCatalogVersion;
