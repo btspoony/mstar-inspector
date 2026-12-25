@@ -457,7 +457,7 @@ function OnboardingView({
             onSelect={selectChoice}
             readOnly={!canManage}
             onUpgrade={() => onboardingNavigation.assign(`${base}/settings?tab=plan-usage`)}
-            sharedBotName={sharedBot?.name}
+            sharedBotName={sharedBotRow?.name}
             sharedBotMultiplier={sharedBotRow?.multiplier ?? null}
             showFreeHint={isFreePlan}
             onReverify={() => void startAgeReverify()}

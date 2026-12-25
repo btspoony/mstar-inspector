@@ -526,6 +526,7 @@ describe("OnboardingPage scenarios", () => {
       });
       const m = await mount(makeBoot({ locale }));
       expect(submitButton(m.container).disabled).toBe(true);
+      expect(m.container.querySelector('[data-slot="shared-card"] h3')?.textContent).toBe("Official Shared Reviewer");
       const hint = m.container.querySelector('[data-slot="onboarding-submit-hint"]');
       expect(hint?.textContent).toBe(
         locale === "en"
