@@ -23,17 +23,17 @@ export type InsightsWindow = InsightsScope & {
 };
 
 /** One severity bucket of findingsBySeverity. */
-export type SeverityCount = { severity: string; count: number };
+type SeverityCount = { severity: string; count: number };
 /** One verdict bucket of verdictDistribution. */
-export type VerdictCount = { verdict: string; count: number };
+type VerdictCount = { verdict: string; count: number };
 /** One Monday-anchored UTC week bucket of weeklyTrend. */
-export type WeekBucket = { week_start: string; reviews: number; findings: number };
+type WeekBucket = { week_start: string; reviews: number; findings: number };
 /**
  * One UTC day bucket of dailyTrend (additive `daily_trend`, window-bucketing
  * contract 2026-09-20) — the day-granularity mirror of WeekBucket: the same
  * count semantics, bucketed by day.
  */
-export type DayBucket = { day_start: string; reviews: number; findings: number };
+type DayBucket = { day_start: string; reviews: number; findings: number };
 /**
  * One per-bucket distribution row of findingsDistribution (AD-652).
  * Wire shape is snake_case and passes through the route untouched, mirroring

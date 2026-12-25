@@ -28,7 +28,7 @@ function logSettingsFailure(stage: string, appId: string, err: unknown): void {
 }
 
 /** What the workspace card's credit block renders, all of it integer RP. */
-export type WorkspaceQuota = {
+type WorkspaceQuota = {
   usedRp: number;
   limitRp: number | null;
   sharedRp: number;

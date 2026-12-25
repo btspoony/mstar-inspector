@@ -1,7 +1,7 @@
 import type { DashboardD1 } from "./users";
 
 /** One workspace's review totals for one UTC month. */
-export type WorkspaceReviewUsage = {
+type WorkspaceReviewUsage = {
   workspaceId: string;
   workspaceName: string;
   workspaceSlug: string;
@@ -15,7 +15,7 @@ export type WorkspaceReviewUsage = {
  * first instant, so a review stamped exactly at `end` belongs to the next
  * month — no local-time bucketing, no rolling window.
  */
-export type ReviewUsageMonth = { month: string; start: string; end: string };
+type ReviewUsageMonth = { month: string; start: string; end: string };
 
 /** The UTC calendar month `now` falls in, as the label plus its half-open bounds. */
 export function reviewUsageMonth(now: Date): ReviewUsageMonth {
