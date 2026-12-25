@@ -1109,6 +1109,191 @@ describe("QuickSetupPanel", () => {
       fetchMock.restore();
     }
   });
+
+  test("stale in-flight verify response is ignored after input changes and second verify wins", async () => {
+    type Deferred = ReturnType<typeof Promise.withResolvers<Response>>;
+    const pending: Deferred[] = [];
+    const calls: FetchCall[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      const d = Promise.withResolvers<Response>();
+      pending.push(d);
+      return d.promise;
+    }) as typeof fetch;
+    try {
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: BASE,
+          readOnly: false,
+          onReady: () => {},
+        }),
+      );
+      const keyInput = m.container.querySelector('input[data-slot="quick-setup-api-key"]') as HTMLInputElement;
+      const verifyBtn = m.container.querySelector('button[data-slot="quick-setup-verify"]') as HTMLButtonElement;
+
+      // 1. Changing apiKey while verify is in flight clears busy and ignores stale success.
+      await setInput(m, keyInput, "sk-first");
+      await click(verifyBtn);
+      expect(verifyBtn.disabled).toBe(true);
+      expect(calls).toHaveLength(1);
+
+      await setInput(m, keyInput, "sk-second");
+      expect(verifyBtn.disabled).toBe(false);
+
+      await act(async () => {
+        pending[0]!.resolve(
+          new Response(JSON.stringify({ ok: true, models: ["stale-model"], defaultModel: "stale-model" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await Bun.sleep(0);
+      });
+      expect(m.container.querySelector('select[data-slot="quick-setup-models"]')).toBeNull();
+      expect(m.container.querySelector('[role="alert"]')).toBeNull();
+
+      // 2. Starting a second verify works; stale response settling cannot overwrite latest response.
+      await click(verifyBtn);
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.body).toMatchObject({ providerId: "openai", apiKey: "sk-second" });
+
+      // Change provider while verify #2 is in flight; stale error #2 must not surface.
+      await click(m.container.querySelector('button[data-provider="custom"]'));
+      expect(verifyBtn.disabled).toBe(false);
+      await act(async () => {
+        pending[1]!.reject(new Error("stale network error"));
+        await Bun.sleep(0);
+      });
+      expect(m.container.querySelector('[role="alert"]')).toBeNull();
+
+      // Verify #3 on custom, change baseUrl -> stale #3 ignored, then protocol -> stale #4 ignored, then #5 wins.
+      const baseUrlInput = m.container.querySelector('input[data-slot="quick-setup-base-url"]') as HTMLInputElement;
+      const protocolSelect = m.container.querySelector('select[data-slot="quick-setup-protocol"]') as HTMLSelectElement;
+      await setInput(m, baseUrlInput, "https://one.example.test/v1");
+      await click(verifyBtn);
+      await setInput(m, baseUrlInput, "https://two.example.test/v1");
+      await act(async () => {
+        pending[2]!.resolve(
+          new Response(JSON.stringify({ ok: false, reason: "invalid_key" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await Bun.sleep(0);
+      });
+      expect(m.container.querySelector('[role="alert"]')).toBeNull();
+
+      await click(verifyBtn);
+      await setInput(m, protocolSelect, "anthropic-messages");
+      await click(verifyBtn);
+      expect(calls).toHaveLength(5);
+
+      await act(async () => {
+        pending[3]!.resolve(
+          new Response(JSON.stringify({ ok: true, models: ["wrong-protocol"], defaultModel: "wrong-protocol" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await Bun.sleep(0);
+      });
+      expect(m.container.querySelector('select[data-slot="quick-setup-models"]')).toBeNull();
+
+      await act(async () => {
+        pending[4]!.resolve(
+          new Response(JSON.stringify({ ok: true, models: ["fresh-model"], defaultModel: "fresh-model" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await Bun.sleep(0);
+      });
+      const modelSelect = m.container.querySelector('select[data-slot="quick-setup-models"]') as HTMLSelectElement;
+      expect(modelSelect).not.toBeNull();
+      expect(modelSelect.value).toBe("fresh-model");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("post-success re-verify retry preserves selected modelId when still present and falls back otherwise", async () => {
+    // Case A: selected non-default model is still in retry models -> preserved and submitted.
+    const fetchKeep = stubFetchQueue([
+      { body: { ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-alpha" } },
+      { status: 503, body: { ok: false, reason: "unreachable" } },
+      { body: { ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-alpha" } },
+      { status: 201, body: CREATE_RESULT },
+    ]);
+    try {
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: BASE,
+          readOnly: false,
+          onReady: () => {},
+        }),
+      );
+      await setInput(m, m.container.querySelector('input[data-slot="quick-setup-api-key"]'), "sk-retry-keep");
+      await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+      const modelSelect = m.container.querySelector('select[data-slot="quick-setup-models"]') as HTMLSelectElement;
+      expect(modelSelect.value).toBe("model-alpha");
+      await setInput(m, modelSelect, "model-beta");
+      expect(modelSelect.value).toBe("model-beta");
+
+      // Transient failure on re-verify with same inputs, then retry succeeds with model-beta still present.
+      await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+      expect(m.container.querySelector('[role="alert"]')).not.toBeNull();
+      await click(m.container.querySelector('button[data-slot="quick-setup-retry-verify"]'));
+      expect(m.container.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        (m.container.querySelector('select[data-slot="quick-setup-models"]') as HTMLSelectElement).value,
+      ).toBe("model-beta");
+
+      await click(m.container.querySelector('button[data-slot="quick-setup-create"]'));
+      expect(fetchKeep.calls[3]).toMatchObject({
+        url: `${BASE}/api/review-bots/quick-setup`,
+        method: "POST",
+        body: { providerId: "openai", apiKey: "sk-retry-keep", modelId: "model-beta" },
+      });
+    } finally {
+      fetchKeep.restore();
+    }
+
+    // Case B: selected non-default model is absent from retry models -> falls back to defaultModel.
+    const fetchFallback = stubFetchQueue([
+      { body: { ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-alpha" } },
+      { status: 503, body: { ok: false, reason: "unreachable" } },
+      { body: { ok: true, models: ["model-alpha", "model-gamma"], defaultModel: "model-alpha" } },
+    ]);
+    try {
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: BASE,
+          readOnly: false,
+          onReady: () => {},
+        }),
+      );
+      await setInput(m, m.container.querySelector('input[data-slot="quick-setup-api-key"]'), "sk-retry-drop");
+      await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+      await setInput(m, m.container.querySelector('select[data-slot="quick-setup-models"]'), "model-beta");
+      await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+      expect(m.container.querySelector('[role="alert"]')).not.toBeNull();
+      await click(m.container.querySelector('button[data-slot="quick-setup-retry-verify"]'));
+      expect(m.container.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        (m.container.querySelector('select[data-slot="quick-setup-models"]') as HTMLSelectElement).value,
+      ).toBe("model-alpha");
+    } finally {
+      fetchFallback.restore();
+    }
+  });
 });
 
 describe("ReviewEstimateStrip", () => {

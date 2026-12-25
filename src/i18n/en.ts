@@ -358,6 +358,8 @@ export const en = {
       selectedCount: "Selected {selected} / {total}",
       readOnlyNotice:
         "Read-only Member view: you can view Bot options, but only workspace owners and admins can confirm setup.",
+      reposHiddenReadOnly: "Repository list is hidden for read-only members.",
+      actionBarReadOnlyHint: "Owner or Admin permission required",
       largeReposNotice:
         "Detected {count} admin repositories: none pre-checked by default. Search and select the repositories to enable.",
       filterRepos: "Filter repositories",
