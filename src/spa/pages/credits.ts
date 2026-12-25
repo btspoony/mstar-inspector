@@ -10,7 +10,7 @@ export function creditAmount(rp: number, rpPerCredit?: number): string {
  * unshared bot has no consumer and reads ×1. The stored value also survives in
  * the owner's disabled pricing input as the draft it binds once shared again.
  */
-export function effectiveMultiplier(_owned: boolean, scope: "owned" | "shared", stored: number): number {
+export function effectiveMultiplier(scope: "owned" | "shared", stored: number): number {
   return scope === "shared" ? stored : 1;
 }
 export type UsageCeilingDisplay =

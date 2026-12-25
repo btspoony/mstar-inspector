@@ -1643,7 +1643,7 @@ describe("installation setup and saved chain parsers", () => {
     connect_available: true, legacy_bind_available: false, shared_bot_allowed: true,
     selected_bot_ids: [bot.id], bots: [bot], retained_bots: [], };
   const chainRow: AppChainEntry = { position: 1, bot_id: bot.id, name: bot.name, description: null, provider_workspace: "Mine",
-    owned: true, available: true, multiplier: 1, month_used_rp: 0, effective_monthly_rp: null,
+    owned: true, available: true, scope: "owned", multiplier: 1, month_used_rp: 0, effective_monthly_rp: null,
     archived: false, default_chain: "openai/example", runtime: "omp" };
   const fresh: AppChainSavePayload = { saved: true, refresh_needed: false, chain: [chainRow], installation: installed };
   const stale: AppChainSavePayload = { saved: true, refresh_needed: true, key: "apps.installation.savedRefreshNeeded", message: "Saved. Refresh status; do not resubmit." };
@@ -1737,6 +1737,7 @@ describe("installation setup and saved chain parsers", () => {
       { ...fresh, chain: undefined }, { ...fresh, installation: undefined },
       { ...fresh, chain: [{}] }, { ...fresh, chain: [chainRow, chainRow] },
       { ...fresh, chain: [{ ...chainRow, position: 0 }] }, { ...fresh, chain: [{ ...chainRow, bot_id: "" }] },
+      { ...fresh, chain: [{ ...chainRow, scope: undefined }] }, { ...fresh, chain: [{ ...chainRow, scope: "invalid" }] },
       { ...fresh, chain: [{ ...chainRow, available: false }] }, { ...fresh, chain: [{ ...chainRow, archived: true }] },
       { ...fresh, chain: [] }, { ...fresh, installation: { ...installed, ready_bot_count: 2 } },
       { ...fresh, key: stale.key }, { ...stale, chain: [] }, { ...stale, installation: installed },

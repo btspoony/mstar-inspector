@@ -3131,6 +3131,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         providerWorkspace: string;
         owned: boolean;
         available: boolean;
+        scope: BotScope;
         multiplier: number;
         effectiveMonthlyRp: number | null;
         archived: boolean;
@@ -3148,6 +3149,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           providerWorkspace: string;
           owned: boolean;
           available: boolean;
+          scope: BotScope;
           multiplier: number;
           effectiveMonthlyRp: number | null;
           archived: boolean;
@@ -3179,6 +3181,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           providerWorkspace: row.provider_workspace,
           owned: row.bot_workspace_id === workspaceId,
           available: row.scope === "shared" || row.bot_workspace_id === workspaceId,
+          scope: row.scope,
           multiplier: row.multiplier,
           effectiveMonthlyRp: row.effective_monthly_rp,
           archived: row.archived_at !== null,
@@ -3203,6 +3206,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           providerWorkspace: string;
           owned: boolean;
           available: boolean;
+          scope: BotScope;
           multiplier: number;
           effectiveMonthlyRp: number | null;
           archived: boolean;
@@ -3259,6 +3263,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           providerWorkspace: string;
           owned: boolean;
           available: boolean;
+          scope: BotScope;
           multiplier: number;
           effectiveMonthlyRp: number | null;
           archived: boolean;
@@ -3276,6 +3281,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           providerWorkspace: row.provider_workspace,
           owned: row.bot_workspace_id === workspaceId,
           available: row.scope === "shared" || row.bot_workspace_id === workspaceId,
+          scope: row.scope,
           multiplier: row.multiplier,
           effectiveMonthlyRp: row.effective_monthly_rp,
           archived: row.archived_at !== null,

@@ -42,6 +42,7 @@ function chainRow(overrides: Partial<AppChainEntry> & { position: number; bot_id
     provider_workspace: "Wood",
     owned: true,
     available: true,
+    scope: "owned",
     multiplier: 1,
     month_used_rp: 0,
     effective_monthly_rp: null,
@@ -74,6 +75,7 @@ const CHAIN: AppChainEntry[] = [
     name: "Docs Scanner",
     provider_workspace: "platform",
     owned: false,
+    scope: "shared",
     multiplier: 4,
     month_used_rp: 45,
     effective_monthly_rp: 1000,
@@ -86,6 +88,7 @@ const CHAIN: AppChainEntry[] = [
     name: "Security Scanner",
     provider_workspace: "platform",
     owned: false,
+    scope: "shared",
     multiplier: 2,
     month_used_rp: 5,
     archived: true,
@@ -727,41 +730,42 @@ describe("installed face — a Blocked App stays a mount, never the creator face
  * lives only in the installed face's {@link InstalledChainSection}.
  */
 describe("the chain rows' effective multiplier (item 13)", () => {
-  test("own and unshared bots read ×1; a shared consumer row shows its stored multiplier", () => {
+  test("shared available rows show their stored multiplier for owner and consumer alike; unshared and unavailable read ×1", () => {
     const html = renderToStaticMarkup(
       createElement(InstalledChainSection, {
         locale: "en" as const,
         appId: "app-1",
         chain: [
-          // Own bot with a stored price: the owner never pays it.
-          chainRow({ position: 1, bot_id: "bot-own", name: "Own", owned: true, multiplier: 3 }),
-          // A shared bot consumed here: the stored multiplier is effective.
-          chainRow({ position: 2, bot_id: "bot-shared", name: "Shared", owned: false, multiplier: 4 }),
-          // An unshared foreign remnant: mounted but skipped — never a price.
-          chainRow({ position: 3, bot_id: "bot-gone", name: "Gone", owned: false, available: false, multiplier: 9 }),
+          // Owner-shared bot: stored multiplier is displayed to owner and consumer alike.
+          chainRow({ position: 1, bot_id: "bot-own-shared", name: "Own Shared", owned: true, scope: "shared", multiplier: 0.6 }),
+          // Owner-unshared bot: no consumer, reads ×1.
+          chainRow({ position: 2, bot_id: "bot-own", name: "Own Unshared", owned: true, scope: "owned", multiplier: 3 }),
+          // Consumer-shared bot: stored multiplier is displayed.
+          chainRow({ position: 3, bot_id: "bot-shared", name: "Consumer Shared", owned: false, scope: "shared", multiplier: 4 }),
+          // Unavailable shared bot: mounted but skipped — reads ×1.
+          chainRow({ position: 4, bot_id: "bot-gone", name: "Gone Shared", owned: false, available: false, scope: "shared", multiplier: 9 }),
         ],
         canEditChain: false,
         usableBots: [],
         onReordered: async () => {},
       }),
     );
-    const rows = html.split("<tr").filter((part) => part.includes("×"));
-    const ownRow = html.split("<tr").find((part) => part.includes("Own")) ?? "";
-    const sharedRow = html.split("<tr").find((part) => part.includes(">Shared<")) ?? "";
-    const goneRow = html.split("<tr").find((part) => part.includes("Gone")) ?? "";
-    expect(rows.length).toBeGreaterThan(0);
-    expect(ownRow).toContain("×1");
-    expect(ownRow).not.toContain("×3");
-    expect(sharedRow).toContain("×4");
-    expect(goneRow).toContain("×1");
-    expect(goneRow).not.toContain("×9");
+    const items = html.split("<li ").slice(1);
+    const rowFor = (name: string) => items.find((part) => part.includes(`>${name}<`)) ?? "";
+    expect(items).toHaveLength(4);
+    expect(rowFor("Own Shared")).toContain("×0.6");
+    expect(rowFor("Own Unshared")).toContain("×1");
+    expect(rowFor("Own Unshared")).not.toContain("×3");
+    expect(rowFor("Consumer Shared")).toContain("×4");
+    expect(rowFor("Gone Shared")).toContain("×1");
+    expect(rowFor("Gone Shared")).not.toContain("×9");
   });
 });
 
 describe("the installed chain's write path", () => {
   const realFetch = globalThis.fetch;
   const EDITOR_CHAIN: AppChainEntry[] = [
-    chainRow({ position: 1, bot_id: "bot-a", name: "Alpha", owned: false, multiplier: 1.5 }),
+    chainRow({ position: 1, bot_id: "bot-a", name: "Alpha", owned: false, scope: "shared", multiplier: 1.5 }),
     chainRow({ position: 2, bot_id: "bot-b", name: "Beta" }),
   ];
 
@@ -1275,7 +1279,7 @@ describe("the installed chain's write path", () => {
   test("self-hosted move/remove/add keep hidden shared rows in full-chain PATCH botIds", async () => {
     const shChain: AppChainEntry[] = [
       chainRow({ position: 1, bot_id: "bot-own-a", name: "Own Alpha", owned: true }),
-      chainRow({ position: 2, bot_id: "bot-shared", name: "Shared Hidden", owned: false }),
+      chainRow({ position: 2, bot_id: "bot-shared", name: "Shared Hidden", owned: false, scope: "shared" }),
       chainRow({ position: 3, bot_id: "bot-own-b", name: "Own Beta", owned: true }),
     ];
     const surface = await mountEditor({
@@ -1314,7 +1318,7 @@ describe("the installed chain's write path", () => {
       ...base,
       chain: [
         chainRow({ position: 1, bot_id: "bot-own-1", name: "Own One", owned: true, month_used_rp: 1000 }),
-        chainRow({ position: 2, bot_id: "bot-sh-1", name: "Shared One", owned: false, month_used_rp: 500 }),
+        chainRow({ position: 2, bot_id: "bot-sh-1", name: "Shared One", owned: false, scope: "shared", month_used_rp: 500 }),
       ],
     };
     const mountFace = async (deploymentMode: "self-hosted" | "saas") => {

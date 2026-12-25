@@ -862,6 +862,7 @@ export type AppChainEntry = {
   provider_workspace: string;
   owned: boolean;
   available: boolean;
+  scope: BotScope;
   multiplier: number;
   month_used_rp: number;
   effective_monthly_rp: number | null;
@@ -900,6 +901,7 @@ function isAppChainEntry(value: unknown): value is AppChainEntry {
     typeof value.provider_workspace === "string" &&
     typeof value.owned === "boolean" &&
     typeof value.available === "boolean" &&
+    isBotScope(value.scope) &&
     isStoredBotMultiplier(value.multiplier) &&
     isRpAmount(value.month_used_rp) &&
     (value.effective_monthly_rp === null || isStoredRpCeiling(value.effective_monthly_rp)) &&

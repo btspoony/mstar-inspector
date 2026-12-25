@@ -186,9 +186,10 @@ export function decodeWorkspaceQuotaProfileWithPlans(
 /**
  * The price factor a review through this bot costs `workspaceId` (D11, D15): the
  * bot's OWNER pays ×1 — a stored multiplier is a CONSUMER price, and the owner
- * never pays its own — while any other workspace pays the stored factor. This is
- * the same rule the Credits faces state (`effectiveMultiplier` in
- * `spa/pages/credits`), applied where the price is actually charged.
+ * never pays its own — while any other workspace pays the stored factor. UI
+ * display differs by design (`effectiveMultiplier` in `spa/pages/credits`): it
+ * shows the stored multiplier for shared bots to owner and consumer alike, and
+ * ×1 for unshared bots.
  *
  * One statement, one row: the metering path and the enqueue ceiling both read it
  * here rather than each carrying their own copy of the SQL.

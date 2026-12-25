@@ -372,6 +372,7 @@ describe("OD-001: Sandbox Runtime is hidden on every user-facing Bot surface", (
         provider_workspace: "Acme",
         owned: true,
         available: true,
+        scope: "owned",
         multiplier: 1,
         month_used_rp: 0,
         effective_monthly_rp: null,

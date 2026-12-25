@@ -30,6 +30,7 @@ const chainRow = (overrides: Partial<AppChainEntry> = {}): AppChainEntry => ({
   provider_workspace: "Platform",
   owned: false,
   available: false,
+  scope: "owned",
   multiplier: 2,
   month_used_rp: 120,
   effective_monthly_rp: 5000,

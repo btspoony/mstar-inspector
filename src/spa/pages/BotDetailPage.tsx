@@ -152,7 +152,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
   const monthValue = overview
     ? formatCredits(overview.month_used_rp, rpPerCredit)
     : t(locale, "bots.monthNone");
-  const multiplierEffective = effectiveMultiplier(owned, app.scope, app.multiplier ?? 1);
+  const multiplierEffective = effectiveMultiplier(app.scope, app.multiplier ?? 1);
   const metrics: Metric[] = [
     { key: t(locale, "bots.fieldMultiplier"), value: `×${multiplierEffective}` },
     { key: t(locale, "credits.usedThisMonth"), value: monthValue },
@@ -327,7 +327,7 @@ function BotCapabilitySection({
         <li>{capabilityDefault}</li>
         <li>
           {t(locale, "bots.fieldMultiplier")}: ×
-          {effectiveMultiplier(payload.owned === true, payload.app.scope, payload.app.multiplier ?? 1)}
+          {effectiveMultiplier(payload.app.scope, payload.app.multiplier ?? 1)}
         </li>
         {namedChains.map((row) => (
           <li key={row.name} className="text-muted-foreground">

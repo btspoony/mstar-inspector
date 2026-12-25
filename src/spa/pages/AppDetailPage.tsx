@@ -46,7 +46,7 @@ import { fetchJson, patchJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
 import { spaClick } from "../spa-click";
 import { loadUsableBots } from "./AppsPage";
-import { creditAmount } from "./credits";
+import { creditAmount, effectiveMultiplier } from "./credits";
 import { apiBase } from "../workspace-base";
 import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { ErrorState } from "../components/state/ErrorState";
@@ -456,7 +456,7 @@ export function InstalledChainSection({
           <ul>
             {visibleChain.map((row, index) => {
               const href = `${apiBase()}/bots/${encodeURIComponent(row.bot_id)}`;
-              const multiplier = row.owned || !row.available ? 1 : row.multiplier;
+              const multiplier = !row.available ? 1 : effectiveMultiplier(row.scope, row.multiplier);
               const ceiling = row.owned
                 ? t(locale, "credits.unboundedOwn")
                 : row.effective_monthly_rp === null

@@ -414,6 +414,7 @@ describe("an unshared mount keeps availability and history, not configuration", 
     };
     expect(before.chain[0]).toMatchObject({
       available: true,
+      scope: "shared",
       default_chain: "anthropic/claude",
       runtime: "omp",
       effective_monthly_rp: 4000,
@@ -428,6 +429,7 @@ describe("an unshared mount keeps availability and history, not configuration", 
     expect(after.chain[0]).toMatchObject({
       bot_id: APP_ID,
       available: false,
+      scope: "owned",
       archived: false,
       default_chain: null,
       runtime: null,
