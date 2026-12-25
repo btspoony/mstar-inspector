@@ -183,7 +183,7 @@ export function githubAppSlugFromHtmlUrl(htmlUrl: string | null | undefined): st
  * (bad key, network/timeout, non-200, unexpected payload); the caller keeps
  * its cached values and responds fail-open.
  */
-export type FetchAppMetadataResult =
+type FetchAppMetadataResult =
   | { ok: true; metadata: GithubAppMetadataInput }
   | { ok: false };
 
@@ -292,7 +292,7 @@ export async function fetchAppClientId(
  * answer is unusable (bad key, network/timeout, non-200, a payload that is not
  * an id array); the caller then changes NO row and keeps its own result.
  */
-export type FetchAppInstallationsResult =
+type FetchAppInstallationsResult =
   | { ok: true; installationIds: number[] }
   | { ok: false };
 
@@ -379,7 +379,7 @@ export type InstallationRepository = { repo_id: number; owner: string; name: str
  * One installation's repositories, or `null` when that installation's answer
  * was unusable. The caller decides whether a partial answer is degraded.
  */
-export type FetchInstallationRepositoriesResult = InstallationRepository[] | null;
+type FetchInstallationRepositoriesResult = InstallationRepository[] | null;
 
 const GITHUB_INSTALLATION_REPOSITORIES_URL = "https://api.github.com/installation/repositories";
 const USER_INSTALLATIONS_URL = "https://api.github.com/user/installations";
@@ -582,7 +582,7 @@ export async function isInstallationVisibleToUser(
 }
 
 /** The user's installation ids for ONE App, or why the walk could not answer completely. */
-export type FetchUserInstallationsResult =
+type FetchUserInstallationsResult =
   | { ok: true; installationIds: number[] }
   | { ok: false; reason: "unusable" | "too_many" };
 
@@ -662,7 +662,7 @@ export async function mintInstallationJwt(githubAppId: number, decryptedPem: str
 }
 
 /** One repository of a user-authorized installation, with the user's admin bit. */
-export type UserInstallationRepository = {
+type UserInstallationRepository = {
   repo_id: number;
   owner: string;
   name: string;
@@ -701,7 +701,7 @@ function isRepoNamePart(value: unknown): value is string {
  * must be a positive safe integer and the owner/name non-empty strings without
  * a path separator or control character.
  */
-export type UserInstallationListing =
+type UserInstallationListing =
   | { ok: true; repositories: UserInstallationRepository[] }
   | { ok: false; reason: "unusable" | "too_large" };
 
@@ -787,7 +787,7 @@ export async function fetchUserInstallationRepositories(
  * {@link fetchAppVisibility} is not a third state — it means "no answer", and
  * every caller keeps the stored value on it.
  */
-export type GithubAppVisibilityProbe = "public" | "private";
+type GithubAppVisibilityProbe = "public" | "private";
 
 /**
  * Probe one App's visibility anonymously — `GET https://api.github.com/apps/{slug}`
