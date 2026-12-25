@@ -835,7 +835,7 @@ export async function handleLlmProxyRequest(
   const maxKeyAttempts = Math.min(eligible.length, policy.maxKeyAttempts);
   let keyAttempt = 0;
   let lastFailure: LastFailure | null = null;
-  let retryAccumulatedMs: number | null = null;
+  let retryAccumulatedMs = 0;
   let retryCheckpointMs = requestStartedMs;
 
   const decideWillRetry = async (): Promise<boolean> => {
@@ -843,29 +843,30 @@ export async function handleLlmProxyRequest(
     const t = now();
     if (requestBudgetMs - (t - requestStartedMs) <= 0) return false;
     if (keyDeadlineMs - t <= 0) return false;
-    if (retryAccumulatedMs === null) {
-      try {
-        retryAccumulatedMs = (await deps.storage.get<number>(LLM_PROXY_KEY_RETRY_MS_KEY)) ?? 0;
-      } catch {
-        retryAccumulatedMs = 0;
-      }
-    }
-    const total = retryAccumulatedMs + Math.max(0, t - retryCheckpointMs);
-    if (total >= policy.keyRetryTotalBudgetPerReviewAttemptMs) return false;
-    retryAccumulatedMs = total;
+    const elapsedMs = Math.max(0, t - retryCheckpointMs);
     retryCheckpointMs = t;
+    const budgetMs = policy.keyRetryTotalBudgetPerReviewAttemptMs;
     try {
-      await deps.storage.put(LLM_PROXY_KEY_RETRY_MS_KEY, total);
+      return await deps.storage.transaction(async (txn) => {
+        const stored = (await txn.get<number>(LLM_PROXY_KEY_RETRY_MS_KEY)) ?? 0;
+        const total = stored + elapsedMs;
+        if (total >= budgetMs) return false;
+        await txn.put(LLM_PROXY_KEY_RETRY_MS_KEY, total);
+        retryAccumulatedMs = total;
+        return true;
+      });
     } catch {
-      // Best-effort: the budget check still bounded this request.
+      // Best-effort: the local accumulator still bounds this request when storage fails.
+      const total = retryAccumulatedMs + elapsedMs;
+      if (total >= budgetMs) return false;
+      retryAccumulatedMs = total;
+      return true;
     }
-    return true;
   };
 
   const recordCooldownFailure = async (
     keyId: string,
     reason: CooldownFailureReason,
-    bodyTextForCooldown?: string,
     retryAfterHeader?: string | null,
   ): Promise<{ untilMs: number | null; writeFailed: boolean }> => {
     if (cooldown === undefined) return { untilMs: null, writeFailed: false };
@@ -874,7 +875,6 @@ export async function handleLlmProxyRequest(
         provider: provider.id,
         keyId,
         reason,
-        ...(bodyTextForCooldown === undefined ? {} : { bodyText: bodyTextForCooldown }),
         ...(retryAfterHeader === undefined ? {} : { retryAfterHeader }),
         nowMs: now(),
         policy,
@@ -910,8 +910,14 @@ export async function handleLlmProxyRequest(
     keyAttempt += 1;
     const forms = exactSecretForms(entry.plainKey);
     const headers = buildUpstreamHeaders(request.headers, auth, entry.plainKey);
-    const signal = AbortSignal.timeout(Math.max(1, Math.floor(attemptTimeoutMs)));
-    const init = buildUpstreamInit(request.method, headers, bodyText, signal);
+    // The timer bounds only fetch -> first forwardable byte; it is cleared on
+    // every exit so a committed 2xx stream can run until the capability expires.
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.max(1, Math.floor(attemptTimeoutMs)),
+    );
+    const init = buildUpstreamInit(request.method, headers, bodyText, controller.signal);
 
     let upstream: Response | null = null;
     let fetchError: unknown;
@@ -922,6 +928,7 @@ export async function handleLlmProxyRequest(
     }
 
     if (upstream === null) {
+      clearTimeout(timer);
       const timedOut = isTimeoutError(fetchError);
       const cd = await recordCooldownFailure(entry.keyId, "connect_reset");
       const willRetry = await decideWillRetry();
@@ -946,28 +953,53 @@ export async function handleLlmProxyRequest(
 
     const status = upstream.status;
     if (status >= 200 && status < 300) {
+      if (NULL_BODY_STATUSES.has(status)) {
+        clearTimeout(timer);
+        await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+          key_id: entry.keyId,
+          key_index: index,
+          key_attempt: keyAttempt,
+          pool_size: pool.length,
+          status,
+          reason: "ok",
+          first_byte_forwarded: false,
+          will_retry: false,
+          cooldown_until_ms: null,
+          fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
+          scrubbed: false,
+        });
+        return new Response(null, {
+          status,
+          headers: filterResponseHeaders(upstream.headers, true),
+        });
+      }
       const contentType = upstream.headers.get("content-type") ?? "";
       const isSse = contentType.toLowerCase().includes("text/event-stream");
-      const first = await createFirstByteStream(upstream.body, {
-        forms,
-        isSse,
-        maxFrameBytes: SSE_FRAME_MAX_BYTES,
-        onPostFirstByteError: async (reason) => {
-          await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
-            key_id: entry.keyId,
-            key_index: index,
-            key_attempt: keyAttempt,
-            pool_size: pool.length,
-            status,
-            reason,
-            first_byte_forwarded: true,
-            will_retry: false,
-            cooldown_until_ms: null,
-            fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
-            scrubbed: true,
-          });
-        },
-      });
+      let first: FirstByteResult;
+      try {
+        first = await createFirstByteStream(upstream.body, {
+          forms,
+          isSse,
+          maxFrameBytes: SSE_FRAME_MAX_BYTES,
+          onPostFirstByteError: async (reason) => {
+            await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+              key_id: entry.keyId,
+              key_index: index,
+              key_attempt: keyAttempt,
+              pool_size: pool.length,
+              status,
+              reason,
+              first_byte_forwarded: true,
+              will_retry: false,
+              cooldown_until_ms: null,
+              fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
+              scrubbed: true,
+            });
+          },
+        });
+      } finally {
+        clearTimeout(timer);
+      }
       if (first.ok) {
         await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
           key_id: entry.keyId,
@@ -1037,6 +1069,7 @@ export async function handleLlmProxyRequest(
       try {
         bytes = await readBoundedBody(upstream.body, MAX_ERROR_BODY_BYTES);
       } catch (error) {
+        clearTimeout(timer);
         const timedOut = isTimeoutError(error);
         const cd = await recordCooldownFailure(entry.keyId, "connect_reset");
         const willRetry = await decideWillRetry();
@@ -1058,6 +1091,7 @@ export async function handleLlmProxyRequest(
         if (!willRetry) break;
         continue;
       }
+      clearTimeout(timer);
       const rawText = decoder.decode(bytes);
       const contentType = upstream.headers.get("content-type");
       const scrubbedText = scrubErrorBody(bytes, contentType, forms);
@@ -1080,7 +1114,7 @@ export async function handleLlmProxyRequest(
               ? "http_429"
               : "http_5xx";
       const retryAfter = upstream.headers.get("retry-after");
-      const cd = await recordCooldownFailure(entry.keyId, cooldownReason, rawText, retryAfter);
+      const cd = await recordCooldownFailure(entry.keyId, cooldownReason, retryAfter);
       const willRetry = await decideWillRetry();
       await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
         key_id: entry.keyId,
@@ -1110,6 +1144,7 @@ export async function handleLlmProxyRequest(
     // Non-retryable status (400, other 4xx, 3xx): never rotate keys.
     try {
       const bytes = await readBoundedBody(upstream.body, MAX_ERROR_BODY_BYTES);
+      clearTimeout(timer);
       const rawText = decoder.decode(bytes);
       const text = scrubErrorBody(bytes, upstream.headers.get("content-type"), forms);
       const reason: ProxyKeyAttemptReason =
@@ -1133,6 +1168,7 @@ export async function handleLlmProxyRequest(
         headers: filterResponseHeaders(upstream.headers, false),
       });
     } catch (error) {
+      clearTimeout(timer);
       const timedOut = isTimeoutError(error);
       return refuse(timedOut ? 504 : 502, timedOut ? "upstream_timeout" : "upstream_error");
     }

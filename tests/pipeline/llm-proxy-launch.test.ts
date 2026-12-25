@@ -490,6 +490,34 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(record.maxCalls).toBe(77);
   });
 
+  test("uses the passed policy snapshot instead of re-reading the stored policy", async () => {
+    const db = await claimedDb(true);
+    const storedPolicy: LlmProxyPolicy = {
+      ...DEFAULT_LLM_PROXY_POLICY,
+      maxCallsPerAttempt: 77,
+      maxKeyAttempts: 2,
+    };
+    const passedPolicy: LlmProxyPolicy = {
+      ...DEFAULT_LLM_PROXY_POLICY,
+      maxCallsPerAttempt: 33,
+      maxKeyAttempts: 1,
+    };
+    setLlmProxyPolicy(db, storedPolicy);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        llmProxy: { enabled: true, policy: passedPolicy },
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.policy).toEqual(passedPolicy);
+    expect(record.maxCalls).toBe(33);
+    expect(record.policy).not.toEqual(storedPolicy);
+    expect(record.maxCalls).not.toBe(storedPolicy.maxCallsPerAttempt);
+  });
+
   test("flag on excludes azure, copilot and ai-gateway keys from every runner surface", async () => {
     const db = await claimedDb(true);
     const sandbox = sandboxDouble();

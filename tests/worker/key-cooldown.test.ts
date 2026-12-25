@@ -23,8 +23,17 @@ function policyWith(overrides: Partial<LlmProxyPolicy>): LlmProxyPolicy {
 
 function makeStorage() {
   const store = new Map<string, unknown>();
+  const getCalls: Array<string | string[]> = [];
   const storage = {
-    async get(key: string) {
+    async get(key: string | string[]) {
+      getCalls.push(key);
+      if (Array.isArray(key)) {
+        const found = new Map<string, unknown>();
+        for (const entry of key) {
+          if (store.has(entry)) found.set(entry, store.get(entry));
+        }
+        return found;
+      }
       return store.get(key);
     },
     async put(key: string, value: unknown) {
@@ -34,13 +43,14 @@ function makeStorage() {
       return store.delete(key);
     },
   } as unknown as DurableObjectStorage;
-  return { store, storage };
+  return { store, storage, getCalls };
 }
 
 function makeCtx() {
-  const { store, storage } = makeStorage();
+  const { store, storage, getCalls } = makeStorage();
   return {
     store,
+    getCalls,
     ctx: {
       storage,
       waitUntil: () => {},
@@ -264,7 +274,7 @@ describe("recordCooldown", () => {
 
 describe("KeyCooldownV1 Durable Object", () => {
   test("getActiveMany filters expired records and deletes only beyond retention", async () => {
-    const { store, ctx } = makeCtx();
+    const { store, ctx, getCalls } = makeCtx();
     const retentionMs = 10_000;
     store.set("cooldown:openai:active", {
       until_ms: NOW + 5_000,
@@ -298,6 +308,14 @@ describe("KeyCooldownV1 Durable Object", () => {
 
     expect(Object.keys(active)).toEqual(["active"]);
     expect(active.active?.until_ms).toBe(NOW + 5_000);
+    expect(getCalls).toEqual([
+      [
+        "cooldown:openai:active",
+        "cooldown:openai:expired-recent",
+        "cooldown:openai:expired-stale",
+        "cooldown:openai:missing",
+      ],
+    ]);
     expect(store.has("cooldown:openai:active")).toBe(true);
     expect(store.has("cooldown:openai:expired-recent")).toBe(true);
     expect(store.has("cooldown:openai:expired-stale")).toBe(false);

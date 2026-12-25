@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import type { D1Database, DurableObjectNamespace, DurableObjectStorage } from "@cloudflare/workers-types";
 import "../helpers/cloudflare-workers-mock";
 import {
@@ -1301,7 +1301,7 @@ describe("handleLlmProxyRequest — multi-key rotation, cooldown, budgets and te
       expect(cooldownCalls.recordFailure).toHaveLength(1);
       const input = cooldownCalls.recordFailure[0]!;
       expect(input.reason).toBe(expectedReason);
-      expect(input.bodyText).toBe(body);
+      expect("bodyText" in input).toBe(false);
       const record = failures.get(`opencode-zen:${String(input.keyId)}`)!;
       expect(record.until_ms - NOW).toBe(expectedDuration);
     }
@@ -1454,6 +1454,228 @@ describe("handleLlmProxyRequest — multi-key rotation, cooldown, budgets and te
       expect(events[0]!.data!.first_byte_forwarded).toBe(false);
       expect(events[0]!.data!.will_retry).toBe(true);
     }
+  });
+
+  test("keeps a long 2xx SSE stream open past preFirstByteAttemptTimeoutMs after the first frame", async () => {
+    const db = await seedWorld();
+    const { client, calls: cooldownCalls } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let aborted = false;
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const signal = init?.signal;
+      if (signal === undefined || signal === null) {
+        throw new Error("expected upstream abort signal");
+      }
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+          c.enqueue(encoder.encode("data: first\n\n"));
+          setTimeout(() => {
+            if (aborted) return;
+            c.enqueue(encoder.encode("data: second\n\n"));
+            c.close();
+          }, 80);
+        },
+      });
+      signal.addEventListener("abort", () => {
+        aborted = true;
+        controller.error(signal.reason ?? new Error("aborted"));
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as unknown as typeof fetch;
+    const { deps } = makeDeps(db, {
+      fetchImpl,
+      cooldown: client,
+      recordEvent,
+      nowMs: () => NOW,
+      record: baseRecord({ policy: policyWith({ preFirstByteAttemptTimeoutMs: 30 }) }),
+    });
+
+    vi.useFakeTimers();
+    try {
+      const response = await handleLlmProxyRequest(proxyRequest(), deps);
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      expect(decoder.decode((await reader.read()).value)).toBe("data: first\n\n");
+      // The pre-first-byte window has elapsed; the committed stream must still be live.
+      vi.advanceTimersByTime(30);
+      await Promise.resolve();
+      expect(aborted).toBe(false);
+      vi.advanceTimersByTime(50);
+      expect(decoder.decode((await reader.read()).value)).toBe("data: second\n\n");
+      expect((await reader.read()).done).toBe(true);
+      expect(aborted).toBe(false);
+      expect(cooldownCalls.recordFailure).toHaveLength(0);
+      expect(events.map((event) => event.data!.reason)).toEqual(["ok"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("aborts an attempt whose first frame misses preFirstByteAttemptTimeoutMs", async () => {
+    const key1 = "fixture-timeout-key-one-1111";
+    const key2 = "fixture-timeout-key-two-2222";
+    const policy = policyWith({ preFirstByteAttemptTimeoutMs: 30 });
+    const hangingResponse = (init: RequestInit | undefined, started: () => void): Response => {
+      const signal = init?.signal;
+      if (signal === undefined || signal === null) {
+        throw new Error("expected upstream abort signal");
+      }
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+        },
+      });
+      signal.addEventListener("abort", () => {
+        controller.error(signal.reason ?? new Error("aborted"));
+      });
+      started();
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    vi.useFakeTimers();
+    try {
+      // Single-key pool: the pre-first-byte timeout surfaces as 504 upstream_timeout.
+      const singleDb = await seedWorld({ builtinKey: key1 });
+      const singleCooldown = makeCooldownClient();
+      const singleEvents = captureEvents();
+      const singleStarted = Promise.withResolvers<void>();
+      const singleFetch = (async (_url: string | URL | Request, init?: RequestInit) =>
+        hangingResponse(init, singleStarted.resolve)) as unknown as typeof fetch;
+      const single = makeDeps(singleDb, {
+        fetchImpl: singleFetch,
+        cooldown: singleCooldown.client,
+        recordEvent: singleEvents.recordEvent,
+        record: baseRecord({ policy }),
+        nowMs: () => NOW,
+      });
+      const singlePending = handleLlmProxyRequest(proxyRequest(), single.deps);
+      await singleStarted.promise;
+      vi.advanceTimersByTime(30);
+      const timedOut = await singlePending;
+      expect(timedOut.status).toBe(504);
+      expect(timedOut.headers.get("x-should-retry")).toBe("false");
+      expect(JSON.parse(await timedOut.text())).toEqual({ error: "upstream_timeout" });
+      expect(singleCooldown.calls.recordFailure).toHaveLength(1);
+      expect(singleCooldown.calls.recordFailure[0]!.reason).toBe("connect_reset");
+      expect(singleEvents.events).toHaveLength(1);
+      expect(singleEvents.events[0]!.data!.reason).toBe("connect_reset");
+      expect(singleEvents.events[0]!.data!.first_byte_forwarded).toBe(false);
+      expect(singleEvents.events[0]!.data!.will_retry).toBe(false);
+
+      // Two-key pool: the timed-out attempt rotates to the next key.
+      const db = await seedWorld({ builtinKeys: [key1, key2] });
+      const cooldown = makeCooldownClient();
+      const { events, recordEvent } = captureEvents();
+      const started = Promise.withResolvers<void>();
+      let index = 0;
+      const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+        index += 1;
+        if (index === 1) return hangingResponse(init, started.resolve);
+        return new Response("{}", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+      const { deps } = makeDeps(db, {
+        fetchImpl,
+        cooldown: cooldown.client,
+        recordEvent,
+        record: baseRecord({ policy }),
+        nowMs: () => NOW,
+      });
+
+      const rotatedPending = handleLlmProxyRequest(proxyRequest(), deps);
+      await started.promise;
+      vi.advanceTimersByTime(30);
+      const rotated = await rotatedPending;
+      expect(rotated.status).toBe(200);
+      expect(await rotated.text()).toBe("{}");
+      expect(index).toBe(2);
+      expect(cooldown.calls.recordFailure).toHaveLength(1);
+      expect(cooldown.calls.recordFailure[0]!.reason).toBe("connect_reset");
+      expect(events).toHaveLength(2);
+      expect(events[0]!.data!.reason).toBe("connect_reset");
+      expect(events[0]!.data!.first_byte_forwarded).toBe(false);
+      expect(events[0]!.data!.will_retry).toBe(true);
+      expect(events[1]!.data!.reason).toBe("ok");
+      expect(events[1]!.data!.first_byte_forwarded).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("passes through a bodyless 204 as success without rotation or cooldown", async () => {
+    const key1 = "fixture-204-key-one-1111";
+    const key2 = "fixture-204-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    const { fetchImpl, calls } = countingFetch(() => new Response(null, { status: 204 }));
+    const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(204);
+    expect(response.body).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(cooldownCalls.recordFailure).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.data!.status).toBe(204);
+    expect(events[0]!.data!.reason).toBe("ok");
+    expect(events[0]!.data!.first_byte_forwarded).toBe(false);
+    expect(events[0]!.data!.will_retry).toBe(false);
+  });
+
+  test("accumulates per-attempt key-retry time atomically across concurrent requests", async () => {
+    const key1 = "fixture-concurrent-retry-one-1111";
+    const key2 = "fixture-concurrent-retry-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    let currentNow = NOW;
+    let fetchCount = 0;
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const fetchImpl = (async () => {
+      fetchCount += 1;
+      if (fetchCount <= 2) {
+        if (fetchCount === 2) {
+          currentNow = NOW + 10;
+          release();
+        }
+        await gate;
+        return new Response("denied", { status: 401, headers: { "content-type": "text/plain" } });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const { deps, map } = makeDeps(db, {
+      fetchImpl,
+      cooldown: client,
+      recordEvent,
+      nowMs: () => currentNow,
+      record: baseRecord({ policy: policyWith({ keyRetryTotalBudgetPerReviewAttemptMs: 15 }) }),
+    });
+
+    const responses = await Promise.all([
+      handleLlmProxyRequest(proxyRequest(), deps),
+      handleLlmProxyRequest(proxyRequest(), deps),
+    ]);
+    expect(responses.map((response) => response.status).sort((a, b) => a - b)).toEqual([200, 401]);
+    expect(fetchCount).toBe(3);
+    expect(cooldownCalls.recordFailure).toHaveLength(2);
+    expect(map.get(LLM_PROXY_KEY_RETRY_MS_KEY)).toBe(10);
+    const firstAttempts = events.filter((event) => event.data!.key_attempt === 1);
+    expect(firstAttempts).toHaveLength(2);
+    expect(firstAttempts.map((event) => event.data!.will_retry).sort()).toEqual([false, true]);
   });
 
   test("does not rotate on 400 (including context-length) and adds no x-should-retry", async () => {

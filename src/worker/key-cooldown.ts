@@ -197,9 +197,12 @@ export class KeyCooldownV1 extends DurableObject {
     retentionMs: number = Number.POSITIVE_INFINITY,
   ): Promise<Record<string, CooldownRecord>> {
     const active: Record<string, CooldownRecord> = {};
-    for (const keyId of keyIds) {
-      const storageKey = cooldownStorageKey(provider, keyId);
-      const record = await this.ctx.storage.get<CooldownRecord>(storageKey);
+    const storageKeys = keyIds.map((keyId) => cooldownStorageKey(provider, keyId));
+    const records = await this.ctx.storage.get<CooldownRecord>(storageKeys);
+    for (let i = 0; i < keyIds.length; i += 1) {
+      const keyId = keyIds[i]!;
+      const storageKey = storageKeys[i]!;
+      const record = records.get(storageKey);
       if (record === undefined) continue;
       if (record.until_ms <= nowMs) {
         if (nowMs - record.updated_at_ms > retentionMs) {
