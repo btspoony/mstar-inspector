@@ -9,7 +9,7 @@
  * and by the runner/shared graph, so it imports nothing.
  */
 
-export type UpstreamUrlCheck = { ok: true; url: URL } | { ok: false; reason: string };
+type UpstreamUrlCheck = { ok: true; url: URL } | { ok: false; reason: string };
 
 /** Cloud metadata endpoints that must never be reachable, even when a broader
  * range would also cover them. */
