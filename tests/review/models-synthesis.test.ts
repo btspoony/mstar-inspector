@@ -1,7 +1,11 @@
 
 import { describe, expect, test } from "bun:test";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInMemoryAuthStorage } from "../../packages/runner/src/runner";
 import type { CustomProviderDeclaration } from "../../packages/shared/src/runtime";
 import {
   capabilityHostsYaml,
@@ -54,6 +58,25 @@ const CUSTOM: CustomProviderDeclaration = {
   api: "openai-completions",
   model_ids: ["my-model-1", "my-model-2"],
 };
+
+async function withParsedModelsYaml<T>(
+  yaml: string,
+  inspect: (registry: ModelRegistry) => T,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "models-synthesis-alias-"));
+  try {
+    await writeFile(join(dir, "models.yml"), yaml, "utf8");
+    const authStorage = await createInMemoryAuthStorage();
+    try {
+      const registry = new ModelRegistry(authStorage, join(dir, "models.yml"));
+      return inspect(registry);
+    } finally {
+      authStorage.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 
 describe("capabilityHostsYaml (the registry-generated base)", () => {
   test("the omp registry entry generates EXACTLY the poolized capability base (byte-equivalence lock)", () => {
@@ -687,5 +710,85 @@ describe("proxy alias mode (alias-only models.yml)", () => {
     expect(written).not.toContain("ark:");
     expect(written).not.toContain("my-provider");
     rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  test("explicit api + models alias block is schema-valid to omp's models.yml parser", async () => {
+    const yaml = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b0-opencode-zen",
+          api: "openai-completions",
+          models: [
+            { id: "zen-completions", api: "openai-completions" },
+            { id: "zen-anthropic", api: "anthropic-messages" },
+          ],
+        },
+      ],
+    });
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      expect(registry.getProviderBaseUrl("b0-opencode-zen")).toBe(
+        "https://llm-proxy.internal/b0-opencode-zen",
+      );
+      expect(registry.find("b0-opencode-zen", "zen-completions")?.api).toBe("openai-completions");
+      expect(registry.find("b0-opencode-zen", "zen-anthropic")?.api).toBe("anthropic-messages");
+    });
+  });
+
+  test("wide-scope alias block (api: null + wideScopeModelIds) is schema-valid", async () => {
+    const yaml = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [{ alias: "b0-openrouter", api: null, wideScopeModelIds: ["openai/gpt-5"] }],
+    });
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      expect(registry.getProviderBaseUrl("b0-openrouter")).toBe(
+        "https://llm-proxy.internal/b0-openrouter",
+      );
+    });
+  });
+
+  test("api: null with empty wideScopeModelIds is schema-valid", async () => {
+    const yaml = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [{ alias: "b0-google", api: null, wideScopeModelIds: [] }],
+    });
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      expect(registry.getProviderBaseUrl("b0-google")).toBe("https://llm-proxy.internal/b0-google");
+    });
+  });
+
+  test("the omp parser rejects an invalid alias block (negative control)", async () => {
+    const invalid = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [{ alias: "b0-bad", api: "not-an-api", models: [{ id: "m" }] }],
+    });
+    await withParsedModelsYaml(invalid, (registry) => {
+      expect(registry.getError()).toBeDefined();
+    });
+  });
+
+  test("a realistic multi-bot alias yaml parses cleanly", async () => {
+    const yaml = synthesizeModelsYaml(BASE_YAML, [CUSTOM], undefined, ALIAS_MODE);
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      expect(registry.getProviderBaseUrl("b0-opencode-zen")).toBe(
+        "https://llm-proxy.internal/b0-opencode-zen",
+      );
+      expect(registry.getProviderBaseUrl("b0-openrouter")).toBe(
+        "https://llm-proxy.internal/b0-openrouter",
+      );
+      expect(registry.getProviderBaseUrl("b1-my-custom")).toBe(
+        "https://llm-proxy.internal/b1-my-custom",
+      );
+      expect(registry.find("b0-opencode-zen", "zen-anthropic")?.api).toBe("anthropic-messages");
+      expect(registry.find("b1-my-custom", "custom-model")?.api).toBe("openai-completions");
+    });
   });
 });
