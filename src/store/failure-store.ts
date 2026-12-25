@@ -195,7 +195,8 @@ const ADMISSION_DROP_SQL = `SELECT CASE
 FROM review_failures
 WHERE stage = 'pipeline'
   AND created_at > datetime('now', '-24 hours')
-  AND (${ADMISSION_DROP_REASONS.map((reason) => admissionDropMatch(reason)).join("\n    OR ")})`;
+  AND (${ADMISSION_DROP_REASONS.map((reason) => admissionDropMatch(reason)).join("\n    OR ")})
+GROUP BY reason`;
 
 const GITHUB_RATE_LIMITED_SQL = `SELECT COUNT(*) AS count
 FROM review_failures
