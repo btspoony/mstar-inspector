@@ -612,7 +612,7 @@ describe("resolveWorkspacePlans — a membership list larger than one D1 stateme
     }
 
     const subscriptionReads = bindCounts.filter((entry) => entry.sql.includes("FROM workspace_subscriptions"));
-    expect(subscriptionReads.map((entry) => entry.binds)).toEqual([100, 1]);
+    expect(subscriptionReads.map((entry) => entry.binds)).toEqual([90, 11]);
     expect(Math.max(...bindCounts.map((entry) => entry.binds))).toBeLessThanOrEqual(100);
     expect(bindCounts.filter((entry) => entry.sql.includes("FROM plans WHERE id = ?"))).toHaveLength(1);
     // One Free shared-bot read and one Pro cap read answer the whole list.

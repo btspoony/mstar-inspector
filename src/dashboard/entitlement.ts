@@ -80,7 +80,7 @@ const UNLIMITED_LIMITS: PlanLimits = {
   appsPerWorkspace: null,
 };
 
-const PLAN_QUERY_CHUNK = 100;
+const PLAN_QUERY_CHUNK = 90;
 
 /**
  * The App cap admission actually enforces for one plan: `free` owns none,

@@ -1626,7 +1626,7 @@ describe("the bounded incomplete-settlement lane", () => {
       prepare: (sql: string) => {
         const statement = db.prepare(sql);
         // The settlement record's guarded insert, prepared immediately before its batch.
-        if (sql.includes("INSERT INTO review_failures") && sql.includes("SELECT ?3")) armed = true;
+        if (sql.includes("INSERT INTO review_failures") && sql.includes("SELECT ?2")) armed = true;
         return statement;
       },
       batch: async (statements: D1StatementLike[]) => {
@@ -4678,7 +4678,7 @@ describe("a launched attempt whose paid reply was lost", () => {
     const racingDb: D1Like = {
       prepare(sql: string) {
         const statement = db.prepare(sql);
-        if (sql.includes("INSERT INTO review_failures") && sql.includes("SELECT ?3")) armed = true;
+        if (sql.includes("INSERT INTO review_failures") && sql.includes("SELECT ?2")) armed = true;
         return statement;
       },
       async batch(statements: D1StatementLike[]) {

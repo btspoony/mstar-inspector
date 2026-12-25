@@ -1247,15 +1247,28 @@ describe("segment billing guard hardening", () => {
     const failing = guardedD1(db, (sql) => sql.includes("SET status = 'released'"));
     const saasNow = Date.now();
     const { fetchImpl, calls } = countingFetch(() => okResponse());
+    const logs: Array<Record<string, unknown>> = [];
     const { deps } = makeDeps(failing, {
       fetchImpl,
       nowMs: () => saasNow,
       record: makeRecord({ deploymentMode: "saas", expiresAt: saasNow + 3_600_000 }),
+      log: (fields) => {
+        logs.push(fields);
+      },
     });
     const response = await handleLlmProxyRequest(aliasRequest(ALIAS2), deps);
     expect(response.status).toBe(503);
     expect(response.headers.get("x-should-retry")).toBe("false");
     expect(await response.json()).toEqual({ error: "billing_unavailable" });
     expect(calls).toHaveLength(0);
+    expect(
+      logs.some(
+        (entry) =>
+          entry.event === "proxy_credit_hold_release_failed" &&
+          entry.attempt_id === ATTEMPT_ID &&
+          entry.bot_id === BOT2 &&
+          entry.segment_id === `${ATTEMPT_ID}:${BOT2}`,
+      ),
+    ).toBe(true);
   });
 });

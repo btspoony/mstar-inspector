@@ -871,4 +871,31 @@ describe("balance, reservations, expiry and holds", () => {
     expect((await readWorkspaceBillingProjection(database, WORKSPACE))?.updatedAt).toBe(AT);
     expect(await readWorkspaceBillingProjection(database, "ws-2")).toBeNull();
   });
+
+  test("clamps limit > 90 below D1's bind ceiling while preserving limit = 0", async () => {
+    const database = db();
+    const seenLimits: number[] = [];
+    const spyingDb: D1Like = {
+      prepare(query: string): D1StatementLike {
+        const stmt = database.prepare(query);
+        if (query.includes("FROM billing_credit_holds")) {
+          return {
+            bind(...values: unknown[]) {
+              seenLimits.push(Number(values[1]));
+              return stmt.bind(...values);
+            },
+            first: () => stmt.first(),
+            all: () => stmt.all(),
+            run: () => stmt.run(),
+          };
+        }
+        return stmt;
+      },
+      batch: (statements: D1StatementLike[]) => database.batch(statements),
+    };
+
+    expect(await releaseExpiredCreditHolds(spyingDb, NOW, 0)).toBe(0);
+    expect(await releaseExpiredCreditHolds(spyingDb, NOW, 250)).toBe(0);
+    expect(seenLimits).toEqual([0, 90]);
+  });
 });

@@ -1333,21 +1333,12 @@ ON CONFLICT(attempt_id) DO NOTHING
 const READ_RECHECK_ATTRIBUTION_SQL = `SELECT 1 AS present FROM review_recheck_attributions WHERE attempt_id = ?`;
 const FAILURE_ROW_EXISTS_SQL = `SELECT 1 AS present FROM review_failures WHERE id = ?`;
 
-/** See `docs/specs/architecture/review-budget.md` § Row state beside the payload. */
-function likeLiteral(value: string): string {
-  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-function subRecordPattern(attemptId: string): string {
-  return `${likeLiteral(attemptId)}:%`;
-}
-
 /**
  * See `docs/specs/architecture/review-budget.md` § The settlement record is one
  * guarded insert.
  */
 const SETTLEMENT_RECORD_EXISTS = `(f.id = ?1 OR (f.track_id = ?1
-   AND f.id NOT LIKE ?2 ESCAPE '\\'
+   AND substr(f.id, 1, length(?1) + 1) <> (?1 || ':')
    AND f.stage NOT IN (${sqlStageList(ATTRIBUTION_EXCLUDED_STAGES)})))`;
 const SETTLEMENT_RECORD_MISSING = `NOT EXISTS (SELECT 1 FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS})`;
 const SETTLEMENT_RECORD_PRESENT = `EXISTS (SELECT 1 FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS})`;
@@ -1372,13 +1363,12 @@ export function settlementRecordInsertStatement(
   return db
     .prepare(
       `INSERT INTO review_failures (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, error_code, track_id, message)
-       SELECT ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+       SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
         WHERE ${SETTLEMENT_RECORD_MISSING}${extraGuard === "" ? "" : ` AND ${extraGuard}`}
        ON CONFLICT(id) DO NOTHING`,
     )
     .bind(
       attemptId,
-      subRecordPattern(attemptId),
       attemptId,
       input.target_id,
       input.installation_id,
@@ -1407,11 +1397,11 @@ export function settlementRecordInsertStatement(
 export function revokeUnsettledLaunchStatement(db: D1Like, attemptId: string, nowMs: number): D1StatementLike {
   return db
     .prepare(
-      `UPDATE review_launches SET revoked_ms = ?3
+      `UPDATE review_launches SET revoked_ms = ?2
         WHERE attempt_id = ?1 AND state = 'launched' AND result_outcome IS NULL AND revoked_ms IS NULL
           AND changes() > 0`,
     )
-    .bind(attemptId, subRecordPattern(attemptId), nowMs);
+    .bind(attemptId, nowMs);
 }
 
 /**
@@ -1439,12 +1429,12 @@ export function recordLandedEffectStatement(
                 SELECT json_group_array(value) FROM (
                   SELECT value FROM json_each(COALESCE(settled_effects, '[]'))
                   UNION
-                  SELECT ?3
+                  SELECT ?2
                 )
               )
         WHERE attempt_id = ?1 AND ${SETTLEMENT_RECORD_PRESENT}${extraGuard === "" ? "" : ` AND ${extraGuard}`}`,
     )
-    .bind(attemptId, subRecordPattern(attemptId), effect, ...extraBinds);
+    .bind(attemptId, effect, ...extraBinds);
 }
 /**
  * See `docs/specs/architecture/review-budget.md` § The settlement record is one
@@ -2161,7 +2151,7 @@ export async function landFailureEffect(
 async function settlementRecordIsDurable(db: D1Like, attemptId: string): Promise<boolean> {
   const row = await db
     .prepare(`SELECT 1 AS present FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS}`)
-    .bind(attemptId, subRecordPattern(attemptId))
+    .bind(attemptId)
     .first<{ present: number }>();
   return row !== null;
 }
@@ -2197,12 +2187,12 @@ export function settlementAbandonmentStatement(
   return db
     .prepare(
       `INSERT INTO review_settlement_abandonments (delivery_key, attempt_id, created_ms)
-       SELECT ?3, ?1, ?4
+       SELECT ?2, ?1, ?3
         WHERE EXISTS (SELECT 1 FROM review_failures f WHERE ${SETTLEMENT_RECORD_EXISTS})
           AND ${laneGuard}
        ON CONFLICT(delivery_key) DO NOTHING`,
     )
-    .bind(input.attemptId, subRecordPattern(input.attemptId), input.deliveryKey, nowMs);
+    .bind(input.attemptId, input.deliveryKey, nowMs);
 }
 
 /** Whether a durable settlement abandoned this delivery. */

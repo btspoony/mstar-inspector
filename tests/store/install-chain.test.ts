@@ -1019,4 +1019,29 @@ describe("replaceInstallChain — an archive between the request and the batch",
     expect(chainOf(db, "app-1", "default")).toEqual([{ position: 1, bot_id: "bot-a" }]);
     db.raw.close();
   });
+
+  test("rejects >100 botIds in both ordinary and confirm mode", async () => {
+    const db = createMigratedTestD1();
+    const store = createReviewBotsStore(db);
+    const overLimit = Array.from({ length: 101 }, (_, i) => `bot-${i}`);
+    expect(
+      await store.replaceInstallChain({
+        sharedBotEligibility: { allowed: true },
+        appId: "app-1",
+        workspaceId: "default",
+        botIds: overLimit,
+      }),
+    ).toBe("invalid_selection");
+    expect(
+      await store.replaceInstallChain({
+        sharedBotEligibility: { allowed: true },
+        appId: "app-1",
+        workspaceId: "default",
+        botIds: overLimit,
+        confirmInstallation: true,
+        actorUserId: "user-1",
+      }),
+    ).toBe("invalid_selection");
+    db.raw.close();
+  });
 });

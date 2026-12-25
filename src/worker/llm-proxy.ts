@@ -921,7 +921,9 @@ async function ensureSegmentCharged(
   } catch (error) {
     logBillingFailure("proxy_segment_billing_failed", error);
     if (authorization !== undefined) {
-      await releaseCreditAuthorization(db, executionToken).catch(() => undefined);
+      await releaseCreditAuthorization(db, executionToken).catch((err) =>
+        logBillingFailure("proxy_credit_hold_release_failed", err),
+      );
     }
     return { ok: false, status: 503, code: "billing_unavailable" };
   }
@@ -938,13 +940,17 @@ async function ensureSegmentCharged(
       if (!proven) {
         logBillingFailure("proxy_segment_billing_unproven");
         if (authorization !== undefined) {
-          await releaseCreditAuthorization(db, executionToken).catch(() => undefined);
+          await releaseCreditAuthorization(db, executionToken).catch((err) =>
+            logBillingFailure("proxy_credit_hold_release_failed", err),
+          );
         }
         return { ok: false, status: 503, code: "billing_unavailable" };
       }
     } else {
       if (authorization !== undefined) {
-        await releaseCreditAuthorization(db, executionToken).catch(() => undefined);
+        await releaseCreditAuthorization(db, executionToken).catch((err) =>
+          logBillingFailure("proxy_credit_hold_release_failed", err),
+        );
       }
       const insufficient = charge.refused === "insufficient-credits";
       return {

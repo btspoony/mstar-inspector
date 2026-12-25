@@ -1512,16 +1512,24 @@ describe("serving-segment execution tokens", () => {
     expect(sqls.some((sql) => /\b(LIKE|GLOB)\b/i.test(sql))).toBe(false);
   });
 
-  test("hasUsageEventForAttempt uses covering index usage_events_execution_token without a table scan", () => {
+  test("hasUsageEventForAttempt uses covering index usage_events_execution_token without a table scan", async () => {
     const db = createMigratedTestD1();
+    let capturedSql: string | undefined;
+    const wrapped: D1Like = {
+      ...db,
+      prepare(sql: string): D1StatementLike {
+        capturedSql = sql;
+        return db.prepare(sql);
+      },
+    };
+
+    expect(await hasUsageEventForAttempt(wrapped, "bc9155ca-544e-4995-99ae-de9f2efc10ac")).toBe(
+      false,
+    );
+    expect(capturedSql).toBeDefined();
+
     const planRows = db.raw
-      .query(
-        `EXPLAIN QUERY PLAN
-         SELECT 1 AS present FROM usage_events
-          WHERE execution_token = ?1
-             OR (execution_token > ?2 AND execution_token < ?3)
-          LIMIT 1`,
-      )
+      .query(`EXPLAIN QUERY PLAN ${capturedSql!}`)
       .all() as Array<{ detail: string }>;
     const plan = planRows.map((row) => row.detail).join(" | ");
 

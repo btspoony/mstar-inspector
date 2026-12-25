@@ -261,9 +261,9 @@ describe("the settlement record's insert", () => {
   test("ids that differ only in a wildcard character each keep exactly one record", async () => {
     const db = createMigratedTestD1();
     seedTargetOnce(db);
-    // `_` is ANY character in an unescaped LIKE pattern, so `attempt_a:%` would
-    // also cover `attemptXa:<stage>`. The pattern is escaped and carries
-    // `ESCAPE '\'`, so each attempt's namespace is literally its own id.
+    // `substr(f.id, 1, length(?1) + 1) <> (?1 || ':')` compares literally, so
+    // `_` in `attempt_a` never matches `attemptXa:<stage>` and no LIKE/GLOB
+    // pattern limit can apply.
     const underscored = "attempt_a";
     const lookalike = "attemptXa";
     const base = recordInput();
@@ -302,6 +302,49 @@ describe("the settlement record's insert", () => {
     for (const id of [underscored, lookalike]) {
       expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_failures WHERE id = ?").get(id)).toEqual({ n: 1 });
     }
+  });
+
+  test("long (>50-byte) attempt ids with wildcard characters avoid LIKE/GLOB completely", async () => {
+    const db = createMigratedTestD1();
+    seedTargetOnce(db);
+    const sqls: string[] = [];
+    const spyingDb = {
+      ...db,
+      prepare(sql: string) {
+        sqls.push(sql);
+        return db.prepare(sql);
+      },
+    };
+    const longId = `attempt_${"x".repeat(52)}%\\`;
+    expect(Buffer.byteLength(longId, "utf8")).toBeGreaterThan(50);
+
+    await createFailureStore(spyingDb as never).record({
+      id: `${longId}:recheck`,
+      target_id: TARGET_ID,
+      installation_id: 123,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 7,
+      head_sha: "a".repeat(40),
+      stage: "recheck",
+      code: "review.internal.unclassified" as never,
+      trackId: longId,
+      message: "a sub-record",
+      error: "a sub-record",
+    });
+
+    const first = await settlementRecordInsertStatement(
+      spyingDb as never,
+      { ...recordInput(), trackId: longId },
+      longId,
+    ).run();
+    const retry = await settlementRecordInsertStatement(
+      spyingDb as never,
+      { ...recordInput(), trackId: longId },
+      longId,
+    ).run();
+    expect([first.meta.changes, retry.meta.changes]).toEqual([1, 0]);
+    expect(sqls.some((sql) => /\b(LIKE|GLOB)\b/i.test(sql))).toBe(false);
   });
 
   test("a diagnostic sub-stage row never stands in for the attempt's record", async () => {

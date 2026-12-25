@@ -225,6 +225,8 @@ export type AppInstallationSetupFacts = {
   botIds: string[];
 };
 
+export const INSTALL_CHAIN_WIRE_MAX_BOTS = 100;
+
 export type ReplaceInstallChainInput = {
   appId: string;
   workspaceId: string;
@@ -2960,6 +2962,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
     },
 
     async replaceInstallChain(input: ReplaceInstallChainInput): Promise<ReplaceInstallChainOutcome> {
+      if (input.botIds.length > INSTALL_CHAIN_WIRE_MAX_BOTS) return "invalid_selection";
       if (input.confirmInstallation) {
         if (input.botIds.length === 0 || new Set(input.botIds).size !== input.botIds.length ||
             input.botIds.some((id) => typeof id !== "string" || id.trim() === "")) return "invalid_selection";

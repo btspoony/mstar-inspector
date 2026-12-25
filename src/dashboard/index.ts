@@ -68,6 +68,7 @@ import { GITHUB_CODE_SHAPE } from "./github-code-shape";
 import {
   AppCountExceededError,
   AppPlanRefusedError,
+  INSTALL_CHAIN_WIRE_MAX_BOTS,
   createReviewBotsStore,
   deleteQuickSetupBot,
   type AppInstallationSetupFacts,
@@ -6835,7 +6836,8 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
     const botIds = body?.botIds;
     const confirm = body?.confirmInstallation === true;
     if ((body?.confirmInstallation !== undefined && typeof body.confirmInstallation !== "boolean") ||
-        !Array.isArray(botIds) || !botIds.every((id): id is string => typeof id === "string" && id.trim() !== "") ||
+        !Array.isArray(botIds) || botIds.length > INSTALL_CHAIN_WIRE_MAX_BOTS ||
+        !botIds.every((id): id is string => typeof id === "string" && id.trim() !== "") ||
         new Set(botIds).size !== botIds.length || (confirm && botIds.length === 0)) {
       return installationError(c, "invalidSelection", 400);
     }
@@ -6965,6 +6967,7 @@ const setupCompleteRoute = async (c: DashboardContext): Promise<Response> => {
     !isPositiveSafeInteger(installationId) ||
     !Array.isArray(rawBotIds) ||
     rawBotIds.length === 0 ||
+    rawBotIds.length > INSTALL_CHAIN_WIRE_MAX_BOTS ||
     !rawBotIds.every((id): id is string => typeof id === "string" && id.trim() !== "") ||
     new Set(rawBotIds).size !== rawBotIds.length ||
     !Array.isArray(rawRepoIds) ||
