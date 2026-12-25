@@ -27,7 +27,7 @@ import { isFreeTierPlan } from "../dashboard/entitlement";
 import type { D1Like } from "./types";
 
 /** The columns the entitlement decision needs from the active subscription. */
-export type SubscriptionEntitlement = {
+type SubscriptionEntitlement = {
   plan_id: string;
   payment_status: string;
   grace_until: string | null;
@@ -38,7 +38,7 @@ export type SubscriptionEntitlement = {
 };
 
 /** The paid period a reservation pinned; `periodStart` is NULL on the Free tier. */
-export type CreditPeriod = {
+type CreditPeriod = {
   periodStart: string | null;
   subscriptionRef: string | null;
   catalogVersionId: string;
@@ -111,7 +111,7 @@ export function creditEntitlementRefusal(
  * reference, or `BILLING_SQL_NOW`), so one rule serves both the reservation
  * INSERT (its candidate pins) and the settlement fence (the stored hold row).
  */
-export type EntitlementSqlParams = {
+type EntitlementSqlParams = {
   /** The workspace id expression. */
   workspace: string;
   /** The instant expression the row is judged at. */
