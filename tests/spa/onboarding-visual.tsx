@@ -731,7 +731,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       defaultChain: "model-alpha",
     });
   }
-  if (/^\/api\/apps\/[^/]+\/chain$/.test(path) && method === "PATCH") {
+  if (/\/api\/apps\/[^/]+\/chain$/.test(path) && method === "PATCH") {
     const body = (init?.body ? JSON.parse(String(init.body)) : {}) as { botIds?: unknown };
     const botIds = Array.isArray(body.botIds) ? body.botIds.filter((id): id is string => typeof id === "string") : [];
     return json({
