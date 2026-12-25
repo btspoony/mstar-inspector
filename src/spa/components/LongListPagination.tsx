@@ -4,7 +4,7 @@ import { t } from "../../i18n";
 import { readBoot } from "../boot";
 import { ErrorState, errorStateMessage } from "./state/ErrorState";
 
-export type LongListPageInfo =
+type LongListPageInfo =
   | { mode: "load-more"; loaded: number }
   | { mode: "paged"; from: number; to: number; total: number; pageCount: number };
 

@@ -16,7 +16,7 @@ export const REPOSITORY_LIST_CAP = 10;
  * query preserves the full payload list in server order so focus-to-open shows
  * the first {@link REPOSITORY_LIST_CAP} repositories immediately.
  */
-export function filterRepositories(
+function filterRepositories(
   repositories: readonly InstallationRepository[],
   query: string,
 ): InstallationRepository[] {
@@ -131,7 +131,7 @@ function RepositoryLabel({
  * pills directly. The stateful {@link RepositoryCombobox} mounts this inside
  * its floating absolute popover while open.
  */
-export function RepositoryComboboxPanel({
+function RepositoryComboboxPanel({
   locale,
   repositories,
   query,

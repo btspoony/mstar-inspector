@@ -12,7 +12,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
  */
 export type SaveStatus = "idle" | "loading" | "success" | "error";
 
-export const SAVE_SUCCESS_REVERT_MS = 2000;
+const SAVE_SUCCESS_REVERT_MS = 2000;
 
 export function useSaveSignal(): {
   status: SaveStatus;
