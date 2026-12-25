@@ -83,7 +83,7 @@ export type CustomProviderModelsMeta = Record<string, CustomProviderModelMeta>;
  * per-review models.yml — the same shape the source-controlled
  * registry (src/contracts/sandbox-images.ts `SandboxImageHostModel`) carries.
  */
-export type CapabilityHostModel = {
+type CapabilityHostModel = {
   id: string;
   name: string;
   reasoning: boolean;

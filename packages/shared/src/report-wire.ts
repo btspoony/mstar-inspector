@@ -61,7 +61,7 @@ const HEAD_SHA_RE = /^[0-9a-f]{7,64}$/;
 
 const UTF8 = new TextEncoder();
 
-export type ReportGateResult = { ok: true; doc: ReportDoc } | { ok: false; error: string };
+type ReportGateResult = { ok: true; doc: ReportDoc } | { ok: false; error: string };
 
 /**
  * Validate one seat-written report document. Document-level distrust: a
