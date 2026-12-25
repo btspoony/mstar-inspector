@@ -110,6 +110,16 @@ export const enAdmin = {
       freeSharedBotAllowedFailed: "Could not change the Free shared bot switch.",
       freeSharedBotAllowedUnreadable:
         "The stored Free shared bot switch could not be read, so the documented default is in use. Toggling and saving stores a new value, and retrying the read re-checks the row.",
+      llmProxyEnabledTitle: "LLM proxy",
+      llmProxyEnabledDescription:
+        "Whether reviews route model traffic through the platform LLM proxy so provider keys stay out of review containers. A change is stored here and applies without a deploy.",
+      llmProxyEnabledOn: "On — Reviews use the platform LLM proxy",
+      llmProxyEnabledOff: "Off — Reviews use provider keys directly",
+      llmProxyEnabledSave: "Save",
+      llmProxyEnabledSaved: "Saved.",
+      llmProxyEnabledFailed: "Could not change the LLM proxy switch.",
+      llmProxyEnabledUnreadable:
+        "The stored LLM proxy switch could not be read, so the documented default is in use. Toggling and saving stores a new value, and retrying the read re-checks the row.",
       freeSharedBotMinGithubAgeDaysTitle: "Free shared bot GitHub age",
       freeSharedBotMinGithubAgeDaysDescription:
         "How many days a Free workspace owner's GitHub account must have existed before the shared bot is offered. A change is stored here and applies without a deploy.",

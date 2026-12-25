@@ -105,6 +105,16 @@ export const zhCNAdmin: AdminDictionary = {
       freeSharedBotAllowedFailed: "修改 Free 共享 Bot 开关失败。",
       freeSharedBotAllowedUnreadable:
         "无法读取已存储的 Free 共享 Bot 开关，因此正在使用文档默认值。切换并保存可写入新值，重新读取会重新检查该行。",
+      llmProxyEnabledTitle: "LLM 代理",
+      llmProxyEnabledDescription:
+        "评审是否通过平台 LLM 代理转发模型流量，使 Provider 密钥不进入评审容器。修改保存在此处，无需部署即可生效。",
+      llmProxyEnabledOn: "开启 — 评审使用平台 LLM 代理",
+      llmProxyEnabledOff: "关闭 — 评审直接使用 Provider 密钥",
+      llmProxyEnabledSave: "保存",
+      llmProxyEnabledSaved: "已保存。",
+      llmProxyEnabledFailed: "修改 LLM 代理开关失败。",
+      llmProxyEnabledUnreadable:
+        "无法读取已存储的 LLM 代理开关，因此正在使用文档默认值。切换并保存可写入新值，重新读取会重新检查该行。",
       freeSharedBotMinGithubAgeDaysTitle: "Free 共享 Bot 的 GitHub 账号年龄",
       freeSharedBotMinGithubAgeDaysDescription:
         "Free 工作区的所有者 GitHub 账号需存在多少天后才可使用共享 Bot。修改保存在此处，无需部署即可生效。",

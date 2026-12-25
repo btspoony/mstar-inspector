@@ -8,7 +8,10 @@ import { syncSplitPair, createTestD1, mapAppToDefaultWorkspace } from "../store/
 import { APP_CREDENTIAL_RESOLUTION_MIGRATIONS, applyMigrations } from "../helpers/migration-shapes";
 import { inlineWorkflowStarter } from "../helpers/workflow-route";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
-import { createAppConfigStore } from "../../src/dashboard/app-config-store";
+import {
+  createAppConfigStore,
+  isValidCustomProviderBaseUrl,
+} from "../../src/dashboard/app-config-store";
 import { createSecretbox } from "../../src/dashboard/secretbox";
 import { sk, fakePem } from "../helpers/fake-secrets";
 import { OBSERVE_UNAVAILABLE } from "../helpers/consumer-fixtures";
@@ -756,5 +759,24 @@ describe("per-App pause ack-skip (architect lock L4)", () => {
     expect(factoryCreds).toHaveLength(2);
     expect(factoryCreds[1]!.cred).toEqual({ APP_ID: "111222", PRIVATE_KEY: PEM_X });
     expect(appCalls.at(-1)!.instance).toBe(factoryCreds[1]!.instance);
+  });
+});
+
+describe("isValidCustomProviderBaseUrl — upstream SSRF gate", () => {
+  test("rejects loopback, metadata, private and credentialed URLs", () => {
+    for (const url of [
+      "https://127.0.0.1",
+      "https://169.254.169.254",
+      "https://10.0.0.1",
+      "https://user:pass@example.com",
+      "http://api.example.com/v1",
+      "https://localhost/v1",
+    ]) {
+      expect(isValidCustomProviderBaseUrl(url)).toBe(false);
+    }
+  });
+
+  test("accepts a public https URL", () => {
+    expect(isValidCustomProviderBaseUrl("https://api.example.com/v1")).toBe(true);
   });
 });

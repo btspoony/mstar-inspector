@@ -9,6 +9,8 @@ export type Env = {
   DB?: D1Database;
   /** The per-PR review coordinator (issue: multi-push preemption). Absent in fetch-face unit tests. */
   PR_COORDINATOR?: DurableObjectNamespace;
+  /** The review sandbox DO namespace; LlmProxyGateway routes intercepted proxy requests through it. */
+  SANDBOX?: DurableObjectNamespace;
   GITHUB_OAUTH_CLIENT_ID?: string;
   GITHUB_OAUTH_CLIENT_SECRET?: string;
   DASHBOARD_SESSION_SECRET?: string;

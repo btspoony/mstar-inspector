@@ -171,6 +171,7 @@ import {
   runtimeProviderId,
 } from "../contracts/provider-catalog.generated";
 import { MAX_CUSTOM_PROVIDER_MODEL_IDS } from "../contracts/provider-models";
+import { validateUpstreamBaseUrl } from "../../packages/shared/src/upstream-url";
 
 /**
  * The store-enforced `verified_status` vocabulary (migration 0015; no CHECK
@@ -760,12 +761,7 @@ async function providerKeyId(plainKey: string): Promise<string> {
 }
 
 export function isValidCustomProviderBaseUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return u.protocol === "https:" && u.hostname !== "";
-  } catch {
-    return false;
-  }
+  return validateUpstreamBaseUrl(raw).ok;
 }
 
 /**

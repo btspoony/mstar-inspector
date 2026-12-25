@@ -2623,6 +2623,92 @@ export async function setFreeSharedBotAllowed(
   return value;
 }
 
+/** PK of the operator switch that routes review model traffic through the platform LLM proxy. */
+export const LLM_PROXY_ENABLED_KEY = "platform.llm_proxy_enabled";
+/** Absent row: reviews keep using provider keys directly. */
+export const LLM_PROXY_ENABLED_DEFAULT = false;
+
+/** The LLM proxy switch and whether the stored row could be trusted. */
+export type LlmProxyEnabledRead = {
+  value: boolean;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+/** The LLM proxy switch parsed from one settings read. */
+export function parseLlmProxyEnabled(settings: RuntimeSettings | null): LlmProxyEnabledRead {
+  if (settings === null) {
+    return { value: LLM_PROXY_ENABLED_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(LLM_PROXY_ENABLED_KEY)) {
+    return { value: LLM_PROXY_ENABLED_DEFAULT, degraded: false };
+  }
+  const value = settings.get(LLM_PROXY_ENABLED_KEY);
+  if (value === undefined) {
+    return { value: LLM_PROXY_ENABLED_DEFAULT, degraded: true, reason: "malformed" };
+  }
+  if (value === "1") return { value: true, degraded: false };
+  if (value === "0") return { value: false, degraded: false };
+  return { value: LLM_PROXY_ENABLED_DEFAULT, degraded: true, reason: "untrusted" };
+}
+
+/** The LLM proxy switch on its own. */
+export async function getLlmProxyEnabled(db: SettingReadD1): Promise<LlmProxyEnabledRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(LLM_PROXY_ENABLED_KEY)
+      .first<RuntimeSettingRow>();
+    return parseLlmProxyEnabled(singleSetting(LLM_PROXY_ENABLED_KEY, row));
+  } catch {
+    return parseLlmProxyEnabled(null);
+  }
+}
+
+const LLM_PROXY_ENABLED_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.llm_proxy_enabled.set', 'runtime', ?3,
+          json_object('before', json((SELECT CASE value
+                      WHEN '1' THEN 'true'
+                      WHEN '0' THEN 'false'
+                      ELSE NULL END
+                    FROM review_runtime_settings WHERE key = ?5)),
+                      'after', json(?4)),
+          ?6)`;
+
+/**
+ * Set the LLM proxy switch. A non-boolean value refuses the write
+ * (`invalid_value`) with no row and no audit entry; an accepted value is
+ * stored as `"1"` / `"0"` and audited with boolean before/after in ONE batch.
+ */
+export async function setLlmProxyEnabled(
+  db: DashboardD1,
+  value: boolean,
+  actor: string,
+): Promise<boolean> {
+  if (typeof value !== "boolean") {
+    throw new RuntimeConfigError("invalid_value", "llm_proxy_enabled must be a boolean");
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(LLM_PROXY_ENABLED_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        LLM_PROXY_ENABLED_KEY,
+        value ? "true" : "false",
+        LLM_PROXY_ENABLED_KEY,
+        now,
+      ),
+    db
+      .prepare(SYSTEM_UPSERT_SQL)
+      .bind(LLM_PROXY_ENABLED_KEY, value ? "1" : "0", now, actor),
+  ]);
+  return value;
+}
+
 /** PK of the minimum GitHub account age that qualifies a Free workspace. */
 export const FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_KEY =
   "platform.free_shared_bot_min_github_age_days";

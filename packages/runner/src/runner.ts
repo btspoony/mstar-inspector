@@ -122,13 +122,13 @@ import {
   formatFailureAttribution,
   walkSeatGates,
 } from "./seat-failover-probe";
-import { writePerReviewModelsYaml } from "./models-synthesis";
+import { type ModelsProxyMode, writePerReviewModelsYaml } from "./models-synthesis";
 import {
   ReviewNoOutputFailure,
   isReviewBudgetExhaustedSignal,
   RunnerBudgetExhausted,
 } from "../../shared/src/budget-exhausted-wire";
-import { decodeCredentialPayload } from "../../shared/src/credential-payload";
+import { decodeCredentialPayloadWithMode } from "../../shared/src/credential-payload";
 import { APPLIED_MODEL_PATH, type AppliedModelDoc } from "../../shared/src/runtime";
 import { RECHECK_STATUS_PATH, type RecheckInput, type RecheckStatus } from "../../shared/src/recheck-wire";
 import { isReviewCoverage } from "../../shared/src/coverage-wire";
@@ -262,6 +262,7 @@ export type RunnerInputJson = {
   seats?: number;
   prContext?: PrContext;
   tokenUsageNonce?: string;
+  proxyMode?: ModelsProxyMode;
 };
 
 function parseArgs(argv: string[]): {
@@ -491,6 +492,71 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       throw new Error("input JSON field `tokenUsageNonce` must be a non-blank string when present");
     }
     input.tokenUsageNonce = nonce;
+  }
+  if (record.proxyMode !== undefined) {
+    const proxyMode = record.proxyMode;
+    if (proxyMode === null || typeof proxyMode !== "object" || Array.isArray(proxyMode)) {
+      throw new Error("input JSON field `proxyMode` must be an object when present");
+    }
+    const mode = proxyMode as Record<string, unknown>;
+    if (typeof mode.host !== "string" || mode.host.trim() === "") {
+      throw new Error("input JSON field `proxyMode`.host must be a non-empty string when present");
+    }
+    if (mode.builtinProviders === undefined) {
+      input.proxyMode = { host: mode.host };
+    } else {
+      const rawBuiltin = mode.builtinProviders;
+      if (!Array.isArray(rawBuiltin)) {
+        throw new Error(
+          "input JSON field `proxyMode.builtinProviders` must be an array when present",
+        );
+      }
+      const builtinProviders = rawBuiltin.map((entry, index) => {
+        const at = `input JSON field \`proxyMode.builtinProviders\`[${index}]`;
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+          throw new Error(`${at} must be an object`);
+        }
+        const value = entry as Record<string, unknown>;
+        if (typeof value.id !== "string" || value.id === "") {
+          throw new Error(`${at}.id must be a non-empty string`);
+        }
+        if (value.wideScope !== undefined && value.wideScope !== true) {
+          throw new Error(`${at}.wideScope must be true when present`);
+        }
+        if (value.wideScope === true) {
+          if (
+            !Array.isArray(value.modelIds) ||
+            value.modelIds.some((id: unknown) => typeof id !== "string" || id === "")
+          ) {
+            throw new Error(`${at}.modelIds must be an array of non-empty strings`);
+          }
+          return {
+            id: value.id,
+            wideScope: true as const,
+            modelIds: [...(value.modelIds as string[])],
+          };
+        }
+        if (typeof value.api !== "string" || value.api === "") {
+          throw new Error(`${at}.api must be a non-empty string`);
+        }
+        if (!Array.isArray(value.models)) {
+          throw new Error(`${at}.models must be an array`);
+        }
+        const models = value.models.map((model, modelIndex) => {
+          const modelAt = `${at}.models[${modelIndex}]`;
+          if (model === null || typeof model !== "object" || Array.isArray(model)) {
+            throw new Error(`${modelAt} must be an object`);
+          }
+          const m = model as Record<string, unknown>;
+          if (typeof m.id !== "string" || m.id === "" || typeof m.api !== "string" || m.api === "") {
+            throw new Error(`${modelAt}.id/.api must be non-empty strings`);
+          }
+          return { id: m.id, api: m.api };
+        });
+        return { id: value.id, api: value.api, models };
+      });
+      input.proxyMode = { host: mode.host, builtinProviders };
+    }
   }
   if (record.artifact !== undefined) {
     input.artifact = parseArtifactDescriptor(record.artifact);
@@ -783,7 +849,7 @@ export function createInMemoryAuthStorage(): Promise<AuthStorage> {
  * or thrown.
  */
 async function loadCredentialPool(json: RunnerInputJson, payload: string): Promise<AuthStorage> {
-  const pools = decodeCredentialPayload(payload);
+  const { pools, capability } = decodeCredentialPayloadWithMode(payload);
   const loaded: Array<{ providerId: string; keys: string[] }> = [];
   for (const { providerId, poolKey } of poolProviders(json, Object.keys(pools))) {
     const keys = pools[poolKey];
@@ -799,7 +865,11 @@ async function loadCredentialPool(json: RunnerInputJson, payload: string): Promi
         providerId,
         keys.map((key) => ({ type: "api_key" as const, key, source: "login" as const })),
       );
-      logRunnerEvent({ event: "credential_pool", provider: providerId, pool_size: keys.length });
+      if (capability) {
+        logRunnerEvent({ event: "credential_pool", provider: providerId, auth_mode: "capability" });
+      } else {
+        logRunnerEvent({ event: "credential_pool", provider: providerId, pool_size: keys.length });
+      }
     }
   } catch (error) {
     storage.close();
@@ -1159,9 +1229,14 @@ export async function main(
       tokenUsageNonce = json.tokenUsageNonce;
       anchorRecheckDeadline(Date.now(), level, json.outerDeadlineEpochMs);
       const skippedCollisions: string[] = [];
-      const dir = await writePerReviewModelsYaml(json.capabilityHosts, json.customProviders ?? [], (providerId) => {
-        skippedCollisions.push(providerId);
-      });
+      const dir = await writePerReviewModelsYaml(
+        json.capabilityHosts,
+        json.customProviders ?? [],
+        (providerId) => {
+          skippedCollisions.push(providerId);
+        },
+        json.proxyMode,
+      );
       agentDir = dir;
       for (const providerId of skippedCollisions) {
         logRunnerEvent({

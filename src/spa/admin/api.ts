@@ -228,6 +228,11 @@ export type FreeSharedBotAllowedConfig = {
   value: boolean;
   degraded: boolean;
 };
+/** The switch that routes review model traffic through the platform LLM proxy. */
+export type LlmProxyEnabledConfig = {
+  value: boolean;
+  degraded: boolean;
+};
 /** The minimum GitHub account age for the Free shared bot. */
 export type FreeSharedBotMinGithubAgeDaysConfig = {
   value: number;
@@ -331,6 +336,7 @@ export type RuntimeConfig = {
   multiPush: MultiPushConfig | null;
   proAppLimit: ProAppLimitConfig | null;
   freeSharedBotAllowed: FreeSharedBotAllowedConfig | null;
+  llmProxyEnabled: LlmProxyEnabledConfig | null;
   freeSharedBotMinGithubAgeDays: FreeSharedBotMinGithubAgeDaysConfig | null;
   billingPastDueGraceHours: BillingPastDueGraceConfig | null;
   billingLowBalanceWarnPercent: BillingLowBalanceWarnConfig | null;
@@ -403,6 +409,15 @@ function parseFreeSharedBotAllowed(row: Json): FreeSharedBotAllowedConfig | null
   const raw = row.freeSharedBotAllowed;
   if (raw === undefined) return null;
   const group = map(raw, "runtime freeSharedBotAllowed");
+  return {
+    value: bool(group, "value"),
+    degraded: bool(group, "degraded"),
+  };
+}
+function parseLlmProxyEnabled(row: Json): LlmProxyEnabledConfig | null {
+  const raw = row.llmProxyEnabled;
+  if (raw === undefined) return null;
+  const group = map(raw, "runtime llmProxyEnabled");
   return {
     value: bool(group, "value"),
     degraded: bool(group, "degraded"),
@@ -724,6 +739,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     multiPush: parseMultiPush(body),
     proAppLimit: parseProAppLimit(body),
     freeSharedBotAllowed: parseFreeSharedBotAllowed(body),
+    llmProxyEnabled: parseLlmProxyEnabled(body),
     freeSharedBotMinGithubAgeDays: parseFreeSharedBotMinGithubAgeDays(body),
     checkBudgets: parseCheckBudgets(body),
     commentClaim: parseCommentClaim(body),
@@ -927,6 +943,18 @@ export async function setFreeSharedBotAllowed(value: boolean): Promise<boolean> 
   const answer = await write("PATCH", "/runtime", { freeSharedBotAllowed: value });
   if (typeof answer === "object" && answer !== null && "freeSharedBotAllowed" in answer) {
     return typeof answer.freeSharedBotAllowed === "boolean" ? answer.freeSharedBotAllowed : value;
+  }
+  return value;
+}
+/**
+ * Save the LLM proxy switch, answering the value the server stored. A 2xx
+ * whose body is unreadable still landed the write, so the accepted request
+ * value stands in for the missing echo.
+ */
+export async function setLlmProxyEnabled(value: boolean): Promise<boolean> {
+  const answer = await write("PATCH", "/runtime", { llmProxyEnabled: value });
+  if (typeof answer === "object" && answer !== null && "llmProxyEnabled" in answer) {
+    return typeof answer.llmProxyEnabled === "boolean" ? answer.llmProxyEnabled : value;
   }
   return value;
 }

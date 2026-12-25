@@ -1,0 +1,697 @@
+
+import { describe, expect, test } from "bun:test";
+import type { D1Database, DurableObjectStorage } from "@cloudflare/workers-types";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import {
+  createAppConfigStore,
+  type CustomProviderConsumerConfig,
+} from "../../src/dashboard/app-config-store";
+import { LLM_PROXY_ENABLED_KEY } from "../../src/dashboard/runtime-config-store";
+import { LLM_PROXY_HOST } from "../../packages/shared/src/provider-auth";
+import type { LlmProxyDeps } from "../../src/worker/llm-proxy";
+import type { ProvisionOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
+import type { PaidLaunch } from "../../src/pipeline/review-attempt";
+import { decodeCredentialPayloadWithMode } from "../../packages/shared/src/credential-payload";
+import {
+  hashCapabilityToken,
+  type CapabilityRecord,
+} from "../../packages/shared/src/capability-token";
+import { TEST_KEY } from "../helpers/consumer-fixtures";
+import { createMigratedTestD1, syncSplitPair, type TestD1 } from "../store/helpers";
+
+import "../helpers/cloudflare-workers-mock";
+
+// why: the Workers mock must be installed before the pipeline module graph is
+// evaluated; static imports of review-attempt and llm-proxy would be hoisted
+// ahead of it (llm-proxy extends cloudflare:workers' WorkerEntrypoint).
+const {
+  ConfigUnresolvedError,
+  claimReviewAttempt,
+  launchReviewRunner,
+  openGateSecrets,
+  prepareReviewAttempt,
+} = await import("../../src/pipeline/review-attempt");
+const { handleLlmProxyRequest, LLM_PROXY_CALLS_KEY, LLM_PROXY_RECORD_KEY } = await import(
+  "../../src/worker/llm-proxy"
+);
+
+const ATTEMPT = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+const SHA = "b".repeat(40);
+const BUILTIN_FIXTURE_KEY = "sk-fixture-builtin-key-0001";
+const CUSTOM_FIXTURE_KEY = "sk-fixture-custom-key-0002";
+
+const PAYLOAD = {
+  installation_id: 123,
+  owner: "acme",
+  repo: "widgets",
+  pr_number: 42,
+  head_sha: SHA,
+  botRef: { appId: "app-fixture", botId: "app-fixture" },
+} as unknown as ReviewJobPayload;
+
+const GRANT = {
+  token: "ghs_sandbox_read",
+  permissions: { contents: "read", metadata: "read", pull_requests: "read" },
+  repositorySelection: "selected",
+  repositoryNames: ["widgets"],
+};
+
+const CUSTOM_PROVIDER: CustomProviderConsumerConfig = {
+  provider_id: "my-provider",
+  base_url: "https://api.example.com/v1",
+  api: "openai-completions",
+  model_ids: ["my-model-1"],
+  api_keys: [CUSTOM_FIXTURE_KEY],
+};
+
+type WarnEntry = { fields: Record<string, unknown>; message: string | undefined };
+
+type BuiltinProxyProviderJson =
+  | { id: string; api: string; models: Array<{ id: string; api: string }> }
+  | { id: string; wideScope: true; modelIds: string[] };
+
+type ProxyModeJson = { host: string; builtinProviders?: BuiltinProxyProviderJson[] };
+
+function explicitModels(
+  provider: BuiltinProxyProviderJson | undefined,
+): Array<{ id: string; api: string }> | undefined {
+  return provider !== undefined && "models" in provider ? provider.models : undefined;
+}
+
+function log(warns: WarnEntry[] = []) {
+  return {
+    info: () => {},
+    warn: (fields: Record<string, unknown>, message?: string) => {
+      warns.push({ fields, message });
+    },
+  };
+}
+
+function progress() {
+  return {
+    failureStage: "pipeline" as const,
+    secretValues: [] as string[],
+    runnerStartedAt: undefined,
+    runnerReturned: false,
+  };
+}
+
+function enableLlmProxy(db: TestD1): void {
+  db.raw
+    .prepare(
+      "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '1', ?, 'fixture')",
+    )
+    .run(LLM_PROXY_ENABLED_KEY, new Date().toISOString());
+}
+
+type CapturedPaidOpts = {
+  cwd?: string;
+  env?: Record<string, string>;
+  stdin?: string;
+  deadlineEpochMs?: number;
+};
+
+type CapturedProvisionOpts = { deadlineEpochMs: number; llmProxy?: { host: string } };
+
+type SandboxState = {
+  provisionOpts?: CapturedProvisionOpts;
+  writtenInput?: string;
+  paidOpts?: CapturedPaidOpts;
+  armed: CapabilityRecord[];
+};
+
+type LaunchSandbox = { events: string[]; state: SandboxState };
+
+function sandboxDouble(options: { arm?: boolean } = {}) {
+  const events: string[] = [];
+  const state: SandboxState = { armed: [] };
+  const sandbox = {
+    events,
+    state,
+    async provision(_marker: string, opts: CapturedProvisionOpts): Promise<ProvisionOutcome> {
+      events.push("provision");
+      state.provisionOpts = opts;
+      return { kind: "provisioned" };
+    },
+    async runCommand(command: string) {
+      events.push(`run:${command.includes("rev-parse") ? "rev-parse" : "other"}`);
+      return command.includes("rev-parse")
+        ? { stdout: `${SHA}\n`, stderr: "", exitCode: 0 }
+        : { stdout: "", stderr: "", exitCode: 0 };
+    },
+    async runMarked() {
+      return { kind: "ran" as const, stdout: "", stderr: "", exitCode: 0 };
+    },
+    async writeFile(_marker: string, _path: string, content: Uint8Array) {
+      events.push("write");
+      state.writtenInput = new TextDecoder().decode(content);
+      return { kind: "written" as const };
+    },
+    async runDetached(_marker: string, _command: string, opts: CapturedPaidOpts) {
+      events.push("exec");
+      state.paidOpts = opts;
+      return { kind: "started" as const, pid: 1234 };
+    },
+    async takeRun() {
+      return { kind: "absent" as const };
+    },
+    async destroyMarked() {
+      return "unknown" as const;
+    },
+    async destroy() {},
+    ...(options.arm === false
+      ? {}
+      : {
+          async armLlmProxy(record: CapabilityRecord) {
+            events.push("arm");
+            state.armed.push(record);
+          },
+        }),
+  };
+  return sandbox;
+}
+
+function prepareInput(db: TestD1, sandbox: LaunchSandbox) {
+  return {
+    payload: PAYLOAD,
+    deps: {
+      env: { SANDBOX: {}, DB: db },
+      getSandbox: async () => sandbox as unknown as ReviewSandbox,
+    },
+    commenter: { getInstallationToken: async () => GRANT as never },
+    attemptId: ATTEMPT,
+    identity: null,
+    sandbox: sandbox as unknown as ReviewSandbox,
+    onSandbox: () => {},
+    progress: progress(),
+    runnerCutoffMs: Date.now() + 120_000,
+  };
+}
+
+type LaunchOverrides = {
+  fields?: Record<string, unknown>;
+  botId?: string;
+  customProviders?: CustomProviderConsumerConfig[];
+  appCfg?: { keys: Record<string, string[]>; modelChain: string | null };
+  log?: { info: () => void; warn: (fields: Record<string, unknown>, message?: string) => void };
+};
+
+function launchInput(sandbox: LaunchSandbox, db: TestD1, overrides: LaunchOverrides = {}) {
+  const { log: overrideLog, ...inputOverrides } = overrides;
+  return {
+    deps: { log: overrideLog ?? log(), env: { DB: db, DASHBOARD_ENCRYPTION_KEY: TEST_KEY } },
+    deadlineMs: Date.now() + 600_000,
+    sandbox: sandbox as unknown as ReviewSandbox,
+    headSha: SHA,
+    token: "ghs_sandbox_read",
+    level: "default" as const,
+    appCfg: overrides.appCfg ?? {
+      keys: { opencode: [BUILTIN_FIXTURE_KEY] },
+      modelChain: "opencode/deepseek-v4.1-flash",
+    },
+    fields: { app_id: "app-fixture" },
+    botId: "app-fixture",
+    reconFacts: [],
+    modelOverrides: undefined,
+    customProviders: [CUSTOM_PROVIDER],
+    recheckInput: undefined,
+    recheckAssignmentMaxBytes: undefined,
+    prContext: undefined,
+    runnerAnchor: {
+      kind: "allocated" as const,
+      requestedBudgetMs: 600_000,
+      effectiveBudgetMs: 600_000,
+      execDeadlineMs: Date.now() + 600_000,
+      limitedBy: "tier-ceiling" as const,
+    },
+    observedChangedLines: null,
+    progress: progress(),
+    attemptId: ATTEMPT,
+    identity: null,
+    ...inputOverrides,
+  };
+}
+
+async function claimedDb(withProxy: boolean): Promise<TestD1> {
+  const db = createMigratedTestD1();
+  if (withProxy) enableLlmProxy(db);
+  expect(await claimReviewAttempt(db, ATTEMPT, Date.now(), null)).toBe("claimed");
+  return db;
+}
+
+describe("prepareReviewAttempt — LLM proxy flag gates provisioning", () => {
+  test("flag off: provision opts carry no llmProxy key", async () => {
+    const db = createMigratedTestD1();
+    const sandbox = sandboxDouble();
+    await prepareReviewAttempt(prepareInput(db, sandbox));
+
+    expect(sandbox.state.provisionOpts).toBeDefined();
+    expect(sandbox.state.provisionOpts).not.toHaveProperty("llmProxy");
+  });
+
+  test("flag on: provision opts carry llmProxy { host: llm-proxy.internal }", async () => {
+    const db = createMigratedTestD1();
+    enableLlmProxy(db);
+    const sandbox = sandboxDouble();
+    await prepareReviewAttempt(prepareInput(db, sandbox));
+
+    expect(sandbox.state.provisionOpts?.llmProxy).toEqual({ host: "llm-proxy.internal" });
+  });
+});
+
+describe("launchReviewRunner — LLM proxy flag off", () => {
+  test("direct-key pools, no proxy env, no arm, real custom baseUrl, sealed fixture keys", async () => {
+    const db = await claimedDb(false);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(launchInput(sandbox, db))) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(sandbox.events).not.toContain("arm");
+    expect(sandbox.state.armed).toEqual([]);
+    const paidOpts = sandbox.state.paidOpts;
+    expect(paidOpts).toBeDefined();
+    expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBeUndefined();
+    expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe("opencode-zen/deepseek-v4.1-flash");
+
+    const decoded = decodeCredentialPayloadWithMode(paidOpts?.stdin ?? "");
+    expect(decoded.capability).toBe(false);
+    expect(decoded.pools).toEqual({
+      "opencode-zen": [BUILTIN_FIXTURE_KEY],
+      "my-provider": [CUSTOM_FIXTURE_KEY],
+    });
+
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: unknown;
+      customProviders?: Array<{ base_url: string }>;
+    };
+    expect(runtimeInput.proxyMode).toBeUndefined();
+    expect(runtimeInput.customProviders?.[0]?.base_url).toBe("https://api.example.com/v1");
+
+    const secrets = await openGateSecrets(TEST_KEY, ATTEMPT, launched.gateSecretsEnc);
+    expect(secrets).toContain(BUILTIN_FIXTURE_KEY);
+    expect(secrets).toContain(CUSTOM_FIXTURE_KEY);
+  });
+});
+
+describe("launchReviewRunner — LLM proxy flag on", () => {
+  test("arms the proxy before exec with a capability record matching the token digest", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(launchInput(sandbox, db))) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const armIndex = sandbox.events.indexOf("arm");
+    const execIndex = sandbox.events.indexOf("exec");
+    expect(armIndex).toBeGreaterThanOrEqual(0);
+    expect(armIndex).toBeLessThan(execIndex);
+    expect(sandbox.state.armed).toHaveLength(1);
+
+    const paidOpts = sandbox.state.paidOpts;
+    expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBe(
+      "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
+    );
+    expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe("opencode-zen/deepseek-v4.1-flash");
+    expect(paidOpts?.env?.OPENCODE_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.OPENAI_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.GOOGLE_API_KEY).toBeUndefined();
+    expect(paidOpts?.env?.GEMINI_API_KEY).toBeUndefined();
+    const paidEnvJson = JSON.stringify(paidOpts?.env ?? {});
+    expect(paidEnvJson).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(paidEnvJson).not.toContain(CUSTOM_FIXTURE_KEY);
+
+    const stdin = paidOpts?.stdin ?? "";
+    expect(stdin).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(stdin).not.toContain(CUSTOM_FIXTURE_KEY);
+    const decoded = decodeCredentialPayloadWithMode(stdin);
+    expect(decoded.capability).toBe(true);
+    expect(Object.keys(decoded.pools).sort()).toEqual(["my-provider", "opencode-zen"]);
+    const capabilityToken = decoded.pools["opencode-zen"]?.[0] ?? "";
+    expect(capabilityToken).toMatch(/^mstcap_/);
+    expect(decoded.pools["my-provider"]).toEqual([capabilityToken]);
+
+    const record = sandbox.state.armed[0]!;
+    expect(record.attemptId).toBe(ATTEMPT);
+    expect(record.botId).toBe("app-fixture");
+    expect(record.tokenDigest).toBe(await hashCapabilityToken(capabilityToken));
+    expect(record.expiresAt).toBeGreaterThan(Date.now());
+    expect(record.maxCalls).toBeGreaterThan(0);
+
+    const builtinRecords = record.providers.filter((provider) => provider.runtimeId === "opencode-zen");
+    expect(builtinRecords.map((provider) => provider.api).sort()).toEqual([
+      "anthropic-messages",
+      "openai-completions",
+      "openai-responses",
+      "typesafe",
+    ]);
+    for (const provider of builtinRecords) {
+      expect(provider.id).toBe("opencode-zen");
+      expect(provider.custom).toBe(false);
+      expect(provider.baseUrl).toMatch(/^https:\/\/opencode\.ai\//);
+      expect(provider.models.length).toBeGreaterThan(0);
+    }
+    expect(record.providers.find((provider) => provider.custom)).toEqual({
+      id: "my-provider",
+      runtimeId: "my-provider",
+      api: "openai-completions",
+      baseUrl: "https://api.example.com/v1",
+      models: ["my-model-1"],
+      custom: true,
+    });
+    expect(record.models).toContain("my-model-1");
+    expect(new Set(record.models).size).toBe(record.models.length);
+
+    const runtimeInputText = sandbox.state.writtenInput ?? "";
+    expect(runtimeInputText).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(runtimeInputText).not.toContain(CUSTOM_FIXTURE_KEY);
+    expect(runtimeInputText).not.toContain("https://api.example.com/v1");
+    const runtimeInput = JSON.parse(runtimeInputText) as {
+      capabilityHosts: unknown[];
+      proxyMode?: ProxyModeJson;
+      customProviders?: Array<{ provider_id: string; base_url: string }>;
+    };
+    expect(runtimeInput.capabilityHosts).toEqual([]);
+    expect(runtimeInput.proxyMode?.host).toBe("llm-proxy.internal");
+    const builtinProviders = runtimeInput.proxyMode?.builtinProviders ?? [];
+    expect(builtinProviders).toHaveLength(1);
+    const opencodeProvider = builtinProviders[0];
+    expect(opencodeProvider?.id).toBe("opencode-zen");
+    expect(opencodeProvider).not.toHaveProperty("wideScope");
+    expect(opencodeProvider).toHaveProperty("api", "openai-completions");
+    const opencodeModels = explicitModels(opencodeProvider) ?? [];
+    expect([...new Set(opencodeModels.map((model) => model.api))].sort()).toEqual([
+      "anthropic-messages",
+      "openai-completions",
+      "openai-responses",
+      "typesafe",
+    ]);
+    expect(new Set(opencodeModels.map((model) => model.id)).size).toBe(opencodeModels.length);
+    expect(runtimeInput.customProviders?.[0]?.base_url).toBe(
+      "https://llm-proxy.internal/my-provider",
+    );
+
+    const secrets = await openGateSecrets(TEST_KEY, ATTEMPT, launched.gateSecretsEnc);
+    expect(secrets).toContain(capabilityToken);
+    expect(secrets).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(secrets).not.toContain(CUSTOM_FIXTURE_KEY);
+    expect(secrets.join("\n")).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(secrets.join("\n")).not.toContain(CUSTOM_FIXTURE_KEY);
+  });
+
+  test("an App with only an azure key skips the lane with a named warning and no proxy record", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { "azure-openai": ["sk-fixture-azure-key-0003"] },
+          modelChain: "opencode/deepseek-v4.1-flash",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.providers).toEqual([]);
+    expect(record.models).toEqual([]);
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: ProxyModeJson;
+    };
+    expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
+    expect(sandbox.state.paidOpts?.stdin).toBeUndefined();
+    expect(
+      warns.some(
+        (entry) =>
+          entry.message === "llm proxy: legacy provider lane unsupported — skipped" &&
+          entry.fields.provider === "azure-openai" &&
+          entry.fields.reason === "invalid_base_url",
+      ),
+    ).toBe(true);
+  });
+
+  test("an App whose chain references azure/<model> fails closed before writing, arming, or executing", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const error = await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { "azure-openai": ["sk-fixture-azure-key-0003"] },
+          modelChain: "azure/gpt-4.1",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ConfigUnresolvedError);
+    expect((error as Error).message).toBe(
+      `attempt ${ATTEMPT}: provider azure is not supported by the LLM proxy (invalid_base_url)`,
+    );
+    expect(sandbox.events).not.toContain("write");
+    expect(sandbox.events).not.toContain("arm");
+    expect(sandbox.events).not.toContain("exec");
+  });
+
+  test("an App with a google key and google/<model> chain keeps the google lane, builtinProviders, and capability token", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { gemini: ["sk-fixture-gemini-key-0004"] },
+          modelChain: "google/gemini-2.5-flash",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(warns).toEqual([]);
+    const record = sandbox.state.armed[0]!;
+    expect(record.providers).toHaveLength(1);
+    expect(record.providers[0]).toMatchObject({
+      id: "google",
+      runtimeId: "google",
+      api: "google-generative-ai",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      custom: false,
+    });
+    expect(record.providers[0]!.models).toContain("gemini-2.5-flash");
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: ProxyModeJson;
+    };
+    expect(runtimeInput.proxyMode?.host).toBe("llm-proxy.internal");
+    const builtinProviders = runtimeInput.proxyMode?.builtinProviders ?? [];
+    expect(builtinProviders).toHaveLength(1);
+    expect(builtinProviders[0]).toMatchObject({ id: "google", api: "google-generative-ai" });
+    const googleModels = explicitModels(builtinProviders[0]) ?? [];
+    expect(googleModels.length).toBeGreaterThan(0);
+    const decoded = decodeCredentialPayloadWithMode(sandbox.state.paidOpts?.stdin ?? "");
+    expect(decoded.capability).toBe(true);
+    expect(decoded.pools["google"]).toEqual([expect.stringMatching(/^mstcap_/)]);
+  });
+
+  test("an App with a github-copilot key skips the lane with credential_envelope_auth", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const warns: WarnEntry[] = [];
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        appCfg: {
+          keys: { copilot: ["sk-fixture-copilot-key-0005"] },
+          modelChain: "opencode/deepseek-v4.1-flash",
+        },
+        customProviders: [],
+        log: log(warns),
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.providers).toEqual([]);
+    expect(
+      warns.some(
+        (entry) =>
+          entry.message === "llm proxy: legacy provider lane unsupported — skipped" &&
+          entry.fields.provider === "copilot" &&
+          entry.fields.reason === "credential_envelope_auth",
+      ),
+    ).toBe(true);
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: ProxyModeJson;
+    };
+    expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
+  });
+
+  test("a sandbox without armLlmProxy fails closed and starts no exec", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble({ arm: false });
+
+    await expect(launchReviewRunner(launchInput(sandbox, db))).rejects.toBeInstanceOf(
+      ConfigUnresolvedError,
+    );
+    expect(sandbox.events).not.toContain("exec");
+    expect(sandbox.state.paidOpts).toBeUndefined();
+  });
+
+  test("a private custom provider base_url fails closed before writing or executing", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+
+    await expect(
+      launchReviewRunner(
+        launchInput(sandbox, db, {
+          customProviders: [{ ...CUSTOM_PROVIDER, base_url: "https://127.0.0.1/v1" }],
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ConfigUnresolvedError);
+    expect(sandbox.events).not.toContain("write");
+    expect(sandbox.events).not.toContain("arm");
+    expect(sandbox.events).not.toContain("exec");
+  });
+
+  test("a missing or empty botId fails closed before writing or executing", async () => {
+    for (const botId of [undefined, ""]) {
+      const db = await claimedDb(true);
+      const sandbox = sandboxDouble();
+
+      await expect(
+        launchReviewRunner(launchInput(sandbox, db, { botId })),
+      ).rejects.toBeInstanceOf(ConfigUnresolvedError);
+      expect(sandbox.events).not.toContain("write");
+      expect(sandbox.events).not.toContain("arm");
+      expect(sandbox.events).not.toContain("exec");
+    }
+  });
+
+  test("relay bot: capability record and proxy key lookup bind to the selected botId, not fields.app_id", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const relayAppId = "app-relay";
+    const selectedBotId = "bot-selected";
+    const decoyKey = "sk-fixture-relay-decoy-key-0006";
+    for (const [id, githubAppId] of [
+      [relayAppId, 5150],
+      [selectedBotId, 5151],
+    ] as const) {
+      db.raw
+        .prepare(
+          `INSERT INTO github_apps
+             (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by,
+              status, deleted_at, created_at, updated_at)
+           VALUES (?, ?, ?, 'enc', 'enc', 'tester', 'active', NULL, datetime('now'), datetime('now'))`,
+        )
+        .run(id, githubAppId, id);
+    }
+    syncSplitPair(db);
+    const store = createAppConfigStore(db, TEST_KEY);
+    const authorityFor = (botId: string) => ({
+      botId,
+      workspaceId: "default",
+      role: "owner" as const,
+    });
+    const declaration = {
+      provider_id: "my-provider",
+      base_url: "https://api.example.com/v1",
+      api: "openai-completions" as const,
+      model_ids: ["my-model-1"],
+    };
+    await store.addProviderKey(authorityFor(relayAppId), relayAppId, "opencode", decoyKey);
+    await store.upsertCustomProvider(authorityFor(relayAppId), relayAppId, declaration, decoyKey);
+    await store.addProviderKey(
+      authorityFor(selectedBotId),
+      selectedBotId,
+      "opencode",
+      BUILTIN_FIXTURE_KEY,
+    );
+    await store.upsertCustomProvider(
+      authorityFor(selectedBotId),
+      selectedBotId,
+      declaration,
+      CUSTOM_FIXTURE_KEY,
+    );
+
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        fields: { app_id: relayAppId },
+        botId: selectedBotId,
+      }),
+    )) as PaidLaunch;
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.botId).toBe(selectedBotId);
+
+    const capabilityToken =
+      decodeCredentialPayloadWithMode(sandbox.state.paidOpts?.stdin ?? "").pools[
+        "opencode-zen"
+      ]?.[0] ?? "";
+    expect(capabilityToken).toMatch(/^mstcap_/);
+
+    const stored = new Map<string, unknown>([
+      [LLM_PROXY_RECORD_KEY, record],
+      [LLM_PROXY_CALLS_KEY, 0],
+    ]);
+    const storage = {
+      get: async <T>(key: string) => stored.get(key) as T | undefined,
+      put: async (key: string, value: unknown) => {
+        stored.set(key, value);
+      },
+    } as unknown as DurableObjectStorage;
+    const upstream: Array<{ url: string; headers: Headers }> = [];
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      upstream.push({ url: String(url), headers: new Headers(init?.headers) });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const deps: LlmProxyDeps = {
+      storage,
+      revoked: false,
+      db: db as unknown as D1Database,
+      encryptionKey: TEST_KEY,
+      fetchImpl,
+    };
+
+    const builtinLane = record.providers.find(
+      (provider) => provider.runtimeId === "opencode-zen" && provider.api === "anthropic-messages",
+    );
+    expect(builtinLane).toBeDefined();
+    const builtinResponse = await handleLlmProxyRequest(
+      new Request(`https://${LLM_PROXY_HOST}/opencode-zen/v1/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${capabilityToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: builtinLane!.models[0],
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+      deps,
+    );
+    expect(builtinResponse.status).toBe(200);
+    expect(upstream[0]?.headers.get("x-api-key")).toBe(BUILTIN_FIXTURE_KEY);
+
+    const customResponse = await handleLlmProxyRequest(
+      new Request(`https://${LLM_PROXY_HOST}/my-provider/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${capabilityToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "my-model-1",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+      deps,
+    );
+    expect(customResponse.status).toBe(200);
+    expect(upstream[1]?.headers.get("authorization")).toBe(`Bearer ${CUSTOM_FIXTURE_KEY}`);
+  });
+});

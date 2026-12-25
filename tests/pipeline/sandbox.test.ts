@@ -22,6 +22,7 @@ type FakeContainer = {
   images: Record<string, string>;
   start: Mock<(opts: Record<string, unknown>) => void>;
   setInactivityTimeout: Mock<(ms: number) => Promise<void>>;
+  interceptOutboundHttps: Mock<(addr: string, binding: unknown) => Promise<void>>;
   exec: Mock<
     (
       cmd: string[],
@@ -42,6 +43,8 @@ function bytes(text: string): ArrayBuffer {
 
 const startCalls: Array<Record<string, unknown>> = [];
 const inactivityCalls: number[] = [];
+const interceptCalls: Array<{ addr: string; binding: unknown }> = [];
+const containerEvents: string[] = [];
 const execCalls: Array<{ cmd: string[]; opts?: unknown }> = [];
 const destroyCalls: string[] = [];
 let execResult: { stdout: ArrayBuffer; stderr: ArrayBuffer; exitCode: number } = {
@@ -89,10 +92,15 @@ function makeContainer(): FakeContainer {
     images: { sandbox: "registry.example/review-sandbox@sha256:abc" },
     start: mock((opts: Record<string, unknown>) => {
       startCalls.push(opts);
+      containerEvents.push("start");
       containerRunning = true;
     }),
     setInactivityTimeout: mock(async (ms: number) => {
       inactivityCalls.push(ms);
+    }),
+    interceptOutboundHttps: mock(async (addr: string, binding: unknown) => {
+      interceptCalls.push({ addr, binding });
+      containerEvents.push("intercept");
     }),
     exec: mock(async (cmd: string[], opts?: unknown) => {
       execCalls.push({ cmd, opts });
@@ -211,6 +219,10 @@ const {
   boundResultSummary,
 } = await import("../../src/pipeline/sandbox");
 const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipeline/sandbox-observer");
+// Dynamic import: the cloudflare:workers mock above must register first.
+const { LLM_PROXY_CALLS_KEY, LLM_PROXY_RECORD_KEY } = await import("../../src/worker/llm-proxy");
+const { LLM_PROXY_HOST } = await import("../../packages/shared/src/provider-auth");
+const { mintCapabilityToken } = await import("../../packages/shared/src/capability-token");
 const { fakeShimWriteProcess, isShimWrite, shimWritePath } = await import("../helpers/sandbox-shim");
 // The launcher's result cap is shared with the recovery read, so it lives beside
 // the audited in-image reads (./gitops) rather than in the container module.
@@ -222,6 +234,7 @@ const {
   processResultReadCommand,
 } = await import("../../src/pipeline/gitops");
 import type { ResultSummary, ReviewSandbox } from "../../src/pipeline/sandbox";
+import type { CapabilityRecord } from "../../packages/shared/src/capability-token";
 import { parseReviewOutput } from "../../src/review/schema";
 import type { ReviewOutput } from "../../src/review/schema";
 
@@ -261,6 +274,8 @@ function makeDo(running = true): { sandbox: ReviewSandbox; container: FakeContai
 function reset() {
   startCalls.length = 0;
   inactivityCalls.length = 0;
+  interceptCalls.length = 0;
+  containerEvents.length = 0;
   execCalls.length = 0;
   destroyCalls.length = 0;
   execResult = { stdout: new ArrayBuffer(0), stderr: new ArrayBuffer(0), exitCode: 0 };
@@ -4611,8 +4626,8 @@ describe("SandboxV1 process evidence launch", () => {
       // Byte-for-byte: the caller's stream and the persisted document agree.
       expect(document).toBe(result.stdout.toString());
       expect(document).toBe(serialized);
-      // The persisted artefact is itself a valid envelope — Task 2 parses this
-      // document and applies capFindings / clampFindingSizes before the result
+      // The persisted artefact is itself a valid envelope — the runner parses
+      // this document and applies capFindings / clampFindingSizes before the result
       // crosses the step boundary, exactly like the normal collect path.
       const recovered = parseReviewOutput(document);
       expect(recovered.ok).toBe(true);
@@ -4813,5 +4828,254 @@ describe("SandboxV1 process evidence launch", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("SandboxV1 LLM proxy wiring", () => {
+  type ProxyDoOptions = {
+    storage?: Map<string, unknown>;
+    sandboxId?: string;
+    exports?: unknown;
+    env?: Record<string, unknown>;
+    interceptError?: Error;
+  };
+
+  function makeProxyDo(opts: ProxyDoOptions = {}): {
+    sandbox: ReviewSandbox;
+    container: FakeContainer;
+    map: Map<string, unknown>;
+  } {
+    containerRunning = false;
+    const container = makeContainer();
+    if (opts.interceptError !== undefined) {
+      const error = opts.interceptError;
+      container.interceptOutboundHttps = mock(async () => {
+        throw error;
+      });
+    }
+    const map = opts.storage ?? new Map<string, unknown>();
+    const ctx = {
+      container,
+      storage: {
+        get: async (key: string) => map.get(key),
+        put: async (key: string, value: unknown) => {
+          map.set(key, value);
+        },
+      },
+      blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn(),
+      ...(opts.sandboxId === undefined ? {} : { id: { name: opts.sandboxId } }),
+      ...(opts.exports === undefined ? {} : { exports: opts.exports }),
+    };
+    const sandbox = new SandboxV1(ctx as never, opts.env ?? {}) as unknown as ReviewSandbox;
+    return { sandbox, container, map };
+  }
+
+  test("provision without llmProxy registers no outbound intercept and keeps start args", async () => {
+    reset();
+    const { sandbox, container } = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+    });
+
+    expect(await sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 120_000 })).toEqual({
+      kind: "provisioned",
+    });
+    expect(interceptCalls).toEqual([]);
+    expect(container.interceptOutboundHttps).toHaveBeenCalledTimes(0);
+    expect(startCalls).toEqual([
+      {
+        image: "registry.example/review-sandbox@sha256:abc",
+        instance: "basic",
+        enableInternet: true,
+      },
+    ]);
+  });
+
+  test("provision with llmProxy registers the proxy host intercept before start", async () => {
+    reset();
+    const gatewayFetcher = { fetch: async () => new Response("ok") };
+    const gatewayFactoryCalls: Array<{ props: { sandboxId: string } }> = [];
+    const gateway = (o: { props: { sandboxId: string } }) => {
+      gatewayFactoryCalls.push(o);
+      return gatewayFetcher;
+    };
+    const { sandbox } = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      exports: { LlmProxyGateway: gateway },
+    });
+
+    expect(
+      await sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "provisioned" });
+    expect(gatewayFactoryCalls).toEqual([{ props: { sandboxId: "review-attempt-abc" } }]);
+    expect(interceptCalls).toEqual([{ addr: LLM_PROXY_HOST, binding: gatewayFetcher }]);
+    expect(containerEvents).toEqual(["intercept", "start"]);
+    expect(startCalls).toHaveLength(1);
+  });
+
+  test("provision with llmProxy fails closed as misconfigured when the gateway or sandbox id is missing", async () => {
+    reset();
+    const noGateway = makeProxyDo({ sandboxId: "review-attempt-abc", exports: {} });
+    expect(
+      await noGateway.sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured" });
+    expect(interceptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
+
+    reset();
+    const noId = makeProxyDo({
+      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+    });
+    expect(
+      await noId.sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured" });
+    expect(interceptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
+
+    reset();
+    const noExports = makeProxyDo({ sandboxId: "review-attempt-abc" });
+    expect(
+      await noExports.sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured" });
+    expect(startCalls).toEqual([]);
+  });
+
+  test("provision with llmProxy fails closed as misconfigured when intercept registration throws", async () => {
+    reset();
+    const { sandbox } = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+      interceptError: new Error("intercept rejected"),
+    });
+
+    expect(
+      await sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured" });
+    expect(containerEvents).toEqual([]);
+    expect(startCalls).toEqual([]);
+  });
+
+  test("armLlmProxy stores the capability record and resets the call counter", async () => {
+    reset();
+    const { digest } = await mintCapabilityToken();
+    const record: CapabilityRecord = {
+      attemptId: "attempt-proxy",
+      botId: "bot-proxy",
+      tokenDigest: digest,
+      providers: [],
+      models: [],
+      maxCalls: 3,
+      expiresAt: Date.now() + 60_000,
+    };
+    const { sandbox, map } = makeProxyDo();
+
+    await sandbox.armLlmProxy!(record);
+    expect(map.get(LLM_PROXY_RECORD_KEY)).toEqual(record);
+    expect(map.get(LLM_PROXY_CALLS_KEY)).toBe(0);
+  });
+
+  test("armLlmProxy rejects malformed records before writing storage", async () => {
+    reset();
+    const { digest } = await mintCapabilityToken();
+    const valid: CapabilityRecord = {
+      attemptId: "attempt-proxy",
+      botId: "bot-proxy",
+      tokenDigest: digest,
+      providers: [],
+      models: [],
+      maxCalls: 3,
+      expiresAt: Date.now() + 60_000,
+    };
+    const malformed: CapabilityRecord[] = [
+      { ...valid, maxCalls: 0 },
+      { ...valid, maxCalls: -1 },
+      { ...valid, maxCalls: Number.NaN },
+      { ...valid, maxCalls: Number.POSITIVE_INFINITY },
+      { ...valid, expiresAt: 0 },
+      { ...valid, expiresAt: -1 },
+      { ...valid, expiresAt: Number.NaN },
+      { ...valid, expiresAt: Number.POSITIVE_INFINITY },
+      { ...valid, attemptId: "" },
+      { ...valid, tokenDigest: "" },
+    ];
+    for (const record of malformed) {
+      const { sandbox, map } = makeProxyDo();
+      await expect(sandbox.armLlmProxy!(record)).rejects.toThrow();
+      expect(map.has(LLM_PROXY_RECORD_KEY)).toBe(false);
+      expect(map.has(LLM_PROXY_CALLS_KEY)).toBe(false);
+    }
+  });
+
+  test("fetch delegates to handleLlmProxyRequest with DO storage, revoked flag, and D1/encryption env", async () => {
+    reset();
+    const { token, digest } = await mintCapabilityToken();
+    const record: CapabilityRecord = {
+      attemptId: "attempt-proxy",
+      botId: "bot-proxy",
+      tokenDigest: digest,
+      providers: [
+        {
+          id: "opencode-zen",
+          runtimeId: "opencode-zen",
+          api: "anthropic-messages",
+          baseUrl: "https://opencode.example/v1",
+          models: ["model-a"],
+          custom: false,
+        },
+      ],
+      models: ["model-a"],
+      maxCalls: 1,
+      expiresAt: 1,
+    };
+    const storage = new Map<string, unknown>([
+      [LLM_PROXY_RECORD_KEY, record],
+      [LLM_PROXY_CALLS_KEY, 0],
+    ]);
+    const launchQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const fakeDb = {
+      prepare(sql: string) {
+        return {
+          bind(...params: unknown[]) {
+            launchQueries.push({ sql, params });
+            return { first: async () => ({ state: "launched", revoked_ms: null }) };
+          },
+        };
+      },
+    };
+    const { sandbox } = makeProxyDo({
+      storage,
+      env: { DB: fakeDb, DASHBOARD_ENCRYPTION_KEY: "fixture-encryption-key" },
+    });
+    const request = new Request(`https://${LLM_PROXY_HOST}/opencode-zen/v1/messages`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ model: "model-a" }),
+    });
+
+    const response = await sandbox.fetch!(request);
+    expect(response.status).toBe(403);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(await response.text())).toEqual({ error: "expired" });
+    expect(launchQueries).toHaveLength(1);
+    expect(launchQueries[0]!.sql).toContain("review_launches");
+    expect(launchQueries[0]!.params).toEqual(["attempt-proxy"]);
   });
 });

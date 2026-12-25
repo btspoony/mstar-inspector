@@ -3,6 +3,8 @@ import { describe, expect, test } from "bun:test";
 import {
   CREDENTIAL_PAYLOAD_VERSION,
   decodeCredentialPayload,
+  decodeCredentialPayloadWithMode,
+  encodeCapabilityPayload,
   encodeCredentialPayload,
 } from "../../packages/shared/src/credential-payload";
 import { sk } from "../helpers/fake-secrets";
@@ -114,5 +116,71 @@ describe("credential payload — decode", () => {
     expect(Object.keys(pools).sort()).toEqual(["__proto__", "ark"]);
     expect(pools.ark).toEqual(["k2"]);
     expect(Object.values(pools)).toHaveLength(2);
+  });
+});
+
+describe("credential payload — capability mode", () => {
+  const TOKEN = "mstcap_fixture_token_value_000000000000000000000";
+
+  test("encodeCapabilityPayload emits version 1, one-token pools and capability: true", () => {
+    const raw = encodeCapabilityPayload({ "opencode-zen": TOKEN, "my-provider": TOKEN });
+    expect(JSON.parse(raw)).toEqual({
+      version: CREDENTIAL_PAYLOAD_VERSION,
+      pools: { "opencode-zen": [TOKEN], "my-provider": [TOKEN] },
+      capability: true,
+    });
+  });
+
+  test("decodeCredentialPayloadWithMode reports capability: true and still returns the pools", () => {
+    const raw = encodeCapabilityPayload({ "opencode-zen": TOKEN });
+    expect(decodeCredentialPayloadWithMode(raw)).toEqual({
+      pools: { "opencode-zen": [TOKEN] },
+      capability: true,
+    });
+    expect(decodeCredentialPayload(raw)).toEqual({ "opencode-zen": [TOKEN] });
+  });
+
+  test("capability absent or false decodes as direct-key pools", () => {
+    expect(decodeCredentialPayloadWithMode(encodeCredentialPayload({ ark: [sk("one")] }))).toEqual({
+      pools: { ark: [sk("one")] },
+      capability: false,
+    });
+    expect(
+      decodeCredentialPayloadWithMode(
+        `{"version":${CREDENTIAL_PAYLOAD_VERSION},"pools":{"ark":["k1"]},"capability":false}`,
+      ),
+    ).toEqual({ pools: { ark: ["k1"] }, capability: false });
+    expect(decodeCredentialPayloadWithMode("")).toEqual({ pools: {}, capability: false });
+  });
+
+  test("a non-boolean capability is rejected with a fixed message that never echoes input", () => {
+    const leaky = sk("leaky-capability");
+    for (const value of ["true", 1, null, {}]) {
+      const raw = `{"version":${CREDENTIAL_PAYLOAD_VERSION},"pools":{"ark":[${JSON.stringify(leaky)}]},"capability":${JSON.stringify(value)}}`;
+      expect(() => decodeCredentialPayloadWithMode(raw)).toThrow(
+        'the credential payload "capability" field must be a boolean',
+      );
+      try {
+        decodeCredentialPayloadWithMode(raw);
+      } catch (error) {
+        expect((error as Error).message).not.toContain(leaky);
+      }
+    }
+  });
+
+  test("encodeCapabilityPayload applies the non-empty and `!`-prefix validation", () => {
+    expect(() => encodeCapabilityPayload({ ark: "" })).toThrow("must be a non-empty string");
+    expect(() => encodeCapabilityPayload({ "": TOKEN })).toThrow("must name a provider");
+    expect(() => encodeCapabilityPayload({ ark: "!touch /tmp/pwned" })).toThrow(
+      "must not start with !",
+    );
+  });
+
+  test("a capability payload still rejects a `!`-prefixed token on decode", () => {
+    expect(() =>
+      decodeCredentialPayloadWithMode(
+        `{"version":${CREDENTIAL_PAYLOAD_VERSION},"pools":{"ark":["!touch /tmp/x"]},"capability":true}`,
+      ),
+    ).toThrow("credential pool ark entry 0 must not start with !");
   });
 });
