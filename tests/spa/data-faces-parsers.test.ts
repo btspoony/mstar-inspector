@@ -888,6 +888,18 @@ describe("onboarding optional payload fields on existing faces", () => {
     expect(parseAppInstallationSetup({ ...extended, shared_bot_eligibility: null })).toBeNull();
   });
 
+  test("parseAppInstallationSetup accepts absent, null, or non-negative integer spendable_credit_micros and rejects malformed values", () => {
+    expect(parseAppInstallationSetup(setupBase)?.spendable_credit_micros).toBeUndefined();
+    expect(parseAppInstallationSetup({ ...setupBase, spendable_credit_micros: null })?.spendable_credit_micros).toBeNull();
+    expect(parseAppInstallationSetup({ ...setupBase, spendable_credit_micros: 0 })?.spendable_credit_micros).toBe(0);
+    expect(
+      parseAppInstallationSetup({ ...setupBase, spendable_credit_micros: 10_000_000 })?.spendable_credit_micros,
+    ).toBe(10_000_000);
+    for (const bad of ["10000000", 10.5, -1, Number.NaN, true, {}]) {
+      expect(parseAppInstallationSetup({ ...setupBase, spendable_credit_micros: bad })).toBeNull();
+    }
+  });
+
   test("parseReviewUsage validates and preserves review_estimates and shared_bot_eligibility", () => {
     const extended = { ...usageBase, review_estimates: reviewEstimates, shared_bot_eligibility: sharedEligibility };
     expect(parseReviewUsage(extended)).toEqual(extended);

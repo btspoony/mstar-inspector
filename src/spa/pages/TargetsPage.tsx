@@ -35,7 +35,7 @@ import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { RepositoryCombobox } from "../components/repository-combobox";
-import { ApiError, fetchJson, postJson } from "../api";
+import { ApiError, fetchJson, postForm, postJson } from "../api";
 import { cachedApiJson, cancelPrefetchApiJson, prefetchApiJson } from "../query-cache";
 import type { SpaBoot } from "../boot";
 import { isFreeTierPlan } from "../../dashboard/entitlement";
@@ -48,6 +48,7 @@ import { useActivatedTabs } from "../components/use-activated-tabs";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
 import { appInstallHref } from "../components/AppInstallIdentity";
+import { isGithubAuthorizeUrl } from "./onboarding-model";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { settingsErrorMessage } from "./settings-helpers";
@@ -173,6 +174,13 @@ type RepositoryTableRow =
  * with never-reviewed rows last, so the filter only ever hides rows and never
  * reorders the ones it keeps.
  */
+/** Indirection point so non-browser harnesses can intercept same-tab OAuth navigation. */
+export const targetsNavigation = {
+  assign(href: string): void {
+    window.location.assign(href);
+  },
+};
+
 export function TargetsView({
   locale,
   state,
@@ -189,7 +197,17 @@ export function TargetsView({
   onRetry: () => void;
   addControl?: ReactNode;
   onAdd?: () => void;
-  onboarding?: { installHref: string | null; installLoading?: boolean; canManage: boolean };
+  onboarding?: {
+    installHref: string | null;
+    installLoading?: boolean;
+    canManage: boolean;
+    installationState?: "not_installed" | "pending" | "installed" | null;
+    appGithubId?: number | null;
+    connectAvailable?: boolean;
+    connectBusy?: boolean;
+    connectError?: boolean;
+    onConnectExisting?: () => void;
+  };
   deploymentMode?: SpaBoot["deploymentMode"];
 }) {
   const all = targets ?? [];
@@ -200,6 +218,23 @@ export function TargetsView({
   const onboardingInstallHref = onboarding?.installHref ?? null;
   const onboardingInstallLoading = onboarding?.installLoading ?? false;
   const onboardingCanManage = onboarding?.canManage ?? true;
+  const onboardingInstallationState = onboarding?.installationState ?? null;
+  const onboardingAppGithubId = onboarding?.appGithubId ?? null;
+  const onboardingConnectAvailable = onboarding?.connectAvailable === true;
+  const onboardingConnectBusy = onboarding?.connectBusy === true;
+  const onboardingConnectError = onboarding?.connectError === true;
+  const onboardingOnConnectExisting = onboarding?.onConnectExisting;
+  const showNotInstalledActions =
+    !isSelfHosted &&
+    onboardingCanManage &&
+    !onboardingInstallLoading &&
+    (onboardingInstallationState === "not_installed" || onboardingInstallationState === null);
+  const showConnectExisting =
+    showNotInstalledActions &&
+    onboardingConnectAvailable &&
+    onboardingOnConnectExisting !== undefined;
+  const continueSetupHref =
+    onboardingAppGithubId !== null ? `${base}/apps?install=${onboardingAppGithubId}` : null;
   const [uninstalledOnly, setUninstalledOnly] = useState(false);
   const uninstalledCount = all.filter((target) => target.repo_id === null).length;
   useEffect(() => {
@@ -410,7 +445,34 @@ export function TargetsView({
                         {t(locale, "targets.emptyOnboarding.selfHostedPrimary")}
                       </a>
                     </Button>
-                  ) : !isSelfHosted && onboardingCanManage && onboardingInstallHref !== null ? (
+                  ) : !isSelfHosted &&
+                    onboardingCanManage &&
+                    !onboardingInstallLoading &&
+                    onboardingInstallationState === "pending" &&
+                    continueSetupHref !== null ? (
+                    <Button asChild>
+                      <a
+                        data-slot="repos-onboarding-primary"
+                        href={continueSetupHref}
+                        onClick={(event) => spaClick(continueSetupHref, event)}
+                      >
+                        {t(locale, "targets.emptyOnboarding.continueSetup")}
+                      </a>
+                    </Button>
+                  ) : !isSelfHosted &&
+                    onboardingCanManage &&
+                    !onboardingInstallLoading &&
+                    onboardingInstallationState === "installed" &&
+                    onAdd !== undefined ? (
+                    <Button
+                      type="button"
+                      data-slot="repos-onboarding-primary"
+                      onClick={onAdd}
+                    >
+                      {t(locale, "targets.add")}
+                    </Button>
+                  ) : showNotInstalledActions &&
+                    onboardingInstallHref !== null ? (
                     <Button asChild>
                       <a data-slot="repos-onboarding-primary" href={onboardingInstallHref}>
                         {t(locale, "targets.emptyOnboarding.primary")}
@@ -431,6 +493,23 @@ export function TargetsView({
                       {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedPrimary" : "targets.emptyOnboarding.primary")}
                     </Button>
                   )}
+                  {showConnectExisting ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      data-slot="repos-onboarding-connect"
+                      disabled={onboardingConnectBusy}
+                      aria-busy={onboardingConnectBusy ? true : undefined}
+                      onClick={onboardingOnConnectExisting}
+                    >
+                      {t(
+                        locale,
+                        onboardingConnectBusy
+                          ? "targets.emptyOnboarding.connecting"
+                          : "targets.emptyOnboarding.connectExisting",
+                      )}
+                    </Button>
+                  ) : null}
                   <a
                     data-slot="repos-onboarding-manage"
                     href={appsHref}
@@ -440,6 +519,13 @@ export function TargetsView({
                     {t(locale, "targets.emptyOnboarding.manage")}
                   </a>
                 </div>
+                {showNotInstalledActions &&
+                onboardingConnectError ? (
+                  <PageNotice
+                    kind="error"
+                    message={t(locale, "targets.emptyOnboarding.connectFailed")}
+                  />
+                ) : null}
               </Card>
             </>
           ) : null}
@@ -1416,8 +1502,72 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   );
   const [notice, setNotice] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [connectBusy, setConnectBusy] = useState(false);
+  const [connectError, setConnectError] = useState(false);
   const requestRef = useRef(0);
   const appsRequestRef = useRef(0);
+  const connectRequestRef = useRef(0);
+  const connectInFlightRef = useRef(false);
+  useEffect(() => {
+    connectRequestRef.current += 1;
+    connectInFlightRef.current = false;
+    setConnectBusy(false);
+    setConnectError(false);
+    const onPageShow = (event: Event) => {
+      if ((event as PageTransitionEvent).persisted) {
+        connectRequestRef.current += 1;
+        connectInFlightRef.current = false;
+        setConnectBusy(false);
+      }
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("pageshow", onPageShow);
+      connectRequestRef.current += 1;
+      connectInFlightRef.current = false;
+    };
+  }, [base]);
+  const startConnectExisting = useCallback(
+    async (githubAppId: number): Promise<void> => {
+      if (connectInFlightRef.current) return;
+      const stamp = ++connectRequestRef.current;
+      connectInFlightRef.current = true;
+      setConnectBusy(true);
+      setConnectError(false);
+      let navigating = false;
+      try {
+        const { status, body } = await postForm(
+          `${base}/api/apps/${githubAppId}/connect-installations`,
+          {},
+        );
+        if (connectRequestRef.current !== stamp) return;
+        let href: string | null = null;
+        try {
+          const parsed = JSON.parse(body) as { authorize_url?: unknown };
+          if (isGithubAuthorizeUrl(parsed.authorize_url)) {
+            href = parsed.authorize_url;
+          }
+        } catch {
+          href = null;
+        }
+        if (status === 200 && href !== null) {
+          navigating = true;
+          targetsNavigation.assign(href);
+          return;
+        }
+        setConnectError(true);
+      } catch {
+        navigating = false;
+        if (connectRequestRef.current === stamp) setConnectError(true);
+      } finally {
+        if (!navigating && connectRequestRef.current === stamp) {
+          connectInFlightRef.current = false;
+          setConnectBusy(false);
+        }
+      }
+    },
+    [base],
+  );
   const load = useCallback(async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<void> => {
     const stamp = ++requestRef.current;
     const snapshot = parseTargets(cachedApiJson<unknown>(`${base}/api/targets`).snapshot);
@@ -1507,6 +1657,25 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     return <PageSkeleton locale={locale} kind="table" />;
   }
   const canManage = state === "ok" && canManageHere(boot);
+  const isEmptyTargets = state === "ok" && targets !== null && targets.length === 0;
+  const emptyAppsReady = isEmptyTargets && appsResolvedBase === base;
+  const platformAppCard = emptyAppsReady
+    ? (apps.find(
+        (app) =>
+          (defaultApp?.platform_app?.id !== undefined && app.bot_id === defaultApp.platform_app.id) ||
+          (defaultApp?.platform_app?.github_app_id !== undefined &&
+            app.app_id === defaultApp.platform_app.github_app_id),
+      ) ??
+      apps.find((app) => app.is_platform) ??
+      null)
+    : null;
+  const onboardingAppGithubId =
+    platformAppCard?.app_id ?? defaultApp?.platform_app?.github_app_id ?? null;
+  const onboardingInstallationState = platformAppCard?.installation.state ?? null;
+  const onboardingConnectAvailable =
+    platformAppCard !== null &&
+    platformAppCard.installation.state === "not_installed" &&
+    platformAppCard.connect_available === true;
   // The plan fact must answer for THIS request's workspace. An unresolved
   // membership means no plan knowledge: the dialog offers neither a selector
   // nor a Free lock, and the server remains authoritative.
@@ -1523,16 +1692,20 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
         onRetry={() => void load()}
         onAdd={canManage ? () => setDialogOpen(true) : undefined}
         onboarding={{
-          installHref:
-            state === "ok" && targets !== null && targets.length === 0 && appsResolvedBase === base
-              ? appInstallHref(defaultApp?.platform_app?.slug ?? null)
-              : null,
-          installLoading:
-            state === "ok" &&
-            targets !== null &&
-            targets.length === 0 &&
-            (appsLoading || appsResolvedBase !== base),
+          installHref: emptyAppsReady
+            ? appInstallHref(defaultApp?.platform_app?.slug ?? platformAppCard?.slug ?? null)
+            : null,
+          installLoading: isEmptyTargets && (appsLoading || appsResolvedBase !== base),
           canManage: canManageHere(boot),
+          installationState: onboardingInstallationState,
+          appGithubId: onboardingAppGithubId,
+          connectAvailable: onboardingConnectAvailable,
+          connectBusy,
+          connectError,
+          onConnectExisting:
+            onboardingConnectAvailable && onboardingAppGithubId !== null
+              ? () => void startConnectExisting(onboardingAppGithubId)
+              : undefined,
         }}
         addControl={
           canManage ? (

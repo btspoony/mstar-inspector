@@ -513,6 +513,10 @@ export const zhCN: WorkspaceDictionary = {
       description:
         "同标签页跳转 GitHub 完成安装后，自动通过单次 OAuth 返回 1 屏完成页：选择官方共享 Bot 或自带 Key，并确认要启用的仓库。",
       primary: "前往 GitHub 安装官方应用",
+      continueSetup: "继续完成配置",
+      connectExisting: "连接已有 GitHub 安装",
+      connecting: "正在连接…",
+      connectFailed: "无法发起 GitHub 连接，请重试。",
       selfHostedTitle: "连接自有 GitHub App 开始审查",
       selfHostedDescription:
         "自托管模式下仅使用您自己的 GitHub App 与自有 Bot API Key，无任何商业计费或共享配额依赖。",

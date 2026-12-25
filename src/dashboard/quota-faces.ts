@@ -86,7 +86,7 @@ export type ReviewEstimateBasis = {
   profile: Pick<QuotaProfile, "base">;
   terms: CatalogTerms;
   multiplier: number;
-  spendableMicros: number;
+  spendableMicros: number | null;
   includedCreditMicros: number | null;
 };
 
@@ -133,6 +133,13 @@ export async function readReviewEstimateBasis(
 /** The tenant-facing projection for a basis; null when the plan has none. */
 export function reviewEstimatesFor(basis: ReviewEstimateBasis | null): ReviewEstimates | null {
   return basis === null ? null : buildReviewEstimates(basis);
+}
+
+/** The spendable Credit budget in micros behind a basis; null when the plan has none or the budget is unsafe. */
+export function spendableCreditMicrosFor(basis: ReviewEstimateBasis | null): number | null {
+  if (basis === null) return null;
+  const budget = basis.spendableMicros ?? basis.includedCreditMicros ?? 0;
+  return Number.isSafeInteger(budget) ? Math.max(0, budget) : null;
 }
 
 /** One bot row's Standard review price under its own source and effective multiplier. */

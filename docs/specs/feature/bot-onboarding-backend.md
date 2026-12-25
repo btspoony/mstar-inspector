@@ -136,7 +136,7 @@ keep shared rows visible and mark each row's `eligible` (`true` for own bots,
 | Surface | Behaviour |
 |---|---|
 | `GET /api/review-bots` (`usableBotsRead`) | Keeps shared Bot rows for a gated Free owner with per-row `eligible: false` (own bots `eligible: true`); `shared_bot_allowed` is `eligibility.allowed`. Returns top-level `shared_bot_eligibility` and `review_estimates`; each bot row carries `standardCostMicros`. |
-| `GET /api/apps/:appId/installation-setup` (`appInstallationSetupRoute`) | Keeps shared Bot rows with per-row `eligible: false` for a gated Free owner (own bots `eligible: true`); `retained_bots` is a legacy always-empty compatibility field. Returns `shared_bot_allowed`, `shared_bot_eligibility` and `review_estimates`. |
+| `GET /api/apps/:appId/installation-setup` (`appInstallationSetupRoute`) | Keeps shared Bot rows with per-row `eligible: false` for a gated Free owner (own bots `eligible: true`); `retained_bots` is a legacy always-empty compatibility field. Returns `shared_bot_allowed`, `shared_bot_eligibility`, `review_estimates` and `spendable_credit_micros`. |
 | `GET /api/review-bots/:botId/bot` (`appBotRoute`) | Evaluates the same verdict from the batched plan, min-age and owner reads. A non-owned shared bot when ineligible answers `404 { error: "unknown app" }`; an owned bot is always readable. |
 | `PATCH /api/apps/:appId/chain` (`appChainRoute`) and `replaceInstallChain` | Passes `sharedBotEligibility` to the store; `ReplaceInstallChainInput.sharedBotEligibility` is required (no fail-open default). `replaceInstallChain` uses its `allowed` as `sharedBotAllowed`; a new non-owned shared bot mount is refused with `shared_bot_not_in_plan` both before the batch and inside the in-batch `unadmitted` predicate, while an already-mounted shared bot stays admitted. An ineligible request answers `400 { error: "shared_bot_not_in_plan", key: "apps.installation.sharedBotNotInPlan", shared_bot_allowed: false, shared_bot_eligibility }`. A successful save returns both fields. |
 | `POST /api/setup/complete` (`setupCompleteRoute`) | Rejects an empty `repoIds` with `400 { error: "invalid_request" }` and zero writes. Resolves the same eligibility, creates targets sequentially first with `createAdmittedTarget({ repositoryProven: true })`, and calls `replaceInstallChain({ confirmInstallation: true })` once the target loop completes without a thrown error (non-created/refused target outcomes are reported and do not block); failures before chain confirmation retain the ticket cookie and leave the chain unconfirmed, a readback failure after confirmation may leave the chain confirmed, and a refused shared bot answers `400 { error: "shared_bot_not_in_plan", shared_bot_allowed, shared_bot_eligibility }`. Retry converges via `duplicates`; replay after success with a still-valid old ticket answers `200 { completed: true, created: [], duplicates: [...] }` with row values unchanged though the chain phase may rewrite identical rows. |
@@ -224,7 +224,10 @@ type ReviewEstimates = {
   for a shared bot and `byok` otherwise, with multiplier `1` for an own bot and
   the bot's multiplier otherwise). `GET /api/apps/:appId/installation-setup`,
   `GET /api/billing` and `GET /api/settings/review-usage` each carry
-  `review_estimates`. `Unlimited` and `self-hosted` resolve the basis to `null`
+  `review_estimates`; `GET /api/apps/:appId/installation-setup` also carries
+  `spendable_credit_micros` (`spendableCreditMicrosFor`: `max(0,
+  spendableMicros ?? includedCreditMicros ?? 0)` when a basis exists, `null`
+  otherwise). `Unlimited` and `self-hosted` resolve the basis to `null`
   and report `review_estimates: null`. The projection contains only the keys
   above — no `rp`, `rp_per_credit` or `base_*` key appears in a tenant
   `review_estimates` payload.
@@ -299,15 +302,33 @@ even when that id matches a retired builtin.
 
 ### Single-OAuth setup admission
 
-**Attach callback.** In `appUserOAuthCallback`'s `attach` branch, after
-`proveInstallationVisible` and `attachInstallations`, the callback still holds
-the in-memory `userToken` and calls `fetchUserInstallationRepositories(token,
-installationId)` once. It then drops the token; the token is never persisted,
-logged or echoed. A listing failure does not fail the attach: after the
-attachment persists, the callback signs a compact `fallbackRequired: true`
-ticket with empty `adminRepoIds` and `repositories`, preserved identity and
-expiry, and zero exclusion counts, then answers the same `302` onboarding
-redirect — never the 413/502 "nothing was attached" error page. When the
+**Attach and single-installation connect callbacks.** In
+`appUserOAuthCallback`'s `attach` branch, after `proveInstallationVisible` and
+`attachInstallations`, the callback calls the shared `mintSetupAdmitCookie`
+helper with the still-in-memory `userToken`. The `connect` branch keeps its
+discovery (`fetchUserInstallations`), legacy `bound_workspace_id` exclusion
+(`listInstallationsBoundElsewhere`), per-installation visibility proof,
+maintenance check, `attachInstallations` and refusal handling unchanged; when
+`outcome.attached.length === 1`, it calls the same `mintSetupAdmitCookie`
+helper, invalidates the installation-repositories cache, appends the D1
+bookmark and `__Host-mstar-setup-admit` cookies, and answers `302` to
+`/dashboard/<workspaceId>/onboarding?app=<githubAppId>&installation=<installationId>`.
+When `approved.length === 0` (with no visibility refusal) or
+`outcome.attached.length > 1`, `connect` keeps the `302` redirect to
+`/dashboard/<workspaceId>/apps?install=<githubAppId>` with no admit cookie;
+when `approved.length > 0 && outcome.attached.length === 0`, it returns the
+corresponding refusal error (`not_manager`, `removed`, `legacy_bound`,
+`app_unavailable`). `mintSetupAdmitCookie` calls
+`fetchUserInstallationRepositories(token, installationId)` once, after which
+the token is dropped — never persisted, logged or echoed. A listing failure
+does not fail the attach: after the attachment persists, the callback signs a
+compact `fallbackRequired: true` ticket with empty `adminRepoIds` and
+`repositories`, preserved identity and expiry, and zero exclusion counts, then
+answers the same `302` onboarding redirect — never the 413/502 "nothing was
+attached" error page. An occupancy lookup failure (`listRepoOccupancy`)
+likewise logs `setup_admit_occupancy` and degrades cleanly to the same compact
+`fallbackRequired: true` ticket with empty `repositories` / `adminRepoIds` and
+zero exclusion counts instead of returning HTTP 500 after attachment commits. When the
 listing succeeds, using `listRepoOccupancy`, the callback keeps repositories
 where `admin === true`: non-admin rows count toward `excludedNonAdminCount`;
 repositories already admitted to this workspace are marked `alreadyAdded` and
@@ -459,15 +480,18 @@ though the chain phase may rewrite identical rows.
 - `src/store/review-credits.ts`: `ReviewEstimateTier`, `ReviewEstimates`,
   `BuildReviewEstimatesInput`, `buildReviewEstimates`, `creditPriceMicros`.
 - `src/dashboard/quota-faces.ts`: `ReviewEstimateBasis`,
-  `readReviewEstimateBasis`, `reviewEstimatesFor`, `botStandardCostMicros`.
+  `readReviewEstimateBasis`, `reviewEstimatesFor`, `spendableCreditMicrosFor`,
+  `botStandardCostMicros`.
 - `src/dashboard/index.ts`: `usableBotsRead`, `appInstallationSetupRoute`,
-  `appBotRoute`, `appChainRoute`, `reviewUsageReadRoute` (estimates and
-  eligibility fields); `quickSetupGate`, `parseQuickSetupCustom`,
+  `appBotRoute`, `appChainRoute`, `reviewUsageReadRoute` (estimates,
+  `spendable_credit_micros` and eligibility fields); `quickSetupGate`,
+  `parseQuickSetupCustom`,
   `readQuickSetupBody`, `quickSetupVerifyRoute`, `quickSetupCreateRoute`,
   `QUICK_SETUP_CUSTOM_APIS`; `SETUP_ADMIT_COOKIE`,
   `SETUP_ADMIT_MAX_AGE_SEC`, `SETUP_ADMIT_MAX_COOKIE_BYTES`,
   `encodeSetupAdmitCookie`, `readSetupAdmitTicket`, `setupAdmitStateRoute`,
-  `setupCompleteRoute`; the attach branch of `appUserOAuthCallback`.
+  `setupCompleteRoute`, `mintSetupAdmitCookie`; the `attach` and single-attached
+  `connect` branches of `appUserOAuthCallback`.
 - `src/dashboard/provider-verify.ts`: `QuickSetupVerifyTarget`,
   `verifyQuickSetupProviderKey`, `fetchDeclaredProviderModels`.
 - `src/dashboard/apps-store.ts`: `listRepoOccupancy`, `deleteQuickSetupBot`,

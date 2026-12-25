@@ -1,15 +1,16 @@
 import { Button, cn } from "@design-system";
 import type { KeyboardEvent } from "react";
-import { CREDIT_MICROS_PER_CREDIT } from "../../../contracts/billing";
 import { t, type Locale } from "../../../i18n";
 import type { ReviewEstimates, SharedBotEligibility } from "../../pages/data";
 import { effectiveMultiplier } from "../../pages/credits";
 import {
   creditPerReview,
   estimateTierRows,
+  resolveSpendableCreditsDisplay,
   reviewMultiple,
   type BotChoice,
 } from "../../pages/onboarding-model";
+import { useOptionalWorkspaceBilling } from "../../workspace-billing";
 import { estimateTierLabel } from "./ReviewEstimateStrip";
 
 export type BotCompareCardsProps = {
@@ -17,6 +18,7 @@ export type BotCompareCardsProps = {
   base: string;
   eligibility: SharedBotEligibility;
   estimates: ReviewEstimates | null;
+  spendableCreditMicros?: number | null;
   selected: BotChoice;
   onSelect: (choice: BotChoice) => void;
   readOnly: boolean;
@@ -97,17 +99,15 @@ export function ExistingByokRow({
 function CardEstimateBox({
   locale,
   estimates,
+  credits,
   kind,
 }: {
   locale: Locale;
   estimates: ReviewEstimates;
+  credits: string;
   kind: "shared" | "byok";
 }) {
   const standard = estimates[kind].standard;
-  const credits = (
-    (estimates.shared.standard.reviews * estimates.shared.standard.costMicros) /
-    CREDIT_MICROS_PER_CREDIT
-  ).toFixed(2);
   const cost = creditPerReview(standard.costMicros);
   const rate = String(Number((estimates.byokRateBps / 100).toFixed(2)));
   return (
@@ -194,6 +194,7 @@ export function BotCompareCards({
   locale,
   eligibility,
   estimates,
+  spendableCreditMicros = null,
   selected,
   onSelect,
   readOnly,
@@ -209,6 +210,19 @@ export function BotCompareCards({
   showFreeHint = false,
   selfHosted = false,
 }: BotCompareCardsProps) {
+  const billing = useOptionalWorkspaceBilling();
+  const billingBalanceMicros =
+    billing?.billing?.credits !== undefined
+      ? Math.max(0, billing.billing.credits.balanceMicros - billing.billing.credits.reservedMicros)
+      : null;
+  const creditsDisplay =
+    !selfHosted && estimates !== null
+      ? resolveSpendableCreditsDisplay({
+          spendableCreditMicros,
+          billingBalanceMicros,
+          estimates,
+        })
+      : null;
   const sharedLocked = !eligibility.allowed;
   const sharedDisabled = readOnly || sharedLocked;
   const advantage = !selfHosted && estimates !== null ? reviewMultiple(estimates).advantage : null;
@@ -264,19 +278,16 @@ export function BotCompareCards({
           {t(locale, "onboarding.sharedBotSubtitle")}
         </p>
 
-        {!selfHosted && estimates !== null ? (
-          <CardEstimateBox locale={locale} estimates={estimates} kind="shared" />
+        {!selfHosted && estimates !== null && creditsDisplay !== null ? (
+          <CardEstimateBox locale={locale} estimates={estimates} credits={creditsDisplay} kind="shared" />
         ) : null}
-        {showFreeHint && eligibility.allowed && estimates !== null ? (
+        {showFreeHint && eligibility.allowed && estimates !== null && creditsDisplay !== null ? (
           <div
             data-slot="free-honest-hint"
             className="rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) p-3 text-xs text-(--tone-warn-fg)"
           >
             {t(locale, "onboarding.freeSharedCreditsHint", {
-              credits: (
-                (estimates.shared.standard.reviews * estimates.shared.standard.costMicros) /
-                CREDIT_MICROS_PER_CREDIT
-              ).toFixed(2),
+              credits: creditsDisplay,
               shared: estimates.shared.standard.reviews,
             })}
           </div>
@@ -368,8 +379,8 @@ export function BotCompareCards({
           </div>
           <p className="text-xs text-muted-foreground">{t(locale, "onboarding.byokBotSubtitle")}</p>
 
-          {!selfHosted && estimates !== null ? (
-            <CardEstimateBox locale={locale} estimates={estimates} kind="byok" />
+          {!selfHosted && estimates !== null && creditsDisplay !== null ? (
+            <CardEstimateBox locale={locale} estimates={estimates} credits={creditsDisplay} kind="byok" />
           ) : null}
         </div>
 

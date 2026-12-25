@@ -563,6 +563,10 @@ export const en = {
       description:
         "Install in the same tab on GitHub and return via a single OAuth to a 1-screen finish page to choose your Bot and confirm repositories.",
       primary: "Install official app on GitHub",
+      continueSetup: "Continue setup",
+      connectExisting: "Connect existing GitHub installation",
+      connecting: "Connecting…",
+      connectFailed: "Could not start GitHub connection. Please try again.",
       selfHostedTitle: "Connect your own GitHub App to start reviewing",
       selfHostedDescription:
         "Self-hosted mode uses only your own GitHub App and your own Bot API Key, with zero billing or shared-quota dependencies.",

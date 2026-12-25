@@ -312,6 +312,7 @@ export type AvailableAppCard = {
   owned: boolean;
   is_platform: boolean;
   installation: AppInstallation;
+  connect_available?: boolean;
 };
 function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -330,7 +331,8 @@ function isAvailableAppCard(value: unknown): value is AvailableAppCard {
     isNullableString(value.slug) && isNullableString(value.avatar_url) &&
     isNullableString(value.description) && isNullableString(value.owner_workspace_name) &&
     typeof value.owned === "boolean" && typeof value.is_platform === "boolean" &&
-    isAppInstallation(value.installation);
+    isAppInstallation(value.installation) &&
+    (value.connect_available === undefined || typeof value.connect_available === "boolean");
 }
 export type BotSetupReadiness = {
   ready: boolean;
@@ -360,6 +362,7 @@ export type AppInstallationSetupPayload = {
   /** Selected bots absent from `bots`; kept for display/confirm but never addable. */
   retained_bots: InstallationBotChoice[];
   review_estimates?: ReviewEstimates | null;
+  spendable_credit_micros?: number | null;
   shared_bot_eligibility?: SharedBotEligibility;
 };
 export type AppChainSavePayload =
@@ -401,6 +404,16 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
     if (data.review_estimates !== null && parsed === null) return null;
     reviewEstimates = parsed;
   }
+  let spendableCreditMicros: number | null | undefined;
+  if (data.spendable_credit_micros !== undefined) {
+    if (
+      data.spendable_credit_micros !== null &&
+      !isNonNegativeSafeInteger(data.spendable_credit_micros)
+    ) {
+      return null;
+    }
+    spendableCreditMicros = data.spendable_credit_micros;
+  }
   let sharedBotEligibility: SharedBotEligibility | undefined;
   if (data.shared_bot_eligibility !== undefined) {
     const parsed = parseSharedBotEligibility(data.shared_bot_eligibility);
@@ -431,6 +444,7 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
     bots: data.bots,
     retained_bots: retainedBots,
     ...(reviewEstimates === undefined ? {} : { review_estimates: reviewEstimates }),
+    ...(spendableCreditMicros === undefined ? {} : { spendable_credit_micros: spendableCreditMicros }),
     ...(sharedBotEligibility === undefined ? {} : { shared_bot_eligibility: sharedBotEligibility }),
   };
 }
@@ -2487,6 +2501,7 @@ export type RepositoryAppOption = {
   owned: boolean;
   is_platform: boolean;
   installation: AppInstallation;
+  connect_available?: boolean;
   account_logins: string[];
 };
 /**
@@ -2536,6 +2551,7 @@ export function parseRepositoryApps(data: unknown): {
       owned: card.owned,
       is_platform: card.is_platform,
       installation: card.installation,
+      ...(card.connect_available === undefined ? {} : { connect_available: card.connect_available }),
       account_logins: loginsByBotId.get(card.id) ?? loginsByAppId.get(card.github_app_id) ?? [],
     };
   });
