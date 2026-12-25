@@ -6,7 +6,7 @@
  * `target.park` is the workspace manager's overlapping-claim repair — its row
  * also names the target it parked.
  */
-export type SupportAuditAction =
+type SupportAuditAction =
   | "support.read"
   | "support.forbidden"
   | "support.denied"
@@ -26,7 +26,7 @@ export type SupportGrantRow = {
 };
 
 /** An `audit_events` row (migration 0029). */
-export type AuditEventRow = {
+type AuditEventRow = {
   id: string;
   workspace_id: string;
   actor_login: string;
