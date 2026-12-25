@@ -326,7 +326,7 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
   const routeRef = route !== null && "workspaceRef" in route ? route.workspaceRef : undefined;
   const login = auth.boot.login !== null && route?.page !== "login" ? auth.boot.login : null;
   const db = (c.env as Env & { DB?: DashboardD1 }).DB;
-  const isRootPath = DASHBOARD_ROOT_PATHS.has(c.req.path);
+  const isRootPath = DASHBOARD_ROOT_PATHS.has(c.req.path) || c.req.path === "/";
   const loadBoot = (): Promise<SpaBootBundle> =>
     login !== null && db && typeof db.batch === "function"
       ? loadBatchedSpaBoot(c, db, login, routeRef, deploymentMode, !isRootPath)
