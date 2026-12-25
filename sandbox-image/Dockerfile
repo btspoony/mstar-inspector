@@ -28,13 +28,15 @@
 # src/pipeline/sandbox.ts. With `platform.llm_proxy_enabled` OFF (the default)
 # it starts with `enableInternet: true` and zero intercepts — this repo relies
 # on provider egress, so it is explicitly ON. With the flag ON it starts with
-# `enableInternet: false` and registers three `interceptOutboundHttps`
-# handlers before start(): `llm-proxy.internal` → LlmProxyGateway and
-# `github.com` / `api.github.com` → EgressPassThroughGateway (strict https +
-# exact-host pass-through, `redirect: "manual"`, no credential rewrite or
-# injection, no other hosts). The flag-on path also injects
-# `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and `SSL_CERT_FILE` for the
-# Cloudflare container CA. See docs/deploy.md § Network egress for the host
+# `enableInternet: false` and registers `interceptOutboundHttps` handlers before
+# start(): `llm-proxy.internal` → LlmProxyGateway, `github.com` /
+# `api.github.com` → EgressPassThroughGateway (strict https + exact-host
+# pass-through, `redirect: "manual"`, no credential rewrite or injection, no
+# other hosts), and — when `REVIEW_INPUT_ACCOUNT_ID` is configured — a scoped
+# GET-only `<REVIEW_INPUT_ACCOUNT_ID>.r2.cloudflarestorage.com` pass-through
+# limited to the configured bucket's review-input key prefixes. The flag-on path
+# also injects `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and `SSL_CERT_FILE` for
+# the Cloudflare container CA. See docs/deploy.md § Network egress for the host
 # boundary and activation prerequisite (provider-host SSOT + staging
 # verification).
 #
