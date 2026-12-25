@@ -993,7 +993,7 @@ export async function handleLlmProxyRequest(
               will_retry: false,
               cooldown_until_ms: null,
               fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
-              scrubbed: true,
+              scrubbed: isSse,
             });
           },
         });

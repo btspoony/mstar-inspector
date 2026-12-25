@@ -2769,9 +2769,7 @@ const LLM_PROXY_POLICY_AUDIT_SQL = `
   INSERT INTO platform_audit_events
     (id, actor_login, action, target_type, target_id, detail_json, created_at)
   VALUES (?1, ?2, 'runtime.llm_proxy_policy.set', 'runtime', ?3,
-          json_object('before', (SELECT CASE WHEN json_valid(value) THEN json(value) ELSE NULL END
-                             FROM review_runtime_settings WHERE key = ?5),
-                      'after', json(?4)),
+          json_object('before', json(?5), 'after', json(?4)),
           ?6)`;
 
 /**
@@ -2790,10 +2788,25 @@ export async function setLlmProxyPolicy(
   }
   const stored = JSON.stringify(parsed.policy);
   const now = new Date().toISOString();
+  const current = await db
+    .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+    .bind(LLM_PROXY_POLICY_KEY)
+    .first<{ value?: unknown }>()
+    .catch(() => null);
+  // Only valid JSON audits as a parsed `before`; absent or malformed rows audit as null.
+  let before: string | null = null;
+  if (typeof current?.value === "string") {
+    try {
+      JSON.parse(current.value);
+      before = current.value;
+    } catch {
+      before = null;
+    }
+  }
   await db.batch([
     db
       .prepare(LLM_PROXY_POLICY_AUDIT_SQL)
-      .bind(crypto.randomUUID(), actor, LLM_PROXY_POLICY_KEY, stored, LLM_PROXY_POLICY_KEY, now),
+      .bind(crypto.randomUUID(), actor, LLM_PROXY_POLICY_KEY, stored, before, now),
     db.prepare(SYSTEM_UPSERT_SQL).bind(LLM_PROXY_POLICY_KEY, stored, now, actor),
   ]);
   return parsed.policy;

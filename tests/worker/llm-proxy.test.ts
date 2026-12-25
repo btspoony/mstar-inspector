@@ -1780,6 +1780,40 @@ describe("handleLlmProxyRequest — multi-key rotation, cooldown, budgets and te
     expect(events[1]!.data!.reason).toBe("post_first_byte");
     expect(events[1]!.data!.first_byte_forwarded).toBe(true);
     expect(events[1]!.data!.will_retry).toBe(false);
+    expect(events[1]!.data!.scrubbed).toBe(true);
+  });
+
+  test("emits scrubbed: false for a non-SSE post-first-byte stream failure", async () => {
+    const db = await seedWorld();
+    const { events, recordEvent } = captureEvents();
+    const body = controlledSse();
+    const { fetchImpl, calls } = countingFetch(
+      () =>
+        new Response(body.stream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl, recordEvent });
+
+    const pending = handleLlmProxyRequest(proxyRequest(), deps);
+    body.controller().enqueue(new TextEncoder().encode('{"partial":'));
+    const response = await pending;
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toBe('{"partial":');
+
+    body.controller().error(new Error("upstream reset"));
+    await expect(reader.read()).rejects.toThrow();
+
+    expect(calls).toHaveLength(1);
+    expect(events).toHaveLength(2);
+    expect(events[0]!.data!.reason).toBe("ok");
+    expect(events[0]!.data!.scrubbed).toBe(false);
+    expect(events[1]!.data!.reason).toBe("post_first_byte");
+    expect(events[1]!.data!.first_byte_forwarded).toBe(true);
+    expect(events[1]!.data!.scrubbed).toBe(false);
   });
 
   test("returns the last real status with x-should-retry: false when the pool is exhausted", async () => {

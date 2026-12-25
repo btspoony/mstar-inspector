@@ -7,6 +7,10 @@ import { createMigratedTestD1, type TestD1 } from "../../tests/store/helpers";
 import { withSpaAssets } from "../../tests/helpers/spa";
 import { SWEEP_LIMITS, getProAppLimit, getReviewRouteWorkflowGate } from "./runtime-config-store";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
+import {
+  DEFAULT_LLM_PROXY_POLICY,
+  LLM_PROXY_POLICY_FIELDS,
+} from "../../packages/shared/src/llm-proxy-policy";
 
 const SESSION_SECRET = ["test", "runtime", "routes", "session", "32-bytes!"].join("-");
 const OPERATOR = "Support-Bot";
@@ -473,6 +477,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
       freeSharedBotAllowed: { value: true, degraded: false },
       llmProxyEnabled: { value: false, degraded: false },
+      llmProxyPolicy: { value: DEFAULT_LLM_PROXY_POLICY, bounds: LLM_PROXY_POLICY_FIELDS, degraded: false },
       freeSharedBotMinGithubAgeDays: { value: 30, min: 0, max: 3650, degraded: false },
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       billingLowBalanceWarnPercent: DEFAULT_BILLING_LOW_BALANCE,
@@ -509,6 +514,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       proAppLimit: DEFAULT_PRO_APP_LIMIT,
       freeSharedBotAllowed: { value: true, degraded: false },
       llmProxyEnabled: { value: false, degraded: false },
+      llmProxyPolicy: { value: DEFAULT_LLM_PROXY_POLICY, bounds: LLM_PROXY_POLICY_FIELDS, degraded: false },
       freeSharedBotMinGithubAgeDays: { value: 30, min: 0, max: 3650, degraded: false },
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
       billingLowBalanceWarnPercent: DEFAULT_BILLING_LOW_BALANCE,
