@@ -152,6 +152,8 @@ export function isBlockedUpstreamHostname(hostname: string): boolean {
     const v6 = parseIpv6(host);
     if (v6 !== null) return isBlockedIpv6(v6);
   }
+  // Single-label hostnames (e.g. `intranet`) are never a public provider host.
+  if (!host.includes(".") && !host.includes(":")) return true;
   return false;
 }
 

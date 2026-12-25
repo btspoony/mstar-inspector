@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { CAPABILITY_ENDPOINT_PATHS } from "../../packages/shared/src/capability-token";
+import {
+  CAPABILITY_ENDPOINT_PATHS,
+  googleModelFromPath as capabilityGoogleModelFromPath,
+} from "../../packages/shared/src/capability-token";
 import {
   LLM_PROXY_HOST,
   buildUpstreamHeaders,
@@ -10,7 +13,6 @@ import {
   extractCapabilityToken,
   googleModelFromPath,
   proxyBaseUrl,
-  stripCapabilityToken,
   upstreamAuthFor,
 } from "../../packages/shared/src/provider-auth";
 
@@ -315,36 +317,13 @@ describe("extractCapabilityToken", () => {
   });
 });
 
-describe("stripCapabilityToken", () => {
-  test("removes every auth header and capability query parameter with no residue", () => {
-    const headers = new Headers({
-      authorization: `Bearer ${TOKEN_A}`,
-      "x-api-key": TOKEN_A,
-      "x-goog-api-key": TOKEN_A,
-      "api-key": TOKEN_A,
-      "content-type": "application/json",
-      "anthropic-version": "2023-06-01",
-      cookie: "session=abc",
-    });
-    const url = new URL(
-      `https://llm-proxy.internal/p/v1/messages?beta=true&key=${TOKEN_A}&api_key=${TOKEN_A}&api-key=${TOKEN_A}&foo=bar`,
+describe("googleModelFromPath re-export", () => {
+  test("is re-exported from capability-token and keeps its behavior", () => {
+    expect(googleModelFromPath).toBe(capabilityGoogleModelFromPath);
+    expect(googleModelFromPath("/models/gemini-2.5-flash:streamGenerateContent")).toBe(
+      "gemini-2.5-flash",
     );
-
-    stripCapabilityToken(headers, url);
-
-    for (const name of ["authorization", "x-api-key", "x-goog-api-key", "api-key"]) {
-      expect(headers.has(name)).toBe(false);
-    }
-    expect(headers.get("content-type")).toBe("application/json");
-    expect(headers.get("anthropic-version")).toBe("2023-06-01");
-    expect(headers.get("cookie")).toBe("session=abc");
-
-    for (const name of ["key", "api_key", "api-key"]) {
-      expect(url.searchParams.has(name)).toBe(false);
-    }
-    expect(url.searchParams.get("beta")).toBe("true");
-    expect(url.searchParams.get("foo")).toBe("bar");
-    expect(url.toString()).not.toContain(TOKEN_A);
+    expect(googleModelFromPath("/v1/messages")).toBeNull();
   });
 });
 
@@ -722,5 +701,18 @@ describe("buildUpstreamInit", () => {
     const init = buildUpstreamInit("POST", new Headers(), null);
     expect(init.redirect).toBe("manual");
     expect(init.body).toBeNull();
+  });
+
+  test("forwards the abort signal when provided", () => {
+    const headers = new Headers({ "content-type": "application/json" });
+    const controller = new AbortController();
+    const init = buildUpstreamInit("POST", headers, '{"ok":true}', controller.signal);
+    expect(init).toEqual({
+      method: "POST",
+      headers,
+      body: '{"ok":true}',
+      redirect: "manual",
+      signal: controller.signal,
+    });
   });
 });

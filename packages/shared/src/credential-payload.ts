@@ -77,17 +77,10 @@ export function encodeCapabilityPayload(tokens: Record<string, string>): string 
  * Diagnostics carry the provider id and the defect only. Key values are never
  * echoed, and neither is the JSON parser's own message — a syntax error quotes
  * the offending input, which is key material.
- */
-export function decodeCredentialPayload(raw: string): CredentialPools {
-  return decodeCredentialPayloadWithMode(raw).pools;
-}
-
-/**
- * Parse and validate a streamed payload, reporting whether it is the
- * capability-token transport (`capability: true`) or the direct-key pool
- * transport (`capability` absent or false). Same validation as
- * `decodeCredentialPayload`; a non-boolean `capability` is rejected with a
- * fixed message that never echoes the input.
+ *
+ * Reports whether it is the capability-token transport (`capability: true`) or
+ * the direct-key pool transport (`capability` absent or false); a non-boolean
+ * `capability` is rejected with a fixed message that never echoes the input.
  */
 export function decodeCredentialPayloadWithMode(raw: string): DecodedCredentialPayload {
   if (raw.trim() === "") return { pools: {}, capability: false };
