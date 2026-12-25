@@ -47,22 +47,22 @@ export type OpsControlPlaneKeyMetadata = {
   revokedBy: string | null;
 };
 
-export type MintOpsControlPlaneKeyInput = {
+type MintOpsControlPlaneKeyInput = {
   label: string;
   createdBy: string;
   now: string;
   masterKey?: string;
 };
 
-export type MintOpsControlPlaneKeyOutcome =
+type MintOpsControlPlaneKeyOutcome =
   | { kind: "ok"; key: OpsControlPlaneKeyMetadata; secret: string }
   | { kind: "limit_reached" };
 
-export type RevokeOpsControlPlaneKeyOutcome =
+type RevokeOpsControlPlaneKeyOutcome =
   | { kind: "ok"; key: OpsControlPlaneKeyMetadata }
   | { kind: "not_found" };
 
-export type LoadActiveOpsControlPlaneSecretsOutcome =
+type LoadActiveOpsControlPlaneSecretsOutcome =
   | { kind: "ok"; secrets: string[] }
   | { kind: "unconfigured" }
   | { kind: "unavailable" };
