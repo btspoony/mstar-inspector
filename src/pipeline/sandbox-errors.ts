@@ -41,7 +41,7 @@ const CAUSE_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_.]*$/;
  * depth/node bound leaves values nobody can name, so a message cannot be
  * proven clean and `execCause` must degrade instead of guessing.
  */
-export type ExecSensitiveSet = {
+type ExecSensitiveSet = {
   readonly values: readonly string[];
   readonly complete: boolean;
 };

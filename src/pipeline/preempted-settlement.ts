@@ -7,7 +7,7 @@ import { validateTokenUsageDoc } from "../../packages/shared/src/token-usage-wir
 import { launchVerdict, readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
 import type { PreemptOutcome } from "./sandbox";
 
-export type PreemptedSettlement =
+type PreemptedSettlement =
   | { kind: "settled"; usageRows: number }
   | { kind: "refused"; reason: "not-launched" | "unusable-document" };
 

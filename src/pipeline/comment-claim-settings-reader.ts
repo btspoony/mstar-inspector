@@ -20,7 +20,7 @@ export type CommentClaimSettingsLogFields = {
 };
 
 /** Warn-only view of the sweep's log channel; the fields are this module's payload (see the header). */
-export type CommentClaimSettingsLog = {
+type CommentClaimSettingsLog = {
   warn: (fields: CommentClaimSettingsLogFields, msg?: string) => void;
 };
 

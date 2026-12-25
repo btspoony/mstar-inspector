@@ -17,7 +17,7 @@ export type ReviewConcurrencyLogFields = {
 };
 
 /** Warn-only view of the consumer's log channel; the fields are this module's payload (see the header). */
-export type ReviewConcurrencyLog = {
+type ReviewConcurrencyLog = {
   warn: (fields: ReviewConcurrencyLogFields, msg?: string) => void;
 };
 
