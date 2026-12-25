@@ -34,7 +34,7 @@ export type SpaBoot = {
   supportGrants?: SupportGrantRow[];
 };
 
-export const EMPTY_BOOT: SpaBoot = { locale: "en", login: null, name: null };
+const EMPTY_BOOT: SpaBoot = { locale: "en", login: null, name: null };
 
 export const SPA_BOOT_MARKER = "<!--SPA_BOOT-->";
 

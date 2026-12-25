@@ -2,7 +2,7 @@ import { NAV_ITEMS, t, type Locale } from "../i18n";
 import type { SpaBoot } from "./boot";
 import { workspaceRefOf } from "./routes";
 
-export type ShellNavItem = { href: string; label: string; current: boolean };
+type ShellNavItem = { href: string; label: string; current: boolean };
 
 export type SidebarModel = {
   brand: string;
@@ -12,7 +12,7 @@ export type SidebarModel = {
   operatorLink?: { href: string; label: string };
 };
 
-export type NavbarModel = {
+type NavbarModel = {
   languageLabel: string;
   languageTarget: Locale;
   accountLabel: string | null;

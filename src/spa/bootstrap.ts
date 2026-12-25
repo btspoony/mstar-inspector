@@ -6,7 +6,7 @@ import type { Locale } from "../i18n/resolve";
  * is the missing input, so this is plain DOM with a reload link: no React tree,
  * no `t()` call, and no dictionary pulled back into the entry graph.
  */
-export function renderBootstrapFailure(root: HTMLElement | null, locale: Locale): void {
+function renderBootstrapFailure(root: HTMLElement | null, locale: Locale): void {
   const mount = root ?? document.body;
   const zh = locale === "zh_CN";
   mount.textContent = "";

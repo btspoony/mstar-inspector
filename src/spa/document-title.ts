@@ -7,7 +7,7 @@ import type { SpaPageId } from "./routes";
  * support-grant operator sees the read-only support page, whatever the URL
  * names. The title has to follow what is on screen, not the path.
  */
-export type DocumentFace = "workspace-setup" | "support";
+type DocumentFace = "workspace-setup" | "support";
 
 const FACE_LABELS: Record<DocumentFace, DictionaryKey> = {
   "workspace-setup": "workspace.setupHeading",
