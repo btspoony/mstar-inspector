@@ -38,6 +38,10 @@ export type AuthorizedCredit = {
   periodStart: string | null;
   subscriptionRef: string | null;
   expiresAt: string;
+  /** The bot whose serving segment this authorization covers, when segment-scoped. */
+  botId?: string;
+  /** The serving segment this authorization covers, when segment-scoped. */
+  segmentId?: string;
 };
 
 /**
@@ -73,22 +77,46 @@ export type ChargeUsageInput = {
    * it reads no usage row and must re-read the durable facts.
    */
   decision?: { attemptId: string; providerConfigDigest?: string };
+  /**
+   * A serving-segment charge: it runs after the launch is `launched` and not
+   * revoked, instead of before any launch. Requires the decision digest.
+   */
+  segment?: { segmentId: string };
 };
+
+/**
+ * The decision predicate every usage INSERT and month-binding pin carries when
+ * a decision is given: the handoff is unsettled with no refusal and (when
+ * stated) the same provider config digest, and the launch state is the one the
+ * path admits — pre-launch for a normal charge, a running non-revoked segment
+ * for a segment charge. Binds: attemptId, [digest], attemptId.
+ */
+function decisionGuardExprSql(input: ChargeUsageInput): string {
+  if (input.decision === undefined) return "";
+  const digest =
+    input.decision.providerConfigDigest === undefined
+      ? ""
+      : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`;
+  const launch =
+    input.segment !== undefined
+      ? `EXISTS (SELECT 1 FROM review_launches l
+                  WHERE l.attempt_id = ?
+                    AND l.state = 'launched'
+                    AND l.revoked_ms IS NULL)`
+      : `NOT EXISTS (SELECT 1 FROM review_launches l
+                      WHERE l.attempt_id = ?
+                        AND l.state IN ('launched', 'persisted', 'failed'))`;
+  return `EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                   WHERE h.attempt_id = ?
+                     AND h.settled_ms IS NULL
+                     AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${digest})
+          AND ${launch}`;
+}
 
 /** The decision predicates every usage INSERT carries when a decision is given. */
 function decisionGuardSql(input: ChargeUsageInput): string {
-  if (input.decision === undefined) return "";
-  return ` AND EXISTS (SELECT 1 FROM review_attempt_handoffs h
-                       WHERE h.attempt_id = ?
-                         AND h.settled_ms IS NULL
-                         AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${
-                           input.decision.providerConfigDigest === undefined
-                             ? ""
-                             : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`
-                         })
-               AND NOT EXISTS (SELECT 1 FROM review_launches l
-                                WHERE l.attempt_id = ?
-                                  AND l.state IN ('launched', 'persisted', 'failed'))`;
+  const expr = decisionGuardExprSql(input);
+  return expr === "" ? "" : ` AND ${expr}`;
 }
 
 /**
@@ -97,17 +125,8 @@ function decisionGuardSql(input: ChargeUsageInput): string {
  * back (binding pin, hold consume, debit) instead of leaving dependent effects.
  */
 function decisionLostSql(input: ChargeUsageInput): string {
-  if (input.decision === undefined) return "0";
-  const digest =
-    input.decision.providerConfigDigest === undefined
-      ? ""
-      : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`;
-  return `(NOT EXISTS (SELECT 1 FROM review_attempt_handoffs h
-                        WHERE h.attempt_id = ?
-                          AND h.settled_ms IS NULL
-                          AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${digest})
-            OR EXISTS (SELECT 1 FROM review_launches l
-                        WHERE l.attempt_id = ? AND l.state IN ('launched', 'persisted', 'failed')))`;
+  const expr = decisionGuardExprSql(input);
+  return expr === "" ? "0" : `NOT (${expr})`;
 }
 
 /**
@@ -310,6 +329,9 @@ export async function chargeUsage(
   if (baseColumn === undefined) {
     throw new Error(`chargeUsage: unknown review level '${input.level}'`);
   }
+  if (input.segment !== undefined && input.decision?.providerConfigDigest === undefined) {
+    throw new Error("chargeUsage: a segment charge requires the provider config digest");
+  }
   // See `docs/specs/architecture/entitlement-and-deployment-modes.md` § RP
   // metering and the monthly ceiling for the domain and the replay exception.
   if (!isStoredBotMultiplier(input.multiplier)) {
@@ -327,7 +349,10 @@ export async function chargeUsage(
     credit.reviewId !== input.reviewId ||
     credit.level !== input.level ||
     credit.source !== input.source ||
-    credit.multiplier !== input.multiplier
+    credit.multiplier !== input.multiplier ||
+    (credit.botId !== undefined && credit.botId !== input.botId) ||
+    (input.segment !== undefined &&
+      (credit.botId !== input.botId || credit.segmentId !== input.segment.segmentId))
   ) {
     throw new Error("chargeUsage: the Credit authorization does not match the charge it is settling");
   }
@@ -400,21 +425,7 @@ function rpOnlyStatements(
           -- bind) whose price this review's multiplier can represent.
           WHERE chosen.base > 0
             AND chosen.base = CAST(chosen.base AS INTEGER)
-            AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}${
-              input.decision === undefined
-                ? ""
-                : ` AND EXISTS (SELECT 1 FROM review_attempt_handoffs h
-                                WHERE h.attempt_id = ?
-                                  AND h.settled_ms IS NULL
-                                  AND json_extract(h.payload_json, '$.knownInputRefusal') IS NULL${
-                                    input.decision.providerConfigDigest === undefined
-                                      ? ""
-                                      : ` AND json_extract(h.payload_json, '$.knownInputAdmission.providerConfigDigest') = ?`
-                                  })
-                       AND NOT EXISTS (SELECT 1 FROM review_launches l
-                                        WHERE l.attempt_id = ?
-                                          AND l.state IN ('launched', 'persisted', 'failed'))`
-            }`,
+            AND ${priceOf("chosen.base", "?5")} <= ${RP_CEILING_MAX}${decisionGuardSql(input)}`,
       )
       .bind(
         input.workspaceId,
@@ -762,6 +773,28 @@ export async function hasUsageEventForExecutionToken(
   const row = await db
     .prepare(`SELECT 1 AS present FROM usage_events WHERE execution_token = ?`)
     .bind(executionToken)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
+/** The execution token of one bot's serving segment inside a review attempt. */
+export function segmentExecutionToken(attemptId: string, botId: string): string {
+  return `usage-segment:${attemptId}:${botId}`;
+}
+
+/**
+ * Whether ANY usage row landed for this attempt — either the pre-launch attempt
+ * token or any bot's serving-segment token.
+ */
+export async function hasUsageEventForAttempt(db: D1Like, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM usage_events
+        WHERE execution_token = 'usage-attempt:' || ?1
+           OR execution_token LIKE 'usage-segment:' || ?1 || ':%'
+        LIMIT 1`,
+    )
+    .bind(attemptId)
     .first<{ present: number }>();
   return row !== null;
 }

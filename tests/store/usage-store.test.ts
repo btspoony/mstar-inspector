@@ -9,9 +9,12 @@ import { REVIEW_LEVELS } from "../../packages/shared/src/runtime";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
   chargeUsage,
+  hasUsageEventForAttempt,
   readMonthlyRp,
   readMonthlyRpByWorkspace,
+  segmentExecutionToken,
   sumMonthlyRp,
+  type AuthorizedCredit,
 } from "../../src/store/usage-store";
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
@@ -1392,5 +1395,273 @@ describe("chargeUsage — concurrent valid settlements both land", () => {
       { rp: 15 },
       { rp: 15 },
     ]);
+  });
+});
+
+describe("serving-segment execution tokens", () => {
+  test("segmentExecutionToken names the attempt and bot", () => {
+    expect(segmentExecutionToken("attempt-1", "bot-a")).toBe("usage-segment:attempt-1:bot-a");
+  });
+
+  test("hasUsageEventForAttempt recognizes the attempt token and any segment token", async () => {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    const insert = db.raw.prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+       VALUES ('review-1', ?, ?, 'default', ?, 1, 'shared', 'bot-usage')`,
+    );
+    expect(await hasUsageEventForAttempt(db, "att-1")).toBe(false);
+
+    insert.run(1, "usage-attempt:att-1", AT);
+    expect(await hasUsageEventForAttempt(db, "att-1")).toBe(true);
+    expect(await hasUsageEventForAttempt(db, "att-10")).toBe(false);
+
+    insert.run(2, "usage-segment:att-2:bot-a", AT);
+    expect(await hasUsageEventForAttempt(db, "att-2")).toBe(true);
+    expect(await hasUsageEventForAttempt(db, "att-")).toBe(false);
+  });
+});
+
+describe("chargeUsage — serving-segment guard and attribution", () => {
+  const DIGEST = "e".repeat(64);
+  const ATTEMPT = "attempt-seg-1";
+  const BOT = "bot-usage";
+  const TOKEN = segmentExecutionToken(ATTEMPT, BOT);
+  const SEGMENT = `${ATTEMPT}:${BOT}`;
+  const ABORT = /NOT NULL constraint failed: usage_events\.review_id/;
+
+  function seedDecision(db: TestD1, attemptId = ATTEMPT): void {
+    const at = Date.now();
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES (?, ?, ?, 'created', ?, ?)`,
+      )
+      .run(
+        `delivery-${attemptId}`,
+        attemptId,
+        JSON.stringify({ knownInputAdmission: { providerConfigDigest: DIGEST } }),
+        at,
+        at,
+      );
+  }
+
+  function seedLaunch(
+    db: TestD1,
+    attemptId: string,
+    state: "provisioned" | "launched" | "persisted" | "failed",
+    revokedMs: number | null = null,
+  ): void {
+    const at = Date.now();
+    const launched = state === "launched" || state === "persisted" || state === "failed";
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, failed_at_ms,
+            abandoned_at_ms, result_json, result_outcome, revoked_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        attemptId,
+        state,
+        at,
+        launched ? at : null,
+        state === "persisted" ? at : null,
+        state === "failed" ? at : null,
+        null,
+        state === "persisted" ? JSON.stringify({ run: { stdout: "", exitCode: 0 } }) : null,
+        state === "persisted" ? "persisted" : state === "failed" ? "failed" : null,
+        revokedMs,
+      );
+  }
+
+  function segmentInput(overrides: Record<string, unknown> = {}) {
+    return {
+      ...USAGE,
+      executionToken: TOKEN,
+      botId: BOT,
+      segment: { segmentId: SEGMENT },
+      decision: { attemptId: ATTEMPT, providerConfigDigest: DIGEST },
+      ...overrides,
+    } as Parameters<typeof chargeUsage>[1];
+  }
+
+  function creditDb(): TestD1 {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    db.raw
+      .prepare(
+        `INSERT INTO billing_catalog_versions (
+           id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+           shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+           byok_rate_bps, created_at
+         ) VALUES ('cat-pro', 'pro', ?, 0, 5, 0, 0, 100000000, 0, 20, 500, ?)`,
+      )
+      .run(AT, AT);
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_subscriptions (
+           workspace_id, plan_id, status, created_at, updated_at,
+           catalog_version_id, current_period_start, current_period_end
+         ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, '2999-01-01T00:00:00.000Z')`,
+      )
+      .run(AT, AT, "2026-10-15T00:00:00.000Z");
+    db.raw
+      .prepare(
+        `INSERT INTO billing_credit_lots (
+           id, workspace_id, source, granted_micros, remaining_micros, expires_at,
+           sequence, catalog_version_id, source_ref, created_at
+         ) VALUES ('lot-comp', 'default', 'comp', 500000, 500000, NULL, 1, NULL, NULL, ?)`,
+      )
+      .run(AT);
+    return db;
+  }
+
+  test("a segment charge succeeds on the RP-only path while the launch is running and not revoked", async () => {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    seedDecision(db);
+    seedLaunch(db, ATTEMPT, "launched");
+
+    expect(await chargeUsage(db, segmentInput())).toEqual({ charged: true });
+    expect(
+      db.raw.query("SELECT execution_token, rp, bot_id, source FROM usage_events").all(),
+    ).toEqual([{ execution_token: TOKEN, rp: 6, bot_id: BOT, source: "shared" }]);
+  });
+
+  for (const scenario of [
+    { label: "persisted", state: "persisted" as const, revokedMs: null },
+    { label: "failed", state: "failed" as const, revokedMs: null },
+    { label: "revoked", state: "launched" as const, revokedMs: 1 },
+  ]) {
+    test(`a segment charge is guarded out when the launch is ${scenario.label}`, async () => {
+      const db = createMigratedTestD1();
+      seedUsageBot(db);
+      seedDecision(db);
+      seedLaunch(db, ATTEMPT, scenario.state, scenario.revokedMs);
+
+      await expect(chargeUsage(db, segmentInput())).rejects.toThrow(ABORT);
+      expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+      expect(db.raw.query("SELECT COUNT(*) AS n FROM workspace_quota_binding").get()).toEqual({
+        n: 0,
+      });
+    });
+  }
+
+  test("the non-segment pre-launch guard still refuses a charge once launched", async () => {
+    const control = createMigratedTestD1();
+    seedUsageBot(control);
+    seedDecision(control);
+    seedLaunch(control, ATTEMPT, "provisioned");
+    expect(
+      await chargeUsage(control, {
+        ...USAGE,
+        executionToken: TOKEN,
+        botId: BOT,
+        decision: { attemptId: ATTEMPT, providerConfigDigest: DIGEST },
+      }),
+    ).toEqual({ charged: true });
+
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    seedDecision(db);
+    seedLaunch(db, ATTEMPT, "launched");
+    await expect(
+      chargeUsage(db, {
+        ...USAGE,
+        executionToken: TOKEN,
+        botId: BOT,
+        decision: { attemptId: ATTEMPT, providerConfigDigest: DIGEST },
+      }),
+    ).rejects.toThrow(ABORT);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+  });
+
+  test("a segment charge without the provider config digest throws", async () => {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    await expect(
+      chargeUsage(db, segmentInput({ decision: { attemptId: ATTEMPT } })),
+    ).rejects.toThrow(/a segment charge requires the provider config digest/);
+  });
+
+  test("a Credit authorization whose bot or segment differs from the charge is refused", async () => {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    const base: AuthorizedCredit = {
+      executionToken: TOKEN,
+      workspaceId: "default",
+      reviewId: "review-a",
+      level: "deep",
+      source: "shared",
+      multiplier: 1,
+      amountMicros: 300_000,
+      catalogVersionId: "cat-pro",
+      quotaProfileId: "quota-v1",
+      periodStart: null,
+      subscriptionRef: null,
+      expiresAt: "2999-01-01T00:00:00.000Z",
+      botId: BOT,
+      segmentId: SEGMENT,
+    };
+
+    await expect(
+      chargeUsage(db, {
+        ...USAGE,
+        executionToken: TOKEN,
+        botId: BOT,
+        creditAuthorization: { ...base, botId: "bot-other" },
+      }),
+    ).rejects.toThrow(/does not match the charge/);
+
+    await expect(
+      chargeUsage(db, segmentInput({ creditAuthorization: { ...base, segmentId: "other-segment" } })),
+    ).rejects.toThrow(/does not match the charge/);
+
+    await expect(
+      chargeUsage(db, segmentInput({ creditAuthorization: { ...base, botId: undefined } })),
+    ).rejects.toThrow(/does not match the charge/);
+
+    await expect(
+      chargeUsage(db, segmentInput({ creditAuthorization: { ...base, segmentId: undefined } })),
+    ).rejects.toThrow(/does not match the charge/);
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 0 });
+  });
+
+  test("a segment Credit charge settles its hold once and records the bot and segment", async () => {
+    const db = creditDb();
+    const authorization = await authorizeReviewExecution(db, {
+      mode: "saas",
+      workspaceId: "default",
+      reviewId: USAGE.reviewId,
+      executionToken: TOKEN,
+      level: "deep",
+      source: "shared",
+      multiplier: 1,
+      botId: BOT,
+      segmentId: SEGMENT,
+      now: new Date(),
+    });
+    if (authorization.kind !== "authorized") {
+      throw new Error(`preflight refused with ${authorization.kind}`);
+    }
+    expect(authorization.botId).toBe(BOT);
+    expect(authorization.segmentId).toBe(SEGMENT);
+    seedDecision(db);
+    seedLaunch(db, ATTEMPT, "launched");
+
+    const input = segmentInput({ creditAuthorization: authorization });
+    expect(await chargeUsage(db, input)).toEqual({ charged: true });
+    expect(await chargeUsage(db, input)).toEqual({ charged: false });
+    expect(
+      db.raw
+        .query(
+          `SELECT status, bot_id, segment_id FROM billing_credit_holds WHERE execution_token = ?`,
+        )
+        .get(TOKEN),
+    ).toEqual({ status: "consumed", bot_id: BOT, segment_id: SEGMENT });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM usage_events").get()).toEqual({ n: 1 });
+    expect(db.raw.query("SELECT COUNT(*) AS n FROM billing_credit_entries").get()).toEqual({ n: 1 });
   });
 });

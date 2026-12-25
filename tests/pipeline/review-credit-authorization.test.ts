@@ -1053,6 +1053,45 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
   });
 });
 
+describe("authorizeReviewExecution — serving-segment attribution", () => {
+  test("a segment hold stores bot_id/segment_id, replays them, and refuses a mismatched replay", async () => {
+    const db = await newDatabase();
+    const token = "usage-segment:attempt-seg-0001:bot-a";
+    const input = {
+      mode: "saas" as const,
+      workspaceId: WORKSPACE,
+      reviewId: "review-segment",
+      executionToken: token,
+      level: "default" as const,
+      source: "byok" as const,
+      multiplier: 1,
+      botId: "bot-a",
+      segmentId: "attempt-seg-0001:bot-a",
+      now: new Date(),
+    };
+
+    const first = await authorizeReviewExecution(db as never, input);
+    expect(first.kind).toBe("authorized");
+    if (first.kind !== "authorized") throw new Error("expected an authorization");
+    expect(first.botId).toBe("bot-a");
+    expect(first.segmentId).toBe("attempt-seg-0001:bot-a");
+    expect(
+      db.raw
+        .query(`SELECT bot_id, segment_id FROM billing_credit_holds WHERE execution_token = ?`)
+        .get(token),
+    ).toEqual({ bot_id: "bot-a", segment_id: "attempt-seg-0001:bot-a" });
+
+    expect(await authorizeReviewExecution(db as never, input)).toEqual(first);
+    await expect(
+      authorizeReviewExecution(db as never, { ...input, botId: "bot-b" }),
+    ).rejects.toThrow(/different bot/);
+    await expect(
+      authorizeReviewExecution(db as never, { ...input, segmentId: "attempt-seg-0001:bot-b" }),
+    ).rejects.toThrow(/different segment/);
+    db.raw.close();
+  });
+});
+
 describe("prepareAttempt — the input admission happens before any charge", () => {
   /** A funded paid period: the same pro catalog, with Credits to reserve. */
   function seedFundedPaidWorkspace(db: TestD1): void {

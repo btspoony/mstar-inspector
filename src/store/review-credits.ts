@@ -36,6 +36,8 @@ export type AuthorizeReviewExecutionInput = {
   level: ReviewLevel;
   source: UsageSource;
   multiplier: number | null;
+  botId?: string;
+  segmentId?: string;
   now?: Date;
 };
 
@@ -53,6 +55,8 @@ type HoldRow = {
   period_start: string | null;
   subscription_ref: string | null;
   expires_at: string;
+  bot_id: string | null;
+  segment_id: string | null;
 };
 
 export type CatalogTerms = { rpPerCredit: number; byokRateBps: number };
@@ -153,7 +157,7 @@ async function readHold(db: D1Like, executionToken: string): Promise<HoldRow | n
     .prepare(
       `SELECT execution_token, workspace_id, amount_micros, status, catalog_version_id,
               review_id, quota_profile_id, level, source, multiplier, period_start,
-              subscription_ref, expires_at
+              subscription_ref, expires_at, bot_id, segment_id
          FROM billing_credit_holds WHERE execution_token = ?1`,
     )
     .bind(executionToken)
@@ -171,6 +175,8 @@ type HoldPins = {
   quotaProfileId: string;
   periodStart: string | null;
   subscriptionRef: string | null;
+  botId?: string;
+  segmentId?: string;
 };
 
 function holdStatement(
@@ -182,9 +188,9 @@ function holdStatement(
       `INSERT INTO billing_credit_holds (
          execution_token, workspace_id, amount_micros, status, catalog_version_id,
          review_id, quota_profile_id, level, source, multiplier, period_start,
-         subscription_ref, created_at, expires_at, resolved_at
+         subscription_ref, created_at, expires_at, resolved_at, bot_id, segment_id
        )
-       SELECT ?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL
+       SELECT ?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?15, ?16
         WHERE NOT EXISTS (SELECT 1 FROM billing_credit_holds h WHERE h.execution_token = ?1)
           AND ?3 <= (
             (SELECT COALESCE(SUM(l.remaining_micros), 0) FROM billing_credit_lots l
@@ -216,6 +222,8 @@ function holdStatement(
       pins.at,
       pins.expiresAt,
       FREE_PLAN_ID,
+      pins.botId ?? null,
+      pins.segmentId ?? null,
     );
 }
 
@@ -302,6 +310,8 @@ export async function authorizeReviewExecution(
     quotaProfileId: profile.id,
     periodStart,
     subscriptionRef,
+    ...(input.botId === undefined ? {} : { botId: input.botId }),
+    ...(input.segmentId === undefined ? {} : { segmentId: input.segmentId }),
   };
   const expiresAt = new Date(now.getTime() + AUTHORIZATION_TTL_MS).toISOString();
   const [inserted] = await db.batch([
@@ -342,6 +352,26 @@ function settledAuthorization(
       `review credit authorization: execution '${input.executionToken}' replays with a different review identity`,
     );
   }
+  if (
+    input.botId !== undefined &&
+    input.botId !== "" &&
+    hold.bot_id !== null &&
+    hold.bot_id !== input.botId
+  ) {
+    throw new Error(
+      `review credit authorization: execution '${input.executionToken}' replays with a different bot`,
+    );
+  }
+  if (
+    input.segmentId !== undefined &&
+    input.segmentId !== "" &&
+    hold.segment_id !== null &&
+    hold.segment_id !== input.segmentId
+  ) {
+    throw new Error(
+      `review credit authorization: execution '${input.executionToken}' replays with a different segment`,
+    );
+  }
   if (hold.status === "released") return { kind: "refused", refusal: "insufficient-credits" };
   return {
     kind: "authorized",
@@ -357,6 +387,8 @@ function settledAuthorization(
     periodStart: hold.period_start,
     subscriptionRef: hold.subscription_ref,
     expiresAt: hold.expires_at,
+    botId: hold.bot_id ?? undefined,
+    segmentId: hold.segment_id ?? undefined,
   };
 }
 

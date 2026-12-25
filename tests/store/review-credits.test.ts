@@ -793,3 +793,61 @@ function seedHoldFor(
       "2026-12-06T00:00:00.000Z",
     );
 }
+
+describe("authorizeReviewExecution — serving-segment attribution", () => {
+  function holdAttribution(database: TestD1, token: string) {
+    return database.raw
+      .query(`SELECT bot_id, segment_id FROM billing_credit_holds WHERE execution_token = ?`)
+      .get(token) as { bot_id: string | null; segment_id: string | null } | null;
+  }
+
+  test("a segment hold stores bot_id and segment_id and a replay returns them", async () => {
+    const database = db();
+    const input = authInput({ botId: "bot-a", segmentId: "attempt-1:bot-a" });
+
+    const first = await authorizeReviewExecution(database, input);
+    expect(first.kind).toBe("authorized");
+    if (first.kind !== "authorized") throw new Error("expected an authorization");
+    expect(first.botId).toBe("bot-a");
+    expect(first.segmentId).toBe("attempt-1:bot-a");
+    expect(holdAttribution(database, "exec-1")).toEqual({
+      bot_id: "bot-a",
+      segment_id: "attempt-1:bot-a",
+    });
+
+    expect(await authorizeReviewExecution(database, input)).toEqual(first);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get(),
+    ).toEqual({ n: 1 });
+  });
+
+  test("a replay that names a different bot or segment throws", async () => {
+    const database = db();
+    const first = await authorizeReviewExecution(
+      database,
+      authInput({ botId: "bot-a", segmentId: "attempt-1:bot-a" }),
+    );
+    expect(first.kind).toBe("authorized");
+
+    await expect(
+      authorizeReviewExecution(database, authInput({ botId: "bot-b", segmentId: "attempt-1:bot-a" })),
+    ).rejects.toThrow(/different bot/);
+    await expect(
+      authorizeReviewExecution(database, authInput({ botId: "bot-a", segmentId: "attempt-1:bot-b" })),
+    ).rejects.toThrow(/different segment/);
+    expect(
+      database.raw.query("SELECT COUNT(*) AS n FROM billing_credit_holds").get(),
+    ).toEqual({ n: 1 });
+  });
+
+  test("a hold written without attribution replays for callers that omit it", async () => {
+    const database = db();
+    const first = await authorizeReviewExecution(database, authInput());
+    expect(first.kind).toBe("authorized");
+    if (first.kind !== "authorized") throw new Error("expected an authorization");
+    expect(first.botId).toBeUndefined();
+    expect(first.segmentId).toBeUndefined();
+    expect(holdAttribution(database, "exec-1")).toEqual({ bot_id: null, segment_id: null });
+    expect(await authorizeReviewExecution(database, authInput())).toEqual(first);
+  });
+});
