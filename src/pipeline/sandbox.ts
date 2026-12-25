@@ -18,6 +18,10 @@ import {
   LLM_PROXY_CALLS_KEY,
   LLM_PROXY_RECORD_KEY,
 } from "../worker/llm-proxy";
+import {
+  EGRESS_PASS_THROUGH_HOSTS,
+  type EgressPassThroughHost,
+} from "../worker/egress-pass-through";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import {
   PROCESS_RESULT_MAX_BYTES,
@@ -1169,10 +1173,21 @@ export class SandboxV1 extends DurableObject {
             // name is the sandbox id the gateway forwards back to this slot.
             const sandboxId = this.ctx.id?.name;
             const exports = this.ctx.exports as unknown as
-              | { LlmProxyGateway?: (opts: { props: { sandboxId: string } }) => Fetcher }
+              | {
+                  LlmProxyGateway?: (opts: { props: { sandboxId: string } }) => Fetcher;
+                  EgressPassThroughGateway?: (opts: {
+                    props: { host: EgressPassThroughHost };
+                  }) => Fetcher;
+                }
               | undefined;
             const gateway = exports?.LlmProxyGateway;
-            if (sandboxId === undefined || sandboxId === "" || gateway === undefined) {
+            const passThroughGateway = exports?.EgressPassThroughGateway;
+            if (
+              sandboxId === undefined ||
+              sandboxId === "" ||
+              gateway === undefined ||
+              passThroughGateway === undefined
+            ) {
               return { kind: "misconfigured", reason: "proxy_gateway_missing" };
             }
             try {
@@ -1180,11 +1195,21 @@ export class SandboxV1 extends DurableObject {
                 opts.llmProxy.host,
                 gateway({ props: { sandboxId } }),
               );
+              for (const host of EGRESS_PASS_THROUGH_HOSTS) {
+                await container.interceptOutboundHttps(
+                  host,
+                  passThroughGateway({ props: { host } }),
+                );
+              }
             } catch {
               return { kind: "misconfigured", reason: "proxy_intercept_failed" };
             }
           }
-          container.start({ image, instance: CONTAINER_INSTANCE, enableInternet: true });
+          container.start({
+            image,
+            instance: CONTAINER_INSTANCE,
+            enableInternet: opts.llmProxy === undefined,
+          });
           const armed = await boundedAwait(
             container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS),
             deadlineEpochMs,

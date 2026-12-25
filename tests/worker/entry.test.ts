@@ -9,7 +9,9 @@ import type { FailureCode } from "../../src/contracts/failure-codes";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import { handleReviewJob, type DeliveryRefusal, type HandlerDeps } from "../../src/worker/handlers";
 
-const { default: worker, Sandbox, SandboxV1, KeyCooldownV1 } = await import("../../src/worker/entry");
+const { default: worker, Sandbox, SandboxV1, KeyCooldownV1, EgressPassThroughGateway } = await import(
+  "../../src/worker/entry"
+);
 import { APP_VERSION } from "../../src/version";
 import type { Env } from "../../src/worker/env";
 
@@ -38,6 +40,10 @@ describe("worker entry (deploy)", () => {
 
   test("exports the KeyCooldownV1 DO class for the KEY_COOLDOWN binding", () => {
     expect(typeof KeyCooldownV1).toBe("function");
+  });
+
+  test("exports the EgressPassThroughGateway WorkerEntrypoint for the outbound intercept binding", () => {
+    expect(typeof EgressPassThroughGateway).toBe("function");
   });
 
   test("the smoke entry re-exports the SAME DO class pair (its config carries the same v1 migration)", async () => {

@@ -2611,21 +2611,37 @@ Operationally that means:
 
 ## Network egress (architect verdict AL-4 — FINAL)
 
-### Verified control surface (real, NOT activated this iteration)
+### Verified control surface (flag-gated egress lockdown)
 
 A real egress control surface exists and is verified: the Sandbox SDK 1.0
 DO Container API (`this.ctx.container`,
 `developers.cloudflare.com/containers/api/durable-object-container/`) exposes
 the outbound face — `interceptOutboundHttp(addr, binding)` /
 `interceptAllOutboundHttp(binding)` (deny-by-default once wired), plus
-`enableInternet` on `container.start()` (set explicitly `true` in
-src/pipeline/sandbox.ts — this repo relies on provider egress; 0.12's
+`enableInternet` on `container.start()` (0.12's
 `allowedHosts`/`deniedHosts`/`interceptHttps` superclass fields are gone with
 the SDK's `Container` class). Enforcement lives in the runtime's
 container-proxy fetch chain. Evidence: iteration spec m3-production-grade
 §1.3 + §4 AL-4.
 
-It is deliberately NOT activated. Reasons (AL-4):
+With `platform.llm_proxy_enabled` ON (the default stays `false`),
+`SandboxV1.provision` starts the container with `enableInternet: false` and
+registers three `interceptOutboundHttps` handlers BEFORE `start()`:
+`llm-proxy.internal` → `LlmProxyGateway`, and `github.com` /
+`api.github.com` → `EgressPassThroughGateway`. The pass-through gateway
+accepts only `https:` requests whose exact hostname matches its configured
+host (no userinfo, no custom port), forwards them with
+`redirect: "manual"`, and never rewrites or injects credentials or opens any
+other host. With the flag on, the runner, git clone/fetch and gh exec
+environments also receive `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and
+`SSL_CERT_FILE` pointing at the Cloudflare container CA path so TLS to the
+intercepted hosts verifies; those CA path values are passthrough env names and
+never enter the sealed gate secret set.
+
+With the flag OFF, `enableInternet: true`, zero intercepts and the existing
+env output are unchanged.
+
+Reasons the lockdown stays flag-gated (AL-4):
 
 - The host inventory has no SSOT in this repo: the 18 built-in provider API
   hosts resolve in omp's runtime registry (outside the repo — the omp SDK
@@ -2639,27 +2655,29 @@ It is deliberately NOT activated. Reasons (AL-4):
   failure mode than the documented status quo.
 - The 1.0 outbound-rule API's TLS/CA interception behavior on this base image
   is unverified (0.12's `interceptHttps` counterpart is gone; the 1.0
-  `interceptOutboundHttps` face is not activated either).
+  `interceptOutboundHttps` face is only wired behind the flag and awaits
+  staging verification).
 
 Activation prerequisite (Roadmap next): provider-host SSOT + staging
-verification. Until then the boundary below is the contract — no fake
-controls are installed (the Dockerfile carries the documentation block only).
+verification. Until then the flag-off boundary below is the contract.
 
-### De-facto allowlist (this iteration's boundary)
+### De-facto allowlist (flag-off boundary)
 
 - **Build time only:** package installs and downloads — base image, Bun/gh
   tarballs, the harness clone (all from github.com), `bun install` — happen
   at image BUILD time, never at container runtime.
 - **Container runtime egress:**
   - `github.com` / `api.github.com` — git clone/fetch of the PR head (token
-    via scoped extraheader exec env) and gh CLI.
+    via scoped extraheader exec env) and gh CLI. With the flag on these are
+    the two pass-through intercept hosts.
   - Provider API hosts by active provider config — the 18 built-in provider
     hosts resolve in omp's runtime registry (omp SDK 18.13.3, outside this
     repo — NOT the Worker-side `PROVIDERS` allowlist, which is a separate
     19-entry list, `ark` included); the ark capability host
     `ark.cn-beijing.volces.com` is declared in the omp registry entry
     (`src/contracts/sandbox-images.ts`) and synthesized into every per-review
-    models.yml (no baked in-image file).
+    models.yml (no baked in-image file). With the flag on these hosts are
+    reached through the `llm-proxy.internal` intercept instead.
 - **Runner tool whitelist:** the in-image review session restricts agent
   tools to read-only `read` / `grep` / `glob`
   (`packages/runner/src/runtime-omp.ts` `REVIEW_TOOL_NAMES`) — no write/exec tool

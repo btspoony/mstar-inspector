@@ -1929,7 +1929,7 @@ async function readReportDoc(
 
 const HARNESS_ROOT = "/opt/mstar-harness";
 const OMP_AGENT_DIR = "/opt/omp-agent";
-const LLM_PROXY_CA_CERT_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+export const LLM_PROXY_CA_CERT_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 /** Capability tokens outlive the attempt deadline briefly so a request already
  * in flight at the cutoff is not cut off by clock skew. */
 const CAPABILITY_EXPIRY_SKEW_MS = 60_000;
@@ -2063,6 +2063,8 @@ function buildRunnerEnv(
   }
   if (opts?.llmProxy === true) {
     runnerEnv.NODE_EXTRA_CA_CERTS = LLM_PROXY_CA_CERT_PATH;
+    runnerEnv.GIT_SSL_CAINFO = LLM_PROXY_CA_CERT_PATH;
+    runnerEnv.SSL_CERT_FILE = LLM_PROXY_CA_CERT_PATH;
   }
   return runnerEnv;
 }
@@ -3049,6 +3051,8 @@ const RUNNER_EXEC_ENV_PASSTHROUGH_NAMES: readonly string[] = [
   "PI_CODING_AGENT_DIR",
   "MSTAR_ATTEMPT_ID",
   "NODE_EXTRA_CA_CERTS",
+  "GIT_SSL_CAINFO",
+  "SSL_CERT_FILE",
 ];
 
 /**
@@ -3805,7 +3809,7 @@ export async function prepareReviewAttempt(input: {
   });
 
   const clone = await runPreparedCommand(sandbox, cmds.clone, {
-    env: gitTransportEnv(token),
+    env: gitTransportEnv(token, llmProxy.enabled ? { caInfo: LLM_PROXY_CA_CERT_PATH } : undefined),
     timeout: EXEC_TIMEOUT_GIT_MS,
   });
   if (clone.exitCode !== 0) {

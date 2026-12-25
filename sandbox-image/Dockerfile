@@ -23,21 +23,20 @@
 # models.yml — no key value is ever in the image, its build
 # context, or any exec process environment.
 #
-# Outbound egress (architect verdict AL-4 — DOCUMENTED, NOT
-# enforced): the Sandbox SDK 1.0 container takes its egress posture from
-# `container.start({ enableInternet: true })` (src/pipeline/sandbox.ts) — this
-# repo relies on provider egress, so it is explicitly ON. The 1.0 DO Container
-# API's finer control surface (`interceptOutboundHttp` /
-# `interceptAllOutboundHttp`) is NOT activated: the host
-# inventory has no SSOT in this repo (18 built-in provider API hosts resolve
-# in omp's registry, outside the repo; the ark capability host is declared in
-# src/contracts/sandbox-images.ts — the omp registry entry, synthesized at
-# review time), per-App BYOK keeps the provider set open,
-# and a missing host fails CLOSED (review failure → DLQ) — a worse
-# failure mode than the documented de-facto boundary. See docs/deploy.md
-# § Network egress for the de-facto allowlist and the activation prerequisite
-# (provider-host SSOT + staging verification). No fake controls are installed
-# here — documentation only.
+# Outbound egress (architect verdict AL-4 — flag-gated): the Sandbox SDK 1.0
+# container takes its egress posture from `container.start(...)` in
+# src/pipeline/sandbox.ts. With `platform.llm_proxy_enabled` OFF (the default)
+# it starts with `enableInternet: true` and zero intercepts — this repo relies
+# on provider egress, so it is explicitly ON. With the flag ON it starts with
+# `enableInternet: false` and registers three `interceptOutboundHttps`
+# handlers before start(): `llm-proxy.internal` → LlmProxyGateway and
+# `github.com` / `api.github.com` → EgressPassThroughGateway (strict https +
+# exact-host pass-through, `redirect: "manual"`, no credential rewrite or
+# injection, no other hosts). The flag-on path also injects
+# `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and `SSL_CERT_FILE` for the
+# Cloudflare container CA. See docs/deploy.md § Network egress for the host
+# boundary and activation prerequisite (provider-host SSOT + staging
+# verification).
 #
 # Runtime provisioning (generic omp runtime, NO App
 # model configuration):

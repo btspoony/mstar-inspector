@@ -4913,9 +4913,18 @@ describe("SandboxV1 LLM proxy wiring", () => {
       gatewayFactoryCalls.push(o);
       return gatewayFetcher;
     };
+    const passThroughFetchers: Record<string, { fetch: () => Promise<Response> }> = {
+      "github.com": { fetch: async () => new Response("github") },
+      "api.github.com": { fetch: async () => new Response("api") },
+    };
+    const passThroughFactoryCalls: Array<{ props: { host: string } }> = [];
+    const passThrough = (o: { props: { host: string } }) => {
+      passThroughFactoryCalls.push(o);
+      return passThroughFetchers[o.props.host]!;
+    };
     const { sandbox } = makeProxyDo({
       sandboxId: "review-attempt-abc",
-      exports: { LlmProxyGateway: gateway },
+      exports: { LlmProxyGateway: gateway, EgressPassThroughGateway: passThrough },
     });
 
     expect(
@@ -4925,9 +4934,23 @@ describe("SandboxV1 LLM proxy wiring", () => {
       }),
     ).toEqual({ kind: "provisioned" });
     expect(gatewayFactoryCalls).toEqual([{ props: { sandboxId: "review-attempt-abc" } }]);
-    expect(interceptCalls).toEqual([{ addr: LLM_PROXY_HOST, binding: gatewayFetcher }]);
-    expect(containerEvents).toEqual(["intercept", "start"]);
-    expect(startCalls).toHaveLength(1);
+    expect(passThroughFactoryCalls).toEqual([
+      { props: { host: "github.com" } },
+      { props: { host: "api.github.com" } },
+    ]);
+    expect(interceptCalls).toEqual([
+      { addr: LLM_PROXY_HOST, binding: gatewayFetcher },
+      { addr: "github.com", binding: passThroughFetchers["github.com"] },
+      { addr: "api.github.com", binding: passThroughFetchers["api.github.com"] },
+    ]);
+    expect(containerEvents).toEqual(["intercept", "intercept", "intercept", "start"]);
+    expect(startCalls).toEqual([
+      {
+        image: "registry.example/review-sandbox@sha256:abc",
+        instance: "basic",
+        enableInternet: false,
+      },
+    ]);
   });
 
   test("provision with llmProxy fails closed as misconfigured when the gateway or sandbox id is missing", async () => {
@@ -4944,7 +4967,10 @@ describe("SandboxV1 LLM proxy wiring", () => {
 
     reset();
     const noId = makeProxyDo({
-      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
     });
     expect(
       await noId.sandbox.provision(MARKER, {
@@ -4964,13 +4990,30 @@ describe("SandboxV1 LLM proxy wiring", () => {
       }),
     ).toEqual({ kind: "misconfigured", reason: "proxy_gateway_missing" });
     expect(startCalls).toEqual([]);
+
+    reset();
+    const noPassThrough = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+    });
+    expect(
+      await noPassThrough.sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured", reason: "proxy_gateway_missing" });
+    expect(interceptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
   });
 
   test("provision with llmProxy reports image_missing when no container image is bound", async () => {
     reset();
     const { sandbox, container } = makeProxyDo({
       sandboxId: "review-attempt-abc",
-      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
     });
     delete container.images.sandbox;
 
@@ -4988,7 +5031,10 @@ describe("SandboxV1 LLM proxy wiring", () => {
     reset();
     const { sandbox } = makeProxyDo({
       sandboxId: "review-attempt-abc",
-      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
       interceptError: new Error("intercept rejected"),
     });
 
