@@ -89,7 +89,7 @@ type ShellAuth =
   | { kind: "deny"; response: Response };
 
 function noSessionShell(c: SpaContext, locale: Locale): ShellAuth {
-  if (c.req.path === "/index.html" || c.req.path === "/dashboard/login") {
+  if (c.req.path === "/" || c.req.path === "/index.html" || c.req.path === "/dashboard/login") {
     return { kind: "shell", boot: { locale, login: null, name: null } };
   }
   return { kind: "redirect", location: "/dashboard/login" };
@@ -462,7 +462,7 @@ export function spaDispatch(): MiddlewareHandler<{ Bindings: Env; Variables: Das
     if (DASHBOARD_ROOT_PATHS.has(pathname) || (matchSpaRoute(pathname) && wantsHtml(accept))) {
       return serveSpaIndex(c);
     }
-    if (pathname === "/index.html") return serveSpaIndex(c);
+    if (pathname === "/" || pathname === "/index.html") return serveSpaIndex(c);
     if (isSpaAssetPath(pathname)) {
       const asset = await assets.fetch(new URL(c.req.url));
       if (!asset.ok) return withSecurityHeaders(asset as unknown as Response);

@@ -262,6 +262,7 @@ describe("SPA dispatch", () => {
         "/setup/*",
         "/api/billing/*",
         "/api/ops/*",
+        "/",
         "/index.html",
         "/admin.html",
       ]);
@@ -277,6 +278,70 @@ describe("SPA dispatch", () => {
     const body = await res.text();
     expect(body).toContain("window.__BOOT__=");
     expect(body).not.toContain(SPA_BOOT_MARKER);
+  });
+
+  test("GET / unauthed returns SPA shell with nonce CSP and security headers", async () => {
+    const { env, calls } = makeEnv();
+    const res = await worker.fetch(htmlGetRequest("/"), env);
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([{ method: "GET", pathname: "/index.html" }]);
+    expectBaseSecurityHeaders(res.headers, "root unauthed");
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    const csp = res.headers.get("content-security-policy");
+    const nonce = nonceOf(csp);
+    const scriptSrc = (csp ?? "")
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("script-src "));
+    expect(scriptSrc).toBe(`script-src 'self' 'nonce-${nonce}'`);
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    const body = await res.text();
+    expect(body).toContain(`<script nonce="${nonce}">window.__BOOT__=`);
+    const themeAt = body.indexOf('localStorage.getItem("mstar.dashboard.theme")');
+    const themeTagAt = body.lastIndexOf("<script", themeAt);
+    expect(themeTagAt).toBeGreaterThan(-1);
+    expect(body.slice(themeTagAt, themeTagAt + 60)).toContain(`<script nonce="${nonce}">`);
+    expect(body).not.toContain("<script>");
+    expect(body).not.toContain(SPA_BOOT_MARKER);
+  });
+
+  test("GET / authed returns SPA shell", async () => {
+    const { env, calls } = makeEnv({ DB: memberDbStub() });
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      htmlGetRequest("/", { Cookie: `${SESSION_COOKIE}=${session}` }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([{ method: "GET", pathname: "/index.html" }]);
+    expectBaseSecurityHeaders(res.headers, "root authed");
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    const csp = res.headers.get("content-security-policy");
+    const nonce = nonceOf(csp);
+    const scriptSrc = (csp ?? "")
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("script-src "));
+    expect(scriptSrc).toBe(`script-src 'self' 'nonce-${nonce}'`);
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    const body = await res.text();
+    expect(body).toContain(`<script nonce="${nonce}">window.__BOOT__=`);
+    expect(body).toContain('"login":"octocat"');
+    const themeAt = body.indexOf('localStorage.getItem("mstar.dashboard.theme")');
+    const themeTagAt = body.lastIndexOf("<script", themeAt);
+    expect(themeTagAt).toBeGreaterThan(-1);
+    expect(body.slice(themeTagAt, themeTagAt + 60)).toContain(`<script nonce="${nonce}">`);
+    expect(body).not.toContain("<script>");
+    expect(body).not.toContain(SPA_BOOT_MARKER);
+  });
+
+  test("HEAD / returns 200 with security headers", async () => {
+    const { env } = makeEnv();
+    const res = await worker.fetch(new Request("https://worker.local/", { method: "HEAD" }), env);
+    expect(res.status).toBe(200);
+    expectBaseSecurityHeaders(res.headers, "root head");
   });
 
   test("theme bootstrap precedes the injected boot and the bundle in the served shell", async () => {
