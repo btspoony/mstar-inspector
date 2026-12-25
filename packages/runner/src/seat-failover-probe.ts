@@ -1,5 +1,6 @@
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import { DEFAULT_COMPACTION_SETTINGS, resolveBudgetReserveTokens } from "@oh-my-pi/pi-agent-core/compaction";
+import { hasConfiguredProvider, type PoolManifest } from "../../shared/src/pool-manifest";
 
 /** The runtime's gates, in the order the retry walk applies them. */
 type ProbeGate = "registry" | "pool_key" | "context" | "eligible";
@@ -65,6 +66,7 @@ export function walkSeatGates(opts: {
   registry: ModelRegistry;
   chain: readonly string[];
   retryContextTokens?: number;
+  poolManifest?: PoolManifest;
 }): ProbeSelectorVerdict[] {
   const { registry } = opts;
   const selectors: ProbeSelectorVerdict[] = [];
@@ -94,7 +96,10 @@ export function walkSeatGates(opts: {
       reasoning: model.reasoning === true,
       input: [...(model.input ?? [])],
     };
-    const configured = registry.hasConfiguredAuth(model);
+    const configured =
+      opts.poolManifest !== undefined
+        ? hasConfiguredProvider(opts.poolManifest, provider)
+        : registry.hasConfiguredAuth(model);
     const fit = contextFit(metadata.contextWindow, opts.retryContextTokens);
     selectors.push({
       selector,

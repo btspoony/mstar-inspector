@@ -1730,6 +1730,86 @@ describe("runner input — proxyMode validation", () => {
   });
 });
 
+describe("runner input — poolManifest validation", () => {
+  const base = { capabilityHosts: [] };
+
+  test("accepts a well-formed manifest and keeps only provider/configured", () => {
+    const manifest = {
+      providers: [
+        { provider: "opencode-zen", configured: true },
+        { provider: "my-provider", configured: false },
+      ],
+    };
+    expect(parseRunnerInput({ ...base, poolManifest: manifest }).poolManifest).toEqual(manifest);
+  });
+
+  test("absent poolManifest stays absent", () => {
+    expect(parseRunnerInput(base).poolManifest).toBeUndefined();
+  });
+
+  test("rejects malformed or extra-keyed poolManifest", () => {
+    for (const poolManifest of [
+      null,
+      "providers",
+      [],
+      {},
+      { providers: {}, extra: true },
+      { providers: "x" },
+      { providers: [null] },
+      { providers: ["my-provider"] },
+      { providers: [{}] },
+      { providers: [{ provider: "", configured: true }] },
+      { providers: [{ provider: "   ", configured: true }] },
+      { providers: [{ provider: 7, configured: true }] },
+      { providers: [{ provider: "p", configured: "true" }] },
+      { providers: [{ provider: "p" }] },
+      { providers: [{ provider: "p", configured: true, extra: 1 }] },
+      { providers: [{ provider: "p", configured: true }], extra: 1 },
+    ]) {
+      expect(() => parseRunnerInput({ ...base, poolManifest })).toThrow(/poolManifest/);
+    }
+  });
+
+  test("chain attribution aligns pool_key with the manifest", async () => {
+    const chain = "my-custom/model-a";
+    process.env.OMP_REVIEW_MODEL = chain;
+    runtimeError = new Error("seat 0 failed: 400 You have insufficient credits");
+    const customProviders = [
+      {
+        provider_id: "my-custom",
+        base_url: "https://custom.example.invalid/v1",
+        api: "openai-completions",
+        model_ids: ["model-a"],
+      },
+    ];
+
+    const keyedButUnconfigured = writeInput({
+      capabilityHosts: OMP_HOSTS,
+      customProviders,
+      poolManifest: { providers: [{ provider: "my-custom", configured: false }] },
+    });
+    const dropped = await runCli(
+      ["--level", "quick", "--input", keyedButUnconfigured],
+      encodeCredentialPayload({ "my-custom": [sk("probe-manifest")] }),
+    );
+    expect(dropped.code).toBe(1);
+    expect(dropped.stderr).toContain("my-custom/model-a dropped at pool_key");
+
+    const unkeyedButConfigured = writeInput({
+      capabilityHosts: OMP_HOSTS,
+      customProviders,
+      poolManifest: { providers: [{ provider: "my-custom", configured: true }] },
+    });
+    const eligible = await runCli(
+      ["--level", "quick", "--input", unkeyedButConfigured],
+      encodeCredentialPayload({}),
+    );
+    expect(eligible.code).toBe(1);
+    expect(eligible.stderr).toContain("my-custom/model-a eligible");
+    expect(eligible.stderr).not.toContain("dropped at pool_key");
+  });
+});
+
 describe("runner entry — heartbeat", () => {
   test("emits runner_heartbeat every 30s and stops on request", () => {
     jest.useFakeTimers();

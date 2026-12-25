@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import "../helpers/cloudflare-workers-mock";
+import { providerKeyId } from "../../src/dashboard/app-config-store";
 import { TEST_KEY, failingDb } from "../helpers/consumer-fixtures";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
@@ -442,6 +443,10 @@ describe("the post-runner document and credential diagnostics", () => {
         expect.objectContaining({ data: expect.objectContaining({ state: "dropped" }) }),
       ]),
     );
+    const accepted = pools.find((event) => event.data?.state === "accepted");
+    const keyIds = accepted?.data?.key_ids;
+    expect(keyIds).toEqual([await providerKeyId("sk-opencode")]);
+    expect(keyIds).toEqual([expect.stringMatching(/^[0-9a-f]{16}$/)]);
     expect(events.filter((event) => event.event === "workflow_credentials_assembled")).toEqual([
       expect.objectContaining({
         data: {

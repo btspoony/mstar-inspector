@@ -14,6 +14,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { CapabilityHost, CustomProviderDeclaration } from "../../packages/shared/src/runtime";
+import type { PoolManifest } from "../../packages/shared/src/pool-manifest";
 import { writePerReviewModelsYaml } from "../../packages/runner/src/models-synthesis";
 import { createInMemoryAuthStorage } from "../../packages/runner/src/runner";
 import { parseModelSelectors } from "../../packages/runner/src/runtime-omp";
@@ -31,6 +32,7 @@ async function probeSeatFailover(input: {
   customProviders?: readonly CustomProviderDeclaration[];
   pool: Record<string, readonly string[]>;
   retryContextTokens: number;
+  poolManifest?: PoolManifest;
 }): Promise<{ selectors: ProbeSelectorVerdict[]; droppedCandidate: ProbeSelectorVerdict | null }> {
   const chain = parseModelSelectors(input.chain);
   const agentDir = await writePerReviewModelsYaml(input.capabilityHosts, input.customProviders ?? []);
@@ -44,7 +46,12 @@ async function probeSeatFailover(input: {
         );
       }
       const registry = new ModelRegistry(authStorage, join(agentDir, "models.yml"));
-      const selectors = walkSeatGates({ registry, chain, retryContextTokens: input.retryContextTokens });
+      const selectors = walkSeatGates({
+        registry,
+        chain,
+        retryContextTokens: input.retryContextTokens,
+        ...(input.poolManifest === undefined ? {} : { poolManifest: input.poolManifest }),
+      });
       return { selectors, droppedCandidate: selectors.find((verdict) => verdict.gate !== "eligible") ?? null };
     } finally {
       authStorage.close();
@@ -153,6 +160,48 @@ describe("seat failover probe — the three gates stay distinguishable", () => {
     expect(verdict.poolKey.configured).toBe(true);
     expect(verdict.context.fits).toBe(true);
     expect(report.droppedCandidate).toBeNull();
+  });
+
+  test("poolManifest configured false drops a registry-keyed provider at pool_key", async () => {
+    const report = await probeSeatFailover({
+      chain: "my-gateway/model-a",
+      capabilityHosts: HOSTS,
+      customProviders: [DECL],
+      pool: { "my-gateway": [FAKE_KEY] },
+      retryContextTokens: 50_000,
+      poolManifest: { providers: [{ provider: "my-gateway", configured: false }] },
+    });
+    const verdict = report.selectors[0]!;
+    expect(verdict.gate).toBe("pool_key");
+    expect(verdict.poolKey.configured).toBe(false);
+  });
+
+  test("poolManifest configured true keeps a provider with no registry auth eligible or at context", async () => {
+    const report = await probeSeatFailover({
+      chain: "my-gateway/model-a",
+      capabilityHosts: HOSTS,
+      customProviders: [DECL],
+      pool: {},
+      retryContextTokens: 50_000,
+      poolManifest: { providers: [{ provider: "my-gateway", configured: true }] },
+    });
+    const verdict = report.selectors[0]!;
+    expect(verdict.gate).toBe("eligible");
+    expect(verdict.poolKey.configured).toBe(true);
+
+    const oversized = await probeSeatFailover({
+      chain: "my-gateway/model-a",
+      capabilityHosts: HOSTS,
+      customProviders: [
+        { ...DECL, model_ids: ["model-a"], models_meta: { "model-a": { contextWindow: 1_000, maxTokens: 128 } } },
+      ],
+      pool: {},
+      retryContextTokens: 50_000,
+      poolManifest: { providers: [{ provider: "my-gateway", configured: true }] },
+    });
+    const contextVerdict = oversized.selectors[0]!;
+    expect(contextVerdict.gate).toBe("context");
+    expect(contextVerdict.poolKey.configured).toBe(true);
   });
 
   test("the three gates are INDEPENDENT: only the deciding evidence differs between them", async () => {

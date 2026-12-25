@@ -6,6 +6,7 @@ import type { FailureCode } from "../contracts/failure-codes";
 import type { AttemptEventInput } from "../contracts/log-event";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
+  providerKeyId,
   type CustomProviderConsumerConfig,
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
@@ -27,7 +28,9 @@ import {
 } from "../../packages/shared/src/capability-token";
 import { LLM_PROXY_HOST, proxyBaseUrl } from "../../packages/shared/src/provider-auth";
 import { validateUpstreamBaseUrl } from "../../packages/shared/src/upstream-url";
-import { getLlmProxyEnabled } from "../dashboard/runtime-config-store";
+import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
+import { buildPoolManifest } from "../../packages/shared/src/pool-manifest";
+import { getLlmProxyEnabled, getLlmProxyPolicy } from "../dashboard/runtime-config-store";
 import {
   LEGACY_BUILTIN_RUNTIME_IDS,
   PROVIDER_CATALOG,
@@ -1247,6 +1250,7 @@ export type PreparedReviewAttempt = {
   token: string;
   cmds: GitOpsCommands;
   headSha: string;
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
 };
 
 /** What the paid step left in the container for collection. */
@@ -1902,9 +1906,6 @@ const LLM_PROXY_CA_CERT_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.c
 /** Capability tokens outlive the attempt deadline briefly so a request already
  * in flight at the cutoff is not cut off by clock skew. */
 const CAPABILITY_EXPIRY_SKEW_MS = 60_000;
-/** Upper bound on proxied model calls per attempt; a review is deadline-bound
- * well below this, so the cap only stops runaway retry loops. */
-const CAPABILITY_MAX_CALLS = 10_000;
 
 /**
  * Per-App AI configuration for the runner exec env. `keys` maps provider id
@@ -2204,26 +2205,33 @@ function legacyProviderSkipReason(
   return legacyLaneSkipReason(runtimeId, catalogLanes(entry));
 }
 
-/** Fail closed when the App's model chain names a legacy provider the proxy
- * refused to expose, naming the provider and the refusal reason. */
+/** Fail closed when the App's model chain or a role override names a legacy
+ * provider the proxy refused to expose, naming the provider and the refusal reason. */
 function assertCapabilityChainSupported(
   appCfg: RunnerAppConfig,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
   attemptId: string,
+  modelOverrides?: Record<string, string>,
 ): void {
   const { chain } = effectiveModelChain(appCfg);
-  if (chain === undefined) return;
+  const chains: string[] = chain === undefined ? [] : [chain];
+  for (const overrideChain of Object.values(modelOverrides ?? {})) {
+    const trimmed = overrideChain.trim();
+    if (trimmed !== "") chains.push(trimmed);
+  }
   const customIds = new Set((customProviders ?? []).map((provider) => provider.provider_id));
-  for (const segment of chain.split(",")) {
-    const selector = segment.trim();
-    if (selector === "") continue;
-    const provider = selector.split("/")[0] ?? "";
-    if (provider === "" || customIds.has(provider) || BUILTIN_PROVIDER_IDS[provider] !== true) continue;
-    const reason = legacyProviderSkipReason(provider, runtimeProviderId(provider));
-    if (reason !== undefined) {
-      throw new ConfigUnresolvedError(
-        `attempt ${attemptId}: provider ${provider} is not supported by the LLM proxy (${reason})`,
-      );
+  for (const candidate of chains) {
+    for (const segment of candidate.split(",")) {
+      const selector = segment.trim();
+      if (selector === "") continue;
+      const provider = selector.split("/")[0] ?? "";
+      if (provider === "" || customIds.has(provider) || BUILTIN_PROVIDER_IDS[provider] !== true) continue;
+      const reason = legacyProviderSkipReason(provider, runtimeProviderId(provider));
+      if (reason !== undefined) {
+        throw new ConfigUnresolvedError(
+          `attempt ${attemptId}: provider ${provider} is not supported by the LLM proxy (${reason})`,
+        );
+      }
     }
   }
 }
@@ -2322,6 +2330,8 @@ async function prepareCapabilityPlan(
   deadlineMs: number,
   log: AttemptLog,
   botId: string | undefined,
+  policy: LlmProxyPolicy,
+  modelOverrides?: Record<string, string>,
 ): Promise<CapabilityPlan> {
   if (typeof botId !== "string" || botId === "") {
     throw new ConfigUnresolvedError(
@@ -2335,7 +2345,7 @@ async function prepareCapabilityPlan(
     log,
     fields,
   );
-  assertCapabilityChainSupported(appCfg, customProviders, attemptId);
+  assertCapabilityChainSupported(appCfg, customProviders, attemptId, modelOverrides);
   const credentialProviderIds = capabilityCredentialProviderIds(
     appCfg,
     customProviders,
@@ -2349,7 +2359,8 @@ async function prepareCapabilityPlan(
     tokenDigest: digest,
     providers,
     models,
-    maxCalls: CAPABILITY_MAX_CALLS,
+    maxCalls: policy.maxCallsPerAttempt,
+    policy,
     expiresAt: deadlineMs + CAPABILITY_EXPIRY_SKEW_MS,
   };
   return { token, record, builtinProviders, credentialProviderIds };
@@ -2367,14 +2378,14 @@ async function prepareCapabilityPlan(
  * is `undefined` when nothing was transported (the keyless run shape). Key
  * values live only in this payload and are never logged.
  */
-function buildRunnerCredentials(
+async function buildRunnerCredentials(
   appCfg: RunnerAppConfig,
   log?: AttemptLog,
   fields?: AttemptLogFields,
   customProviders?: readonly CustomProviderConsumerConfig[],
   attemptId?: string,
   capability?: { token: string; providerIds: readonly string[] },
-): { payload: string | undefined; keyValues: string[] } {
+): Promise<{ payload: string | undefined; keyValues: string[] }> {
   if (capability !== undefined) {
     const tokens: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const provider of capability.providerIds) tokens[provider] = capability.token;
@@ -2390,7 +2401,11 @@ function buildRunnerCredentials(
   const pools: CredentialPools = Object.create(null) as CredentialPools;
   const keyValues: string[] = [];
   let appKeys = 0;
-  const addPool = (provider: string, rawKeys: readonly string[], source: "app" | "custom"): number => {
+  const addPool = async (
+    provider: string,
+    rawKeys: readonly string[],
+    source: "app" | "custom",
+  ): Promise<number> => {
     const keys = rawKeys.filter((key) => key.trim() !== "");
     if (keys.length === 0) return 0;
     // Two stored ids can canonicalize to one runtime id: their pools merge
@@ -2407,7 +2422,13 @@ function buildRunnerCredentials(
       source: "workflow",
       event: "workflow_credential_pool",
       phase: "prepare",
-      data: { provider, key_source: source, state: "accepted", key_count: keys.length },
+      data: {
+        provider,
+        key_source: source,
+        state: "accepted",
+        key_count: keys.length,
+        key_ids: await Promise.all(keys.map(providerKeyId)),
+      },
     });
     return keys.length;
   };
@@ -2429,12 +2450,12 @@ function buildRunnerCredentials(
       });
       continue;
     }
-    appKeys += addPool(runtimeProviderId(provider), keys, "app");
+    appKeys += await addPool(runtimeProviderId(provider), keys, "app");
   }
   for (const decl of customProviders ?? []) {
     // A declaration's pool stays under its own id: its models.yml provider is
     // that id, and rewriting it would smuggle a custom id into a builtin pool.
-    if (addPool(decl.provider_id, decl.api_keys, "custom") === 0 && emit) {
+    if ((await addPool(decl.provider_id, decl.api_keys, "custom")) === 0 && emit) {
       log.warn(
         { ...fields, provider: decl.provider_id, key_source: "custom" },
         "custom provider key pool is empty — no keys transported",
@@ -3185,9 +3206,11 @@ export async function prepareReviewAttempt(input: {
   );
   progress.failureStage = "sandbox";
   const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
+  const llmProxyPolicy = await getLlmProxyPolicy(deps.env.DB);
+  const llmProxy = { enabled: llmProxyEnabled.value, policy: llmProxyPolicy.value };
   const provisioned = await sandbox.provision(marker, {
     deadlineEpochMs: Date.now() + provisionMs,
-    ...(llmProxyEnabled.value ? { llmProxy: { host: LLM_PROXY_HOST } } : {}),
+    ...(llmProxy.enabled ? { llmProxy: { host: LLM_PROXY_HOST } } : {}),
   });
   if (provisioned.kind === "retired") {
     throw new AttemptRetiredError(
@@ -3195,9 +3218,13 @@ export async function prepareReviewAttempt(input: {
     );
   }
   if (provisioned.kind === "misconfigured") {
-    throw new ConfigUnresolvedError(
-      `attempt ${attemptId}: no container image is bound for its slot — nothing was started`,
-    );
+    const message =
+      provisioned.reason === "proxy_gateway_missing"
+        ? `attempt ${attemptId}: the LLM proxy gateway binding is unavailable — nothing was started`
+        : provisioned.reason === "proxy_intercept_failed"
+          ? `attempt ${attemptId}: the LLM proxy outbound intercept could not be registered — nothing was started`
+          : `attempt ${attemptId}: no container image is bound for its slot — nothing was started`;
+    throw new ConfigUnresolvedError(message);
   }
   if (provisioned.kind === "unavailable") {
     throw new ContainerUnavailableError(
@@ -3230,7 +3257,7 @@ export async function prepareReviewAttempt(input: {
   if (rev.exitCode !== 0 || rev.stdout.trim() === "") {
     throw new Error(`cannot resolve head sha: git exit ${rev.exitCode}, stdout ${rev.stdout.length}B`);
   }
-  return { sandbox, token, cmds, headSha: rev.stdout.trim() };
+  return { sandbox, token, cmds, headSha: rev.stdout.trim(), llmProxy };
 }
 
 /**
@@ -3355,6 +3382,7 @@ export type RunReviewAttemptInput = {
   decision?: { providerConfigDigest: string };
   targetId?: string;
   usageWorkspaceId?: string;
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
 };
 
 export type PaidLaunch = {
@@ -3493,8 +3521,12 @@ export async function launchReviewRunner(
   const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
   const runnerModelOverrides = runnerProvider.modelOverrides;
   const runnerCustomProviders = runnerProvider.customProviders;
-  const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
-  const capability = llmProxyEnabled.value
+  const llmProxy =
+    input.llmProxy ?? {
+      enabled: (await getLlmProxyEnabled(deps.env.DB)).value,
+      policy: (await getLlmProxyPolicy(deps.env.DB)).value,
+    };
+  const capability = llmProxy.enabled
     ? await prepareCapabilityPlan(
         appCfg,
         customProviders,
@@ -3503,6 +3535,8 @@ export async function launchReviewRunner(
         deadlineMs,
         deps.log,
         botId,
+        llmProxy.policy,
+        modelOverrides,
       )
     : undefined;
   const runnerProxyCustomProviders =
@@ -3526,6 +3560,9 @@ export async function launchReviewRunner(
       ? { customProviders: runnerProxyCustomProviders }
       : {}),
     ...(proxyMode !== undefined ? { proxyMode } : {}),
+    ...(capability !== undefined
+      ? { poolManifest: buildPoolManifest(capability.credentialProviderIds) }
+      : {}),
     tokenUsageNonce,
   };
   // NEW admissions fetch the snapshot themselves from short-lived private URLs:
@@ -3691,7 +3728,7 @@ export async function launchReviewRunner(
     attemptId,
     capability === undefined ? undefined : { llmProxy: true },
   );
-  const credentials = buildRunnerCredentials(
+  const credentials = await buildRunnerCredentials(
     appCfg,
     deps.log,
     fields,
