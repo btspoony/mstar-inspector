@@ -184,10 +184,7 @@ async function mountShare(
   gate?: Promise<void>,
   /** What the page's reload does when the section asks for one. Defaults to the
    * successful landing: paint the post-write scope and answer true. */
-  reload: (next: "owned" | "shared") => Promise<boolean> = async (next) => {
-    await paint(next === "owned" ? "shared" : "owned");
-    return true;
-  },
+  reload?: (next: "owned" | "shared") => Promise<boolean>,
 ) {
   const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps/1");
   const container = win.document.createElement("div");
@@ -217,12 +214,20 @@ async function mountShare(
           app: { scope: next },
           onReload: () => {
             reloads.push(1);
-            return reload(next);
+            return reloadFn(next);
           },
         }),
       );
     });
   }
+  // A default reload is resolved after `paint` exists: a parameter default
+  // cannot reach a declaration in the function body.
+  const reloadFn =
+    reload ??
+    (async (next: "owned" | "shared") => {
+      await paint(next === "owned" ? "shared" : "owned");
+      return true;
+    });
   // A setup failure must leave nothing behind: the mounted root and the installed
   // window would both leak into the next test otherwise.
   try {
