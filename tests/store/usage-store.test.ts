@@ -1420,6 +1420,114 @@ describe("serving-segment execution tokens", () => {
     expect(await hasUsageEventForAttempt(db, "att-2")).toBe(true);
     expect(await hasUsageEventForAttempt(db, "att-")).toBe(false);
   });
+
+  test("hasUsageEventForAttempt handles UUID and >60-char attempt IDs with exact boundaries and case sensitivity", async () => {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    const insert = db.raw.prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+       VALUES ('review-1', ?, ?, 'default', ?, 1, 'shared', 'bot-usage')`,
+    );
+    const uuidAttempt = "bc9155ca-544e-4995-99ae-de9f2efc10ac";
+    const uuidSegment = "7f1c2e3d-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+    const longId = "attempt-" + "x".repeat(56);
+    const longSegmentId = "attempt-" + "y".repeat(56);
+    expect(longId.length).toBeGreaterThan(60);
+    expect(longSegmentId.length).toBeGreaterThan(60);
+
+    // Non-matching sibling, empty-botId, ';'-boundary, and uppercase variants
+    let seq = 1;
+    for (const token of [
+      `usage-attempt:${uuidAttempt}2`,
+      `usage-attempt:${uuidAttempt}-extra`,
+      `usage-segment:${uuidAttempt}:`,
+      `usage-segment:${uuidAttempt};bot-a`,
+      `usage-segment:${uuidAttempt.toUpperCase()}:bot-a`,
+      `usage-attempt:${uuidAttempt.toUpperCase()}`,
+      `usage-segment:${uuidAttempt}2:bot-a`,
+      `usage-segment:${uuidAttempt}-extra:bot-a`,
+      `usage-segment:${longId}:`,
+      `usage-segment:${longId};bot-a`,
+      `usage-attempt:${longId}2`,
+      `usage-segment:${longId}-extra:bot-a`,
+    ]) {
+      insert.run(seq++, token, AT);
+    }
+
+    expect(await hasUsageEventForAttempt(db, uuidAttempt)).toBe(false);
+    expect(await hasUsageEventForAttempt(db, longId)).toBe(false);
+
+    // Exact attempt token matches for both UUID and >60-char attemptId
+    insert.run(seq++, `usage-attempt:${uuidAttempt}`, AT);
+    insert.run(seq++, `usage-attempt:${longId}`, AT);
+    expect(await hasUsageEventForAttempt(db, uuidAttempt)).toBe(true);
+    expect(await hasUsageEventForAttempt(db, longId)).toBe(true);
+
+    // Non-empty segment token matches for both UUID and >60-char attemptId
+    expect(await hasUsageEventForAttempt(db, uuidSegment)).toBe(false);
+    expect(await hasUsageEventForAttempt(db, longSegmentId)).toBe(false);
+    insert.run(seq++, `usage-segment:${uuidSegment}:bot-a`, AT);
+    insert.run(seq++, `usage-segment:${longSegmentId}:bot-a`, AT);
+    expect(await hasUsageEventForAttempt(db, uuidSegment)).toBe(true);
+    expect(await hasUsageEventForAttempt(db, longSegmentId)).toBe(true);
+    expect(await hasUsageEventForAttempt(db, uuidSegment.toUpperCase())).toBe(false);
+  });
+
+  test("hasUsageEventForAttempt matches LIKE wildcard characters literally", async () => {
+    const db = createMigratedTestD1();
+    seedUsageBot(db);
+    const insert = db.raw.prepare(
+      `INSERT INTO usage_events (review_id, seq, execution_token, workspace_id, occurred_at, rp, source, bot_id)
+       VALUES ('review-1', ?, ?, 'default', ?, 1, 'shared', 'bot-usage')`,
+    );
+
+    insert.run(1, "usage-segment:attX1:bot-a", AT);
+    insert.run(2, "usage-segment:attXYZ1:bot-a", AT);
+
+    expect(await hasUsageEventForAttempt(db, "att_1")).toBe(false);
+    expect(await hasUsageEventForAttempt(db, "att%1")).toBe(false);
+
+    insert.run(3, "usage-segment:att_1:bot-a", AT);
+    insert.run(4, "usage-segment:att%1:bot-a", AT);
+
+    expect(await hasUsageEventForAttempt(db, "att_1")).toBe(true);
+    expect(await hasUsageEventForAttempt(db, "att%1")).toBe(true);
+  });
+
+  test("hasUsageEventForAttempt never executes LIKE or GLOB SQL", async () => {
+    const db = createMigratedTestD1();
+    const sqls: string[] = [];
+    const wrapped: D1Like = {
+      ...db,
+      prepare(sql: string): D1StatementLike {
+        sqls.push(sql);
+        return db.prepare(sql);
+      },
+    };
+
+    expect(await hasUsageEventForAttempt(wrapped, "bc9155ca-544e-4995-99ae-de9f2efc10ac")).toBe(
+      false,
+    );
+    expect(sqls.length).toBeGreaterThan(0);
+    expect(sqls.some((sql) => /\b(LIKE|GLOB)\b/i.test(sql))).toBe(false);
+  });
+
+  test("hasUsageEventForAttempt uses covering index usage_events_execution_token without a table scan", () => {
+    const db = createMigratedTestD1();
+    const planRows = db.raw
+      .query(
+        `EXPLAIN QUERY PLAN
+         SELECT 1 AS present FROM usage_events
+          WHERE execution_token = ?1
+             OR (execution_token > ?2 AND execution_token < ?3)
+          LIMIT 1`,
+      )
+      .all() as Array<{ detail: string }>;
+    const plan = planRows.map((row) => row.detail).join(" | ");
+
+    expect(plan).toContain("USING COVERING INDEX usage_events_execution_token");
+    expect(plan).not.toContain("SCAN usage_events");
+  });
 });
 
 describe("chargeUsage — serving-segment guard and attribution", () => {
