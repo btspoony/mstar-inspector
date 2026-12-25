@@ -270,6 +270,7 @@ const DEFAULT_CHECK_PROGRESS = {
 
 const DEFAULT_PRO_APP_LIMIT = { value: 5, min: 1, max: 100, degraded: false };
 const DEFAULT_BILLING_GRACE = { hours: 72, min: 1, max: 720, degraded: false };
+const DEFAULT_GATE_SECRETS_RETENTION = { value: 168, min: 1, max: 720, degraded: false };
 const DEFAULT_BILLING_LOW_BALANCE = { percent: 80, min: 1, max: 99, degraded: false };
 
 const DEFAULT_ADMISSION_DROPS = {
@@ -480,6 +481,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       llmProxyPolicy: { value: DEFAULT_LLM_PROXY_POLICY, bounds: LLM_PROXY_POLICY_FIELDS, degraded: false },
       freeSharedBotMinGithubAgeDays: { value: 30, min: 0, max: 3650, degraded: false },
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
+      gateSecretsRetentionHours: DEFAULT_GATE_SECRETS_RETENTION,
       billingLowBalanceWarnPercent: DEFAULT_BILLING_LOW_BALANCE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,
@@ -517,6 +519,7 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       llmProxyPolicy: { value: DEFAULT_LLM_PROXY_POLICY, bounds: LLM_PROXY_POLICY_FIELDS, degraded: false },
       freeSharedBotMinGithubAgeDays: { value: 30, min: 0, max: 3650, degraded: false },
       billingPastDueGraceHours: DEFAULT_BILLING_GRACE,
+      gateSecretsRetentionHours: DEFAULT_GATE_SECRETS_RETENTION,
       billingLowBalanceWarnPercent: DEFAULT_BILLING_LOW_BALANCE,
       checkBudgets: DEFAULT_CHECK_BUDGETS,
       commentClaim: DEFAULT_COMMENT_CLAIM,

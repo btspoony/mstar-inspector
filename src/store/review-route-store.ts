@@ -2040,7 +2040,7 @@ export async function finishSettlementCleanup(
 }
 
 /** One row's own shape: still open, no completed settlement and no named dead letter. */
-function settlementOpenSql(alias: string): string {
+export function settlementOpenSql(alias: string): string {
   return `${alias}.settled_ms IS NULL AND ${alias}.settlement_dead_letter IS NULL`;
 }
 /**

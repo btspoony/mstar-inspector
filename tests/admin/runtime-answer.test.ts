@@ -595,6 +595,105 @@ describe("runtime past-due grace setting", () => {
   });
 });
 
+describe("runtime gate secrets retention setting", () => {
+  async function readPayload(db: TestD1): Promise<Record<string, unknown>> {
+    const res = await worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/runtime", {
+        headers: { Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}` },
+      }),
+      envFor(db),
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  async function patch(db: TestD1, body: unknown): Promise<Response> {
+    return worker.fetch(
+      new Request("https://worker.local/_internal_admin/api/runtime", {
+        method: "PATCH",
+        headers: {
+          Cookie: `${SESSION_COOKIE}=${await createSessionValue(OPERATOR, null, SESSION_SECRET)}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      envFor(db),
+    );
+  }
+
+  test("the absent row reports the 168-hour default and the 1..720 bounds", async () => {
+    const body = await readPayload(fixture());
+    expect(body.gateSecretsRetentionHours).toEqual({
+      value: 168,
+      min: 1,
+      max: 720,
+      degraded: false,
+    });
+  });
+
+  test("one accepted value stores, echoes and audits exactly one setting", async () => {
+    const db = fixture();
+    const res = await patch(db, { gateSecretsRetentionHours: 24 });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ gateSecretsRetentionHours: 24 });
+    expect((await readPayload(db)).gateSecretsRetentionHours).toMatchObject({
+      value: 24,
+      min: 1,
+      max: 720,
+      degraded: false,
+    });
+
+    const audit = db.raw
+      .query("SELECT action, target_id, detail_json FROM platform_audit_events ORDER BY rowid DESC LIMIT 1")
+      .get() as { action: string; target_id: string; detail_json: string };
+    expect(audit.action).toBe("runtime.gate_secrets_retention_hours.set");
+    expect(audit.target_id).toBe("platform.gate_secrets_retention_hours");
+    expect(JSON.parse(audit.detail_json)).toEqual({ before: null, after: 24 });
+  });
+
+  test("the bounds 1 and 720 are accepted", async () => {
+    const db = fixture();
+    expect((await patch(db, { gateSecretsRetentionHours: 1 })).status).toBe(200);
+    expect((await readPayload(db)).gateSecretsRetentionHours).toMatchObject({ value: 1 });
+    expect((await patch(db, { gateSecretsRetentionHours: 720 })).status).toBe(200);
+    expect((await readPayload(db)).gateSecretsRetentionHours).toMatchObject({ value: 720 });
+  });
+
+  test("an out-of-range or non-integer value writes nothing", async () => {
+    const db = fixture();
+    for (const body of [
+      { gateSecretsRetentionHours: 0 },
+      { gateSecretsRetentionHours: 721 },
+      { gateSecretsRetentionHours: 1.5 },
+      { gateSecretsRetentionHours: "24" },
+      { gateSecretsRetentionHours: null },
+    ]) {
+      const res = await patch(db, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(
+      db.raw
+        .query(
+          "SELECT COUNT(*) AS n FROM review_runtime_settings WHERE key = 'platform.gate_secrets_retention_hours'",
+        )
+        .get(),
+    ).toEqual({ n: 0 });
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get(),
+    ).toEqual({ n: 0 });
+  });
+
+  test("the route refuses a body carrying a second setting beside the retention", async () => {
+    const db = fixture();
+    const res = await patch(db, { gateSecretsRetentionHours: 24, concurrency: 40 });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("exactly one");
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM platform_audit_events").get(),
+    ).toEqual({ n: 0 });
+  });
+});
+
 describe("GET/PATCH /_internal_admin/api/runtime reviewSignal", () => {
   async function readPayload(db: TestD1): Promise<Record<string, unknown>> {
     const res = await worker.fetch(

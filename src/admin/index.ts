@@ -32,6 +32,8 @@ import {
   DRAIN_CUSHION_MIN,
   FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MAX,
   FREE_SHARED_BOT_MIN_GITHUB_AGE_DAYS_MIN,
+  GATE_SECRETS_RETENTION_HOURS_MAX,
+  GATE_SECRETS_RETENTION_HOURS_MIN,
   LIVENESS_HEARTBEAT_TIMEOUT_MAX_MS,
   LIVENESS_HEARTBEAT_TIMEOUT_MIN_MS,
   LOST_REPLY_SETTLE_MAX_MS,
@@ -74,6 +76,7 @@ import {
   parseDrainCushion,
   parseFreeSharedBotAllowed,
   parseFreeSharedBotMinGithubAgeDays,
+  parseGateSecretsRetention,
   parseLivenessHeartbeatTimeout,
   parseLlmProxyEnabled,
   parseLlmProxyPolicySetting,
@@ -103,6 +106,7 @@ import {
   setDrainCushion,
   setFreeSharedBotAllowed,
   setFreeSharedBotMinGithubAgeDays,
+  setGateSecretsRetentionHours,
   setLivenessHeartbeatTimeoutMs,
   setLlmProxyEnabled,
   setLlmProxyPolicy,
@@ -403,6 +407,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const llmProxyEnabled = parseLlmProxyEnabled(settings);
   const llmProxyPolicy = parseLlmProxyPolicySetting(settings);
   const billingGrace = parseBillingPastDueGrace(settings);
+  const gateSecretsRetention = parseGateSecretsRetention(settings);
   const lowBalanceWarn = parseBillingLowBalanceWarnPercent(settings);
   const budgets = parseCheckBudgets(settings);
   const claim = parseCommentClaimSettings(settings);
@@ -474,6 +479,12 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       min: BILLING_PAST_DUE_GRACE_MIN,
       max: BILLING_PAST_DUE_GRACE_MAX,
       degraded: billingGrace.degraded,
+    },
+    gateSecretsRetentionHours: {
+      value: gateSecretsRetention.hours,
+      min: GATE_SECRETS_RETENTION_HOURS_MIN,
+      max: GATE_SECRETS_RETENTION_HOURS_MAX,
+      degraded: gateSecretsRetention.degraded,
     },
     billingLowBalanceWarnPercent: {
       percent: lowBalanceWarn.percent,
@@ -701,6 +712,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawLlmProxyPolicy: unknown;
   let rawBillingGrace: unknown;
   let rawBillingLowBalanceWarn: unknown;
+  let rawGateSecretsRetentionHours: unknown;
   try {
     const body = (await c.req.json()) as {
       concurrency?: unknown;
@@ -729,6 +741,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       llmProxyPolicy?: unknown;
       billingPastDueGraceHours?: unknown;
       billingLowBalanceWarnPercent?: unknown;
+      gateSecretsRetentionHours?: unknown;
     };
     concurrency = body.concurrency;
     rawWorkspaceConcurrency = body.workspaceConcurrency;
@@ -756,6 +769,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawLlmProxyPolicy = body.llmProxyPolicy;
     rawBillingGrace = body.billingPastDueGraceHours;
     rawBillingLowBalanceWarn = body.billingLowBalanceWarnPercent;
+    rawGateSecretsRetentionHours = body.gateSecretsRetentionHours;
   } catch {
   }
   if (rawRouteWorkflow !== undefined) {
@@ -794,12 +808,13 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawLlmProxyPolicy,
       rawBillingGrace,
       rawBillingLowBalanceWarn,
+      rawGateSecretsRetentionHours,
     ].filter((value) => value !== undefined).length > 1
   ) {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent | llmProxyPolicy",
+          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent | llmProxyPolicy | gateSecretsRetentionHours",
       },
       400,
     );
@@ -1202,6 +1217,28 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     try {
       return c.json({
         billingPastDueGraceHours: await setBillingPastDueGrace(db, rawBillingGrace, login),
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawGateSecretsRetentionHours !== undefined) {
+    if (typeof rawGateSecretsRetentionHours !== "number") {
+      return c.json(
+        {
+          error: `body must be { gateSecretsRetentionHours: <integer in ${GATE_SECRETS_RETENTION_HOURS_MIN}..${GATE_SECRETS_RETENTION_HOURS_MAX}> }`,
+        },
+        400,
+      );
+    }
+    try {
+      return c.json({
+        gateSecretsRetentionHours: await setGateSecretsRetentionHours(
+          db,
+          rawGateSecretsRetentionHours,
+          login,
+        ),
       });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
