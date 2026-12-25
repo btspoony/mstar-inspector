@@ -1251,7 +1251,9 @@ async function deepAssignment(input: AgentRuntimeRunInput, pluginRoot: string): 
 
 function seatModelChain(input: AgentRuntimeRunInput): string[] {
   const seatOverride = input.modelOverrides?.["mstar-review-seat"];
-  if (seatOverride !== undefined && seatOverride.trim() !== "") return [seatOverride];
+  if (seatOverride !== undefined && seatOverride.trim() !== "") {
+    return parseModelSelectors(seatOverride);
+  }
   return [...input.modelSelectors];
 }
 

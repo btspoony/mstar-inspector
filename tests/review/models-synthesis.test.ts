@@ -569,3 +569,123 @@ describe("proxy mode (llm-proxy.internal models.yml)", () => {
     expect(merged).toContain('    baseUrl: "https://llm-proxy.internal/my-provider"');
   });
 });
+
+describe("proxy alias mode (alias-only models.yml)", () => {
+  const ALIAS_MODE = {
+    host: "llm-proxy.internal",
+    aliases: [
+      {
+        alias: "b0-opencode-zen",
+        api: "openai-completions",
+        models: [
+          { id: "zen-completions", api: "openai-completions" },
+          { id: "zen-anthropic", api: "anthropic-messages" },
+        ],
+      },
+      {
+        alias: "b0-openrouter",
+        api: null,
+        wideScopeModelIds: ["openai/gpt-5"],
+      },
+      {
+        alias: "b1-my-custom",
+        api: "openai-completions",
+        models: [
+          {
+            id: "custom-model",
+            name: 'My "Model"',
+            reasoning: true,
+            input: ["text", "image"],
+            contextWindow: 128000,
+            maxTokens: 8192,
+          },
+          { id: "bare-model" },
+        ],
+      },
+    ],
+  };
+
+  test("emits providers: with one block per alias and no base hosts", () => {
+    const yaml = capabilityHostsYaml([ARK_PLAN_HOST], ALIAS_MODE);
+    expect(
+      yaml.startsWith(
+        [
+          "providers:",
+          "  b0-opencode-zen:",
+          '    baseUrl: "https://llm-proxy.internal/b0-opencode-zen"',
+          "    api: openai-completions",
+          "    auth: oauth",
+          "    models:",
+          '      - id: "zen-completions"',
+          '        api: "openai-completions"',
+          "        preferWebsockets: false",
+          '      - id: "zen-anthropic"',
+          '        api: "anthropic-messages"',
+          "        preferWebsockets: false",
+          "  b0-openrouter:",
+          '    baseUrl: "https://llm-proxy.internal/b0-openrouter"',
+          "    auth: oauth",
+          "    modelOverrides:",
+          '      "openai/gpt-5":',
+          "        preferWebsockets: false",
+          "  b1-my-custom:",
+          '    baseUrl: "https://llm-proxy.internal/b1-my-custom"',
+          "    api: openai-completions",
+          "    auth: oauth",
+          "    models:",
+          '      - id: "custom-model"',
+          '        name: "My \\"Model\\""',
+          "        reasoning: true",
+          '        input: ["text", "image"]',
+          "        contextWindow: 128000",
+          "        maxTokens: 8192",
+          "        preferWebsockets: false",
+          '      - id: "bare-model"',
+          "        preferWebsockets: false",
+        ].join("\n"),
+      ),
+    ).toBe(true);
+    expect(yaml).not.toContain("ark:");
+    expect(yaml).not.toContain("https://ark.cn-beijing.volces.com");
+    expect(yaml).not.toMatch(/^\s*apiKey:/m);
+  });
+
+  test("synthesizeModelsYaml ignores base hosts and custom providers and is deterministic", () => {
+    const first = synthesizeModelsYaml(BASE_YAML, [CUSTOM], undefined, ALIAS_MODE);
+    const second = synthesizeModelsYaml(BASE_YAML, [CUSTOM], undefined, ALIAS_MODE);
+    expect(first).toBe(second);
+    expect(first).toBe(capabilityHostsYaml([], ALIAS_MODE));
+    expect(first).not.toContain("ark:");
+    expect(first).not.toContain("my-provider");
+    expect(first).not.toContain("https://my-provider.example.com/v1");
+    expect(first.match(/^    auth: oauth$/gm)).toHaveLength(3);
+    expect(first.match(/^        preferWebsockets: false$/gm)).toHaveLength(5);
+  });
+
+  test("alias mode requires a non-empty host", () => {
+    expect(() => capabilityHostsYaml([], { host: "  ", aliases: [] })).toThrow(/host/);
+    expect(() => synthesizeModelsYaml(BASE_YAML, [], undefined, { host: "", aliases: [] })).toThrow(
+      /host/,
+    );
+  });
+
+  test("non-alias proxy mode output is unchanged when aliases is absent", () => {
+    const proxyMode = { host: "llm-proxy.internal" };
+    expect(capabilityHostsYaml([ARK_PLAN_HOST], proxyMode)).toBe(
+      capabilityHostsYaml([ARK_PLAN_HOST], { host: "llm-proxy.internal" }),
+    );
+    expect(synthesizeModelsYaml(BASE_YAML, [CUSTOM], undefined, proxyMode)).not.toContain(
+      "b0-",
+    );
+  });
+
+  test("writePerReviewModelsYaml writes the alias-only yaml", async () => {
+    const agentDir = await writePerReviewModelsYaml([ARK_PLAN_HOST], [CUSTOM], undefined, ALIAS_MODE);
+    const written = readFileSync(join(agentDir, "models.yml"), "utf8");
+    expect(written).toBe(capabilityHostsYaml([], ALIAS_MODE));
+    expect(written).toContain('    baseUrl: "https://llm-proxy.internal/b0-opencode-zen"');
+    expect(written).not.toContain("ark:");
+    expect(written).not.toContain("my-provider");
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+});

@@ -1653,6 +1653,49 @@ describe("runner entry — transported credential pool", () => {
     expect(yaml).toContain("        preferWebsockets: false");
     expect(yaml).not.toContain("https://api.example.com/v1");
   });
+
+  test("proxyMode aliases reach models.yml synthesis and an alias pool key maps identity", async () => {
+    const token = "mstcap_fixture_alias_token";
+    const inputPath = writeInput({
+      capabilityHosts: OMP_HOSTS,
+      worktreePath: "/workspace/clone",
+      proxyMode: {
+        host: "llm-proxy.internal",
+        aliases: [
+          {
+            alias: "b0-opencode-zen",
+            api: "openai-completions",
+            models: [{ id: "zen-model", api: "openai-completions" }],
+          },
+        ],
+      },
+    });
+    const { code } = await runCli(
+      ["--level", "quick", "--input", inputPath],
+      encodeCapabilityPayload({ "b0-opencode-zen": token }),
+    );
+
+    expect(code).toBe(0);
+    const yaml = readFileSync(join(preservedAgentDir(), "models.yml"), "utf8");
+    expect(yaml).toBe(
+      [
+        "providers:",
+        "  b0-opencode-zen:",
+        '    baseUrl: "https://llm-proxy.internal/b0-opencode-zen"',
+        "    api: openai-completions",
+        "    auth: oauth",
+        "    models:",
+        '      - id: "zen-model"',
+        '        api: "openai-completions"',
+        "        preferWebsockets: false",
+        "",
+      ].join("\n"),
+    );
+    const storage = runStores.at(-1) as AuthStorage;
+    expect(storage.credentials.list("b0-opencode-zen").map((row) => row.credential)).toEqual([
+      { type: "api_key", key: token, source: "login" },
+    ]);
+  });
 });
 
 describe("runner input — proxyMode validation", () => {
@@ -1681,6 +1724,90 @@ describe("runner input — proxyMode validation", () => {
 
   test("absent proxyMode stays absent", () => {
     expect(parseRunnerInput(base).proxyMode).toBeUndefined();
+  });
+
+  test("accepts structured proxyMode aliases (explicit models and wide-scope)", () => {
+    const aliases = [
+      {
+        alias: "b0-opencode-zen",
+        api: "openai-completions",
+        models: [
+          {
+            id: "zen-model",
+            api: "openai-completions",
+            name: "Zen Model",
+            reasoning: true,
+            input: ["text", "image"],
+            contextWindow: 128000,
+            maxTokens: 8192,
+          },
+        ],
+      },
+      { alias: "b0-openrouter", api: null, wideScopeModelIds: ["openai/gpt-5"] },
+    ];
+    expect(
+      parseRunnerInput({ ...base, proxyMode: { host: "llm-proxy.internal", aliases } }).proxyMode,
+    ).toEqual({ host: "llm-proxy.internal", aliases });
+    expect(
+      parseRunnerInput({
+        ...base,
+        proxyMode: { host: "llm-proxy.internal", aliases: [] },
+      }).proxyMode,
+    ).toEqual({ host: "llm-proxy.internal", aliases: [] });
+  });
+
+  test("rejects malformed proxyMode.aliases naming the field", () => {
+    const validModel = { id: "m" };
+    for (const aliases of [
+      "opencode-zen",
+      {},
+      null,
+      [null],
+      ["b0-x"],
+      [[]],
+      [{ alias: "b0-x", api: "openai-completions", models: [validModel], extra: 1 }],
+      [{ alias: "", api: "openai-completions", models: [validModel] }],
+      [{ alias: "b0 x", api: "openai-completions", models: [validModel] }],
+      [
+        { alias: "b0-x", api: "openai-completions", models: [validModel] },
+        { alias: "b0-x", api: "openai-completions", models: [validModel] },
+      ],
+      [{ alias: "b0-x", models: [validModel] }],
+      [{ alias: "b0-x", api: null, models: [validModel] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [validModel], wideScopeModelIds: ["m"] }],
+      [{ alias: "b0-x", api: "openai-completions" }],
+      [{ alias: "b0-x", api: "openai-completions", models: [] }],
+      [{ alias: "b0-x", api: "", models: [validModel] }],
+      [{ alias: "b0-x", api: 7, models: [validModel] }],
+      [{ alias: "b0-x", api: null, wideScopeModelIds: "m" }],
+      [{ alias: "b0-x", api: null, wideScopeModelIds: [""] }],
+      [{ alias: "b0-x", api: "openai-completions", models: "m" }],
+      [{ alias: "b0-x", api: "openai-completions", models: [null] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", extra: 1 }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "" }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: 7 }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", api: "" }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", name: 7 }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", reasoning: "yes" }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", input: "text" }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", input: [1] }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", contextWindow: 0 }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", contextWindow: -1 }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", contextWindow: 1.5 }] }],
+      [
+        {
+          alias: "b0-x",
+          api: "openai-completions",
+          models: [{ id: "m", contextWindow: Number.MAX_SAFE_INTEGER + 1 }],
+        },
+      ],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", maxTokens: 0 }] }],
+      [{ alias: "b0-x", api: "openai-completions", models: [{ id: "m", maxTokens: "8" }] }],
+    ]) {
+      expect(() =>
+        parseRunnerInput({ ...base, proxyMode: { host: "llm-proxy.internal", aliases } }),
+      ).toThrow(/^input JSON field `proxyMode\.aliases`/);
+    }
   });
 
   test("rejects malformed proxyMode", () => {

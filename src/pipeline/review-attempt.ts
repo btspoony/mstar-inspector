@@ -35,9 +35,18 @@ import {
   type FallbackPlanBot,
   type FrozenCustomProvider,
   type FrozenCustomProviderModelMeta,
+  type ProxyAliasRecord,
   type ProxyProviderRecord,
 } from "../../packages/shared/src/capability-token";
-import { LLM_PROXY_HOST, proxyBaseUrl } from "../../packages/shared/src/provider-auth";
+import {
+  fallbackProviderAlias,
+  LLM_PROXY_HOST,
+  proxyBaseUrl,
+} from "../../packages/shared/src/provider-auth";
+import type {
+  ModelsProxyAliasModel,
+  ModelsProxyAliasProvider,
+} from "../../packages/runner/src/models-synthesis";
 import { validateUpstreamBaseUrl } from "../../packages/shared/src/upstream-url";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import { buildPoolManifest } from "../../packages/shared/src/pool-manifest";
@@ -2033,7 +2042,7 @@ function buildRunnerEnv(
   appCfg: RunnerAppConfig,
   customProviderIds: ReadonlySet<string>,
   attemptId: string,
-  opts?: { llmProxy?: boolean },
+  opts?: { llmProxy?: boolean; aliasModelChain?: string },
 ): Record<string, string> {
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
@@ -2043,9 +2052,13 @@ function buildRunnerEnv(
     // stderr → Workers Logs forwarding path.
     MSTAR_ATTEMPT_ID: attemptId,
   };
-  const { chain } = effectiveModelChain(appCfg);
-  if (chain !== undefined) {
-    runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain, customProviderIds);
+  if (opts?.aliasModelChain !== undefined) {
+    runnerEnv.OMP_REVIEW_MODEL = opts.aliasModelChain;
+  } else {
+    const { chain } = effectiveModelChain(appCfg);
+    if (chain !== undefined) {
+      runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain, customProviderIds);
+    }
   }
   if (opts?.llmProxy === true) {
     runnerEnv.NODE_EXTRA_CA_CERTS = LLM_PROXY_CA_CERT_PATH;
@@ -2515,6 +2528,182 @@ export async function revalidateFallbackPlanDigest(input: {
   return digest === plan.configDigest ? { ok: true } : { ok: false, reason: "config_changed" };
 }
 
+export type AliasPlan = {
+  aliases: ProxyAliasRecord[];
+  aliasProviders: ModelsProxyAliasProvider[];
+  aliasIds: string[];
+  defaultChain: string;
+  roleOverrides: Record<string, string>;
+};
+
+function aliasChainForBot(
+  chain: string,
+  bot: FallbackPlanBot,
+  botAliases: Readonly<Record<string, string>>,
+  attemptId: string,
+): string[] {
+  const customIds = new Set(bot.customProviders.map((provider) => provider.provider_id));
+  const selectors: string[] = [];
+  for (const segment of chain.split(",")) {
+    const selector = segment.trim();
+    if (selector === "") continue;
+    const provider = selector.split("/")[0] ?? "";
+    const mappedProvider = customIds.has(provider) ? provider : runtimeProviderId(provider);
+    const alias = botAliases[mappedProvider];
+    if (alias === undefined) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: bot ${bot.botId} provider ${provider} has no proxy alias — nothing was launched`,
+      );
+    }
+    selectors.push(alias + selector.slice(provider.length));
+  }
+  return selectors;
+}
+
+/**
+ * Build the logical alias table and Bot-major selector chains from a frozen
+ * multi-bot fallback plan: one alias per bot/provider with keys, and default
+ * chain + role overrides mapped provider-segment by provider-segment.
+ */
+export function buildAliasPlan(plan: FallbackPlan): AliasPlan {
+  const aliases: ProxyAliasRecord[] = [];
+  const aliasProviders: ModelsProxyAliasProvider[] = [];
+  const usedAliases = new Set<string>();
+  const aliasByBotProvider: Array<Record<string, string>> = [];
+  const allocateAlias = (botIndex: number, providerId: string): string => {
+    const base = fallbackProviderAlias(botIndex, providerId);
+    let alias = base;
+    let suffix = 2;
+    while (usedAliases.has(alias)) {
+      alias = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedAliases.add(alias);
+    return alias;
+  };
+  const pushAlias = (
+    botIndex: number,
+    bot: FallbackPlanBot,
+    botAliases: Record<string, string>,
+    record: Omit<ProxyAliasRecord, "alias" | "configDigest" | "workspaceId">,
+    provider: Omit<ModelsProxyAliasProvider, "alias">,
+  ): void => {
+    const alias = allocateAlias(botIndex, record.providerId);
+    botAliases[record.providerId] = alias;
+    aliases.push({
+      ...record,
+      alias,
+      configDigest: plan.configDigest,
+      workspaceId: plan.workspaceId,
+    });
+    aliasProviders.push({ alias, ...provider });
+  };
+
+  for (const bot of plan.bots) {
+    const botIndex = aliasByBotProvider.length;
+    const botAliases: Record<string, string> = Object.create(null) as Record<string, string>;
+    aliasByBotProvider.push(botAliases);
+    const seenBuiltin = new Set<string>();
+    for (const [provider, keyIds] of Object.entries(bot.keyIds)) {
+      if (!keyIds.some((keyId) => keyId.trim() !== "")) continue;
+      if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
+        continue;
+      }
+      const runtimeId = runtimeProviderId(provider);
+      if (seenBuiltin.has(runtimeId)) continue;
+      seenBuiltin.add(runtimeId);
+      const entry = catalogEntryForProvider(provider, runtimeId);
+      if (entry === undefined) continue;
+      const lanes = catalogLanes(entry);
+      if (legacyLaneSkipReason(runtimeId, lanes) !== undefined) continue;
+      const usable = usableLegacyLanes(lanes);
+      const builtin = builtinProxyProvider(runtimeId, usable);
+      const models = [...new Set(usable.flatMap((lane) => lane.models))];
+      const aliasProvider: Omit<ModelsProxyAliasProvider, "alias"> =
+        "wideScope" in builtin
+          ? { api: null, wideScopeModelIds: [...builtin.modelIds] }
+          : { api: builtin.api, models: builtin.models.map(({ id, api }) => ({ id, api })) };
+      pushAlias(
+        botIndex,
+        bot,
+        botAliases,
+        {
+          botId: bot.botId,
+          providerId: runtimeId,
+          runtimeId,
+          custom: false,
+          lanes: usable.map((lane) => ({ api: lane.api, baseUrl: lane.baseUrl })),
+          models,
+          scope: bot.scope,
+          source: bot.source,
+          multiplier: bot.multiplier,
+        },
+        aliasProvider,
+      );
+    }
+    for (const decl of bot.customProviders) {
+      const keyIds = bot.keyIds[decl.provider_id];
+      if (keyIds === undefined || !keyIds.some((keyId) => keyId.trim() !== "")) continue;
+      const check = validateUpstreamBaseUrl(decl.base_url);
+      if (!check.ok) {
+        throw new ConfigUnresolvedError(
+          `attempt ${plan.attemptId}: custom provider ${decl.provider_id} upstream base URL is not allowed (${check.reason}) — nothing was launched`,
+        );
+      }
+      const models: ModelsProxyAliasModel[] = decl.model_ids.map((id) => {
+        const model: ModelsProxyAliasModel = { id };
+        const meta = decl.models_meta?.[id];
+        if (meta?.name !== undefined) model.name = meta.name;
+        if (meta?.reasoning !== undefined) model.reasoning = meta.reasoning;
+        if (meta?.input !== undefined) model.input = [...meta.input];
+        if (meta?.contextWindow !== undefined) model.contextWindow = meta.contextWindow;
+        if (meta?.maxTokens !== undefined) model.maxTokens = meta.maxTokens;
+        return model;
+      });
+      pushAlias(
+        botIndex,
+        bot,
+        botAliases,
+        {
+          botId: bot.botId,
+          providerId: decl.provider_id,
+          runtimeId: decl.provider_id,
+          custom: true,
+          lanes: [{ api: decl.api, baseUrl: decl.base_url }],
+          models: [...decl.model_ids],
+          scope: bot.scope,
+          source: bot.source,
+          multiplier: bot.multiplier,
+        },
+        { api: decl.api, models },
+      );
+    }
+  }
+
+  const defaultSelectors: string[] = [];
+  const roleNames = new Set<string>();
+  plan.bots.forEach((bot, index) => {
+    defaultSelectors.push(...aliasChainForBot(bot.modelChain, bot, aliasByBotProvider[index]!, plan.attemptId));
+    for (const role of Object.keys(bot.modelOverrides)) roleNames.add(role);
+  });
+  const roleOverrides: Record<string, string> = {};
+  for (const role of [...roleNames].sort()) {
+    const selectors: string[] = [];
+    plan.bots.forEach((bot, index) => {
+      const chain = bot.modelOverrides[role] ?? bot.modelChain;
+      selectors.push(...aliasChainForBot(chain, bot, aliasByBotProvider[index]!, plan.attemptId));
+    });
+    roleOverrides[role] = selectors.join(",");
+  }
+  return {
+    aliases,
+    aliasProviders,
+    aliasIds: aliases.map((alias) => alias.alias),
+    defaultChain: defaultSelectors.join(","),
+    roleOverrides,
+  };
+}
+
 /** Freeze the per-lane upstream table the DO proxy will allow for one attempt. */
 function buildCapabilityProviders(
   appCfg: RunnerAppConfig,
@@ -2599,6 +2788,16 @@ type CapabilityPlan = {
   record: CapabilityRecord;
   builtinProviders: BuiltinProxyProvider[];
   credentialProviderIds: string[];
+  aliasPlan?: AliasPlan;
+};
+
+type CapabilityFallback = {
+  plan: FallbackPlan;
+  workspaceId: string;
+  appId: string;
+  reviewId: string;
+  level: ReviewLevel;
+  deploymentMode: "saas" | "self-hosted";
 };
 
 async function prepareCapabilityPlan(
@@ -2611,7 +2810,52 @@ async function prepareCapabilityPlan(
   botId: string | undefined,
   policy: LlmProxyPolicy,
   modelOverrides?: Record<string, string>,
+  fallback?: CapabilityFallback,
 ): Promise<CapabilityPlan> {
+  if (fallback !== undefined) {
+    const aliasPlan = buildAliasPlan(fallback.plan);
+    const recordBotId =
+      typeof botId === "string" && botId !== "" ? botId : fallback.plan.bots[0]?.botId;
+    if (recordBotId === undefined) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: the LLM proxy fallback plan names no bot — nothing was launched`,
+      );
+    }
+    const { token, digest } = await mintCapabilityToken();
+    const models = [...new Set(aliasPlan.aliases.flatMap((alias) => alias.models))];
+    const record: CapabilityRecord = {
+      attemptId,
+      botId: recordBotId,
+      tokenDigest: digest,
+      providers: [],
+      models,
+      maxCalls: policy.maxCallsPerAttempt,
+      expiresAt: deadlineMs + CAPABILITY_EXPIRY_SKEW_MS,
+      policy,
+      workspaceId: fallback.workspaceId,
+      appId: fallback.appId,
+      reviewId: fallback.reviewId,
+      level: fallback.level,
+      deploymentMode: fallback.deploymentMode,
+      bots: fallback.plan.bots.map((bot) => ({
+        botId: bot.botId,
+        workspaceId: bot.workspaceId,
+        scope: bot.scope,
+        source: bot.source,
+        multiplier: bot.multiplier,
+        configDigest: fallback.plan.configDigest,
+      })),
+      aliases: aliasPlan.aliases,
+      configDigest: fallback.plan.configDigest,
+    };
+    return {
+      token,
+      record,
+      builtinProviders: [],
+      credentialProviderIds: aliasPlan.aliasIds,
+      aliasPlan,
+    };
+  }
   if (typeof botId !== "string" || botId === "") {
     throw new ConfigUnresolvedError(
       `attempt ${attemptId}: the LLM proxy needs the selected bot id — nothing was launched`,
@@ -3662,6 +3906,11 @@ export type RunReviewAttemptInput = {
   targetId?: string;
   usageWorkspaceId?: string;
   llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
+  fallback?: {
+    plan: FallbackPlan;
+    reviewId: string;
+    deploymentMode: "saas" | "self-hosted";
+  };
 };
 
 export type PaidLaunch = {
@@ -3797,14 +4046,12 @@ export async function launchReviewRunner(
   const customProviderIds: ReadonlySet<string> = new Set(
     (customProviders ?? []).map((provider) => provider.provider_id),
   );
-  const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
-  const runnerModelOverrides = runnerProvider.modelOverrides;
-  const runnerCustomProviders = runnerProvider.customProviders;
   const llmProxy =
     input.llmProxy ?? {
       enabled: (await getLlmProxyEnabled(deps.env.DB)).value,
       policy: (await getLlmProxyPolicy(deps.env.DB)).value,
     };
+  const fallback = input.fallback;
   const capability = llmProxy.enabled
     ? await prepareCapabilityPlan(
         appCfg,
@@ -3816,8 +4063,31 @@ export async function launchReviewRunner(
         botId,
         llmProxy.policy,
         modelOverrides,
+        fallback === undefined
+          ? undefined
+          : {
+              plan: fallback.plan,
+              workspaceId: usageWorkspaceId ?? fallback.plan.workspaceId,
+              appId: fallback.plan.appId,
+              reviewId: fallback.reviewId,
+              level,
+              deploymentMode: fallback.deploymentMode,
+            },
       )
     : undefined;
+  const aliasPlan = capability?.aliasPlan;
+  const runnerProvider =
+    aliasPlan === undefined
+      ? runnerProviderConfig(modelOverrides, customProviders)
+      : {
+          modelOverrides:
+            Object.keys(aliasPlan.roleOverrides).length === 0
+              ? undefined
+              : aliasPlan.roleOverrides,
+          customProviders: undefined,
+        };
+  const runnerModelOverrides = runnerProvider.modelOverrides;
+  const runnerCustomProviders = runnerProvider.customProviders;
   const runnerProxyCustomProviders =
     capability === undefined || runnerCustomProviders === undefined
       ? runnerCustomProviders
@@ -3828,7 +4098,9 @@ export async function launchReviewRunner(
   const proxyMode =
     capability === undefined
       ? undefined
-      : { host: LLM_PROXY_HOST, builtinProviders: capability.builtinProviders };
+      : aliasPlan !== undefined
+        ? { host: LLM_PROXY_HOST, aliases: aliasPlan.aliasProviders }
+        : { host: LLM_PROXY_HOST, builtinProviders: capability.builtinProviders };
   const runtimeInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
@@ -4005,7 +4277,11 @@ export async function launchReviewRunner(
     appCfg,
     customProviderIds,
     attemptId,
-    capability === undefined ? undefined : { llmProxy: true },
+    capability === undefined
+      ? undefined
+      : aliasPlan === undefined
+        ? { llmProxy: true }
+        : { llmProxy: true, aliasModelChain: aliasPlan.defaultChain },
   );
   const credentials = await buildRunnerCredentials(
     appCfg,

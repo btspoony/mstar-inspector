@@ -12,11 +12,31 @@ export type ModelsProxyBuiltinProvider =
   | { id: string; api: string; models: readonly { id: string; api: string }[] }
   | { id: string; wideScope: true; modelIds: readonly string[] };
 
+/** One logical alias model in proxy alias mode. */
+export type ModelsProxyAliasModel = {
+  id: string;
+  api?: string;
+  name?: string;
+  reasoning?: boolean;
+  input?: readonly string[];
+  contextWindow?: number;
+  maxTokens?: number;
+};
+
+/** One logical alias provider block in proxy alias mode. */
+export type ModelsProxyAliasProvider = {
+  alias: string;
+  api: string | null;
+  models?: readonly ModelsProxyAliasModel[];
+  wideScopeModelIds?: readonly string[];
+};
+
 /** Proxy-mode synthesis: every provider block points at the LLM proxy host
  * instead of its real upstream and pins SSE-only models. */
 export type ModelsProxyMode = {
   host: string;
   builtinProviders?: readonly ModelsProxyBuiltinProvider[];
+  aliases?: readonly ModelsProxyAliasProvider[];
 };
 
 function proxyProviderBaseUrl(proxyMode: ModelsProxyMode, providerId: string): string {
@@ -103,7 +123,49 @@ function builtinProviderBlock(
   return lines.join("\n");
 }
 
+function aliasProviderBlock(alias: ModelsProxyAliasProvider, proxyMode: ModelsProxyMode): string {
+  const lines = [
+    `  ${alias.alias}:`,
+    `    baseUrl: ${yamlQuote(proxyProviderBaseUrl(proxyMode, alias.alias))}`,
+  ];
+  if (alias.api !== null) lines.push(`    api: ${alias.api}`);
+  lines.push("    auth: oauth");
+  if (alias.wideScopeModelIds !== undefined) {
+    const modelIds = [...new Set(alias.wideScopeModelIds.filter((id) => id !== ""))];
+    if (modelIds.length > 0) {
+      lines.push("    modelOverrides:");
+      for (const modelId of modelIds) {
+        lines.push(`      ${yamlQuote(modelId)}:`);
+        lines.push("        preferWebsockets: false");
+      }
+    }
+    return lines.join("\n");
+  }
+  lines.push("    models:");
+  for (const model of alias.models ?? []) {
+    lines.push(`      - id: ${yamlQuote(model.id)}`);
+    if (model.api !== undefined) lines.push(`        api: ${yamlQuote(model.api)}`);
+    if (model.name !== undefined) lines.push(`        name: ${yamlQuote(model.name)}`);
+    if (model.reasoning !== undefined) lines.push(`        reasoning: ${model.reasoning}`);
+    if (model.input !== undefined) {
+      lines.push(`        input: [${model.input.map((modality) => yamlQuote(modality)).join(", ")}]`);
+    }
+    if (model.contextWindow !== undefined) lines.push(`        contextWindow: ${model.contextWindow}`);
+    if (model.maxTokens !== undefined) lines.push(`        maxTokens: ${model.maxTokens}`);
+    lines.push("        preferWebsockets: false");
+  }
+  return lines.join("\n");
+}
+
 export function capabilityHostsYaml(hosts: readonly CapabilityHost[], proxyMode?: ModelsProxyMode): string {
+  if (proxyMode?.aliases !== undefined) {
+    const host = proxyMode.host.trim().replace(/\/+$/, "");
+    if (host === "") {
+      throw new Error("models-synthesis: proxy mode requires a non-empty host");
+    }
+    const blocks = proxyMode.aliases.map((alias) => aliasProviderBlock(alias, proxyMode));
+    return ["providers:", ...blocks].join("\n") + "\n";
+  }
   const blocks: string[] = [];
   if (proxyMode?.builtinProviders !== undefined) {
     const seen = new Set<string>();
@@ -268,6 +330,9 @@ export function synthesizeModelsYaml(
   onCollision?: (providerId: string) => void,
   proxyMode?: ModelsProxyMode,
 ): string {
+  if (proxyMode?.aliases !== undefined) {
+    return capabilityHostsYaml([], proxyMode);
+  }
   const rawLines = baseYaml.split("\n");
   const rawProvidersIndex = rawLines.findIndex((line) => /^providers:\s*(?:#.*)?$/.test(line));
   if (rawProvidersIndex === -1) {

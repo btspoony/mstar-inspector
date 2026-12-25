@@ -29,6 +29,7 @@ import { decodeCredentialPayloadWithMode } from "../../packages/shared/src/crede
 import {
   hashCapabilityToken,
   type CapabilityRecord,
+  type FallbackPlan,
 } from "../../packages/shared/src/capability-token";
 import { TEST_KEY } from "../helpers/consumer-fixtures";
 import { createMigratedTestD1, syncSplitPair, type TestD1 } from "../store/helpers";
@@ -218,6 +219,11 @@ type LaunchOverrides = {
   log?: { info: () => void; warn: (fields: Record<string, unknown>, message?: string) => void };
   llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
   modelOverrides?: Record<string, string>;
+  fallback?: {
+    plan: FallbackPlan;
+    reviewId: string;
+    deploymentMode: "saas" | "self-hosted";
+  };
 };
 
 function launchInput(sandbox: LaunchSandbox, db: TestD1, overrides: LaunchOverrides = {}) {
@@ -904,5 +910,313 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     );
     expect(customResponse.status).toBe(200);
     expect(upstream[1]?.headers.get("authorization")).toBe(`Bearer ${CUSTOM_FIXTURE_KEY}`);
+  });
+});
+
+describe("launchReviewRunner — alias fallback plan mode", () => {
+  const FALLBACK_PLAN: FallbackPlan = {
+    attemptId: ATTEMPT,
+    workspaceId: "default",
+    appId: "app-fixture",
+    configDigest: "digest-fixture",
+    bots: [
+      {
+        botId: "bot-1",
+        position: 1,
+        scope: "own",
+        workspaceId: "default",
+        source: "byok",
+        multiplier: 1,
+        modelChain: "opencode/deepseek-v4.1-flash, google/gemini-2.5-flash",
+        modelOverrides: {
+          "code-reviewer": "opencode/deepseek-v4.1-flash",
+          "mstar-review-seat": "opencode/deepseek-v4.1-flash",
+        },
+        customProviders: [],
+        keyIds: { opencode: ["key-id-1"], gemini: ["key-id-2"] },
+        sandboxImageId: "omp",
+      },
+      {
+        botId: "bot-2",
+        position: 2,
+        scope: "shared",
+        workspaceId: "provider",
+        source: "shared",
+        multiplier: 10,
+        modelChain: "my-custom/custom-model",
+        modelOverrides: { "code-reviewer": "my-custom/custom-model" },
+        customProviders: [
+          {
+            provider_id: "my-custom",
+            base_url: "https://api.example.com/v1",
+            api: "openai-completions",
+            model_ids: ["custom-model"],
+            models_meta: {
+              "custom-model": {
+                name: "Custom Model",
+                reasoning: true,
+                input: ["text"],
+                contextWindow: 128000,
+                maxTokens: 8192,
+              },
+            },
+          },
+        ],
+        keyIds: { "my-custom": ["key-id-3"] },
+        sandboxImageId: "omp",
+      },
+    ],
+  };
+
+  test("plan mode arms an alias-only capability record and Bot-major selector chains", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        fallback: {
+          plan: FALLBACK_PLAN,
+          reviewId: "review-fixture-1",
+          deploymentMode: "saas",
+        },
+        llmProxy: { enabled: true, policy: DEFAULT_LLM_PROXY_POLICY },
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(sandbox.events).toContain("arm");
+    const record = sandbox.state.armed[0]!;
+    expect(record.attemptId).toBe(ATTEMPT);
+    expect(record.botId).toBe("app-fixture");
+    expect(record.providers).toEqual([]);
+    expect(record.workspaceId).toBe("default");
+    expect(record.appId).toBe("app-fixture");
+    expect(record.reviewId).toBe("review-fixture-1");
+    expect(record.level).toBe("default");
+    expect(record.deploymentMode).toBe("saas");
+    expect(record.configDigest).toBe("digest-fixture");
+    expect(record.maxCalls).toBe(DEFAULT_LLM_PROXY_POLICY.maxCallsPerAttempt);
+    expect(record.policy).toEqual(DEFAULT_LLM_PROXY_POLICY);
+    expect(record.bots).toEqual([
+      {
+        botId: "bot-1",
+        workspaceId: "default",
+        scope: "own",
+        source: "byok",
+        multiplier: 1,
+        configDigest: "digest-fixture",
+      },
+      {
+        botId: "bot-2",
+        workspaceId: "provider",
+        scope: "shared",
+        source: "shared",
+        multiplier: 10,
+        configDigest: "digest-fixture",
+      },
+    ]);
+    expect(record.aliases?.map((alias) => alias.alias)).toEqual([
+      "b0-opencode-zen",
+      "b0-google",
+      "b1-my-custom",
+    ]);
+    const opencodeAlias = record.aliases?.find((alias) => alias.alias === "b0-opencode-zen");
+    expect(opencodeAlias).toMatchObject({
+      alias: "b0-opencode-zen",
+      botId: "bot-1",
+      providerId: "opencode-zen",
+      runtimeId: "opencode-zen",
+      custom: false,
+      scope: "own",
+      source: "byok",
+      multiplier: 1,
+      configDigest: "digest-fixture",
+      workspaceId: "default",
+    });
+    expect(opencodeAlias?.lanes.length).toBeGreaterThan(0);
+    expect(opencodeAlias?.lanes[0]?.baseUrl).toMatch(/^https:\/\/opencode\.ai\//);
+    const customAlias = record.aliases?.find((alias) => alias.alias === "b1-my-custom");
+    expect(customAlias).toMatchObject({
+      alias: "b1-my-custom",
+      botId: "bot-2",
+      providerId: "my-custom",
+      runtimeId: "my-custom",
+      custom: true,
+      lanes: [{ api: "openai-completions", baseUrl: "https://api.example.com/v1" }],
+      models: ["custom-model"],
+      scope: "shared",
+      source: "shared",
+      multiplier: 10,
+      configDigest: "digest-fixture",
+      workspaceId: "default",
+    });
+    const expectedModels = [
+      ...new Set((record.aliases ?? []).flatMap((alias) => [...alias.models])),
+    ];
+    expect(record.models).toEqual(expectedModels);
+    expect(record.models).toContain("custom-model");
+
+    const paidOpts = sandbox.state.paidOpts;
+    expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe(
+      "b0-opencode-zen/deepseek-v4.1-flash,b0-google/gemini-2.5-flash,b1-my-custom/custom-model",
+    );
+    expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBe(
+      "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
+    );
+
+    const decoded = decodeCredentialPayloadWithMode(paidOpts?.stdin ?? "");
+    expect(decoded.capability).toBe(true);
+    expect(Object.keys(decoded.pools).sort()).toEqual([
+      "b0-google",
+      "b0-opencode-zen",
+      "b1-my-custom",
+    ]);
+    const capabilityToken = decoded.pools["b0-opencode-zen"]?.[0] ?? "";
+    expect(capabilityToken).toMatch(/^mstcap_/);
+    for (const aliasId of ["b0-google", "b0-opencode-zen", "b1-my-custom"]) {
+      expect(decoded.pools[aliasId]).toEqual([capabilityToken]);
+    }
+    expect(record.tokenDigest).toBe(await hashCapabilityToken(capabilityToken));
+
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: {
+        host: string;
+        aliases?: Array<{
+          alias: string;
+          api: string | null;
+          models?: Array<Record<string, unknown>>;
+          wideScopeModelIds?: string[];
+        }>;
+      };
+      poolManifest?: unknown;
+      customProviders?: unknown;
+      modelOverrides?: Record<string, string>;
+    };
+    expect(runtimeInput.proxyMode?.host).toBe("llm-proxy.internal");
+    expect(runtimeInput.proxyMode?.aliases?.map((alias) => alias.alias)).toEqual([
+      "b0-opencode-zen",
+      "b0-google",
+      "b1-my-custom",
+    ]);
+    expect(runtimeInput.proxyMode?.aliases?.[2]).toEqual({
+      alias: "b1-my-custom",
+      api: "openai-completions",
+      models: [
+        {
+          id: "custom-model",
+          name: "Custom Model",
+          reasoning: true,
+          input: ["text"],
+          contextWindow: 128000,
+          maxTokens: 8192,
+        },
+      ],
+    });
+    expect(runtimeInput).not.toHaveProperty("customProviders");
+    expect(runtimeInput.poolManifest).toEqual(
+      buildPoolManifest(["b0-opencode-zen", "b0-google", "b1-my-custom"]),
+    );
+    expect(runtimeInput.modelOverrides).toEqual({
+      "code-reviewer":
+        "b0-opencode-zen/deepseek-v4.1-flash,b1-my-custom/custom-model",
+      "mstar-review-seat":
+        "b0-opencode-zen/deepseek-v4.1-flash,b1-my-custom/custom-model",
+    });
+    expect(sandbox.state.writtenInput).not.toContain("https://api.example.com/v1");
+    expect(sandbox.state.writtenInput).not.toContain(BUILTIN_FIXTURE_KEY);
+  });
+
+  test("flag off ignores the fallback plan and keeps the direct path", async () => {
+    const db = await claimedDb(false);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        fallback: {
+          plan: FALLBACK_PLAN,
+          reviewId: "review-fixture-1",
+          deploymentMode: "saas",
+        },
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(sandbox.events).not.toContain("arm");
+    const paidOpts = sandbox.state.paidOpts;
+    expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe("opencode-zen/deepseek-v4.1-flash");
+    const decoded = decodeCredentialPayloadWithMode(paidOpts?.stdin ?? "");
+    expect(decoded.capability).toBe(false);
+    expect(decoded.pools["opencode-zen"]).toEqual([BUILTIN_FIXTURE_KEY]);
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: unknown;
+      poolManifest?: unknown;
+    };
+    expect(runtimeInput.proxyMode).toBeUndefined();
+    expect(runtimeInput.poolManifest).toBeUndefined();
+  });
+
+  test("a chain provider without a keyed alias fails closed before writing or executing", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const plan: FallbackPlan = {
+      ...FALLBACK_PLAN,
+      bots: [{ ...FALLBACK_PLAN.bots[0]!, keyIds: { opencode: ["key-id-1"] } }],
+    };
+    const error = await launchReviewRunner(
+      launchInput(sandbox, db, {
+        fallback: { plan, reviewId: "review-fixture-1", deploymentMode: "saas" },
+        llmProxy: { enabled: true, policy: DEFAULT_LLM_PROXY_POLICY },
+      }),
+    ).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ConfigUnresolvedError);
+    expect((error as Error).message).toContain("bot bot-1 provider google has no proxy alias");
+    expect(sandbox.events).not.toContain("write");
+    expect(sandbox.events).not.toContain("arm");
+    expect(sandbox.events).not.toContain("exec");
+  });
+
+  test("colliding aliases within one bot get a numeric suffix", async () => {
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const plan: FallbackPlan = {
+      ...FALLBACK_PLAN,
+      bots: [
+        {
+          ...FALLBACK_PLAN.bots[1]!,
+          customProviders: [
+            {
+              provider_id: "my.custom",
+              base_url: "https://a.example.com/v1",
+              api: "openai-completions",
+              model_ids: ["m1"],
+            },
+            {
+              provider_id: "my_custom",
+              base_url: "https://b.example.com/v1",
+              api: "openai-completions",
+              model_ids: ["m2"],
+            },
+          ],
+          keyIds: { "my.custom": ["k1"], my_custom: ["k2"] },
+          modelChain: "my.custom/m1, my_custom/m2",
+          modelOverrides: {},
+        },
+      ],
+    };
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        fallback: { plan, reviewId: "review-fixture-1", deploymentMode: "saas" },
+        llmProxy: { enabled: true, policy: DEFAULT_LLM_PROXY_POLICY },
+      }),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    const record = sandbox.state.armed[0]!;
+    expect(record.aliases?.map((alias) => alias.alias)).toEqual([
+      "b0-my_custom",
+      "b0-my_custom-2",
+    ]);
+    expect(sandbox.state.paidOpts?.env?.OMP_REVIEW_MODEL).toBe(
+      "b0-my_custom/m1,b0-my_custom-2/m2",
+    );
   });
 });
