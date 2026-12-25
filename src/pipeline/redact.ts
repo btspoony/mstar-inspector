@@ -59,7 +59,7 @@ const SUBSTRING_MIN_LENGTH = 8;
 const MIN_ENCODED_SUBSTRING_LENGTH = 6;
 
 /** A retained document whose host-written identity paths are protected. */
-export type RetainedDocument = "run" | "recheck" | "report" | "text";
+type RetainedDocument = "run" | "recheck" | "report" | "text";
 
 const IDENTITY_PATHS: Record<RetainedDocument, readonly (readonly string[])[]> = {
   run: [
@@ -84,7 +84,7 @@ const IDENTITY_PATHS: Record<RetainedDocument, readonly (readonly string[])[]> =
  * encodes a credential it holds. JSON escaping is NOT here — the envelope is
  * parsed before matching, so `\u002f`, `\/` and `\n` are already decoded.
  */
-export type SecretTransforms = {
+type SecretTransforms = {
   raw: string;
   urlEncoded: string;
   base64: string;
@@ -127,7 +127,7 @@ export function carriesSecretForm(text: string, secrets: readonly string[]): boo
 }
 
 /** What one document redaction changed. */
-export type RedactionOutcome<T> = {
+type RedactionOutcome<T> = {
   value: T;
   replaced: number;
 };
