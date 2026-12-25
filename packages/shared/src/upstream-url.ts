@@ -49,8 +49,8 @@ function parseIpv4(host: string): Ipv4 | null {
 }
 
 function isBlockedIpv4([a, b, c, d]: Ipv4): boolean {
-  // unspecified 0.0.0.0
-  if (a === 0 && b === 0 && c === 0 && d === 0) return true;
+  // "this network" 0.0.0.0/8 (routed to loopback on Linux)
+  if (a === 0) return true;
   // loopback 127.0.0.0/8
   if (a === 127) return true;
   // RFC1918 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
@@ -63,6 +63,8 @@ function isBlockedIpv4([a, b, c, d]: Ipv4): boolean {
   if (a === 169 && b === 254) return true;
   // multicast 224.0.0.0/4
   if (a >= 224 && a <= 239) return true;
+  // reserved 240.0.0.0/4
+  if (a >= 240) return true;
   return false;
 }
 
