@@ -32,7 +32,8 @@ import { apiBase } from "../workspace-base";
 import { cachedUsableBots, canManageWorkspaceFor, loadUsableBots } from "./AppsPage";
 import { effectiveMembership } from "../workspace-memberships";
 import { effectiveMultiplier, usageCeilingDisplay } from "./credits";
-import { formatCreditMicros, type SharedBotEligibility, type UsableBotRow, type UsableBotsPayload } from "./data";
+import { type SharedBotEligibility, type UsableBotRow, type UsableBotsPayload } from "./data";
+import { creditPerReview } from "./onboarding-model";
 export type BotsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: UsableBotsPayload }
@@ -399,7 +400,7 @@ function botColumns(
         cell: (bot) => (
           <span data-slot="bot-cost-standard" className="text-muted-foreground tabular-nums">
             {bot.standardCostMicros !== undefined && bot.standardCostMicros !== null
-              ? formatCreditMicros(bot.standardCostMicros)
+              ? creditPerReview(bot.standardCostMicros) + " Credits"
               : "—"}
           </span>
         ),

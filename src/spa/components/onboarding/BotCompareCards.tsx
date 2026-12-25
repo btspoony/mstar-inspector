@@ -250,7 +250,7 @@ export function BotCompareCards({
         {!selfHosted && estimates !== null ? (
           <CardEstimateBox locale={locale} estimates={estimates} kind="shared" />
         ) : null}
-        {showFreeHint && estimates !== null ? (
+        {showFreeHint && eligibility.allowed && estimates !== null ? (
           <div
             data-slot="free-honest-hint"
             className="rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) p-3 text-xs text-(--tone-warn-fg)"

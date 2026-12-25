@@ -641,6 +641,17 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
     });
   });
 
+  test("preserves a three-decimal standard cost per review", async () => {
+    const html = render({
+      ...payload([{ ...OWNED, standardCostMicros: 25_000 }]),
+      review_estimates: ESTIMATES,
+    });
+    await withMarkup(html, (container) => {
+      const cell = container.querySelector('[data-slot="bot-cost-standard"]');
+      expect(cell?.textContent).toBe("0.025 Credits");
+    });
+  });
+
   test.each([
     ["account_too_new", "Locked · 5d left"],
     ["account_age_unverified", "Re-verify needed"],

@@ -232,11 +232,12 @@ describe("isSelectedBotReady", () => {
 });
 
 describe("creditPerReview", () => {
-  test("formats micro-Credits as two-decimal Credits without RP or unit suffix", () => {
+  test("formats micro-Credits as Credits with up to three decimals and no RP or unit suffix", () => {
     expect(creditPerReview(0)).toBe("0.00");
     expect(creditPerReview(50_000)).toBe("0.05");
     expect(creditPerReview(1_250_000)).toBe("1.25");
-    expect(creditPerReview(33_333)).toBe("0.03");
+    expect(creditPerReview(33_333)).toBe("0.033");
+    expect(creditPerReview(25_000)).toBe("0.025");
     for (const micros of [0, 50_000, 1_250_000]) {
       expect(creditPerReview(micros)).not.toMatch(/rp/i);
     }

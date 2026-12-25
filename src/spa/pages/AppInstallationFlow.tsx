@@ -1206,7 +1206,11 @@ export function AppInstallationFlow({
       }
       setRead({
         kind: "ok",
-        payload: { ...read.payload, app: { ...read.payload.app, installation: parsed.installation } },
+        payload: {
+          ...read.payload,
+          app: { ...read.payload.app, installation: parsed.installation },
+          selected_bot_ids: parsed.chain.map((row) => row.bot_id),
+        },
       });
       setDraft(parsed.chain.map((row) => row.bot_id));
       // Only the server's own `installed` state completes the flow. A saved

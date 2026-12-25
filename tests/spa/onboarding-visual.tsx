@@ -395,7 +395,7 @@ function installationStateForSetup(selected: readonly string[]): Record<string, 
 }
 
 function makeSetupBody(options: { githubAppId?: number; slug?: string; appId?: string } = {}): Record<string, unknown> {
-  const selected = view === "complete-setup" || view === "repos-empty" ? [] : selectedSetupBotIds();
+  const selected = view === "complete-setup" || view === "repos-empty" || view === "app-install" ? [] : selectedSetupBotIds();
   const body: Record<string, unknown> = {
     app: {
       id: options.appId ?? "app-row-1",
@@ -731,7 +731,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       defaultChain: "model-alpha",
     });
   }
-  if (path.endsWith(`/api/apps/${APP_ID}/chain`) && method === "PATCH") {
+  if (/^\/api\/apps\/[^/]+\/chain$/.test(path) && method === "PATCH") {
     const body = (init?.body ? JSON.parse(String(init.body)) : {}) as { botIds?: unknown };
     const botIds = Array.isArray(body.botIds) ? body.botIds.filter((id): id is string => typeof id === "string") : [];
     return json({

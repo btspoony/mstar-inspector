@@ -83,7 +83,7 @@ export function estimateTierRows(estimates: ReviewEstimates): Array<{
   }));
 }
 
-/** Bare two-decimal Credit number so callers pair it with localized unit copy. */
+/** Bare Credit number with up to three decimals so callers pair it with unit copy. */
 export function creditPerReview(costMicros: number): string {
-  return (costMicros / CREDIT_MICROS_PER_CREDIT).toFixed(2);
+  return (costMicros / CREDIT_MICROS_PER_CREDIT).toFixed(3).replace(/0$/, "");
 }
