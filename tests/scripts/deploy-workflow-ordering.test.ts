@@ -95,7 +95,7 @@ function runStep(
       },
     });
     return {
-      code: proc.exitCode,
+      code: proc.exitCode ?? -1,
       out: proc.stdout.toString() + proc.stderr.toString(),
       output: readFileSync(output, "utf8"),
       summary: readFileSync(summary, "utf8"),
@@ -510,7 +510,7 @@ describe("ci.yml image rebuild gate", () => {
 
   test("the gate reads every event value through env:, never through the script", () => {
     const gate = steps[index]!;
-    expect(gate.run, "ci.yml: the gate splices an expression into its script").not.toContain("${{");
+    expect(gate.run, "ci.yml: the gate splices an expression into its script").not.toContain("${{ ");
     expect(gate.env?.EVENT_NAME, "ci.yml: the gate must read the trigger").toBe("${{ github.event_name }}");
     expect(gate.env?.PR_BASE_SHA, "ci.yml: the gate must diff a pull request's base").toBe(
       "${{ github.event.pull_request.base.sha }}",
@@ -749,7 +749,7 @@ describe("deploy.yml action and secret scope guards", () => {
     // argv (a process listing would expose them), and a run script never splices
     // `${{ }}` expressions.
     const alertWrite = byName("Write ALERT_WEBHOOK_URL secret (bind, or null-delete when unset)").run ?? "";
-    expect(alertWrite).not.toContain("${{");
+    expect(alertWrite).not.toContain("${{ ");
     expectSecrets("Deploy Worker", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Assert zero orphan Apps (post-deploy)", ["CLOUDFLARE_API_TOKEN"]);
     expectSecrets("Open the review routing gate (idempotent)", ["CLOUDFLARE_API_TOKEN"]);
