@@ -19,10 +19,10 @@ export const TOKEN_USAGE_PATH = "/workspace/review-token-usage.json";
 export const TOKEN_USAGE_MAX_BYTES = 64 * 1024;
 
 /** Bound on the bucket list — a run fans out to a handful of provider/model pairs. */
-export const TOKEN_USAGE_MAX_BUCKETS = 64;
+const TOKEN_USAGE_MAX_BUCKETS = 64;
 
 /** Bound on the provider/model labels the document may carry. */
-export const TOKEN_USAGE_NAME_MAX_CHARS = 128;
+const TOKEN_USAGE_NAME_MAX_CHARS = 128;
 
 /** One (provider, model)'s consumption for the run — counts are non-negative safe integers. */
 export type TokenUsageBucket = {
@@ -39,7 +39,7 @@ export type TokenUsageBucket = {
 
 export type TokenUsageDoc = { version: 1; nonce: string; buckets: TokenUsageBucket[] };
 
-export type TokenUsageGateResult = { ok: true; doc: TokenUsageDoc } | { ok: false; error: string };
+type TokenUsageGateResult = { ok: true; doc: TokenUsageDoc } | { ok: false; error: string };
 
 const BUCKET_KEYS = [
   "provider",
