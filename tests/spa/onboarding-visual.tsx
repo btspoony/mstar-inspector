@@ -705,6 +705,7 @@ const settingsPayloadForDetail = (() => {
 
 let billingRequests = 0;
 let setupCompleteRequests = 0;
+let detailChain: AppChainEntry[] | null = null;
 let verifyAttempts = 0;
 let landedPath: string | null = null;
 const landingListeners = new Set<(path: string | null) => void>();
@@ -757,29 +758,31 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (/\/api\/apps\/[^/]+\/chain$/.test(path) && method === "PATCH") {
     const body = (init?.body ? JSON.parse(String(init.body)) : {}) as { botIds?: unknown };
     const botIds = Array.isArray(body.botIds) ? body.botIds.filter((id): id is string => typeof id === "string") : [];
+    const chain = botIds.map((botId, index) => ({
+      position: index + 1,
+      bot_id: botId,
+      name:
+        botId === BOT_SHARED_ID
+          ? "Official Shared Reviewer"
+          : botId === "bot-owned-2"
+            ? "second-byok-bot"
+            : botId,
+      description: "Synthetic review bot",
+      provider_workspace: "Synth Visual",
+      owned: botId !== BOT_SHARED_ID,
+      available: true,
+      multiplier: 1,
+      month_used_rp: 0,
+      effective_monthly_rp: null,
+      archived: false,
+      default_chain: "model-alpha",
+      runtime: "omp",
+    }));
+    detailChain = chain;
     return json({
       saved: true,
       refresh_needed: false,
-      chain: botIds.map((botId, index) => ({
-        position: index + 1,
-        bot_id: botId,
-        name:
-          botId === BOT_SHARED_ID
-            ? "Official Shared Reviewer"
-            : botId === "bot-owned-2"
-              ? "second-byok-bot"
-              : botId,
-        description: "Synthetic review bot",
-        provider_workspace: "Synth Visual",
-        owned: botId !== BOT_SHARED_ID,
-        available: true,
-        multiplier: 1,
-        month_used_rp: 0,
-        effective_monthly_rp: null,
-        archived: false,
-        default_chain: "model-alpha",
-        runtime: "omp",
-      })),
+      chain,
       installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: botIds.length },
     });
   }
@@ -895,22 +898,7 @@ function SurfaceBody({ landed }: { landed: string | null }) {
         </div>
       );
     case "app-detail":
-      return (
-        <div data-overflow-probe="app-detail" className="flex min-w-0 flex-col gap-6">
-          <InstalledAppFace
-            locale={locale}
-            appId="app-row-1"
-            payload={settingsPayloadForDetail}
-            notice={null}
-            usableBots={[
-              { id: BOT_OWNED_ID, name: "studio-byok-bot", provider: "Synth Visual" },
-              { id: "bot-owned-2", name: "second-byok-bot", provider: "Synth Visual" },
-            ]}
-            deploymentMode={deploymentMode}
-            onReload={async () => true}
-          />
-        </div>
-      );
+      return <AppDetailFixture />;
     case "app-install":
       return (
         <div data-overflow-probe="app-install" className="flex min-w-0 flex-col gap-6">
@@ -924,6 +912,29 @@ function SurfaceBody({ landed }: { landed: string | null }) {
         </div>
       );
   }
+}
+
+function AppDetailFixture() {
+  const [payload, setPayload] = useState(settingsPayloadForDetail);
+  return (
+    <div data-overflow-probe="app-detail" className="flex min-w-0 flex-col gap-6">
+      <InstalledAppFace
+        locale={locale}
+        appId="app-row-1"
+        payload={payload}
+        notice={null}
+        usableBots={[
+          { id: BOT_OWNED_ID, name: "studio-byok-bot", provider: "Synth Visual" },
+          { id: "bot-owned-2", name: "second-byok-bot", provider: "Synth Visual" },
+        ]}
+        deploymentMode={deploymentMode}
+        onReload={async () => {
+          if (detailChain !== null) setPayload({ ...settingsPayloadForDetail, chain: detailChain });
+          return true;
+        }}
+      />
+    </div>
+  );
 }
 
 const mountedGate = Promise.withResolvers<void>();

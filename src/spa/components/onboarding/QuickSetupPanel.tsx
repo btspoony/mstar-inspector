@@ -50,6 +50,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
   const [modelId, setModelId] = useState("");
   const [error, setError] = useState<PanelError | null>(null);
   const [busy, setBusy] = useState<"verify" | "create" | null>(null);
+  const [created, setCreated] = useState(false);
 
   const isCustom = providerId === "custom";
   const customBody = isCustom ? { custom: { api: customApi, baseUrl } } : {};
@@ -58,6 +59,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
     setModels(null);
     setModelId("");
     setError(null);
+    setCreated(false);
   }
 
   async function runVerify() {
@@ -96,7 +98,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
   }
 
   async function runCreate() {
-    if (readOnly || busy !== null) return;
+    if (readOnly || busy !== null || created) return;
     setBusy("create");
     try {
       const { status, body } = await postJson(`${base}/api/review-bots/quick-setup`, {
@@ -114,6 +116,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
       const parsed = parseQuickSetupCreate(raw);
       if (status >= 200 && status < 300 && parsed !== null) {
         setError(null);
+        setCreated(true);
         onReady(parsed);
       } else {
         setError({ source: "create" });
@@ -274,7 +277,10 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
               data-slot="quick-setup-models"
               value={modelId}
               disabled={readOnly}
-              onChange={(event) => setModelId(event.target.value)}
+              onChange={(event) => {
+                setModelId(event.target.value);
+                setCreated(false);
+              }}
               className="h-(--control-h-md) w-full rounded-sm border border-input bg-background px-3 py-1 text-sm text-foreground outline-none focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-50"
             >
               {models.map((model) => (
@@ -289,7 +295,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
               type="button"
               size="sm"
               data-slot="quick-setup-create"
-              disabled={readOnly || busy !== null}
+              disabled={readOnly || busy !== null || created}
               onClick={runCreate}
             >
               {t(locale, busy === "create" ? "onboarding.creating" : "onboarding.createAndUse")}

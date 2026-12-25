@@ -820,6 +820,48 @@ describe("QuickSetupPanel", () => {
     });
   }
 
+  test("Create & use disables after a successful create and re-enables on input change", async () => {
+    const fetchMock = stubFetchQueue([
+      { body: { ok: true, models: ["m1", "m2"], defaultModel: "m1" } },
+      { body: CREATE_RESULT },
+    ]);
+    try {
+      const ready: QuickSetupCreateResult[] = [];
+      const m = await mountTracked(
+        createElement(QuickSetupPanel, {
+          locale: "en",
+          base: BASE,
+          readOnly: false,
+          onReady: (r) => ready.push(r),
+        }),
+      );
+      await setInput(
+        m,
+        m.container.querySelector('input[data-slot="quick-setup-api-key"]') as HTMLInputElement,
+        "sk-live-paste-key",
+      );
+      await click(m.container.querySelector('button[data-slot="quick-setup-verify"]'));
+      const createBtn = m.container.querySelector(
+        'button[data-slot="quick-setup-create"]',
+      ) as HTMLButtonElement;
+      await click(createBtn);
+      await click(createBtn);
+      expect(
+        fetchMock.calls.filter((c) => c.url === `${BASE}/api/review-bots/quick-setup`),
+      ).toHaveLength(1);
+      expect(ready).toEqual([CREATE_RESULT]);
+      expect(createBtn.disabled).toBe(true);
+      await setInput(
+        m,
+        m.container.querySelector('select[data-slot="quick-setup-models"]') as HTMLSelectElement,
+        "m2",
+      );
+      expect(createBtn.disabled).toBe(false);
+    } finally {
+      fetchMock.restore();
+    }
+  });
+
   test("custom provider posts protocol/baseUrl and preserves input across three failure reasons and retry", async () => {
     for (const [reason, expectedCopy] of [
       ["invalid_key", "onboarding.failureInvalidKeyTitle"],
