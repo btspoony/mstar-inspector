@@ -5,6 +5,7 @@ import type { SandboxObservation, SandboxProcessState } from "./sandbox-observat
 import type {
   Container,
   D1Database,
+  DurableObjectNamespace,
   DurableObjectState,
   ExecProcess,
   Fetcher,
@@ -123,7 +124,7 @@ type ExecReplyLost = { kind: "reply-lost"; cause?: string } & ExecStreamed;
 export type ProvisionOutcome =
   | { kind: "provisioned" }
   | { kind: "unavailable" }
-  | { kind: "misconfigured" }
+  | { kind: "misconfigured"; reason: "image_missing" | "proxy_gateway_missing" | "proxy_intercept_failed" }
   | { kind: "retired" };
 
 /**
@@ -1128,14 +1129,20 @@ export class SandboxV1 extends DurableObject {
   }
 
   async fetch(request: Request): Promise<Response> {
-    // The DO env is the deployment binding map; narrow to the two optional
+    // The DO env is the deployment binding map; narrow to the optional
     // bindings the proxy reads.
-    const env = this.env as { DB?: D1Database; DASHBOARD_ENCRYPTION_KEY?: string };
+    const env = this.env as {
+      DB?: D1Database;
+      DASHBOARD_ENCRYPTION_KEY?: string;
+      KEY_COOLDOWN?: DurableObjectNamespace;
+    };
     return handleLlmProxyRequest(request, {
       storage: this.ctx.storage,
       revoked: this.revoked,
       db: env.DB,
       encryptionKey: env.DASHBOARD_ENCRYPTION_KEY,
+      cooldownNamespace: env.KEY_COOLDOWN,
+      log: (fields, msg) => writeWorkerLog("warn", fields, msg),
     });
   }
 
@@ -1154,7 +1161,7 @@ export class SandboxV1 extends DurableObject {
           const image = container.images[CONTAINER_IMAGE_KEY];
           // A missing image is a terminal setup fault, never a transient start
           // failure: RETURN it (a throw here would be caught as `unavailable`).
-          if (image === undefined) return { kind: "misconfigured" };
+          if (image === undefined) return { kind: "misconfigured", reason: "image_missing" };
           if (opts.llmProxy !== undefined) {
             // Loopback Fetcher for the intercepted proxy host: the DO's own
             // name is the sandbox id the gateway forwards back to this slot.
@@ -1164,7 +1171,7 @@ export class SandboxV1 extends DurableObject {
               | undefined;
             const gateway = exports?.LlmProxyGateway;
             if (sandboxId === undefined || sandboxId === "" || gateway === undefined) {
-              return { kind: "misconfigured" };
+              return { kind: "misconfigured", reason: "proxy_gateway_missing" };
             }
             try {
               await container.interceptOutboundHttps(
@@ -1172,7 +1179,7 @@ export class SandboxV1 extends DurableObject {
                 gateway({ props: { sandboxId } }),
               );
             } catch {
-              return { kind: "misconfigured" };
+              return { kind: "misconfigured", reason: "proxy_intercept_failed" };
             }
           }
           container.start({ image, instance: CONTAINER_INSTANCE, enableInternet: true });

@@ -168,17 +168,22 @@ export async function recordCooldown(
 export function createKeyCooldownClient(
   namespace: DurableObjectNamespace,
   appId: string,
+  retentionMs?: number,
 ): KeyCooldownClient {
   const stub = namespace.getByName(cooldownShardName(appId)) as unknown as {
     getActiveMany(
       provider: string,
       keyIds: readonly string[],
       nowMs: number,
+      retentionMs?: number,
     ): Promise<Record<string, CooldownRecord>>;
     recordFailure(input: CooldownFailureInput): Promise<CooldownRecord>;
   };
   return {
-    getActiveMany: (provider, keyIds, nowMs) => stub.getActiveMany(provider, keyIds, nowMs),
+    getActiveMany: (provider, keyIds, nowMs) =>
+      retentionMs === undefined
+        ? stub.getActiveMany(provider, keyIds, nowMs)
+        : stub.getActiveMany(provider, keyIds, nowMs, retentionMs),
     recordFailure: (input) => stub.recordFailure(input),
   };
 }

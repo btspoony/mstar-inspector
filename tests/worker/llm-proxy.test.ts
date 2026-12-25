@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { D1Database, DurableObjectStorage } from "@cloudflare/workers-types";
+import type { D1Database, DurableObjectNamespace, DurableObjectStorage } from "@cloudflare/workers-types";
 import "../helpers/cloudflare-workers-mock";
 import {
   mintCapabilityToken,
@@ -8,7 +8,9 @@ import {
 } from "../../packages/shared/src/capability-token";
 import { LLM_PROXY_HOST } from "../../packages/shared/src/provider-auth";
 import { PROVIDER_CATALOG } from "../../src/contracts/provider-catalog.generated";
-import { createAppConfigStore } from "../../src/dashboard/app-config-store";
+import { createAppConfigStore, providerKeyId } from "../../src/dashboard/app-config-store";
+import { DEFAULT_LLM_PROXY_POLICY, type LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
+import type { AttemptEventInput } from "../../src/contracts/log-event";
 import { createMigratedTestD1, syncSplitPair, type TestD1 } from "../store/helpers";
 
 // Dynamic import: the cloudflare:workers mock must register before the proxy
@@ -18,8 +20,13 @@ const {
   LlmProxyGateway,
   LLM_PROXY_CALLS_KEY,
   LLM_PROXY_RECORD_KEY,
+  LLM_PROXY_KEY_RETRY_MS_KEY,
+  SSE_FRAME_MAX_BYTES,
 } = await import("../../src/worker/llm-proxy");
 import type { LlmProxyDeps } from "../../src/worker/llm-proxy";
+// Same mock-ordering reason: key-cooldown extends the mocked DurableObject base.
+const { cooldownDurationMs } = await import("../../src/worker/key-cooldown");
+import type { CooldownRecord, KeyCooldownClient } from "../../src/worker/key-cooldown";
 
 const TEST_KEY = Buffer.alloc(32, 29).toString("base64");
 const BOT_ID = "bot-llm-proxy-test";
@@ -100,18 +107,81 @@ function makeStorage(initial: Record<string, unknown> = {}): {
   map: Map<string, unknown>;
 } {
   const map = new Map<string, unknown>(Object.entries(initial));
+  let chain: Promise<unknown> = Promise.resolve();
+  const get = async <T>(key: string) => map.get(key) as T | undefined;
+  const put = async (key: string, value: unknown) => {
+    map.set(key, value);
+  };
   const storage = {
-    get: async <T>(key: string) => map.get(key) as T | undefined,
-    put: async (key: string, value: unknown) => {
-      map.set(key, value);
+    get,
+    put,
+    transaction: async <T>(
+      closure: (txn: {
+        get: <K>(key: string) => Promise<K | undefined>;
+        put: (key: string, value: unknown) => Promise<void>;
+      }) => Promise<T>,
+    ): Promise<T> => {
+      // Durable Object storage serializes transactions; the fake chains them
+      // so concurrent callers observe an atomic read-modify-write.
+      const run = chain.then(() => closure({ get, put }));
+      chain = run.catch(() => undefined);
+      return run;
     },
   } as unknown as DurableObjectStorage;
   return { storage, map };
 }
 
+function makeCooldownClient(active: Record<string, CooldownRecord> = {}): {
+  client: KeyCooldownClient;
+  calls: {
+    getActiveMany: Array<{ provider: string; keyIds: readonly string[]; nowMs: number }>;
+    recordFailure: Array<Record<string, unknown>>;
+  };
+  failures: Map<string, CooldownRecord>;
+} {
+  const calls = {
+    getActiveMany: [] as Array<{ provider: string; keyIds: readonly string[]; nowMs: number }>,
+    recordFailure: [] as Array<Record<string, unknown>>,
+  };
+  const failures = new Map<string, CooldownRecord>();
+  const client: KeyCooldownClient = {
+    async getActiveMany(provider, keyIds, nowMs) {
+      calls.getActiveMany.push({ provider, keyIds, nowMs });
+      return { ...active };
+    },
+    async recordFailure(input) {
+      calls.recordFailure.push(input as unknown as Record<string, unknown>);
+      const key = `${input.provider}:${input.keyId}`;
+      const previous = failures.get(key) ?? null;
+      const duration = cooldownDurationMs({
+        reason: input.reason,
+        ...(input.bodyText === undefined ? {} : { bodyText: input.bodyText }),
+        retryAfterHeader: input.retryAfterHeader ?? null,
+        previous,
+        nowMs: input.nowMs,
+        policy: input.policy,
+      });
+      const record: CooldownRecord = {
+        until_ms: Math.min(input.nowMs + duration, input.expiresAtMs),
+        reason: input.reason,
+        consecutive_failures:
+          previous !== null && previous.until_ms > input.nowMs
+            ? previous.consecutive_failures + 1
+            : 1,
+        generation: (previous?.generation ?? 0) + 1,
+        updated_at_ms: input.nowMs,
+      };
+      failures.set(key, record);
+      return record;
+    },
+  };
+  return { client, calls, failures };
+}
+
 async function seedWorld(
   opts: {
     builtinKey?: string | null;
+    builtinKeys?: string[];
     builtinProvider?: string;
     customKey?: string | null;
     launch?: { state: string; revoked_ms: number | null } | null;
@@ -129,7 +199,11 @@ async function seedWorld(
   syncSplitPair(db);
   const store = createAppConfigStore(db, TEST_KEY);
   const authority = { botId: BOT_ID, workspaceId: "default", role: "owner" as const };
-  if (opts.builtinKey !== null) {
+  if (opts.builtinKeys !== undefined) {
+    for (const key of opts.builtinKeys) {
+      await store.addProviderKey(authority, BOT_ID, opts.builtinProvider ?? "opencode", key);
+    }
+  } else if (opts.builtinKey !== null) {
     // The App stores built-in keys under the product id (`opencode`); the
     // proxy record carries the runner-facing runtime id (`opencode-zen`).
     await store.addProviderKey(
@@ -180,6 +254,10 @@ type DepsOverrides = {
   encryptionKey?: string | undefined;
   fetchImpl?: typeof fetch;
   nowMs?: () => number;
+  cooldown?: KeyCooldownClient;
+  cooldownNamespace?: DurableObjectNamespace;
+  log?: (fields: Record<string, unknown>, msg?: string) => void;
+  recordEvent?: (event: AttemptEventInput) => Promise<void>;
 };
 
 function makeDeps(
@@ -204,6 +282,12 @@ function makeDeps(
     encryptionKey: "encryptionKey" in overrides ? overrides.encryptionKey : TEST_KEY,
     fetchImpl: overrides.fetchImpl,
     nowMs: overrides.nowMs,
+    ...(overrides.cooldown === undefined ? {} : { cooldown: overrides.cooldown }),
+    ...(overrides.cooldownNamespace === undefined
+      ? {}
+      : { cooldownNamespace: overrides.cooldownNamespace }),
+    ...(overrides.log === undefined ? {} : { log: overrides.log }),
+    ...(overrides.recordEvent === undefined ? {} : { recordEvent: overrides.recordEvent }),
   };
   return { deps, map, storage };
 }
@@ -283,14 +367,15 @@ describe("handleLlmProxyRequest — 2xx pass-through", () => {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
 
-    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    // The handler commits only once the first complete SSE frame is ready; the
+    // upstream is still open after that frame, so receiving it proves pass-through.
+    const responsePromise = handleLlmProxyRequest(proxyRequest(), deps);
+    upstreamController.enqueue(encoder.encode("data: first\n\n"));
+    const response = await responsePromise;
     expect(response.status).toBe(200);
     expect(seenCallsAtFetch).toEqual([1]);
 
     const reader = response.body!.getReader();
-    upstreamController.enqueue(encoder.encode("data: first\n\n"));
-    // A buffered handler would await upstream end here and never resolve this
-    // read; receiving the chunk while the upstream is still open proves pass-through.
     const first = await reader.read();
     expect(decoder.decode(first.value)).toBe("data: first\n\n");
 
@@ -589,7 +674,7 @@ describe("handleLlmProxyRequest — non-2xx scrubbing", () => {
 
     const response = await handleLlmProxyRequest(proxyRequest(), deps);
     expect(response.status).toBe(401);
-    expect(response.headers.get("x-should-retry")).toBeNull();
+    expect(response.headers.get("x-should-retry")).toBe("false");
     const text = await response.text();
     expect(text).not.toContain(BUILTIN_KEY);
     expect(text).not.toContain(ESCAPED_BUILTIN_KEY);
@@ -643,7 +728,7 @@ describe("handleLlmProxyRequest — non-2xx scrubbing", () => {
 
     const response = await handleLlmProxyRequest(proxyRequest(), deps);
     expect(response.status).toBe(500);
-    expect(response.headers.get("x-should-retry")).toBeNull();
+    expect(response.headers.get("x-should-retry")).toBe("false");
     const text = await response.text();
     expect(text.length).toBeLessThanOrEqual(64 * 1024);
     expect(text.startsWith("prefix [REDACTED]")).toBe(true);
@@ -685,7 +770,7 @@ describe("handleLlmProxyRequest — non-2xx scrubbing", () => {
 
     const response = await handleLlmProxyRequest(proxyRequest(), deps);
     expect(response.status).toBe(500);
-    expect(response.headers.get("x-should-retry")).toBeNull();
+    expect(response.headers.get("x-should-retry")).toBe("false");
     const text = await response.text();
     expect(text.length).toBeLessThanOrEqual(64 * 1024);
     expect(text).not.toContain(BUILTIN_KEY);
@@ -717,7 +802,7 @@ describe("handleLlmProxyRequest — non-2xx scrubbing", () => {
     expect(JSON.parse(text)).toEqual({ error: "upstream_timeout" });
   });
 
-  test("preserves upstream 400/401/429/500 statuses without adding x-should-retry", async () => {
+  test("preserves 400 without x-should-retry and marks exhausted 401/429/500 with x-should-retry: false", async () => {
     const db = await seedWorld();
     for (const status of [400, 401, 429, 500]) {
       const { fetchImpl, calls } = countingFetch(
@@ -726,7 +811,7 @@ describe("handleLlmProxyRequest — non-2xx scrubbing", () => {
       const { deps } = makeDeps(db, { fetchImpl });
       const response = await handleLlmProxyRequest(proxyRequest(), deps);
       expect(response.status).toBe(status);
-      expect(response.headers.get("x-should-retry")).toBeNull();
+      expect(response.headers.get("x-should-retry")).toBe(status === 400 ? null : "false");
       expect(await response.text()).toBe("upstream said no");
       expect(calls).toHaveLength(1);
     }
@@ -1029,5 +1114,875 @@ describe("LlmProxyGateway", () => {
     );
     expect(response.status).toBe(502);
     expect(response.headers.get("x-should-retry")).toBe("false");
+  });
+});
+
+describe("handleLlmProxyRequest — multi-key rotation, cooldown, budgets and telemetry", () => {
+  const NOW = 1_700_000_000_000;
+
+  function policyWith(overrides: Partial<LlmProxyPolicy>): LlmProxyPolicy {
+    return { ...DEFAULT_LLM_PROXY_POLICY, ...overrides };
+  }
+
+  function captureEvents(): {
+    events: AttemptEventInput[];
+    recordEvent: (event: AttemptEventInput) => Promise<void>;
+  } {
+    const events: AttemptEventInput[] = [];
+    return {
+      events,
+      recordEvent: async (event) => {
+        events.push(event);
+      },
+    };
+  }
+
+  function controlledSse(): {
+    stream: ReadableStream<Uint8Array>;
+    controller: () => ReadableStreamDefaultController<Uint8Array>;
+    isCanceled: () => boolean;
+  } {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    return { stream, controller: () => controller, isCanceled: () => canceled };
+  }
+
+  function failingStreamResponse(
+    status: number,
+    headers: Record<string, string>,
+    error: unknown,
+  ): Response {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(error);
+        },
+      }),
+      { status, headers },
+    );
+  }
+
+  test("rotates on 401 to the next key, records cooldown for the failed key, and emits key_id-only telemetry", async () => {
+    const key1 = "fixture-pool-key-one-1111";
+    const key2 = "fixture-pool-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls, failures } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    let index = 0;
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      index += 1;
+      if (index === 1) {
+        return new Response(`invalid key ${key1}`, {
+          status: 401,
+          headers: { "content-type": "text/plain" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(JSON.stringify({ ok: true }));
+    expect(calls).toHaveLength(2);
+    const firstUsed = new Headers(calls[0]!.init.headers).get("x-api-key")!;
+    const secondUsed = new Headers(calls[1]!.init.headers).get("x-api-key")!;
+    expect([firstUsed, secondUsed].sort()).toEqual([key1, key2].sort());
+
+    const firstId = await providerKeyId(firstUsed);
+    const secondId = await providerKeyId(secondUsed);
+    expect(cooldownCalls.recordFailure).toHaveLength(1);
+    expect(cooldownCalls.recordFailure[0]).toMatchObject({
+      provider: "opencode-zen",
+      keyId: firstId,
+      reason: "http_401",
+    });
+    expect(cooldownCalls.getActiveMany[0]!.provider).toBe("opencode-zen");
+    expect([...(cooldownCalls.getActiveMany[0]!.keyIds)].sort()).toEqual([firstId, secondId].sort());
+
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      expect(event.source).toBe("proxy");
+      expect(event.event).toBe("proxy_key_attempt");
+      expect(event.phase).toBe("review");
+      expect(event.stage).toBe("sandbox");
+      expect(event.attempt_id).toBe(ATTEMPT_ID);
+      expect(event.workflow_instance).toBe(ATTEMPT_ID);
+    }
+    const data0 = events[0]!.data!;
+    for (const field of [
+      "request_id",
+      "provider",
+      "model",
+      "key_id",
+      "key_index",
+      "key_attempt",
+      "pool_size",
+      "status",
+      "reason",
+      "first_byte_forwarded",
+      "will_retry",
+      "cooldown_until_ms",
+      "fallback_reserve_remaining_ms",
+      "scrubbed",
+    ]) {
+      expect(data0).toHaveProperty(field);
+    }
+    expect(data0.provider).toBe("opencode-zen");
+    expect(data0.model).toBe("claude-fixture");
+    expect(typeof data0.request_id).toBe("string");
+    expect(data0.key_id).toBe(firstId);
+    expect(String(data0.key_id)).toMatch(/^[0-9a-f]{16}$/);
+    expect(data0.key_index).toBe(0);
+    expect(data0.key_attempt).toBe(1);
+    expect(data0.pool_size).toBe(2);
+    expect(data0.status).toBe(401);
+    expect(data0.reason).toBe("http_401");
+    expect(data0.first_byte_forwarded).toBe(false);
+    expect(data0.will_retry).toBe(true);
+    expect(typeof data0.cooldown_until_ms).toBe("number");
+    expect(typeof data0.fallback_reserve_remaining_ms).toBe("number");
+    expect(data0.scrubbed).toBe(true);
+
+    const data1 = events[1]!.data!;
+    expect(data1.key_id).toBe(secondId);
+    expect(data1.key_index).toBe(1);
+    expect(data1.key_attempt).toBe(2);
+    expect(data1.status).toBe(200);
+    expect(data1.reason).toBe("ok");
+    expect(data1.first_byte_forwarded).toBe(true);
+    expect(data1.will_retry).toBe(false);
+    expect(data1.cooldown_until_ms).toBeNull();
+
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(key1);
+    expect(serialized).not.toContain(key2);
+    const stored = JSON.stringify([...failures.values()]);
+    expect(stored).not.toContain(key1);
+    expect(stored).not.toContain(key2);
+    expect(stored).not.toContain("invalid key");
+  });
+
+  test("rotates on 403 and picks the generic vs revoked credential cooldown TTL", async () => {
+    const key1 = "fixture-403-key-one-1111";
+    const key2 = "fixture-403-key-two-2222";
+    const cases = [
+      ["forbidden by policy", DEFAULT_LLM_PROXY_POLICY.cooldownForbiddenGenericMs, "http_403"],
+      ["API key has been revoked", DEFAULT_LLM_PROXY_POLICY.cooldownForbiddenCredentialMs, "http_403_revoked"],
+    ] as const;
+    for (const [body, expectedDuration, expectedReason] of cases) {
+      const db = await seedWorld({ builtinKeys: [key1, key2] });
+      const { client, calls: cooldownCalls, failures } = makeCooldownClient();
+      let index = 0;
+      const fetchImpl = (async () => {
+        index += 1;
+        if (index === 1) {
+          return new Response(body, { status: 403, headers: { "content-type": "text/plain" } });
+        }
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+      const { deps } = makeDeps(db, { fetchImpl, cooldown: client, nowMs: () => NOW });
+
+      const response = await handleLlmProxyRequest(proxyRequest(), deps);
+      expect(response.status).toBe(200);
+      expect(cooldownCalls.recordFailure).toHaveLength(1);
+      const input = cooldownCalls.recordFailure[0]!;
+      expect(input.reason).toBe(expectedReason);
+      expect(input.bodyText).toBe(body);
+      const record = failures.get(`opencode-zen:${String(input.keyId)}`)!;
+      expect(record.until_ms - NOW).toBe(expectedDuration);
+    }
+  });
+
+  test("rotates on 429 and clamps Retry-After into the policy bounds", async () => {
+    const key1 = "fixture-429-key-one-1111";
+    const key2 = "fixture-429-key-two-2222";
+    const cases: Array<[string, number]> = [
+      ["2", 2_000],
+      ["0", DEFAULT_LLM_PROXY_POLICY.cooldownRateLimitMinMs],
+      ["999999", DEFAULT_LLM_PROXY_POLICY.cooldownRateLimitMaxMs],
+    ];
+    for (const [retryAfter, expectedDuration] of cases) {
+      const db = await seedWorld({ builtinKeys: [key1, key2] });
+      const { client, calls: cooldownCalls, failures } = makeCooldownClient();
+      let index = 0;
+      const fetchImpl = (async () => {
+        index += 1;
+        if (index === 1) {
+          return new Response("slow down", {
+            status: 429,
+            headers: { "content-type": "text/plain", "retry-after": retryAfter },
+          });
+        }
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+      const { deps } = makeDeps(db, { fetchImpl, cooldown: client, nowMs: () => NOW });
+
+      const response = await handleLlmProxyRequest(proxyRequest(), deps);
+      expect(response.status).toBe(200);
+      expect(cooldownCalls.recordFailure).toHaveLength(1);
+      const input = cooldownCalls.recordFailure[0]!;
+      expect(input.reason).toBe("http_429");
+      expect(input.retryAfterHeader).toBe(retryAfter);
+      const record = failures.get(`opencode-zen:${String(input.keyId)}`)!;
+      expect(record.until_ms - NOW).toBe(expectedDuration);
+    }
+  });
+
+  test("rotates on 5xx and backs off exponentially for a repeated key failure", async () => {
+    const key1 = "fixture-5xx-key-one-1111";
+    const key2 = "fixture-5xx-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls, failures } = makeCooldownClient();
+    let index = 0;
+    const fetchImpl = (async () => {
+      index += 1;
+      if (index === 1) return new Response("boom", { status: 500, headers: { "content-type": "text/plain" } });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const { deps } = makeDeps(db, { fetchImpl, cooldown: client, nowMs: () => NOW });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(200);
+    expect(cooldownCalls.recordFailure).toHaveLength(1);
+    const firstInput = cooldownCalls.recordFailure[0]!;
+    expect(firstInput.reason).toBe("http_5xx");
+    const firstRecord = failures.get(`opencode-zen:${String(firstInput.keyId)}`)!;
+    expect(firstRecord.until_ms - NOW).toBe(DEFAULT_LLM_PROXY_POLICY.cooldownServerErrorBaseMs);
+
+    const singleDb = await seedWorld({ builtinKey: key1 });
+    const single = makeCooldownClient();
+    const singleFetch = (async () =>
+      new Response("boom", { status: 500, headers: { "content-type": "text/plain" } })) as unknown as typeof fetch;
+    const singleDeps = makeDeps(singleDb, {
+      fetchImpl: singleFetch,
+      cooldown: single.client,
+      nowMs: () => NOW,
+      record: baseRecord({ maxCalls: 5 }),
+    });
+    expect((await handleLlmProxyRequest(proxyRequest(), singleDeps.deps)).status).toBe(500);
+    const firstKeyId = await providerKeyId(key1);
+    expect(single.failures.get(`opencode-zen:${firstKeyId}`)!.until_ms - NOW).toBe(
+      DEFAULT_LLM_PROXY_POLICY.cooldownServerErrorBaseMs,
+    );
+    expect((await handleLlmProxyRequest(proxyRequest(), singleDeps.deps)).status).toBe(500);
+    const second = single.failures.get(`opencode-zen:${firstKeyId}`)!;
+    expect(second.consecutive_failures).toBe(2);
+    expect(second.until_ms - NOW).toBe(DEFAULT_LLM_PROXY_POLICY.cooldownServerErrorBaseMs * 2);
+  });
+
+  test("rotates on fetch throws and timeouts", async () => {
+    const key1 = "fixture-throw-key-one-1111";
+    const key2 = "fixture-throw-key-two-2222";
+    for (const error of [
+      new TypeError("fetch failed"),
+      Object.assign(new Error("aborted"), { name: "AbortError" }),
+    ]) {
+      const db = await seedWorld({ builtinKeys: [key1, key2] });
+      const { client, calls: cooldownCalls } = makeCooldownClient();
+      const { events, recordEvent } = captureEvents();
+      let index = 0;
+      const fetchImpl = (async () => {
+        index += 1;
+        if (index === 1) throw error;
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+      const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent, nowMs: () => NOW });
+
+      const response = await handleLlmProxyRequest(proxyRequest(), deps);
+      expect(response.status).toBe(200);
+      expect(cooldownCalls.recordFailure).toHaveLength(1);
+      expect(cooldownCalls.recordFailure[0]!.reason).toBe("connect_reset");
+      expect(events).toHaveLength(2);
+      expect(events[0]!.data!.reason).toBe("connect_reset");
+      expect(events[0]!.data!.status).toBeNull();
+      expect(events[0]!.data!.will_retry).toBe(true);
+    }
+  });
+
+  test("rotates when a 2xx response drops before the first byte", async () => {
+    const key1 = "fixture-drop-key-one-1111";
+    const key2 = "fixture-drop-key-two-2222";
+    const responses = [
+      () =>
+        failingStreamResponse(
+          200,
+          { "content-type": "application/json" },
+          new TypeError("connection reset"),
+        ),
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    ];
+    for (const firstResponse of responses) {
+      const db = await seedWorld({ builtinKeys: [key1, key2] });
+      const { client, calls: cooldownCalls } = makeCooldownClient();
+      const { events, recordEvent } = captureEvents();
+      let index = 0;
+      const fetchImpl = (async () => {
+        index += 1;
+        if (index === 1) return firstResponse();
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+      const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent, nowMs: () => NOW });
+
+      const response = await handleLlmProxyRequest(proxyRequest(), deps);
+      expect(response.status).toBe(200);
+      expect(cooldownCalls.recordFailure).toHaveLength(1);
+      expect(cooldownCalls.recordFailure[0]!.reason).toBe("connect_reset");
+      expect(events[0]!.data!.reason).toBe("connect_reset");
+      expect(events[0]!.data!.status).toBe(200);
+      expect(events[0]!.data!.first_byte_forwarded).toBe(false);
+      expect(events[0]!.data!.will_retry).toBe(true);
+    }
+  });
+
+  test("does not rotate on 400 (including context-length) and adds no x-should-retry", async () => {
+    const key1 = "fixture-400-key-one-1111";
+    const key2 = "fixture-400-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    const { fetchImpl, calls } = countingFetch(
+      () =>
+        new Response("maximum context length exceeded", {
+          status: 400,
+          headers: { "content-type": "text/plain" },
+        }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(cooldownCalls.recordFailure).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.data!.reason).toBe("context_length");
+    expect(events[0]!.data!.will_retry).toBe(false);
+  });
+
+  test("does not rotate on other non-retryable 4xx statuses", async () => {
+    const key1 = "fixture-4xx-key-one-1111";
+    const key2 = "fixture-4xx-key-two-2222";
+    for (const status of [402, 404, 422]) {
+      const db = await seedWorld({ builtinKeys: [key1, key2] });
+      const { client, calls: cooldownCalls } = makeCooldownClient();
+      const { events, recordEvent } = captureEvents();
+      const { fetchImpl, calls } = countingFetch(
+        () => new Response("nope", { status, headers: { "content-type": "text/plain" } }),
+      );
+      const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent });
+
+      const response = await handleLlmProxyRequest(proxyRequest(), deps);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("x-should-retry")).toBeNull();
+      expect(await response.text()).toBe("nope");
+      expect(calls).toHaveLength(1);
+      expect(cooldownCalls.recordFailure).toHaveLength(0);
+      expect(events[0]!.data!.reason).toBe("bad_request");
+    }
+  });
+
+  test("does not rotate or cool down after the first SSE byte; emits post_first_byte telemetry", async () => {
+    const key1 = "fixture-sse-key-one-1111";
+    const key2 = "fixture-sse-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    const sse = controlledSse();
+    const { fetchImpl, calls } = countingFetch(
+      () =>
+        new Response(sse.stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent });
+
+    const pending = handleLlmProxyRequest(proxyRequest(), deps);
+    sse.controller().enqueue(new TextEncoder().encode("data: ok\n\n"));
+    const response = await pending;
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toBe("data: ok\n\n");
+
+    sse.controller().error(new Error("upstream reset"));
+    await expect(reader.read()).rejects.toThrow();
+
+    expect(calls).toHaveLength(1);
+    expect(cooldownCalls.recordFailure).toHaveLength(0);
+    expect(events).toHaveLength(2);
+    expect(events[0]!.data!.reason).toBe("ok");
+    expect(events[1]!.data!.reason).toBe("post_first_byte");
+    expect(events[1]!.data!.first_byte_forwarded).toBe(true);
+    expect(events[1]!.data!.will_retry).toBe(false);
+  });
+
+  test("returns the last real status with x-should-retry: false when the pool is exhausted", async () => {
+    const key1 = "fixture-exhaust-key-one-1111";
+    const key2 = "fixture-exhaust-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls } = makeCooldownClient();
+    let index = 0;
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      index += 1;
+      const used = new Headers(init?.headers).get("x-api-key");
+      return new Response(`upstream rejected ${used}`, {
+        status: 401,
+        headers: { "content-type": "text/plain" },
+      });
+    }) as unknown as typeof fetch;
+    const { deps } = makeDeps(db, { fetchImpl, cooldown: client });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(401);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    const text = await response.text();
+    expect(text).not.toContain(key1);
+    expect(text).not.toContain(key2);
+    expect(text).toContain("[REDACTED]");
+    expect(index).toBe(2);
+    expect(cooldownCalls.recordFailure).toHaveLength(2);
+  });
+
+  test("returns 429 with the earliest Retry-After when every key is cooled", async () => {
+    const key1 = "fixture-cooled-key-one-1111";
+    const key2 = "fixture-cooled-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const id1 = await providerKeyId(key1);
+    const id2 = await providerKeyId(key2);
+    const active: Record<string, CooldownRecord> = {
+      [id1]: {
+        until_ms: NOW + 5_000,
+        reason: "http_401",
+        consecutive_failures: 1,
+        generation: 1,
+        updated_at_ms: NOW - 100,
+      },
+      [id2]: {
+        until_ms: NOW + 3_000,
+        reason: "http_429",
+        consecutive_failures: 1,
+        generation: 1,
+        updated_at_ms: NOW - 100,
+      },
+    };
+    const { client, calls: cooldownCalls } = makeCooldownClient(active);
+    const { events, recordEvent } = captureEvents();
+    const { fetchImpl, calls } = countingFetch(() => new Response("never"));
+    const { deps } = makeDeps(db, {
+      fetchImpl,
+      cooldown: client,
+      recordEvent,
+      nowMs: () => NOW,
+    });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBe("3");
+    expect(JSON.parse(await response.text())).toEqual({ error: "cooldown" });
+    expect(calls).toHaveLength(0);
+    expect(cooldownCalls.recordFailure).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.data!.reason).toBe("cooldown");
+    expect(events[0]!.data!.cooldown_until_ms).toBe(NOW + 3_000);
+  });
+
+  test("refuses with 504 deadline and zero upstream calls when remaining_ms <= 1000", async () => {
+    const db = await seedWorld();
+    const { events, recordEvent } = captureEvents();
+    const { fetchImpl, calls } = countingFetch(() => new Response("never"));
+    const { deps } = makeDeps(db, {
+      fetchImpl,
+      recordEvent,
+      nowMs: () => NOW,
+      record: baseRecord({ expiresAt: NOW + 1000 }),
+    });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(504);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(await response.text())).toEqual({ error: "deadline" });
+    expect(calls).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.data!.reason).toBe("deadline");
+    expect(events[0]!.data!.key_attempt).toBe(0);
+  });
+
+  test("stops rotating when the per-attempt key-retry budget is spent", async () => {
+    const key1 = "fixture-budget-key-one-1111";
+    const key2 = "fixture-budget-key-two-2222";
+    for (const variant of ["zero-policy", "spent-storage"] as const) {
+      const db = await seedWorld({ builtinKeys: [key1, key2] });
+      const { client, calls: cooldownCalls } = makeCooldownClient();
+      const { events, recordEvent } = captureEvents();
+      const { fetchImpl, calls } = countingFetch(
+        () => new Response("denied", { status: 401, headers: { "content-type": "text/plain" } }),
+      );
+      const record =
+        variant === "zero-policy"
+          ? baseRecord({ policy: policyWith({ keyRetryTotalBudgetPerReviewAttemptMs: 0 }) })
+          : baseRecord();
+      const { deps, map } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent, record });
+      if (variant === "spent-storage") {
+        map.set(
+          LLM_PROXY_KEY_RETRY_MS_KEY,
+          DEFAULT_LLM_PROXY_POLICY.keyRetryTotalBudgetPerReviewAttemptMs,
+        );
+      }
+
+      const response = await handleLlmProxyRequest(proxyRequest(), deps);
+      expect(response.status).toBe(401);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(calls).toHaveLength(1);
+      expect(cooldownCalls.recordFailure).toHaveLength(1);
+      expect(events).toHaveLength(1);
+      expect(events[0]!.data!.will_retry).toBe(false);
+    }
+  });
+
+  test("caps upstream calls at maxKeyAttempts", async () => {
+    const keys = ["fixture-cap-key-one-1111", "fixture-cap-key-two-2222", "fixture-cap-key-three-3333"];
+    const db = await seedWorld({ builtinKeys: keys });
+    const { client } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("denied", { status: 401, headers: { "content-type": "text/plain" } }),
+    );
+    const { deps } = makeDeps(db, {
+      fetchImpl,
+      cooldown: client,
+      recordEvent,
+      record: baseRecord({ policy: policyWith({ maxKeyAttempts: 2 }) }),
+    });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(401);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(calls).toHaveLength(2);
+    expect(events).toHaveLength(2);
+    expect(events.map((event) => event.data!.key_attempt)).toEqual([1, 2]);
+  });
+
+  test("increments maxCalls atomically so only one concurrent request wins", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const { deps, map } = makeDeps(db, {
+      fetchImpl,
+      record: baseRecord({ maxCalls: 1 }),
+    });
+
+    const responses = await Promise.all([
+      handleLlmProxyRequest(proxyRequest(), deps),
+      handleLlmProxyRequest(proxyRequest(), deps),
+    ]);
+    const statuses = responses.map((response) => response.status).sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 429]);
+    const rejected = responses.find((response) => response.status === 429)!;
+    expect(rejected.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(await rejected.text())).toEqual({ error: "max_calls" });
+    expect(calls).toHaveLength(1);
+    expect(map.get(LLM_PROXY_CALLS_KEY)).toBe(1);
+  });
+
+  test("rejects an oversized request body by Content-Length and by streamed bytes with 413", async () => {
+    const db = await seedWorld();
+    const limit = 65_536;
+    const policy = policyWith({ maxRequestBodyBytes: limit });
+    const requestUrl = `https://${LLM_PROXY_HOST}/${BUILTIN_PROVIDER.id}/v1/messages`;
+    const big = "x".repeat(limit + 10);
+
+    const makeRequests: Array<() => Request> = [
+      () =>
+        new Request(requestUrl, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${TOKEN}`,
+            "content-type": "application/json",
+            "content-length": String(limit + 10),
+          },
+          body: big,
+        }),
+      () =>
+        new Request(requestUrl, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(big));
+              controller.close();
+            },
+          }),
+          duplex: "half",
+        } as RequestInit) as unknown as Request,
+    ];
+
+    for (const makeRequest of makeRequests) {
+      const { fetchImpl, calls } = countingFetch(() => new Response("never"));
+      const { deps, map } = makeDeps(db, { fetchImpl, record: baseRecord({ policy }) });
+      const response = await handleLlmProxyRequest(makeRequest(), deps);
+      expect(response.status).toBe(413);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(JSON.parse(await response.text())).toEqual({ error: "request_too_large" });
+      expect(calls).toHaveLength(0);
+      expect(map.get(LLM_PROXY_CALLS_KEY)).toBe(0);
+    }
+  });
+
+  test("scrubs real keys used as JSON object keys as well as values", async () => {
+    const db = await seedWorld();
+    const payload = `{"error":{"message":"bad"},"${ESCAPED_BUILTIN_KEY}":"v","nested":{"${ESCAPED_BUILTIN_KEY}":"w"}}`;
+    const { fetchImpl } = countingFetch(
+      () => new Response(payload, { status: 400, headers: { "content-type": "application/json" } }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(text).not.toContain(BUILTIN_KEY);
+    expect(text).not.toContain(ESCAPED_BUILTIN_KEY);
+    expect(text).toContain("[REDACTED]");
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    expect(parsed["[REDACTED]"]).toBe("v");
+    expect(parsed.nested).toEqual({ "[REDACTED]": "w" });
+  });
+
+  test("forwards content-encoding on 2xx and drops it on non-2xx error bodies", async () => {
+    const db = await seedWorld();
+    const ok = countingFetch(
+      () =>
+        new Response("{}", {
+          status: 200,
+          headers: { "content-type": "application/json", "content-encoding": "gzip" },
+        }),
+    );
+    const okResponse = await handleLlmProxyRequest(
+      proxyRequest(),
+      makeDeps(db, { fetchImpl: ok.fetchImpl }).deps,
+    );
+    expect(okResponse.status).toBe(200);
+    expect(okResponse.headers.get("content-encoding")).toBe("gzip");
+    await okResponse.text();
+
+    const failed = countingFetch(
+      () =>
+        new Response("denied", {
+          status: 401,
+          headers: { "content-type": "text/plain", "content-encoding": "gzip" },
+        }),
+    );
+    const failedResponse = await handleLlmProxyRequest(
+      proxyRequest(),
+      makeDeps(db, { fetchImpl: failed.fetchImpl }).deps,
+    );
+    expect(failedResponse.status).toBe(401);
+    expect(failedResponse.headers.get("content-encoding")).toBeNull();
+  });
+
+  test("scrubs SSE frames per complete frame: exact keys normally, exact plus shapes on error frames", async () => {
+    const db = await seedWorld();
+    const normalFrame = `data: ${JSON.stringify({ content: `key ${BUILTIN_KEY}` })}\n\n`;
+    const eventErrorFrame = `event: error\ndata: ${JSON.stringify({
+      error: `key ${BUILTIN_KEY} sk-ssefixture12345678`,
+    })}\n\n`;
+    const dataErrorFrame = `data: ${JSON.stringify({ error: "sk-ssefixture99999999" })}\n\n`;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of [normalFrame, eventErrorFrame, dataErrorFrame]) {
+          controller.enqueue(new TextEncoder().encode(frame));
+        }
+        controller.close();
+      },
+    });
+    const { fetchImpl } = countingFetch(
+      () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).not.toContain(BUILTIN_KEY);
+    expect(text).not.toContain(ESCAPED_BUILTIN_KEY);
+    expect(text).not.toContain("sk-ssefixture12345678");
+    expect(text).not.toContain("sk-ssefixture99999999");
+    expect(text).toContain("[REDACTED]");
+    expect(text.endsWith("\n\n")).toBe(true);
+  });
+
+  test("errors and cancels the SSE stream when a post-first-byte frame exceeds SSE_FRAME_MAX_BYTES", async () => {
+    const db = await seedWorld();
+    const { events, recordEvent } = captureEvents();
+    const sse = controlledSse();
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response(sse.stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl, recordEvent });
+
+    const pending = handleLlmProxyRequest(proxyRequest(), deps);
+    sse.controller().enqueue(new TextEncoder().encode("data: first\n\n"));
+    const response = await pending;
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toBe("data: first\n\n");
+
+    sse.controller().enqueue(new TextEncoder().encode(`data: ${"x".repeat(SSE_FRAME_MAX_BYTES)}`));
+    await expect(reader.read()).rejects.toThrow();
+    expect(sse.isCanceled()).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(events.some((event) => event.data!.reason === "post_first_byte")).toBe(true);
+  });
+
+  test("errors the SSE stream when the first frame exceeds SSE_FRAME_MAX_BYTES", async () => {
+    const db = await seedWorld();
+    const { events, recordEvent } = captureEvents();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(`data: ${"y".repeat(SSE_FRAME_MAX_BYTES)}\n\n`),
+        );
+        controller.close();
+      },
+    });
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl, recordEvent });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(200);
+    await expect(response.body!.getReader().read()).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+    expect(events[0]!.data!.reason).toBe("scrub_failed");
+  });
+
+  test("fails open when cooldown reads or writes throw and records the failure", async () => {
+    const key1 = "fixture-cdfail-key-one-1111";
+    const key2 = "fixture-cdfail-key-two-2222";
+
+    const readLogs: Array<{ fields: Record<string, unknown>; msg?: string }> = [];
+    const readDb = await seedWorld();
+    const readClient: KeyCooldownClient = {
+      async getActiveMany() {
+        throw new Error("cooldown shard down");
+      },
+      async recordFailure() {
+        throw new Error("not called");
+      },
+    };
+    const readOk = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const readDeps = makeDeps(readDb, {
+      fetchImpl: readOk.fetchImpl,
+      cooldown: readClient,
+      log: (fields, msg) => readLogs.push({ fields, ...(msg === undefined ? {} : { msg }) }),
+    });
+    const readResponse = await handleLlmProxyRequest(proxyRequest(), readDeps.deps);
+    expect(readResponse.status).toBe(200);
+    await readResponse.text();
+    expect(readLogs.some((entry) => entry.fields.event === "cooldown_read_failed")).toBe(true);
+
+    const writeLogs: Array<{ fields: Record<string, unknown>; msg?: string }> = [];
+    const writeDb = await seedWorld({ builtinKeys: [key1, key2] });
+    const writeClient: KeyCooldownClient = {
+      async getActiveMany() {
+        return {};
+      },
+      async recordFailure() {
+        throw new Error("cooldown write failed");
+      },
+    };
+    const { events, recordEvent } = captureEvents();
+    let index = 0;
+    const writeFetch = (async () => {
+      index += 1;
+      if (index === 1) {
+        return new Response("denied", { status: 401, headers: { "content-type": "text/plain" } });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const writeDeps = makeDeps(writeDb, {
+      fetchImpl: writeFetch,
+      cooldown: writeClient,
+      recordEvent,
+      log: (fields, msg) => writeLogs.push({ fields, ...(msg === undefined ? {} : { msg }) }),
+    });
+    const writeResponse = await handleLlmProxyRequest(proxyRequest(), writeDeps.deps);
+    expect(writeResponse.status).toBe(200);
+    await writeResponse.text();
+    expect(writeLogs.some((entry) => entry.fields.event === "cooldown_write_failed")).toBe(true);
+    expect(events[0]!.data!.cooldown_write_failed).toBe(true);
+    expect(events[0]!.data!.cooldown_until_ms).toBeNull();
+    expect(events[0]!.data!.will_retry).toBe(true);
+  });
+
+  test("rejects a token that is not in the minted capability shape with 401 and zero upstream calls", async () => {
+    const { fetchImpl, calls } = countingFetch(() => new Response("never"));
+    for (const token of ["not-a-capability-token", "mstcap_short"]) {
+      const { deps } = makeDeps(null, { fetchImpl });
+      const response = await handleLlmProxyRequest(proxyRequest({ token }), deps);
+      expect(response.status).toBe(401);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(JSON.parse(await response.text())).toEqual({ error: "unauthorized" });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test("uses an injected cooldownNamespace when no client is supplied", async () => {
+    const db = await seedWorld();
+    const shardNames: string[] = [];
+    const namespace = {
+      getByName(name: string) {
+        shardNames.push(name);
+        return {
+          getActiveMany: async () => ({}),
+          recordFailure: async () => ({
+            until_ms: NOW + 1000,
+            reason: "http_401",
+            consecutive_failures: 1,
+            generation: 1,
+            updated_at_ms: NOW,
+          }),
+        };
+      },
+    } as unknown as DurableObjectNamespace;
+    const { fetchImpl } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl, cooldownNamespace: namespace, nowMs: () => NOW });
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(shardNames).toEqual([`key-cooldown:${BOT_ID}`]);
   });
 });

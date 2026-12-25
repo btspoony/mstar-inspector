@@ -384,4 +384,33 @@ describe("createKeyCooldownClient", () => {
       ["recordFailure", input],
     ]);
   });
+
+  test("forwards an explicit retentionMs and keeps the 3-arg call when omitted", async () => {
+    const calls: unknown[][] = [];
+    const stub = {
+      async getActiveMany(...args: unknown[]) {
+        calls.push(args);
+        return {};
+      },
+      async recordFailure() {
+        throw new Error("not called");
+      },
+    };
+    const namespace = { getByName: () => stub } as unknown as DurableObjectNamespace;
+
+    await createKeyCooldownClient(namespace, "app-42", 5_000).getActiveMany(
+      "openai",
+      ["0123456789abcdef"],
+      NOW,
+    );
+    await createKeyCooldownClient(namespace, "app-42").getActiveMany(
+      "openai",
+      ["0123456789abcdef"],
+      NOW,
+    );
+    expect(calls).toEqual([
+      ["openai", ["0123456789abcdef"], NOW, 5_000],
+      ["openai", ["0123456789abcdef"], NOW],
+    ]);
+  });
 });

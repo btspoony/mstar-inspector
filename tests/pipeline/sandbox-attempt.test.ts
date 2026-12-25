@@ -343,6 +343,7 @@ describe("provision is the only way a slot starts", () => {
 
     expect(await sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 60_000 })).toEqual({
       kind: "misconfigured",
+      reason: "image_missing",
     });
     expect(container.startCalls).toBe(0);
     expect(container.markerWrites).toBe(0);
