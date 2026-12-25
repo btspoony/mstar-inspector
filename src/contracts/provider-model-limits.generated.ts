@@ -9,7 +9,7 @@
  * generated provider catalog lists are carried here — the table exists to fill
  * an operator's blank size fields, not to mirror the whole directory.
  *
- * Coverage: 322 of 339 catalog providers, 9528 model entries.
+ * Coverage: 322 of 339 catalog providers, 9530 model entries.
  * A row is registered only when its vocabulary overlaps the models.dev key's
  * limits; the omitted 17 providers state no number here because either
  * their id dialect does not match the directory's model ids (an omp-owned row
@@ -33627,6 +33627,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "contextWindow": 1000000,
       "maxTokens": 128000
     },
+    "claude-opus-5.6": {
+      "contextWindow": 1000000,
+      "maxTokens": 128000
+    },
     "claude-sonnet-4.6": {
       "contextWindow": 200000,
       "maxTokens": 32000
@@ -33636,6 +33640,10 @@ export const MODEL_LIMITS: Readonly<Record<string, Readonly<Record<string, Model
       "maxTokens": 128000
     },
     "claude-sonnet-5.5": {
+      "contextWindow": 1000000,
+      "maxTokens": 128000
+    },
+    "claude-sonnet-5.6": {
       "contextWindow": 1000000,
       "maxTokens": 128000
     },
