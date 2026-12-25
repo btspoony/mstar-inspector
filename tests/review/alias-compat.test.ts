@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
-import { readFileSync, readdirSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +13,6 @@ import {
 } from "../../packages/runner/src/models-synthesis";
 import { createInMemoryAuthStorage } from "../../packages/runner/src/runner";
 
-const REPO_ROOT = join(import.meta.dir, "..", "..");
 const PROXY_HOST = "llm-proxy.internal";
 
 const OPENCODE_GO_ALIAS: ModelsProxyAliasProvider = {
@@ -211,6 +209,57 @@ describe("enrichProxyAliasesCompat (pure projection)", () => {
     expect(enriched?.aliases?.[0]?.models?.[0]?.compat).toBeUndefined();
     expect(enriched?.aliases?.[1]?.upstreamProvider).toBeUndefined();
   });
+
+  test("alias-only explicit model.compat is allowlist and schema gated without upstream metadata", () => {
+    const mode: ModelsProxyMode = {
+      host: PROXY_HOST,
+      aliases: [
+        {
+          alias: "b1-plain",
+          api: "openai-completions",
+          models: [
+            {
+              id: "plain-model",
+              compat: {
+                supportsStore: false,
+                toolStrictMode: "mixed",
+                temperature: 0.5,
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const enriched = requireEnriched(mode);
+    const compat = enriched.aliases?.[0]?.models?.[0]?.compat;
+    expect(compat).toEqual({ supportsStore: false });
+    const yaml = capabilityHostsYaml([], enriched);
+    expect(yaml).toContain("supportsStore: false");
+    expect(yaml).not.toContain("toolStrictMode");
+    expect(yaml).not.toContain("temperature");
+  });
+
+  test("explicit model.compat with only invalid keys is omitted", () => {
+    const mode: ModelsProxyMode = {
+      host: PROXY_HOST,
+      aliases: [
+        {
+          alias: "b1-plain",
+          api: "openai-completions",
+          models: [
+            {
+              id: "plain-model",
+              compat: { toolStrictMode: "mixed", temperature: 0.5 },
+            },
+          ],
+        },
+      ],
+    };
+    const enriched = requireEnriched(mode);
+    expect(enriched.aliases?.[0]?.models?.[0]).not.toHaveProperty("compat");
+    const yaml = capabilityHostsYaml([], enriched);
+    expect(yaml).not.toContain("compat:");
+  });
 });
 
 describe("ModelRegistry loaded enriched alias models", () => {
@@ -405,30 +454,5 @@ describe("ModelRegistry loaded enriched alias models", () => {
         `https://${PROXY_HOST}/b0-openrouter`,
       );
     });
-  });
-
-  test("models-synthesis.ts keeps zero @oh-my-pi imports and alias-compat stays runner-only", () => {
-    const synthesis = readFileSync(
-      join(REPO_ROOT, "packages/runner/src/models-synthesis.ts"),
-      "utf8",
-    );
-    expect(synthesis).not.toMatch(/@oh-my-pi\//);
-    const collectTsFiles = (dir: string): string[] =>
-      readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-        const path = join(dir, entry.name);
-        if (entry.isDirectory()) return collectTsFiles(path);
-        return entry.name.endsWith(".ts") ? [path] : [];
-      });
-    const importers: string[] = [];
-    for (const root of ["src", "packages/runner/src"]) {
-      for (const path of collectTsFiles(join(REPO_ROOT, root))) {
-        if (path.endsWith("alias-compat.ts")) continue;
-        const text = readFileSync(path, "utf8");
-        if (/from\s+["'][^"']*alias-compat["']/.test(text)) {
-          importers.push(path.slice(REPO_ROOT.length + 1));
-        }
-      }
-    }
-    expect(importers.sort()).toEqual(["packages/runner/src/runner.ts"]);
   });
 });

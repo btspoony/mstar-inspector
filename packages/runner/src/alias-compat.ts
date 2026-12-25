@@ -166,19 +166,25 @@ function enrichModel(
   alias: ModelsProxyAliasProvider,
   model: ModelsProxyAliasModel,
 ): ModelsProxyAliasModel {
+  const explicit = projectCompat(model.compat ?? {}, TOP_LEVEL_KEYS);
+  const withCompat = (compat: ModelsProxyCompat): ModelsProxyAliasModel => {
+    if (Object.keys(compat).length === 0) {
+      const copy = { ...model };
+      delete copy.compat;
+      return copy;
+    }
+    return { ...model, compat };
+  };
   const upstreamProvider = model.upstreamProvider ?? alias.upstreamProvider;
   const upstreamBaseUrl = model.upstreamBaseUrl ?? alias.upstreamBaseUrl;
-  if (upstreamProvider === undefined && upstreamBaseUrl === undefined) return model;
+  if (upstreamProvider === undefined && upstreamBaseUrl === undefined) return withCompat(explicit);
   const real = resolveUpstreamModel(alias, model, upstreamProvider, upstreamBaseUrl);
   if (real === undefined || real.thinking === undefined || real.thinking.dialectUnverified === true) {
-    return model;
+    return withCompat(explicit);
   }
   const projected = projectCompat(real.compat, TOP_LEVEL_KEYS);
-  const merged: ModelsProxyCompat =
-    model.compat === undefined ? projected : { ...projected, ...model.compat };
-  const compat = projectCompat(merged, TOP_LEVEL_KEYS);
-  if (Object.keys(compat).length === 0) return model;
-  return { ...model, compat };
+  const merged: ModelsProxyCompat = { ...projected, ...explicit };
+  return withCompat(projectCompat(merged, TOP_LEVEL_KEYS));
 }
 
 function enrichAlias(alias: ModelsProxyAliasProvider): ModelsProxyAliasProvider {
