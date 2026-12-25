@@ -5641,7 +5641,7 @@ export async function launchReviewAttempt(
     // The decision is resolved on the CHARGE, not on the binding: a cached
     // prepare replay with the ORIGINAL configuration is just as uncharged as one
     // with a changed configuration.
-    if (await chargeEvidenceForReview(deps, attemptId)) {
+    if (await chargeEvidenceForReview(deps, attemptId, toBaseFields(ref.payload))) {
       // After payment the decision is frozen: an admission without a REAL digest
       // never proves which configuration was billed, and nothing may rebind it.
       const boundDigest = admittedDecision.providerConfigDigest;
@@ -5827,7 +5827,7 @@ export async function reviewAttempt(
     // The decision is resolved on the CHARGE, not on the binding: a cached
     // prepare replay with the ORIGINAL configuration is just as uncharged as one
     // with a changed configuration.
-    if (await chargeEvidenceForReview(deps, attemptId)) {
+    if (await chargeEvidenceForReview(deps, attemptId, toBaseFields(ref.payload))) {
       // After payment the decision is frozen: an admission without a REAL digest
       // never proves which configuration was billed, and nothing may rebind it.
       const boundDigest = admittedDecision.providerConfigDigest;
@@ -7147,12 +7147,18 @@ async function publishPhase(
   }
 
   if (resolutions.length > 0) {
-    const assocPlaceholders = resolutions.map(() => "?").join(",");
-    const assocRows = await deps.env.DB
-      .prepare(`SELECT id, intent_json FROM review_threads WHERE id IN (${assocPlaceholders})`)
-      .bind(...resolutions.map((r) => r.associationId))
-      .all<{ id: string; intent_json: string }>();
-    const intentById = new Map(assocRows.results.map((row) => [row.id, row.intent_json]));
+    const MAX_D1_IN_CHUNK = 90;
+    const uniqueAssocIds = [...new Set(resolutions.map((r) => r.associationId))];
+    const intentById = new Map<string, string>();
+    for (let offset = 0; offset < uniqueAssocIds.length; offset += MAX_D1_IN_CHUNK) {
+      const chunk = uniqueAssocIds.slice(offset, offset + MAX_D1_IN_CHUNK);
+      const assocPlaceholders = chunk.map(() => "?").join(",");
+      const assocRows = await deps.env.DB
+        .prepare(`SELECT id, intent_json FROM review_threads WHERE id IN (${assocPlaceholders})`)
+        .bind(...chunk)
+        .all<{ id: string; intent_json: string }>();
+      for (const row of assocRows.results) intentById.set(row.id, row.intent_json);
+    }
     let inlineResolveBudgetMs = INLINE_RESOLVE_BUDGET_MS;
     let inlineResolveAttempts = 0;
     for (const resolution of resolutions) {
@@ -8260,10 +8266,19 @@ async function attemptChargeRecorded(deps: ProcessDeps, attemptId: string): Prom
  * never charged-claimed". The metering election (or a later guarded charge)
  * decides what happens next.
  */
-async function chargeEvidenceForReview(deps: ProcessDeps, attemptId: string): Promise<boolean> {
+async function chargeEvidenceForReview(
+  deps: ProcessDeps,
+  attemptId: string,
+  fields: ConsumerLogFields,
+): Promise<boolean> {
   try {
     return await attemptChargeRecorded(deps, attemptId);
-  } catch {
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.log.warn(
+      { ...fields, attempt_id: attemptId, error_cause: detail },
+      `attempt charge lookup failed — treating charge evidence as unproven: ${detail}`,
+    );
     return false;
   }
 }
@@ -8412,7 +8427,8 @@ export async function resolveUnchargedDecision(
   segmentBilling = false,
 ): Promise<string> {
   const db = deps.env.DB as unknown as D1Like;
-  if (await chargeEvidenceForReview(deps, ref.attemptId)) {
+  const chargeLogFields = toBaseFields(ref.payload);
+  if (await chargeEvidenceForReview(deps, ref.attemptId, chargeLogFields)) {
     throw new WorkflowInputConfigChangedError(headSha);
   }
   if (binding === "overflow") {
@@ -8434,7 +8450,14 @@ export async function resolveUnchargedDecision(
       // be written beside a runner that already started. The classification
       // follows durable charge evidence, never the admission.
       if (await launchClaimed(deps, ref.attemptId)) {
-        const charged = await attemptChargeRecorded(deps, ref.attemptId).catch(() => false);
+        const charged = await attemptChargeRecorded(deps, ref.attemptId).catch((err) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          deps.log.warn(
+            { ...chargeLogFields, attempt_id: ref.attemptId, error_cause: detail },
+            `attempt charge lookup failed after launch claim — treating charge evidence as unproven: ${detail}`,
+          );
+          return false;
+        });
         if (charged) throw new WorkflowInputConfigChangedError(headSha);
         throw new ConfigDecisionMovedError(ref.attemptId, false);
       }

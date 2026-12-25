@@ -492,4 +492,15 @@ describe("POST /api/setup/complete success", () => {
       confirmed: null,
     });
   });
+
+  test("rejects >100 botIds with 400 invalid_request", async () => {
+    const db = await world();
+    const ticket = await ticketCookie();
+    const res = await postComplete(db, "dana", ticket.value, {
+      ...validBody,
+      botIds: Array.from({ length: 101 }, (_, i) => `bot-${i}`),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "invalid_request" });
+  });
 });

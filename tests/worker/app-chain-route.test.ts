@@ -446,4 +446,15 @@ describe("PATCH /api/apps/:appId/chain", () => {
     expect(isServedChainProduct(product)).toBe(true);
     db.raw.close();
   });
+
+  test("rejects >100 botIds with 400 invalidSelection", async () => {
+    const { db } = await world();
+    const overLimit = Array.from({ length: 101 }, (_, i) => `bot-${i}`);
+    const res = await patch(`/dashboard/default/api/apps/${GH_APP_ID}/chain`, "octocat", makeEnv(db), {
+      botIds: overLimit,
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ key: "apps.installation.invalidSelection" });
+    db.raw.close();
+  });
 });

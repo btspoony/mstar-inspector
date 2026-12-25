@@ -4429,7 +4429,17 @@ export async function launchReviewRunner(
     if (launch.reason === "decision-moved") {
       // Payment is proven only by the attempt's own durable usage row; a lost
       // read means "cannot prove a charge", so the honest wording is used.
-      const charged = await hasUsageEventForAttempt(deps.env.DB, attemptId).catch(() => false);
+      const charged = await hasUsageEventForAttempt(deps.env.DB, attemptId).catch((err) => {
+        const detail = redactExactSecrets(
+          redactSecrets(err instanceof Error ? err.message : String(err)),
+          progress.secretValues,
+        );
+        deps.log.warn(
+          { ...fields, attempt_id: attemptId, error: detail },
+          "attempt charge lookup failed after decision-moved launch claim — treating charge as unproven",
+        );
+        return false;
+      });
       throw new ConfigDecisionMovedError(attemptId, charged);
     }
     throw new AttemptUnknownError(

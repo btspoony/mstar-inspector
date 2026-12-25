@@ -1551,4 +1551,71 @@ describe("pipeline integration — proxy snapshot, plan digest and segment billi
       ),
     ).rejects.toBeInstanceOf(WorkflowInputConfigChangedError);
   });
+
+  test("resolveUnchargedDecision logs a warning when the charge lookup throws and preserves unproven fallback", async () => {
+    const db = createMigratedTestD1();
+    const nowMs = Date.now();
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(PAYLOAD),
+      attemptId: ATTEMPT,
+      payload: PAYLOAD,
+      nowMs,
+      createdMs: nowMs,
+      enqueuedMs: 0,
+      deadlineMs: nowMs + 600_000,
+    });
+    const admission = {
+      code: "review.input.admitted" as const,
+      headSha: SHA,
+      bytes: 100,
+      limit: 1_302_528,
+      digest: "admitted-digest",
+    };
+    expect(await recordInputAdmission(db, { attemptId: ATTEMPT, admission, nowMs })).toBe(true);
+    const providerConfig = await measureProviderConfig(undefined, undefined);
+    let threw = false;
+    const failingDb = {
+      ...db,
+      prepare(sql: string) {
+        if (!threw && sql.includes("FROM usage_events")) {
+          threw = true;
+          throw new Error("D1_ERROR: synthetic lookup fault");
+        }
+        return db.prepare(sql);
+      },
+    };
+    const warnings: Array<{ fields: Record<string, unknown>; msg?: string }> = [];
+    const deps = {
+      env: { DB: failingDb },
+      log: {
+        info: () => {},
+        warn: (fields: Record<string, unknown>, msg?: string) => {
+          warnings.push({ fields, msg });
+        },
+        error: () => {},
+      },
+    } as unknown as ProcessDeps;
+
+    const digest = await resolveUnchargedDecision(
+      deps,
+      { attemptId: ATTEMPT, payload: PAYLOAD, level: "default", usageWorkspaceId: "default" } as unknown as AttemptRef,
+      admission,
+      providerConfig,
+      "ok",
+      "default",
+      SHA,
+      "default",
+      true,
+    );
+    expect(digest).toBe(providerConfig.digest);
+    expect(
+      warnings.some(
+        (w) =>
+          w.fields.attempt_id === ATTEMPT &&
+          typeof w.fields.error_cause === "string" &&
+          w.fields.error_cause.includes("D1_ERROR: synthetic lookup fault"),
+      ),
+    ).toBe(true);
+    db.raw.close();
+  });
 });

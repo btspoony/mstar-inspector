@@ -507,6 +507,10 @@ export async function storeWorkflowInput(
       const guardedPointer = `EXISTS (SELECT 1 FROM review_attempt_handoffs h
                                         WHERE h.attempt_id = ? AND h.delivery_key = ? AND h.workflow_input_key = ?)`;
       const uniqueChunkKeys = Array.from(uniqueChunks.keys());
+      // Guard D1's 100-parameter ceiling: 6 base binds + 2 per unique chunk (max 86).
+      if (uniqueChunkKeys.length > 40) {
+        throw new Error("storeWorkflowInput: unique chunk count exceeds D1 single-statement bind ceiling");
+      }
       // Correctness first: the pointer may name these chunks only while THIS
       // publication still owns a claim on every one of them. A 1 MiB chunking
       // keeps a maximal admitted manifest at eight keys, far under the

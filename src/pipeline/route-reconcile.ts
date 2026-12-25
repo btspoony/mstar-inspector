@@ -409,7 +409,7 @@ async function landSettlementEffects(
         "claim-stamp",
         `${laneGuard} AND EXISTS (
            SELECT 1 FROM review_settlement_abandonments a
-            WHERE a.delivery_key = ?4 AND a.attempt_id = ?1
+            WHERE a.delivery_key = ?3 AND a.attempt_id = ?1
          )`,
         [handoff.deliveryKey],
       ),

@@ -151,18 +151,289 @@ function counter(db: Database, sql: string): number {
   return Number(row?.[0] ?? 0);
 }
 
+export const D1_MAX_BOUND_PARAMS = 100;
+export const D1_MAX_LIKE_PATTERN_BYTES = 50;
+export const D1_MAX_SQL_BYTES = 100_000;
+
+const D1_FORBIDDEN_LEADING_KEYWORD =
+  /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA|VACUUM|ATTACH|DETACH)\b/i;
+
+const d1FunctionsInstalled = new WeakSet<Database>();
+
+function asciiLowerCodePoint(cp: number): number {
+  return cp >= 0x41 && cp <= 0x5a ? cp + 0x20 : cp;
+}
+
+function toCodePoints(input: string): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i)!;
+    out.push(cp);
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return out;
+}
+
+function assertD1PatternBytes(pattern: string): void {
+  if (Buffer.byteLength(pattern, "utf8") > D1_MAX_LIKE_PATTERN_BYTES) {
+    throw new Error("D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR");
+  }
+}
+
+function sqliteLikeMatch(pattern: string, value: string, escapeChar?: string): boolean {
+  const p = toCodePoints(pattern);
+  const v = toCodePoints(value);
+  const hasEsc = escapeChar !== undefined;
+  const escCp = hasEsc ? escapeChar.codePointAt(0)! : -1;
+
+  // Tokenize so escaped wildcards stay literal without regex backtracking.
+  type Token = { kind: "any" } | { kind: "one" } | { kind: "char"; cp: number };
+  const tokens: Token[] = [];
+  for (let i = 0; i < p.length; i += 1) {
+    const cp = p[i]!;
+    if (hasEsc && cp === escCp && i + 1 < p.length) {
+      i += 1;
+      tokens.push({ kind: "char", cp: asciiLowerCodePoint(p[i]!) });
+    } else if (cp === 0x25) {
+      // '%' — collapse adjacent wildcards
+      if (tokens[tokens.length - 1]?.kind !== "any") tokens.push({ kind: "any" });
+    } else if (cp === 0x5f) {
+      // '_'
+      tokens.push({ kind: "one" });
+    } else {
+      tokens.push({ kind: "char", cp: asciiLowerCodePoint(cp) });
+    }
+  }
+
+  let ti = 0;
+  let vi = 0;
+  let starTi = -1;
+  let starVi = -1;
+  while (vi < v.length) {
+    const tok = tokens[ti];
+    if (tok?.kind === "any") {
+      starTi = ti;
+      starVi = vi;
+      ti += 1;
+    } else if (
+      tok !== undefined &&
+      (tok.kind === "one" || tok.cp === asciiLowerCodePoint(v[vi]!))
+    ) {
+      ti += 1;
+      vi += 1;
+    } else if (starTi !== -1) {
+      starVi += 1;
+      vi = starVi;
+      ti = starTi + 1;
+    } else {
+      return false;
+    }
+  }
+  while (tokens[ti]?.kind === "any") ti += 1;
+  return ti === tokens.length;
+}
+
+function matchGlobBracket(
+  p: number[],
+  startIdx: number,
+  targetCp: number,
+): { matched: boolean; nextIdx: number } | null {
+  let i = startIdx + 1;
+  if (i >= p.length) return null;
+  let negated = false;
+  if (p[i] === 0x5e /* '^' */) {
+    negated = true;
+    i += 1;
+  }
+  let matched = false;
+  let first = true;
+  while (i < p.length) {
+    const ch = p[i]!;
+    if (ch === 0x5d /* ']' */ && !first) {
+      return { matched: negated ? !matched : matched, nextIdx: i + 1 };
+    }
+    first = false;
+    if (i + 2 < p.length && p[i + 1] === 0x2d /* '-' */ && p[i + 2] !== 0x5d) {
+      const end = p[i + 2]!;
+      if (targetCp >= ch && targetCp <= end) matched = true;
+      i += 3;
+    } else {
+      if (targetCp === ch) matched = true;
+      i += 1;
+    }
+  }
+  return null;
+}
+
+function sqliteGlobMatch(pattern: string, value: string): boolean {
+  const p = toCodePoints(pattern);
+  const v = toCodePoints(value);
+  let pi = 0;
+  let vi = 0;
+  let starPi = -1;
+  let starVi = -1;
+  while (vi < v.length) {
+    const ch = p[pi];
+    if (ch === 0x2a /* '*' */) {
+      starPi = pi;
+      starVi = vi;
+      pi += 1;
+    } else if (ch === 0x3f /* '?' */) {
+      pi += 1;
+      vi += 1;
+    } else if (ch === 0x5b /* '[' */) {
+      const res = matchGlobBracket(p, pi, v[vi]!);
+      if (res !== null && res.matched) {
+        pi = res.nextIdx;
+        vi += 1;
+      } else if (starPi !== -1) {
+        starVi += 1;
+        vi = starVi;
+        pi = starPi + 1;
+      } else {
+        return false;
+      }
+    } else if (ch !== undefined && ch === v[vi]) {
+      pi += 1;
+      vi += 1;
+    } else if (starPi !== -1) {
+      starVi += 1;
+      vi = starVi;
+      pi = starPi + 1;
+    } else {
+      return false;
+    }
+  }
+  while (p[pi] === 0x2a /* '*' */) pi += 1;
+  return pi === p.length;
+}
+
+function installD1Functions(db: Database): void {
+  if (d1FunctionsInstalled.has(db)) return;
+  d1FunctionsInstalled.add(db);
+  db.function("like", (pattern: unknown, value: unknown): number | null => {
+    if (pattern === null || pattern === undefined || value === null || value === undefined) {
+      return null;
+    }
+    const p = String(pattern);
+    assertD1PatternBytes(p);
+    return sqliteLikeMatch(p, String(value)) ? 1 : 0;
+  });
+  db.function("like", (pattern: unknown, value: unknown, esc: unknown): number | null => {
+    if (
+      pattern === null ||
+      pattern === undefined ||
+      value === null ||
+      value === undefined ||
+      esc === null ||
+      esc === undefined
+    ) {
+      return null;
+    }
+    const p = String(pattern);
+    assertD1PatternBytes(p);
+    const e = String(esc);
+    const escCps = toCodePoints(e);
+    if (escCps.length !== 1) {
+      throw new Error("ESCAPE expression must be a single character");
+    }
+    return sqliteLikeMatch(p, String(value), e) ? 1 : 0;
+  });
+  db.function("glob", (pattern: unknown, value: unknown): number | null => {
+    if (pattern === null || pattern === undefined || value === null || value === undefined) {
+      return null;
+    }
+    const p = String(pattern);
+    assertD1PatternBytes(p);
+    return sqliteGlobMatch(p, String(value)) ? 1 : 0;
+  });
+}
+
+function stripSqlCommentsAndLiterals(
+  query: string,
+): { code: string; literals: Array<{ start: number; end: number; value: string }> } {
+  let code = "";
+  const literals: Array<{ start: number; end: number; value: string }> = [];
+  for (let i = 0; i < query.length; ) {
+    const ch = query[i]!;
+    const next = query[i + 1];
+    if (ch === "-" && next === "-") {
+      const end = query.indexOf("\n", i);
+      const stop = end === -1 ? query.length : end;
+      code += " ";
+      i = stop;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = query.indexOf("*/", i + 2);
+      const stop = end === -1 ? query.length : end + 2;
+      code += " ";
+      i = stop;
+      continue;
+    }
+    if (ch === "'") {
+      const litIdx = literals.length;
+      const start = i;
+      let val = "";
+      i += 1;
+      while (i < query.length) {
+        if (query[i] === "'") {
+          if (query[i + 1] === "'") {
+            val += "'";
+            i += 2;
+          } else {
+            i += 1;
+            break;
+          }
+        } else {
+          val += query[i]!;
+          i += 1;
+        }
+      }
+      literals.push({ start, end: i, value: val });
+      code += `\u0000${litIdx}\u0000`;
+      continue;
+    }
+    code += ch;
+    i += 1;
+  }
+  return { code, literals };
+}
+
+function assertD1PrepareGuards(query: string): void {
+  const bytes = Buffer.byteLength(query, "utf8");
+  if (bytes > D1_MAX_SQL_BYTES) {
+    throw new Error(`D1_ERROR: SQL statement too large (${bytes} > ${D1_MAX_SQL_BYTES} bytes)`);
+  }
+  const { code, literals } = stripSqlCommentsAndLiterals(query);
+  const leading = code.trimStart();
+  const forbidden = D1_FORBIDDEN_LEADING_KEYWORD.exec(leading);
+  if (forbidden !== null) {
+    throw new Error(`D1_ERROR: ${forbidden[1]!.toUpperCase()} not permitted in D1`);
+  }
+  const patternLit = /\b(?:LIKE|GLOB)\s+\u0000(\d+)\u0000/gi;
+  for (let match = patternLit.exec(code); match !== null; match = patternLit.exec(code)) {
+    const lit = literals[Number(match[1]!)];
+    if (lit !== undefined) assertD1PatternBytes(lit.value);
+  }
+}
+
 function wrapStatement(
   db: Database,
   stmt: Statement,
   recordBindCount: (count: number) => void,
 ): D1StatementLike {
   let bound: unknown[] = [];
-  // D1 rejects a bind whose value count differs from the statement's parameter
+  // D1 rejects >100 bound parameters ("D1_ERROR: too many SQL variables") and
+  // rejects a bind whose value count differs from the statement's parameter
   // count ("D1_ERROR: Wrong number of parameter bindings"); bun:sqlite silently
-  // tolerates surplus values. Enforcing it here makes a `.bind()` with no
-  // matching placeholder fail in every test that runs it, instead of passing
-  // locally and 500ing in production.
+  // tolerates surplus values and higher parameter counts.
   const assertBinding = (): void => {
+    if (stmt.paramsCount > D1_MAX_BOUND_PARAMS || bound.length > D1_MAX_BOUND_PARAMS) {
+      throw new Error(
+        `D1_ERROR: too many SQL variables (${Math.max(stmt.paramsCount, bound.length)} > ${D1_MAX_BOUND_PARAMS}): ${String(stmt)}`,
+      );
+    }
     if (bound.length !== stmt.paramsCount) {
       throw new Error(
         `bound ${bound.length} values to a statement with ${stmt.paramsCount} parameters: ${String(stmt)}`,
@@ -212,12 +483,14 @@ function wrapStatement(
 
 /** Wrap a bare handle so a fixture can build a partial schema (an upgrade case). */
 export function wrapDb(db: Database): TestD1 {
+  installD1Functions(db);
   const boundValueCounts: number[] = [];
   let batchQueue: Promise<void> = Promise.resolve();
   const handle: TestD1 = {
     raw: db,
     boundValueCounts,
     prepare(query: string): D1StatementLike {
+      assertD1PrepareGuards(query);
       return wrapStatement(db, db.prepare(query), (count) => {
         boundValueCounts.push(count);
       });

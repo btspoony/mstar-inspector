@@ -626,6 +626,9 @@ export async function releaseExpiredCreditHolds(
   limit = 50,
 ): Promise<number> {
   const at = now.toISOString();
+  // Clamp below D1's 100-bind ceiling (the follow-up UPDATE binds `at` + tokens).
+  // Preserve 0 so callers probing the query plan without mutating rows still work.
+  const effectiveLimit = Math.min(limit, 90);
   const rows = await db
     .prepare(
       `SELECT execution_token, workspace_id FROM billing_credit_holds
@@ -633,7 +636,7 @@ export async function releaseExpiredCreditHolds(
         ORDER BY expires_at, execution_token
         LIMIT ?2`,
     )
-    .bind(at, limit)
+    .bind(at, effectiveLimit)
     .all<{ execution_token: string; workspace_id: string }>();
   if (rows.results.length === 0) return 0;
 
