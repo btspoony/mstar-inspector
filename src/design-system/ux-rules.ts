@@ -955,7 +955,7 @@ function rowRanges(text: string): ContainerRange[] {
     const scanned = scanOpeningTag(text, match.index + 1 + tag.length);
     if (scanned === null || scanned.selfClosing) continue;
     const openTag = text.slice(match.index, scanned.openEnd);
-    const slot = /\bdata-slot\s*=\s*["'\`]([^"'\`]*)["'\`]/.exec(openTag);
+    const slot = /\bdata-slot\s*=\s*["'`]([^"'`]*)["'`]/.exec(openTag);
     if (slot === null || !/\brows?\b/.test(slot[1] ?? "")) continue;
     const close = closingTagIndex(text, tag, scanned.openEnd);
     if (close === -1) continue;
