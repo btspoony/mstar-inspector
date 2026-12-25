@@ -11,21 +11,21 @@ import { SettingsRow } from "../spa/components/SettingsRow";
 import { Button } from "./primitives";
 import { StatusBadge, type StatusTone } from "./patterns";
 
-export const PREVIEW_PROTOTYPES = [
+const PREVIEW_PROTOTYPES = [
   "list",
   "settings-row",
   "subscription-usage",
   "entity-detail",
 ] as const;
-export type PreviewPrototype = (typeof PREVIEW_PROTOTYPES)[number];
+type PreviewPrototype = (typeof PREVIEW_PROTOTYPES)[number];
 
-export const PREVIEW_PLAN_STATES = ["free", "pro", "unlimited", "self-hosted"] as const;
-export type PreviewPlanState = (typeof PREVIEW_PLAN_STATES)[number];
+const PREVIEW_PLAN_STATES = ["free", "pro", "unlimited", "self-hosted"] as const;
+type PreviewPlanState = (typeof PREVIEW_PLAN_STATES)[number];
 
-export const PREVIEW_THEMES = ["light", "dark"] as const;
-export type PreviewTheme = (typeof PREVIEW_THEMES)[number];
+const PREVIEW_THEMES = ["light", "dark"] as const;
+type PreviewTheme = (typeof PREVIEW_THEMES)[number];
 
-export type PreviewCell = {
+type PreviewCell = {
   readonly id: string;
   readonly prototype: PreviewPrototype;
   readonly planState: PreviewPlanState;
@@ -52,13 +52,13 @@ const THEME_TITLES: Readonly<Record<PreviewTheme, string>> = {
   dark: "Dark",
 };
 
-export const previewCellId = (
+const previewCellId = (
   prototype: PreviewPrototype,
   planState: PreviewPlanState,
   theme: PreviewTheme,
 ): string => `${prototype}:${planState}:${theme}`;
 
-export const previewCellLabel = (
+const previewCellLabel = (
   prototype: PreviewPrototype,
   planState: PreviewPlanState,
   theme: PreviewTheme,
@@ -169,7 +169,7 @@ function seatChipLabel(planState: PreviewPlanState): string {
   return String(MEMBER_COUNT);
 }
 
-export function renderListPage(cell: PreviewCell): ReactElement {
+function renderListPage(cell: PreviewCell): ReactElement {
   const seatLabel = seatChipLabel(cell.planState);
   return (
     <PreviewCellFrame cell={cell}>
@@ -241,7 +241,7 @@ const saveWorkspaceName = async (next: string) => ({
   value: next,
 });
 
-export function renderSettingsRowPage(cell: PreviewCell): ReactElement {
+function renderSettingsRowPage(cell: PreviewCell): ReactElement {
   const plan = PLAN_FIXTURES[cell.planState];
   return (
     <PreviewCellFrame cell={cell}>
@@ -881,7 +881,7 @@ function RecordsCard({ fixture }: { readonly fixture: SubscriptionFixture }): Re
   );
 }
 
-export function renderSubscriptionUsagePage(cell: PreviewCell): ReactElement {
+function renderSubscriptionUsagePage(cell: PreviewCell): ReactElement {
   const fixture = SUBSCRIPTION_FIXTURES[cell.planState];
 
   if (cell.planState === "self-hosted") {
@@ -1040,7 +1040,7 @@ const ENTITY_FINDINGS: readonly EntityFinding[] = [
   },
 ];
 
-export function renderEntityDetailPage(cell: PreviewCell): ReactElement {
+function renderEntityDetailPage(cell: PreviewCell): ReactElement {
   const chip = ENTITY_PLAN_CHIPS[cell.planState];
   return (
     <PreviewCellFrame cell={cell}>
@@ -1148,7 +1148,7 @@ export function renderEntityDetailPage(cell: PreviewCell): ReactElement {
   );
 }
 
-export type PreviewRenderer = (cell: PreviewCell) => ReactElement;
+type PreviewRenderer = (cell: PreviewCell) => ReactElement;
 
 export const PREVIEW_RENDERERS: Readonly<Record<PreviewPrototype, PreviewRenderer>> = {
   list: renderListPage,
