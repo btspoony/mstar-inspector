@@ -2487,41 +2487,51 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
     expect(html).not.toMatch(/\bRP\b/);
   });
 
-  test("locked shared eligibility selects BYOK, opens QuickSetupPanel, and locks the shared card", async () => {
-    const html = renderView(
-      streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: ESTIMATES, selected: [] }),
-    );
-    await withMarkup(html, (container) => {
-      const sharedCard = container.querySelector('[data-choice="shared"]');
-      const byokCard = container.querySelector('[data-choice="byok"]');
+  test("locked shared eligibility selects BYOK, keeps the existing ready Bot selected behind the create toggle, and locks the shared card", async () => {
+    const payload = streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: ESTIMATES, selected: [] });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      const sharedCard = page.node('[data-choice="shared"]');
+      const byokCard = page.node('[data-choice="byok"]');
       expect(sharedCard?.getAttribute("aria-disabled")).toBe("true");
       expect(sharedCard?.getAttribute("aria-checked")).toBe("false");
-      expect(sharedCard?.textContent).toContain("25");
+      expect(page.node('[data-slot="shared-card"]')?.textContent).toContain("25");
       expect(byokCard?.getAttribute("aria-checked")).toBe("true");
-      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(page.node('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(page.node('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      await page.click(page.node('[data-slot="toggle-new-byok-form"]'));
+      expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
       // Provider allowlist: no google/Gemini/openrouter buttons.
-      const providers = [...container.querySelectorAll('[data-slot="quick-setup-provider"]')].map(
+      const providers = page.nodes('[data-slot="quick-setup-provider"]').map(
         (node) => node.getAttribute("data-provider"),
       );
       expect(providers).not.toContain("google");
       expect(providers).not.toContain("openrouter");
       // Shared rows are never offered as addable while locked.
-      expect(container.textContent).not.toContain(
+      expect(page.text()).not.toContain(
         t("en", "apps.chain.addNamed", { bot: "Official Shared" }),
       );
-      const addButtons = [...container.querySelectorAll('[data-slot="install-add-bots"] button')].map(
+      const addButtons = page.nodes('[data-slot="install-add-bots"] button').map(
         (node) => node.getAttribute("aria-label"),
       );
       expect(addButtons).not.toContain(t("en", "apps.chain.addNamed", { bot: "Official Shared" }));
-      expect(container.querySelector('[data-slot="install-advanced-config"]')?.textContent).toContain(
+      expect(page.node('[data-slot="install-advanced-config"]')?.textContent).toContain(
         t("en", "apps.installFlow.advancedConfig"),
       );
-    });
+    } finally {
+      await page.cleanup();
+    }
   });
 
   test("zh_CN renders the locked card and quick setup copy", () => {
     const html = renderView(
-      streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: null, selected: [] }),
+      streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: null, selected: [], bots: [sharedReadyBot] }),
       "zh_CN",
     );
     expect(html).toContain(t("zh_CN", "onboarding.quickSetupTitle"));
@@ -2535,6 +2545,7 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
         estimates: ESTIMATES,
         canManage: false,
         selected: [],
+        bots: [sharedReadyBot],
       }),
     );
     await withMarkup(html, (container) => {
@@ -2651,6 +2662,12 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
     try {
       await page.click(page.node('[data-choice="byok"]'));
       expect(selectedDraft(page)).toEqual(["ready-bot"]);
+      expect(page.node('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(page.node('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      await page.click(page.node('[data-slot="toggle-new-byok-form"]'));
       expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
       await page.click(page.node('[data-choice="shared"]'));
       expect(selectedDraft(page)).toEqual(["official-shared"]);
@@ -3243,6 +3260,95 @@ describe("CP2 memo-002 installation flow parity", () => {
       expect(toggle()?.textContent).toBe(t("en", "onboarding.createNewByok"));
       expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
       expect(container.querySelector('[data-slot="install-add-bots"]')).toBeNull();
+      const draftIds = () =>
+        [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) => row.getAttribute("data-bot-id"));
+      expect(draftIds()).toEqual(["own-ready"]);
+
+      await clickNode(toggle());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.useExistingByok"));
+
+      await clickNode(useButton());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(draftIds()).toEqual(["own-ready"]);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
+  test("SaaS free existing ready Bot row matches self-hosted parity: Selected, collapsed Quick Setup, deselects while creating", async () => {
+    const freeBoot: SpaBoot = {
+      ...BOOT,
+      deploymentMode: "saas",
+      memberships: [
+        { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner", plan: "Free", planId: "free" },
+      ],
+    };
+    const sharedBot = readyChoice("official-shared", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const ownedBot = readyChoice("own-ready", { name: "Studio Bot" });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: ELIGIBLE_SHARED,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: [],
+      bots: [sharedBot, ownedBot],
+    };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: freeBoot });
+    const stub = stubFetch({ setup: () => json(raw) });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const useButton = () =>
+      container.querySelector('[data-slot="use-existing-byok"]') as unknown as HTMLButtonElement | null;
+    const toggle = () =>
+      container.querySelector('[data-slot="toggle-new-byok-form"]') as unknown as HTMLButtonElement | null;
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      await settle();
+      expect(container.querySelector('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector('[data-slot="existing-byok-row"]')).toBeNull();
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+
+      await clickNode(container.querySelector('[data-choice="byok"]'));
+      expect(container.querySelector('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(toggle()?.textContent).toBe(t("en", "onboarding.createNewByok"));
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
       const draftIds = () =>
         [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) => row.getAttribute("data-bot-id"));
       expect(draftIds()).toEqual(["own-ready"]);

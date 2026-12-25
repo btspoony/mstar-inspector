@@ -218,6 +218,7 @@ function OnboardingView({
     ? "byok"
     : defaultBotChoice(setup.shared_bot_eligibility);
   const existingByokBot = setup.bots.find((bot) => bot.owned && bot.readiness.ready) ?? null;
+  const sharedBotRow = setup.bots.find((bot) => !bot.owned) ?? null;
   const sharedBot =
     setup.bots.find((bot) => !bot.owned && bot.eligible !== false && bot.readiness.ready) ??
     setup.bots.find((bot) => !bot.owned && bot.eligible !== false) ??
@@ -457,6 +458,7 @@ function OnboardingView({
             readOnly={!canManage}
             onUpgrade={() => onboardingNavigation.assign(`${base}/settings?tab=plan-usage`)}
             sharedBotName={sharedBot?.name}
+            sharedBotMultiplier={sharedBotRow?.multiplier ?? null}
             showFreeHint={isFreePlan}
             onReverify={() => void startAgeReverify()}
           />

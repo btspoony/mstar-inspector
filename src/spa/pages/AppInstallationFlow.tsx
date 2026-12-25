@@ -567,19 +567,18 @@ export function InstallationFlowView({
                     }}
                     readOnly={!canManage}
                     existingByokBot={existingByokBot === null ? null : { id: existingByokBot.id, name: existingByokBot.name }}
-                    existingByokSelected={isSelfHosted && existingByokBot !== null ? useExistingByok : undefined}
-                    existingByokShowNewForm={isSelfHosted && existingByokBot !== null ? showNewByokForm : undefined}
+                    existingByokSelected={existingByokBot !== null ? useExistingByok : undefined}
+                    existingByokShowNewForm={existingByokBot !== null ? showNewByokForm : undefined}
                     sharedBotName={isSelfHosted ? undefined : firstSharedBot?.name}
+                    sharedBotMultiplier={isSelfHosted ? null : (firstSharedBot?.multiplier ?? null)}
                     onUseExistingByok={() => {
                       setBotChoice("byok");
                       if (existingByokBot !== null) replaceDraft([existingByokBot.id]);
-                      if (isSelfHosted) {
-                        setUseExistingByok(true);
-                        setShowNewByokForm(false);
-                      }
+                      setUseExistingByok(true);
+                      setShowNewByokForm(false);
                     }}
                     onToggleExistingByokNew={
-                      isSelfHosted && existingByokBot !== null
+                      existingByokBot !== null
                         ? () => {
                             if (!canManage) return;
                             setShowNewByokForm((prev) => {
@@ -598,7 +597,7 @@ export function InstallationFlowView({
                       {t(locale, "settings.installConnectFailed")}
                     </p>
                   ) : null}
-                  {activeChoice === "byok" && (!isSelfHosted || existingByokBot === null || showNewByokForm) ? (
+                  {activeChoice === "byok" && (existingByokBot === null || showNewByokForm) ? (
                     <QuickSetupPanel
                       locale={locale}
                       base={base}
@@ -606,10 +605,8 @@ export function InstallationFlowView({
                       onReady={(result) => {
                         setCreatedBot(result);
                         replaceDraft([result.id]);
-                        if (isSelfHosted) {
-                          setUseExistingByok(false);
-                          setShowNewByokForm(true);
-                        }
+                        setUseExistingByok(false);
+                        setShowNewByokForm(true);
                         onRetryRead();
                       }}
                       onAdvanced={

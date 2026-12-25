@@ -3,6 +3,7 @@ import type { KeyboardEvent } from "react";
 import { CREDIT_MICROS_PER_CREDIT } from "../../../contracts/billing";
 import { t, type Locale } from "../../../i18n";
 import type { ReviewEstimates, SharedBotEligibility } from "../../pages/data";
+import { effectiveMultiplier } from "../../pages/credits";
 import {
   creditPerReview,
   estimateTierRows,
@@ -23,6 +24,7 @@ export type BotCompareCardsProps = {
   existingByokSelected?: boolean;
   existingByokShowNewForm?: boolean;
   sharedBotName?: string;
+  sharedBotMultiplier?: number | null;
   onUseExistingByok?: () => void;
   onToggleExistingByokNew?: () => void;
   onUpgrade?: () => void;
@@ -199,6 +201,7 @@ export function BotCompareCards({
   existingByokSelected,
   existingByokShowNewForm,
   sharedBotName,
+  sharedBotMultiplier,
   onUseExistingByok,
   onToggleExistingByokNew,
   onUpgrade,
@@ -220,17 +223,21 @@ export function BotCompareCards({
     >
       {!selfHosted ? (
       <div
-        role="radio"
-        data-choice="shared"
-        aria-checked={selected === "shared"}
-        aria-disabled={sharedDisabled}
-        tabIndex={sharedDisabled ? -1 : 0}
-        onClick={() => {
-          if (!sharedDisabled) onSelect("shared");
-        }}
-        onKeyDown={(event) => activateOnKey(event, sharedDisabled, () => onSelect("shared"))}
+        data-slot="shared-card"
         className={cardClass(selected === "shared" && !sharedLocked, sharedDisabled)}
       >
+        <div
+          role="radio"
+          data-choice="shared"
+          aria-checked={selected === "shared"}
+          aria-disabled={sharedDisabled}
+          tabIndex={sharedDisabled ? -1 : 0}
+          onClick={() => {
+            if (!sharedDisabled) onSelect("shared");
+          }}
+          onKeyDown={(event) => activateOnKey(event, sharedDisabled, () => onSelect("shared"))}
+          className="flex flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-(--tone-accent-solid)"
+        >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">{sharedBotName ?? t(locale, "onboarding.sharedBotTitle")}</h3>
           {eligibility.allowed ? (
@@ -245,7 +252,17 @@ export function BotCompareCards({
             <Pill tone="neutral">{t(locale, "onboarding.pausedByPlatformBadge")}</Pill>
           ) : null}
         </div>
-        <p className="text-xs text-muted-foreground">{t(locale, "onboarding.sharedBotSubtitle")}</p>
+        <p className="text-xs text-muted-foreground">
+          {sharedBotMultiplier !== null && sharedBotMultiplier !== undefined ? (
+            <>
+              <span data-slot="shared-multiplier" className="tabular-nums">
+                ×{effectiveMultiplier(false, "shared", sharedBotMultiplier)}
+              </span>
+              {" · "}
+            </>
+          ) : null}
+          {t(locale, "onboarding.sharedBotSubtitle")}
+        </p>
 
         {!selfHosted && estimates !== null ? (
           <CardEstimateBox locale={locale} estimates={estimates} kind="shared" />
@@ -265,10 +282,11 @@ export function BotCompareCards({
           </div>
         ) : null}
 
+        </div>
         {!eligibility.allowed ? (
           <div
+            data-slot="shared-lock-callout"
             className="flex flex-col items-start gap-2 rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) p-3 text-xs text-(--tone-warn-fg)"
-            onClick={(event) => event.stopPropagation()}
           >
             {eligibility.reason === "account_too_new" ? (
               <>

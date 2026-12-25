@@ -2617,6 +2617,7 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
       eligible: bot.workspace_id === member.scope.workspaceId || eligibility.allowed,
       can_manage: manages && bot.workspace_id === member.scope.workspaceId && bot.archived_at === null,
       readiness: readiness.get(bot.id)!,
+      multiplier: bot.multiplier,
     });
     return c.json({
       app,

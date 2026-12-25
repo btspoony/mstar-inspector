@@ -443,8 +443,16 @@ describe("OnboardingPage scenarios", () => {
     const shared = m.container.querySelector('[data-choice="shared"]')!;
     expect(shared.getAttribute("aria-disabled")).toBe("true");
     expect(shared.textContent).toContain(t("en", "onboarding.pausedByPlatformBadge"));
-    expect(shared.textContent).toContain(t("en", "onboarding.disabledByPlatformReason"));
+    expect(m.container.querySelector('[data-slot="shared-card"]')!.textContent).toContain(
+      t("en", "onboarding.disabledByPlatformReason"),
+    );
     expect(m.container.querySelector('[data-choice="byok"]')!.getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("shared card shows the stored shared Bot multiplier from the setup payload", async () => {
+    defaultFetch({ setup: { bots: [sharedChoice({ multiplier: 0.6 })] } });
+    const m = await mount(makeBoot());
+    expect(m.container.querySelector('[data-slot="shared-multiplier"]')?.textContent).toBe("×0.6");
   });
 
   test("free-existing-byok: row hidden in default shared state, shown above Quick Setup in BYOK with default selection", async () => {
@@ -1648,9 +1656,10 @@ describe("onboarding-visual harness fixtures", () => {
       const band = doc.querySelector('[data-slot="metric-band"]');
       expect(band?.textContent).toContain(t("en", "appDetail.installed.metricMounted"));
       expect(band?.textContent).not.toContain(t("en", "appDetail.installed.metricSpend"));
-      expect(doc.querySelectorAll('[data-slot="metric-value"]')[0]?.textContent).toBe("1");
+      expect(doc.querySelectorAll('[data-slot="metric-value"]')[0]?.textContent).toBe("2");
       const text = chain.textContent ?? "";
       expect(text).toContain("studio-byok-bot");
+      expect(text).toContain("second-byok-bot");
       expect(text).not.toContain("Official Shared Reviewer");
       expect(text).not.toContain("0.6");
       expect(text).not.toContain("Credits");
@@ -1658,6 +1667,7 @@ describe("onboarding-visual harness fixtures", () => {
       const botLinks = [...chain.querySelectorAll<HTMLAnchorElement>('a[href*="/bots/"]')];
       expect(botLinks.map((a) => a.getAttribute("href"))).toEqual([
         "/dashboard/ws_synth_visual/bots/bot-owned-1",
+        "/dashboard/ws_synth_visual/bots/bot-owned-2",
       ]);
       expect(win.__ONBOARDING_HARNESS__.measure().billingRequests).toBe(0);
     }, "/dashboard/ws_synth_visual/apps/app-row-1");

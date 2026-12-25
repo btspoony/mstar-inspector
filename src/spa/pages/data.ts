@@ -345,6 +345,7 @@ export type InstallationBotChoice = {
   can_manage: boolean;
   readiness: BotSetupReadiness;
   eligible?: boolean;
+  multiplier?: number;
 };
 export type AppInstallationSetupPayload = {
   app: AvailableAppCard;
@@ -378,6 +379,7 @@ function isInstallationBotChoice(value: unknown): value is InstallationBotChoice
     isNullableString(value.description) && typeof value.owned === "boolean" &&
     typeof value.can_manage === "boolean" && isBotSetupReadiness(value.readiness) &&
     (value.eligible === undefined || typeof value.eligible === "boolean") &&
+    (value.multiplier === undefined || isStoredBotMultiplier(value.multiplier)) &&
     (!value.can_manage || (value.owned && value.readiness.reason !== "archived" && value.readiness.reason !== "unavailable")) &&
     (value.owned || value.readiness.ready || value.readiness.reason === "unavailable");
 }

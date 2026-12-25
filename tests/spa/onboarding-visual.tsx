@@ -121,6 +121,9 @@ const viewport = viewportMatch
   : { width: 1440, height: 900 };
 const byokRateParam = Number(params.get("byokRateBps"));
 const byokRateBps = Number.isFinite(byokRateParam) && byokRateParam > 0 ? byokRateParam : 800;
+const sharedMultiplierParam = Number(params.get("sharedMultiplier"));
+const sharedMultiplier =
+  Number.isFinite(sharedMultiplierParam) && sharedMultiplierParam > 0 ? sharedMultiplierParam : 1;
 const numParam = (name: string, fallback: number): number => {
   const raw = params.get(name);
   if (raw === null || raw.trim() === "") return fallback;
@@ -289,7 +292,7 @@ const estimates: ReviewEstimates | null = noEstimates
       ? makeEstimates(100)
       : makeEstimates(10);
 
-function sharedChoice(): InstallationBotChoice {
+function sharedChoice(multiplier = sharedMultiplier): InstallationBotChoice {
   return {
     id: BOT_SHARED_ID,
     name: "Official Shared Reviewer",
@@ -299,6 +302,7 @@ function sharedChoice(): InstallationBotChoice {
     readiness: { ready: true, reason: null },
     // B1 listUsableBots: eligible = owned || eligibility.allowed, independent of viewer role.
     eligible: eligibility.allowed,
+    multiplier,
   };
 }
 
@@ -547,6 +551,25 @@ const allChainRows: AppChainEntry[] = [
   },
 ];
 
+const selfHostedChainRows: AppChainEntry[] = [
+  ...allChainRows,
+  {
+    position: 3,
+    bot_id: "bot-owned-2",
+    name: "second-byok-bot",
+    description: "Second own BYOK review bot",
+    provider_workspace: "Synth Visual",
+    owned: true,
+    available: true,
+    multiplier: 1,
+    month_used_rp: 310,
+    effective_monthly_rp: null,
+    archived: false,
+    default_chain: "deepseek/deepseek-chat, anthropic/claude-sonnet",
+    runtime: "omp",
+  },
+];
+
 const billingBalanceMicros =
   planId === "free" ? 10_000_000 : scenario === "pro-topup-240" ? 240_000_000 : 100_000_000;
 const billingBody = {
@@ -644,7 +667,7 @@ const settingsPayloadForDetail = (() => {
     blocked_reason: null,
     installation: null,
     installations: [],
-    chain: allChainRows,
+    chain: deploymentMode === "self-hosted" ? selfHostedChainRows : allChainRows,
     app: {
       id: "app-row-1",
       github_app_id: APP_ID,
@@ -740,7 +763,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       chain: botIds.map((botId, index) => ({
         position: index + 1,
         bot_id: botId,
-        name: botId === BOT_SHARED_ID ? "Official Shared Reviewer" : botId,
+        name:
+          botId === BOT_SHARED_ID
+            ? "Official Shared Reviewer"
+            : botId === "bot-owned-2"
+              ? "second-byok-bot"
+              : botId,
         description: "Synthetic review bot",
         provider_workspace: "Synth Visual",
         owned: botId !== BOT_SHARED_ID,

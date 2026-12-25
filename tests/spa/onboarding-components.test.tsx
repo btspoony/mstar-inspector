@@ -154,6 +154,41 @@ describe("BotCompareCards", () => {
       expect(choices).toEqual(["byok", "shared"]);
     });
 
+    test(`shared card shows the stored shared multiplier and keeps unlock buttons outside the radio in ${locale}`, async () => {
+      const one = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: ELIGIBLE,
+          estimates: makeEstimates(),
+          selected: "shared",
+          onSelect: () => {},
+          readOnly: false,
+          sharedBotMultiplier: 1,
+        }),
+      );
+      expect(one.container.querySelector('[data-slot="shared-multiplier"]')?.textContent).toBe("×1");
+
+      const discounted = await mountTracked(
+        createElement(BotCompareCards, {
+          locale,
+          base: BASE,
+          eligibility: eligibilityFor("account_too_new"),
+          estimates: makeEstimates(),
+          selected: "byok",
+          onSelect: () => {},
+          readOnly: false,
+          sharedBotMultiplier: 0.6,
+        }),
+      );
+      expect(discounted.container.querySelector('[data-slot="shared-multiplier"]')?.textContent).toBe("×0.6");
+      const radio = discounted.container.querySelector('[role="radio"][data-choice="shared"]')!;
+      expect(radio.getAttribute("aria-disabled")).toBe("true");
+      expect(radio.querySelector('[data-slot="upgrade-pro"]')).toBeNull();
+      const upgrade = discounted.container.querySelector('[data-slot="upgrade-pro"]')!;
+      expect(upgrade.closest('[aria-disabled="true"]')).toBeNull();
+    });
+
     test(`locked states per reason render copy and never select shared in ${locale}`, async () => {
       const choices: string[] = [];
       let reverified = 0;
@@ -173,17 +208,19 @@ describe("BotCompareCards", () => {
         }),
       );
       const tooNewCard = tooNew.container.querySelector('[role="radio"][data-choice="shared"]')!;
+      const tooNewVisual = tooNew.container.querySelector('[data-slot="shared-card"]')!;
       expect(tooNewCard.getAttribute("aria-disabled")).toBe("true");
       expect(tooNewCard.querySelector('span[data-tone="danger"]')?.textContent).toContain(
         t(locale, "onboarding.accountTooNewBadge", { minDays: 30 }),
       );
-      expect(tooNewCard.textContent).toContain("30");
-      expect(tooNewCard.textContent).toContain("5");
-      expect(tooNewCard.textContent).toContain("25");
-      const upgradeButton = tooNewCard.querySelector(
+      expect(tooNewVisual.textContent).toContain("30");
+      expect(tooNewVisual.textContent).toContain("5");
+      expect(tooNewVisual.textContent).toContain("25");
+      const upgradeButton = tooNewVisual.querySelector(
         '[data-slot="upgrade-pro"]',
       ) as HTMLButtonElement | null;
       expect(upgradeButton).not.toBeNull();
+      expect(upgradeButton!.closest('[aria-disabled="true"]')).toBeNull();
       expect(upgradeButton!.tagName).toBe("BUTTON");
       expect(upgradeButton!.type).toBe("button");
       expect(upgradeButton!.disabled).toBe(false);
