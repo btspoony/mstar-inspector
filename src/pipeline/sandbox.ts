@@ -1135,6 +1135,7 @@ export class SandboxV1 extends DurableObject {
       DB?: D1Database;
       DASHBOARD_ENCRYPTION_KEY?: string;
       KEY_COOLDOWN?: DurableObjectNamespace;
+      DEPLOYMENT_MODE?: string;
     };
     return handleLlmProxyRequest(request, {
       storage: this.ctx.storage,
@@ -1142,6 +1143,7 @@ export class SandboxV1 extends DurableObject {
       db: env.DB,
       encryptionKey: env.DASHBOARD_ENCRYPTION_KEY,
       cooldownNamespace: env.KEY_COOLDOWN,
+      deploymentMode: env.DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted",
       log: (fields, msg) => writeWorkerLog("warn", fields, msg),
     });
   }

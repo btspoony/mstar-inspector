@@ -35,8 +35,11 @@ import {
   googleModelFromPath,
   hashCapabilityToken,
   isCapabilityTokenShape,
+  resolveCapabilityAlias,
+  validateCapabilityAliasRequest,
   validateCapabilityRequest,
   type CapabilityRecord,
+  type ProxyAliasRecord,
   type ProxyProviderRecord,
 } from "../../packages/shared/src/capability-token";
 import {
@@ -46,6 +49,14 @@ import {
 import { redactExactSecrets, redactSecrets } from "../pipeline/redact";
 import { redactSecretShapes } from "../../packages/shared/src/secret-shapes";
 import { appendAttemptEvents } from "../store/attempt-log-store";
+import {
+  chargeUsage,
+  segmentExecutionToken,
+  type AuthorizedCredit,
+  type ChargeRefusal,
+} from "../store/usage-store";
+import { authorizeReviewExecution, releaseCreditAuthorization } from "../store/review-credits";
+import { quotaMonth } from "../store/quota-store";
 import type { D1Like } from "../store/types";
 import type { AttemptEventInput, ProxyKeyAttemptReason } from "../contracts/log-event";
 import {
@@ -70,6 +81,8 @@ declare module "cloudflare:workers" {
 export const LLM_PROXY_RECORD_KEY = "llm-proxy-capability";
 export const LLM_PROXY_CALLS_KEY = "llm-proxy-calls";
 export const LLM_PROXY_KEY_RETRY_MS_KEY = "llm-proxy-key-retry-ms";
+export const LLM_PROXY_SEGMENTS_KEY = "llm-proxy-segments";
+export const LLM_PROXY_CALL_SEQ_KEY = "llm-proxy-call-seq";
 export const SSE_FRAME_MAX_BYTES = 1024 * 1024;
 export const MIN_REMAINING_MS = 1000;
 
@@ -82,6 +95,7 @@ export type LlmProxyDeps = {
   nowMs?: () => number;
   cooldown?: KeyCooldownClient;
   cooldownNamespace?: DurableObjectNamespace;
+  deploymentMode?: "saas" | "self-hosted";
   log?: (fields: Record<string, unknown>, msg?: string) => void;
   recordEvent?: (event: AttemptEventInput) => Promise<void>;
 };
@@ -331,6 +345,10 @@ type FirstByteOptions = {
   isSse: boolean;
   maxFrameBytes: number;
   onPostFirstByteError: (reason: "post_first_byte") => Promise<void>;
+  /** Best-effort usage capture: each complete SSE frame, or the first non-SSE chunk. */
+  onResponseText?: (text: string) => void;
+  /** Called once when the forwarded stream closes or is cancelled. */
+  onStreamClosed?: () => Promise<void> | void;
 };
 
 type FirstByteResult =
@@ -369,7 +387,9 @@ async function createFirstByteStream(
       await cancelReader(reader);
       return { ok: false, reason: "connect_reset", timeout: isTimeoutError(error) };
     }
-    const firstBytes = encoder.encode(scrubSseFrame(decoder.decode(firstFrame), opts.forms));
+    const firstText = decoder.decode(firstFrame);
+    opts.onResponseText?.(firstText);
+    const firstBytes = encoder.encode(scrubSseFrame(firstText, opts.forms));
     let firstSent = false;
     let finished = false;
     const stream = new ReadableStream<Uint8Array>({
@@ -383,9 +403,9 @@ async function createFirstByteStream(
           try {
             const next = await readNextSseFrame(reader, state, opts.maxFrameBytes);
             if (next.kind === "frame") {
-              const scrubbed = encoder.encode(
-                scrubSseFrame(decoder.decode(next.bytes), opts.forms),
-              );
+              const frameText = decoder.decode(next.bytes);
+              opts.onResponseText?.(frameText);
+              const scrubbed = encoder.encode(scrubSseFrame(frameText, opts.forms));
               if (scrubbed.byteLength > 0) {
                 controller.enqueue(scrubbed);
                 return;
@@ -400,6 +420,7 @@ async function createFirstByteStream(
                 );
                 if (leftover.byteLength > 0) controller.enqueue(leftover);
               }
+              await opts.onStreamClosed?.();
               controller.close();
               return;
             }
@@ -419,8 +440,10 @@ async function createFirstByteStream(
         }
       },
       async cancel() {
+        const wasFinished = finished;
         finished = true;
         await cancelReader(reader);
+        if (!wasFinished) await opts.onStreamClosed?.();
       },
     });
     return { ok: true, body: stream };
@@ -441,6 +464,7 @@ async function createFirstByteStream(
     await cancelReader(reader);
     return { ok: false, reason: "connect_reset", timeout: false };
   }
+  opts.onResponseText?.(decoder.decode(firstChunk));
   const first = firstChunk;
   let firstSent = false;
   let finished = false;
@@ -456,6 +480,7 @@ async function createFirstByteStream(
         const { done, value } = await reader.read();
         if (done) {
           finished = true;
+          await opts.onStreamClosed?.();
           controller.close();
           return;
         }
@@ -469,8 +494,10 @@ async function createFirstByteStream(
       }
     },
     async cancel() {
+      const wasFinished = finished;
       finished = true;
       await cancelReader(reader);
+      if (!wasFinished) await opts.onStreamClosed?.();
     },
   });
   return { ok: true, body: stream };
@@ -535,6 +562,217 @@ async function reserveCall(
   });
 }
 
+type ProxyCallLedgerOutcome =
+  | "ok"
+  | "http_401"
+  | "http_403"
+  | "http_429"
+  | "http_5xx"
+  | "bad_request"
+  | "context_length"
+  | "connect_reset"
+  | "post_first_byte"
+  | "scrub_failed"
+  | "deadline"
+  | "cooldown"
+  | "pool_empty"
+  | "billing_refused";
+
+type ProxyAttemptLedgerEntry = {
+  outcome: ProxyCallLedgerOutcome;
+  keyId: string | null;
+  startedAtMs: number;
+  tokenUsageJson: string | null;
+};
+
+type ProxyCallLedgerRow = {
+  attemptId: string;
+  segmentId: string;
+  workspaceId: string;
+  botId: string;
+  source: "byok" | "shared";
+  multiplier: number;
+  provider: string;
+  model: string | null;
+  keyId: string | null;
+  configDigest: string;
+  startedAtMs: number;
+  outcome: ProxyCallLedgerOutcome;
+  tokenUsageJson: string | null;
+};
+
+/** Best-effort, unbuffered usage extraction from a complete SSE frame or JSON chunk. */
+function extractUsageJson(text: string): string | null {
+  const parse = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (trimmed === "" || trimmed === "[DONE]") return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      if (!("usage" in parsed)) return null;
+      const usage = parsed.usage;
+      if (usage === null || typeof usage !== "object" || Array.isArray(usage)) return null;
+      return JSON.stringify(usage);
+    } catch {
+      return null;
+    }
+  };
+  const direct = parse(text);
+  if (direct !== null) return direct;
+  const dataLines: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+  }
+  if (dataLines.length === 0) return null;
+  return parse(dataLines.join("\n"));
+}
+
+async function insertProxyCallLedger(
+  deps: LlmProxyDeps,
+  row: ProxyCallLedgerRow,
+): Promise<void> {
+  if (deps.db === undefined) return;
+  try {
+    const callSeq = await deps.storage.transaction(async (txn) => {
+      const current = (await txn.get<number>(LLM_PROXY_CALL_SEQ_KEY)) ?? 0;
+      const next = current + 1;
+      await txn.put(LLM_PROXY_CALL_SEQ_KEY, next);
+      return next;
+    });
+    await deps.db
+      .prepare(
+        `INSERT INTO proxy_call_ledger (
+           attempt_id, call_seq, segment_id, workspace_id, bot_id, source, multiplier,
+           provider, model, key_id, config_digest, started_at, outcome, token_usage_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
+      )
+      .bind(
+        row.attemptId,
+        callSeq,
+        row.segmentId,
+        row.workspaceId,
+        row.botId,
+        row.source,
+        row.multiplier,
+        row.provider,
+        row.model,
+        row.keyId,
+        row.configDigest,
+        new Date(row.startedAtMs).toISOString(),
+        row.outcome,
+        row.tokenUsageJson,
+      )
+      .run();
+  } catch (error) {
+    try {
+      deps.log?.(
+        {
+          event: "proxy_call_ledger_failed",
+          attempt_id: row.attemptId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        "llm proxy call ledger write failed",
+      );
+    } catch {
+      // Diagnostic only: a ledger failure never changes the proxy response.
+    }
+  }
+}
+
+type SegmentChargeEntry = { segmentId: string; chargedAtMs: number };
+type SegmentChargeMap = Record<string, SegmentChargeEntry>;
+type SegmentChargeResult = { ok: true } | { ok: false; status: number; code: string };
+
+async function ensureSegmentCharged(
+  deps: LlmProxyDeps,
+  record: CapabilityRecord,
+  alias: ProxyAliasRecord,
+  nowMs: number,
+): Promise<SegmentChargeResult> {
+  const segments =
+    (await deps.storage.get<SegmentChargeMap>(LLM_PROXY_SEGMENTS_KEY)) ?? {};
+  if (segments[alias.botId] !== undefined) return { ok: true };
+
+  const db = deps.db;
+  if (
+    db === undefined ||
+    record.workspaceId === undefined ||
+    record.reviewId === undefined ||
+    record.level === undefined ||
+    record.configDigest === undefined ||
+    alias.workspaceId !== record.workspaceId ||
+    !record.bots?.some((bot) => bot.botId === alias.botId)
+  ) {
+    return { ok: false, status: 403, code: "not_armed" };
+  }
+
+  const segmentId = `${record.attemptId}:${alias.botId}`;
+  const executionToken = segmentExecutionToken(record.attemptId, alias.botId);
+  const mode = record.deploymentMode ?? deps.deploymentMode ?? "self-hosted";
+
+  let authorization: AuthorizedCredit | undefined;
+  let charge: { charged: boolean; refused?: ChargeRefusal };
+  try {
+    if (mode === "saas") {
+      const decision = await authorizeReviewExecution(db, {
+        mode: "saas",
+        workspaceId: record.workspaceId,
+        reviewId: record.reviewId,
+        executionToken,
+        level: record.level,
+        source: alias.source,
+        multiplier: alias.multiplier,
+        botId: alias.botId,
+        segmentId,
+        now: new Date(nowMs),
+      });
+      if (decision.kind === "refused") {
+        return { ok: false, status: 402, code: "billing_refused" };
+      }
+      if (decision.kind === "authorized") {
+        const { kind: _kind, ...credit } = decision;
+        authorization = credit;
+      }
+    }
+    charge = await chargeUsage(db, {
+      reviewId: record.reviewId,
+      executionToken,
+      workspaceId: record.workspaceId,
+      occurredAt: new Date(nowMs).toISOString(),
+      month: quotaMonth(new Date(nowMs)).month,
+      level: record.level,
+      multiplier: alias.multiplier,
+      source: alias.source,
+      botId: alias.botId,
+      segment: { segmentId },
+      ...(authorization === undefined ? {} : { creditAuthorization: authorization }),
+      decision: { attemptId: record.attemptId, providerConfigDigest: record.configDigest },
+    });
+  } catch {
+    if (authorization !== undefined) {
+      await releaseCreditAuthorization(db, executionToken).catch(() => undefined);
+    }
+    return { ok: false, status: 503, code: "billing_unavailable" };
+  }
+
+  if (!charge.charged && charge.refused !== undefined) {
+    if (authorization !== undefined) await releaseCreditAuthorization(db, executionToken);
+    const insufficient = charge.refused === "insufficient-credits";
+    return {
+      ok: false,
+      status: insufficient ? 402 : 503,
+      code: insufficient ? "billing_refused" : "billing_unavailable",
+    };
+  }
+
+  await deps.storage.transaction(async (txn) => {
+    const current = (await txn.get<SegmentChargeMap>(LLM_PROXY_SEGMENTS_KEY)) ?? {};
+    current[alias.botId] = { segmentId, chargedAtMs: nowMs };
+    await txn.put(LLM_PROXY_SEGMENTS_KEY, current);
+  });
+  return { ok: true };
+}
+
 function logProxyFailure(
   deps: LlmProxyDeps,
   event: "cooldown_read_failed" | "cooldown_write_failed",
@@ -569,6 +807,7 @@ async function emitProxyKeyAttempt(
   providerId: string,
   model: string | null,
   data: ProxyAttemptData,
+  extra?: Readonly<Record<string, string>>,
 ): Promise<void> {
   const event: AttemptEventInput = {
     source: "proxy",
@@ -577,7 +816,7 @@ async function emitProxyKeyAttempt(
     workflow_instance: record.attemptId,
     phase: "review",
     stage: "sandbox",
-    data: { request_id: requestId, provider: providerId, model, ...data },
+    data: { request_id: requestId, provider: providerId, model, ...(extra ?? {}), ...data },
   };
   try {
     if (deps.recordEvent !== undefined) {
@@ -668,7 +907,7 @@ export async function handleLlmProxyRequest(
 
   const policy: LlmProxyPolicy = record.policy ?? DEFAULT_LLM_PROXY_POLICY;
   let cooldown: KeyCooldownClient | undefined = deps.cooldown;
-  if (cooldown === undefined && deps.cooldownNamespace !== undefined) {
+  if (record.aliases === undefined && cooldown === undefined && deps.cooldownNamespace !== undefined) {
     try {
       cooldown = createKeyCooldownClient(
         deps.cooldownNamespace,
@@ -712,42 +951,131 @@ export async function handleLlmProxyRequest(
   const model = extractModel(bodyText);
   const telemetryModel = model ?? googleModelFromPath(suffixPath) ?? null;
 
-  // Multi-lane providers share one id across catalog protocols; select the
-  // lane whose frozen endpoint matches the request pathname.
-  const lanes = record.providers.filter((entry) => entry.id === providerId);
-  const provider = lanes.find((entry) => endpointMatches(entry, suffixPath));
   const requestStartedMs = now();
-  const check = validateCapabilityRequest(record, requestStartedMs, 0, {
-    method: request.method,
-    providerId,
-    pathname: suffixPath,
-    ...(model === undefined ? {} : { model }),
-  });
-  if (!check.ok) return refuse(check.code === "max_calls" ? 429 : 403, check.code);
-  if (provider === undefined) return refuse(403, "endpoint");
+  let providerRecordForPool: ProxyProviderRecord;
+  let endpoint: { runtimeId: string; api: string; baseUrl: string; custom: boolean };
+  let upstreamProviderId: string;
+  let poolBotId: string;
+  let telemetryExtra: Record<string, string> | undefined;
+  let ledgerHook: ((entry: ProxyAttemptLedgerEntry) => Promise<void>) | undefined;
+  let beforeFirstUpstream: (() => Promise<Response | null>) | undefined;
 
-  const composed = composeUpstreamUrl(
-    {
+  if (record.aliases !== undefined) {
+    const aliasCheck = validateCapabilityAliasRequest(record, requestStartedMs, 0, {
+      method: request.method,
+      alias: providerId,
+      pathname: suffixPath,
+      ...(model === undefined ? {} : { model }),
+    });
+    if (!aliasCheck.ok) return refuse(aliasCheck.code === "max_calls" ? 429 : 403, aliasCheck.code);
+    const alias = resolveCapabilityAlias(record, providerId);
+    if (alias === null) return refuse(403, "scope");
+    const lane = alias.lanes.find((entry) =>
+      endpointMatches(
+        { runtimeId: alias.runtimeId, api: entry.api, custom: alias.custom },
+        suffixPath,
+      ),
+    );
+    if (lane === undefined) return refuse(403, "endpoint");
+    endpoint = {
+      runtimeId: alias.runtimeId,
+      api: lane.api,
+      baseUrl: lane.baseUrl,
+      custom: alias.custom,
+    };
+    upstreamProviderId = alias.providerId;
+    poolBotId = alias.botId;
+    providerRecordForPool = {
+      id: alias.providerId,
+      runtimeId: alias.runtimeId,
+      api: lane.api,
+      baseUrl: lane.baseUrl,
+      models: alias.models,
+      custom: alias.custom,
+    };
+    if (cooldown === undefined && deps.cooldownNamespace !== undefined) {
+      try {
+        cooldown = createKeyCooldownClient(
+          deps.cooldownNamespace,
+          alias.botId,
+          policy.cooldownRetentionMs,
+        );
+      } catch {
+        cooldown = undefined;
+      }
+    }
+    const segmentId = `${record.attemptId}:${alias.botId}`;
+    telemetryExtra = { bot_id: alias.botId, alias: alias.alias };
+    ledgerHook = async (entry) => {
+      await insertProxyCallLedger(deps, {
+        attemptId: record.attemptId,
+        segmentId,
+        workspaceId: record.workspaceId ?? alias.workspaceId,
+        botId: alias.botId,
+        source: alias.source,
+        multiplier: alias.multiplier,
+        provider: alias.providerId,
+        model: telemetryModel,
+        keyId: entry.keyId,
+        configDigest: record.configDigest ?? alias.configDigest,
+        startedAtMs: entry.startedAtMs,
+        outcome: entry.outcome,
+        tokenUsageJson: entry.tokenUsageJson,
+      });
+    };
+    beforeFirstUpstream = async () => {
+      const charged = await ensureSegmentCharged(deps, record, alias, now());
+      return charged.ok ? null : refuse(charged.status, charged.code);
+    };
+  } else {
+    // Multi-lane providers share one id across catalog protocols; select the
+    // lane whose frozen endpoint matches the request pathname.
+    const lanes = record.providers.filter((entry) => entry.id === providerId);
+    const provider = lanes.find((entry) => endpointMatches(entry, suffixPath));
+    const check = validateCapabilityRequest(record, requestStartedMs, 0, {
+      method: request.method,
+      providerId,
+      pathname: suffixPath,
+      ...(model === undefined ? {} : { model }),
+    });
+    if (!check.ok) return refuse(check.code === "max_calls" ? 429 : 403, check.code);
+    if (provider === undefined) return refuse(403, "endpoint");
+    endpoint = {
       runtimeId: provider.runtimeId,
       api: provider.api,
       baseUrl: provider.baseUrl,
       custom: provider.custom,
-    },
-    suffixPath,
-    url.search,
-  );
+    };
+    upstreamProviderId = provider.id;
+    poolBotId = record.botId;
+    providerRecordForPool = provider;
+  }
+
+  const composed = composeUpstreamUrl(endpoint, suffixPath, url.search);
   if (!composed.ok) return refuse(composed.reason === "endpoint" ? 403 : 400, composed.reason);
 
   if (!(await reserveCall(deps.storage, record))) return refuse(429, "max_calls");
 
   let pool: KeyPoolEntry[];
   try {
-    pool = await resolveKeyPool(deps.db, deps.encryptionKey, record.botId, provider);
+    pool = await resolveKeyPool(deps.db, deps.encryptionKey, poolBotId, providerRecordForPool);
   } catch {
     return refuse(502, "upstream_key_missing");
   }
+
+  const emitAttempt = (data: ProxyAttemptData): Promise<void> =>
+    emitProxyKeyAttempt(
+      deps,
+      record,
+      requestId,
+      upstreamProviderId,
+      telemetryModel,
+      data,
+      telemetryExtra,
+    );
+
   if (pool.length === 0) {
-    await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+    await emitAttempt({
       key_id: null,
       key_index: 0,
       key_attempt: 0,
@@ -765,7 +1093,7 @@ export async function handleLlmProxyRequest(
 
   const remainingMs = record.expiresAt - requestStartedMs;
   if (remainingMs <= MIN_REMAINING_MS) {
-    await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+    await emitAttempt({
       key_id: null,
       key_index: 0,
       key_attempt: 0,
@@ -794,7 +1122,7 @@ export async function handleLlmProxyRequest(
   const active = await readActiveCooldowns(
     deps,
     cooldown,
-    provider.id,
+    upstreamProviderId,
     pool.map((entry) => entry.keyId),
     now(),
   );
@@ -809,7 +1137,7 @@ export async function handleLlmProxyRequest(
   if (eligible.length === 0) {
     const earliest = Math.min(...pool.map((entry) => active[entry.keyId]?.until_ms ?? Number.POSITIVE_INFINITY));
     const retryAfterSec = Math.max(1, Math.ceil((earliest - now()) / 1000));
-    await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+    await emitAttempt({
       key_id: null,
       key_index: 0,
       key_attempt: 0,
@@ -830,6 +1158,11 @@ export async function handleLlmProxyRequest(
         "retry-after": String(retryAfterSec),
       },
     });
+  }
+
+  if (beforeFirstUpstream !== undefined) {
+    const refused = await beforeFirstUpstream();
+    if (refused !== null) return refused;
   }
 
   const maxKeyAttempts = Math.min(eligible.length, policy.maxKeyAttempts);
@@ -872,7 +1205,7 @@ export async function handleLlmProxyRequest(
     if (cooldown === undefined) return { untilMs: null, writeFailed: false };
     try {
       const rec = await cooldown.recordFailure({
-        provider: provider.id,
+        provider: upstreamProviderId,
         keyId,
         reason,
         ...(retryAfterHeader === undefined ? {} : { retryAfterHeader }),
@@ -883,7 +1216,7 @@ export async function handleLlmProxyRequest(
       return { untilMs: rec?.until_ms ?? null, writeFailed: false };
     } catch (error) {
       logProxyFailure(deps, "cooldown_write_failed", {
-        provider: provider.id,
+        provider: upstreamProviderId,
         key_id: keyId,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -891,12 +1224,7 @@ export async function handleLlmProxyRequest(
     }
   };
 
-  const auth = upstreamAuthFor({
-    runtimeId: provider.runtimeId,
-    api: provider.api,
-    baseUrl: provider.baseUrl,
-    custom: provider.custom,
-  });
+  const auth = upstreamAuthFor(endpoint);
 
   for (const { entry, index } of eligible) {
     if (keyAttempt >= maxKeyAttempts) break;
@@ -908,6 +1236,18 @@ export async function handleLlmProxyRequest(
     );
     if (attemptTimeoutMs <= 0) break;
     keyAttempt += 1;
+    let tokenUsageJson: string | null = null;
+    let attemptLedgerRecorded = false;
+    const recordAttemptLedger = async (outcome: ProxyCallLedgerOutcome): Promise<void> => {
+      if (attemptLedgerRecorded || ledgerHook === undefined) return;
+      attemptLedgerRecorded = true;
+      await ledgerHook({
+        outcome,
+        keyId: entry.keyId,
+        startedAtMs: attemptStartedMs,
+        tokenUsageJson,
+      });
+    };
     const forms = exactSecretForms(entry.plainKey);
     const headers = buildUpstreamHeaders(request.headers, auth, entry.plainKey);
     // The timer bounds only fetch -> first forwardable byte; it is cleared on
@@ -932,7 +1272,7 @@ export async function handleLlmProxyRequest(
       const timedOut = isTimeoutError(fetchError);
       const cd = await recordCooldownFailure(entry.keyId, "connect_reset");
       const willRetry = await decideWillRetry();
-      await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+      await emitAttempt({
         key_id: entry.keyId,
         key_index: index,
         key_attempt: keyAttempt,
@@ -946,6 +1286,7 @@ export async function handleLlmProxyRequest(
         scrubbed: false,
         ...(cd.writeFailed ? { cooldown_write_failed: true } : {}),
       });
+      await recordAttemptLedger(timedOut ? "deadline" : "connect_reset");
       lastFailure = { kind: "error", timeout: timedOut };
       if (!willRetry) break;
       continue;
@@ -955,7 +1296,7 @@ export async function handleLlmProxyRequest(
     if (status >= 200 && status < 300) {
       if (NULL_BODY_STATUSES.has(status)) {
         clearTimeout(timer);
-        await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+        await emitAttempt({
           key_id: entry.keyId,
           key_index: index,
           key_attempt: keyAttempt,
@@ -968,6 +1309,7 @@ export async function handleLlmProxyRequest(
           fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
           scrubbed: false,
         });
+        await recordAttemptLedger("ok");
         return new Response(null, {
           status,
           headers: filterResponseHeaders(upstream.headers, true),
@@ -982,7 +1324,7 @@ export async function handleLlmProxyRequest(
           isSse,
           maxFrameBytes: SSE_FRAME_MAX_BYTES,
           onPostFirstByteError: async (reason) => {
-            await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+            await emitAttempt({
               key_id: entry.keyId,
               key_index: index,
               key_attempt: keyAttempt,
@@ -995,13 +1337,25 @@ export async function handleLlmProxyRequest(
               fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
               scrubbed: isSse,
             });
+            await recordAttemptLedger("post_first_byte");
           },
+          ...(ledgerHook === undefined
+            ? {}
+            : {
+                onResponseText: (text: string) => {
+                  const usage = extractUsageJson(text);
+                  if (usage !== null) tokenUsageJson = usage;
+                },
+                onStreamClosed: async () => {
+                  await recordAttemptLedger("ok");
+                },
+              }),
         });
       } finally {
         clearTimeout(timer);
       }
       if (first.ok) {
-        await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+        await emitAttempt({
           key_id: entry.keyId,
           key_index: index,
           key_attempt: keyAttempt,
@@ -1020,7 +1374,7 @@ export async function handleLlmProxyRequest(
         });
       }
       if (first.reason === "scrub_failed") {
-        await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+        await emitAttempt({
           key_id: entry.keyId,
           key_index: index,
           key_attempt: keyAttempt,
@@ -1033,6 +1387,7 @@ export async function handleLlmProxyRequest(
           fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
           scrubbed: true,
         });
+        await recordAttemptLedger("scrub_failed");
         const errored = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.error(new Error("sse frame exceeded limit"));
@@ -1045,7 +1400,7 @@ export async function handleLlmProxyRequest(
       }
       const cd = await recordCooldownFailure(entry.keyId, "connect_reset");
       const willRetry = await decideWillRetry();
-      await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+      await emitAttempt({
         key_id: entry.keyId,
         key_index: index,
         key_attempt: keyAttempt,
@@ -1059,6 +1414,7 @@ export async function handleLlmProxyRequest(
         scrubbed: false,
         ...(cd.writeFailed ? { cooldown_write_failed: true } : {}),
       });
+      await recordAttemptLedger(first.timeout ? "deadline" : "connect_reset");
       lastFailure = { kind: "error", timeout: first.timeout };
       if (!willRetry) break;
       continue;
@@ -1073,7 +1429,7 @@ export async function handleLlmProxyRequest(
         const timedOut = isTimeoutError(error);
         const cd = await recordCooldownFailure(entry.keyId, "connect_reset");
         const willRetry = await decideWillRetry();
-        await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+        await emitAttempt({
           key_id: entry.keyId,
           key_index: index,
           key_attempt: keyAttempt,
@@ -1087,6 +1443,7 @@ export async function handleLlmProxyRequest(
           scrubbed: false,
           ...(cd.writeFailed ? { cooldown_write_failed: true } : {}),
         });
+        await recordAttemptLedger(timedOut ? "deadline" : "connect_reset");
         lastFailure = { kind: "error", timeout: timedOut };
         if (!willRetry) break;
         continue;
@@ -1096,6 +1453,14 @@ export async function handleLlmProxyRequest(
       const contentType = upstream.headers.get("content-type");
       const scrubbedText = scrubErrorBody(bytes, contentType, forms);
       const reason: ProxyKeyAttemptReason =
+        status === 401
+          ? "http_401"
+          : status === 403
+            ? "http_403"
+            : status === 429
+              ? "http_429"
+              : "http_5xx";
+      const ledgerOutcome: ProxyCallLedgerOutcome =
         status === 401
           ? "http_401"
           : status === 403
@@ -1116,7 +1481,7 @@ export async function handleLlmProxyRequest(
       const retryAfter = upstream.headers.get("retry-after");
       const cd = await recordCooldownFailure(entry.keyId, cooldownReason, retryAfter);
       const willRetry = await decideWillRetry();
-      await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+      await emitAttempt({
         key_id: entry.keyId,
         key_index: index,
         key_attempt: keyAttempt,
@@ -1130,6 +1495,7 @@ export async function handleLlmProxyRequest(
         scrubbed: true,
         ...(cd.writeFailed ? { cooldown_write_failed: true } : {}),
       });
+      await recordAttemptLedger(ledgerOutcome);
       lastFailure = {
         kind: "status",
         status,
@@ -1149,7 +1515,7 @@ export async function handleLlmProxyRequest(
       const text = scrubErrorBody(bytes, upstream.headers.get("content-type"), forms);
       const reason: ProxyKeyAttemptReason =
         status === 400 && isContextLengthText(rawText) ? "context_length" : "bad_request";
-      await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+      await emitAttempt({
         key_id: entry.keyId,
         key_index: index,
         key_attempt: keyAttempt,
@@ -1162,6 +1528,7 @@ export async function handleLlmProxyRequest(
         fallback_reserve_remaining_ms: fallbackReserveRemainingMs(),
         scrubbed: true,
       });
+      await recordAttemptLedger(reason === "context_length" ? "context_length" : "bad_request");
       const body = text === "" && NULL_BODY_STATUSES.has(status) ? null : text;
       return new Response(body, {
         status,
@@ -1170,12 +1537,13 @@ export async function handleLlmProxyRequest(
     } catch (error) {
       clearTimeout(timer);
       const timedOut = isTimeoutError(error);
+      await recordAttemptLedger(timedOut ? "deadline" : "connect_reset");
       return refuse(timedOut ? 504 : 502, timedOut ? "upstream_timeout" : "upstream_error");
     }
   }
 
   if (lastFailure === null) {
-    await emitProxyKeyAttempt(deps, record, requestId, provider.id, telemetryModel, {
+    await emitAttempt({
       key_id: null,
       key_index: 0,
       key_attempt: keyAttempt,

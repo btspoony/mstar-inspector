@@ -155,7 +155,6 @@ function makeCooldownClient(active: Record<string, CooldownRecord> = {}): {
       const previous = failures.get(key) ?? null;
       const duration = cooldownDurationMs({
         reason: input.reason,
-        ...(input.bodyText === undefined ? {} : { bodyText: input.bodyText }),
         retryAfterHeader: input.retryAfterHeader ?? null,
         previous,
         nowMs: input.nowMs,

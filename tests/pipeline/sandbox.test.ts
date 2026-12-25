@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFrozenClock } from "../helpers/clock";
-import { createMigratedTestD1 } from "../store/helpers";
+import { createMigratedTestD1, syncSplitPair, type TestD1 } from "../store/helpers";
 import { appendAttemptEvents, readAttemptEvents } from "../../src/store/attempt-log-store";
 import type { ExecOutput } from "@cloudflare/workers-types";
 
@@ -223,6 +223,7 @@ const { observeSandbox, drainSandboxDiagnostics } = await import("../../src/pipe
 const { LLM_PROXY_CALLS_KEY, LLM_PROXY_RECORD_KEY } = await import("../../src/worker/llm-proxy");
 const { LLM_PROXY_HOST } = await import("../../packages/shared/src/provider-auth");
 const { mintCapabilityToken } = await import("../../packages/shared/src/capability-token");
+const { createAppConfigStore } = await import("../../src/dashboard/app-config-store");
 const { fakeShimWriteProcess, isShimWrite, shimWritePath } = await import("../helpers/sandbox-shim");
 // The launcher's result cap is shared with the recovery read, so it lives beside
 // the audited in-image reads (./gitops) rather than in the container module.
@@ -4862,6 +4863,18 @@ describe("SandboxV1 LLM proxy wiring", () => {
         put: async (key: string, value: unknown) => {
           map.set(key, value);
         },
+        transaction: async <T>(
+          closure: (txn: {
+            get: <K>(key: string) => Promise<K | undefined>;
+            put: (key: string, value: unknown) => Promise<void>;
+          }) => Promise<T>,
+        ): Promise<T> =>
+          closure({
+            get: async <K>(key: string) => map.get(key) as K | undefined,
+            put: async (key: string, value: unknown) => {
+              map.set(key, value);
+            },
+          }),
       },
       blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn(),
       ...(opts.sandboxId === undefined ? {} : { id: { name: opts.sandboxId } }),
@@ -5113,5 +5126,159 @@ describe("SandboxV1 LLM proxy wiring", () => {
     expect(launchQueries).toHaveLength(1);
     expect(launchQueries[0]!.sql).toContain("review_launches");
     expect(launchQueries[0]!.params).toEqual(["attempt-proxy"]);
+  });
+
+  test("fetch forwards DEPLOYMENT_MODE as deploymentMode and record.deploymentMode wins on conflict", async () => {
+    reset();
+    const botId = "bot-proxy-alias";
+    const attemptId = "attempt-alias-sandbox";
+    const configDigest = "a".repeat(64);
+    const encryptionKey = Buffer.alloc(32, 43).toString("base64");
+
+    async function seedProxyDb(): Promise<TestD1> {
+      const db = createMigratedTestD1();
+      db.raw
+        .prepare(
+          `INSERT INTO github_apps
+             (id, github_app_id, name, private_key_enc, webhook_secret_enc, created_by,
+              status, deleted_at, created_at, updated_at)
+           VALUES (?, 5151, ?, 'enc', 'enc', 'tester', 'active', NULL, datetime('now'), datetime('now'))`,
+        )
+        .run(botId, botId);
+      syncSplitPair(db);
+      const store = createAppConfigStore(db, encryptionKey);
+      await store.addProviderKey(
+        { botId, workspaceId: "default", role: "owner" },
+        botId,
+        "opencode",
+        "fixture-alias-key",
+      );
+      db.raw
+        .prepare(
+          `INSERT INTO review_launches
+             (attempt_id, state, claimed_at_ms, launched_at_ms, revoked_ms)
+           VALUES (?, 'launched', 1000, 1000, NULL)`,
+        )
+        .run(attemptId);
+      db.raw
+        .prepare(
+          `INSERT INTO review_attempt_handoffs
+             (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+           VALUES (?, ?, ?, 'created', 1000, 1000)`,
+        )
+        .run(
+          `delivery-${attemptId}`,
+          attemptId,
+          JSON.stringify({
+            knownInputAdmission: { providerConfigDigest: "d".repeat(64) },
+          }),
+        );
+      db.raw
+        .prepare(
+          `INSERT INTO billing_catalog_versions (
+             id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+             shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+             byok_rate_bps, created_at
+           ) VALUES ('cat-pro', 'pro', '2020-01-01T00:00:00.000Z', 0, 5, 0, 1, 100000000, 0, 20, 500, '2020-01-01T00:00:00.000Z')`,
+        )
+        .run();
+      db.raw
+        .prepare(
+          `INSERT INTO workspace_subscriptions (
+             workspace_id, plan_id, status, created_at, updated_at,
+             catalog_version_id, current_period_start, current_period_end
+           ) VALUES ('default', 'pro', 'active', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z',
+                     'cat-pro', '2020-01-01T00:00:00.000Z', '2020-02-01T00:00:00.000Z')`,
+        )
+        .run();
+      return db;
+    }
+
+    async function runProxy(
+      envMode: string | undefined,
+      recordMode: "saas" | "self-hosted" | undefined,
+    ): Promise<Response> {
+      const db = await seedProxyDb();
+      const { token, digest } = await mintCapabilityToken();
+      const record: CapabilityRecord = {
+        attemptId,
+        botId,
+        tokenDigest: digest,
+        providers: [],
+        models: ["claude-fixture"],
+        maxCalls: 5,
+        expiresAt: Date.now() + 60_000,
+        workspaceId: "default",
+        reviewId: "review-alias-sandbox",
+        level: "quick",
+        ...(recordMode === undefined ? {} : { deploymentMode: recordMode }),
+        configDigest,
+        bots: [
+          {
+            botId,
+            workspaceId: "default",
+            scope: "own",
+            source: "byok",
+            multiplier: 1,
+            configDigest,
+          },
+        ],
+        aliases: [
+          {
+            alias: "alias-a",
+            botId,
+            providerId: "opencode-zen",
+            runtimeId: "opencode-zen",
+            custom: false,
+            lanes: [{ api: "anthropic-messages", baseUrl: "https://opencode.example/v1" }],
+            models: ["claude-fixture"],
+            scope: "own",
+            source: "byok",
+            multiplier: 1,
+            configDigest,
+            workspaceId: "default",
+          },
+        ],
+      };
+      const storage = new Map<string, unknown>([
+        [LLM_PROXY_RECORD_KEY, record],
+        [LLM_PROXY_CALLS_KEY, 0],
+      ]);
+      const { sandbox } = makeProxyDo({
+        storage,
+        env: {
+          DB: db,
+          DASHBOARD_ENCRYPTION_KEY: encryptionKey,
+          ...(envMode === undefined ? {} : { DEPLOYMENT_MODE: envMode }),
+        },
+      });
+      const request = new Request(`https://${LLM_PROXY_HOST}/alias-a/v1/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "claude-fixture" }),
+      });
+      return sandbox.fetch!(request);
+    }
+
+    const saasEnv = await runProxy("saas", undefined);
+    expect(saasEnv.status).toBe(402);
+    expect(saasEnv.headers.get("x-should-retry")).toBe("false");
+    expect(await saasEnv.json()).toEqual({ error: "billing_refused" });
+
+    const selfEnv = await runProxy("self-hosted", undefined);
+    expect(selfEnv.status).toBe(503);
+    expect(selfEnv.headers.get("x-should-retry")).toBe("false");
+    expect(await selfEnv.json()).toEqual({ error: "billing_unavailable" });
+
+    const recordSaas = await runProxy("self-hosted", "saas");
+    expect(recordSaas.status).toBe(402);
+    expect(await recordSaas.json()).toEqual({ error: "billing_refused" });
+
+    const recordSelf = await runProxy("saas", "self-hosted");
+    expect(recordSelf.status).toBe(503);
+    expect(await recordSelf.json()).toEqual({ error: "billing_unavailable" });
   });
 });

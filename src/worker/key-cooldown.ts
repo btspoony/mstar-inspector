@@ -37,7 +37,6 @@ type CooldownFailureInput = {
   provider: string;
   keyId: string;
   reason: CooldownFailureReason;
-  bodyText?: string;
   retryAfterHeader?: string | null;
   nowMs: number;
   policy: LlmProxyPolicy;
@@ -46,7 +45,6 @@ type CooldownFailureInput = {
 
 type CooldownDurationInput = {
   reason: CooldownFailureReason;
-  bodyText?: string;
   retryAfterHeader?: string | null;
   previous?: CooldownRecord | null;
   nowMs: number;
@@ -100,9 +98,7 @@ export function cooldownDurationMs(input: CooldownDurationInput): number {
     case "http_401":
       return policy.cooldownUnauthorizedMs;
     case "http_403":
-      return isCredentialRevoked403(input.bodyText ?? "")
-        ? policy.cooldownForbiddenCredentialMs
-        : policy.cooldownForbiddenGenericMs;
+      return policy.cooldownForbiddenGenericMs;
     case "http_403_revoked":
       return policy.cooldownForbiddenCredentialMs;
     case "http_429": {
@@ -144,7 +140,6 @@ export async function recordCooldown(
 
   const durationMs = cooldownDurationMs({
     reason: input.reason,
-    bodyText: input.bodyText,
     retryAfterHeader: input.retryAfterHeader,
     previous,
     nowMs: input.nowMs,
