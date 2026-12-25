@@ -1636,6 +1636,27 @@ describe("handleLlmProxyRequest — multi-key rotation, cooldown, budgets and te
     expect(events[0]!.data!.will_retry).toBe(false);
   });
 
+  test("passes through a bodyless 205 as success without rotation or cooldown", async () => {
+    const key1 = "fixture-205-key-one-1111";
+    const key2 = "fixture-205-key-two-2222";
+    const db = await seedWorld({ builtinKeys: [key1, key2] });
+    const { client, calls: cooldownCalls } = makeCooldownClient();
+    const { events, recordEvent } = captureEvents();
+    const { fetchImpl, calls } = countingFetch(() => new Response(null, { status: 205 }));
+    const { deps } = makeDeps(db, { fetchImpl, cooldown: client, recordEvent });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(205);
+    expect(response.body).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(cooldownCalls.recordFailure).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.data!.status).toBe(205);
+    expect(events[0]!.data!.reason).toBe("ok");
+    expect(events[0]!.data!.first_byte_forwarded).toBe(false);
+    expect(events[0]!.data!.will_retry).toBe(false);
+  });
+
   test("accumulates per-attempt key-retry time atomically across concurrent requests", async () => {
     const key1 = "fixture-concurrent-retry-one-1111";
     const key2 = "fixture-concurrent-retry-two-2222";

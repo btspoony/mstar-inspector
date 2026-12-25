@@ -17,6 +17,12 @@ import {
 } from "../../packages/shared/src/llm-proxy-policy";
 import { buildPoolManifest } from "../../packages/shared/src/pool-manifest";
 import type { LlmProxyDeps } from "../../src/worker/llm-proxy";
+import {
+  capabilityHostsYaml,
+  synthesizeModelsYaml,
+  type ModelsProxyMode,
+} from "../../packages/runner/src/models-synthesis";
+import type { CustomProviderDeclaration } from "../../packages/shared/src/runtime";
 import type { ProvisionOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { PaidLaunch } from "../../src/pipeline/review-attempt";
 import { decodeCredentialPayloadWithMode } from "../../packages/shared/src/credential-payload";
@@ -545,11 +551,22 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(launched.kind).toBe("launched");
     const paidOpts = sandbox.state.paidOpts;
     const secrets = await openGateSecrets(TEST_KEY, ATTEMPT, launched.gateSecretsEnc);
+    const runtimeInput = JSON.parse(sandbox.state.writtenInput ?? "{}") as {
+      proxyMode?: ModelsProxyMode;
+      customProviders?: CustomProviderDeclaration[];
+    };
+    const modelsYaml = synthesizeModelsYaml(
+      capabilityHostsYaml([], runtimeInput.proxyMode),
+      runtimeInput.customProviders ?? [],
+      undefined,
+      runtimeInput.proxyMode,
+    );
     const surfaces = [
       paidOpts?.stdin ?? "",
       JSON.stringify(paidOpts?.env ?? {}),
       sandbox.state.writtenInput ?? "",
       secrets.join("\n"),
+      modelsYaml,
     ];
     for (const key of legacyKeys) {
       expect(surfaces.some((surface) => surface.includes(key))).toBe(false);
