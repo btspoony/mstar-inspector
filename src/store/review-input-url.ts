@@ -29,6 +29,48 @@ export class ReviewInputUrlExpiredError extends Error {
   }
 }
 
+/** The outbound pass-through posture for the review-input bucket. */
+export type ReviewInputPassThroughTarget =
+  | { kind: "none" }
+  | {
+      kind: "target";
+      host: string;
+      allowedMethods: readonly ["GET", "HEAD"];
+      allowedPathPrefix: string;
+    }
+  | { kind: "invalid"; reason: string };
+
+const ACCOUNT_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+/**
+ * Resolve the read-only R2 host the locked container may reach for presigned
+ * review-input downloads. Missing account id disables the intercept; any
+ * malformed value fails closed so provisioning refuses before start.
+ */
+export function reviewInputPassThroughTarget(
+  env: Pick<ReviewInputUrlEnv, "REVIEW_INPUT_ACCOUNT_ID" | "REVIEW_INPUT_BUCKET_NAME">,
+): ReviewInputPassThroughTarget {
+  const accountId = env.REVIEW_INPUT_ACCOUNT_ID;
+  if (accountId === undefined || accountId === "") return { kind: "none" };
+  if (!ACCOUNT_ID_PATTERN.test(accountId)) return { kind: "invalid", reason: "account_id" };
+  const bucket = env.REVIEW_INPUT_BUCKET_NAME;
+  if (
+    bucket === undefined ||
+    bucket === "" ||
+    bucket.includes("..") ||
+    !BUCKET_PATTERN.test(bucket)
+  ) {
+    return { kind: "invalid", reason: "bucket" };
+  }
+  return {
+    kind: "target",
+    host: `${accountId.toLowerCase()}.r2.cloudflarestorage.com`,
+    allowedMethods: ["GET", "HEAD"] as const,
+    allowedPathPrefix: `/${bucket}/`,
+  };
+}
+
 /** The signer seam: production resolves credentials once per call from env. */
 export type ReviewInputUrlSigner = {
   sign(key: string, expiresSeconds: number): Promise<string>;

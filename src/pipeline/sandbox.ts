@@ -20,8 +20,9 @@ import {
 } from "../worker/llm-proxy";
 import {
   EGRESS_PASS_THROUGH_HOSTS,
-  type EgressPassThroughHost,
+  type EgressPassThroughProps,
 } from "../worker/egress-pass-through";
+import { reviewInputPassThroughTarget } from "../store/review-input-url";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import {
   PROCESS_RESULT_MAX_BYTES,
@@ -1185,7 +1186,7 @@ export class SandboxV1 extends DurableObject {
               | {
                   LlmProxyGateway?: (opts: { props: { sandboxId: string } }) => Fetcher;
                   EgressPassThroughGateway?: (opts: {
-                    props: { host: EgressPassThroughHost };
+                    props: EgressPassThroughProps;
                   }) => Fetcher;
                 }
               | undefined;
@@ -1199,6 +1200,15 @@ export class SandboxV1 extends DurableObject {
             ) {
               return { kind: "misconfigured", reason: "proxy_gateway_missing" };
             }
+            const r2Target = reviewInputPassThroughTarget(
+              (this.env ?? {}) as {
+                REVIEW_INPUT_ACCOUNT_ID?: string;
+                REVIEW_INPUT_BUCKET_NAME?: string;
+              },
+            );
+            if (r2Target.kind === "invalid") {
+              return { kind: "misconfigured", reason: "proxy_intercept_failed" };
+            }
             try {
               await container.interceptOutboundHttps(
                 opts.llmProxy.host,
@@ -1208,6 +1218,18 @@ export class SandboxV1 extends DurableObject {
                 await container.interceptOutboundHttps(
                   host,
                   passThroughGateway({ props: { host } }),
+                );
+              }
+              if (r2Target.kind === "target") {
+                await container.interceptOutboundHttps(
+                  r2Target.host,
+                  passThroughGateway({
+                    props: {
+                      host: r2Target.host,
+                      allowedMethods: r2Target.allowedMethods,
+                      allowedPathPrefix: r2Target.allowedPathPrefix,
+                    },
+                  }),
                 );
               }
             } catch {

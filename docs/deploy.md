@@ -2672,6 +2672,17 @@ the runner receives `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and
 `SSL_CERT_FILE`; those CA path values are passthrough env names and never
 enter the sealed gate secret set.
 
+When `REVIEW_INPUT_ACCOUNT_ID` and `REVIEW_INPUT_BUCKET_NAME` are set to
+valid values, `SandboxV1.provision` also registers a fourth intercept for
+`<REVIEW_INPUT_ACCOUNT_ID>.r2.cloudflarestorage.com` → `EgressPassThroughGateway`
+so the runner can download its presigned review-input artifact. That
+pass-through is read-only: only `GET` and `HEAD` requests under
+`/<REVIEW_INPUT_BUCKET_NAME>/` are forwarded, still with `redirect: "manual"`
+and no credential rewrite or injection, and encoded or dot-segment path
+traversal is refused with 403. An absent or empty `REVIEW_INPUT_ACCOUNT_ID`
+registers no R2 intercept; a malformed account id or bucket name fails closed
+before `start()` as `misconfigured` (`proxy_intercept_failed`).
+
 With the flag OFF, `enableInternet: true`, zero intercepts and the existing
 env output are unchanged.
 

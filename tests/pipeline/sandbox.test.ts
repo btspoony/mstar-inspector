@@ -4956,6 +4956,124 @@ describe("SandboxV1 LLM proxy wiring", () => {
     ]);
   });
 
+  test("provision with llmProxy and R2 env registers the read-only review-input intercept before start", async () => {
+    reset();
+    const accountId = "0123456789abcdef0123456789abcdef";
+    const bucket = "mstar-inspector-review-input";
+    const r2Host = `${accountId}.r2.cloudflarestorage.com`;
+    const gatewayFetcher = { fetch: async () => new Response("ok") };
+    const passThroughFetchers: Record<string, { fetch: () => Promise<Response> }> = {
+      "github.com": { fetch: async () => new Response("github") },
+      "api.github.com": { fetch: async () => new Response("api") },
+      [r2Host]: { fetch: async () => new Response("r2") },
+    };
+    type PassThroughProps = {
+      host: string;
+      allowedMethods?: readonly string[];
+      allowedPathPrefix?: string;
+    };
+    const passThroughFactoryCalls: Array<{ props: PassThroughProps }> = [];
+    const passThrough = (o: { props: PassThroughProps }) => {
+      passThroughFactoryCalls.push(o);
+      return passThroughFetchers[o.props.host]!;
+    };
+    const { sandbox } = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      env: {
+        REVIEW_INPUT_ACCOUNT_ID: accountId,
+        REVIEW_INPUT_BUCKET_NAME: bucket,
+      },
+      exports: {
+        LlmProxyGateway: () => gatewayFetcher,
+        EgressPassThroughGateway: passThrough,
+      },
+    });
+
+    expect(
+      await sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "provisioned" });
+    expect(passThroughFactoryCalls).toEqual([
+      { props: { host: "github.com" } },
+      { props: { host: "api.github.com" } },
+      {
+        props: {
+          host: r2Host,
+          allowedMethods: ["GET", "HEAD"],
+          allowedPathPrefix: `/${bucket}/`,
+        },
+      },
+    ]);
+    expect(interceptCalls).toEqual([
+      { addr: LLM_PROXY_HOST, binding: gatewayFetcher },
+      { addr: "github.com", binding: passThroughFetchers["github.com"] },
+      { addr: "api.github.com", binding: passThroughFetchers["api.github.com"] },
+      { addr: r2Host, binding: passThroughFetchers[r2Host] },
+    ]);
+    expect(containerEvents).toEqual(["intercept", "intercept", "intercept", "intercept", "start"]);
+    expect(startCalls).toEqual([
+      {
+        image: "registry.example/review-sandbox@sha256:abc",
+        instance: "basic",
+        enableInternet: false,
+      },
+    ]);
+  });
+
+  test("provision with llmProxy and empty account id keeps three intercepts", async () => {
+    reset();
+    const { sandbox } = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      env: { REVIEW_INPUT_ACCOUNT_ID: "", REVIEW_INPUT_BUCKET_NAME: "mstar-inspector-review-input" },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
+    });
+
+    expect(
+      await sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "provisioned" });
+    expect(interceptCalls.map((call) => call.addr)).toEqual([LLM_PROXY_HOST, "github.com", "api.github.com"]);
+    expect(containerEvents).toEqual(["intercept", "intercept", "intercept", "start"]);
+    expect(startCalls[0]?.enableInternet).toBe(false);
+  });
+
+  test("provision with llmProxy and malformed R2 env fails closed before start", async () => {
+    const malformedEnvs: Array<Record<string, unknown>> = [
+      { REVIEW_INPUT_ACCOUNT_ID: "bad id", REVIEW_INPUT_BUCKET_NAME: "mstar-inspector-review-input" },
+      { REVIEW_INPUT_ACCOUNT_ID: "0123456789abcdef0123456789abcdef", REVIEW_INPUT_BUCKET_NAME: "bucket..name" },
+      { REVIEW_INPUT_ACCOUNT_ID: "0123456789abcdef0123456789abcdef" },
+    ];
+    for (const env of malformedEnvs) {
+      reset();
+      const { sandbox, container } = makeProxyDo({
+        sandboxId: "review-attempt-abc",
+        env,
+        exports: {
+          LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+          EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+        },
+      });
+
+      expect(
+        await sandbox.provision(MARKER, {
+          deadlineEpochMs: Date.now() + 120_000,
+          llmProxy: { host: LLM_PROXY_HOST },
+        }),
+      ).toEqual({ kind: "misconfigured", reason: "proxy_intercept_failed" });
+      expect(interceptCalls).toEqual([]);
+      expect(container.interceptOutboundHttps).toHaveBeenCalledTimes(0);
+      expect(startCalls).toEqual([]);
+      expect(containerEvents).toEqual([]);
+    }
+  });
+
   test("provision refuses a running slot started open when re-provisioned locked", async () => {
     reset();
     markerBytes = MARKER;
