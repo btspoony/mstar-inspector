@@ -113,6 +113,7 @@ import {
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
 } from "../../shared/src/runtime";
+import { enrichProxyAliasesCompat } from "./alias-compat";
 import { logRunnerEvent, runnerEventLine } from "./logging";
 import { anchorRecheckDeadline } from "./recheck";
 import { ompAgentRuntime, parseModelSelectors } from "./runtime-omp";
@@ -1527,13 +1528,14 @@ export async function main(
       tokenUsageNonce = json.tokenUsageNonce;
       anchorRecheckDeadline(Date.now(), level, json.outerDeadlineEpochMs);
       const skippedCollisions: string[] = [];
+      const enrichedProxyMode = enrichProxyAliasesCompat(json.proxyMode);
       const dir = await writePerReviewModelsYaml(
         json.capabilityHosts,
         json.customProviders ?? [],
         (providerId) => {
           skippedCollisions.push(providerId);
         },
-        json.proxyMode,
+        enrichedProxyMode,
       );
       agentDir = dir;
       for (const providerId of skippedCollisions) {
