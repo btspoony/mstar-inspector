@@ -19,7 +19,13 @@ import {
 } from "../../src/spa/pages/TargetsPage";
 import type { RepositoryOptionsState } from "../../src/spa/pages/TargetsPage";
 import { RepositoryCombobox } from "../../src/spa/components/repository-combobox";
-import { parseTargetCreate, parseTargetDetailTab, targetCreateRefusal, targetDetailTabQuery } from "../../src/spa/pages/data";
+import {
+  parseRepositoryApps,
+  parseTargetCreate,
+  parseTargetDetailTab,
+  targetCreateRefusal,
+  targetDetailTabQuery,
+} from "../../src/spa/pages/data";
 import { TargetSettingsTab } from "../../src/spa/pages/TargetSettingsTab";
 import type {
   InstallationRepository,
@@ -657,6 +663,173 @@ describe("the zero-target onboarding card (Task 3)", () => {
     } finally {
       await view.unmount();
     }
+  });
+
+  test("SaaS empty workspace keeps primary CTA disabled while /api/apps is pending and switches to same-tab GitHub link once resolved", async () => {
+    let resolveApps!: (response: Response) => void;
+    const appsPromise = new Promise<Response>((resolve) => {
+      resolveApps = resolve;
+    });
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) return appsPromise;
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+    scope.PopStateEvent = (view.win as unknown as Record<string, unknown>).PopStateEvent ?? view.win.Event;
+    try {
+      const pendingPrimary = view.win.document.querySelector(
+        '[data-slot="repos-onboarding-primary"]',
+      ) as HTMLButtonElement | null;
+      expect(pendingPrimary?.tagName).toBe("BUTTON");
+      expect(pendingPrimary?.disabled).toBe(true);
+      expect(pendingPrimary?.getAttribute("aria-busy")).toBe("true");
+      await view.click(pendingPrimary as unknown as DomElement | undefined);
+      expect(view.win.location.pathname).toBe("/dashboard/acme/repos");
+      const manage = view.win.document.querySelector('[data-slot="repos-onboarding-manage"]');
+      expect(manage?.getAttribute("href")).toBe("/dashboard/acme/apps");
+
+      resolveApps(
+        appsWirePayload([availableCard({ id: "plat-1", name: "Wood's Inspector", slug: "wood-s-inspector", is_platform: true, owned: false, state: "not_installed" })], {
+          bot_id: "plat-1",
+          github_app_id: 9401,
+          platform_app: {
+            id: "plat-1",
+            github_app_id: 9401,
+            name: "Wood's Inspector",
+            slug: "wood-s-inspector",
+            installed: false,
+          },
+        }),
+      );
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      const resolvedPrimary = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+      expect(resolvedPrimary?.tagName).toBe("A");
+      expect(resolvedPrimary?.getAttribute("href")).toBe(
+        "https://github.com/apps/wood-s-inspector/installations/new",
+      );
+      expect(resolvedPrimary?.getAttribute("target")).toBeNull();
+    } finally {
+      if (prevPopState === undefined) delete scope.PopStateEvent;
+      else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+      await view.unmount();
+    }
+  });
+
+  test("SaaS empty workspace falls back to enabled /apps button when platform_app or slug is null or /api/apps fails", async () => {
+    const cases: Array<{ label: string; respond: () => Response }> = [
+      {
+        label: "platform_app null",
+        respond: () =>
+          appsWirePayload([availableCard()], {
+            bot_id: "bot-1",
+            github_app_id: 9401,
+            platform_app: null,
+          }),
+      },
+      {
+        label: "slug null",
+        respond: () =>
+          appsWirePayload([availableCard({ slug: null })], {
+            bot_id: "bot-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "bot-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: null,
+              installed: true,
+            },
+          }),
+      },
+      {
+        label: "http 503",
+        respond: () => new Response("unavailable", { status: 503 }),
+      },
+    ];
+    for (const item of cases) {
+      const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+        if (wire.url.endsWith("/api/apps")) return item.respond();
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        return wireJson({});
+      });
+      const scope = globalThis as unknown as Record<string, unknown>;
+      const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
+      scope.PopStateEvent = (view.win as unknown as Record<string, unknown>).PopStateEvent ?? view.win.Event;
+      try {
+        for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+        const primary = view.win.document.querySelector(
+          '[data-slot="repos-onboarding-primary"]',
+        ) as HTMLButtonElement | null;
+        expect(primary?.tagName, item.label).toBe("BUTTON");
+        expect(primary?.disabled, item.label).toBe(false);
+        expect(primary?.getAttribute("aria-busy"), item.label).toBeNull();
+        await view.click(primary as unknown as DomElement | undefined);
+        expect(view.win.location.pathname, item.label).toBe("/dashboard/acme/apps");
+      } finally {
+        if (prevPopState === undefined) delete scope.PopStateEvent;
+        else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+        await view.unmount();
+      }
+    }
+  });
+
+  test("TargetsView installLoading renders a disabled busy button without fallback navigation", () => {
+    const markup = withLocation("/dashboard/acme/repos", () =>
+      renderToStaticMarkup(
+        createElement(TargetsView, {
+          locale: "en",
+          state: "ok",
+          targets: [],
+          onRetry: () => {},
+          onboarding: { installHref: null, installLoading: true, canManage: true },
+        }),
+      ),
+    );
+    const primary = /<button [^>]*data-slot="repos-onboarding-primary"[^>]*>/.exec(markup);
+    expect(primary).not.toBeNull();
+    expect(primary?.[0]).toContain('disabled=""');
+    expect(primary?.[0]).toContain('aria-busy="true"');
+    expect(markup).not.toContain('data-slot="repos-onboarding-primary" href=');
+  });
+
+  test("parseRepositoryApps round-trips default_app.platform_app.slug from GET /api/apps payload", () => {
+    const parsed = parseRepositoryApps({
+      viewer: { login: "alice", role: "owner" },
+      apps: [],
+      default_app: {
+        bot_id: "plat-1",
+        github_app_id: 9401,
+        official_workspace: false,
+        platform_app: {
+          id: "plat-1",
+          github_app_id: 9401,
+          name: "Wood's Inspector",
+          slug: "wood-s-inspector",
+          installed: false,
+        },
+      },
+      available_apps: [
+        {
+          id: "plat-1",
+          github_app_id: 9401,
+          name: "Wood's Inspector",
+          slug: "wood-s-inspector",
+          avatar_url: null,
+          description: null,
+          owner_workspace_name: null,
+          owned: false,
+          is_platform: true,
+          installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+        },
+      ],
+      shared_bots: [],
+    });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.defaultApp?.platform_app?.slug).toBe("wood-s-inspector");
+    expect(parsed?.apps).toHaveLength(1);
   });
 
   test("self-hosted TargetsPage renders the own-GitHub-App card with same-tab /apps CTA in EN and ZH", async () => {

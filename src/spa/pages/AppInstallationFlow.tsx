@@ -135,6 +135,50 @@ function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
 }
 
 /**
+ * Merge visible owned draft rows back into the server's `selected_bot_ids` so
+ * hidden non-owned rows on self-hosted keep their original positions without
+ * duplicates. Newly added owned rows follow after the served slots.
+ */
+function mergeHiddenSelectedIds(
+  payload: AppInstallationSetupPayload,
+  visibleDraft: readonly string[],
+): string[] {
+  const ownedIds = new Set(
+    [...payload.bots, ...payload.retained_bots]
+      .filter((bot) => bot.owned)
+      .map((bot) => bot.id),
+  );
+  const hiddenIds = new Set(payload.selected_bot_ids.filter((id) => !ownedIds.has(id)));
+  if (hiddenIds.size === 0) return [...visibleDraft];
+  const draftQueue = visibleDraft.filter((id) => !hiddenIds.has(id));
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  let draftIndex = 0;
+  for (const id of payload.selected_bot_ids) {
+    if (hiddenIds.has(id)) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
+      continue;
+    }
+    const next = draftQueue[draftIndex++];
+    if (next !== undefined && !seen.has(next)) {
+      seen.add(next);
+      merged.push(next);
+    }
+  }
+  while (draftIndex < draftQueue.length) {
+    const next = draftQueue[draftIndex++];
+    if (next !== undefined && !seen.has(next)) {
+      seen.add(next);
+      merged.push(next);
+    }
+  }
+  return merged;
+}
+
+/**
  * On a fresh streamlined SaaS install the default shared card preselects its draft
  * id. Self-hosted never mounts a shared Bot: only served owned ids enter the draft,
  * defaulting to an already-ready owned Bot when the served chain is empty.
@@ -1175,13 +1219,15 @@ export function AppInstallationFlow({
   }, []);
   const confirm = useCallback(async (): Promise<void> => {
     if (read.kind !== "ok") return;
+    const selfHosted = readBoot().deploymentMode === "self-hosted";
+    const botIds = selfHosted ? mergeHiddenSelectedIds(read.payload, draft) : draft;
     const request = ownership.begin();
     const isCurrent = (): boolean => ownership.owns(request) && apiBase() === addressed.current;
     setBusy(true);
     setNotice(null);
     try {
       const answer = await patchJson(`${base}/api/apps/${githubAppId}/chain`, {
-        botIds: draft,
+        botIds,
         confirmInstallation: true,
       });
       if (!isCurrent()) return;
@@ -1212,7 +1258,11 @@ export function AppInstallationFlow({
           selected_bot_ids: parsed.chain.map((row) => row.bot_id),
         },
       });
-      setDraft(parsed.chain.map((row) => row.bot_id));
+      setDraft(
+        selfHosted
+          ? parsed.chain.filter((row) => row.owned).map((row) => row.bot_id)
+          : parsed.chain.map((row) => row.bot_id),
+      );
       // Only the server's own `installed` state completes the flow. A saved
       // selection that still reads unfinished keeps the panel open on the
       // steps that remain, so the reader is never told the App is installed

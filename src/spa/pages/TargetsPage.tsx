@@ -189,7 +189,7 @@ export function TargetsView({
   onRetry: () => void;
   addControl?: ReactNode;
   onAdd?: () => void;
-  onboarding?: { installHref: string | null; canManage: boolean };
+  onboarding?: { installHref: string | null; installLoading?: boolean; canManage: boolean };
   deploymentMode?: SpaBoot["deploymentMode"];
 }) {
   const all = targets ?? [];
@@ -198,6 +198,7 @@ export function TargetsView({
   const appsHref = `${base}/apps`;
   const isSelfHosted = deploymentMode === "self-hosted";
   const onboardingInstallHref = onboarding?.installHref ?? null;
+  const onboardingInstallLoading = onboarding?.installLoading ?? false;
   const onboardingCanManage = onboarding?.canManage ?? true;
   const [uninstalledOnly, setUninstalledOnly] = useState(false);
   const uninstalledCount = all.filter((target) => target.repo_id === null).length;
@@ -419,9 +420,12 @@ export function TargetsView({
                     <Button
                       type="button"
                       data-slot="repos-onboarding-primary"
-                      disabled={!onboardingCanManage}
+                      disabled={!onboardingCanManage || (!isSelfHosted && onboardingInstallLoading)}
+                      aria-busy={!isSelfHosted && onboardingCanManage && onboardingInstallLoading ? true : undefined}
                       onClick={(event) => {
-                        if (onboardingCanManage) spaClick(appsHref, event);
+                        if (onboardingCanManage && (isSelfHosted || !onboardingInstallLoading)) {
+                          spaClick(appsHref, event);
+                        }
                       }}
                     >
                       {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedPrimary" : "targets.emptyOnboarding.primary")}
@@ -1406,6 +1410,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
   const [defaultApp, setDefaultApp] = useState<ResolvedDefaultAppPayload | null>(null);
   const [appsFailed, setAppsFailed] = useState(false);
   const [appsLoading, setAppsLoading] = useState(false);
+  const [appsResolvedBase, setAppsResolvedBase] = useState<string | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">(
     targets === null ? "loading" : "ok",
   );
@@ -1459,10 +1464,13 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
         setApps(loadedApps?.apps ?? []);
         setDefaultApp(loadedApps?.defaultApp ?? null);
         setAppsFailed(loadedApps === null);
+        setAppsResolvedBase(base);
       } catch {
         if (stamp !== appsRequestRef.current) return;
         setApps([]);
+        setDefaultApp(null);
         setAppsFailed(true);
+        setAppsResolvedBase(base);
       } finally {
         if (stamp === appsRequestRef.current) setAppsLoading(false);
       }
@@ -1513,9 +1521,14 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
         onAdd={canManage ? () => setDialogOpen(true) : undefined}
         onboarding={{
           installHref:
-            state === "ok" && targets !== null && targets.length === 0
+            state === "ok" && targets !== null && targets.length === 0 && appsResolvedBase === base
               ? appInstallHref(defaultApp?.platform_app?.slug ?? null)
               : null,
+          installLoading:
+            state === "ok" &&
+            targets !== null &&
+            targets.length === 0 &&
+            (appsLoading || appsResolvedBase !== base),
           canManage: canManageHere(boot),
         }}
         addControl={
