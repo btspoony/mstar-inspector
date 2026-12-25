@@ -58,7 +58,7 @@ export type RelayInput = {
 };
 
 /** Window into the chain for multi-bot evaluation (after a bot, or excluding some). */
-export type ChainEvalOptions = {
+type ChainEvalOptions = {
   afterBotId?: string;
   excludeBotIds?: ReadonlySet<string>;
   /** Single-bot callers stop at the first eligible candidate without reading later ones. */

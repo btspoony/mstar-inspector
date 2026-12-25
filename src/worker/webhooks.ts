@@ -16,7 +16,7 @@ export const PULL_REQUEST_ACTIONS = ["opened", "synchronize", "reopened", "ready
  * removal), and the remaining lifecycle actions (`suspend`, `unsuspend`,
  * `added`, `removed`) stay ignored.
  */
-export const INSTALLATION_ACTIONS = ["created", "new_permissions_accepted"] as const;
+const INSTALLATION_ACTIONS = ["created", "new_permissions_accepted"] as const;
 
 /**
  * The per-App trigger inputs classification branches on (spec
@@ -54,7 +54,7 @@ export type DeliveryIdentity = {
   repository: { id: number | null; owner: string; name: string } | null;
 };
 
-export type ReviewTriggerResolver = (delivery: DeliveryIdentity) => Promise<ReviewTriggerContext | null>;
+type ReviewTriggerResolver = (delivery: DeliveryIdentity) => Promise<ReviewTriggerContext | null>;
 
 /**
  * The classification of a delivery with no resolved review target. It is an
