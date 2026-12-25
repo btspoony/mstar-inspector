@@ -3788,7 +3788,9 @@ export async function prepareReviewAttempt(input: {
         ? `attempt ${attemptId}: the LLM proxy gateway binding is unavailable — nothing was started`
         : provisioned.reason === "proxy_intercept_failed"
           ? `attempt ${attemptId}: the LLM proxy outbound intercept could not be registered — nothing was started`
-          : `attempt ${attemptId}: no container image is bound for its slot — nothing was started`;
+          : provisioned.reason === "egress_mode_mismatch"
+            ? `attempt ${attemptId}: its running container was started with the other egress posture — refusing to reuse it`
+            : `attempt ${attemptId}: no container image is bound for its slot — nothing was started`;
     throw new ConfigUnresolvedError(message);
   }
   if (provisioned.kind === "unavailable") {

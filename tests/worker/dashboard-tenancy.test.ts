@@ -452,11 +452,50 @@ describe("workspace paths serve", () => {
     );
     expect(page.status, path).toBe(404);
     expect(page.headers.get("Content-Type"), path).toContain("text/html");
-    expect(await page.text(), path).toContain(t("en", "common.error.notFoundTitle"));
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(page.headers.get(name), `page ${name}`).toBe(value);
+    }
+    const pageCsp = page.headers.get("content-security-policy") ?? "";
+    const pageNonce = /script-src 'self' 'nonce-([^']+)'/.exec(pageCsp)?.[1];
+    expect(pageNonce).toBeDefined();
+    const pageHtml = await page.text();
+    expect(pageHtml, path).toContain(t("en", "common.error.notFoundTitle"));
+    expect(pageHtml).toContain(`<script nonce="${pageNonce}">`);
+    expect(pageHtml).not.toContain("<script>");
     const api = await worker.fetch(await authedRequest(path, "octocat"), env);
     expect(api.status, path).toBe(404);
     expect(api.headers.get("Content-Type"), path).toStartWith("text/plain");
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(api.headers.get(name), `api ${name}`).toBe(value);
+    }
+    expect(api.headers.get("content-security-policy")).toBe(CSP_STATIC);
     expect(await api.text(), path).not.toContain(t("en", "common.error.notFoundTitle"));
+  });
+
+  test("the /setup/:appId HTML answers carry security headers and a nonce CSP", async () => {
+    const { db } = tenancyFixture();
+    const env = envFor(db);
+    for (const method of ["GET", "POST"] as const) {
+      const res = await worker.fetch(
+        new Request("https://worker.local/setup/missing-app?installation_id=1", {
+          method,
+          headers: { Accept: "text/html" },
+        }),
+        env,
+      );
+      expect(res.status, method).toBe(404);
+      expect(res.headers.get("Content-Type"), method).toContain("text/html");
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        expect(res.headers.get(name), `${method} ${name}`).toBe(value);
+      }
+      const csp = res.headers.get("content-security-policy") ?? "";
+      const nonce = /script-src 'self' 'nonce-([^']+)'/.exec(csp)?.[1];
+      expect(nonce, method).toBeDefined();
+      expect(csp, method).not.toContain("script-src 'self' 'unsafe-inline'");
+      const html = await res.text();
+      expect(html, method).toContain(`<script nonce="${nonce}">`);
+      expect(html, method).not.toContain("<script>");
+    }
   });
 
   test("maintenance API and HTML answers carry security headers and a nonce CSP", async () => {

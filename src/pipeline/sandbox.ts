@@ -128,7 +128,14 @@ type ExecReplyLost = { kind: "reply-lost"; cause?: string } & ExecStreamed;
 export type ProvisionOutcome =
   | { kind: "provisioned" }
   | { kind: "unavailable" }
-  | { kind: "misconfigured"; reason: "image_missing" | "proxy_gateway_missing" | "proxy_intercept_failed" }
+  | {
+      kind: "misconfigured";
+      reason:
+        | "image_missing"
+        | "proxy_gateway_missing"
+        | "proxy_intercept_failed"
+        | "egress_mode_mismatch";
+    }
   | { kind: "retired" };
 
 /**
@@ -1034,6 +1041,7 @@ const MARKER_WRITE_COMMAND = shellCommand(
 const REVOKED_KEY = "attempt-revoked";
 
 const CONTAINER_IMAGE_KEY = "sandbox";
+const EGRESS_MODE_KEY = "container-egress-mode";
 const CONTAINER_INSTANCE = "basic" as const;
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -1161,6 +1169,7 @@ export class SandboxV1 extends DurableObject {
     return this.exclusive(async () => {
       if (this.revoked) return { kind: "retired" };
       const deadlineEpochMs = opts.deadlineEpochMs;
+      const requestedEgressMode = opts.llmProxy === undefined ? "open" : "locked";
       try {
         const container = this.container;
         if (!container.running) {
@@ -1205,6 +1214,7 @@ export class SandboxV1 extends DurableObject {
               return { kind: "misconfigured", reason: "proxy_intercept_failed" };
             }
           }
+          await this.ctx.storage.put(EGRESS_MODE_KEY, requestedEgressMode);
           container.start({
             image,
             instance: CONTAINER_INSTANCE,
@@ -1215,6 +1225,20 @@ export class SandboxV1 extends DurableObject {
             deadlineEpochMs,
           );
           if (armed === AWAIT_EXPIRED) return { kind: "unavailable" };
+        } else {
+          // A running slot keeps the posture it started with; a flag flip
+          // between provisions must not reuse it with the new snapshot's env.
+          let stored: string | undefined;
+          try {
+            stored = await this.ctx.storage.get<string>(EGRESS_MODE_KEY);
+          } catch {
+            stored = undefined;
+          }
+          const mismatch =
+            requestedEgressMode === "locked"
+              ? stored !== "locked"
+              : stored !== undefined && stored !== "open";
+          if (mismatch) return { kind: "misconfigured", reason: "egress_mode_mismatch" };
         }
         // A running slot keeps its disk, so the marker is rewritten only when
         // the bytes are ABSENT or different; the fresh-disk case is the branch

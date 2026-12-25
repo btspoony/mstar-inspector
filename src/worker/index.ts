@@ -70,6 +70,7 @@ import { adminApp } from "../admin/index";
 import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
+import { applySecurityHeaders, generateCspNonce, nonceInlineScripts } from "./security-headers";
 import { billingApp } from "./billing-events";
 import { billingCatalogApp } from "./billing-catalog";
 import { opsCommercialApp } from "./ops-commercial";
@@ -85,6 +86,29 @@ const app = new Hono<{ Bindings: Env }>();
 app.route("/", billingApp);
 app.route("/", billingCatalogApp);
 app.route("/", opsCommercialApp);
+/**
+ * Root-app responses (routing-gate 404s, /setup/* pages, maintenance pages,
+ * health and webhook answers) bypass dashboardApp's middleware; any response
+ * that still lacks a CSP gets the strict headers here, with a per-request
+ * nonce for HTML inline scripts. Responses that already carry a CSP are left
+ * untouched.
+ */
+app.use("*", async (c, next) => {
+  await next();
+  if (c.res.headers.has("content-security-policy")) return;
+  const contentType = c.res.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("text/html")) {
+    applySecurityHeaders(c.res.headers);
+    return;
+  }
+  const nonce = generateCspNonce();
+  const html = nonceInlineScripts(await c.res.text(), nonce);
+  const headers = new Headers(c.res.headers);
+  headers.delete("content-length");
+  applySecurityHeaders(headers, { nonce });
+  c.res = new Response(html, { status: c.res.status, statusText: c.res.statusText, headers });
+  c.res.headers.delete("content-length");
+});
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);

@@ -1775,7 +1775,13 @@ bundle; when the Cloudflare CA is absent it leaves the system defaults in
 place and creates nothing. It never rewrites `/etc/ssl/certs` and never runs
 `update-ca-certificates` (the container is non-root). The paths can be
 overridden through the `CF_CA`, `SYSTEM_CA` and `OUT_BUNDLE` env vars (used by
-`tests/contracts/sandbox-image-entrypoint.test.ts`).
+`tests/contracts/sandbox-image-entrypoint.test.ts`). Those exports apply to
+the container main command (`sleep infinity`) started through the entrypoint;
+review `exec` processes do not inherit PID 1's environment. Instead the Worker
+injects the raw Cloudflare container CA path per exec: the runner gets all
+three variables (`NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `SSL_CERT_FILE`),
+git clone/fetch gets `GIT_SSL_CAINFO`, and gh gets `SSL_CERT_FILE`. Real exec
+environment inheritance and CA trust are verified in staging `external-e2e`.
 
 The build asserts the runtime identity with `RUN /usr/local/bin/verify-nonroot.sh`
 after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
@@ -2659,11 +2665,12 @@ registers three `interceptOutboundHttps` handlers BEFORE `start()`:
 accepts only `https:` requests whose exact hostname matches its configured
 host (no userinfo, no custom port), forwards them with
 `redirect: "manual"`, and never rewrites or injects credentials or opens any
-other host. With the flag on, the runner, git clone/fetch and gh exec
-environments also receive `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and
-`SSL_CERT_FILE` pointing at the Cloudflare container CA path so TLS to the
-intercepted hosts verifies; those CA path values are passthrough env names and
-never enter the sealed gate secret set.
+other host. With the flag on, the Worker injects the Cloudflare container CA
+path into review exec environments so TLS to the intercepted hosts verifies:
+the runner receives `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and
+`SSL_CERT_FILE`, git clone/fetch receives `GIT_SSL_CAINFO`, and gh receives
+`SSL_CERT_FILE`; those CA path values are passthrough env names and never
+enter the sealed gate secret set.
 
 With the flag OFF, `enableInternet: true`, zero intercepts and the existing
 env output are unchanged.
