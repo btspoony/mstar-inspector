@@ -236,7 +236,7 @@ export function BotCompareCards({
             if (!sharedDisabled) onSelect("shared");
           }}
           onKeyDown={(event) => activateOnKey(event, sharedDisabled, () => onSelect("shared"))}
-          className="flex flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-(--tone-accent-solid)"
+          className="flex flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
         >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">{sharedBotName ?? t(locale, "onboarding.sharedBotTitle")}</h3>
@@ -336,33 +336,42 @@ export function BotCompareCards({
       ) : null}
 
       <div
-        role="radio"
-        data-choice="byok"
-        data-bot="byok"
-        data-slot={selfHosted ? "own-bot-card" : undefined}
-        aria-checked={selected === "byok"}
-        aria-disabled={readOnly}
-        tabIndex={readOnly ? -1 : 0}
-        onClick={() => {
-          if (!readOnly) onSelect("byok");
-        }}
-        onKeyDown={(event) => activateOnKey(event, readOnly, () => onSelect("byok"))}
+        data-slot={selfHosted ? "own-bot-card-frame" : "byok-card"}
         className={cardClass(selected === "byok", readOnly)}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold">
-            {t(locale, selfHosted ? "onboarding.byokBotTitleSelfHosted" : "onboarding.byokBotTitle")}
-          </h3>
-          {advantage !== null ? (
-            <span
-              data-slot="byok-advantage-badge"
-              className="inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
-            >
-              {t(locale, "onboarding.advantageBadge", { multiple: Number(advantage.toFixed(2)) })}
-            </span>
+        <div
+          role="radio"
+          data-choice="byok"
+          data-bot="byok"
+          data-slot={selfHosted ? "own-bot-card" : undefined}
+          aria-checked={selected === "byok"}
+          aria-disabled={readOnly}
+          tabIndex={readOnly ? -1 : 0}
+          onClick={() => {
+            if (!readOnly) onSelect("byok");
+          }}
+          onKeyDown={(event) => activateOnKey(event, readOnly, () => onSelect("byok"))}
+          className="flex flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">
+              {t(locale, selfHosted ? "onboarding.byokBotTitleSelfHosted" : "onboarding.byokBotTitle")}
+            </h3>
+            {advantage !== null ? (
+              <span
+                data-slot="byok-advantage-badge"
+                className="inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
+              >
+                {t(locale, "onboarding.advantageBadge", { multiple: Number(advantage.toFixed(2)) })}
+              </span>
+            ) : null}
+          </div>
+          <p className="text-xs text-muted-foreground">{t(locale, "onboarding.byokBotSubtitle")}</p>
+
+          {!selfHosted && estimates !== null ? (
+            <CardEstimateBox locale={locale} estimates={estimates} kind="byok" />
           ) : null}
         </div>
-        <p className="text-xs text-muted-foreground">{t(locale, "onboarding.byokBotSubtitle")}</p>
 
         {selected === "byok" && existingByokBot ? (
           <ExistingByokRow
@@ -374,10 +383,6 @@ export function BotCompareCards({
             showNewForm={existingByokShowNewForm}
             onToggleNew={onToggleExistingByokNew}
           />
-        ) : null}
-
-        {!selfHosted && estimates !== null ? (
-          <CardEstimateBox locale={locale} estimates={estimates} kind="byok" />
         ) : null}
       </div>
     </div>

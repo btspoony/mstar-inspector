@@ -152,7 +152,10 @@ function initialInstallationDraft(payload: AppInstallationSetupPayload, selfHost
     return readyOwned !== undefined ? [readyOwned.id] : selected;
   }
   if (payload.selected_bot_ids.length > 0) return payload.selected_bot_ids;
-  if (payload.shared_bot_eligibility?.allowed !== true) return payload.selected_bot_ids;
+  const readyOwned = payload.bots.find((bot) => bot.owned && bot.readiness.ready);
+  if (payload.shared_bot_eligibility?.allowed !== true) {
+    return readyOwned !== undefined ? [readyOwned.id] : payload.selected_bot_ids;
+  }
   const shared = payload.bots.find(
     (bot) => !bot.owned && bot.eligible !== false && bot.readiness.ready,
   );

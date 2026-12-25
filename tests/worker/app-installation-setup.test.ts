@@ -149,9 +149,9 @@ describe("GET App installation setup", () => {
         expect(body.selected_bot_ids).toEqual([]);
         expect(body.bots.map((row) => row.id).sort()).toEqual(["archived", "draft", "shared-ready", "shared-unready"]);
         expect(body.bots.find((row) => row.id === "draft")).toEqual({ id: "draft", name: "draft", description: null,
-          owned: true, eligible: true, can_manage: login === "manager", readiness: { ready: false, reason: "model_chain_missing" } });
+          owned: true, eligible: true, can_manage: login === "manager", readiness: { ready: false, reason: "model_chain_missing" }, multiplier: 1 });
         expect(body.bots.find((row) => row.id === "shared-unready")).toEqual({ id: "shared-unready", name: "shared-unready",
-          description: null, owned: false, eligible: true, can_manage: false, readiness: { ready: false, reason: "unavailable" } });
+          description: null, owned: false, eligible: true, can_manage: false, readiness: { ready: false, reason: "unavailable" }, multiplier: 1 });
         expect(body.bots.find((row) => row.id === "archived")?.can_manage).toBe(false);
         expect(JSON.stringify(body)).not.toMatch(/key_enc|private-fixture|webhook-fixture|nondecryptable|"model_chain":|"providers":/);
       }

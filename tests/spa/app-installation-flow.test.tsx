@@ -3368,6 +3368,72 @@ describe("CP2 memo-002 installation flow parity", () => {
     }
   });
 
+  test("SaaS locked shared mount with a ready owned Bot selects it in the draft by default", async () => {
+    const lockedElig: SharedBotEligibility = {
+      allowed: false,
+      reason: "account_too_new",
+      minGithubAgeDays: 30,
+      currentAccountAgeDays: 25,
+      remainingDays: 5,
+    };
+    const sharedBot = readyChoice("official-shared", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: false,
+    });
+    const ownedBot = readyChoice("own-ready", { name: "Studio Bot" });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: false,
+      shared_bot_eligibility: lockedElig,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: [],
+      bots: [sharedBot, ownedBot],
+    };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: BOOT });
+    const stub = stubFetch({ setup: () => json(raw) });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+      expect(container.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      const draftIds = [...container.querySelectorAll('[data-slot="install-draft-row"]')].map(
+        (row) => row.getAttribute("data-bot-id"),
+      );
+      expect(draftIds).toEqual(["own-ready"]);
+      const confirm = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      );
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
   test("planId derivation fails closed for an unmatched addressed workspace ref (view and controller)", async () => {
     const freeBoot: SpaBoot = {
       ...BOOT,
