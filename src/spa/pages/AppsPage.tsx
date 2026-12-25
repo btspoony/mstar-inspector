@@ -141,7 +141,7 @@ function readDefaultAppAnswer(body: string): ResolvedDefaultAppPayload | null {
  * the address having been normalised first; every other parameter (an already
  * present intent included) survives, and this card's id replaces it.
  */
-export function appsContinueHref(githubAppId: number): string {
+function appsContinueHref(githubAppId: number): string {
   const params = new URLSearchParams(window.location.search);
   params.delete("tab");
   params.set("install", String(githubAppId));
@@ -163,7 +163,7 @@ export function withoutRetiredListTab(): string | null {
   const query = params.toString();
   return `${window.location.pathname}${query === "" ? "" : `?${query}`}${window.location.hash}`;
 }
-export type AppsReadState =
+type AppsReadState =
   | { kind: "loading" }
   | { kind: "ok"; payload: AppsPayload }
   | { kind: "error"; message?: string; error?: unknown };
@@ -183,7 +183,7 @@ export type DefaultAppWrite = {
  * control. The current mark is the payload's RESOLVED default, so the server's
  * fallback reads as current with no error state (D14/S9).
  */
-export function DefaultAppSelector({
+function DefaultAppSelector({
   locale,
   apps,
   defaultApp,
