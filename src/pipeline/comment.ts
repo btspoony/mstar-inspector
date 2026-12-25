@@ -2402,12 +2402,37 @@ export async function recoverLineCommentsWithOctokit(
  * installation/repository/permissions, so the two purpose families never
  * cross-reuse tokens.
  */
+/**
+ * `@octokit/rest` bundles `@octokit/plugin-request-log`, whose default logger
+ * emits raw `console.error` request-failure lines
+ * (`<METHOD> <path> - <status> with id <requestId> in <ms>ms`) on every HTTP
+ * 4xx/5xx — including expected or recovered 422s during line fallback —
+ * bypassing structured logging and redaction and triggering false error-log
+ * alerts. Callers receive every thrown error directly.
+ */
+const OCTOKIT_SILENT_LOG = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+} as const;
+
 export function createReviewCommenter(env: CommenterEnv, options?: ReviewCommenterOptions): ReviewCommenter {
   const boundedFetch = options?.fetchImpl;
-  const requestOptions: { request?: { fetch?: CommenterFetch } } =
-    boundedFetch === undefined ? {} : { request: { fetch: boundedFetch } };
-  const httpOptions = (auth?: string): { auth?: string; request?: { fetch?: CommenterFetch } } =>
-    auth === undefined ? { ...requestOptions } : { auth, ...requestOptions };
+  const requestOptions: {
+    log: typeof OCTOKIT_SILENT_LOG;
+    request?: { fetch?: CommenterFetch };
+  } =
+    boundedFetch === undefined
+      ? { log: OCTOKIT_SILENT_LOG }
+      : { log: OCTOKIT_SILENT_LOG, request: { fetch: boundedFetch } };
+  const httpOptions = (
+    auth?: string,
+  ): {
+    auth?: string;
+    log: typeof OCTOKIT_SILENT_LOG;
+    request?: { fetch?: CommenterFetch };
+  } => (auth === undefined ? { ...requestOptions } : { auth, ...requestOptions });
 
   let appAuth: AppAuthStrategy | null = null;
   async function getAppAuth(): Promise<AppAuthStrategy> {

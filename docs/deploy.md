@@ -2659,18 +2659,25 @@ container-proxy fetch chain. Evidence: iteration spec m3-production-grade
 
 With `platform.llm_proxy_enabled` ON (the default stays `false`),
 `SandboxV1.provision` starts the container with `enableInternet: false` and
-registers three `interceptOutboundHttps` handlers BEFORE `start()`:
-`llm-proxy.internal` → `LlmProxyGateway`, and `github.com` /
-`api.github.com` → `EgressPassThroughGateway`. The pass-through gateway
-accepts only `https:` requests whose exact hostname matches its configured
-host (no userinfo, no custom port), forwards them with
-`redirect: "manual"`, and never rewrites or injects credentials or opens any
-other host. With the flag on, the Worker injects the Cloudflare container CA
-path into review exec environments so TLS to the intercepted hosts verifies:
-the runner receives `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and
-`SSL_CERT_FILE`, git clone/fetch receives `GIT_SSL_CAINFO`, and gh receives
-`SSL_CERT_FILE`; those CA path values are passthrough env names and never
-enter the sealed gate secret set.
+registers `interceptOutboundHttps` handlers BEFORE `start()`:
+`llm-proxy.internal` → `LlmProxyGateway`, `github.com` /
+`api.github.com` → `EgressPassThroughGateway`, and — when
+`REVIEW_INPUT_ACCOUNT_ID` is configured — a scoped
+`<REVIEW_INPUT_ACCOUNT_ID>.r2.cloudflarestorage.com` →
+`EgressPassThroughGateway` rule restricted to `GET` requests under the
+configured bucket's `review-input/`, `review-input-manifests/`, and
+`review-input-chunks/` prefixes (failing closed before `start()` if
+`REVIEW_INPUT_ACCOUNT_ID` or `REVIEW_INPUT_BUCKET_NAME` is malformed or
+missing). The pass-through gateway accepts only `https:` requests whose exact
+hostname matches its configured host (no userinfo, no custom port), enforces
+any method and bucket-prefix scope plus env cross-checks for the R2 origin,
+forwards allowed requests with `redirect: "manual"`, and never rewrites or
+injects credentials or opens any other host. With the flag on, the Worker
+injects the Cloudflare container CA path into review exec environments so TLS
+to the intercepted hosts verifies: the runner receives `NODE_EXTRA_CA_CERTS`,
+`GIT_SSL_CAINFO` and `SSL_CERT_FILE`, git clone/fetch receives `GIT_SSL_CAINFO`,
+and gh receives `SSL_CERT_FILE`; those CA path values are passthrough env names
+and never enter the sealed gate secret set.
 
 With the flag OFF, `enableInternet: true`, zero intercepts and the existing
 env output are unchanged.
