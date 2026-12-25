@@ -5,7 +5,7 @@ import { REPORT_FILE_MAX_BYTES, REPORT_OUTPUT_PATH } from "../../packages/shared
 import { TOKEN_USAGE_MAX_BYTES, TOKEN_USAGE_PATH } from "../../packages/shared/src/token-usage-wire";
 import { shellCommand, type ShellCommand } from "./shell-command";
 
-export type GitOpsInput = {
+type GitOpsInput = {
   owner: string;
   repo: string;
   prNumber: number;
