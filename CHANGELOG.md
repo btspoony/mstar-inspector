@@ -8,6 +8,24 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-25
+
+### Changed
+
+- **harness 6.1.2 + omp SDK 19.8.10**: the root and `packages/runner` `@mstar-harness/engine` pins move from 6.1.1 to 6.1.2 (`^6.1.2` at the root), `sandbox-image/cli-global` moves `@mstar-harness/cli` from 6.1.1 to 6.1.2, and `HARNESS_VERSION` plus `harnessRef` move to 6.1.2 and the dereferenced tag commit `aeca6b6b257826f0107bce7c030dc043d0962546`. The Dockerfile clone ref and its anchor comment follow the same tag. The root and `packages/runner` `@oh-my-pi/pi-coding-agent` pins move from 19.8.9 to 19.8.10, and the lockfiles re-resolve the `@oh-my-pi/*` family to 19.8.10. The vendored provider-catalog snapshots are re-extracted from the installed `@oh-my-pi/pi-catalog` 19.8.10. The `# image-inputs:` fingerprint is refreshed to `2ca4474ed7f568f7e83a5f6babe9a14a`.
+- **harness 6.4.0 + omp SDK 19.8.14**: the root and `packages/runner` `@mstar-harness/engine` pins move from 6.1.2 to 6.4.0 (`^6.4.0` at the root), `sandbox-image/cli-global` moves `@mstar-harness/cli` from 6.1.2 to 6.4.0, and `HARNESS_VERSION` plus `harnessRef` move to 6.4.0 and the dereferenced tag commit `fb6a2050684cf4290663ac0d8ff48644e50385e7`. The Dockerfile clone ref and its anchor comment follow the same tag. The root and `packages/runner` `@oh-my-pi/pi-coding-agent` pins move from 19.8.10 to 19.8.14, and the lockfiles re-resolve the `@oh-my-pi/*` family to 19.8.14. The vendored provider-catalog snapshots, including `provider-model-limits.generated.ts`, are re-extracted from the installed `@oh-my-pi/pi-catalog` 19.8.14. The `# image-inputs:` fingerprint is refreshed to `aaf2520be47a27811e98c3d804e991c4`.
+
+### Fixed
+
+- **Line comments on large pull requests**: retain the bounded diff prefix captured on diff overflow as line-anchor evidence alongside the preferred full diff. Only findings proven by right-side hunks in that evidence enter `lineIntents`: mixed overflow batches send only valid inline comments, while an unavailable diff or all-invalid input makes no line-comment API call and still publishes the overall review. Residual 422 or network failures after a validated batch still fall back to overall-only delivery; valid findings beyond the retained prefix may be omitted in that round.
+
+### Added
+
+- **Free shared-bot runtime controls**: Operators can toggle the Free shared-bot runtime switch and configure the GitHub account-age threshold (default 30 days; `0` disables the age check) without a deploy, with changes audited and exposed in the Operator Admin UI. **Rollout note**: existing Free workspace owners must sign in with GitHub once more to record `github_created_at` before the shared-bot age check can pass; until then the shared bot is fail-closed for them.
+- **Deterministic Credit review estimates**: Onboarding/setup, bot list, billing and review-usage responses now include deterministic `review_estimates` for SaaS Free and Pro plans (omitted for Unlimited and self-hosted deployments).
+- **1-Paste BYOK Quick Setup**: Added verify and create endpoints (`POST /api/review-bots/quick-setup/verify` and `POST /api/review-bots/quick-setup`) for materializable providers.
+- **One-screen onboarding setup admit**: Added the single-OAuth setup admit ticket (`__Host-mstar-setup-admit` cookie) with `GET /api/setup/admit-state` and `POST /api/setup/complete` endpoints.
+
 ## [1.9.1] - 2026-12-22
 
 ### Fixed
