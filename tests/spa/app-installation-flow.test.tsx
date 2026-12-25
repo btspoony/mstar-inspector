@@ -13,10 +13,11 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { Element as DomElement, Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { AppsPage } from "../../src/spa/pages/AppsPage";
-import { InstalledAppFace } from "../../src/spa/pages/AppDetailPage";
+import { InstalledAppFace, InstalledChainSection } from "../../src/spa/pages/AppDetailPage";
 import {
   AppInstallationFlow,
   ContinueInstallationCta,
@@ -31,7 +32,9 @@ import {
   type AppsPayload,
   type AvailableAppCard,
   type InstallationBotChoice,
+  type ReviewEstimates,
   type SettingsManagePayload,
+  type SharedBotEligibility,
 } from "../../src/spa/pages/data";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
@@ -344,25 +347,45 @@ const selectedDraft = (page: Awaited<ReturnType<typeof mountFlow>>): string[] =>
 const confirmButton = (page: Awaited<ReturnType<typeof mountFlow>>) =>
   page.button(t("en", "apps.installFlow.confirm"));
 
-async function chooseSandboxImage(page: Awaited<ReturnType<typeof mountFlow>>, label: string): Promise<void> {
+type ChainEditorDriver = {
+  win: Window;
+  node: (selector: string) => DomElement | null;
+  nodes: (selector: string) => DomElement[];
+  button: (label: string) => DomElement | undefined;
+  click: (target: unknown) => Promise<void>;
+};
+
+async function chooseChainModel(page: ChainEditorDriver): Promise<void> {
+  expect(page.node(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) !== null).toBe(false);
   const trigger = page.node(
-    `[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`,
+    `[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`,
   );
-  expect(trigger).not.toBeNull();
+  expect(trigger !== null).toBe(true);
+  if (trigger === null) throw new Error("model chain combobox missing");
   await act(async () => {
-    trigger?.dispatchEvent(
+    trigger.dispatchEvent(
       new page.win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
     );
-    trigger?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    trigger.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
   });
-  const option = page.nodes('[role="option"]').find((node) => node.textContent === label);
-  expect(option).toBeDefined();
+  const option = page.nodes('[role="option"]').find((node) => node.textContent === "gpt-4o");
+  if (option === undefined) throw new Error("gpt-4o option missing");
   await act(async () => {
     option?.dispatchEvent(
       new page.win.PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
     );
     option?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
   });
+  await page.click(page.button(t("en", "settings.addToChain")));
+}
+
+function chainSaveButton(page: ChainEditorDriver) {
+  const section = page
+    .node(`[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`)
+    ?.closest('[data-slot="flow-section"]');
+  return [...(section?.querySelectorAll("button") ?? [])].find(
+    (node) => node.textContent?.trim() === t("en", "common.save"),
+  );
 }
 
 const stepStatus = (page: Awaited<ReturnType<typeof mountFlow>>, step: string): string | null =>
@@ -473,6 +496,18 @@ describe("the three steps", () => {
     const html = view(NOT_INSTALLED);
     expect(html).toContain("https://github.com/apps/demo-app/installations/new");
     expect(html).toContain(t("en", "apps.installReturnHint"));
+  });
+
+  test("install-github opens GitHub in the same tab (no target=_blank)", async () => {
+    const html = view(NOT_INSTALLED);
+    expect(html).not.toContain('target="_blank"');
+    await withMarkup(html, (container) => {
+      const link = container.querySelector('a[data-slot="install-github"]');
+      expect(link).not.toBeNull();
+      expect(link?.getAttribute("href")).toBe("https://github.com/apps/demo-app/installations/new");
+      expect(link?.getAttribute("target")).toBeNull();
+      expect(link?.querySelector("svg")).toBeNull();
+    });
   });
 
   test("an App with no slug states the metadata recovery instead of a malformed link", async () => {
@@ -1645,8 +1680,8 @@ describe("inline creation and configuration", () => {
       expect(selectedDraft(page)).toEqual(["draft-bot"]);
 
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      await page.click(page.button(t("en", "common.save")));
+      await chooseChainModel(page);
+      await page.click(chainSaveButton(page));
 
       // Settling the step re-reads the installation; the row the reader
       // dropped is not restored, and the row they kept is still there.
@@ -1669,8 +1704,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      await page.click(page.button(t("en", "common.save")));
+      await chooseChainModel(page);
+      await page.click(chainSaveButton(page));
 
       expect(page.text()).toContain(t("en", "settings.error.botArchived"));
       expect(page.text()).not.toContain('"key"');
@@ -1698,8 +1733,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      await page.click(page.button(t("en", "common.save")));
+      await chooseChainModel(page);
+      await page.click(chainSaveButton(page));
 
       expect(page.text()).toContain(t("en", "bots.staleAfterSave"));
       // One write: the stale read is reported, never answered with a retry POST.
@@ -1728,8 +1763,8 @@ describe("inline creation and configuration", () => {
     });
     try {
       await page.click(configureButton(page, "draft-bot") ?? null);
-      await chooseSandboxImage(page, "legacy");
-      const save = page.button(t("en", "common.save"));
+      await chooseChainModel(page);
+      const save = chainSaveButton(page);
       expect(save?.hasAttribute("disabled")).toBe(false);
       await page.click(save);
       expect(held).toHaveLength(1);
@@ -2333,6 +2368,1474 @@ describe("returning to the page", () => {
       expect(listReads).toBe(1);
     } finally {
       await page.cleanup();
+    }
+  });
+});
+
+describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
+  const ESTIMATES: ReviewEstimates = {
+    byokRateBps: 10000,
+    shared: {
+      quick: { costMicros: 800_000, reviews: 123 },
+      standard: { costMicros: 1_200_000, reviews: 87 },
+      deep: { costMicros: 2_400_000, reviews: 41 },
+    },
+    byok: {
+      quick: { costMicros: 1_600_000, reviews: 300 },
+      standard: { costMicros: 2_500_000, reviews: 217 },
+      deep: { costMicros: 5_000_000, reviews: 108 },
+    },
+  };
+
+  const ELIGIBLE: SharedBotEligibility = {
+    allowed: true,
+    reason: "eligible",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 60,
+    remainingDays: 0,
+  };
+
+  const LOCKED_NEW_ACCOUNT: SharedBotEligibility = {
+    allowed: false,
+    reason: "account_too_new",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 5,
+    remainingDays: 25,
+  };
+
+  const sharedReadyBot = readyChoice("official-shared", {
+    name: "Official Shared",
+    owned: false,
+    can_manage: false,
+    eligible: true,
+  });
+
+  const renderView = (payload: AppInstallationSetupPayload, locale: "en" | "zh_CN" = "en"): string =>
+    withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale,
+          payload,
+          draft: payload.selected_bot_ids,
+          busy: false,
+          notice: null,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+
+  const streamlinedPending = (input: {
+    eligibility?: SharedBotEligibility;
+    estimates?: ReviewEstimates | null;
+    bots?: InstallationBotChoice[];
+    selected?: string[];
+    canManage?: boolean;
+  }) => {
+    const bots = input.bots ?? [readyChoice("ready-bot"), sharedReadyBot];
+    const selected = input.selected ?? ["ready-bot"];
+    return servedSetup({
+      app: card({
+        installation: {
+          state: "pending",
+          next_step: "bots",
+          confirmed: false,
+          ready_bot_count: selected.length,
+        },
+      }),
+      can_manage: input.canManage ?? true,
+      shared_bot_allowed: input.eligibility?.allowed ?? true,
+      ...(input.eligibility === undefined ? {} : { shared_bot_eligibility: input.eligibility }),
+      ...(input.estimates === undefined ? {} : { review_estimates: input.estimates }),
+      selected_bot_ids: selected,
+      bots: input.canManage === false
+        ? bots.map((bot) => ({ ...bot, can_manage: false }))
+        : bots,
+    });
+  };
+
+  test("reuses BotCompareCards and live review_estimates without the legacy Free callout", async () => {
+    const payload = streamlinedPending({ eligibility: ELIGIBLE, estimates: ESTIMATES });
+    const html = renderView(payload);
+    await withMarkup(html, (container) => {
+      const group = container.querySelector('[role="radiogroup"]');
+      expect(group).not.toBeNull();
+      expect(group?.querySelector('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector('[data-slot="install-free-callout"]')).toBeNull();
+      // Live numbers come straight from review_estimates, never hardcoded.
+      expect(container.textContent).toContain("87");
+      expect(container.textContent).toContain("217");
+      expect(container.querySelector('[data-slot="byok-advantage-badge"]')).not.toBeNull();
+      expect(container.textContent).not.toMatch(/\bRP\b/);
+      // Existing draft list and confirm stay mounted.
+      expect(container.querySelectorAll('[data-slot="install-draft-row"]')).toHaveLength(1);
+      // Streamlined advanced entry is folded, not four inline sections up front.
+      expect(container.querySelector('[data-slot="install-advanced-config"]')).not.toBeNull();
+    });
+  });
+
+  test("renders zero Credits estimate UI when review_estimates is null", async () => {
+    const html = renderView(streamlinedPending({ eligibility: ELIGIBLE, estimates: null }));
+    expect(html).not.toContain('data-slot="review-estimate-strip"');
+    expect(html).not.toContain('data-slot="byok-advantage-badge"');
+    expect(html).not.toContain("Credits/review");
+    expect(html).not.toMatch(/\bRP\b/);
+  });
+
+  test("locked shared eligibility selects BYOK, keeps the existing ready Bot selected behind the create toggle, and locks the shared card", async () => {
+    const payload = streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: ESTIMATES, selected: [] });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      const sharedCard = page.node('[data-choice="shared"]');
+      const byokCard = page.node('[data-choice="byok"]');
+      expect(sharedCard?.getAttribute("aria-disabled")).toBe("true");
+      expect(sharedCard?.getAttribute("aria-checked")).toBe("false");
+      expect(page.node('[data-slot="shared-card"]')?.textContent).toContain("25");
+      expect(byokCard?.getAttribute("aria-checked")).toBe("true");
+      expect(page.node('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(page.node('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      await page.click(page.node('[data-slot="toggle-new-byok-form"]'));
+      expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      // Provider allowlist: no google/Gemini/openrouter buttons.
+      const providers = page.nodes('[data-slot="quick-setup-provider"]').map(
+        (node) => node.getAttribute("data-provider"),
+      );
+      expect(providers).not.toContain("google");
+      expect(providers).not.toContain("openrouter");
+      // Shared rows are never offered as addable while locked.
+      expect(page.text()).not.toContain(
+        t("en", "apps.chain.addNamed", { bot: "Official Shared" }),
+      );
+      const addButtons = page.nodes('[data-slot="install-add-bots"] button').map(
+        (node) => node.getAttribute("aria-label"),
+      );
+      expect(addButtons).not.toContain(t("en", "apps.chain.addNamed", { bot: "Official Shared" }));
+      expect(page.node('[data-slot="install-advanced-config"]')?.textContent).toContain(
+        t("en", "apps.installFlow.advancedConfig"),
+      );
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("zh_CN renders the locked card and quick setup copy", () => {
+    const html = renderView(
+      streamlinedPending({ eligibility: LOCKED_NEW_ACCOUNT, estimates: null, selected: [], bots: [sharedReadyBot] }),
+      "zh_CN",
+    );
+    expect(html).toContain(t("zh_CN", "onboarding.quickSetupTitle"));
+    expect(html).not.toContain('data-slot="review-estimate-strip"');
+  });
+
+  test("member read-only disables compare radios and quick setup inputs", async () => {
+    const html = renderView(
+      streamlinedPending({
+        eligibility: LOCKED_NEW_ACCOUNT,
+        estimates: ESTIMATES,
+        canManage: false,
+        selected: [],
+        bots: [sharedReadyBot],
+      }),
+    );
+    await withMarkup(html, (container) => {
+      expect(container.querySelector('[data-choice="byok"]')?.getAttribute("aria-disabled")).toBe("true");
+      const verify = container.querySelector('[data-slot="quick-setup-verify"]') as HTMLButtonElement | null;
+      expect(verify?.disabled).toBe(true);
+    });
+  });
+
+  test("a QuickSetupPanel onReady bot joins the draft and is confirmable via PATCH chain", async () => {
+    const payload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: ESTIMATES,
+      bots: [],
+      selected: [],
+    });
+    let listReads = 0;
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => {
+        listReads += 1;
+        return json(listPayload(listReads === 1 ? payload.app.installation : INSTALLED));
+      },
+      setup: () => {
+        setupReads += 1;
+        return json(payload);
+      },
+      post: (url) => {
+        if (url.endsWith("/api/review-bots/quick-setup/verify")) {
+          return json({ ok: true, models: ["deepseek-chat", "deepseek-reasoner"], defaultModel: "deepseek-chat" });
+        }
+        if (url.endsWith("/api/review-bots/quick-setup")) {
+          return json({
+            id: "quick-bot-1",
+            name: "Quick Reviewer",
+            readiness: { ready: true, reason: null },
+            defaultChain: "deepseek/deepseek-chat",
+          });
+        }
+        return json({}, 404);
+      },
+      patch: () => json(chainAnswer(["quick-bot-1"])),
+    });
+    try {
+      const keyInput = page.node('[data-slot="quick-setup-api-key"]') as HTMLInputElement | null;
+      expect(keyInput).not.toBeNull();
+      const setValue = Object.getOwnPropertyDescriptor(
+        page.win.HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      await act(async () => {
+        setValue?.call(keyInput, "sk-test-quick-setup");
+        keyInput?.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      expect(page.node('[data-slot="quick-setup-models"]')).not.toBeNull();
+      await page.click(page.node('[data-slot="quick-setup-create"]'));
+
+      expect(selectedDraft(page)).toEqual(["quick-bot-1"]);
+      expect(page.text()).toContain("Quick Reviewer");
+      expect(setupReads).toBeGreaterThanOrEqual(2);
+      const confirm = confirmButton(page);
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+      await page.click(confirm);
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches).toHaveLength(1);
+      expect(patches[0]?.body).toEqual({
+        botIds: ["quick-bot-1"],
+        confirmInstallation: true,
+      });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("fresh install with eligible shared bot checks card, preselects draft and enables Confirm at once", async () => {
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      selected: [],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      patch: () => json(chainAnswer(["official-shared"])),
+    });
+    try {
+      expect(page.node('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
+      expect(page.node('[data-slot="install-draft-empty"]')).toBeNull();
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      const confirm = confirmButton(page);
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+
+      await page.click(confirm);
+      const patches = page.stub.sent.filter((request) => request.method === "PATCH");
+      expect(patches).toHaveLength(1);
+      expect(patches[0]?.body).toMatchObject({ botIds: ["official-shared"] });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("selecting the shared card replaces draft with the eligible shared Bot without duplicates", async () => {
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      selected: ["ready-bot"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      await page.click(page.node('[data-choice="byok"]'));
+      expect(selectedDraft(page)).toEqual(["ready-bot"]);
+      expect(page.node('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(page.node('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      await page.click(page.node('[data-slot="toggle-new-byok-form"]'));
+      expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      await page.click(page.node('[data-choice="shared"]'));
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
+      await page.click(page.node('[data-choice="shared"]'));
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("re-clicking the already-selected shared card keeps a customized draft while switching cards replaces it", async () => {
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      bots: [readyChoice("ready-bot"), sharedReadyBot],
+      selected: ["official-shared"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["official-shared"]);
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "ready-bot" })));
+      expect(selectedDraft(page)).toEqual(["official-shared", "ready-bot"]);
+
+      await page.click(page.node('[data-choice="shared"]'));
+      expect(selectedDraft(page)).toEqual(["official-shared", "ready-bot"]);
+
+      await page.click(page.node('[data-choice="byok"]'));
+      expect(selectedDraft(page)).toEqual(["ready-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("BYOK click on a shared-preselected draft drops bot-shared and keeps Confirm disabled until BYOK creation", async () => {
+    const sharedBot = readyChoice("bot-shared", {
+      name: "Shared Reviewer",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      bots: [sharedBot],
+      selected: ["bot-shared"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      post: (url) => {
+        if (url.endsWith("/api/review-bots/quick-setup/verify")) {
+          return json({ ok: true, models: ["deepseek-chat"], defaultModel: "deepseek-chat" });
+        }
+        if (url.endsWith("/api/review-bots/quick-setup")) {
+          return json({
+            id: "byok-created-1",
+            name: "Created BYOK",
+            readiness: { ready: true, reason: null },
+            defaultChain: "deepseek/deepseek-chat",
+          });
+        }
+        return json({}, 404);
+      },
+      patch: () => json(chainAnswer(["byok-created-1"])),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["bot-shared"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+
+      await page.click(page.node('[data-choice="byok"]'));
+      expect(selectedDraft(page)).toEqual([]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(true);
+
+      const keyInput = page.node('[data-slot="quick-setup-api-key"]') as HTMLInputElement | null;
+      expect(keyInput).not.toBeNull();
+      const setValue = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(keyInput, "sk-test-byok-reconcile");
+        keyInput?.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      await page.click(page.node('[data-slot="quick-setup-create"]'));
+
+      expect(selectedDraft(page)).toEqual(["byok-created-1"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("QuickSetupPanel onReady replaces a pre-existing bot-shared draft with the created bot id", async () => {
+    const sharedBot = { ...sharedReadyBot, id: "bot-shared" };
+    const payload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: ESTIMATES,
+      bots: [sharedBot],
+      selected: ["bot-shared"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      post: (url) => {
+        if (url.endsWith("/api/review-bots/quick-setup/verify")) {
+          return json({ ok: true, models: ["deepseek-chat"], defaultModel: "deepseek-chat" });
+        }
+        if (url.endsWith("/api/review-bots/quick-setup")) {
+          return json({
+            id: "quick-bot-replace",
+            name: "Replacement BYOK",
+            readiness: { ready: true, reason: null },
+            defaultChain: "deepseek/deepseek-chat",
+          });
+        }
+        return json({}, 404);
+      },
+      patch: () => json(chainAnswer(["quick-bot-replace"])),
+    });
+    try {
+      expect(page.node('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(selectedDraft(page)).toEqual(["bot-shared"]);
+
+      const keyInput = page.node('[data-slot="quick-setup-api-key"]') as HTMLInputElement | null;
+      expect(keyInput).not.toBeNull();
+      const setValue = Object.getOwnPropertyDescriptor(page.win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(keyInput, "sk-test-quick-replace");
+        keyInput?.dispatchEvent(new page.win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      await page.click(page.node('[data-slot="quick-setup-create"]'));
+
+      expect(selectedDraft(page)).toEqual(["quick-bot-replace"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("locked shared Bots cannot be added to draft, while owned Bots still can", async () => {
+    const shared = { ...sharedReadyBot, eligible: false };
+    const payload = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: false,
+      shared_bot_eligibility: LOCKED_NEW_ACCOUNT,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: [],
+      bots: [shared, readyChoice("owned-ready")],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      expect(page.button(t("en", "apps.chain.addNamed", { bot: shared.name }))).toBeUndefined();
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "owned-ready" })));
+      expect(selectedDraft(page)).toEqual(["owned-ready"]);
+      expect(confirmButton(page)?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("QuickSetupPanel advanced entry opens FlowBotConfigurator in place", async () => {
+    const payload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: null,
+      bots: [unreadyChoice("draft-bot", "provider_configuration_missing")],
+      selected: [],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+      bot: () =>
+        json({
+          can_manage: true,
+          archived: false,
+          owned: true,
+          app: {
+            id: "draft-bot",
+            name: "draft-bot",
+            github_app_id: null,
+            status: "active",
+            scope: "owned",
+            sandbox_image_id: "omp",
+            last_webhook_at: null,
+            github_name: null,
+            github_slug: null,
+            github_description: null,
+            github_html_url: null,
+            github_avatar_url: null,
+            github_metadata_synced_at: null,
+          },
+          installations: [],
+          keys: [],
+          model_chain: "gpt-4o",
+          model_roles: {},
+          model_chains: [],
+          custom_providers: [],
+          configured_providers: [],
+          provider_catalog_version: "catalog-1",
+          provider_eligibility: {},
+          model_role_ids: [],
+          custom_provider_api_ids: [],
+          sandbox_images: [{ id: "omp", enabled: true }],
+        }),
+      models: () => json({ groups: [{ provider: "openai", source: "verified", selectors: ["gpt-4o"] }] }),
+    });
+    try {
+      await page.click(page.node('[data-slot="quick-setup-advanced"]'));
+      await page.settle();
+      expect(page.node('[data-slot="install-configure"]')?.getAttribute("data-bot-id")).toBe("draft-bot");
+      expect(page.win.location.pathname).toBe(`/dashboard/${WORKSPACE_REF}/apps`);
+    } finally {
+      await page.cleanup();
+    }
+  });
+});
+
+describe("CP2 memo-002 installation flow parity", () => {
+  const ELIGIBLE_SHARED: SharedBotEligibility = {
+    allowed: true,
+    reason: "eligible",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 90,
+    remainingDays: 0,
+  };
+  const ESTIMATES: ReviewEstimates = {
+    byokRateBps: 800,
+    shared: {
+      quick: { costMicros: 500_000, reviews: 20 },
+      standard: { costMicros: 1_000_000, reviews: 10 },
+      deep: { costMicros: 4_000_000, reviews: 2 },
+    },
+    byok: {
+      quick: { costMicros: 40_000, reviews: 250 },
+      standard: { costMicros: 80_000, reviews: 125 },
+      deep: { costMicros: 320_000, reviews: 31 },
+    },
+  };
+  const MEMBER_SHARED = readyChoice("official-shared", {
+    name: "Official Shared",
+    owned: false,
+    can_manage: false,
+    eligible: false,
+  });
+
+  const memberStreamlinedRaw = () => ({
+    app: card({
+      installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+    }),
+    can_manage: false,
+    connect_available: false,
+    legacy_bind_available: false,
+    shared_bot_allowed: true,
+    shared_bot_eligibility: ELIGIBLE_SHARED,
+    review_estimates: ESTIMATES,
+    selected_bot_ids: [],
+    bots: [MEMBER_SHARED],
+  });
+
+  const renderView = (
+    payload: AppInstallationSetupPayload,
+    draft: string[],
+    extra: { planId?: string | null; deploymentMode?: "self-hosted" | "saas" } = {},
+  ): string =>
+    withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale: "en",
+          payload,
+          draft,
+          busy: false,
+          notice: null,
+          planId: extra.planId,
+          deploymentMode: extra.deploymentMode,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+
+  async function mountController(
+    raw: Record<string, unknown>,
+    boot: SpaBoot,
+    basePath = `/dashboard/${WORKSPACE_REF}`,
+  ) {
+    const { win, cleanup } = installDom(
+      `http://localhost${basePath}/apps?install=${GITHUB_ID}`,
+    );
+    Object.assign(win, { __BOOT__: boot });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("/installation-setup")) return Response.json(raw);
+      return Response.json({}, { status: 404 });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    return {
+      container,
+      close: async () => {
+        await act(async () => root.unmount());
+        cleanup();
+        globalThis.fetch = realFetch;
+      },
+      mount: async () => {
+        await act(async () =>
+          root.render(
+            createElement(AppInstallationFlow, {
+              locale: "en",
+              base: basePath,
+              githubAppId: GITHUB_ID,
+              onClose: () => {},
+              onInstalled: () => {},
+            }),
+          ),
+        );
+        for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+      },
+    };
+  }
+
+  test("free-honest-hint renders only for plan free in InstallationFlowView", async () => {
+    const payload = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: ELIGIBLE_SHARED,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: ["ready-bot"],
+      bots: [readyChoice("ready-bot")],
+    });
+    for (const extra of [
+      { planId: "free" as const, deploymentMode: "saas" as const, show: true },
+      { planId: "pro" as const, deploymentMode: "saas" as const, show: false },
+      { planId: "unlimited" as const, deploymentMode: "saas" as const, show: false },
+      { planId: null, deploymentMode: "self-hosted" as const, show: false },
+    ]) {
+      const html = renderView(payload, ["ready-bot"], extra);
+      await withMarkup(html, (container) => {
+        expect(container.querySelector('[data-slot="free-honest-hint"]') !== null).toBe(extra.show);
+      });
+    }
+  });
+
+  test("AppInstallationFlow controller passes boot plan so Pro/self-hosted show no Free hint", async () => {
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      selected_bot_ids: ["official-shared"],
+      bots: [{ ...MEMBER_SHARED, eligible: true, can_manage: false }],
+    };
+    for (const testCase of [
+      {
+        boot: {
+          ...BOOT,
+          deploymentMode: "saas" as const,
+          memberships: [
+            { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner" as const, plan: "Free", planId: "free" },
+          ],
+        },
+        show: true,
+      },
+      {
+        boot: {
+          ...BOOT,
+          deploymentMode: "saas" as const,
+          memberships: [
+            { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner" as const, plan: "Pro", planId: "pro" },
+          ],
+        },
+        show: false,
+      },
+      {
+        boot: { ...BOOT, deploymentMode: "self-hosted" as const, memberships: [] },
+        show: false,
+      },
+    ]) {
+      const page = await mountController(raw, testCase.boot);
+      try {
+        await page.mount();
+        expect(page.container.querySelector('[data-slot="free-honest-hint"]') !== null).toBe(testCase.show);
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("self-hosted and Unlimited legacy branches render no Free/Pro upgrade callout", async () => {
+    const legacyLocked = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: false,
+      selected_bot_ids: [],
+      bots: [],
+    });
+    for (const extra of [
+      { deploymentMode: "self-hosted" as const, planId: null },
+      { deploymentMode: "saas" as const, planId: "unlimited" },
+    ]) {
+      const html = renderView(legacyLocked, [], extra);
+      expect(html).not.toContain('data-slot="install-free-callout"');
+      expect(html).not.toContain(t("en", "bots.sharedFree.body"));
+      expect(html).not.toContain(t("en", "bots.sharedFree.upgradeAction"));
+    }
+    // Control: legacy Free keeps the callout.
+    expect(renderView(legacyLocked, [], { deploymentMode: "saas", planId: "free" })).toContain(
+      'data-slot="install-free-callout"',
+    );
+  });
+
+  test("self-hosted streamlined flow mounts own-Bot card only even with shared_bot_allowed and shared rows", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedReadyBot = readyChoice("official-shared", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const unreadyOwn = readyChoice("own-unready", {
+      name: "own-unready",
+      readiness: { ready: false, reason: "provider_configuration_missing" },
+    });
+    const payload = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: [],
+      bots: [sharedReadyBot, unreadyOwn],
+    });
+    const renderSh = (canManage: boolean, draft: string[]) =>
+      renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale: "en",
+          payload: { ...payload, can_manage: canManage },
+          base: `/dashboard/${WORKSPACE_REF}`,
+          deploymentMode: "self-hosted",
+          planId: null,
+          draft,
+          busy: false,
+          notice: null,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      );
+    const html = withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () => renderSh(true, []));
+    await withMarkup(html, (container) => {
+      expect(container.querySelector('[data-slot="install-bot-choice"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="install-create-bot"]')).toBeNull();
+      expect(container.querySelector('[data-choice="shared"]')).toBeNull();
+      expect(container.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(container.textContent).toContain("Own Bot (API Key)");
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+      expect(container.querySelector('[data-slot="byok-advantage-badge"]')).toBeNull();
+      expect(container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+      expect(container.querySelector('[data-slot="install-free-callout"]')).toBeNull();
+      // The ready shared row is never offered in the add list either.
+      expect(container.querySelector('[data-slot="install-add-bots"]')).toBeNull();
+      expect(container.textContent).not.toContain("Credits");
+      expect(container.textContent).not.toContain(t("en", "apps.installFlow.streamlinedHint"));
+      const confirm = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      );
+      expect(confirm?.hasAttribute("disabled")).toBe(true);
+    });
+
+    // Even if a shared id is passed in the draft, self-hosted Confirm stays closed.
+    const sharedDraftHtml = withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderSh(true, [sharedReadyBot.id]),
+    );
+    await withMarkup(sharedDraftHtml, (container) => {
+      const confirm = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      );
+      expect(confirm?.hasAttribute("disabled")).toBe(true);
+    });
+
+    // Member read-only face stays read-only.
+    const memberHtml = withLocation(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, () =>
+      renderSh(false, []),
+    );
+    await withMarkup(memberHtml, (container) => {
+      expect(container.querySelector('[data-choice="shared"]')).toBeNull();
+      expect(container.querySelector('[data-choice="byok"]')?.getAttribute("aria-disabled")).toBe("true");
+      expect(container.querySelector('[data-slot="install-member"]')).not.toBeNull();
+      expect(
+        [...container.querySelectorAll("button")].some((b) => b.textContent === t("en", "apps.installFlow.confirm")),
+      ).toBe(false);
+    });
+  });
+
+  test("self-hosted existing ready Bot row is Selected, collapses the new-Bot form, and shows no duplicate add chip", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedBot = readyChoice("shared-row", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const ownedBot = readyChoice("own-ready", { name: "Studio Bot" });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: [],
+      bots: [sharedBot, ownedBot],
+    };
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", memberships: [] };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: boot });
+    const stub = stubFetch({ setup: () => json(raw) });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const useButton = () => container.querySelector('[data-slot="use-existing-byok"]') as unknown as HTMLButtonElement | null;
+    const toggle = () =>
+      container.querySelector('[data-slot="toggle-new-byok-form"]') as unknown as HTMLButtonElement | null;
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      await settle();
+      expect(container.querySelector('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(toggle()?.textContent).toBe(t("en", "onboarding.createNewByok"));
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      expect(container.querySelector('[data-slot="install-add-bots"]')).toBeNull();
+      const draftIds = () =>
+        [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) => row.getAttribute("data-bot-id"));
+      expect(draftIds()).toEqual(["own-ready"]);
+
+      await clickNode(toggle());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.useExistingByok"));
+
+      await clickNode(useButton());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(draftIds()).toEqual(["own-ready"]);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
+  test("SaaS free existing ready Bot row matches self-hosted parity: Selected, collapsed Quick Setup, deselects while creating", async () => {
+    const freeBoot: SpaBoot = {
+      ...BOOT,
+      deploymentMode: "saas",
+      memberships: [
+        { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner", plan: "Free", planId: "free" },
+      ],
+    };
+    const sharedBot = readyChoice("official-shared", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const ownedBot = readyChoice("own-ready", { name: "Studio Bot" });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: ELIGIBLE_SHARED,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: [],
+      bots: [sharedBot, ownedBot],
+    };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: freeBoot });
+    const stub = stubFetch({ setup: () => json(raw) });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const useButton = () =>
+      container.querySelector('[data-slot="use-existing-byok"]') as unknown as HTMLButtonElement | null;
+    const toggle = () =>
+      container.querySelector('[data-slot="toggle-new-byok-form"]') as unknown as HTMLButtonElement | null;
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      await settle();
+      expect(container.querySelector('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector('[data-slot="existing-byok-row"]')).toBeNull();
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+
+      await clickNode(container.querySelector('[data-choice="byok"]'));
+      expect(container.querySelector('[data-slot="existing-byok-row"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(toggle()?.textContent).toBe(t("en", "onboarding.createNewByok"));
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      const draftIds = () =>
+        [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) => row.getAttribute("data-bot-id"));
+      expect(draftIds()).toEqual(["own-ready"]);
+
+      await clickNode(toggle());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).not.toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.useExistingByok"));
+
+      await clickNode(useButton());
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      expect(useButton()?.textContent).toBe(t("en", "onboarding.selectedLabel"));
+      expect(draftIds()).toEqual(["own-ready"]);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
+  test("SaaS locked shared mount with a ready owned Bot selects it in the draft by default", async () => {
+    const lockedElig: SharedBotEligibility = {
+      allowed: false,
+      reason: "account_too_new",
+      minGithubAgeDays: 30,
+      currentAccountAgeDays: 25,
+      remainingDays: 5,
+    };
+    const sharedBot = readyChoice("official-shared", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: false,
+    });
+    const ownedBot = readyChoice("own-ready", { name: "Studio Bot" });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: false,
+      shared_bot_eligibility: lockedElig,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: [],
+      bots: [sharedBot, ownedBot],
+    };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: BOOT });
+    const stub = stubFetch({ setup: () => json(raw) });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+      expect(container.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+      expect(container.querySelector('[data-slot="quick-setup-api-key"]')).toBeNull();
+      const draftIds = [...container.querySelectorAll('[data-slot="install-draft-row"]')].map(
+        (row) => row.getAttribute("data-bot-id"),
+      );
+      expect(draftIds).toEqual(["own-ready"]);
+      const confirm = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      );
+      expect(confirm?.hasAttribute("disabled")).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
+  test("planId derivation fails closed for an unmatched addressed workspace ref (view and controller)", async () => {
+    const freeBoot: SpaBoot = {
+      ...BOOT,
+      deploymentMode: "saas",
+      workspaceRef: WORKSPACE_REF,
+      memberships: [
+        { id: WORKSPACE_ID, slug: WORKSPACE_REF, name: "Acme", role: "owner", plan: "Free", planId: "free" },
+      ],
+    };
+    const payload = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: ELIGIBLE_SHARED,
+      review_estimates: ESTIMATES,
+      selected_bot_ids: ["ready-bot"],
+      bots: [readyChoice("ready-bot")],
+    });
+    const { win, cleanup } = installDom(`http://localhost/dashboard/other-ws/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: freeBoot });
+    try {
+      const unmatched = renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale: "en",
+          base: "/dashboard/other-ws",
+          deploymentMode: "saas",
+          payload,
+          draft: ["ready-bot"],
+          busy: false,
+          notice: null,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      );
+      expect(unmatched).not.toContain('data-slot="free-honest-hint"');
+
+      const matched = renderToStaticMarkup(
+        createElement(InstallationFlowView, {
+          locale: "en",
+          base: `/dashboard/${WORKSPACE_REF}`,
+          deploymentMode: "saas",
+          payload,
+          draft: ["ready-bot"],
+          busy: false,
+          notice: null,
+          onAdd: () => {},
+          onRemove: () => {},
+          onMove: () => {},
+          onConfigure: () => {},
+          onConfirm: () => {},
+          onRetryRead: () => {},
+          onClose: () => {},
+        }),
+      );
+      expect(matched).toContain('data-slot="free-honest-hint"');
+    } finally {
+      cleanup();
+    }
+
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      selected_bot_ids: ["ready-bot"],
+      bots: [readyChoice("ready-bot")],
+    };
+    const controllerUnmatched = await mountController(raw, freeBoot, "/dashboard/other-ws");
+    try {
+      await controllerUnmatched.mount();
+      expect(controllerUnmatched.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+    } finally {
+      await controllerUnmatched.close();
+    }
+    const controllerMatched = await mountController(raw, freeBoot);
+    try {
+      await controllerMatched.mount();
+      expect(controllerMatched.container.querySelector('[data-slot="free-honest-hint"]')).not.toBeNull();
+    } finally {
+      await controllerMatched.close();
+    }
+  });
+
+  test("self-hosted controller creates a Quick Setup Bot and Confirms its id without billing reads", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedBot = readyChoice("shared-row", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: [],
+      bots: [sharedBot],
+    };
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", memberships: [] };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: boot });
+    let patchBody: unknown = null;
+    let installed = false;
+    const stub = stubFetch({
+      setup: () => json(raw),
+      post: (url) =>
+        url.endsWith("/quick-setup/verify")
+          ? json({ ok: true, models: ["model-alpha"], defaultModel: "model-alpha" })
+          : json({
+              id: "bot-quick-sh",
+              name: "Self-hosted Quick Bot",
+              readiness: { ready: true, reason: null },
+              defaultChain: "model-alpha",
+            }),
+      patch: (_url, body) => {
+        patchBody = body;
+        return json(chainAnswer(["bot-quick-sh"]));
+      },
+    });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {
+              installed = true;
+            },
+          }),
+        ),
+      );
+      await settle();
+      expect(container.querySelector('[data-choice="shared"]')).toBeNull();
+      expect(container.querySelector('[data-choice="byok"]')?.getAttribute("aria-checked")).toBe("true");
+
+      const input = container.querySelector('input[data-slot="quick-setup-api-key"]') as unknown as HTMLInputElement;
+      const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setter?.call(input, "sk-selfhosted-key");
+        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await clickNode(container.querySelector('button[data-slot="quick-setup-verify"]'));
+      await clickNode(container.querySelector('button[data-slot="quick-setup-create"]'));
+
+      const draftIds = [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) =>
+        row.getAttribute("data-bot-id"),
+      );
+      expect(draftIds).toEqual(["bot-quick-sh"]);
+      const confirm = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      ) as HTMLButtonElement | undefined;
+      expect(confirm?.disabled).toBe(false);
+      await clickNode(confirm);
+      expect(patchBody).toEqual({ botIds: ["bot-quick-sh"], confirmInstallation: true });
+      expect(installed).toBe(true);
+      expect(stub.sent.every((req) => !req.url.includes("/api/billing"))).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
+  test("self-hosted applyReadiness joins only newly-ready owned ids into the draft and Confirm", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedFields = { owned: false, can_manage: false, eligible: true };
+    const before = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: [],
+      bots: [
+        unreadyChoice("own-new", "provider_configuration_missing"),
+        { ...unreadyChoice("shared-new", "unavailable"), ...sharedFields },
+      ],
+    };
+    const after = {
+      ...before,
+      bots: [readyChoice("own-new"), readyChoice("shared-new", sharedFields)],
+    };
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", memberships: [] };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: boot });
+    let setupReads = 0;
+    let patchBody: unknown = null;
+    const stub = stubFetch({
+      setup: () => json(setupReads++ === 0 ? before : after),
+      patch: (_url, body) => {
+        patchBody = body;
+        return json(chainAnswer(["own-new"]));
+      },
+    });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const draftIds = () =>
+      [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) =>
+        row.getAttribute("data-bot-id"),
+      );
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {},
+          }),
+        ),
+      );
+      await settle();
+      expect(draftIds()).toEqual([]);
+
+      const refresh = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === t("en", "apps.installFlow.refreshRead"),
+      );
+      expect(refresh).toBeDefined();
+      await clickNode(refresh);
+      expect(setupReads).toBe(2);
+      // The shared Bot that became ready stays out; the owned ready Bot joins.
+      expect(draftIds()).toEqual(["own-new"]);
+      const confirm = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      );
+      expect((confirm as HTMLButtonElement | undefined)?.disabled).toBe(false);
+
+      await clickNode(confirm);
+      expect(patchBody).toEqual({ botIds: ["own-new"], confirmInstallation: true });
+      expect(stub.sent.every((req) => !req.url.includes("/api/billing"))).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
+  test("InstalledChainSection self-hosted hides shared rows and the Credits column", () => {
+    const chain = [
+      {
+        position: 1,
+        bot_id: "shared-chain-bot",
+        name: "Official Shared Reviewer",
+        description: null,
+        provider_workspace: "Platform",
+        owned: false,
+        available: true,
+        multiplier: 0.6,
+        month_used_rp: 4500,
+        effective_monthly_rp: null,
+        archived: false,
+        default_chain: "gpt-4o",
+        runtime: "omp",
+      },
+      {
+        position: 2,
+        bot_id: "own-chain-bot",
+        name: "Own Chain Bot",
+        description: null,
+        provider_workspace: "Acme",
+        owned: true,
+        available: true,
+        multiplier: 1,
+        month_used_rp: 6200,
+        effective_monthly_rp: null,
+        archived: false,
+        default_chain: "gpt-4o",
+        runtime: "omp",
+      },
+    ];
+    const renderChain = (deploymentMode: "self-hosted" | "saas") =>
+      withLocation("/dashboard/acme/apps/app-row-1", () =>
+        renderToStaticMarkup(
+          createElement(InstalledChainSection, {
+            locale: "en",
+            appId: "app-row-1",
+            chain,
+            canEditChain: true,
+            usableBots: [],
+            rpPerCredit: 1000,
+            deploymentMode,
+            onReordered: async () => true,
+          }),
+        ),
+      );
+    const shHtml = renderChain("self-hosted");
+    expect(shHtml).toContain('data-slot="installed-chain-header"');
+    expect(shHtml).toContain("Own Chain Bot");
+    expect(shHtml).not.toContain("Official Shared Reviewer");
+    expect(shHtml).not.toContain(t("en", "credits.usedThisMonthColumn"));
+    expect(shHtml).not.toContain("Credits");
+    expect(shHtml).not.toContain("×0.6");
+
+    const saasHtml = renderChain("saas");
+    expect(saasHtml).toContain("Own Chain Bot");
+    expect(saasHtml).toContain("Official Shared Reviewer");
+    expect(saasHtml).toContain(t("en", "credits.usedThisMonthColumn"));
+  });
+
+  test("member-readonly keeps the checked shared card with no empty draft line in both branches", async () => {
+    const streamlined = renderView(servedSetup(memberStreamlinedRaw()), []);
+    await withMarkup(streamlined, (container) => {
+      const shared = container.querySelector('[data-choice="shared"]');
+      expect(shared?.getAttribute("aria-checked")).toBe("true");
+      expect(shared?.getAttribute("aria-disabled")).toBe("true");
+      expect(container.querySelector('[data-slot="install-draft-empty"]')).toBeNull();
+      expect(container.textContent).not.toContain(t("en", "apps.installFlow.draftEmpty"));
+    });
+
+    const legacy = renderView(
+      servedSetup({
+        app: card({
+          installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+        }),
+        can_manage: false,
+        shared_bot_allowed: true,
+        selected_bot_ids: [],
+        bots: [MEMBER_SHARED],
+      }),
+      [],
+    );
+    await withMarkup(legacy, (container) => {
+      expect(container.querySelector('[data-slot="install-draft"]')).toBeNull();
+      expect(container.textContent).not.toContain(t("en", "apps.installFlow.draftEmpty"));
+    });
+  });
+
+  test("member-readonly streamlined advanced-config Create bot trigger is disabled", async () => {
+    const page = await mountController(memberStreamlinedRaw(), MEMBER_BOOT);
+    try {
+      await page.mount();
+      const details = page.container.querySelector('[data-slot="install-advanced-config"]');
+      expect(details).not.toBeNull();
+      expect((details?.querySelector("fieldset") as HTMLFieldSetElement | null)?.disabled).toBe(true);
+      const trigger = [...details!.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "bots.create.open"),
+      ) as HTMLButtonElement | undefined;
+      expect(trigger).toBeDefined();
+      expect(trigger!.disabled).toBe(true);
+      await act(async () => {
+        trigger!.click();
+      });
+      expect(page.container.ownerDocument.querySelectorAll('[role="dialog"]')).toHaveLength(0);
+    } finally {
+      await page.close();
     }
   });
 });

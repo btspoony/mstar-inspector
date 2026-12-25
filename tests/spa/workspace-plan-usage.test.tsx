@@ -259,8 +259,9 @@ describe("WorkspacePlanUsage — commercial states", () => {
       expect(text).toContain(t("zh_CN", "workspace.planUsageAllowanceHeading"));
       expect(text).toContain("68.00 Credits");
       expect(text).toContain(t("zh_CN", "workspace.planUsageUsedOfTotal", { used: "32.00", total: "100.00" }));
-      expect(text).toContain(t("zh_CN", "workspace.usageNotInPlan"));
-      expect(text).toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
+      expect(text).not.toContain(t("zh_CN", "workspace.usageNotInPlan"));
+      expect(text).not.toContain(t("zh_CN", "workspace.usageNotInPlanHint"));
+      expect(view.node.querySelector('[data-slot="plan-usage-breakdown-shared"]')).toBeNull();
       expect(text).toContain(t("zh_CN", "workspace.planUsageOwnLabel"));
       expect(text).toContain("640");
       expect(text).toContain("32.00 Credits");
@@ -1494,16 +1495,49 @@ describe("WorkspacePlanUsage — p1 parity", () => {
         await click(view.win, trigger);
         const tooltip = view.win.document.querySelector('[role="tooltip"]');
         expect(tooltip).not.toBeNull();
+        expect(tooltip?.textContent).not.toContain("excludes shared bots");
+        expect(tooltip?.textContent).not.toContain("不包含共享机器人");
         if (locale === "zh_CN") {
-          expect(tooltip?.textContent).toContain("免费版不包含共享机器人");
+          expect(tooltip?.textContent).toContain("共享机器人");
           expect(tooltip?.textContent).not.toContain("0.25");
         } else {
           expect(tooltip?.textContent).toContain("reserved");
-          expect(tooltip?.textContent).toMatch(/Free.*not include shared bots|Free excludes shared bots/);
+          expect(tooltip?.textContent).toContain("eligible");
           expect(tooltip?.textContent).not.toContain("0.25");
         }
       } finally {
         await view.close();
+      }
+
+      // Free with eligible shared_bot_eligibility renders the Eligible pill and no exclusion copy.
+      const eligibleView = await mount({
+        locale,
+        planId: "free",
+        respond: defaultHandler({
+          usage: usagePayload({
+            plan: { id: "free", name: "Free" },
+            shared_bot_eligibility: {
+              allowed: true,
+              reason: "eligible",
+              minGithubAgeDays: 30,
+              currentAccountAgeDays: 45,
+              remainingDays: 0,
+            },
+          }),
+          billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+        }),
+      });
+      try {
+        expect(eligibleView.node.querySelector('[data-slot="plan-usage-eligibility"]')).not.toBeNull();
+        const trigger = eligibleView.buttonByText(t(locale, "workspace.planUsageAccountingButton"));
+        expect(trigger).not.toBeNull();
+        await click(eligibleView.win, trigger);
+        const tooltip = eligibleView.win.document.querySelector('[role="tooltip"]');
+        expect(tooltip).not.toBeNull();
+        expect(tooltip?.textContent).not.toContain("excludes shared bots");
+        expect(tooltip?.textContent).not.toContain("不包含共享机器人");
+      } finally {
+        await eligibleView.close();
       }
     }
 
@@ -2032,6 +2066,432 @@ describe("Plan & Usage ?billing=topup_complete bounded auto-poll and Return-to-P
       }
     } finally {
       jest.useRealTimers();
+    }
+  });
+});
+
+const estimatesFixture = (overrides: Record<string, unknown> = {}) => ({
+  byokRateBps: 1250,
+  shared: {
+    quick: { costMicros: 1_000_000, reviews: 100 },
+    standard: { costMicros: 2_000_000, reviews: 50 },
+    deep: { costMicros: 4_000_000, reviews: 25 },
+  },
+  byok: {
+    quick: { costMicros: 80_000, reviews: 1_250 },
+    standard: { costMicros: 160_000, reviews: 625 },
+    deep: { costMicros: 320_000, reviews: 312 },
+  },
+  ...overrides,
+});
+
+const eligibilityFixture = (overrides: Record<string, unknown> = {}) => ({
+  allowed: true,
+  reason: "eligible",
+  minGithubAgeDays: 30,
+  currentAccountAgeDays: 45,
+  remainingDays: 0,
+  ...overrides,
+});
+
+describe("WorkspacePlanUsage — Task 5 estimates strip and Free eligibility pill", () => {
+  test("Free and Pro render the full ReviewEstimateStrip between AllowanceCard and UsageBreakdownCard with live Standard and three tiers, no RP", async () => {
+    for (const planId of ["free", "pro"]) {
+      const view = await mount({
+        locale: "en",
+        planId,
+        respond: defaultHandler({
+          usage: usagePayload({
+            plan: { id: planId, name: planId === "free" ? "Free" : "Pro" },
+            review_estimates: estimatesFixture({ byokRateBps: 800 }),
+            shared_bot_eligibility: eligibilityFixture(),
+          }),
+          billing: billingPayload({ plan: { id: planId, name: planId === "free" ? "Free" : "Pro" } }),
+        }),
+      });
+      try {
+        const strip = view.node.querySelector('[data-slot="review-estimate-strip"][data-variant="full"]');
+        expect(strip).not.toBeNull();
+        const root = view.node.querySelector('[data-slot="plan-usage"]')!;
+        const order = [...root.children].map((el) => el.getAttribute("data-slot"));
+        expect(order.indexOf("plan-usage-estimate")).toBeGreaterThan(order.indexOf("plan-usage-allowance"));
+        expect(order.indexOf("plan-usage-estimate")).toBeLessThan(order.indexOf("plan-usage-breakdown"));
+
+        const text = strip!.textContent ?? "";
+        expect(text).toContain(t("en", "onboarding.standardReviewsSummary", { count: 50 }));
+        expect(text).toContain(t("en", "onboarding.standardReviewsSummary", { count: 625 }));
+        expect(text).toContain("2.00 Credits/review");
+        expect(text).toContain("0.16 Credits/review");
+        for (const tier of ["quick", "standard", "deep"] as const) {
+          const row = strip!.querySelector(`[data-tier="${tier}"]`);
+          expect(row).not.toBeNull();
+          const tierLabel =
+            tier === "quick" ? "onboarding.tierQuick" : tier === "standard" ? "onboarding.tierStandard" : "onboarding.tierDeep";
+          expect(row!.textContent).toContain(t("en", tierLabel));
+        }
+        expect(strip!.querySelector('[data-tier="quick"]')!.textContent).toContain("100");
+        expect(strip!.querySelector('[data-tier="deep"]')!.textContent).toContain("25");
+        expect(view.text()).not.toMatch(/\bRP\b/);
+
+        const details = strip!.querySelector("details");
+        expect(details).not.toBeNull();
+        expect(details!.hasAttribute("open")).toBe(false);
+        expect(details!.querySelector("summary")?.textContent).toBe(
+          t("en", "onboarding.planBreakdownSummary"),
+        );
+        expect(strip!.querySelector(".grid > div:last-child")?.firstElementChild?.textContent).toBe(
+          t("en", "onboarding.byokColumnWithRate", { rate: "8" }),
+        );
+        expect([...strip!.querySelectorAll("thead th")].at(-1)?.textContent).toBe(
+          t("en", "onboarding.byokCostColumnWithRate", { rate: "8" }),
+        );
+      } finally {
+        await view.close();
+      }
+    }
+
+    const fivePercent = await mount({
+      locale: "en",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "pro", name: "Pro" },
+          review_estimates: estimatesFixture({ byokRateBps: 500 }),
+          shared_bot_eligibility: eligibilityFixture(),
+        }),
+        billing: billingPayload({ plan: { id: "pro", name: "Pro" } }),
+      }),
+    });
+    try {
+      const strip = fivePercent.node.querySelector('[data-slot="review-estimate-strip"]')!;
+      const byokTitle = strip.querySelector(".grid > div:last-child")?.firstElementChild?.textContent;
+      const byokHeader = [...strip.querySelectorAll("thead th")].at(-1)?.textContent;
+      expect(byokTitle).toBe(t("en", "onboarding.byokColumnWithRate", { rate: "5" }));
+      expect(byokTitle).toContain("5% rate");
+      expect(byokHeader).toBe(t("en", "onboarding.byokCostColumnWithRate", { rate: "5" }));
+      expect(byokHeader).toContain("(5%)");
+    } finally {
+      await fivePercent.close();
+    }
+  });
+
+  test("changing review_estimates fixture numbers changes the rendered strip numbers (zero hardcoding)", async () => {
+    const view = await mount({
+      locale: "zh_CN",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          review_estimates: {
+            byokRateBps: 800,
+            shared: {
+              quick: { costMicros: 3_300_000, reviews: 71 },
+              standard: { costMicros: 4_400_000, reviews: 137 },
+              deep: { costMicros: 6_600_000, reviews: 41 },
+            },
+            byok: {
+              quick: { costMicros: 210_000, reviews: 1_111 },
+              standard: { costMicros: 330_000, reviews: 2_222 },
+              deep: { costMicros: 420_000, reviews: 1_333 },
+            },
+          },
+        }),
+      }),
+    });
+    try {
+      const strip = view.node.querySelector('[data-slot="review-estimate-strip"]')!;
+      const text = strip.textContent ?? "";
+      expect(text).toContain(t("zh_CN", "onboarding.standardReviewsSummary", { count: 137 }));
+      expect(text).toContain(t("zh_CN", "onboarding.standardReviewsSummary", { count: 2222 }));
+      expect(text).toContain("4.40");
+      expect(text).toContain("0.33");
+      expect(strip.querySelector('[data-tier="quick"]')!.textContent).toContain("71");
+      expect(strip.querySelector('[data-tier="deep"]')!.textContent).toContain("41");
+      expect(view.text()).not.toMatch(/\bRP\b/);
+    } finally {
+      await view.close();
+    }
+  });
+
+  test("absent or null review_estimates renders no estimate strip (absent-field fixtures keep working)", async () => {
+    for (const extra of [{}, { review_estimates: null }]) {
+      const view = await mount({
+        locale: "en",
+        planId: "pro",
+        respond: defaultHandler({ usage: usagePayload(extra) }),
+      });
+      try {
+        expect(view.node.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+        expect(view.node.querySelector('[data-slot="plan-usage-estimate"]')).toBeNull();
+        expect(view.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
+        expect(view.text()).not.toContain("Credits/review");
+        expect(view.text()).not.toContain("单次");
+      } finally {
+        await view.close();
+      }
+    }
+  });
+
+  test("Unlimited and self-hosted render no estimate strip even when review_estimates is non-null; self-hosted makes zero billing requests", async () => {
+    const unlimited = await mount({
+      locale: "en",
+      planId: "unlimited",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "unlimited", name: "Unlimited" },
+          review_estimates: estimatesFixture(),
+        }),
+      }),
+    });
+    try {
+      expect(unlimited.node.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+      expect(unlimited.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
+      expect(unlimited.text()).not.toContain("Credits");
+      expect(unlimited.text()).not.toMatch(/\bRP\b/);
+    } finally {
+      await unlimited.close();
+    }
+
+    const selfHosted = await mount({
+      locale: "en",
+      deploymentMode: "self-hosted",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          review_estimates: estimatesFixture(),
+          shared_bot_eligibility: eligibilityFixture(),
+        }),
+      }),
+    });
+    try {
+      expect(selfHosted.node.querySelector('[data-slot="review-estimate-strip"]')).toBeNull();
+      expect(selfHosted.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
+      expect(selfHosted.text()).not.toContain("Credits");
+      expect(selfHosted.text()).not.toMatch(/\bRP\b/);
+      expect(selfHosted.calls.filter((call) => call.url.includes("/api/billing"))).toEqual([]);
+      expect(selfHosted.calls.map((call) => call.url)).toEqual([`${BASE}/api/settings/review-usage`]);
+    } finally {
+      await selfHosted.close();
+    }
+  });
+
+  test("Plan & Usage renders server-derived BYOK advantage pill and omits it when shared Standard count is 0", async () => {
+    const free = await mount({
+      locale: "en",
+      planId: "free",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "free", name: "Free" },
+          review_estimates: estimatesFixture(),
+          shared_bot_eligibility: eligibilityFixture(),
+        }),
+        billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+      }),
+    });
+    try {
+      const pill = free.node.querySelector('[data-slot="plan-usage-byok-advantage"]');
+      expect(pill).not.toBeNull();
+      expect(pill?.textContent).toBe("BYOK ~12.5×");
+      expect(pill?.closest('[data-slot="plan-usage-estimate"]')).not.toBeNull();
+    } finally {
+      await free.close();
+    }
+
+    const nonStandard = await mount({
+      locale: "zh_CN",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          review_estimates: {
+            ...estimatesFixture(),
+            shared: {
+              ...estimatesFixture().shared,
+              standard: { costMicros: 2_000_000, reviews: 100 },
+            },
+            byok: {
+              ...estimatesFixture().byok,
+              standard: { costMicros: 160_000, reviews: 333 },
+            },
+          },
+        }),
+      }),
+    });
+    try {
+      const pill = nonStandard.node.querySelector('[data-slot="plan-usage-byok-advantage"]');
+      expect(pill?.textContent).toBe("BYOK 约 3.33×");
+    } finally {
+      await nonStandard.close();
+    }
+
+    const zeroShared = await mount({
+      locale: "en",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({
+          review_estimates: {
+            ...estimatesFixture(),
+            shared: {
+              ...estimatesFixture().shared,
+              standard: { costMicros: 2_000_000, reviews: 0 },
+            },
+          },
+        }),
+      }),
+    });
+    try {
+      expect(zeroShared.node.querySelector('[data-slot="review-estimate-strip"]')).not.toBeNull();
+      expect(zeroShared.node.querySelector('[data-slot="plan-usage-byok-advantage"]')).toBeNull();
+    } finally {
+      await zeroShared.close();
+    }
+  });
+
+  test("Free eligibility pill renders all four reasons with semantic StatusBadge tones and dynamic days in EN and ZH", async () => {
+    const cases = [
+      {
+        reason: "eligible",
+        allowed: true,
+        currentAccountAgeDays: 45,
+        remainingDays: 0,
+        tone: "success",
+        copy: (locale: Locale) =>
+          t(locale, "workspace.planUsageEligibilityEligible", { minDays: 30 }),
+      },
+      {
+        reason: "account_too_new",
+        allowed: false,
+        currentAccountAgeDays: 25,
+        remainingDays: 5,
+        tone: "danger",
+        copy: (locale: Locale) =>
+          t(locale, "workspace.planUsageEligibilityTooNew", { minDays: 30, remainingDays: 5 }),
+      },
+      {
+        reason: "account_age_unverified",
+        allowed: false,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+        tone: "warn",
+        copy: (locale: Locale) => t(locale, "workspace.planUsageEligibilityUnverified"),
+      },
+      {
+        reason: "disabled_by_platform",
+        allowed: false,
+        currentAccountAgeDays: 90,
+        remainingDays: 0,
+        tone: "neutral",
+        copy: (locale: Locale) => t(locale, "workspace.planUsageEligibilityPaused"),
+      },
+    ] as const;
+
+    for (const locale of ["en", "zh_CN"] as const) {
+      for (const entry of cases) {
+        const view = await mount({
+          locale,
+          planId: "free",
+          respond: defaultHandler({
+            usage: usagePayload({
+              plan: { id: "free", name: "Free" },
+              shared_bot_eligibility: eligibilityFixture({
+                allowed: entry.allowed,
+                reason: entry.reason,
+                currentAccountAgeDays: entry.currentAccountAgeDays,
+                remainingDays: entry.remainingDays,
+              }),
+            }),
+            billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+          }),
+        });
+        try {
+          const pill = view.node.querySelector('[data-slot="plan-usage-eligibility"]');
+          expect(pill).not.toBeNull();
+          expect(pill!.textContent).toBe(entry.copy(locale));
+          expect(pill!.querySelector(`[data-slot="status-badge"][data-tone="${entry.tone}"]`)).not.toBeNull();
+          expect(pill!.closest('[data-slot="plan-usage-hero"]')).not.toBeNull();
+          expect(view.text()).not.toMatch(/\bRP\b/);
+        } finally {
+          await view.close();
+        }
+      }
+    }
+  });
+
+  test("eligibility pill only renders for Free with shared_bot_eligibility present", async () => {
+    const pro = await mount({
+      locale: "en",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({ shared_bot_eligibility: eligibilityFixture() }),
+      }),
+    });
+    try {
+      expect(pro.node.querySelector('[data-slot="plan-usage-eligibility"]')).toBeNull();
+    } finally {
+      await pro.close();
+    }
+
+    const freeAbsent = await mount({
+      locale: "en",
+      planId: "free",
+      respond: defaultHandler({
+        usage: usagePayload({ plan: { id: "free", name: "Free" } }),
+        billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+      }),
+    });
+    try {
+      expect(freeAbsent.node.querySelector('[data-slot="plan-usage-eligibility"]')).toBeNull();
+      expect(freeAbsent.node.querySelector('[data-slot="plan-usage-hero"]')).not.toBeNull();
+    } finally {
+      await freeAbsent.close();
+    }
+  });
+
+  test("ineligible Free omits the shared breakdown row and uses danger tone for account_too_new while Pro keeps it", async () => {
+    const tooNew = await mount({
+      locale: "en",
+      planId: "free",
+      respond: defaultHandler({
+        usage: usagePayload({
+          plan: { id: "free", name: "Free" },
+          sharedBot: "not-in-plan",
+          sharedReviews: 0,
+          shared_bot_eligibility: eligibilityFixture({
+            allowed: false,
+            reason: "account_too_new",
+            currentAccountAgeDays: 5,
+            remainingDays: 25,
+          }),
+        }),
+        billing: billingPayload({ plan: { id: "free", name: "Free" } }),
+      }),
+    });
+    try {
+      expect(tooNew.node.querySelector('[data-slot="plan-usage-breakdown"]')).not.toBeNull();
+      expect(tooNew.node.querySelector('[data-slot="plan-usage-breakdown-shared"]')).toBeNull();
+      expect(tooNew.text()).not.toContain(t("en", "workspace.usageNotInPlan"));
+      expect(tooNew.text()).not.toContain(t("en", "workspace.usageNotInPlanHint"));
+      expect(tooNew.text()).toContain(t("en", "workspace.planUsageOwnLabel"));
+      const pill = tooNew.node.querySelector('[data-slot="plan-usage-eligibility"]');
+      expect(pill?.querySelector('[data-slot="status-badge"][data-tone="danger"]')).not.toBeNull();
+      expect(pill?.textContent).toBe(
+        t("en", "workspace.planUsageEligibilityTooNew", { minDays: 30, remainingDays: 25 }),
+      );
+    } finally {
+      await tooNew.close();
+    }
+
+    const pro = await mount({
+      locale: "en",
+      planId: "pro",
+      respond: defaultHandler({
+        usage: usagePayload({ sharedBot: "not-in-plan", sharedReviews: 0 }),
+      }),
+    });
+    try {
+      expect(pro.node.querySelector('[data-slot="plan-usage-breakdown-shared"]')).not.toBeNull();
+      expect(pro.text()).toContain(t("en", "workspace.usageNotInPlan"));
+      expect(pro.text()).toContain(t("en", "workspace.usageNotInPlanHint"));
+    } finally {
+      await pro.close();
     }
   });
 });

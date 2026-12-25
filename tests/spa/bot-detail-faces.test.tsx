@@ -3,8 +3,8 @@
  * stubbed network and assert the face contract end to end:
  *
  *   owner    — 概览/配置 tabs, the full config machinery, pricing and archive;
- *   consumer — no tab bar, a read-only notice, and NONE of the owner's
- *              provider/seat/chain/pricing machinery (absence, not disabled);
+ *   consumer — no tab bar, a read-only notice for shared bots, and NONE of the
+ *              owner's provider/seat/chain/pricing machinery (absence, not disabled);
  *   unshared — the multiplier is ×1, disabled, with the shared-only note;
  *   archived — the banner to both faces, restore for the owner, a locked
  *              config face, and nothing at all for the consumer.
@@ -176,14 +176,15 @@ describe("the owner face", () => {
       expect(text).toContain(t("en", "bots.fieldCapability"));
       expect(text).toContain(t("en", "bots.fieldMounted"));
       expect(text).toContain(t("en", "bots.fieldSharing"));
-      // 配置: identity, pricing, providers, chains, seats, runtime, danger zone.
+      // 配置: identity, pricing, providers, chains, seats, danger zone.
       expect(text).toContain(t("en", "botDetail.identity.title"));
       expect(text).toContain(t("en", "botDetail.share.title"));
       expect(text).toContain(t("en", "botDetail.overrides.title"));
       expect(text).toContain(t("en", "settings.providers.title"));
       expect(text).toContain(t("en", "settings.modelChains"));
       expect(text).toContain(t("en", "settings.seats"));
-      expect(text).toContain(t("en", "settings.runtimeHarness"));
+      expect(text).not.toContain(t("en", "settings.runtimeHarness"));
+      expect(text).not.toContain(t("en", "bots.capabilitySandbox", { id: "omp" }));
       expect(text).toContain(t("en", "botDetail.archive.dangerTitle"));
       // The common header carries the mount identity: the name, the muted
       // internal id, and the provider workspace — visible chrome, not a URL.
@@ -385,7 +386,7 @@ describe("the consumer face", () => {
       expect(face.container.querySelector('[role="tablist"]')).toBeNull();
       expect(face.container.querySelector(`input[aria-label="${t("en", "botDetail.share.multiplier")}"]`)).toBeNull();
       expect(face.text()).not.toContain(t("en", "botDetail.share.switch"));
-      expect(face.text()).toContain(t("en", "botDetail.consumer.readOnlyNotice"));
+      expect(face.text()).not.toContain(t("en", "botDetail.consumer.readOnlyNotice"));
     } finally {
       await face.close();
     }
@@ -526,9 +527,9 @@ describe("a confirmed archive whose re-read fails", () => {
     );
     try {
       const labels = [...face.container.querySelectorAll("button")].map((button) => button.textContent);
-      // 基本信息, 共享与定价, quota overrides, runtime harness, model chain and
-      // seats each carry their own save, spelled by the generic key in both dictionaries.
-      expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(6);
+      // 基本信息, 共享与定价, quota overrides, model chain and seats each
+      // carry their own save, spelled by the generic key in both dictionaries.
+      expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(5);
       expect(t("zh_CN", "common.save").length).toBeGreaterThan(0);
     } finally {
       await face.close();
@@ -735,7 +736,7 @@ describe("ceiling semantics follow ownership, not manage permission", () => {
       expect(text).not.toContain(t("en", "bots.monthUnknown"));
       // Still the read-only face: the ceiling fact does not hand out controls.
       expect(face.container.querySelector('[role="tablist"]')).toBeNull();
-      expect(text).toContain(t("en", "botDetail.consumer.readOnlyNotice"));
+      expect(text).not.toContain(t("en", "botDetail.consumer.readOnlyNotice"));
     } finally {
       await face.close();
     }

@@ -192,7 +192,9 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       <div className="flex flex-col gap-6">
         {header}
         {archived ? <PageNotice kind="warn" message={t(locale, "botDetail.archive.consumerBanner")} /> : null}
-        <p className="text-sm text-muted-foreground">{t(locale, "botDetail.consumer.readOnlyNotice")}</p>
+        {owned ? null : (
+          <p className="text-sm text-muted-foreground">{t(locale, "botDetail.consumer.readOnlyNotice")}</p>
+        )}
         {readOnlySections}
       </div>
     );
@@ -323,7 +325,6 @@ function BotCapabilitySection({
     <FlowSection title={t(locale, "bots.fieldCapability")}>
       <ul className="flex flex-col gap-1 text-sm">
         <li>{capabilityDefault}</li>
-        <li>{t(locale, "bots.capabilitySandbox", { id: payload.app.sandbox_image_id || "—" })}</li>
         <li>
           {t(locale, "bots.fieldMultiplier")}: ×
           {effectiveMultiplier(payload.owned === true, payload.app.scope, payload.app.multiplier ?? 1)}

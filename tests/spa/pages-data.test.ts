@@ -26,8 +26,14 @@ import {
   parseInvites,
   parseInsightsSearch,
   parseMembers,
+  parseQuickSetupCreate,
+  parseQuickSetupVerify,
+  parseReviewEstimates,
   parseReviewUsage,
   parseSettings,
+  parseSetupAdmitState,
+  parseSetupComplete,
+  parseSharedBotEligibility,
   parseTokenUsage,
   parseUsableBots,
   parseProviderCatalog,
@@ -44,6 +50,10 @@ import {
   type AppChainEntry,
   type AppChainSavePayload,
   type InstallationBotChoice,
+  type QuickSetupVerifyResult,
+  type SetupAdmitState,
+  type SetupCompleteResult,
+  type SharedBotEligibility,
   type CatalogProvider,
   type ConfiguredProvider,
   type ModelChainEntry,
@@ -1829,5 +1839,232 @@ describe("token usage payload parser", () => {
       }),
     ).toBeNull();
     expect(parseTokenUsage({ ...VALID, buckets: [{ provider: "ark", ...TOTALS }] })).toBeNull();
+  });
+});
+
+describe("onboarding contract parsers", () => {
+  const estimates = {
+    byokRateBps: 800,
+    shared: {
+      quick: { costMicros: 50_000, reviews: 200 },
+      standard: { costMicros: 100_000, reviews: 100 },
+      deep: { costMicros: 400_000, reviews: 25 },
+    },
+    byok: {
+      quick: { costMicros: 10_000, reviews: 1000 },
+      standard: { costMicros: 40_000, reviews: 250 },
+      deep: { costMicros: 160_000, reviews: 62 },
+    },
+  };
+  const eligibility: SharedBotEligibility = {
+    allowed: false,
+    reason: "account_too_new",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 5,
+    remainingDays: 25,
+  };
+  const admitRepo = { repo_id: 101, owner: "acme", name: "web", alreadyAdded: false };
+  const admitState: SetupAdmitState = {
+    status: "ready",
+    repositories: [admitRepo],
+    excludedNonAdminCount: 2,
+    excludedOtherWorkspaceCount: 1,
+    precheckDefault: true,
+  };
+  const installation: AppInstallation = {
+    state: "installed",
+    next_step: null,
+    confirmed: true,
+    ready_bot_count: 1,
+  };
+
+  test("parseReviewEstimates accepts null (no estimates) and valid tier numbers including zero", () => {
+    expect(parseReviewEstimates(null)).toBeNull();
+    expect(parseReviewEstimates(estimates)).toEqual(estimates);
+    const zero = {
+      byokRateBps: 0,
+      shared: {
+        quick: { costMicros: 0, reviews: 0 },
+        standard: { costMicros: 0, reviews: 0 },
+        deep: { costMicros: 0, reviews: 0 },
+      },
+      byok: estimates.byok,
+    };
+    expect(parseReviewEstimates(zero)).toEqual(zero);
+  });
+
+  test("parseReviewEstimates rejects missing tiers and negative, fractional or unsafe integers", () => {
+    expect(parseReviewEstimates({ ...estimates, byok: { ...estimates.byok, deep: undefined } })).toBeNull();
+    for (const bad of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "100", NaN]) {
+      expect(parseReviewEstimates({ ...estimates, byokRateBps: bad }), `byokRateBps ${bad}`).toBeNull();
+      expect(
+        parseReviewEstimates({
+          ...estimates,
+          shared: { ...estimates.shared, standard: { costMicros: bad, reviews: 1 } },
+        }),
+        `costMicros ${bad}`,
+      ).toBeNull();
+      expect(
+        parseReviewEstimates({
+          ...estimates,
+          byok: { ...estimates.byok, quick: { costMicros: 1, reviews: bad } },
+        }),
+        `reviews ${bad}`,
+      ).toBeNull();
+    }
+    for (const bad of [undefined, true, "estimates", [], { ...estimates, shared: null }]) {
+      expect(parseReviewEstimates(bad), String(bad)).toBeNull();
+    }
+  });
+
+  test("parseReviewEstimates recursively rejects RP keys in camelCase, snake_case and acronym runs", () => {
+    for (const payload of [
+      { ...estimates, rp_per_credit: 1000 },
+      { ...estimates, byokRateBps: 800, rp: 1 },
+      { ...estimates, shared: { ...estimates.shared, standard: { ...estimates.shared.standard, baseRp: 5 } } },
+      {
+        ...estimates,
+        byok: {
+          ...estimates.byok,
+          quick: { ...estimates.byok.quick, extra: [{ RPMicros: 10 }] },
+        },
+      },
+    ]) {
+      expect(parseReviewEstimates(payload)).toBeNull();
+    }
+  });
+
+  test("parseSharedBotEligibility accepts the full reason matrix and null age fields", () => {
+    for (const reason of [
+      "eligible",
+      "disabled_by_platform",
+      "account_too_new",
+      "account_age_unverified",
+      "not_in_plan",
+    ] as const) {
+      const allowed = reason === "eligible";
+      const input: SharedBotEligibility = {
+        allowed,
+        reason,
+        minGithubAgeDays: 30,
+        currentAccountAgeDays: reason === "account_age_unverified" ? null : 5,
+        remainingDays: reason === "account_too_new" ? 25 : null,
+      };
+      expect(parseSharedBotEligibility(input)).toEqual(input);
+    }
+    const selfHosted: SharedBotEligibility = { allowed: true, reason: "not_in_plan", minGithubAgeDays: 0, currentAccountAgeDays: null, remainingDays: null };
+    expect(parseSharedBotEligibility(selfHosted)).toEqual(selfHosted);
+    expect(parseSharedBotEligibility(eligibility)).toEqual(eligibility);
+  });
+
+  test("parseSharedBotEligibility rejects malformed fields", () => {
+    for (const bad of [
+      null,
+      [],
+      { ...eligibility, allowed: "false" },
+      { ...eligibility, reason: "too_young" },
+      { ...eligibility, minGithubAgeDays: -1 },
+      { ...eligibility, minGithubAgeDays: 30.5 },
+      { ...eligibility, currentAccountAgeDays: -1 },
+      { ...eligibility, remainingDays: -2 },
+      { ...eligibility, remainingDays: undefined },
+    ]) {
+      expect(parseSharedBotEligibility(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  test("parseSetupAdmitState accepts ready, expired and fallback_required states", () => {
+    for (const status of ["ready", "expired", "fallback_required"] as const) {
+      const input = {
+        ...admitState,
+        status,
+        repositories: [admitRepo, { ...admitRepo, repo_id: 102, alreadyAdded: true }],
+        precheckDefault: status === "ready",
+      };
+      expect(parseSetupAdmitState(input)).toEqual(input);
+    }
+    expect(parseSetupAdmitState({ ...admitState, repositories: [] })).toEqual({
+      ...admitState,
+      repositories: [],
+    });
+  });
+
+  test("parseSetupAdmitState rejects malformed status, repositories and counters", () => {
+    for (const bad of [
+      { ...admitState, status: "pending" },
+      { ...admitState, repositories: [{ ...admitRepo, repo_id: 0 }] },
+      { ...admitState, repositories: [{ ...admitRepo, repo_id: 1.5 }] },
+      { ...admitState, repositories: [{ ...admitRepo, owner: 7 }] },
+      { ...admitState, repositories: [{ ...admitRepo, alreadyAdded: 1 }] },
+      { ...admitState, repositories: {} },
+      { ...admitState, excludedNonAdminCount: -1 },
+      { ...admitState, excludedOtherWorkspaceCount: 1.5 },
+      { ...admitState, precheckDefault: "true" },
+      null,
+    ]) {
+      expect(parseSetupAdmitState(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  test("parseQuickSetupVerify accepts success and failure envelopes", () => {
+    const ok: QuickSetupVerifyResult = { ok: true, models: ["gpt-5.4-mini", "gpt-5.4"], defaultModel: "gpt-5.4-mini" };
+    expect(parseQuickSetupVerify(ok)).toEqual(ok);
+    const fail: QuickSetupVerifyResult = { ok: false, reason: "invalid_key" };
+    expect(parseQuickSetupVerify(fail)).toEqual(fail);
+    for (const bad of [
+      { ok: true, models: [], defaultModel: "gpt-5.4-mini" },
+      { ok: true, models: ["ok", 1], defaultModel: "ok" },
+      { ok: true, models: ["ok"], defaultModel: "" },
+      { ok: true, defaultModel: "ok" },
+      { ok: false },
+      { ok: false, reason: "" },
+      { ok: "true", models: ["ok"], defaultModel: "ok" },
+      null,
+    ]) {
+      expect(parseQuickSetupVerify(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  test("parseQuickSetupCreate accepts bot readiness envelope and rejects drift", () => {
+    const created = {
+      id: "bot-123",
+      name: "OpenAI Bot",
+      readiness: { ready: true, reason: null },
+      defaultChain: "openai/gpt-5.4-mini",
+    };
+    expect(parseQuickSetupCreate(created)).toEqual(created);
+    for (const bad of [
+      { ...created, id: " " },
+      { ...created, name: 42 },
+      { ...created, defaultChain: "" },
+      { ...created, readiness: { ready: true, reason: "unavailable" } },
+      { ...created, readiness: { ready: false, reason: "nope" } },
+      { ...created, readiness: undefined },
+      null,
+    ]) {
+      expect(parseQuickSetupCreate(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  test("parseSetupComplete accepts completed envelope and rejects drift", () => {
+    const complete: SetupCompleteResult = {
+      completed: true,
+      installation,
+      created: [{ target_id: "t1", repo_id: 101, repo_owner: "acme", repo_name: "web" }],
+      duplicates: [],
+      refused: [],
+    };
+    expect(parseSetupComplete(complete)).toEqual(complete);
+    for (const bad of [
+      { ...complete, completed: false },
+      { ...complete, installation: { ...installation, state: "ready" } },
+      { ...complete, installation: null },
+      { ...complete, created: {} },
+      { ...complete, duplicates: null },
+      { ...complete, refused: "none" },
+      null,
+    ]) {
+      expect(parseSetupComplete(bad), JSON.stringify(bad)).toBeNull();
+    }
   });
 });

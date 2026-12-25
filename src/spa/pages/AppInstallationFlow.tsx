@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ExternalLink } from "lucide-react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { Button, FlowSection, StatusBadge, type StatusTone } from "@design-system";
 import { fetchJson, patchJson, postForm } from "../api";
 import { requestOwnership } from "../request-ownership";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
+import { readBoot, type SpaBoot } from "../boot";
+import { effectiveMembership } from "../workspace-memberships";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageNotice, type NoticeKind } from "./PageNotice";
 import { settingsErrorMessage } from "./settings-helpers";
 import { appInstallHref } from "../components/AppInstallIdentity";
 import { CreateBotDialog } from "./BotsPage";
 import { BotSettingsView } from "./BotSettingsPage";
+import { BotCompareCards } from "../components/onboarding/BotCompareCards";
+import { QuickSetupPanel } from "../components/onboarding/QuickSetupPanel";
 import {
-  installationConfirmable,
   installationStepFacts,
   parseAppChainSave,
   parseAppInstallationSetup,
@@ -25,8 +27,12 @@ import {
   type InstallationBotChoice,
   type InstallationStep,
   type ModelOptionGroup,
+  type QuickSetupCreateResult,
+  type SharedBotEligibility,
 } from "./data";
+import { defaultBotChoice, type BotChoice } from "./onboarding-model";
 import { installationContinueHref } from "./app-install-intent";
+import { onboardingNavigation } from "./OnboardingPage";
 /**
  * The C4 setup read: what this App's installation needs NEXT and the Bots the
  * workspace may mount. A body that does not parse is a failed read — never an
@@ -128,6 +134,34 @@ function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
     .filter((bot) => bot.readiness.ready).map((bot) => bot.id);
 }
 
+/**
+ * On a fresh streamlined SaaS install the default shared card preselects its draft
+ * id. Self-hosted never mounts a shared Bot: only served owned ids enter the draft,
+ * defaulting to an already-ready owned Bot when the served chain is empty.
+ */
+function initialInstallationDraft(payload: AppInstallationSetupPayload, selfHosted = false): string[] {
+  if (selfHosted) {
+    const ownedIds = new Set(
+      [...payload.bots, ...payload.retained_bots]
+        .filter((bot) => bot.owned)
+        .map((bot) => bot.id),
+    );
+    const selected = payload.selected_bot_ids.filter((id) => ownedIds.has(id));
+    if (selected.length > 0) return selected;
+    const readyOwned = payload.bots.find((bot) => bot.owned && bot.readiness.ready);
+    return readyOwned !== undefined ? [readyOwned.id] : selected;
+  }
+  if (payload.selected_bot_ids.length > 0) return payload.selected_bot_ids;
+  const readyOwned = payload.bots.find((bot) => bot.owned && bot.readiness.ready);
+  if (payload.shared_bot_eligibility?.allowed !== true) {
+    return readyOwned !== undefined ? [readyOwned.id] : payload.selected_bot_ids;
+  }
+  const shared = payload.bots.find(
+    (bot) => !bot.owned && bot.eligible !== false && bot.readiness.ready,
+  );
+  return shared !== undefined ? [shared.id] : payload.selected_bot_ids;
+}
+
 // ------------------------------------------------------------------ the view
 
 export type InstallationFlowNotice = { kind: NoticeKind; message: string; retry: boolean };
@@ -145,16 +179,23 @@ export function InstallationFlowView({
   notice,
   createEntry = null,
   configPanel = null,
+  deploymentMode: deploymentModeProp,
+  planId: planIdProp,
   onAdd,
   onRemove,
   onMove,
+  onDraftChange,
   onConfigure,
   onConfirm,
   onRetryRead,
   onClose,
+  base: baseProp,
 }: {
   locale: Locale;
   payload: AppInstallationSetupPayload;
+  base?: string;
+  deploymentMode?: SpaBoot["deploymentMode"];
+  planId?: string | null;
   draft: string[];
   busy: boolean;
   notice: InstallationFlowNotice | null;
@@ -172,6 +213,7 @@ export function InstallationFlowView({
   onAdd: (botId: string) => void;
   onRemove: (botId: string) => void;
   onMove: (from: number, to: number) => void;
+  onDraftChange?: (next: string[]) => void;
   /** Open the in-place configuration of a draft row this workspace may still fix. */
   onConfigure: (botId: string) => void;
   onConfirm: () => void;
@@ -186,6 +228,35 @@ export function InstallationFlowView({
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryFailed, setRecoveryFailed] = useState(false);
   const [bindInstallationId, setBindInstallationId] = useState("");
+  // Self-hosted parity with OnboardingPage: an existing ready owned Bot is
+  // selected by default and the new-Bot form stays collapsed until toggled.
+  const [useExistingByok, setUseExistingByok] = useState(true);
+  const [showNewByokForm, setShowNewByokForm] = useState(false);
+  const base = baseProp ?? apiBase();
+  const boot = readBoot();
+  const deploymentMode = deploymentModeProp ?? boot.deploymentMode;
+  const isSelfHosted = deploymentMode === "self-hosted";
+  const workspaceRef = base.startsWith("/dashboard/") ? base.slice("/dashboard/".length) : null;
+  const planId =
+    planIdProp !== undefined
+      ? planIdProp
+      : isSelfHosted
+        ? null
+        : (effectiveMembership(boot, workspaceRef)?.planId ?? null);
+  const streamlined =
+    payload.shared_bot_eligibility !== undefined || payload.review_estimates !== undefined;
+  const sharedEligibility: SharedBotEligibility = payload.shared_bot_eligibility ?? {
+    allowed: payload.shared_bot_allowed,
+    reason: payload.shared_bot_allowed ? "eligible" : "not_in_plan",
+    minGithubAgeDays: 0,
+    currentAccountAgeDays: null,
+    remainingDays: null,
+  };
+  const [botChoice, setBotChoice] = useState<BotChoice>(() =>
+    isSelfHosted ? "byok" : defaultBotChoice(sharedEligibility),
+  );
+  const activeChoice: BotChoice = isSelfHosted ? "byok" : botChoice;
+  const [createdBot, setCreatedBot] = useState<QuickSetupCreateResult | null>(null);
   const authorizeHref = (body: string, key: "authorize_url"): string | null => {
     try {
       const value = (JSON.parse(body) as Record<string, unknown>)[key];
@@ -259,9 +330,40 @@ export function InstallationFlowView({
     (payload.connect_available || payload.legacy_bind_available);
   const installHref = appInstallHref(app.slug);
   const readyBots = payload.bots.filter((bot) => bot.readiness.ready);
-  const addable = readyBots.filter((bot) => !draft.includes(bot.id));
-  const confirmable = installationConfirmable(payload, draft) && !busy;
+  const isLockedShared = (bot: InstallationBotChoice): boolean =>
+    !bot.owned &&
+    payload.shared_bot_eligibility !== undefined &&
+    (payload.shared_bot_eligibility.allowed === false || bot.eligible === false);
+  const existingByokBot = payload.bots.find((bot) => bot.owned && bot.readiness.ready) ?? null;
+  const addable = readyBots.filter(
+    (bot) =>
+      !draft.includes(bot.id) &&
+      !isLockedShared(bot) &&
+      (!isSelfHosted || bot.owned) &&
+      !(isSelfHosted && existingByokBot !== null && bot.id === existingByokBot.id),
+  );
+  const confirmReadyIds = new Set(
+    [...payload.bots, ...payload.retained_bots]
+      .filter((bot) => bot.readiness.ready && (!isSelfHosted || bot.owned))
+      .map((bot) => bot.id),
+  );
+  // A just-created 1-Paste Bot is ready by its create response; its id joins the
+  // server's list on the refresh onRetryRead starts, without gating on that read.
+  if (createdBot !== null && createdBot.readiness.ready) confirmReadyIds.add(createdBot.id);
+  const confirmable =
+    canManage && !busy && draft.length > 0 && draft.every((id) => confirmReadyIds.has(id));
   const byId = new Map([...payload.bots, ...payload.retained_bots].map((bot) => [bot.id, bot]));
+  const firstSharedBot = payload.bots.find((bot) => !bot.owned) ?? null;
+  const configurableOwnedBot = payload.bots.find((bot) => bot.owned && bot.can_manage) ?? null;
+  const replaceDraft = (next: string[]): void => {
+    if (!canManage) return;
+    if (onDraftChange !== undefined) {
+      onDraftChange(next);
+      return;
+    }
+    for (const id of draft) if (!next.includes(id)) onRemove(id);
+    for (const id of next) if (!draft.includes(id)) onAdd(id);
+  };
   return (
     <div
       data-slot="installation-flow"
@@ -312,8 +414,6 @@ export function InstallationFlowView({
               <a
                 data-slot="install-github"
                 href={installHref}
-                target="_blank"
-                rel="noopener noreferrer"
                 className="inline-flex w-fit items-center gap-1.5 text-sm text-primary hover:underline"
                 aria-label={t(locale, "settings.installLinkAria", {
                   link: t(locale, "settings.installLink"),
@@ -321,7 +421,6 @@ export function InstallationFlowView({
                 })}
               >
                 {t(locale, "settings.installLink")}
-                <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               </a>
               <span className="text-xs text-muted-foreground">
                 {t(locale, "apps.installReturnHint")}
@@ -384,7 +483,11 @@ export function InstallationFlowView({
           status={steps.bots}
           title={t(locale, "apps.installFlow.stepBots")}
         >
-          {payload.shared_bot_allowed ? null : (
+          {streamlined ||
+          payload.shared_bot_allowed ||
+          deploymentMode === "self-hosted" ||
+          planId === "unlimited" ||
+          payload.review_estimates === null ? null : (
             <div
               data-slot="install-free-callout"
               role="note"
@@ -437,8 +540,105 @@ export function InstallationFlowView({
                   {t(locale, "apps.installFlow.refreshRead")}
                 </Button>
               </div>
+              {streamlined ? (
+                <div data-slot="install-bot-choice" className="flex flex-col gap-3">
+                  {isSelfHosted ? null : (
+                    <p className="text-xs text-muted-foreground">
+                      {t(locale, "apps.installFlow.streamlinedHint")}
+                    </p>
+                  )}
+                  <BotCompareCards
+                    locale={locale}
+                    base={base}
+                    selfHosted={isSelfHosted}
+                    eligibility={sharedEligibility}
+                    estimates={isSelfHosted ? null : (payload.review_estimates ?? null)}
+                    showFreeHint={!isSelfHosted && planId === "free"}
+                    selected={activeChoice}
+                    onSelect={(next) => {
+                      if (next === activeChoice) return;
+                      setBotChoice(next);
+                      if (!canManage) return;
+                      if (next === "shared") {
+                        const target = payload.bots.find(
+                          (bot) => !bot.owned && bot.readiness.ready && !isLockedShared(bot),
+                        );
+                        replaceDraft(target !== undefined ? [target.id] : []);
+                      } else {
+                        replaceDraft(existingByokBot !== null ? [existingByokBot.id] : []);
+                      }
+                    }}
+                    readOnly={!canManage}
+                    existingByokBot={existingByokBot === null ? null : { id: existingByokBot.id, name: existingByokBot.name }}
+                    existingByokSelected={existingByokBot !== null ? useExistingByok : undefined}
+                    existingByokShowNewForm={existingByokBot !== null ? showNewByokForm : undefined}
+                    sharedBotName={isSelfHosted ? undefined : firstSharedBot?.name}
+                    sharedBotMultiplier={isSelfHosted ? null : (firstSharedBot?.multiplier ?? null)}
+                    onUseExistingByok={() => {
+                      setBotChoice("byok");
+                      if (existingByokBot !== null) replaceDraft([existingByokBot.id]);
+                      setUseExistingByok(true);
+                      setShowNewByokForm(false);
+                    }}
+                    onToggleExistingByokNew={
+                      existingByokBot !== null
+                        ? () => {
+                            if (!canManage) return;
+                            setShowNewByokForm((prev) => {
+                              const next = !prev;
+                              setUseExistingByok(!next);
+                              return next;
+                            });
+                          }
+                        : undefined
+                    }
+                    onUpgrade={() => onboardingNavigation.assign(`${base}/settings?tab=plan-usage`)}
+                    onReverify={() => void startConnect()}
+                  />
+                  {recoveryFailed && !githubRecovery ? (
+                    <p role="status" className="text-sm text-(--tone-warn-fg)">
+                      {t(locale, "settings.installConnectFailed")}
+                    </p>
+                  ) : null}
+                  {activeChoice === "byok" && (existingByokBot === null || showNewByokForm) ? (
+                    <QuickSetupPanel
+                      locale={locale}
+                      base={base}
+                      readOnly={!canManage || busy}
+                      onReady={(result) => {
+                        setCreatedBot(result);
+                        replaceDraft([result.id]);
+                        setUseExistingByok(false);
+                        setShowNewByokForm(true);
+                        onRetryRead();
+                      }}
+                      onAdvanced={
+                        configurableOwnedBot === null
+                          ? undefined
+                          : () => onConfigure(configurableOwnedBot.id)
+                      }
+                    />
+                  ) : null}
+                </div>
+              ) : null}
               {configPanel}
-              {readyBots.length === 0 && configPanel === null ? (
+              {streamlined && configPanel === null ? (
+                <details
+                  data-slot="install-advanced-config"
+                  className="rounded-md border border-border p-3"
+                >
+                  <summary className="cursor-pointer text-sm font-medium">
+                    {t(locale, "apps.installFlow.advancedConfig")}
+                  </summary>
+                  <fieldset
+                    disabled={!canManage}
+                    className="m-0 mt-3 flex min-w-0 flex-col gap-2 border-0 p-0"
+                  >
+                    {createEntry}
+                  </fieldset>
+                </details>
+              ) : null}
+              {!streamlined && readyBots.length === 0 && configPanel === null ? (
                 // Nothing to mount yet: creation and configuration happen
                 // HERE, in place. The entry creates a Bot (or resumes one of
                 // this workspace's own unready Bots the read already lists)
@@ -471,6 +671,7 @@ export function InstallationFlowView({
                   </ul>
                 </div>
               ) : null}
+              {canManage || draft.length > 0 ? (
               <div data-slot="install-draft" className="flex flex-col gap-2">
                 <p className="text-sm font-medium">{t(locale, "apps.installFlow.draftTitle")}</p>
                 <p className="text-xs text-muted-foreground">
@@ -495,7 +696,9 @@ export function InstallationFlowView({
                           <span className="text-xs text-muted-foreground tabular-nums">
                             {index + 1}
                           </span>
-                          <span className="text-sm font-medium">{bot?.name ?? id}</span>
+                          <span className="text-sm font-medium">
+                            {bot?.name ?? (createdBot?.id === id ? createdBot.name : id)}
+                          </span>
                           {reason === null ? (
                             <StatusBadge tone="success">
                               {t(locale, "apps.installFlow.ready")}
@@ -580,6 +783,7 @@ export function InstallationFlowView({
                   </div>
                 ) : null}
               </div>
+              ) : null}
             </div>
           )}
         </InstallationStep>
@@ -860,7 +1064,7 @@ export function AppInstallationFlow({
     setRead({ kind: "ok", payload });
     // The served chain preselects the draft; nothing is written until the
     // reader confirms.
-    setDraft(payload.selected_bot_ids);
+    setDraft(initialInstallationDraft(payload, readBoot().deploymentMode === "self-hosted"));
   }, [base, githubAppId, readOwnership]);
   useEffect(() => {
     void load();
@@ -873,9 +1077,16 @@ export function AppInstallationFlow({
    */
   const applyReadiness = useCallback((payload: AppInstallationSetupPayload): void => {
     const ready = readyIdsOf(payload);
+    const selfHosted = readBoot().deploymentMode === "self-hosted";
+    const ownedIds = selfHosted
+      ? new Set([...payload.bots, ...payload.retained_bots].filter((bot) => bot.owned).map((bot) => bot.id))
+      : null;
     // Only what BECAME ready joins the draft: an id the server already offered
     // and the reader left out is the reader's decision, not a new arrival.
-    const arrived = ready.filter((id) => !servedReady.current.has(id));
+    // Self-hosted admits owned ids only, matching initialInstallationDraft.
+    const arrived = ready.filter(
+      (id) => !servedReady.current.has(id) && (ownedIds === null || ownedIds.has(id)),
+    );
     servedReady.current = new Set(ready);
     setRead({ kind: "ok", payload });
     setDraft((current) => [...current, ...arrived.filter((id) => !current.includes(id))]);
@@ -922,7 +1133,7 @@ export function AppInstallationFlow({
     }
     servedReady.current = new Set(readyIdsOf(payload));
     setRead({ kind: "ok", payload });
-    setDraft(payload.selected_bot_ids);
+    setDraft(initialInstallationDraft(payload, readBoot().deploymentMode === "self-hosted"));
     setNotice(null);
   }, [applyReadiness, base, busy, githubAppId, read, readOwnership]);
   const seenReturnTick = useRef(returnTick);
@@ -995,7 +1206,11 @@ export function AppInstallationFlow({
       }
       setRead({
         kind: "ok",
-        payload: { ...read.payload, app: { ...read.payload.app, installation: parsed.installation } },
+        payload: {
+          ...read.payload,
+          app: { ...read.payload.app, installation: parsed.installation },
+          selected_bot_ids: parsed.chain.map((row) => row.bot_id),
+        },
       });
       setDraft(parsed.chain.map((row) => row.bot_id));
       // Only the server's own `installed` state completes the flow. A saved
@@ -1023,6 +1238,14 @@ export function AppInstallationFlow({
   // same embedded editor — neither navigates away from the installation. A Bot
   // already in the draft is skipped: its own row carries that action, so the
   // reader never sees two controls for one Bot.
+  const canManageSetup = read.kind === "ok" && read.payload.can_manage;
+  const boot = readBoot();
+  const deploymentMode = boot.deploymentMode;
+  const workspaceRef = base.startsWith("/dashboard/") ? base.slice("/dashboard/".length) : null;
+  const setupPlanId =
+    deploymentMode === "self-hosted"
+      ? null
+      : (effectiveMembership(boot, workspaceRef)?.planId ?? null);
   const resumable =
     read.kind === "ok"
       ? read.payload.bots.filter((bot) => configurableHere(bot) && !draft.includes(bot.id))
@@ -1040,6 +1263,7 @@ export function AppInstallationFlow({
       <CreateBotDialog
         locale={locale}
         base={base}
+        disabled={!canManageSetup}
         onCreateStart={() => {
           createRequest.current = ownership.begin();
         }}
@@ -1061,7 +1285,7 @@ export function AppInstallationFlow({
           type="button"
           variant="secondary"
           size="sm"
-          disabled={busy}
+          disabled={busy || !canManageSetup}
           onClick={() => configure(bot.id)}
         >
           {t(locale, "apps.installFlow.configureNamed", { bot: bot.name })}
@@ -1115,14 +1339,18 @@ export function AppInstallationFlow({
     >
       <InstallationFlowView
         locale={locale}
+        base={base}
         payload={read.payload}
         draft={draft}
         busy={busy}
         notice={notice}
         createEntry={createEntry}
         configPanel={configPanel}
+        deploymentMode={deploymentMode}
+        planId={setupPlanId}
         onAdd={(botId) => edit([...draft, botId])}
         onRemove={(botId) => edit(draft.filter((id) => id !== botId))}
+        onDraftChange={edit}
         onConfigure={configure}
         onMove={(from, to) => {
           if (to < 0 || to >= draft.length) return;

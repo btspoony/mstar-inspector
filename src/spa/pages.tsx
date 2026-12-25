@@ -20,6 +20,9 @@ const BotDetailPage = lazy(() =>
 const BotsPage = lazy(() =>
   import("./pages/BotsPage").then((module) => ({ default: module.BotsPage })),
 );
+const OnboardingPage = lazy(() =>
+  import("./pages/OnboardingPage").then((module) => ({ default: module.OnboardingPage })),
+);
 const AppsPage = lazy(() =>
   import("./pages/AppsPage").then((module) => ({ default: module.AppsPage })),
 );
@@ -80,6 +83,8 @@ function Page({ route, boot }: { route: ClientRoute; boot: SpaBoot }) {
       return <BotDetailPage boot={boot} botId={route.botId} />;
     case "bots":
       return <BotsPage boot={boot} />;
+    case "onboarding":
+      return <OnboardingPage boot={boot} />;
     default:
       return <h1 className={styles.heading}>{t(boot.locale, "nav.brand")}</h1>;
   }

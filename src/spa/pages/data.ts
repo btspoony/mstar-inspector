@@ -130,6 +130,76 @@ function isAppsRowMonth(
     (value.multiplier === null || isServedChainProduct(value.multiplier))
   );
 }
+export type ReviewEstimateTier = { costMicros: number; reviews: number };
+export type ReviewEstimates = {
+  byokRateBps: number;
+  shared: Record<"quick" | "standard" | "deep", ReviewEstimateTier>;
+  byok: Record<"quick" | "standard" | "deep", ReviewEstimateTier>;
+};
+export type SharedBotEligibility = {
+  allowed: boolean;
+  reason: "eligible" | "disabled_by_platform" | "account_too_new" | "account_age_unverified" | "not_in_plan";
+  minGithubAgeDays: number;
+  currentAccountAgeDays: number | null;
+  remainingDays: number | null;
+};
+
+const SHARED_BOT_ELIGIBILITY_REASONS: readonly SharedBotEligibility["reason"][] = [
+  "eligible",
+  "disabled_by_platform",
+  "account_too_new",
+  "account_age_unverified",
+  "not_in_plan",
+];
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseReviewEstimateTier(value: unknown): ReviewEstimateTier | null {
+  if (!isRecord(value) || !isNonNegativeSafeInteger(value.costMicros) || !isNonNegativeSafeInteger(value.reviews)) {
+    return null;
+  }
+  return { costMicros: value.costMicros, reviews: value.reviews };
+}
+
+/** Server Credit projection; `null` means no Credit estimates (e.g. Unlimited / self-hosted). */
+export function parseReviewEstimates(value: unknown): ReviewEstimates | null {
+  if (value === null || !isRecord(value) || hasRpKey(value) || !isNonNegativeSafeInteger(value.byokRateBps)) {
+    return null;
+  }
+  if (!isRecord(value.shared) || !isRecord(value.byok)) return null;
+  const side = (raw: Record<string, unknown>): Record<"quick" | "standard" | "deep", ReviewEstimateTier> | null => {
+    const quick = parseReviewEstimateTier(raw.quick);
+    const standard = parseReviewEstimateTier(raw.standard);
+    const deep = parseReviewEstimateTier(raw.deep);
+    return quick && standard && deep ? { quick, standard, deep } : null;
+  };
+  const shared = side(value.shared);
+  const byok = side(value.byok);
+  return shared && byok ? { byokRateBps: value.byokRateBps, shared, byok } : null;
+}
+
+export function parseSharedBotEligibility(value: unknown): SharedBotEligibility | null {
+  if (
+    !isRecord(value) ||
+    typeof value.allowed !== "boolean" ||
+    !isOneOf(SHARED_BOT_ELIGIBILITY_REASONS, value.reason) ||
+    !isNonNegativeSafeInteger(value.minGithubAgeDays) ||
+    (value.currentAccountAgeDays !== null && !isNonNegativeSafeInteger(value.currentAccountAgeDays)) ||
+    (value.remainingDays !== null && !isNonNegativeSafeInteger(value.remainingDays))
+  ) {
+    return null;
+  }
+  return {
+    allowed: value.allowed,
+    reason: value.reason,
+    minGithubAgeDays: value.minGithubAgeDays,
+    currentAccountAgeDays: value.currentAccountAgeDays,
+    remainingDays: value.remainingDays,
+  };
+}
+
 /** One row of the "Bots I can use" read (D6): the bot plus the caller's month. */
 export type UsableBotRow = {
   id: string;
@@ -144,6 +214,8 @@ export type UsableBotRow = {
   month_used_rp: number;
   effective_ceiling: number | null;
   archived: boolean;
+  eligible?: boolean;
+  standardCostMicros?: number | null;
 };
 export type UsableBotsPayload = {
   workspace_id: string;
@@ -152,6 +224,8 @@ export type UsableBotsPayload = {
   rp_per_credit?: number;
   shared_bot_allowed: boolean;
   bots: UsableBotRow[];
+  review_estimates?: ReviewEstimates | null;
+  shared_bot_eligibility?: SharedBotEligibility;
 };
 function isUsableBotRow(value: unknown): value is UsableBotRow {
   return (
@@ -167,7 +241,9 @@ function isUsableBotRow(value: unknown): value is UsableBotRow {
     isStoredBotMultiplier(value.multiplier) &&
     isRpAmount(value.month_used_rp) &&
     (value.effective_ceiling === null || isStoredRpCeiling(value.effective_ceiling)) &&
-    typeof value.archived === "boolean"
+    typeof value.archived === "boolean" &&
+    (value.eligible === undefined || typeof value.eligible === "boolean") &&
+    (value.standardCostMicros === undefined || value.standardCostMicros === null || isNonNegativeSafeInteger(value.standardCostMicros))
   );
 }
 export function parseUsableBots(data: unknown): UsableBotsPayload | null {
@@ -180,6 +256,18 @@ export function parseUsableBots(data: unknown): UsableBotsPayload | null {
   }
   if (data.plan_monthly_rp === undefined && data.quota_error !== true) return null;
   if (data.rp_per_credit !== undefined && !isStoredRpPerCredit(data.rp_per_credit)) return null;
+  let reviewEstimates: ReviewEstimates | null | undefined;
+  if (data.review_estimates !== undefined) {
+    const parsed = parseReviewEstimates(data.review_estimates);
+    if (data.review_estimates !== null && parsed === null) return null;
+    reviewEstimates = parsed;
+  }
+  let sharedBotEligibility: SharedBotEligibility | undefined;
+  if (data.shared_bot_eligibility !== undefined) {
+    const parsed = parseSharedBotEligibility(data.shared_bot_eligibility);
+    if (parsed === null) return null;
+    sharedBotEligibility = parsed;
+  }
   if (!Array.isArray(data.bots)) return null;
   const bots: UsableBotRow[] = [];
   for (const row of data.bots) {
@@ -193,6 +281,8 @@ export function parseUsableBots(data: unknown): UsableBotsPayload | null {
     ...(data.rp_per_credit === undefined ? {} : { rp_per_credit: data.rp_per_credit }),
     shared_bot_allowed: data.shared_bot_allowed,
     bots,
+    ...(reviewEstimates === undefined ? {} : { review_estimates: reviewEstimates }),
+    ...(sharedBotEligibility === undefined ? {} : { shared_bot_eligibility: sharedBotEligibility }),
   };
 }
 /** One `shared` bot the workspace may create a target on. */
@@ -254,6 +344,8 @@ export type InstallationBotChoice = {
   owned: boolean;
   can_manage: boolean;
   readiness: BotSetupReadiness;
+  eligible?: boolean;
+  multiplier?: number;
 };
 export type AppInstallationSetupPayload = {
   app: AvailableAppCard;
@@ -267,6 +359,8 @@ export type AppInstallationSetupPayload = {
   bots: InstallationBotChoice[];
   /** Selected bots absent from `bots`; kept for display/confirm but never addable. */
   retained_bots: InstallationBotChoice[];
+  review_estimates?: ReviewEstimates | null;
+  shared_bot_eligibility?: SharedBotEligibility;
 };
 export type AppChainSavePayload =
   | { saved: true; refresh_needed: false; chain: AppChainEntry[]; installation: AppInstallation }
@@ -284,6 +378,8 @@ function isInstallationBotChoice(value: unknown): value is InstallationBotChoice
   return isRecord(value) && isNonblankId(value.id) && typeof value.name === "string" &&
     isNullableString(value.description) && typeof value.owned === "boolean" &&
     typeof value.can_manage === "boolean" && isBotSetupReadiness(value.readiness) &&
+    (value.eligible === undefined || typeof value.eligible === "boolean") &&
+    (value.multiplier === undefined || isStoredBotMultiplier(value.multiplier)) &&
     (!value.can_manage || (value.owned && value.readiness.reason !== "archived" && value.readiness.reason !== "unavailable")) &&
     (value.owned || value.readiness.ready || value.readiness.reason === "unavailable");
 }
@@ -299,6 +395,18 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
       data.bots.some((bot) => bot.can_manage && !data.can_manage)) return null;
   const retainedInput = data.retained_bots === undefined ? [] : data.retained_bots;
   if (!Array.isArray(retainedInput) || !retainedInput.every(isInstallationBotChoice)) return null;
+  let reviewEstimates: ReviewEstimates | null | undefined;
+  if (data.review_estimates !== undefined) {
+    const parsed = parseReviewEstimates(data.review_estimates);
+    if (data.review_estimates !== null && parsed === null) return null;
+    reviewEstimates = parsed;
+  }
+  let sharedBotEligibility: SharedBotEligibility | undefined;
+  if (data.shared_bot_eligibility !== undefined) {
+    const parsed = parseSharedBotEligibility(data.shared_bot_eligibility);
+    if (parsed === null) return null;
+    sharedBotEligibility = parsed;
+  }
   const retainedBots = retainedInput as InstallationBotChoice[];
   const choiceIds = new Set(data.bots.map((bot) => bot.id));
   const selectedIds = new Set(data.selected_bot_ids);
@@ -322,6 +430,118 @@ export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPa
     selected_bot_ids: data.selected_bot_ids,
     bots: data.bots,
     retained_bots: retainedBots,
+    ...(reviewEstimates === undefined ? {} : { review_estimates: reviewEstimates }),
+    ...(sharedBotEligibility === undefined ? {} : { shared_bot_eligibility: sharedBotEligibility }),
+  };
+}
+
+export type SetupAdmitState = {
+  status: "ready" | "expired" | "fallback_required";
+  repositories: Array<{ repo_id: number; owner: string; name: string; alreadyAdded: boolean }>;
+  excludedNonAdminCount: number;
+  excludedOtherWorkspaceCount: number;
+  precheckDefault: boolean;
+};
+export function parseSetupAdmitState(value: unknown): SetupAdmitState | null {
+  if (!isRecord(value)) return null;
+  const status = value.status;
+  if (status !== "ready" && status !== "expired" && status !== "fallback_required") return null;
+  if (
+    !Array.isArray(value.repositories) ||
+    !isNonNegativeSafeInteger(value.excludedNonAdminCount) ||
+    !isNonNegativeSafeInteger(value.excludedOtherWorkspaceCount) ||
+    typeof value.precheckDefault !== "boolean"
+  ) {
+    return null;
+  }
+  const repositories: SetupAdmitState["repositories"] = [];
+  for (const entry of value.repositories) {
+    if (
+      !isRecord(entry) ||
+      !isPositiveSafeInteger(entry.repo_id) ||
+      typeof entry.owner !== "string" ||
+      typeof entry.name !== "string" ||
+      typeof entry.alreadyAdded !== "boolean"
+    ) {
+      return null;
+    }
+    repositories.push({ repo_id: entry.repo_id, owner: entry.owner, name: entry.name, alreadyAdded: entry.alreadyAdded });
+  }
+  return {
+    status,
+    repositories,
+    excludedNonAdminCount: value.excludedNonAdminCount,
+    excludedOtherWorkspaceCount: value.excludedOtherWorkspaceCount,
+    precheckDefault: value.precheckDefault,
+  };
+}
+
+export type QuickSetupVerifyResult =
+  | { ok: true; models: string[]; defaultModel: string }
+  | { ok: false; reason: string };
+export function parseQuickSetupVerify(value: unknown): QuickSetupVerifyResult | null {
+  if (!isRecord(value)) return null;
+  if (value.ok === true) {
+    if (
+      !Array.isArray(value.models) ||
+      value.models.length === 0 ||
+      !value.models.every((model) => typeof model === "string" && model.trim().length > 0) ||
+      typeof value.defaultModel !== "string" ||
+      value.defaultModel.trim().length === 0
+    ) {
+      return null;
+    }
+    return { ok: true, models: value.models, defaultModel: value.defaultModel };
+  }
+  if (value.ok === false && typeof value.reason === "string" && value.reason.length > 0) {
+    return { ok: false, reason: value.reason };
+  }
+  return null;
+}
+
+export type QuickSetupCreateResult = {
+  id: string;
+  name: string;
+  readiness: BotSetupReadiness;
+  defaultChain: string;
+};
+export function parseQuickSetupCreate(value: unknown): QuickSetupCreateResult | null {
+  if (
+    !isRecord(value) ||
+    !isNonblankId(value.id) ||
+    typeof value.name !== "string" ||
+    !isBotSetupReadiness(value.readiness) ||
+    !isNonblankId(value.defaultChain)
+  ) {
+    return null;
+  }
+  return { id: value.id, name: value.name, readiness: value.readiness, defaultChain: value.defaultChain };
+}
+
+export type SetupCompleteResult = {
+  completed: true;
+  installation: AppInstallation;
+  created: unknown[];
+  duplicates: unknown[];
+  refused: unknown[];
+};
+export function parseSetupComplete(value: unknown): SetupCompleteResult | null {
+  if (
+    !isRecord(value) ||
+    value.completed !== true ||
+    !isAppInstallation(value.installation) ||
+    !Array.isArray(value.created) ||
+    !Array.isArray(value.duplicates) ||
+    !Array.isArray(value.refused)
+  ) {
+    return null;
+  }
+  return {
+    completed: true,
+    installation: value.installation,
+    created: value.created,
+    duplicates: value.duplicates,
+    refused: value.refused,
   };
 }
 export function parseAppChainSave(data: unknown): AppChainSavePayload | null {
@@ -363,23 +583,6 @@ export function installationStepFacts(installation: AppInstallation): {
   }
   return { github: "proven", bots: "current" };
 }
-/**
- * Whether this draft may be confirmed: the caller manages the workspace, the
- * draft is nonempty, and every drafted Bot is one the server reports ready.
- * Readiness — not `can_manage` — is the gate: a shared Bot this workspace does
- * not configure is still mountable once its owner made it ready.
- */
-export function installationConfirmable(
-  payload: AppInstallationSetupPayload,
-  draft: string[],
-): boolean {
-  if (!payload.can_manage || draft.length === 0) return false;
-  const ready = new Set(
-    [...payload.bots, ...payload.retained_bots].filter((bot) => bot.readiness.ready).map((bot) => bot.id),
-  );
-  return draft.every((id) => ready.has(id));
-}
-
 function isSharedBotRow(value: unknown): value is SharedBotRow {
   return (
     isRecord(value) &&
@@ -3145,6 +3348,8 @@ export type ReviewUsage = {
   plan: ReviewUsagePlan;
   usageBreakdown: ReviewUsageBreakdown;
   quota: ReviewUsageQuota | null;
+  review_estimates?: ReviewEstimates | null;
+  shared_bot_eligibility?: SharedBotEligibility;
 };
 function parseReviewUsageQuota(value: unknown): ReviewUsageQuota | null {
   if (!isRecord(value)) return null;
@@ -3176,6 +3381,18 @@ export function parseReviewUsage(data: unknown): ReviewUsage | null {
   if (!isCreditMicros(sharedCreditsMicros) || !isCreditMicros(ownCreditsMicros)) return null;
   const parsedQuota = quota === undefined || quota === null ? null : parseReviewUsageQuota(quota);
   if (quota !== undefined && quota !== null && parsedQuota === null) return null;
+  let reviewEstimates: ReviewEstimates | null | undefined;
+  if (data.review_estimates !== undefined) {
+    const parsed = parseReviewEstimates(data.review_estimates);
+    if (data.review_estimates !== null && parsed === null) return null;
+    reviewEstimates = parsed;
+  }
+  let sharedBotEligibility: SharedBotEligibility | undefined;
+  if (data.shared_bot_eligibility !== undefined) {
+    const parsed = parseSharedBotEligibility(data.shared_bot_eligibility);
+    if (parsed === null) return null;
+    sharedBotEligibility = parsed;
+  }
   return {
     month,
     sharedReviews,
@@ -3184,6 +3401,8 @@ export function parseReviewUsage(data: unknown): ReviewUsage | null {
     plan: { id: plan.id, name: plan.name },
     usageBreakdown: { sharedCreditsMicros, ownCreditsMicros },
     quota: parsedQuota,
+    ...(reviewEstimates === undefined ? {} : { review_estimates: reviewEstimates }),
+    ...(sharedBotEligibility === undefined ? {} : { shared_bot_eligibility: sharedBotEligibility }),
   };
 }
 export function splitModelChain(raw: string | null | undefined): string[] {
@@ -3293,6 +3512,7 @@ export type BillingRead = {
   lowBalanceWarningPercent: number | null;
   lots: BillingLotRow[];
   ledger: BillingLedgerRow[];
+  review_estimates?: ReviewEstimates | null;
 };
 function isOneOf<T extends string>(domain: readonly T[], value: unknown): value is T {
   return typeof value === "string" && (domain as readonly string[]).includes(value);
@@ -3400,6 +3620,8 @@ export function parseBillingRead(data: unknown): BillingRead | null {
     if (row === null) return null;
     ledger.push(row);
   }
+  const reviewEstimates = data.review_estimates === undefined ? undefined : parseReviewEstimates(data.review_estimates);
+  if (data.review_estimates !== undefined && data.review_estimates !== null && reviewEstimates === null) return null;
   return {
     plan: { id: plan.id, name: plan.name },
     billingConfigured,
@@ -3416,6 +3638,7 @@ export function parseBillingRead(data: unknown): BillingRead | null {
     lowBalanceWarningPercent,
     lots,
     ledger,
+    ...(reviewEstimates === undefined ? {} : { review_estimates: reviewEstimates }),
   };
 }
 /** One sellable plan as the tenant catalog quotes it (USD cents, no internal RP). */

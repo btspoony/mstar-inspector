@@ -285,8 +285,8 @@ export function BotPricingSection({
   );
 }
 /**
- * The bot-owned configuration sections for the owner config tab: sandbox
- * runtime, provider keys, model chains and seats. The consumer face never
+ * The bot-owned configuration sections for the owner config tab: provider
+ * keys, model chains and seats. The consumer face never
  * renders this view — its sections are ABSENT there, not read-only — so this
  * view holds no non-manager branch. `payload.can_manage` still gates the
  * store's writes; hiding is never the guard.
@@ -408,7 +408,6 @@ export function BotSettingsView({
     <div className="flex flex-col gap-6">
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       <div className="flex flex-col">
-        <SandboxSection locale={locale} payload={payload} onSettings={submitSettings} />
         <ProvidersSection
           locale={locale}
           base={base}

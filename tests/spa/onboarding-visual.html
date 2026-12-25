@@ -1,0 +1,41 @@
+<!doctype html>
+<!--
+  Deterministic query-driven Onboarding UX visual harness (B2 Task 8).
+  Mounts real product components unmodified with synthetic in-memory fetch fixtures and
+  [data-overflow-probe] boundaries. No network requests leave the page.
+
+  Query parameters:
+    view=repos-empty | complete-setup | plan-usage | bots-install |
+         bot-settings | bot-detail | app-detail | app-install   (default repos-empty)
+    scenario=free-eligible-3repos | free-new-account-5d | free-age-unverified |
+             free-platform-off | free-existing-byok | pro-org-14repos |
+             pro-topup-240 | failure-recovery | member-readonly |
+             unlimited | self-hosted                          (default free-eligible-3repos)
+    theme=dark | light                    (default dark; sets <html data-theme>)
+    locale=en | zh_CN                     (default en)
+    viewport=1440x900 | 390x844           (default 1440x900; sets dataset.viewport + innerWidth/Height)
+
+  Serving without touching repo config (configFile:false so ./fallback is not stubbed and root is worktree):
+    bun -e 'import { createServer } from "vite"; import react from "@vitejs/plugin-react"; import tailwindcss from "@tailwindcss/vite"; import path from "node:path"; const r = process.cwd(); const s = await createServer({ configFile: false, root: r, plugins: [react(), tailwindcss()], resolve: { alias: [{ find: /^@design-system$/, replacement: path.join(r, "src/design-system/index.ts") }, { find: /^@\//, replacement: path.join(r, "src/spa") + "/" }] }, server: { host: "127.0.0.1", port: 4179 } }); await s.listen(); console.log(s.resolvedUrls?.local?.[0] + "tests/spa/onboarding-visual.html");'
+  Then navigate headless Chromium (Playwright / Puppeteer) to that URL with the query parameters above,
+  set browser viewport to the viewport param, and call window.__ONBOARDING_HARNESS__.measure():
+    { documentOverflow, containerOverflows: [{ slot, overflow }], billingRequests }
+  Every overflow value is 0px when there is no horizontal overflow; self-hosted reports billingRequests === 0.
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Onboarding UX — Visual Harness</title>
+    <link rel="stylesheet" href="../../src/spa/styles/fonts.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/tokens.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/shadcn-theme.css" />
+    <style>
+      html, body { margin: 0; min-height: 100%; }
+    </style>
+  </head>
+  <body>
+    <div id="harness-root"></div>
+    <script type="module" src="./onboarding-visual.tsx"></script>
+  </body>
+</html>

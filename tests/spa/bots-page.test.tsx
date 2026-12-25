@@ -10,7 +10,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import { BotsPage, BotsView, CreateBotDialog, type BotsReadState } from "../../src/spa/pages/BotsPage";
-import type { UsableBotsPayload } from "../../src/spa/pages/data";
+import { formatCreditMicros, type ReviewEstimates, type SharedBotEligibility, type UsableBotsPayload } from "../../src/spa/pages/data";
 import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { withLocation } from "./browser-stub";
 import { installDom, withMarkup } from "./dom";
@@ -72,6 +72,7 @@ const render = (
   bots: UsableBotsPayload,
   canCreate = true,
   locale: "en" | "zh_CN" = "en",
+  extra: { deploymentMode?: "self-hosted" | "saas"; planId?: string | null } = {},
 ): string =>
   withLocation("/dashboard/acme/bots", () =>
     renderToStaticMarkup(
@@ -80,6 +81,8 @@ const render = (
         base: "/dashboard/acme",
         state: { kind: "ok", payload: bots } as BotsReadState,
         canCreate,
+        deploymentMode: extra.deploymentMode,
+        planId: extra.planId,
         onCreated: () => {},
       }),
     ),
@@ -545,5 +548,341 @@ describe("bot rows issue no speculative detail read", () => {
       await act(async () => root.unmount());
       cleanup();
     }
+  });
+});
+
+describe("Bot Standard cost column and shared eligibility locks", () => {
+  const ESTIMATES: ReviewEstimates = {
+    byokRateBps: 10000,
+    shared: {
+      quick: { costMicros: 800_000, reviews: 45 },
+      standard: { costMicros: 1_200_000, reviews: 30 },
+      deep: { costMicros: 2_400_000, reviews: 15 },
+    },
+    byok: {
+      quick: { costMicros: 1_600_000, reviews: 22 },
+      standard: { costMicros: 2_500_000, reviews: 14 },
+      deep: { costMicros: 5_000_000, reviews: 7 },
+    },
+  };
+
+  const eligibleEligibility: SharedBotEligibility = {
+    allowed: true,
+    reason: "eligible",
+    minGithubAgeDays: 30,
+    currentAccountAgeDays: 90,
+    remainingDays: 0,
+  };
+
+  const ownedPriced = { ...OWNED, standardCostMicros: 2_500_000, eligible: true };
+  const sharedPriced = { ...SHARED, standardCostMicros: 1_200_000, eligible: true };
+
+  test("renders Cost / rev (Standard) from standardCostMicros when review_estimates is non-null", async () => {
+    const html = render({
+      ...payload([ownedPriced, sharedPriced]),
+      review_estimates: ESTIMATES,
+      shared_bot_eligibility: eligibleEligibility,
+    });
+    expect(html).toContain(t("en", "bots.list.costStandardColumn"));
+    await withMarkup(html, (container) => {
+      const headers = [...container.querySelectorAll("thead th")].map((th) => th.textContent);
+      expect(headers).toHaveLength(7);
+      expect(headers[4]).toBe(t("en", "bots.list.costStandardColumn"));
+      expect(headers[5]).toBe(t("en", "bots.list.estReviewsColumn"));
+      const rows = [...container.querySelectorAll("tbody tr")].filter(
+        (tr) => tr.querySelector('[data-slot="cell-primary"], a') && !tr.querySelector('[data-slot="table-group-row"]') && tr.querySelectorAll("td").length === 7,
+      );
+      expect(rows).toHaveLength(2);
+      expect(rows[0]!.textContent).toContain(formatCreditMicros(2_500_000));
+      expect(rows[1]!.textContent).toContain(formatCreditMicros(1_200_000));
+      expect(container.textContent).not.toMatch(/\bRP\b/);
+    });
+  });
+
+  test("renders no cost column when review_estimates is null or absent, even if row cost exists", async () => {
+    for (const extra of [{ review_estimates: null }, {}]) {
+      const html = render({
+        ...payload([ownedPriced, sharedPriced]),
+        ...extra,
+        shared_bot_eligibility: eligibleEligibility,
+      });
+      expect(html).not.toContain(t("en", "bots.list.costStandardColumn"));
+      expect(html).not.toContain(t("en", "bots.list.estReviewsColumn"));
+      expect(html).not.toContain(formatCreditMicros(2_500_000));
+      await withMarkup(html, (container) => {
+        expect(container.querySelectorAll("thead th")).toHaveLength(5);
+        const sharedFreeNotice = container.querySelector('[data-slot="shared-free-notice"]');
+        expect(sharedFreeNotice).toBeNull();
+      });
+    }
+  });
+
+  test("widens full-width band rows to 7 columns when the estimate columns are shown", async () => {
+    const html = render({
+      ...payload([ownedPriced]),
+      review_estimates: ESTIMATES,
+    });
+    await withMarkup(html, (container) => {
+      const emptyCell = [...container.querySelectorAll("td[colspan='7']")].find(
+        (cell) => cell.textContent === t("en", "apps.bots.emptySharedTitle"),
+      );
+      expect(emptyCell).toBeTruthy();
+    });
+  });
+
+  test("a null standardCostMicros row shows a placeholder instead of a number", async () => {
+    const html = render({
+      ...payload([{ ...OWNED, standardCostMicros: null }]),
+      review_estimates: ESTIMATES,
+    });
+    await withMarkup(html, (container) => {
+      const cell = container.querySelector('[data-slot="bot-cost-standard"]');
+      expect(cell?.textContent).toBe("—");
+    });
+  });
+
+  test("preserves a three-decimal standard cost per review", async () => {
+    const html = render({
+      ...payload([{ ...OWNED, standardCostMicros: 25_000 }]),
+      review_estimates: ESTIMATES,
+    });
+    await withMarkup(html, (container) => {
+      const cell = container.querySelector('[data-slot="bot-cost-standard"]');
+      expect(cell?.textContent).toBe("0.025 Credits");
+    });
+  });
+
+  test.each([
+    ["account_too_new", "Locked · 5d left"],
+    ["account_age_unverified", "Re-verify needed"],
+    ["disabled_by_platform", "Paused"],
+  ] as const)("keeps locked shared rows with the %s badge (shared_bot_allowed false)", async (reason, label) => {
+    const shared = { ...SHARED, name: `Shared-${reason}`, eligible: false };
+    const eligibility: SharedBotEligibility = {
+      allowed: false,
+      reason,
+      minGithubAgeDays: 30,
+      currentAccountAgeDays: 25,
+      remainingDays: 5,
+    };
+    // B1 serves shared_bot_allowed = eligibility.allowed alongside the locked rows.
+    const html = render({
+      ...payload([OWNED, shared]),
+      shared_bot_allowed: false,
+      shared_bot_eligibility: eligibility,
+      review_estimates: ESTIMATES,
+    });
+    expect(html).toContain(shared.name);
+    await withMarkup(html, (container) => {
+      const badges = [...container.querySelectorAll('[data-locked="true"]')];
+      expect(badges).toHaveLength(1);
+      expect(badges[0]!.textContent).toBe(label);
+      const expectedTone =
+        reason === "account_too_new" ? "danger" : reason === "account_age_unverified" ? "warn" : "neutral";
+      expect(badges[0]!.getAttribute("data-tone")).toBe(expectedTone);
+      if (reason === "disabled_by_platform") {
+        expect(badges[0]!.getAttribute("data-reason")).toBe("disabled_by_platform");
+      }
+      const row = badges[0]!.closest("tr");
+      expect(row?.textContent).toContain(shared.name);
+      expect(row?.textContent).not.toContain(OWNED.name);
+      // Locked shared rows are plain text (their detail route would 404).
+      expect(row?.querySelector("a")).toBeNull();
+      // Shared rows were not collapsed into the old Free upgrade notice row.
+      expect(container.querySelector('[data-slot="shared-free-notice"]')).toBeNull();
+    });
+  });
+
+  test("generic locked reason renders a neutral tone", async () => {
+    const shared = { ...SHARED, name: "Shared-generic-lock", eligible: false };
+    const html = render({
+      ...payload([OWNED, shared]),
+      shared_bot_allowed: false,
+      shared_bot_eligibility: {
+        allowed: false,
+        reason: "not_in_plan",
+        minGithubAgeDays: 30,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
+    });
+    await withMarkup(html, (container) => {
+      const badge = container.querySelector('[data-locked="true"]') as HTMLElement;
+      expect(badge).not.toBeNull();
+      expect(badge.getAttribute("data-reason")).toBe("not_in_plan");
+      expect(badge.getAttribute("data-tone")).toBe("neutral");
+      expect(badge.textContent).toBe(t("en", "bots.list.lockedGeneric"));
+    });
+  });
+
+  test("reads account_too_new remainingDays from the server (— when absent) and localizes zh_CN", async () => {
+    const shared = { ...SHARED, eligible: false };
+    for (const locale of ["en", "zh_CN"] as const) {
+      const withDays = render(
+        {
+          ...payload([shared]),
+          shared_bot_allowed: false,
+          shared_bot_eligibility: {
+            allowed: false,
+            reason: "account_too_new",
+            minGithubAgeDays: 30,
+            currentAccountAgeDays: 22,
+            remainingDays: 8,
+          } satisfies SharedBotEligibility,
+        },
+        false,
+        locale,
+      );
+      expect(withDays).toContain(t(locale, "bots.list.lockedTooNew", { days: 8 }));
+
+      const absentDays = render(
+        {
+          ...payload([shared]),
+          shared_bot_allowed: false,
+          shared_bot_eligibility: {
+            allowed: false,
+            reason: "account_too_new",
+            minGithubAgeDays: 30,
+            currentAccountAgeDays: 22,
+            remainingDays: null,
+          } satisfies SharedBotEligibility,
+        },
+        false,
+        locale,
+      );
+      expect(absentDays).toContain(t(locale, "bots.list.lockedTooNew", { days: "—" }));
+    }
+  });
+
+  test("marks a row with eligible === false as locked even without eligibility payload, and keeps HF-MULT", () => {
+    const shared = { ...SHARED, eligible: false };
+    const published06 = { ...OWNED, id: "bot-pub", name: "Pub 06", scope: "shared" as const, multiplier: 0.6 };
+    const html = render({
+      ...payload([shared, published06, OWNED]),
+      shared_bot_eligibility: { ...eligibleEligibility },
+      review_estimates: ESTIMATES,
+    });
+    const rowFor = (name: string) => html.split("<tr ").find((part) => part.includes(name)) ?? "";
+    expect(rowFor(shared.name)).toContain('data-locked="true"');
+    expect(rowFor(published06.name)).not.toContain('data-locked="true"');
+    expect(rowFor(OWNED.name)).not.toContain('data-locked="true"');
+    // HF-MULT: owner and consumer both see stored 0.6 on a shared Bot, ×1 on unshared.
+    expect(rowFor(published06.name)).toContain("×0.6");
+    expect(rowFor(OWNED.name)).toContain("×1");
+    expect(rowFor(shared.name)).toContain("×4");
+    // usageCeilingDisplay survives next to the new cost column.
+    expect(rowFor(shared.name)).toContain("0.09 / 5.00");
+  });
+});
+
+describe("CP2 memo-002 Bots list parity", () => {
+  const ESTIMATES: ReviewEstimates = {
+    byokRateBps: 800,
+    shared: {
+      quick: { costMicros: 500_000, reviews: 20 },
+      standard: { costMicros: 1_000_000, reviews: 10 },
+      deep: { costMicros: 4_000_000, reviews: 2 },
+    },
+    byok: {
+      quick: { costMicros: 40_000, reviews: 250 },
+      standard: { costMicros: 80_000, reviews: 125 },
+      deep: { costMicros: 320_000, reviews: 31 },
+    },
+  };
+
+  test("Est. reviews renders per-row Standard count from review_estimates and hides for Unlimited/self-hosted", async () => {
+    const ownedPriced = { ...OWNED, standardCostMicros: 80_000 };
+    const sharedPriced = { ...SHARED, standardCostMicros: 1_000_000 };
+    const base = {
+      ...payload([ownedPriced, sharedPriced]),
+      review_estimates: ESTIMATES,
+    };
+    await withMarkup(render(base), (container) => {
+      const headers = [...container.querySelectorAll("thead th")].map((th) => th.textContent);
+      expect(headers).toContain("Est. reviews");
+      const rowFor = (name: string) =>
+        [...container.querySelectorAll("tbody tr")].find((tr) => tr.textContent?.includes(name));
+      expect(
+        rowFor(OWNED.name)?.querySelector('[data-slot="bot-reviews-standard"]')?.textContent,
+      ).toContain(String(ESTIMATES.byok.standard.reviews));
+      expect(
+        rowFor(SHARED.name)?.querySelector('[data-slot="bot-reviews-standard"]')?.textContent,
+      ).toContain(String(ESTIMATES.shared.standard.reviews));
+    });
+
+    const zh = render(base, true, "zh_CN");
+    expect(zh).toContain("当前余额可审");
+
+    for (const extra of [{ review_estimates: null }, { review_estimates: undefined }]) {
+      const html = render({ ...base, ...extra });
+      expect(html).not.toContain("Est. reviews");
+      expect(html).not.toContain(t("en", "bots.list.costStandardColumn"));
+    }
+  });
+
+  test("self-hosted BotsSections renders owned group only — no shared group band or shared rows", () => {
+    const p: UsableBotsPayload = {
+      ...payload([OWNED, SHARED]),
+      shared_bot_allowed: true,
+      shared_bot_eligibility: {
+        allowed: true,
+        reason: "not_in_plan",
+        minGithubAgeDays: 0,
+        currentAccountAgeDays: null,
+        remainingDays: null,
+      },
+    };
+    const html = render(p, true, "en", { deploymentMode: "self-hosted", planId: null });
+    expect(html).toContain(OWNED.name);
+    expect(html).toContain(t("en", "bots.list.ownedSection"));
+    expect(html).not.toContain(SHARED.name);
+    expect(html).not.toContain(t("en", "bots.list.sharedSection"));
+    expect(html).not.toContain('data-slot="shared-free-notice"');
+
+    // Control: SaaS with the same payload keeps the shared band and row.
+    const saas = render(p, true, "en", { deploymentMode: "saas", planId: "pro" });
+    expect(saas).toContain(t("en", "bots.list.sharedSection"));
+    expect(saas).toContain(SHARED.name);
+  });
+
+  test("self-hosted and Unlimited suppress the Free/Pro shared upgrade notice", async () => {
+    const legacyLocked = { ...payload([OWNED]), shared_bot_allowed: false };
+    for (const extra of [
+      { deploymentMode: "self-hosted" as const, planId: null },
+      { deploymentMode: "saas" as const, planId: "unlimited" },
+      { deploymentMode: "saas" as const, planId: null, review_estimates: null },
+    ]) {
+      const withPayload =
+        "review_estimates" in extra
+          ? { ...legacyLocked, review_estimates: extra.review_estimates }
+          : legacyLocked;
+      const html = render(withPayload, true, "en", extra);
+      expect(html).not.toContain('data-slot="shared-free-notice"');
+      expect(html).not.toContain(t("en", "bots.sharedFree.upgradeBody"));
+      expect(html).not.toContain(t("en", "bots.sharedFree.upgradeAction"));
+      expect(html).not.toContain(t("en", "bots.sharedFree.title"));
+    }
+
+    // Control: a Free SaaS payload without estimates still shows the notice.
+    expect(render(legacyLocked, true, "en", { deploymentMode: "saas", planId: "free" })).toContain(
+      'data-slot="shared-free-notice"',
+    );
+  });
+
+  test("CreateBotDialog disabled prop disables its trigger button", () => {
+    const html = renderToStaticMarkup(
+      createElement(CreateBotDialog, {
+        locale: "en",
+        base: "/dashboard/acme",
+        disabled: true,
+        onCreated: () => {},
+      }),
+    );
+    return withMarkup(html, (container) => {
+      const button = [...container.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "bots.create.open"),
+      ) as HTMLButtonElement | undefined;
+      expect(button?.disabled).toBe(true);
+    });
   });
 });
