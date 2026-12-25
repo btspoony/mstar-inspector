@@ -134,7 +134,7 @@ export type ReviewFailureInput = {
 };
 
 /** A row of the `review_failures` table (D1 column names, snake_case; migration 0010 + 0106). */
-export type ReviewFailureRow = Omit<ReviewFailureInput, "code" | "trackId"> & {
+type ReviewFailureRow = Omit<ReviewFailureInput, "code" | "trackId"> & {
   id: string;
   error_code: string | null;
   track_id: string | null;
@@ -172,7 +172,7 @@ export type FailureStore = {
  * from {@link FailureStore} so the consumer's test doubles stay complete
  * without a verb they never call.
  */
-export type FailureStoreWithCounts = FailureStore & {
+type FailureStoreWithCounts = FailureStore & {
   countGithubRateLimited24h(): Promise<number>;
 };
 
@@ -195,8 +195,7 @@ const ADMISSION_DROP_SQL = `SELECT CASE
 FROM review_failures
 WHERE stage = 'pipeline'
   AND created_at > datetime('now', '-24 hours')
-  AND (${ADMISSION_DROP_REASONS.map((reason) => admissionDropMatch(reason)).join("\n    OR ")})
-GROUP BY reason`;
+  AND (${ADMISSION_DROP_REASONS.map((reason) => admissionDropMatch(reason)).join("\n    OR ")})`;
 
 const GITHUB_RATE_LIMITED_SQL = `SELECT COUNT(*) AS count
 FROM review_failures
