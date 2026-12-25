@@ -317,7 +317,7 @@ export async function countUsers(db: DashboardD1): Promise<number> {
 }
 
 
-export type SignInDecision =
+type SignInDecision =
   | { outcome: "allow"; user: DashboardUserRow; created: boolean }
   | { outcome: "deny" };
 

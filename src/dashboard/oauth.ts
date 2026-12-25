@@ -172,7 +172,7 @@ export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser |
  * timeout). A caller may compensate for `"unknown"`; it must never treat a
  * proven `"member"` as one.
  */
-export type OrgAdminStatus = "admin" | "member" | "unknown";
+type OrgAdminStatus = "admin" | "member" | "unknown";
 
 export async function orgAdminStatus(accessToken: string, org: string): Promise<OrgAdminStatus> {
   try {
@@ -208,7 +208,7 @@ export async function orgAdminStatus(accessToken: string, org: string): Promise<
  *   HTTP failure, foreign next link; `too_many`: budget/pages exhausted). No
  *   proof exists, so a caller must fail closed rather than attach.
  */
-export type InstallationVisibility =
+type InstallationVisibility =
   | { ok: true; visible: boolean }
   | { ok: false; reason: "unusable" | "too_many" };
 

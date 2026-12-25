@@ -449,12 +449,12 @@ const AUTH_MARK =
   '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"></circle><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"></path></svg>';
 
 /** One fact in the task shell's definition list: label left, value right. */
-export type TaskFact = { label: string; value: string; mono?: boolean };
+type TaskFact = { label: string; value: string; mono?: boolean };
 
 /** The one notice the shell may carry. Tone carries the meaning, copy is text. */
 export type TaskNotice = { tone: "neutral" | "warn" | "danger" | "success"; text: string };
 
-export type TaskPageInput = {
+type TaskPageInput = {
   title: string;
   heading: string;
   lede?: string;

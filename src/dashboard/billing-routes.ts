@@ -63,8 +63,8 @@ export const LEDGER_HISTORY_SQL = `SELECT id, lot_id, kind, amount_micros, creat
           LIMIT ?2`;
 
 /** Default and maximum `limit` of the keyset-paginated tenant ledger. */
-export const BILLING_LEDGER_DEFAULT_LIMIT = 50;
-export const BILLING_LEDGER_MAX_LIMIT = 100;
+const BILLING_LEDGER_DEFAULT_LIMIT = 50;
+const BILLING_LEDGER_MAX_LIMIT = 100;
 
 /**
  * First page of the tenant's ledger, newest first. Exported with the cursor
@@ -86,7 +86,7 @@ export const BILLING_LEDGER_PAGE_CURSOR_SQL = `SELECT e.id, e.lot_id, l.source A
           ORDER BY e.created_at DESC, e.id DESC
           LIMIT ?4`;
 
-export type BillingLedgerCursor = { createdAt: string; id: string };
+type BillingLedgerCursor = { createdAt: string; id: string };
 export type BillingLedgerPageRow = {
   id: string;
   lotId: string | null;
@@ -234,10 +234,10 @@ export const BILLING_LOTS_PAGE_CURSOR_SQL = `SELECT ${LOTS_PAGE_COLUMNS}
           ORDER BY sequence DESC
           LIMIT ?3`;
 
-export type BillingLotsCursor = { sequence: number };
-export type BillingLotsStatusFilter = "all" | "active" | "inactive";
-export type BillingLotStatus = "active" | "depleted" | "expired";
-export type BillingLotsQuery = {
+type BillingLotsCursor = { sequence: number };
+type BillingLotsStatusFilter = "all" | "active" | "inactive";
+type BillingLotStatus = "active" | "depleted" | "expired";
+type BillingLotsQuery = {
   limit: number;
   cursor: BillingLotsCursor | null;
   status: BillingLotsStatusFilter;

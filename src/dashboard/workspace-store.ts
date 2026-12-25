@@ -621,7 +621,7 @@ export async function setWorkspaceName(
 }
 
 /** The retire's outcome: whether THIS call retired it, and why it refused. */
-export type WorkspaceDeleteOutcome = "deleted" | "not_found" | "official_workspace";
+type WorkspaceDeleteOutcome = "deleted" | "not_found" | "official_workspace";
 
 /**
  * The one condition a retire needs: the workspace is live and is NOT the
