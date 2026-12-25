@@ -202,7 +202,7 @@ export const RECHECK_ASSIGNMENT_MAX_BYTES = 65_536;
 export const RECHECK_ASSIGNMENT_PROSE_BYTES = utf8Bytes(assignmentText(""));
 
 /** How a round can be asked: the fitted input, or the bytes its target core needs. */
-export type RecheckAssignmentFit =
+type RecheckAssignmentFit =
   | { ok: true; input: RecheckInput; omittedSlices: number }
   | { ok: false; requiredBytes: number };
 
