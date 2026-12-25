@@ -25,6 +25,7 @@ import {
 import {
   defaultBotChoice,
   initialRepoSelection,
+  isGithubAuthorizeUrl,
   resolveOnboardingBotSelection,
   type BotChoice,
 } from "./onboarding-model";
@@ -276,10 +277,7 @@ function OnboardingView({
       let href: string | null = null;
       try {
         const parsed = JSON.parse(body) as { authorize_url?: unknown };
-        if (
-          typeof parsed.authorize_url === "string" &&
-          parsed.authorize_url.startsWith("https://github.com/login/oauth/authorize")
-        ) {
+        if (isGithubAuthorizeUrl(parsed.authorize_url)) {
           href = parsed.authorize_url;
         }
       } catch {

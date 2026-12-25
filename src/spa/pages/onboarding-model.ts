@@ -8,6 +8,17 @@ import type {
 
 export type BotChoice = "shared" | "byok";
 
+/** Narrow untrusted JSON fields to the exact GitHub OAuth authorize endpoint. */
+export function isGithubAuthorizeUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    return url.origin === "https://github.com" && url.pathname === "/login/oauth/authorize";
+  } catch {
+    return false;
+  }
+}
+
 export function defaultBotChoice(eligibility: SharedBotEligibility | undefined): BotChoice {
   return eligibility?.allowed === true ? "shared" : "byok";
 }

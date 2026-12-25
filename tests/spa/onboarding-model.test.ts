@@ -10,6 +10,7 @@ import {
   estimateTierRows,
   formatCreditsFromMicros,
   initialRepoSelection,
+  isGithubAuthorizeUrl,
   isSelectedBotReady,
   QUICK_SETUP_PROVIDERS,
   quickSetupFailureClass,
@@ -378,5 +379,27 @@ describe("resolveOnboardingBotSelection", () => {
         createdBot: null,
       }),
     ).toEqual({ botIds: [], botReady: false, willBindName: undefined });
+  });
+});
+
+describe("isGithubAuthorizeUrl", () => {
+  test("accepts the exact GitHub OAuth authorize URL and rejects spoofs, traversal, http, and non-strings", () => {
+    expect(
+      isGithubAuthorizeUrl("https://github.com/login/oauth/authorize?client_id=abc&state=xyz"),
+    ).toBe(true);
+    expect(isGithubAuthorizeUrl("https://github.com/login/oauth/authorize")).toBe(true);
+    for (const invalid of [
+      "https://github.com/login/oauth/authorize.evil.com",
+      "https://github.com/login/oauth/authorize/../settings",
+      "http://github.com/login/oauth/authorize?client_id=abc",
+      "https://evil.example/login/oauth/authorize",
+      "",
+      null,
+      undefined,
+      42,
+      {},
+    ]) {
+      expect(isGithubAuthorizeUrl(invalid), String(invalid)).toBe(false);
+    }
   });
 });

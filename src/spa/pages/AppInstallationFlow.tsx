@@ -30,7 +30,7 @@ import {
   type QuickSetupCreateResult,
   type SharedBotEligibility,
 } from "./data";
-import { defaultBotChoice, type BotChoice } from "./onboarding-model";
+import { defaultBotChoice, isGithubAuthorizeUrl, type BotChoice } from "./onboarding-model";
 import { installationContinueHref } from "./app-install-intent";
 import { onboardingNavigation } from "./OnboardingPage";
 /**
@@ -314,9 +314,7 @@ export function InstallationFlowView({
   const authorizeHref = (body: string, key: "authorize_url"): string | null => {
     try {
       const value = (JSON.parse(body) as Record<string, unknown>)[key];
-      return typeof value === "string" && value.startsWith("https://github.com/login/oauth/authorize")
-        ? value
-        : null;
+      return isGithubAuthorizeUrl(value) ? value : null;
     } catch {
       return null;
     }

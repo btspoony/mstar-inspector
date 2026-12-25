@@ -230,7 +230,7 @@ describe("readReviewEstimateBasis — live quota, covering catalog, bot multipli
 
 describe("spendableCreditMicrosFor", () => {
   const basisWith = (
-    spendableMicros: number,
+    spendableMicros: number | null,
     includedCreditMicros: number | null,
   ): ReviewEstimateBasis => ({
     planId: "free",
@@ -241,22 +241,13 @@ describe("spendableCreditMicrosFor", () => {
     includedCreditMicros,
   });
 
-  test("returns spendable micros clamped at zero, falls back to includedCreditMicros, and returns null for null basis", () => {
+  test("returns spendable micros clamped at zero, falls back to includedCreditMicros, and returns null for null basis or unsafe budget", () => {
     expect(spendableCreditMicrosFor(null)).toBeNull();
     expect(spendableCreditMicrosFor(basisWith(10_000_000, 10_000_000))).toBe(10_000_000);
     expect(spendableCreditMicrosFor(basisWith(15_000_000, 10_000_000))).toBe(15_000_000);
     expect(spendableCreditMicrosFor(basisWith(-500_000, 10_000_000))).toBe(0);
-    expect(
-      spendableCreditMicrosFor({
-        ...basisWith(0, 10_000_000),
-        spendableMicros: null as unknown as number,
-      }),
-    ).toBe(10_000_000);
-    expect(
-      spendableCreditMicrosFor({
-        ...basisWith(0, null),
-        spendableMicros: null as unknown as number,
-      }),
-    ).toBe(0);
+    expect(spendableCreditMicrosFor(basisWith(null, 10_000_000))).toBe(10_000_000);
+    expect(spendableCreditMicrosFor(basisWith(null, null))).toBe(0);
+    expect(spendableCreditMicrosFor(basisWith(Number.NaN, 10_000_000))).toBeNull();
   });
 });

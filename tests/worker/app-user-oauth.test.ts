@@ -1170,6 +1170,48 @@ describe("credentialed attach and connect use installation visibility", () => {
     expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION]);
   });
 
+  test("connect with one attached installation degrades to fallbackRequired ticket when occupancy lookup throws", async () => {
+    const db = await world();
+    stubGithub({
+      installations: [{ id: INSTALLATION }],
+      repos: [repo(101, true)],
+    });
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (sql.includes("FROM review_targets t") && sql.includes("lower(t.repo_owner)")) {
+        return {
+          bind: () => ({
+            all: async () => {
+              throw new Error("occupancy unavailable");
+            },
+          }),
+        };
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare;
+    const minted = await mint({ intent: "connect" });
+    const res = await run(db, minted);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(
+      `/dashboard/${CALLER_WS}/onboarding?app=${GITHUB_APP_ID}&installation=${INSTALLATION}`,
+    );
+    const admitHeader = res.headers
+      .getSetCookie()
+      .find((value) => value.startsWith("__Host-mstar-setup-admit="));
+    expect(admitHeader).toBeDefined();
+    const pair = admitHeader!.split(";")[0]!;
+    const read = await readSetupAdmitTicket(pair.slice(pair.indexOf("=") + 1), SESSION_SECRET);
+    expect(read.status).toBe("valid");
+    if (read.status === "valid") {
+      expect(read.ticket.fallbackRequired).toBe(true);
+      expect(read.ticket.adminRepoIds).toEqual([]);
+      expect(read.ticket.repositories).toEqual([]);
+      expect(read.ticket.excludedNonAdminCount).toBe(0);
+      expect(read.ticket.excludedOtherWorkspaceCount).toBe(0);
+    }
+    expect(workspaceInstallations(db, CALLER_WS)).toEqual([INSTALLATION]);
+  });
+
   test("connect with multiple attached installations redirects to apps page with no admit cookie", async () => {
     const db = await world();
     const other = INSTALLATION + 1;

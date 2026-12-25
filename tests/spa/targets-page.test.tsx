@@ -527,6 +527,39 @@ describe("the zero-target onboarding card (Task 3)", () => {
     expect(markup).toContain(t("en", "targets.emptyOnboarding.readOnly"));
   });
 
+  test("direct TargetsView callers with pending+null appGithubId or installed+no onAdd never fall through to installations/new", () => {
+    const cases = [
+      { installationState: "pending" as const, appGithubId: null },
+      { installationState: "installed" as const, appGithubId: 9401 },
+    ];
+    for (const item of cases) {
+      const markup = withLocation("/dashboard/acme/repos", () =>
+        renderToStaticMarkup(
+          createElement(TargetsView, {
+            locale: "en",
+            state: "ok",
+            targets: [],
+            onRetry: () => {},
+            onboarding: {
+              installHref: installUrl,
+              canManage: true,
+              installationState: item.installationState,
+              appGithubId: item.appGithubId,
+              connectAvailable: true,
+              connectError: true,
+              onConnectExisting: () => {},
+            },
+          }),
+        ),
+      );
+      expect(markup, item.installationState).not.toContain("installations/new");
+      expect(markup, item.installationState).not.toContain('data-slot="repos-onboarding-connect"');
+      expect(markup, item.installationState).not.toContain(t("en", "targets.emptyOnboarding.connectFailed"));
+      const primary = /<button [^>]*data-slot="repos-onboarding-primary"[^>]*>/.exec(markup);
+      expect(primary, item.installationState).not.toBeNull();
+    }
+  });
+
   test("empty TargetsPage reads /api/apps once for the slug and renders the same-tab GitHub link", async () => {
     const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
       if (wire.url.endsWith("/api/apps")) {
@@ -1154,6 +1187,21 @@ describe("the zero-target onboarding card (Task 3)", () => {
       );
       expect(posts).toHaveLength(1);
       expect(navigated).toEqual([oauthUrl]);
+      expect(connectBtn?.disabled).toBe(true);
+      await view.click(connectBtn as unknown as DomElement);
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(
+        view.sent.filter(
+          (wire) => wire.method === "POST" && wire.url.endsWith("/api/apps/9401/connect-installations"),
+        ),
+      ).toHaveLength(1);
+
+      const pageShow = new view.win.Event("pageshow");
+      Object.defineProperty(pageShow, "persisted", { value: true });
+      await act(async () => {
+        view.win.dispatchEvent(pageShow);
+      });
+      expect(connectBtn?.disabled).toBe(false);
     } finally {
       targetsNavigation.assign = origAssign;
       await view.unmount();

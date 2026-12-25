@@ -48,6 +48,7 @@ import { useActivatedTabs } from "../components/use-activated-tabs";
 import { apiBase } from "../workspace-base";
 import { effectiveMembership } from "../workspace-memberships";
 import { appInstallHref } from "../components/AppInstallIdentity";
+import { isGithubAuthorizeUrl } from "./onboarding-model";
 import { AppPullRequestsTab } from "./AppPullRequestsTab";
 import { PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { settingsErrorMessage } from "./settings-helpers";
@@ -223,11 +224,13 @@ export function TargetsView({
   const onboardingConnectBusy = onboarding?.connectBusy === true;
   const onboardingConnectError = onboarding?.connectError === true;
   const onboardingOnConnectExisting = onboarding?.onConnectExisting;
-  const showConnectExisting =
+  const showNotInstalledActions =
     !isSelfHosted &&
     onboardingCanManage &&
     !onboardingInstallLoading &&
-    (onboardingInstallationState === "not_installed" || onboardingInstallationState === null) &&
+    (onboardingInstallationState === "not_installed" || onboardingInstallationState === null);
+  const showConnectExisting =
+    showNotInstalledActions &&
     onboardingConnectAvailable &&
     onboardingOnConnectExisting !== undefined;
   const continueSetupHref =
@@ -468,9 +471,7 @@ export function TargetsView({
                     >
                       {t(locale, "targets.add")}
                     </Button>
-                  ) : !isSelfHosted &&
-                    onboardingCanManage &&
-                    !onboardingInstallLoading &&
+                  ) : showNotInstalledActions &&
                     onboardingInstallHref !== null ? (
                     <Button asChild>
                       <a data-slot="repos-onboarding-primary" href={onboardingInstallHref}>
@@ -518,10 +519,7 @@ export function TargetsView({
                     {t(locale, "targets.emptyOnboarding.manage")}
                   </a>
                 </div>
-                {!isSelfHosted &&
-                onboardingCanManage &&
-                !onboardingInstallLoading &&
-                (onboardingInstallationState === "not_installed" || onboardingInstallationState === null) &&
+                {showNotInstalledActions &&
                 onboardingConnectError ? (
                   <PageNotice
                     kind="error"
@@ -1515,7 +1513,16 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
     connectInFlightRef.current = false;
     setConnectBusy(false);
     setConnectError(false);
+    const onPageShow = (event: Event) => {
+      if ((event as PageTransitionEvent).persisted) {
+        connectRequestRef.current += 1;
+        connectInFlightRef.current = false;
+        setConnectBusy(false);
+      }
+    };
+    window.addEventListener("pageshow", onPageShow);
     return () => {
+      window.removeEventListener("pageshow", onPageShow);
       connectRequestRef.current += 1;
       connectInFlightRef.current = false;
     };
@@ -1527,6 +1534,7 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
       connectInFlightRef.current = true;
       setConnectBusy(true);
       setConnectError(false);
+      let navigating = false;
       try {
         const { status, body } = await postForm(
           `${base}/api/apps/${githubAppId}/connect-installations`,
@@ -1536,24 +1544,23 @@ export function TargetsPage({ boot }: { boot: SpaBoot }) {
         let href: string | null = null;
         try {
           const parsed = JSON.parse(body) as { authorize_url?: unknown };
-          if (
-            typeof parsed.authorize_url === "string" &&
-            parsed.authorize_url.startsWith("https://github.com/login/oauth/authorize")
-          ) {
+          if (isGithubAuthorizeUrl(parsed.authorize_url)) {
             href = parsed.authorize_url;
           }
         } catch {
           href = null;
         }
         if (status === 200 && href !== null) {
+          navigating = true;
           targetsNavigation.assign(href);
           return;
         }
         setConnectError(true);
       } catch {
+        navigating = false;
         if (connectRequestRef.current === stamp) setConnectError(true);
       } finally {
-        if (connectRequestRef.current === stamp) {
+        if (!navigating && connectRequestRef.current === stamp) {
           connectInFlightRef.current = false;
           setConnectBusy(false);
         }

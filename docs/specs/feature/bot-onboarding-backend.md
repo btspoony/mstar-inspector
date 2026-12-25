@@ -313,15 +313,22 @@ maintenance check, `attachInstallations` and refusal handling unchanged; when
 helper, invalidates the installation-repositories cache, appends the D1
 bookmark and `__Host-mstar-setup-admit` cookies, and answers `302` to
 `/dashboard/<workspaceId>/onboarding?app=<githubAppId>&installation=<installationId>`.
-When `connect` attaches zero or multiple installations, it keeps the `302`
-redirect to `/dashboard/<workspaceId>/apps?install=<githubAppId>` with no admit
-cookie. `mintSetupAdmitCookie` calls `fetchUserInstallationRepositories(token,
-installationId)` once, after which the token is dropped — never persisted,
-logged or echoed. A listing failure does not fail the attach: after the
-attachment persists, the callback signs a compact `fallbackRequired: true`
-ticket with empty `adminRepoIds` and `repositories`, preserved identity and
-expiry, and zero exclusion counts, then answers the same `302` onboarding
-redirect — never the 413/502 "nothing was attached" error page. When the
+When `approved.length === 0` (with no visibility refusal) or
+`outcome.attached.length > 1`, `connect` keeps the `302` redirect to
+`/dashboard/<workspaceId>/apps?install=<githubAppId>` with no admit cookie;
+when `approved.length > 0 && outcome.attached.length === 0`, it returns the
+corresponding refusal error (`not_manager`, `removed`, `legacy_bound`,
+`app_unavailable`). `mintSetupAdmitCookie` calls
+`fetchUserInstallationRepositories(token, installationId)` once, after which
+the token is dropped — never persisted, logged or echoed. A listing failure
+does not fail the attach: after the attachment persists, the callback signs a
+compact `fallbackRequired: true` ticket with empty `adminRepoIds` and
+`repositories`, preserved identity and expiry, and zero exclusion counts, then
+answers the same `302` onboarding redirect — never the 413/502 "nothing was
+attached" error page. An occupancy lookup failure (`listRepoOccupancy`)
+likewise logs `setup_admit_occupancy` and degrades cleanly to the same compact
+`fallbackRequired: true` ticket with empty `repositories` / `adminRepoIds` and
+zero exclusion counts instead of returning HTTP 500 after attachment commits. When the
 listing succeeds, using `listRepoOccupancy`, the callback keeps repositories
 where `admin === true`: non-admin rows count toward `excludedNonAdminCount`;
 repositories already admitted to this workspace are marked `alreadyAdded` and

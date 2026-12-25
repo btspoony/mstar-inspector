@@ -8113,6 +8113,79 @@ export function repositoryAuthorizationResultPage(input: {
 }
 
 /**
+ * Mint the signed setup-admit cookie for a single attached installation using
+ * the in-memory App user token. The token is dropped when this helper returns
+ * and never persisted or logged. A repository listing or occupancy lookup
+ * failure degrades to the compact `fallbackRequired: true` ticket instead of
+ * failing after the attachment already committed.
+ */
+async function mintSetupAdmitCookie(input: {
+  apps: ReturnType<typeof createReviewBotsStore>;
+  token: string;
+  login: string;
+  workspaceId: string;
+  appId: string;
+  githubAppId: number;
+  installationId: number;
+  sessionSecret: string;
+}): Promise<string> {
+  const listing = await fetchUserInstallationRepositories(input.token, input.installationId);
+  let repositories: SetupAdmitRepository[] = [];
+  let excludedNonAdminCount = 0;
+  let excludedOtherWorkspaceCount = 0;
+  let fallbackRequired = !listing.ok;
+  if (listing.ok) {
+    try {
+      const occupancy = await input.apps.listRepoOccupancy(input.appId, input.workspaceId);
+      for (const repository of listing.repositories) {
+        if (!repository.admin) {
+          excludedNonAdminCount += 1;
+          continue;
+        }
+        const key = `${repository.owner}/${repository.name}`.toLowerCase();
+        const alreadyAdded =
+          occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
+        if (
+          !alreadyAdded &&
+          (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
+        ) {
+          excludedOtherWorkspaceCount += 1;
+          continue;
+        }
+        repositories.push({
+          repo_id: repository.repo_id,
+          owner: repository.owner,
+          name: repository.name,
+          alreadyAdded,
+        });
+      }
+    } catch (err) {
+      logSettingsFailure("setup_admit_occupancy", input.appId, err);
+      repositories = [];
+      excludedNonAdminCount = 0;
+      excludedOtherWorkspaceCount = 0;
+      fallbackRequired = true;
+    }
+  }
+  return encodeSetupAdmitCookie(
+    {
+      login: input.login,
+      workspaceId: input.workspaceId,
+      appId: input.appId,
+      githubAppId: input.githubAppId,
+      installationId: input.installationId,
+      exp: Math.floor(Date.now() / 1000) + SETUP_ADMIT_MAX_AGE_SEC,
+      adminRepoIds: repositories.map((repository) => repository.repo_id),
+      repositories,
+      excludedNonAdminCount,
+      excludedOtherWorkspaceCount,
+    },
+    input.sessionSecret,
+    fallbackRequired,
+  );
+}
+
+/**
  * `GET /dashboard/oauth/app-callback`: the App USER authorization's landing.
  * It proves, in this order, the signed state, the session, the code, the App
  * and its stored credential, the user GitHub attributes to that code, and the
@@ -8134,69 +8207,6 @@ export function repositoryAuthorizationResultPage(input: {
  * only; it is dropped here and never stored or logged. Neither is the App
  * secret.
  */
-/**
- * Mint the signed setup-admit cookie for a single attached installation using
- * the in-memory App user token. The token is dropped when this helper returns
- * and never persisted or logged. An unlistable installation degrades to the
- * compact `fallbackRequired: true` ticket instead of failing the attach.
- */
-async function mintSetupAdmitCookie(input: {
-  apps: ReturnType<typeof createReviewBotsStore>;
-  token: string;
-  login: string;
-  workspaceId: string;
-  appId: string;
-  githubAppId: number;
-  installationId: number;
-  sessionSecret: string;
-}): Promise<string> {
-  const listing = await fetchUserInstallationRepositories(input.token, input.installationId);
-  const repositories: SetupAdmitRepository[] = [];
-  let excludedNonAdminCount = 0;
-  let excludedOtherWorkspaceCount = 0;
-  if (listing.ok) {
-    const occupancy = await input.apps.listRepoOccupancy(input.appId, input.workspaceId);
-    for (const repository of listing.repositories) {
-      if (!repository.admin) {
-        excludedNonAdminCount += 1;
-        continue;
-      }
-      const key = `${repository.owner}/${repository.name}`.toLowerCase();
-      const alreadyAdded =
-        occupancy.ownIds.has(repository.repo_id) || occupancy.ownNames.has(key);
-      if (
-        !alreadyAdded &&
-        (occupancy.otherIds.has(repository.repo_id) || occupancy.otherNames.has(key))
-      ) {
-        excludedOtherWorkspaceCount += 1;
-        continue;
-      }
-      repositories.push({
-        repo_id: repository.repo_id,
-        owner: repository.owner,
-        name: repository.name,
-        alreadyAdded,
-      });
-    }
-  }
-  return encodeSetupAdmitCookie(
-    {
-      login: input.login,
-      workspaceId: input.workspaceId,
-      appId: input.appId,
-      githubAppId: input.githubAppId,
-      installationId: input.installationId,
-      exp: Math.floor(Date.now() / 1000) + SETUP_ADMIT_MAX_AGE_SEC,
-      adminRepoIds: repositories.map((repository) => repository.repo_id),
-      repositories,
-      excludedNonAdminCount,
-      excludedOtherWorkspaceCount,
-    },
-    input.sessionSecret,
-    !listing.ok,
-  );
-}
-
 export async function appUserOAuthCallback(c: DashboardContext): Promise<Response> {
   c.header("Set-Cookie", expireCookie(APP_USER_STATE_COOKIE));
   const secrets = dashboardSecrets(c.env);
