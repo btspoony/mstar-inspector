@@ -30,6 +30,7 @@ import { recordInputAdmission } from "../../src/store/review-route-store";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
+import { LLM_PROXY_ENABLED_KEY } from "../../src/dashboard/runtime-config-store";
 import {
   cleanupAttempt,
   failureCodeOf,
@@ -310,6 +311,34 @@ describe("prepareAttempt — a SaaS Credit refusal blocks before the sandbox", (
     expect(step.kind).toBe("prepared");
     expect(billingReads).toBe(0);
     expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — proxy mode skips the upfront Credit hold and charge", () => {
+  test("an unfunded SaaS workspace prepares with a fallback plan and no hold or usage row", async () => {
+    const db = await newDatabase();
+    seedUnfundedPaidWorkspace(db);
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '1', ?, 'fixture')",
+      )
+      .run(LLM_PROXY_ENABLED_KEY, new Date().toISOString());
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.llmProxy?.enabled).toBe(true);
+    expect(step.llmProxy?.plan?.attemptId).toBe(ATTEMPT_ID);
+    expect(step.llmProxy?.plan?.workspaceId).toBe(WORKSPACE);
+    expect(step.llmProxy?.plan?.bots.length).toBeGreaterThan(0);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    expect(usageRows(db)).toHaveLength(0);
     db.raw.close();
   });
 });

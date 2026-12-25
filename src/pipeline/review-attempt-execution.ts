@@ -23,6 +23,7 @@ import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, ca
 import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../review/schema";
 import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
+import type { FallbackPlan } from "../../packages/shared/src/capability-token";
 import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
@@ -52,6 +53,7 @@ import {
 } from "../store/failure-store";
 import { terminalSettlementStatements } from "../store/token-usage-store";
 import {
+  hasUsageEventForAttempt,
   hasUsageEventForExecutionToken,
   chargeUsage,
   type AuthorizedCredit,
@@ -185,7 +187,9 @@ import {
   mintSandboxReadToken,
   boundedReadPrefix,
   parseBoundedRead,
+  buildFallbackPlan,
   prepareReviewAttempt,
+  reviewIdForPayload,
   readReviewLaunch,
   recordReviewFailureStatement,
   abandonReviewLaunch,
@@ -287,6 +291,8 @@ import {
 } from "./comment";
 import { createTargetsStore } from "../dashboard/targets-store";
 import {
+  getLlmProxyEnabled,
+  getLlmProxyPolicy,
   getRecheckAssignmentMaxBytes,
   getReviewSeatSettings,
   type SeatSettingsRead,
@@ -2959,7 +2965,11 @@ export function runnerSummaryOf(admission: { runnerSummary?: KnownRunnerSummary 
 }
 
 export type PrepareStep =
-  | { kind: "prepared"; prepared: PreparedAttempt; llmProxy?: { enabled: boolean; policy: LlmProxyPolicy } }
+  | {
+      kind: "prepared";
+      prepared: PreparedAttempt;
+      llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan };
+    }
   | SettledAttempt
   | PhaseFailureStep;
 
@@ -4152,7 +4162,9 @@ async function preflightPrepareCredit(
   deps: ProcessDeps,
   ref: AttemptRef,
   credit: PrepareCredit,
+  llmProxy: { enabled: boolean; policy: LlmProxyPolicy },
 ): Promise<void> {
+  if (llmProxy.enabled) return;
   if (deps.env.DEPLOYMENT_MODE !== "saas") return;
   const { payload, level, usageWorkspaceId, usageSource } = ref;
   // The pinned price factor: read once here so the authorization and the final
@@ -4249,23 +4261,21 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
     runnerEffectiveBudgetMs: undefined,
   };
   const credit: PrepareCredit = {
-    reviewId: idemKey({
-      installation_id: ref.payload.installation_id,
-      owner: ref.payload.owner,
-      repo: ref.payload.repo,
-      pr_number: ref.payload.pr_number,
-      head_sha: ref.payload.head_sha || "no-sha",
-    }),
+    reviewId: reviewIdForPayload(ref.payload),
     executionToken: `usage-attempt:${ref.attemptId}`,
     usageNow: new Date(),
     multiplier: null,
     authorization: null,
     consumed: false,
   };
+  const llmProxy = {
+    enabled: (await getLlmProxyEnabled(deps.env.DB)).value,
+    policy: (await getLlmProxyPolicy(deps.env.DB)).value,
+  };
   let retryable = false;
   try {
-    await preflightPrepareCredit(deps, ref, credit);
-    return await preparePhase(deps, ref, progress, observed, credit);
+    await preflightPrepareCredit(deps, ref, credit, llmProxy);
+    return await preparePhase(deps, ref, progress, observed, credit, llmProxy);
   } catch (err) {
     const failure = phaseFailureRecord(
       {
@@ -4321,6 +4331,7 @@ async function preparePhase(
   progress: ReviewAttemptProgress,
   observed: { headSha: string | null; runnerEffectiveBudgetMs: number | undefined },
   credit: PrepareCredit,
+  llmProxy: { enabled: boolean; policy: LlmProxyPolicy },
 ): Promise<PrepareStep> {
   const {
     payload,
@@ -4376,6 +4387,7 @@ async function preparePhase(
       sandbox = acquired;
     },
     progress,
+    llmProxy,
   });
   sandbox = prepared.sandbox;
   const token = prepared.token;
@@ -5242,150 +5254,176 @@ async function preparePhase(
       catalogBudgetExcluded: [...catalogBudgetExcluded],
       budgetExcluded: [...budgetExcluded],
   };
+  let proxySnapshot: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan } | undefined =
+    llmProxy;
+  if (llmProxy.enabled) {
+    const planResult = await buildFallbackPlan({
+      db: deps.env.DB as unknown as D1Like,
+      mode: deps.env.DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted",
+      appId: payload.botRef.appId,
+      workspaceId: usageWorkspaceId,
+      level,
+      now: new Date(),
+      encryptionKey: deps.env.DASHBOARD_ENCRYPTION_KEY,
+      attemptId,
+      admissionBotId: payload.botRef.botId,
+    });
+    if (planResult.kind === "refused") {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: no eligible multi-bot fallback chain (${planResult.refusal.kind}) — nothing was launched`,
+      );
+    }
+    proxySnapshot = { ...llmProxy, plan: planResult.plan };
+  }
   // Input admission is decided BEFORE any billing or paid step: a deterministic
   // refusal must cost nothing and record itself once.
   const providerConfig = await measureProviderConfig(
     runnerConfig.modelOverrides,
     runnerConfig.customProviders,
+    proxySnapshot?.plan,
   );
   const admission = await admitAttemptInput(deps, ref, admittedSnapshot, providerConfig);
   if (admission.kind === "refused") return { kind: "failed", failure: admission.failure };
-  const { reviewId, executionToken, authorization } = credit;
-  const usageNow = new Date();
-  const usageOccurredAt = usageNow.toISOString();
-  const usageMonth = quotaMonth(usageNow);
-  try {
-    // A SaaS execution settles the multiplier the preflight pinned, so a bot
-    // row that changed while the container was provisioned cannot split the
-    // reservation from the charge that must settle it.
-    const multiplier =
-      credit.multiplier ?? (await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId));
-    if (multiplier === null) {
-      throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
-    }
-    const { charged, refused } = await chargeUsage(deps.env.DB, {
-      reviewId,
-      executionToken,
-      workspaceId: usageWorkspaceId,
-      occurredAt: usageOccurredAt,
-      month: usageMonth.month,
-      level,
-      multiplier,
-      source: usageSource,
-      botId: payload.botRef.botId,
-      ...(authorization === null ? {} : { creditAuthorization: authorization }),
-      // The binding, the settlement and the no-charge refusal are ONE decision:
-      // a charge that no longer matches them writes no usage row at all. The
-      // expected digest is THIS caller's measured configuration (the one the
-      // admission was just decided on), never a fresh competitor read. A bare
-      // pipeline call owns no handoff row and carries no durable decision, so
-      // it is exempt exactly like every other handoff-backed guard.
-      ...((await readAttemptHandoffByAttempt(deps.env.DB as unknown as D1Like, ref.attemptId)) === null
-        ? {}
-        : {
-            decision: { attemptId: ref.attemptId, providerConfigDigest: providerConfig.digest },
-          }),
-    });
-    if (!charged) {
-      if (authorization !== null && refused !== undefined) {
-        // A settlement that did not land is a FINANCIAL answer: it blocks here
-        // instead of degrading to the RP-only "review continues" rule.
-        throw refused === "insufficient-credits"
-          ? new InsufficientCreditsError(`the workspace's Credits no longer cover this ${level} review`)
+  // Proxy mode bills per serving segment inside the DO, so no upfront
+  // `usage-attempt` row or Credit reservation belongs to prepare.
+  if (!llmProxy.enabled) {
+    const { reviewId, executionToken, authorization } = credit;
+    const usageNow = new Date();
+    const usageOccurredAt = usageNow.toISOString();
+    const usageMonth = quotaMonth(usageNow);
+    try {
+      // A SaaS execution settles the multiplier the preflight pinned, so a bot
+      // row that changed while the container was provisioned cannot split the
+      // reservation from the charge that must settle it.
+      const multiplier =
+        credit.multiplier ?? (await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId));
+      if (multiplier === null) {
+        throw new Error(`no live review bot '${payload.botRef.botId}' to price this execution`);
+      }
+      const { charged, refused } = await chargeUsage(deps.env.DB, {
+        reviewId,
+        executionToken,
+        workspaceId: usageWorkspaceId,
+        occurredAt: usageOccurredAt,
+        month: usageMonth.month,
+        level,
+        multiplier,
+        source: usageSource,
+        botId: payload.botRef.botId,
+        ...(authorization === null ? {} : { creditAuthorization: authorization }),
+        // The binding, the settlement and the no-charge refusal are ONE decision:
+        // a charge that no longer matches them writes no usage row at all. The
+        // expected digest is THIS caller's measured configuration (the one the
+        // admission was just decided on), never a fresh competitor read. A bare
+        // pipeline call owns no handoff row and carries no durable decision, so
+        // it is exempt exactly like every other handoff-backed guard.
+        ...((await readAttemptHandoffByAttempt(deps.env.DB as unknown as D1Like, ref.attemptId)) === null
+          ? {}
+          : {
+              decision: { attemptId: ref.attemptId, providerConfigDigest: providerConfig.digest },
+            }),
+      });
+      if (!charged) {
+        if (authorization !== null && refused !== undefined) {
+          // A settlement that did not land is a FINANCIAL answer: it blocks here
+          // instead of degrading to the RP-only "review continues" rule.
+          throw refused === "insufficient-credits"
+            ? new InsufficientCreditsError(`the workspace's Credits no longer cover this ${level} review`)
+            : new BillingAuthorizationError(
+                `the Credit charge was refused for this ${level} review (${refused})`,
+                "review.config.unresolved",
+              );
+        }
+        if (refused === "price-out-of-domain") {
+          throw new Error(
+            `charge refused: bot '${payload.botRef.botId}' prices this ${level} review outside the RP domain`,
+          );
+        }
+        if (!(await hasUsageEventForExecutionToken(deps.env.DB, executionToken))) {
+          const handoff = await readAttemptHandoffByAttempt(
+            deps.env.DB as unknown as D1Like,
+            ref.attemptId,
+          );
+          const decisionLost =
+            handoff !== null &&
+            (handoff.settledMs !== null ||
+              (await readInputRefusal(deps.env.DB as unknown as D1Like, ref.attemptId)) !== null);
+          if (decisionLost) {
+            throw new Error("the attempt's input decision changed before its charge — retrying the prepare step");
+          }
+          throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
+        }
+        deps.log.info(
+          { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId },
+          "usage already charged for this execution token — nothing appended",
+        );
+        emitExecutionEvent(deps, attemptId, "workflow_usage_applied", {
+          applied: false,
+          reason: "already_charged",
+        });
+      }
+      // The usage fact holds (this charge or a replay), so the reservation is
+      // settled: `prepareAttempt`'s `finally` must not surrender it.
+      if (authorization !== null) credit.consumed = true;
+    } catch (err) {
+      if (authorization !== null) {
+        // Financial fail-closed: a refused or unproven SaaS debit ends the
+        // attempt terminally. The hold is surrendered by `prepareAttempt`'s
+        // `finally`, and nothing here may log a degraded usage row.
+        throw err instanceof InsufficientCreditsError || err instanceof BillingAuthorizationError
+          ? err
           : new BillingAuthorizationError(
-              `the Credit charge was refused for this ${level} review (${refused})`,
-              "review.config.unresolved",
+              `the Credit charge could not be settled: ${err instanceof Error ? err.message : String(err)}`,
             );
       }
-      if (refused === "price-out-of-domain") {
-        throw new Error(
-          `charge refused: bot '${payload.botRef.botId}' prices this ${level} review outside the RP domain`,
-        );
-      }
-      if (!(await hasUsageEventForExecutionToken(deps.env.DB, executionToken))) {
-        const handoff = await readAttemptHandoffByAttempt(
-          deps.env.DB as unknown as D1Like,
-          ref.attemptId,
-        );
-        const decisionLost =
-          handoff !== null &&
-          (handoff.settledMs !== null ||
-            (await readInputRefusal(deps.env.DB as unknown as D1Like, ref.attemptId)) !== null);
-        if (decisionLost) {
-          throw new Error("the attempt's input decision changed before its charge — retrying the prepare step");
-        }
-        throw new Error(QUOTA_PROFILES_EMPTY_ERROR);
-      }
-      deps.log.info(
-        { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId },
-        "usage already charged for this execution token — nothing appended",
+      const detail = err instanceof Error ? err.message : String(err);
+      const applied: true | false | "unknown" = await hasUsageEventForExecutionToken(
+        deps.env.DB,
+        executionToken,
+      ).catch(() => "unknown" as const);
+      deps.log.warn(
+        { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId, usage_applied: applied },
+        `usage_events row not written (review continues): ${detail}`,
       );
-      emitExecutionEvent(deps, attemptId, "workflow_usage_applied", {
-        applied: false,
-        reason: "already_charged",
-      });
-    }
-    // The usage fact holds (this charge or a replay), so the reservation is
-    // settled: `prepareAttempt`'s `finally` must not surrender it.
-    if (authorization !== null) credit.consumed = true;
-  } catch (err) {
-    if (authorization !== null) {
-      // Financial fail-closed: a refused or unproven SaaS debit ends the
-      // attempt terminally. The hold is surrendered by `prepareAttempt`'s
-      // `finally`, and nothing here may log a degraded usage row.
-      throw err instanceof InsufficientCreditsError || err instanceof BillingAuthorizationError
-        ? err
-        : new BillingAuthorizationError(
-            `the Credit charge could not be settled: ${err instanceof Error ? err.message : String(err)}`,
-          );
-    }
-    const detail = err instanceof Error ? err.message : String(err);
-    const applied: true | false | "unknown" = await hasUsageEventForExecutionToken(
-      deps.env.DB,
-      executionToken,
-    ).catch(() => "unknown" as const);
-    deps.log.warn(
-      { ...fields, review_id: reviewId, workspace_id: usageWorkspaceId, usage_applied: applied },
-      `usage_events row not written (review continues): ${detail}`,
-    );
-    emitExecutionEvent(
-      deps,
-      attemptId,
-      "workflow_usage_applied",
-      { applied, reason: "row_not_written" },
-      { outcome: applied === true ? "ok" : applied === false ? "failed" : "unknown" },
-    );
-    try {
-      await deps.failureStore.record({
-        target_id: payload.targetId,
-        installation_id: payload.installation_id,
-        owner: payload.owner,
-        repo: payload.repo,
-        pr_number: payload.pr_number,
-        head_sha: headSha,
-        stage: "usage",
-        code: "review.metering.unrecorded",
-        trackId: attemptId,
-        message: FAILURE_SUMMARIES["review.metering.unrecorded"],
-        error: `usage_events row not written: ${detail} ${JSON.stringify({
-          reviewId,
-          workspaceId: usageWorkspaceId,
-          executionToken,
-          source: usageSource,
-          applied,
-        })}`,
-      });
-    } catch (recordErr) {
-      const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
-      deps.log.warn(fields, `review_failures insert failed (usage failure, review continues): ${recordDetail}`);
-      emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
+      emitExecutionEvent(
+        deps,
+        attemptId,
+        "workflow_usage_applied",
+        { applied, reason: "row_not_written" },
+        { outcome: applied === true ? "ok" : applied === false ? "failed" : "unknown" },
+      );
+      try {
+        await deps.failureStore.record({
+          target_id: payload.targetId,
+          installation_id: payload.installation_id,
+          owner: payload.owner,
+          repo: payload.repo,
+          pr_number: payload.pr_number,
+          head_sha: headSha,
+          stage: "usage",
+          code: "review.metering.unrecorded",
+          trackId: attemptId,
+          message: FAILURE_SUMMARIES["review.metering.unrecorded"],
+          error: `usage_events row not written: ${detail} ${JSON.stringify({
+            reviewId,
+            workspaceId: usageWorkspaceId,
+            executionToken,
+            source: usageSource,
+            applied,
+          })}`,
+        });
+      } catch (recordErr) {
+        const recordDetail = recordErr instanceof Error ? recordErr.message : String(recordErr);
+        deps.log.warn(fields, `review_failures insert failed (usage failure, review continues): ${recordDetail}`);
+        emitStoreFault(deps, attemptId, "review_failures", "write", recordDetail);
+      }
     }
   }
 
   return {
     kind: "prepared",
     prepared: admission.prepared,
-    ...(prepared.llmProxy === undefined ? {} : { llmProxy: prepared.llmProxy }),
+    ...(proxySnapshot === undefined ? {} : { llmProxy: proxySnapshot }),
   };
 }
 
@@ -5532,9 +5570,13 @@ export async function launchReviewAttempt(
   ref: AttemptRef,
   summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
   artifact?: ArtifactRef,
-  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy },
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan },
 ): Promise<ReviewOutcome | RunnerLaunch> {
   const { payload, attemptId, level } = ref;
+  const reviewId = reviewIdForPayload(payload);
+  const deploymentMode: "saas" | "self-hosted" =
+    deps.env.DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted";
+  const segmentBilling = llmProxy?.enabled === true && llmProxy?.plan !== undefined;
   const { summary, preparedOnly } = reviewSummaryOf(summaryOrPrepared);
   const admission = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
   const artifactRef: ArtifactRef =
@@ -5565,7 +5607,11 @@ export async function launchReviewAttempt(
   const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
   let launchDecision: string | undefined;
   if (admittedDecision !== null) {
-    const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
+    const providerConfig = await measureProviderConfig(
+      runner.modelOverrides,
+      runner.customProviders,
+      llmProxy?.plan,
+    );
     const binding = configBindingState(admittedDecision, providerConfig);
     // The decision is resolved on the CHARGE, not on the binding: a cached
     // prepare replay with the ORIGINAL configuration is just as uncharged as one
@@ -5592,6 +5638,7 @@ export async function launchReviewAttempt(
         level,
         admittedDecision.headSha,
         ref.usageWorkspaceId,
+        segmentBilling,
       );
     }
   }
@@ -5619,6 +5666,11 @@ export async function launchReviewAttempt(
       artifact: artifactRef,
       ...legacyInputOf(preparedOnly),
       ...(llmProxy === undefined ? {} : { llmProxy }),
+      reviewId,
+      deploymentMode,
+      ...(llmProxy?.plan === undefined
+        ? {}
+        : { fallback: { plan: llmProxy.plan, reviewId, deploymentMode } }),
       runnerAnchor: runnerAnchorOf(summary),
       progress,
       attemptId,
@@ -5690,8 +5742,13 @@ export async function reviewAttempt(
   ref: AttemptRef,
   summaryOrPrepared: ReviewExecutionSummary | PreparedAttempt,
   artifact?: ArtifactRef,
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan },
 ): Promise<ReviewOutcome> {
   const { payload, attemptId, level } = ref;
+  const reviewId = reviewIdForPayload(payload);
+  const deploymentMode: "saas" | "self-hosted" =
+    deps.env.DEPLOYMENT_MODE === "saas" ? "saas" : "self-hosted";
+  const segmentBilling = llmProxy?.enabled === true && llmProxy?.plan !== undefined;
   const preparedOnly = "recheckPresent" in summaryOrPrepared ? null : summaryOrPrepared;
   const summary: ReviewExecutionSummary =
     preparedOnly === null ? (summaryOrPrepared as ReviewExecutionSummary) : reviewExecutionSummaryOf(preparedOnly);
@@ -5724,7 +5781,11 @@ export async function reviewAttempt(
   const admittedDecision = await readInputAdmission(deps.env.DB as unknown as D1Like, attemptId);
   let launchDecision: string | undefined;
   if (admittedDecision !== null) {
-    const providerConfig = await measureProviderConfig(runner.modelOverrides, runner.customProviders);
+    const providerConfig = await measureProviderConfig(
+      runner.modelOverrides,
+      runner.customProviders,
+      llmProxy?.plan,
+    );
     const binding = configBindingState(admittedDecision, providerConfig);
     // The decision is resolved on the CHARGE, not on the binding: a cached
     // prepare replay with the ORIGINAL configuration is just as uncharged as one
@@ -5751,6 +5812,7 @@ export async function reviewAttempt(
         level,
         admittedDecision.headSha,
         ref.usageWorkspaceId,
+        segmentBilling,
       );
     }
   }
@@ -5797,6 +5859,12 @@ export async function reviewAttempt(
       attemptId,
       targetId: payload.targetId,
       usageWorkspaceId: ref.usageWorkspaceId,
+      reviewId,
+      deploymentMode,
+      ...(llmProxy === undefined ? {} : { llmProxy }),
+      ...(llmProxy?.plan === undefined
+        ? {}
+        : { fallback: { plan: llmProxy.plan, reviewId, deploymentMode } }),
     });
   } catch (err) {
     return classifyReviewFailure(ref, summary, progress, err);
@@ -8145,7 +8213,7 @@ export type ProviderConfigMeasure = { bytes: number; digest: string };
  * "not charged" instead of being inferred from the admission itself.
  */
 async function attemptChargeRecorded(deps: ProcessDeps, attemptId: string): Promise<boolean> {
-  return hasUsageEventForExecutionToken(deps.env.DB as unknown as D1Like, `usage-attempt:${attemptId}`);
+  return hasUsageEventForAttempt(deps.env.DB as unknown as D1Like, attemptId);
 }
 
 /**
@@ -8212,13 +8280,7 @@ async function chargeUnchargedAttempt(
   decisionDigest: string | undefined,
 ): Promise<void> {
   const payload = ref.payload;
-  const reviewId = idemKey({
-    installation_id: payload.installation_id,
-    owner: payload.owner,
-    repo: payload.repo,
-    pr_number: payload.pr_number,
-    head_sha: payload.head_sha || "no-sha",
-  });
+  const reviewId = reviewIdForPayload(payload);
   const executionToken = `usage-attempt:${ref.attemptId}`;
   const usageNow = new Date();
   const multiplier = await readBotMultiplier(deps.env.DB, payload.botRef.botId, usageWorkspaceId);
@@ -8310,6 +8372,7 @@ export async function resolveUnchargedDecision(
   level: ReviewLevel,
   headSha: string,
   usageWorkspaceId: string,
+  segmentBilling = false,
 ): Promise<string> {
   const db = deps.env.DB as unknown as D1Like;
   if (await chargeEvidenceForReview(deps, ref.attemptId)) {
@@ -8404,6 +8467,15 @@ export async function resolveUnchargedDecision(
     }
     decisionDigest = providerConfig.digest;
   }
+  if (segmentBilling) {
+    // Proxy mode bills per serving segment inside the DO; the admission binding
+    // still has to match this configuration and the launch claim freezes it.
+    const bindingNow = (await readInputAdmission(db, ref.attemptId))?.providerConfigDigest;
+    if (decisionDigest === undefined || bindingNow !== decisionDigest) {
+      throw new WorkflowInputConfigChangedError(headSha);
+    }
+    return providerConfig.digest;
+  }
   // Uncharged (original binding or just rebound): bill through the production
   // path under the decision guard, then run.
   await chargeUnchargedAttempt(deps, ref, level, headSha, usageWorkspaceId, decisionDigest);
@@ -8426,11 +8498,14 @@ export async function resolveUnchargedDecision(
 export async function measureProviderConfig(
   modelOverrides: Record<string, string> | undefined,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+  fallbackPlan?: FallbackPlan,
 ): Promise<ProviderConfigMeasure> {
   const json = runnerProviderConfigJson(modelOverrides, customProviders);
   return {
     bytes: new TextEncoder().encode(json).byteLength,
-    digest: await sha256Hex(json),
+    // The frozen plan digest covers every bot's configuration and is the
+    // capability record's digest, so proxy segment charging shares one identity.
+    digest: fallbackPlan === undefined ? await sha256Hex(json) : fallbackPlan.configDigest,
   };
 }
 

@@ -1,4 +1,9 @@
 import { RECONCILE_DEFAULTS } from "../../src/contracts/reconcile-settings";
+import {
+  LLM_PROXY_ENABLED_KEY,
+  LLM_PROXY_POLICY_KEY,
+} from "../../src/dashboard/runtime-config-store";
+import { DEFAULT_LLM_PROXY_POLICY } from "../../packages/shared/src/llm-proxy-policy";
 import { beforeEach, describe, expect, test } from "bun:test";
 
 import "../helpers/cloudflare-workers-mock";
@@ -10436,6 +10441,84 @@ describe("the review-attempt execution log", () => {
         observation_complete: false,
       },
     ]);
+  });
+
+  function countProxySettingReads(base: D1Like): { db: D1Like; reads: string[] } {
+    const reads: string[] = [];
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => {
+        if (sql.includes("FROM review_runtime_settings WHERE key = ?1")) {
+          reads.push(String(values[0]));
+        }
+        return wrap(sql, statement.bind(...values));
+      },
+      first: () => statement.first(),
+      all: () => statement.all(),
+      run: () => statement.run(),
+    });
+    return {
+      reads,
+      db: {
+        prepare: (sql: string) => wrap(sql, base.prepare(sql)),
+        batch: (statements: D1StatementLike[]) => base.batch(statements),
+      },
+    };
+  }
+
+  function enableProxy(db: Awaited<ReturnType<typeof createSeededTestD1>>): void {
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '1', ?, 'fixture')",
+      )
+      .run(LLM_PROXY_ENABLED_KEY, new Date().toISOString());
+  }
+
+  test("prepare reads the proxy flag and policy once for a direct attempt", async () => {
+    const { deps } = await loggedDeps();
+    const counted = countProxySettingReads(deps.env.DB as unknown as D1Like);
+    deps.env = { ...deps.env, DB: counted.db as never };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(counted.reads.filter((key) => key === LLM_PROXY_ENABLED_KEY)).toHaveLength(1);
+    expect(counted.reads.filter((key) => key === LLM_PROXY_POLICY_KEY)).toHaveLength(1);
+    expect(step.llmProxy).toEqual({ enabled: false, policy: DEFAULT_LLM_PROXY_POLICY });
+  });
+
+  test("proxy-mode prepare returns the frozen plan and skips the upfront charge and usage event", async () => {
+    const { deps, db, pending } = await loggedDeps();
+    enableProxy(db);
+    const counted = countProxySettingReads(deps.env.DB as unknown as D1Like);
+    deps.env = { ...deps.env, DB: counted.db as never };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+    await Promise.allSettled(pending);
+
+    expect(step.kind).toBe("prepared");
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(counted.reads.filter((key) => key === LLM_PROXY_ENABLED_KEY)).toHaveLength(1);
+    expect(counted.reads.filter((key) => key === LLM_PROXY_POLICY_KEY)).toHaveLength(1);
+    expect(step.llmProxy?.enabled).toBe(true);
+    const plan = step.llmProxy?.plan;
+    expect(plan?.attemptId).toBe(ATTEMPT_ID);
+    expect(plan?.workspaceId).toBe("default");
+    expect(plan?.appId).toBe(TEST_APP_ID);
+    expect(plan?.bots.map((bot) => bot.botId)).toEqual([TEST_APP_ID]);
+    expect(plan?.configDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    const usage = db.raw
+      .query("SELECT COUNT(*) AS n FROM usage_events WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT_ID}`) as { n: number };
+    expect(usage.n).toBe(0);
+    expect(ofFamily(eventRows(db), "workflow_usage_applied")).toEqual([]);
   });
 });
 

@@ -19,7 +19,8 @@ import type { ReviewTargetRow } from "../dashboard/targets-store";
 import type { DashboardD1 } from "../dashboard/users";
 import { getSandboxImage } from "../contracts/sandbox-images";
 import { createSecretbox } from "../dashboard/secretbox";
-import { hasUsageEventForExecutionToken } from "../store/usage-store";
+import { hasUsageEventForAttempt } from "../store/usage-store";
+import { idemKey } from "../contracts/idem";
 import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
@@ -1276,7 +1277,7 @@ export type PreparedReviewAttempt = {
   token: string;
   cmds: GitOpsCommands;
   headSha: string;
-  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan };
 };
 
 /** What the paid step left in the container for collection. */
@@ -3635,6 +3636,17 @@ export class MovedHeadError extends Error {
   }
 }
 
+/** The review id every usage row, hold and capability record binds to. */
+export function reviewIdForPayload(payload: ReviewJobPayload): string {
+  return idemKey({
+    installation_id: payload.installation_id,
+    owner: payload.owner,
+    repo: payload.repo,
+    pr_number: payload.pr_number,
+    head_sha: payload.head_sha || "no-sha",
+  });
+}
+
 /**
  * Acquire the attempt's container, mint its purpose-scoped read credential,
  * clone the PR head and resolve the AUTHORITATIVE checkout SHA. The caller's
@@ -3663,6 +3675,8 @@ export async function prepareReviewAttempt(input: {
   sandbox: ReviewSandbox | null;
   onSandbox: (sandbox: ReviewSandbox) => void;
   progress: ReviewAttemptProgress;
+  /** One flag/policy snapshot read by the caller; absent reads the DB here. */
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan };
   /**
    * The attempt's derived pre-runner cutoff. REQUIRED: provisioning is the one
    * step that must not invent its own window, or a cold start can overrun the
@@ -3728,9 +3742,10 @@ export async function prepareReviewAttempt(input: {
     "preparation",
   );
   progress.failureStage = "sandbox";
-  const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
-  const llmProxyPolicy = await getLlmProxyPolicy(deps.env.DB);
-  const llmProxy = { enabled: llmProxyEnabled.value, policy: llmProxyPolicy.value };
+  const llmProxy = input.llmProxy ?? {
+    enabled: (await getLlmProxyEnabled(deps.env.DB)).value,
+    policy: (await getLlmProxyPolicy(deps.env.DB)).value,
+  };
   const provisioned = await sandbox.provision(marker, {
     deadlineEpochMs: Date.now() + provisionMs,
     ...(llmProxy.enabled ? { llmProxy: { host: LLM_PROXY_HOST } } : {}),
@@ -3905,6 +3920,9 @@ export type RunReviewAttemptInput = {
   decision?: { providerConfigDigest: string };
   targetId?: string;
   usageWorkspaceId?: string;
+  /** Billing identity the multi-bot fallback capability record binds to. */
+  reviewId?: string;
+  deploymentMode?: "saas" | "self-hosted";
   llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
   fallback?: {
     plan: FallbackPlan;
@@ -4052,29 +4070,49 @@ export async function launchReviewRunner(
       policy: (await getLlmProxyPolicy(deps.env.DB)).value,
     };
   const fallback = input.fallback;
-  const capability = llmProxy.enabled
-    ? await prepareCapabilityPlan(
-        appCfg,
-        customProviders,
-        fields,
-        attemptId,
-        deadlineMs,
-        deps.log,
-        botId,
-        llmProxy.policy,
-        modelOverrides,
-        fallback === undefined
-          ? undefined
-          : {
-              plan: fallback.plan,
-              workspaceId: usageWorkspaceId ?? fallback.plan.workspaceId,
-              appId: fallback.plan.appId,
-              reviewId: fallback.reviewId,
-              level,
-              deploymentMode: fallback.deploymentMode,
-            },
-      )
-    : undefined;
+  let capability: CapabilityPlan | undefined;
+  if (llmProxy.enabled) {
+    let capabilityFallback: CapabilityFallback | undefined;
+    if (fallback !== undefined) {
+      const reviewId = input.reviewId;
+      const deploymentMode = input.deploymentMode;
+      if (
+        typeof reviewId !== "string" ||
+        reviewId === "" ||
+        deploymentMode === undefined ||
+        typeof usageWorkspaceId !== "string" ||
+        usageWorkspaceId === ""
+      ) {
+        throw new ConfigUnresolvedError(
+          `attempt ${attemptId}: the LLM proxy multi-bot fallback needs its billing identity — nothing was launched`,
+        );
+      }
+      const appId =
+        typeof fields.app_id === "string" && fields.app_id !== ""
+          ? fields.app_id
+          : fallback.plan.appId;
+      capabilityFallback = {
+        plan: fallback.plan,
+        workspaceId: usageWorkspaceId,
+        appId,
+        reviewId,
+        level,
+        deploymentMode,
+      };
+    }
+    capability = await prepareCapabilityPlan(
+      appCfg,
+      customProviders,
+      fields,
+      attemptId,
+      deadlineMs,
+      deps.log,
+      botId,
+      llmProxy.policy,
+      modelOverrides,
+      capabilityFallback,
+    );
+  }
   const aliasPlan = capability?.aliasPlan;
   const runnerProvider =
     aliasPlan === undefined
@@ -4362,10 +4400,7 @@ export async function launchReviewRunner(
     if (launch.reason === "decision-moved") {
       // Payment is proven only by the attempt's own durable usage row; a lost
       // read means "cannot prove a charge", so the honest wording is used.
-      const charged = await hasUsageEventForExecutionToken(
-        deps.env.DB,
-        `usage-attempt:${attemptId}`,
-      ).catch(() => false);
+      const charged = await hasUsageEventForAttempt(deps.env.DB, attemptId).catch(() => false);
       throw new ConfigDecisionMovedError(attemptId, charged);
     }
     throw new AttemptUnknownError(
