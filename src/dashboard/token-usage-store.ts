@@ -19,7 +19,7 @@ export type TokenUsageTotals = {
 };
 
 /** One (provider, model) bucket of the scoped token-usage aggregate. */
-export type TokenUsageBucketRow = TokenUsageTotals & { provider: string; model: string };
+type TokenUsageBucketRow = TokenUsageTotals & { provider: string; model: string };
 
 /** One zero-filled time bucket of the trend, carrying its own attempt count. */
 export type TokenUsageTrendPoint = TokenUsageTotals & { bucket_start: string; attempts: number };

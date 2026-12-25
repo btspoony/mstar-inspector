@@ -10,7 +10,7 @@ import {
 } from "./entitlement";
 
 /** Invite role inside one workspace (migration 0028 CHECK domain; no `owner`). */
-export type InviteRole = "admin" | "member";
+type InviteRole = "admin" | "member";
 
 /**
  * `workspace_members.role` domain (0026 CHECK). The accept path REPORTS a
@@ -24,7 +24,7 @@ export type WorkspaceMemberRole = "owner" | "admin" | "member";
  * Invite lifecycle (migration 0028 CHECK domain). `expired` is written only by
  * the write-path flip — never by a caller.
  */
-export type InviteStatus = "pending" | "accepted" | "revoked" | "expired";
+type InviteStatus = "pending" | "accepted" | "revoked" | "expired";
 
 /** A `workspace_invites` row (migration 0028). `invited_by` is null once the
  * author's `users` row is hard-deleted (operator removal, ON DELETE SET NULL). */
