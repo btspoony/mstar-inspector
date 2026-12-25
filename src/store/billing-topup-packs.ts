@@ -41,7 +41,7 @@ export type BillingTopupPackQuote = {
   packVersionId: string;
 };
 
-export type CreateBillingTopupPackInput = {
+type CreateBillingTopupPackInput = {
   id: string;
   name: string;
   creditMicros: number;
