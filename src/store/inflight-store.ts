@@ -23,11 +23,11 @@ export type InflightRefusal = "pr-held" | "system-cap" | "workspace-cap" | "erro
  * capacity released between the two statements are the same refusal code but
  * not the same problem.
  */
-export type InflightErrorCause =
+type InflightErrorCause =
   | { kind: "fault"; detail: string }
   | { kind: "released-between-statements" };
 
-export type InflightAcquireResult =
+type InflightAcquireResult =
   | { ok: true }
   | { ok: false; reason: "system-cap" | "workspace-cap" }
   | {
