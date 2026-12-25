@@ -328,7 +328,7 @@ exit 7
       },
     });
     return {
-      code: proc.exitCode,
+      code: proc.exitCode ?? -1,
       out: proc.stdout.toString() + proc.stderr.toString(),
       log: readFileSync(fixture.log, "utf8"),
       argv: readFileSync(fixture.argv, "utf8"),
@@ -762,7 +762,7 @@ exit 0
         },
       });
       return {
-        code: proc.exitCode,
+        code: proc.exitCode ?? -1,
         argv: readFileSync(argvLog, "utf8"),
         notes: readFileSync(notes, "utf8"),
         edited: readFileSync(editLog, "utf8"),

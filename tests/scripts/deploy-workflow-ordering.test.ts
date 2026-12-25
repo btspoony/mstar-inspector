@@ -95,7 +95,7 @@ function runStep(
       },
     });
     return {
-      code: proc.exitCode,
+      code: proc.exitCode ?? -1,
       out: proc.stdout.toString() + proc.stderr.toString(),
       output: readFileSync(output, "utf8"),
       summary: readFileSync(summary, "utf8"),
