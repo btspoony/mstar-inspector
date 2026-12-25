@@ -113,6 +113,7 @@ import {
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
 } from "../../shared/src/runtime";
+import { enrichProxyAliasesCompat } from "./alias-compat";
 import { logRunnerEvent, runnerEventLine } from "./logging";
 import { anchorRecheckDeadline } from "./recheck";
 import { ompAgentRuntime, parseModelSelectors } from "./runtime-omp";
@@ -569,6 +570,73 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       if (!Array.isArray(rawAliases)) {
         throw new Error(`${at} must be an array when present`);
       }
+      type Compat = NonNullable<ModelsProxyAliasModel["compat"]>;
+      type CompatValue = Compat[string];
+      const parseUpstreamProvider = (raw: unknown, fieldAt: string): string => {
+        if (typeof raw !== "string" || raw.trim() === "") {
+          throw new Error(`${fieldAt} must be a non-empty string`);
+        }
+        return raw;
+      };
+      const parseUpstreamBaseUrl = (raw: unknown, fieldAt: string): string => {
+        if (typeof raw !== "string" || raw.trim() === "") {
+          throw new Error(`${fieldAt} must be a non-empty https URL`);
+        }
+        let url: URL;
+        try {
+          url = new URL(raw);
+        } catch {
+          throw new Error(`${fieldAt} must be a non-empty https URL`);
+        }
+        if (url.protocol !== "https:" || url.username !== "" || url.password !== "") {
+          throw new Error(`${fieldAt} must be a non-empty https URL`);
+        }
+        return raw;
+      };
+      const parseCompatMap = (
+        raw: Record<string, unknown>,
+        fieldAt: string,
+        depth: number,
+      ): Compat => {
+        if (depth > 4) {
+          throw new Error(`${fieldAt} exceeds compat nesting depth 4`);
+        }
+        const proto = Object.getPrototypeOf(raw);
+        if (proto !== Object.prototype && proto !== null) {
+          throw new Error(`${fieldAt} must be a plain object`);
+        }
+        const result: Record<string, CompatValue> = {};
+        for (const key of Object.keys(raw)) {
+          if (key === "" || key === "__proto__" || key === "constructor" || key === "prototype") {
+            throw new Error(`${fieldAt} has invalid compat key \`${key}\``);
+          }
+          result[key] = parseCompatValue(raw[key], `${fieldAt}.${key}`, depth);
+        }
+        return result;
+      };
+      const parseCompatValue = (
+        raw: unknown,
+        fieldAt: string,
+        depth: number,
+      ): CompatValue => {
+        if (raw === null || typeof raw === "boolean" || typeof raw === "string") return raw;
+        if (typeof raw === "number") {
+          if (!Number.isFinite(raw)) {
+            throw new Error(`${fieldAt} must be a finite number`);
+          }
+          return raw;
+        }
+        if (Array.isArray(raw)) {
+          if (raw.some((item: unknown) => typeof item !== "string")) {
+            throw new Error(`${fieldAt} must be an array of strings`);
+          }
+          return [...(raw as string[])];
+        }
+        if (typeof raw === "object") {
+          return parseCompatMap(raw as Record<string, unknown>, fieldAt, depth + 1);
+        }
+        throw new Error(`${fieldAt} has an unsupported compat value`);
+      };
       const seenAliases = new Set<string>();
       parsedProxyMode.aliases = rawAliases.map((entry, index): ModelsProxyAliasProvider => {
         const entryAt = `${at}[${index}]`;
@@ -577,7 +645,16 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
         }
         const value = entry as Record<string, unknown>;
         for (const key of Object.keys(value)) {
-          if (!["alias", "api", "models", "wideScopeModelIds"].includes(key)) {
+          if (
+            ![
+              "alias",
+              "api",
+              "models",
+              "wideScopeModelIds",
+              "upstreamProvider",
+              "upstreamBaseUrl",
+            ].includes(key)
+          ) {
             throw new Error(`${entryAt} has unknown key \`${key}\``);
           }
         }
@@ -591,6 +668,17 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
         if (value.api !== null && (typeof value.api !== "string" || value.api === "")) {
           throw new Error(`${entryAt}.api must be a non-empty string or null`);
         }
+        let upstreamProvider: string | undefined;
+        if (value.upstreamProvider !== undefined) {
+          upstreamProvider = parseUpstreamProvider(
+            value.upstreamProvider,
+            `${entryAt}.upstreamProvider`,
+          );
+        }
+        let upstreamBaseUrl: string | undefined;
+        if (value.upstreamBaseUrl !== undefined) {
+          upstreamBaseUrl = parseUpstreamBaseUrl(value.upstreamBaseUrl, `${entryAt}.upstreamBaseUrl`);
+        }
         let models: ModelsProxyAliasModel[] | undefined;
         if (value.models !== undefined) {
           if (!Array.isArray(value.models)) {
@@ -603,7 +691,20 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
             }
             const m = model as Record<string, unknown>;
             for (const key of Object.keys(m)) {
-              if (!["id", "api", "name", "reasoning", "input", "contextWindow", "maxTokens"].includes(key)) {
+              if (
+                ![
+                  "id",
+                  "api",
+                  "name",
+                  "reasoning",
+                  "input",
+                  "contextWindow",
+                  "maxTokens",
+                  "upstreamProvider",
+                  "upstreamBaseUrl",
+                  "compat",
+                ].includes(key)
+              ) {
                 throw new Error(`${modelAt} has unknown key \`${key}\``);
               }
             }
@@ -655,6 +756,28 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
               }
               parsed.maxTokens = m.maxTokens;
             }
+            if (m.upstreamProvider !== undefined) {
+              parsed.upstreamProvider = parseUpstreamProvider(
+                m.upstreamProvider,
+                `${modelAt}.upstreamProvider`,
+              );
+            }
+            if (m.upstreamBaseUrl !== undefined) {
+              parsed.upstreamBaseUrl = parseUpstreamBaseUrl(
+                m.upstreamBaseUrl,
+                `${modelAt}.upstreamBaseUrl`,
+              );
+            }
+            if (m.compat !== undefined) {
+              if (m.compat === null || typeof m.compat !== "object" || Array.isArray(m.compat)) {
+                throw new Error(`${modelAt}.compat must be an object`);
+              }
+              parsed.compat = parseCompatMap(
+                m.compat as Record<string, unknown>,
+                `${modelAt}.compat`,
+                1,
+              );
+            }
             return parsed;
           });
         }
@@ -678,6 +801,8 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
         const parsed: ModelsProxyAliasProvider = { alias: value.alias, api: value.api as string | null };
         if (models !== undefined) parsed.models = models;
         if (wideScopeModelIds !== undefined) parsed.wideScopeModelIds = wideScopeModelIds;
+        if (upstreamProvider !== undefined) parsed.upstreamProvider = upstreamProvider;
+        if (upstreamBaseUrl !== undefined) parsed.upstreamBaseUrl = upstreamBaseUrl;
         return parsed;
       });
     }
@@ -1403,13 +1528,14 @@ export async function main(
       tokenUsageNonce = json.tokenUsageNonce;
       anchorRecheckDeadline(Date.now(), level, json.outerDeadlineEpochMs);
       const skippedCollisions: string[] = [];
+      const enrichedProxyMode = enrichProxyAliasesCompat(json.proxyMode);
       const dir = await writePerReviewModelsYaml(
         json.capabilityHosts,
         json.customProviders ?? [],
         (providerId) => {
           skippedCollisions.push(providerId);
         },
-        json.proxyMode,
+        enrichedProxyMode,
       );
       agentDir = dir;
       for (const providerId of skippedCollisions) {

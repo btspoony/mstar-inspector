@@ -12,6 +12,18 @@ export type ModelsProxyBuiltinProvider =
   | { id: string; api: string; models: readonly { id: string; api: string }[] }
   | { id: string; wideScope: true; modelIds: readonly string[] };
 
+/** One scalar/array/nested-map value in an alias model's `compat` block. */
+export type ModelsProxyCompatValue =
+  | boolean
+  | number
+  | string
+  | null
+  | readonly string[]
+  | { readonly [key: string]: ModelsProxyCompatValue };
+
+/** Alias model `compat` overrides, serialized deterministically into models.yml. */
+export type ModelsProxyCompat = { readonly [key: string]: ModelsProxyCompatValue };
+
 /** One logical alias model in proxy alias mode. */
 export type ModelsProxyAliasModel = {
   id: string;
@@ -21,6 +33,9 @@ export type ModelsProxyAliasModel = {
   input?: readonly string[];
   contextWindow?: number;
   maxTokens?: number;
+  upstreamProvider?: string;
+  upstreamBaseUrl?: string;
+  compat?: ModelsProxyCompat;
 };
 
 /** One logical alias provider block in proxy alias mode. */
@@ -29,6 +44,8 @@ export type ModelsProxyAliasProvider = {
   api: string | null;
   models?: readonly ModelsProxyAliasModel[];
   wideScopeModelIds?: readonly string[];
+  upstreamProvider?: string;
+  upstreamBaseUrl?: string;
 };
 
 /** Proxy-mode synthesis: every provider block points at the LLM proxy host
@@ -57,7 +74,10 @@ function yamlQuote(value: string): string {
     .replace(/"/g, '\\"')
     .replace(/\n/g, "\\n")
     .replace(/\r/g, "\\r")
-    .replace(/\t/g, "\\t");
+    .replace(/\t/g, "\\t")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/g, (char) => {
+      return `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    });
   return `"${escaped}"`;
 }
 
@@ -123,6 +143,68 @@ function builtinProviderBlock(
   return lines.join("\n");
 }
 
+const COMPAT_SAFE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const COMPAT_RESERVED_KEYS: Readonly<Record<string, true>> = {
+  true: true,
+  false: true,
+  null: true,
+  yes: true,
+  no: true,
+  on: true,
+  off: true,
+  "~": true,
+};
+
+function compatKey(key: string): string {
+  return COMPAT_SAFE_KEY_RE.test(key) && COMPAT_RESERVED_KEYS[key.toLowerCase()] !== true
+    ? key
+    : yamlQuote(key);
+}
+
+function compatEntries(map: ModelsProxyCompat): Array<[string, ModelsProxyCompatValue]> {
+  return Object.keys(map)
+    .sort()
+    .flatMap((key): Array<[string, ModelsProxyCompatValue]> => {
+      const value = map[key];
+      return value === undefined ? [] : [[key, value]];
+    });
+}
+
+function compatValueLines(key: string, value: ModelsProxyCompatValue, indent: number): string[] {
+  const label = `${" ".repeat(indent)}${compatKey(key)}:`;
+  if (typeof value === "boolean") return [`${label} ${value ? "true" : "false"}`];
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`models-synthesis: compat field \`${key}\` must be a finite number`);
+    }
+    return [`${label} ${String(value)}`];
+  }
+  if (typeof value === "string") return [`${label} ${yamlQuote(value)}`];
+  if (value === null) return [`${label} null`];
+  if (Array.isArray(value)) {
+    const items = (value as readonly string[]).map((item) => yamlQuote(item));
+    return [`${label} [${items.join(", ")}]`];
+  }
+  const entries = compatEntries(value as ModelsProxyCompat);
+  if (entries.length === 0) return [`${label} {}`];
+  return [
+    label,
+    ...entries.flatMap(([childKey, childValue]) =>
+      compatValueLines(childKey, childValue, indent + 2),
+    ),
+  ];
+}
+
+function compatBlock(compat: ModelsProxyCompat | undefined): string[] {
+  if (compat === undefined) return [];
+  const entries = compatEntries(compat);
+  if (entries.length === 0) return [];
+  return [
+    "        compat:",
+    ...entries.flatMap(([key, value]) => compatValueLines(key, value, 10)),
+  ];
+}
+
 function aliasProviderBlock(alias: ModelsProxyAliasProvider, proxyMode: ModelsProxyMode): string {
   const lines = [
     `  ${alias.alias}:`,
@@ -153,6 +235,7 @@ function aliasProviderBlock(alias: ModelsProxyAliasProvider, proxyMode: ModelsPr
     if (model.contextWindow !== undefined) lines.push(`        contextWindow: ${model.contextWindow}`);
     if (model.maxTokens !== undefined) lines.push(`        maxTokens: ${model.maxTokens}`);
     lines.push("        preferWebsockets: false");
+    lines.push(...compatBlock(model.compat));
   }
   return lines.join("\n");
 }

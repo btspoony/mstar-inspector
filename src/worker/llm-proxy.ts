@@ -1483,6 +1483,12 @@ export async function handleLlmProxyRequest(
     };
     const forms = exactSecretForms(entry.plainKey);
     const headers = buildUpstreamHeaders(request.headers, auth, entry.plainKey);
+    if (
+      (upstreamProviderId === "opencode-go" || upstreamProviderId === "opencode-zen") &&
+      !headers.has("x-opencode-session")
+    ) {
+      headers.set("x-opencode-session", `mstar-${record.attemptId}`);
+    }
     // Alias mode scrubs non-SSE 2xx bodies, so ask for an unencoded response.
     if (aliasRecord !== undefined) headers.set("accept-encoding", "identity");
     // The timer bounds only fetch -> first forwardable byte; it is cleared on

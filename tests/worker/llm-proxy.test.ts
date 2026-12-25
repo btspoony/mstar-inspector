@@ -184,6 +184,7 @@ async function seedWorld(
     builtinProvider?: string;
     customKey?: string | null;
     launch?: { state: string; revoked_ms: number | null } | null;
+    handoffDigest?: string;
   } = {},
 ): Promise<TestD1> {
   const db = createMigratedTestD1();
@@ -240,6 +241,23 @@ async function seedWorld(
         1_000,
         launch.state === "launched" ? 1_000 : null,
         launch.revoked_ms,
+      );
+  }
+  if (opts.handoffDigest !== undefined) {
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms)
+         VALUES (?, ?, ?, 'created', ?, ?)`,
+      )
+      .run(
+        `delivery-${ATTEMPT_ID}`,
+        ATTEMPT_ID,
+        JSON.stringify({
+          knownInputAdmission: { providerConfigDigest: opts.handoffDigest },
+        }),
+        1_000,
+        1_000,
       );
   }
   return db;
@@ -2260,5 +2278,234 @@ describe("handleLlmProxyRequest — multi-key rotation, cooldown, budgets and te
     expect(response.status).toBe(200);
     await response.text();
     expect(shardNames).toEqual([`key-cooldown:${BOT_ID}`]);
+  });
+});
+
+describe("handleLlmProxyRequest — x-opencode-session injection", () => {
+  const OPENCODE_GO_PROVIDER: ProxyProviderRecord = {
+    id: "opencode-go",
+    runtimeId: "opencode-go",
+    api: "openai-completions",
+    baseUrl: "https://opencode.example/go/v1",
+    models: ["go-model"],
+    custom: false,
+  };
+  const GO_ALIAS = {
+    alias: "b0-opencode-go",
+    botId: BOT_ID,
+    providerId: "opencode-go",
+    runtimeId: "opencode-go",
+    custom: false,
+    lanes: [{ api: "openai-completions", baseUrl: "https://opencode.example/go/v1" }],
+    models: ["go-model"],
+    scope: "own" as const,
+    source: "byok" as const,
+    multiplier: 1,
+    configDigest: "digest-fixture",
+    workspaceId: "default",
+  };
+
+  test("injects mstar-attemptId for non-alias opencode-zen and opencode-go when absent", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl });
+    const zenResponse = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(zenResponse.status).toBe(200);
+    await zenResponse.text();
+    expect(new Headers(calls[0]!.init.headers).get("x-opencode-session")).toBe(
+      `mstar-${ATTEMPT_ID}`,
+    );
+
+    const goDb = await seedWorld({ builtinProvider: "opencode-go" });
+    const goFetch = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const goRecord = baseRecord({ providers: [OPENCODE_GO_PROVIDER], models: ["go-model"] });
+    const goDeps = makeDeps(goDb, { record: goRecord, fetchImpl: goFetch.fetchImpl }).deps;
+    const goResponse = await handleLlmProxyRequest(
+      proxyRequest({ providerId: "opencode-go", path: "/chat/completions", model: "go-model" }),
+      goDeps,
+    );
+    expect(goResponse.status).toBe(200);
+    await goResponse.text();
+    expect(new Headers(goFetch.calls[0]!.init.headers).get("x-opencode-session")).toBe(
+      `mstar-${ATTEMPT_ID}`,
+    );
+  });
+
+  test("preserves a caller-supplied x-opencode-session header", async () => {
+    const db = await seedWorld();
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl });
+    const response = await handleLlmProxyRequest(
+      proxyRequest({ headers: { "X-OpenCode-Session": "caller-session" } }),
+      deps,
+    );
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(new Headers(calls[0]!.init.headers).get("x-opencode-session")).toBe("caller-session");
+  });
+
+  test("does not inject x-opencode-session for other non-alias providers", async () => {
+    const customDb = await seedWorld({ builtinKey: null, customKey: CUSTOM_KEY });
+    const customFetch = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const customRecord = baseRecord({ providers: [CUSTOM_PROVIDER], models: ["custom-model"] });
+    const customResponse = await handleLlmProxyRequest(
+      proxyRequest({
+        providerId: "custom-lane",
+        path: "/chat/completions",
+        model: "custom-model",
+        token: null,
+        headers: { "x-api-key": TOKEN },
+      }),
+      makeDeps(customDb, { record: customRecord, fetchImpl: customFetch.fetchImpl }).deps,
+    );
+    expect(customResponse.status).toBe(200);
+    await customResponse.text();
+    expect(new Headers(customFetch.calls[0]!.init.headers).get("x-opencode-session")).toBeNull();
+
+    const googleKey = "fixture-google-key-session";
+    const googleDb = await seedWorld({ builtinProvider: "gemini", builtinKey: googleKey });
+    const googleFetch = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const googleRecord = baseRecord({
+      providers: [GOOGLE_PROVIDER],
+      models: ["gemini-2.5-flash"],
+    });
+    const googleResponse = await handleLlmProxyRequest(
+      proxyRequest({
+        providerId: "google",
+        path: "/models/gemini-2.5-flash:streamGenerateContent",
+        search: "?alt=sse",
+        model: null,
+        token: null,
+        headers: { "x-goog-api-key": TOKEN },
+      }),
+      makeDeps(googleDb, { record: googleRecord, fetchImpl: googleFetch.fetchImpl }).deps,
+    );
+    expect(googleResponse.status).toBe(200);
+    await googleResponse.text();
+    expect(new Headers(googleFetch.calls[0]!.init.headers).get("x-opencode-session")).toBeNull();
+  });
+
+  test("injects and preserves x-opencode-session on the alias path for opencode-go", async () => {
+    const db = await seedWorld({
+      builtinProvider: "opencode-go",
+      handoffDigest: "digest-fixture",
+    });
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const record = baseRecord({
+      providers: [],
+      models: ["go-model"],
+      workspaceId: "default",
+      reviewId: "review-fixture",
+      level: "default",
+      deploymentMode: "self-hosted",
+      configDigest: "digest-fixture",
+      bots: [
+        {
+          botId: BOT_ID,
+          workspaceId: "default",
+          scope: "own",
+          source: "byok",
+          multiplier: 1,
+          configDigest: "digest-fixture",
+          keyIds: { "opencode-go": [await providerKeyId(BUILTIN_KEY)] },
+        },
+      ],
+      aliases: [GO_ALIAS],
+    });
+    const { deps } = makeDeps(db, { record, fetchImpl });
+    const injected = await handleLlmProxyRequest(
+      proxyRequest({ providerId: "b0-opencode-go", path: "/chat/completions", model: "go-model" }),
+      deps,
+    );
+    expect(injected.status).toBe(200);
+    await injected.text();
+    expect(new Headers(calls[0]!.init.headers).get("x-opencode-session")).toBe(
+      `mstar-${ATTEMPT_ID}`,
+    );
+
+    const preserved = await handleLlmProxyRequest(
+      proxyRequest({
+        providerId: "b0-opencode-go",
+        path: "/chat/completions",
+        model: "go-model",
+        headers: { "x-opencode-session": "caller-alias-session" },
+      }),
+      makeDeps(db, { record, fetchImpl }).deps,
+    );
+    expect(preserved.status).toBe(200);
+    await preserved.text();
+    expect(new Headers(calls[1]!.init.headers).get("x-opencode-session")).toBe(
+      "caller-alias-session",
+    );
+  });
+
+  test("does not inject x-opencode-session on the alias path for a custom provider", async () => {
+    const db = await seedWorld({
+      builtinKey: null,
+      customKey: CUSTOM_KEY,
+      handoffDigest: "digest-fixture",
+    });
+    const { fetchImpl, calls } = countingFetch(
+      () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    );
+    const record = baseRecord({
+      providers: [],
+      models: ["custom-model"],
+      workspaceId: "default",
+      reviewId: "review-fixture",
+      level: "default",
+      deploymentMode: "self-hosted",
+      configDigest: "digest-fixture",
+      bots: [
+        {
+          botId: BOT_ID,
+          workspaceId: "default",
+          scope: "own",
+          source: "byok",
+          multiplier: 1,
+          configDigest: "digest-fixture",
+          keyIds: { "custom-lane": [await providerKeyId(CUSTOM_KEY)] },
+        },
+      ],
+      aliases: [
+        {
+          alias: "b0-custom-lane",
+          botId: BOT_ID,
+          providerId: "custom-lane",
+          runtimeId: "custom-lane",
+          custom: true,
+          lanes: [{ api: "openai-completions", baseUrl: "https://api.example.com/v1" }],
+          models: ["custom-model"],
+          scope: "own",
+          source: "byok",
+          multiplier: 1,
+          configDigest: "digest-fixture",
+          workspaceId: "default",
+        },
+      ],
+    });
+    const response = await handleLlmProxyRequest(
+      proxyRequest({
+        providerId: "b0-custom-lane",
+        path: "/chat/completions",
+        model: "custom-model",
+      }),
+      makeDeps(db, { record, fetchImpl }).deps,
+    );
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(new Headers(calls[0]!.init.headers).get("x-opencode-session")).toBeNull();
   });
 });

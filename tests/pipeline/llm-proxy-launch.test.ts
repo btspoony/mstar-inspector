@@ -1,6 +1,10 @@
 
 import { describe, expect, test } from "bun:test";
 import type { D1Database, DurableObjectStorage } from "@cloudflare/workers-types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import {
   createAppConfigStore,
@@ -22,6 +26,8 @@ import {
   synthesizeModelsYaml,
   type ModelsProxyMode,
 } from "../../packages/runner/src/models-synthesis";
+import { enrichProxyAliasesCompat } from "../../packages/runner/src/alias-compat";
+import { createInMemoryAuthStorage } from "../../packages/runner/src/runner";
 import type { CustomProviderDeclaration } from "../../packages/shared/src/runtime";
 import type { ProvisionOutcome, ReviewSandbox } from "../../src/pipeline/sandbox";
 import type { PaidLaunch } from "../../src/pipeline/review-attempt";
@@ -45,6 +51,7 @@ import "../helpers/cloudflare-workers-mock";
 // ahead of it (llm-proxy extends cloudflare:workers' WorkerEntrypoint).
 const {
   ConfigUnresolvedError,
+  buildAliasPlan,
   buildFallbackPlan,
   claimReviewAttempt,
   launchReviewRunner,
@@ -1151,6 +1158,8 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
           api: string | null;
           models?: Array<Record<string, unknown>>;
           wideScopeModelIds?: string[];
+          upstreamProvider?: string;
+          upstreamBaseUrl?: string;
         }>;
       };
       poolManifest?: unknown;
@@ -1163,6 +1172,16 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
       "b0-google",
       "b1-my-custom",
     ]);
+    expect(runtimeInput.proxyMode?.aliases?.[0]).toMatchObject({
+      alias: "b0-opencode-zen",
+      upstreamProvider: "opencode-zen",
+    });
+    expect(runtimeInput.proxyMode?.aliases?.[0]).not.toHaveProperty("upstreamBaseUrl");
+    expect(runtimeInput.proxyMode?.aliases?.[1]).toMatchObject({
+      alias: "b0-google",
+      upstreamProvider: "google",
+      upstreamBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    });
     expect(runtimeInput.proxyMode?.aliases?.[2]).toEqual({
       alias: "b1-my-custom",
       api: "openai-completions",
@@ -1176,6 +1195,8 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
           maxTokens: 8192,
         },
       ],
+      upstreamProvider: "my-custom",
+      upstreamBaseUrl: "https://api.example.com/v1",
     });
     expect(runtimeInput).not.toHaveProperty("customProviders");
     expect(runtimeInput.poolManifest).toEqual(
@@ -1187,8 +1208,131 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
       "mstar-review-seat":
         "b0-opencode-zen/deepseek-v4.1-flash,b1-my-custom/custom-model",
     });
-    expect(sandbox.state.writtenInput).not.toContain("https://api.example.com/v1");
+    expect(sandbox.state.writtenInput).not.toContain(CUSTOM_FIXTURE_KEY);
     expect(sandbox.state.writtenInput).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(sandbox.state.writtenInput).not.toContain("api_keys");
+  });
+
+  test("buildAliasPlan populates non-secret upstream metadata on builtin, wide-scope and custom aliases", () => {
+    const aliasPlan = buildAliasPlan(FALLBACK_PLAN);
+    const byAlias = new Map(aliasPlan.aliasProviders.map((provider) => [provider.alias, provider]));
+    const zen = byAlias.get("b0-opencode-zen");
+    expect(zen?.upstreamProvider).toBe("opencode-zen");
+    expect(zen).not.toHaveProperty("upstreamBaseUrl");
+    const zenModels = zen?.models ?? [];
+    expect(zenModels.length).toBeGreaterThan(0);
+    expect(zenModels.find((model) => model.id === "deepseek-v4.1-flash")?.upstreamBaseUrl).toBe(
+      "https://opencode.ai/inference/v1",
+    );
+    for (const model of zenModels) {
+      expect(model.upstreamBaseUrl).toMatch(/^https:\/\/opencode\.ai\//);
+    }
+    const google = byAlias.get("b0-google");
+    expect(google?.upstreamProvider).toBe("google");
+    expect(google?.upstreamBaseUrl).toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(google?.models?.every((model) => model.upstreamBaseUrl === undefined)).toBe(true);
+    const custom = byAlias.get("b1-my-custom");
+    expect(custom?.upstreamProvider).toBe("my-custom");
+    expect(custom?.upstreamBaseUrl).toBe("https://api.example.com/v1");
+
+    const widePlan: FallbackPlan = {
+      attemptId: ATTEMPT,
+      workspaceId: "default",
+      appId: "app-fixture",
+      configDigest: "digest-fixture",
+      bots: [
+        {
+          botId: "bot-wide",
+          position: 1,
+          scope: "own",
+          workspaceId: "default",
+          source: "byok",
+          multiplier: 1,
+          modelChain: "openrouter/openai/gpt-5",
+          modelOverrides: {},
+          customProviders: [],
+          keyIds: { openrouter: ["key-id-wide"] },
+          sandboxImageId: "omp",
+        },
+      ],
+    };
+    const wide = buildAliasPlan(widePlan).aliasProviders[0];
+    expect(wide?.alias).toBe("b0-openrouter");
+    expect(wide?.api).toBeNull();
+    expect(wide?.models).toBeUndefined();
+    expect(wide?.wideScopeModelIds).toContain("openai/gpt-5");
+    expect(wide?.upstreamProvider).toBe("openrouter");
+    expect(wide?.upstreamBaseUrl).toBe("https://openrouter.ai/api/v1");
+
+    const serialized = JSON.stringify(aliasPlan.aliasProviders);
+    expect(serialized).not.toContain("api_keys");
+    expect(serialized).not.toContain("key-id-");
+    expect(serialized).not.toContain(BUILTIN_FIXTURE_KEY);
+    expect(serialized).not.toContain(CUSTOM_FIXTURE_KEY);
+  });
+
+  test("buildAliasPlan strips query and fragment sentinels from custom upstreamBaseUrl", async () => {
+    const querySentinel = "SYNTHETIC_QUERY_SENTINEL";
+    const fragmentSentinel = "frag-sentinel";
+    const sentinelBaseUrl = `https://api.example.com/v1?token=${querySentinel}#${fragmentSentinel}`;
+    const plan: FallbackPlan = {
+      ...FALLBACK_PLAN,
+      bots: [
+        FALLBACK_PLAN.bots[0]!,
+        {
+          ...FALLBACK_PLAN.bots[1]!,
+          customProviders: [
+            { ...FALLBACK_PLAN.bots[1]!.customProviders[0]!, base_url: sentinelBaseUrl },
+          ],
+        },
+      ],
+    };
+    const aliasPlan = buildAliasPlan(plan);
+    const custom = aliasPlan.aliasProviders.find((provider) => provider.alias === "b1-my-custom");
+    expect(custom?.upstreamBaseUrl).toBe("https://api.example.com/v1");
+    const serialized = JSON.stringify(aliasPlan.aliasProviders);
+    expect(serialized).not.toContain(querySentinel);
+    expect(serialized).not.toContain(fragmentSentinel);
+
+    const db = await claimedDb(true);
+    const sandbox = sandboxDouble();
+    const launched = (await launchReviewRunner(
+      launchInput(sandbox, db, {
+        ...BILLING,
+        fallback: { plan, reviewId: "review-fixture-1", deploymentMode: "saas" },
+        llmProxy: { enabled: true, policy: DEFAULT_LLM_PROXY_POLICY },
+      }),
+    )) as PaidLaunch;
+    expect(launched.kind).toBe("launched");
+    const writtenInput = sandbox.state.writtenInput ?? "";
+    expect(writtenInput).not.toContain(querySentinel);
+    expect(writtenInput).not.toContain(fragmentSentinel);
+    const runtimeInput = JSON.parse(writtenInput) as {
+      proxyMode?: { aliases?: Array<{ alias: string; upstreamBaseUrl?: string }> };
+    };
+    expect(
+      runtimeInput.proxyMode?.aliases?.find((alias) => alias.alias === "b1-my-custom")
+        ?.upstreamBaseUrl,
+    ).toBe("https://api.example.com/v1");
+  });
+
+  test("buildAliasPlan output composes through enrichProxyAliasesCompat into a loadable models.yml", async () => {
+    const aliasProviders = buildAliasPlan(FALLBACK_PLAN).aliasProviders;
+    const enriched = enrichProxyAliasesCompat({ host: LLM_PROXY_HOST, aliases: aliasProviders });
+    const yaml = capabilityHostsYaml([], enriched);
+    const dir = await mkdtemp(join(tmpdir(), "alias-plan-models-"));
+    const authStorage = await createInMemoryAuthStorage();
+    try {
+      await writeFile(join(dir, "models.yml"), yaml, "utf8");
+      const registry = new ModelRegistry(authStorage, join(dir, "models.yml"));
+      expect(registry.getError()).toBeUndefined();
+      const model = registry.find("b0-opencode-zen", "deepseek-v4.1-flash");
+      expect(model).toBeDefined();
+      expect(model?.thinking?.dialectUnverified).toBeFalsy();
+    } finally {
+      authStorage.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("flag off ignores the fallback plan and keeps the direct path", async () => {

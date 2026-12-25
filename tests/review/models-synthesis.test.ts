@@ -5,7 +5,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInMemoryAuthStorage } from "../../packages/runner/src/runner";
+import { createInMemoryAuthStorage, parseRunnerInput } from "../../packages/runner/src/runner";
 import type { CustomProviderDeclaration } from "../../packages/shared/src/runtime";
 import {
   capabilityHostsYaml,
@@ -790,5 +790,302 @@ describe("proxy alias mode (alias-only models.yml)", () => {
       expect(registry.find("b0-opencode-zen", "zen-anthropic")?.api).toBe("anthropic-messages");
       expect(registry.find("b1-my-custom", "custom-model")?.api).toBe("openai-completions");
     });
+  });
+
+  test("model compat emits deterministic YAML and never leaks upstream metadata", () => {
+    const yaml = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b0-opencode-go",
+          api: "openai-completions",
+          upstreamProvider: "opencode-go",
+          upstreamBaseUrl: "https://opencode.ai/zen/go/v1",
+          models: [
+            {
+              id: "deepseek-v4.1-flash",
+              api: "openai-completions",
+              upstreamProvider: "opencode-go",
+              upstreamBaseUrl: "https://opencode.ai/zen/go/v1",
+              compat: {
+                supportsToolChoice: true,
+                supportsStore: false,
+                temperature: 0.7,
+                maxTokensField: "max_completion_tokens",
+                nullable: null,
+                efforts: ["low", "high"],
+                emptyList: [],
+                emptyMap: {},
+                reasoningEffortMap: { xhigh: "high", medium: "high" },
+                special: 'say "hi"',
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(yaml).toBe(
+      [
+        "providers:",
+        "  b0-opencode-go:",
+        '    baseUrl: "https://llm-proxy.internal/b0-opencode-go"',
+        "    api: openai-completions",
+        "    auth: oauth",
+        "    models:",
+        '      - id: "deepseek-v4.1-flash"',
+        '        api: "openai-completions"',
+        "        preferWebsockets: false",
+        "        compat:",
+        '          efforts: ["low", "high"]',
+        "          emptyList: []",
+        "          emptyMap: {}",
+        '          maxTokensField: "max_completion_tokens"',
+        "          nullable: null",
+        "          reasoningEffortMap:",
+        '            medium: "high"',
+        '            xhigh: "high"',
+        '          special: "say \\"hi\\""',
+        "          supportsStore: false",
+        "          supportsToolChoice: true",
+        "          temperature: 0.7",
+        "",
+      ].join("\n"),
+    );
+    expect(yaml).not.toContain("upstreamProvider");
+    expect(yaml).not.toContain("upstreamBaseUrl");
+    expect(yaml).not.toContain("opencode.ai");
+  });
+
+  test("empty or all-undefined compat is omitted and existing output is byte-identical", () => {
+    const baseAlias = {
+      alias: "b0-opencode-zen",
+      api: "openai-completions",
+      models: [{ id: "zen-completions", api: "openai-completions" }],
+    };
+    const withoutCompat = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [baseAlias],
+    });
+    const withEmpty = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b0-opencode-zen",
+          api: "openai-completions",
+          models: [{ id: "zen-completions", api: "openai-completions", compat: {} }],
+        },
+      ],
+    });
+    expect(withEmpty).toBe(withoutCompat);
+    const withUndefined = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b0-opencode-zen",
+          api: "openai-completions",
+          models: [
+            {
+              id: "zen-completions",
+              api: "openai-completions",
+              compat: { onlyUndefined: undefined as unknown as boolean },
+            },
+          ],
+        },
+      ],
+    });
+    expect(withUndefined).toBe(withoutCompat);
+    const withPartial = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b0-opencode-zen",
+          api: "openai-completions",
+          models: [
+            {
+              id: "zen-completions",
+              api: "openai-completions",
+              compat: {
+                supportsStore: false,
+                ignored: undefined as unknown as boolean,
+                nested: { onlyUndefined: undefined as unknown as string },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(withPartial).toContain(
+      [
+        "        compat:",
+        "          nested: {}",
+        "          supportsStore: false",
+      ].join("\n"),
+    );
+    expect(withPartial).not.toContain("ignored");
+  });
+
+  test("compat strings escape C0 controls, DEL, NEL and YAML line breaks", async () => {
+    const tricky = "line\u2028sep\u2029para\u0085nel\u007fdel\u0007bell\u0000nul";
+    const yaml = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b1-ctrl",
+          api: "openai-completions",
+          models: [
+            {
+              id: "m",
+              api: "openai-completions",
+              compat: { extraBody: { note: tricky } },
+            },
+          ],
+        },
+      ],
+    });
+    expect(yaml).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/);
+    expect(yaml).toContain(
+      'note: "line\\u2028sep\\u2029para\\u0085nel\\u007fdel\\u0007bell\\u0000nul"',
+    );
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      const compat = registry.find("b1-ctrl", "m")?.compat as
+        | { extraBody?: { note?: string } }
+        | undefined;
+      expect(compat?.extraBody?.note).toBe(tricky);
+    });
+  });
+
+  test("alias block with compat is schema-valid to omp's models.yml parser", async () => {
+    const yaml = capabilityHostsYaml([], {
+      host: "llm-proxy.internal",
+      aliases: [
+        {
+          alias: "b0-opencode-go",
+          api: "openai-completions",
+          models: [
+            {
+              id: "deepseek-v4.1-flash",
+              api: "openai-completions",
+              compat: {
+                supportsStore: false,
+                supportsToolChoice: false,
+                supportsForcedToolChoice: false,
+                supportsReasoningEffort: true,
+                maxTokensField: "max_completion_tokens",
+                thinkingFormat: "openai",
+                reasoningEffortMap: { medium: "high", xhigh: "high" },
+                whenThinking: { supportsToolChoice: false },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    await withParsedModelsYaml(yaml, (registry) => {
+      expect(registry.getError()).toBeUndefined();
+      expect(registry.drainConfigWarnings()).toEqual([]);
+      expect(registry.find("b0-opencode-go", "deepseek-v4.1-flash")?.api).toBe("openai-completions");
+      expect(registry.getProviderBaseUrl("b0-opencode-go")).toBe(
+        "https://llm-proxy.internal/b0-opencode-go",
+      );
+    });
+  });
+});
+
+describe("parseRunnerInput — proxyMode alias upstream metadata and compat", () => {
+  const aliasesInput = (aliases: unknown) => ({
+    capabilityHosts: [],
+    proxyMode: { host: "llm-proxy.internal", aliases },
+  });
+
+  test("accepts provider/model upstream metadata and model compat", () => {
+    const aliases = [
+      {
+        alias: "b0-opencode-go",
+        api: "openai-completions",
+        upstreamProvider: "opencode-go",
+        upstreamBaseUrl: "https://opencode.ai/zen/go/v1",
+        models: [
+          {
+            id: "deepseek-v4.1-flash",
+            api: "openai-completions",
+            upstreamProvider: "opencode-go",
+            upstreamBaseUrl: "https://opencode.ai/zen/go/v1",
+            compat: {
+              supportsStore: false,
+              supportsToolChoice: false,
+              supportsReasoningEffort: true,
+              maxTokensField: "max_completion_tokens",
+              nullable: null,
+              efforts: ["low", "high"],
+              emptyList: [],
+              reasoningEffortMap: { medium: "high", xhigh: "high" },
+              whenThinking: { supportsToolChoice: false },
+              nested: { a: { b: { c: "ok" } } },
+            },
+          },
+        ],
+      },
+      {
+        alias: "b0-openrouter",
+        api: null,
+        wideScopeModelIds: ["openai/gpt-5"],
+        upstreamProvider: "openrouter",
+        upstreamBaseUrl: "https://openrouter.ai/api/v1",
+      },
+    ];
+    expect(parseRunnerInput(aliasesInput(aliases)).proxyMode).toEqual({
+      host: "llm-proxy.internal",
+      aliases,
+    });
+  });
+
+  test("rejects malformed upstream metadata, unknown keys and compat values", () => {
+    const validModel = { id: "m" };
+    const withCompat = (compat: unknown) => [
+      { alias: "b0-x", api: "openai-completions", models: [{ id: "m", compat }] },
+    ];
+    const withProvider = (extra: Record<string, unknown>) => [
+      { alias: "b0-x", api: "openai-completions", models: [validModel], ...extra },
+    ];
+    const withModel = (extra: Record<string, unknown>) => [
+      { alias: "b0-x", api: "openai-completions", models: [{ id: "m", ...extra }] },
+    ];
+    for (const aliases of [
+      withProvider({ upstreamProvider: "" }),
+      withProvider({ upstreamProvider: "  " }),
+      withProvider({ upstreamProvider: 7 }),
+      withProvider({ upstreamBaseUrl: "" }),
+      withProvider({ upstreamBaseUrl: "http://opencode.ai/v1" }),
+      withProvider({ upstreamBaseUrl: "https://user:pass@opencode.ai/v1" }),
+      withProvider({ upstreamBaseUrl: "https://user@opencode.ai/v1" }),
+      withProvider({ upstreamBaseUrl: "not a url" }),
+      withProvider({ upstreamBaseUrl: 7 }),
+      withProvider({ apiKeys: ["x"] }),
+      withModel({ upstreamProvider: "" }),
+      withModel({ upstreamBaseUrl: "ftp://example.com/v1" }),
+      withModel({ api_keys: ["x"] }),
+      withCompat(null),
+      withCompat([]),
+      withCompat("yes"),
+      withCompat(7),
+      withCompat({ "": true }),
+      withCompat({ constructor: true }),
+      withCompat({ prototype: true }),
+      withCompat(JSON.parse('{"__proto__":{"polluted":true}}')),
+      withCompat({ flag: undefined }),
+      withCompat({ fn: () => true }),
+      withCompat({ count: Number.POSITIVE_INFINITY }),
+      withCompat({ count: Number.NaN }),
+      withCompat({ list: [1] }),
+      withCompat({ list: ["ok", null] }),
+      withCompat({ list: [["nested"]] }),
+      withCompat({ nested: { a: { b: { c: { d: "too deep" } } } } }),
+    ]) {
+      expect(() => parseRunnerInput(aliasesInput(aliases))).toThrow(
+        /^input JSON field `proxyMode\.aliases`/,
+      );
+    }
   });
 });
