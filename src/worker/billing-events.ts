@@ -23,7 +23,7 @@ import {
 /** Body cap for one canonical event; larger deliveries are refused unread. */
 export const BILLING_EVENT_BODY_LIMIT = 256_000;
 
-export type BillingEventRouteEnv = {
+type BillingEventRouteEnv = {
   DB?: D1Database;
   DEPLOYMENT_MODE?: string;
   BILLING_GATEWAY_SECRET?: string;

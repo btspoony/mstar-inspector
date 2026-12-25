@@ -30,7 +30,7 @@ import {
 /** Body cap for one catalog snapshot; larger deliveries are refused unread. */
 export const BILLING_CATALOG_BODY_LIMIT = 256_000;
 
-export type BillingCatalogRouteEnv = {
+type BillingCatalogRouteEnv = {
   DB?: D1Database;
   DEPLOYMENT_MODE?: string;
   BILLING_GATEWAY_SECRET?: string;

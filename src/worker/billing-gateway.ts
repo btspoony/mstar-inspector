@@ -64,7 +64,7 @@ export async function signBillingRequest(
  * Why a signed request was refused. The distinctions exist for the route's
  * response mapping and for tests; none of them ever names a secret value.
  */
-export type BillingSignatureCheck = "ok" | "missing" | "malformed" | "stale" | "mismatch";
+type BillingSignatureCheck = "ok" | "missing" | "malformed" | "stale" | "mismatch";
 
 /**
  * Verify one inbound request. The body is hashed as given, so the caller must
@@ -94,9 +94,9 @@ export async function verifyBillingRequest(input: {
 }
 
 /** The browser handoff bindings, or null when this deployment has no HTTPS target or secret. */
-export type BillingHandoffConfig = { handoffUrl: string; secret: string };
+type BillingHandoffConfig = { handoffUrl: string; secret: string };
 
-export type BillingHandoffEnv = {
+type BillingHandoffEnv = {
   BILLING_HANDOFF_URL?: string;
   BILLING_GATEWAY_SECRET?: string;
 };
