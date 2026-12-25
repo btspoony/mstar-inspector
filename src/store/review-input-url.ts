@@ -8,7 +8,7 @@
 import { AwsClient } from "aws4fetch";
 
 /** The deployment shape and credentials one signature needs. */
-export type ReviewInputUrlEnv = {
+type ReviewInputUrlEnv = {
   REVIEW_INPUT_ACCOUNT_ID?: string;
   REVIEW_INPUT_BUCKET_NAME?: string;
   R2_PRESIGN_ACCESS_KEY_ID?: string;
@@ -34,7 +34,7 @@ export type ReviewInputUrlSigner = {
   sign(key: string, expiresSeconds: number): Promise<string>;
 };
 
-export type ReviewInputUrlOptions = {
+type ReviewInputUrlOptions = {
   /** Injectable for tests; production uses the global fetch. */
   client?: Pick<AwsClient, "sign">;
   now?: () => number;

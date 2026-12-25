@@ -21,7 +21,7 @@ export type CheckRecoveryOwedCause =
 
 export type CheckRecoveryOwedCreateState = "not-sent" | "sending" | "known" | "unknown";
 
-export type CheckRecoveryOwedRow = {
+type CheckRecoveryOwedRow = {
   id: string;
   /** Null until the exact publication is knowable (a null-head accepted trigger). */
   publicationId: string | null;

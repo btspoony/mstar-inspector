@@ -14,7 +14,7 @@ import type { D1Like, ReviewRow } from "./types";
 import { computeFindingFingerprint } from "./fingerprint";
 
 /** Schema id accepted by `put` / carried by every persisted review doc. */
-export const REVIEW_SCHEMA = "mstar.review/v1" as const;
+const REVIEW_SCHEMA = "mstar.review/v1" as const;
 
 /**
  * `reviews.skill_version` for every v1 row (write caliber, spec § 新行写入
@@ -118,13 +118,13 @@ export type ReviewArtifactDoc = ArtifactDoc & {
  * statement, exactly like the findings insert of the same apply — instead of a
  * target resolved before the write (no pre-batch read, no later rewrite).
  */
-export type TargetIdExpression = {
+type TargetIdExpression = {
   sql: string;
   binds: readonly unknown[];
 };
 
 /** One statement `put` would run, composed but not executed. */
-export type ComposedStatement = {
+type ComposedStatement = {
   sql: string;
   binds: unknown[];
 };

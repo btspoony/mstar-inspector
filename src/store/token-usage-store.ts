@@ -59,7 +59,7 @@ ON CONFLICT (attempt_id, provider, model) DO UPDATE SET
 `;
 
 /** An extra predicate re-proving the row these usage writes ride on. */
-export type TokenUsageGuard = { sql: string; binds: readonly unknown[] };
+type TokenUsageGuard = { sql: string; binds: readonly unknown[] };
 
 /**
  * The statements persisting one attempt's buckets, for the caller to put in the
@@ -107,7 +107,7 @@ export function tokenUsageStatements(
 }
 
 /** The caller-built pieces of one attempt's terminal settlement batch. */
-export type TerminalSettlementInput = {
+type TerminalSettlementInput = {
   /** The caller-built review_failures INSERT (ON CONFLICT(id) DO NOTHING). */
   failureRow: D1StatementLike;
   /** The caller-built launched→failed UPDATE. */
