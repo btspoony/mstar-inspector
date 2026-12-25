@@ -82,7 +82,7 @@ function useAdminPathname(): string {
  * the same synthetic `popstate` the dashboard router fires, so both routers
  * observe one navigation contract. Modified and middle clicks stay native.
  */
-export function adminNavigate(href: string, event: MouseEvent<HTMLAnchorElement>): void {
+function adminNavigate(href: string, event: MouseEvent<HTMLAnchorElement>): void {
   if (event.defaultPrevented) return;
   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const url = new URL(href, window.location.origin);
