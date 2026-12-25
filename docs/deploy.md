@@ -2666,9 +2666,12 @@ registers `interceptOutboundHttps` handlers BEFORE `start()`:
 `<REVIEW_INPUT_ACCOUNT_ID>.r2.cloudflarestorage.com` →
 `EgressPassThroughGateway` rule restricted to `GET` requests under the
 configured bucket's `review-input/`, `review-input-manifests/`, and
-`review-input-chunks/` prefixes (failing closed before `start()` if
-`REVIEW_INPUT_ACCOUNT_ID` or `REVIEW_INPUT_BUCKET_NAME` is malformed or
-missing). The pass-through gateway accepts only `https:` requests whose exact
+`review-input-chunks/` prefixes (failing closed before `start()` when a
+configured `REVIEW_INPUT_ACCOUNT_ID` or `REVIEW_INPUT_BUCKET_NAME` is malformed,
+or when `REVIEW_INPUT_ACCOUNT_ID` is set while `REVIEW_INPUT_BUCKET_NAME` is
+missing/blank; when `REVIEW_INPUT_ACCOUNT_ID` is unset/blank, no R2 rule is
+registered and `container.start()` proceeds, while signing fails closed later
+if a presigned R2 URL is requested). The pass-through gateway accepts only `https:` requests whose exact
 hostname matches its configured host (no userinfo, no custom port), enforces
 any method and bucket-prefix scope plus env cross-checks for the R2 origin,
 forwards allowed requests with `redirect: "manual"`, and never rewrites or
