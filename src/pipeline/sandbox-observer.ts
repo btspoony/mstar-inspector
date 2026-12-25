@@ -572,5 +572,11 @@ export function observeSandbox(handle: ReviewSandbox, observe: SandboxObserve): 
             handle.preempt!(marker, attemptId, opts),
         }),
     ...(handle.revoke === undefined ? {} : { revoke: () => handle.revoke!() }),
+    ...(handle.armLlmProxy === undefined
+      ? {}
+      : {
+          armLlmProxy: (...args: Parameters<NonNullable<ReviewSandbox["armLlmProxy"]>>) =>
+            handle.armLlmProxy!(...args),
+        }),
   };
 }

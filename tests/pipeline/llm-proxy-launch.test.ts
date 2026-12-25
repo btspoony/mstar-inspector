@@ -67,6 +67,7 @@ const { sha256Hex } = await import("../../src/pipeline/review-threads");
 const { handleLlmProxyRequest, LLM_PROXY_CALLS_KEY, LLM_PROXY_RECORD_KEY } = await import(
   "../../src/worker/llm-proxy"
 );
+const { observeSandbox } = await import("../../src/pipeline/sandbox-observer");
 
 const ATTEMPT = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
 const FALLBACK_PLAN: FallbackPlan = {
@@ -827,6 +828,27 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
       proxyMode?: ProxyModeJson;
     };
     expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
+  });
+
+  test("an observeSandbox-wrapped sandbox forwards armLlmProxy and reaches exec", async () => {
+    const db = await claimedDb(true);
+    const inner = sandboxDouble();
+    const wrapped = observeSandbox(inner as unknown as ReviewSandbox, {
+      attemptId: ATTEMPT,
+      progress: progress(),
+    });
+
+    const launched = (await launchReviewRunner(
+      launchInput(wrapped as unknown as LaunchSandbox, db),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(inner.state.armed).toHaveLength(1);
+    expect(inner.state.armed[0]!.attemptId).toBe(ATTEMPT);
+    const armIndex = inner.events.indexOf("arm");
+    const execIndex = inner.events.indexOf("exec");
+    expect(armIndex).toBeGreaterThanOrEqual(0);
+    expect(armIndex).toBeLessThan(execIndex);
   });
 
   test("a sandbox without armLlmProxy fails closed and starts no exec", async () => {
