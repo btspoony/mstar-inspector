@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-25
+
+### Changed
+
+- **harness 升至 6.1.2，omp SDK 升至 19.8.10**：根目录与 `packages/runner` 的 `@mstar-harness/engine` pin 从 6.1.1 升到 6.1.2（根目录为 `^6.1.2`），`sandbox-image/cli-global` 的 `@mstar-harness/cli` 从 6.1.1 升到 6.1.2，`HARNESS_VERSION` 与 `harnessRef` 改为 6.1.2 及该 tag 解引用后的提交 `aeca6b6b257826f0107bce7c030dc043d0962546`。Dockerfile 的 clone ref 与锚点注释同步到同一 tag。根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.8.9 升到 19.8.10，lockfile 将 `@oh-my-pi/*` 重新解析到 19.8.10。vendored provider-catalog 快照按已安装的 `@oh-my-pi/pi-catalog` 19.8.10 重新提取。`# image-inputs:` 指纹刷新为 `2ca4474ed7f568f7e83a5f6babe9a14a`。
+- **harness 升至 6.4.0，omp SDK 升至 19.8.14**：根目录与 `packages/runner` 的 `@mstar-harness/engine` pin 从 6.1.2 升到 6.4.0（根目录为 `^6.4.0`），`sandbox-image/cli-global` 的 `@mstar-harness/cli` 从 6.1.2 升到 6.4.0，`HARNESS_VERSION` 与 `harnessRef` 改为 6.4.0 及该 tag 解引用后的提交 `fb6a2050684cf4290663ac0d8ff48644e50385e7`。Dockerfile 的 clone ref 与锚点注释同步到同一 tag。根目录与 `packages/runner` 的 `@oh-my-pi/pi-coding-agent` pin 从 19.8.10 升到 19.8.14，lockfile 将 `@oh-my-pi/*` 重新解析到 19.8.14。vendored provider-catalog 快照（含 `provider-model-limits.generated.ts`）按已安装的 `@oh-my-pi/pi-catalog` 19.8.14 重新提取。`# image-inputs:` 指纹刷新为 `aaf2520be47a27811e98c3d804e991c4`。
+
+### Fixed
+
+- **大型 PR 的行内评论**：保留 diff 读取溢出时已捕获的 bounded prefix 作为行号锚点证据（完整 diff 仍优先）。只有被该证据中右侧 hunk 证实的发现才会进入 `lineIntents`：混合溢出的输入只发送有效的行内评论，而 diff 证据不可用或输入全部无效时不会调用行内评论 API，整体评审评论仍会正常发布。已通过校验的批次若仍遇到 422 或网络失败，仍回退为仅发布整体评论；位于已保留 prefix 之后的有效发现可能在本轮被省略。
+
+### Added
+
+- **Free 共享 Bot 运行时控制**：Operator 无需重新部署即可开关 Free 共享 Bot 运行时开关并配置 GitHub 账号年龄阈值（默认 30 天，`0` 表示关闭年龄校验），变更记录审计日志并在 Operator Admin UI 中提供控制项。**上线提示**：存量 Free 工作区所有者需重新使用 GitHub 登录一次以记录 `github_created_at`，否则无法通过共享 Bot 的年龄校验；在此之前，共享 Bot 对他们保持 fail-closed（默认拒绝）状态。
+- **确定性 Credit 评审次数预估**：onboarding/setup、Bot 列表、billing 与 review-usage 响应新增确定性的 `review_estimates` 字段，面向 SaaS Free 和 Pro 套餐（Unlimited 及自托管部署不返回）。
+- **1-Paste BYOK 快速配置**：为可实体化（materializable）的 provider 新增校验与创建端点（`POST /api/review-bots/quick-setup/verify` 和 `POST /api/review-bots/quick-setup`）。
+- **单屏 onboarding setup admit**：新增单次 OAuth setup admit 票据（`__Host-mstar-setup-admit` Cookie）以及 `GET /api/setup/admit-state` 和 `POST /api/setup/complete` 端点。
+
 ## [1.9.1] - 2026-12-22
 
 ### Fixed
