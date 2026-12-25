@@ -18,7 +18,7 @@ import { isBudgetRefusal } from "../contracts/recovery-budget";
  * never certifies it.
  */
 
-export type PublicationKind = "review" | "degraded";
+type PublicationKind = "review" | "degraded";
 
 /** One PR's exact identity; every page/target request is built from it. */
 export type PublicationScope = { owner: string; repo: string; prNumber: number };
@@ -39,7 +39,7 @@ export type PublicationCommentPage = {
   lastPage?: number | null;
 };
 
-export type PublicationPageRequest = { scope: PublicationScope; page: number; perPage: number };
+type PublicationPageRequest = { scope: PublicationScope; page: number; perPage: number };
 
 export type PublicationPageFetcher = (input: PublicationPageRequest) => Promise<PublicationCommentPage>;
 
@@ -78,7 +78,7 @@ export type PublicationObservationIdentity = {
   authorizedCreate?: boolean;
 };
 
-export type PublicationObservationOptions = {
+type PublicationObservationOptions = {
   fetchPage: PublicationPageFetcher;
   /** Re-read the PR head for the stability check; null = unverifiable. */
   readHeadSha: () => Promise<string | null>;
@@ -95,14 +95,14 @@ export type PublicationObservationOptions = {
   perPage?: number;
 };
 
-export type PublicationConflictReason =
+type PublicationConflictReason =
   | "foreign-app"
   | "same-publication-id"
   | "target-changed"
   | "target-mismatch"
   | "newer-round";
 
-export type PublicationTargetEvidence = {
+type PublicationTargetEvidence = {
   commentId: number | null;
   state: "exact" | "previous-round" | "missing" | "changed" | "not-applicable" | "unobserved";
   /** SHA-256 of the target body as OBSERVED (null when unread/absent). The
