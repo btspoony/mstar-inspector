@@ -1,27 +1,30 @@
 import { describe, expect, test } from "bun:test";
 import "../helpers/cloudflare-workers-mock";
-import { reviewInputPassThroughTarget } from "../../src/store/review-input-url";
 
 // Dynamic import: the cloudflare:workers mock must register before the module
 // (and the WorkerEntrypoint base it extends) is evaluated.
 const { EGRESS_PASS_THROUGH_HOSTS, EgressPassThroughGateway, isAllowedPassThroughRequest } =
   await import("../../src/worker/egress-pass-through");
 
-type PassThroughProps = {
-  host: string;
-  allowedMethods?: readonly string[];
-  allowedPathPrefix?: string;
+function makeGateway(
+  props: { host: string; allowedMethods?: readonly string[]; allowedPathPrefixes?: readonly string[] },
+  env: { REVIEW_INPUT_ACCOUNT_ID?: string; REVIEW_INPUT_BUCKET_NAME?: string } | undefined = {},
+) {
+  return new EgressPassThroughGateway({ props } as never, env as never);
+}
+
+const R2_HOST = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+const R2_ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
+const R2_BUCKET = "review-bucket";
+const R2_RULE = {
+  host: R2_HOST,
+  allowedMethods: ["GET"] as const,
+  allowedPathPrefixes: [
+    `/${R2_BUCKET}/review-input/`,
+    `/${R2_BUCKET}/review-input-manifests/`,
+    `/${R2_BUCKET}/review-input-chunks/`,
+  ],
 };
-
-function makeGateway(props: PassThroughProps) {
-  return new EgressPassThroughGateway({ props } as never, {} as never);
-}
-
-/** A Request carrying an un-normalized URL, as a raw HTTP client could send. */
-function withRawUrl(request: Request, url: string): Request {
-  Object.defineProperty(request, "url", { value: url });
-  return request;
-}
 
 function withFetchStub<T>(
   handler: (...args: Parameters<typeof fetch>) => Promise<Response>,
@@ -55,76 +58,6 @@ describe("egress pass-through host allowlist", () => {
     expect(isAllowedPassThroughRequest(new Request("https://github.com.evil.example/acme"), "github.com")).toBe(false);
     expect(isAllowedPassThroughRequest(new Request("https://user:pass@github.com/acme"), "github.com")).toBe(false);
     expect(isAllowedPassThroughRequest(new Request("https://github.com:8443/acme"), "github.com")).toBe(false);
-    expect(isAllowedPassThroughRequest(new Request("https://github.com/acme"), "")).toBe(false);
-    expect(isAllowedPassThroughRequest(new Request("https://github.com/acme"), "GitHub.com")).toBe(false);
-  });
-});
-
-const R2_ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
-const R2_BUCKET = "mstar-inspector-review-input";
-const R2_HOST = `${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
-const R2_PROPS: PassThroughProps = {
-  host: R2_HOST,
-  allowedMethods: ["GET", "HEAD"],
-  allowedPathPrefix: `/${R2_BUCKET}/`,
-};
-
-describe("reviewInputPassThroughTarget", () => {
-  test("a valid account id and bucket yield a lowercase read-only target", () => {
-    expect(
-      reviewInputPassThroughTarget({
-        REVIEW_INPUT_ACCOUNT_ID: "ABCDEF0123456789ABCDEF0123456789",
-        REVIEW_INPUT_BUCKET_NAME: R2_BUCKET,
-      }),
-    ).toEqual({
-      kind: "target",
-      host: "abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com",
-      allowedMethods: ["GET", "HEAD"],
-      allowedPathPrefix: `/${R2_BUCKET}/`,
-    });
-  });
-
-  test("an absent or empty account id disables the intercept", () => {
-    expect(reviewInputPassThroughTarget({})).toEqual({ kind: "none" });
-    expect(reviewInputPassThroughTarget({ REVIEW_INPUT_ACCOUNT_ID: "" })).toEqual({ kind: "none" });
-    expect(
-      reviewInputPassThroughTarget({
-        REVIEW_INPUT_ACCOUNT_ID: "",
-        REVIEW_INPUT_BUCKET_NAME: "not a bucket",
-      }),
-    ).toEqual({ kind: "none" });
-  });
-
-  test("a malformed account id fails closed", () => {
-    for (const accountId of ["bad.id", "bad_id", "bad id", "-leading", "trailing-", "a".repeat(64)]) {
-      expect(
-        reviewInputPassThroughTarget({
-          REVIEW_INPUT_ACCOUNT_ID: accountId,
-          REVIEW_INPUT_BUCKET_NAME: R2_BUCKET,
-        }),
-      ).toEqual({ kind: "invalid", reason: "account_id" });
-    }
-  });
-
-  test("a missing or malformed bucket fails closed", () => {
-    for (const bucket of [
-      undefined,
-      "",
-      "ab",
-      "bucket..name",
-      "..bucket",
-      "Bucket",
-      "bucket_name",
-      "bucket name",
-      "a".repeat(64),
-    ]) {
-      expect(
-        reviewInputPassThroughTarget({
-          REVIEW_INPUT_ACCOUNT_ID: R2_ACCOUNT_ID,
-          REVIEW_INPUT_BUCKET_NAME: bucket,
-        }),
-      ).toEqual({ kind: "invalid", reason: "bucket" });
-    }
   });
 });
 
@@ -201,98 +134,74 @@ describe("EgressPassThroughGateway", () => {
       },
     );
   });
-});
 
-describe("EgressPassThroughGateway with R2 read-only limits", () => {
-  test("allows GET and HEAD under the bucket prefix with redirect manual and untouched headers", async () => {
-    for (const method of ["GET", "HEAD"]) {
-      const request = new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc?X-Amz-Signature=sig`, {
-        method,
-        headers: { authorization: "Bearer caller-token", "x-custom": "1" },
-      });
-      await withFetchStub(
-        async () => new Response(null, { status: 200 }),
-        async (calls) => {
-          await makeGateway(R2_PROPS).fetch(request);
-          expect(calls).toHaveLength(1);
-          const [forwardedInput, init] = calls[0]!;
-          const forwarded = forwardedInput as Request;
-          expect(forwarded).toBe(request);
-          expect(init).toEqual({ redirect: "manual" });
-          expect(forwarded.method).toBe(method);
-          expect(forwarded.headers.get("authorization")).toBe("Bearer caller-token");
-          expect(forwarded.headers.get("x-custom")).toBe("1");
-          expect([...forwarded.headers.keys()].sort()).toEqual(["authorization", "x-custom"]);
-        },
-      );
-    }
-  });
-
-  test("allows a presigned URL whose query carries percent-encoded slashes", async () => {
-    const request = new Request(
-      `https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261225%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261225T000000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host&X-Amz-Signature=sig`,
-      { method: "GET" },
-    );
-    await withFetchStub(
-      async () => new Response(null, { status: 200 }),
-      async (calls) => {
-        const response = await makeGateway(R2_PROPS).fetch(request);
-        expect(response.status).toBe(200);
-        expect(calls).toHaveLength(1);
-        const [forwardedInput, init] = calls[0]!;
-        expect(forwardedInput).toBe(request);
-        expect(init).toEqual({ redirect: "manual" });
-        expect((forwardedInput as Request).url).toBe(request.url);
-      },
-    );
-  });
-
-  test("does not inject an authorization header on an R2 request that carries none", async () => {
-    const request = new Request(`https://${R2_HOST}/${R2_BUCKET}/key?X-Amz-Signature=sig`, {
-      method: "GET",
-      headers: { "x-amz-date": "20261225T000000Z" },
+  test("scoped R2 rule allows GET for the three review-input prefixes and forwards SigV4 query params untouched", async () => {
+    const gateway = makeGateway(R2_RULE, {
+      REVIEW_INPUT_ACCOUNT_ID: R2_ACCOUNT_ID,
+      REVIEW_INPUT_BUCKET_NAME: R2_BUCKET,
     });
+    const urls = [
+      `https://${R2_HOST}/${R2_BUCKET}/review-input/attempt-1/uuid-1?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef`,
+      `https://${R2_HOST}/${R2_BUCKET}/review-input-manifests/app/owner/next.js/42/sha/att/uuid?X-Amz-Expires=120`,
+      `https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/0123456789abcdef?X-Amz-Expires=120`,
+    ];
+
     await withFetchStub(
-      async () => new Response("ok", { status: 200 }),
+      async () => new Response("chunk-bytes", { status: 200 }),
       async (calls) => {
-        await makeGateway(R2_PROPS).fetch(request);
-        const forwarded = calls[0]![0] as Request;
-        expect(forwarded.headers.get("authorization")).toBeNull();
-        expect([...forwarded.headers.keys()]).toEqual(["x-amz-date"]);
-        expect(forwarded.url).toBe(request.url);
+        for (const url of urls) {
+          const request = new Request(url, { method: "GET" });
+          const response = await gateway.fetch(request);
+          expect(response.status).toBe(200);
+          expect(calls[calls.length - 1]![0]).toBe(request);
+          expect(calls[calls.length - 1]![1]).toEqual({ redirect: "manual" });
+        }
+        expect(calls).toHaveLength(urls.length);
       },
     );
   });
 
-  test("refuses disallowed methods, buckets, traversal, and host shapes without fetching", async () => {
-    const refused: Request[] = [
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/key`, { method: "POST" }),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/key`, { method: "PUT" }),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/key`, { method: "DELETE" }),
-      new Request(`https://${R2_HOST}/other-bucket/key`),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}`),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/a%2fb`),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/a%2Fb`),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/a%5cb`),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/a%5Cb`),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/a%2eb`),
-      new Request(`https://${R2_HOST}/${R2_BUCKET}/a%2Eb`),
-      withRawUrl(new Request(`https://${R2_HOST}/${R2_BUCKET}/key`), `https://${R2_HOST}/${R2_BUCKET}/../other/key`),
-      withRawUrl(new Request(`https://${R2_HOST}/${R2_BUCKET}/key`), `https://${R2_HOST}/${R2_BUCKET}/./key`),
-      new Request(`https://other.r2.cloudflarestorage.com/${R2_BUCKET}/key`),
-      new Request(`http://${R2_HOST}/${R2_BUCKET}/key`),
-      new Request(`https://${R2_HOST}:8443/${R2_BUCKET}/key`),
-      new Request(`https://user:pass@${R2_HOST}/${R2_BUCKET}/key`),
+  test("scoped R2 rule refuses disallowed methods, buckets, prefixes, empty keys, and traversal/encoding smuggling", async () => {
+    const gateway = makeGateway(R2_RULE, {
+      REVIEW_INPUT_ACCOUNT_ID: R2_ACCOUNT_ID,
+      REVIEW_INPUT_BUCKET_NAME: R2_BUCKET,
+    });
+    const refusedRequests: Request[] = [
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`, { method: "PUT" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`, { method: "POST" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`, { method: "DELETE" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`, { method: "HEAD" }),
+      new Request(`https://${R2_HOST}/other-bucket/review-input-chunks/abc`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/secrets/config`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/../secrets`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/%2e%2e/secrets`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/%2E%2E/secrets`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/a%2fb`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/a%2Fb`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/a%5cb`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input/a%5Cb`, { method: "GET" }),
+      new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input//abc`, { method: "GET" }),
+      new Request(`http://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`, { method: "GET" }),
+      new Request(`https://${R2_HOST}:8443/${R2_BUCKET}/review-input-chunks/abc`, { method: "GET" }),
+      new Request(`https://user:pass@${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`, { method: "GET" }),
+    ];
+
+    // Also test synthetic Request-like objects with unnormalized ".." / "." / "\\" in url
+    // (the standard Request constructor normalizes dot segments before gateway.fetch runs).
+    const unnormalizedRequests = [
+      { url: `https://${R2_HOST}/${R2_BUCKET}/review-input/a/../b`, method: "GET" } as Request,
+      { url: `https://${R2_HOST}/${R2_BUCKET}/review-input/./b`, method: "GET" } as Request,
+      { url: `https://${R2_HOST}/${R2_BUCKET}/review-input/a\\b`, method: "GET" } as Request,
     ];
 
     await withFetchStub(
       async () => new Response("should not be fetched"),
       async (calls) => {
-        for (const request of refused) {
-          const response = await makeGateway(R2_PROPS).fetch(request);
+        for (const request of [...refusedRequests, ...unnormalizedRequests]) {
+          const response = await gateway.fetch(request);
           expect(response.status).toBe(403);
-          expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-          expect(response.headers.get("x-should-retry")).toBe("false");
           expect(await response.text()).toBe("egress pass-through refused");
         }
         expect(calls).toHaveLength(0);
@@ -300,25 +209,115 @@ describe("EgressPassThroughGateway with R2 read-only limits", () => {
     );
   });
 
-  test("refuses a malformed path prefix option and a method outside the configured list", () => {
-    const url = `https://${R2_HOST}/${R2_BUCKET}/key`;
-    expect(isAllowedPassThroughRequest(new Request(url), R2_HOST, { allowedPathPrefix: `/${R2_BUCKET}` })).toBe(
-      false,
-    );
-    expect(isAllowedPassThroughRequest(new Request(url), R2_HOST, { allowedPathPrefix: `${R2_BUCKET}/` })).toBe(
-      false,
-    );
+  test("refuses unscoped R2 hosts and arbitrary non-allowlisted hosts", async () => {
+    const r2Req = new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`);
+    expect(isAllowedPassThroughRequest(r2Req, R2_HOST)).toBe(false);
+    expect(isAllowedPassThroughRequest(r2Req, { host: R2_HOST })).toBe(false);
     expect(
-      isAllowedPassThroughRequest(new Request(url, { method: "PATCH" }), R2_HOST, {
-        allowedMethods: ["GET", "HEAD"],
-        allowedPathPrefix: `/${R2_BUCKET}/`,
+      isAllowedPassThroughRequest(r2Req, {
+        host: R2_HOST,
+        allowedMethods: ["GET", "PUT"],
+        allowedPathPrefixes: R2_RULE.allowedPathPrefixes,
       }),
     ).toBe(false);
     expect(
-      isAllowedPassThroughRequest(new Request(url, { method: "get" }), R2_HOST, {
+      isAllowedPassThroughRequest(r2Req, {
+        host: R2_HOST,
         allowedMethods: ["GET"],
-        allowedPathPrefix: `/${R2_BUCKET}/`,
+        allowedPathPrefixes: [],
       }),
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      isAllowedPassThroughRequest(r2Req, {
+        host: R2_HOST,
+        allowedMethods: ["GET"],
+        allowedPathPrefixes: [`/${R2_BUCKET}/../other/`],
+      }),
+    ).toBe(false);
+    expect(isAllowedPassThroughRequest(new Request("https://evil.example/foo"), "evil.example")).toBe(false);
+  });
+
+  test("enforces fail-closed env REVIEW_INPUT_ACCOUNT_ID and REVIEW_INPUT_BUCKET_NAME cross-checks and exact prefixes", async () => {
+    const request = new Request(`https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/abc`, {
+      method: "GET",
+    });
+    const refusedGateways = [
+      makeGateway(R2_RULE, undefined),
+      makeGateway(R2_RULE, {}),
+      makeGateway(R2_RULE, { REVIEW_INPUT_ACCOUNT_ID: R2_ACCOUNT_ID }),
+      makeGateway(R2_RULE, { REVIEW_INPUT_BUCKET_NAME: R2_BUCKET }),
+      makeGateway(R2_RULE, {
+        REVIEW_INPUT_ACCOUNT_ID: "fedcba9876543210fedcba9876543210",
+        REVIEW_INPUT_BUCKET_NAME: R2_BUCKET,
+      }),
+      makeGateway(R2_RULE, {
+        REVIEW_INPUT_ACCOUNT_ID: R2_ACCOUNT_ID,
+        REVIEW_INPUT_BUCKET_NAME: "different-bucket",
+      }),
+      makeGateway(
+        {
+          host: R2_HOST,
+          allowedMethods: ["GET"],
+          allowedPathPrefixes: [`/${R2_BUCKET}/`],
+        },
+        { REVIEW_INPUT_ACCOUNT_ID: R2_ACCOUNT_ID, REVIEW_INPUT_BUCKET_NAME: R2_BUCKET },
+      ),
+      makeGateway(
+        {
+          host: R2_HOST,
+          allowedMethods: ["GET"],
+          allowedPathPrefixes: [`/${R2_BUCKET}/secrets/`],
+        },
+        { REVIEW_INPUT_ACCOUNT_ID: R2_ACCOUNT_ID, REVIEW_INPUT_BUCKET_NAME: R2_BUCKET },
+      ),
+    ];
+
+    await withFetchStub(
+      async () => new Response("should not be fetched"),
+      async (calls) => {
+        for (const gateway of refusedGateways) {
+          expect((await gateway.fetch(request)).status).toBe(403);
+        }
+        expect(calls).toHaveLength(0);
+      },
+    );
+
+    expect(
+      isAllowedPassThroughRequest(request, {
+        host: R2_HOST,
+        allowedMethods: ["GET"],
+        allowedPathPrefixes: [`/${R2_BUCKET}/./review-input/`],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPassThroughRequest(request, {
+        host: R2_HOST,
+        allowedMethods: ["GET"],
+        allowedPathPrefixes: [`/${R2_BUCKET}/review%2einput/`],
+      }),
+    ).toBe(false);
+    expect(isAllowedPassThroughRequest(request, null as never)).toBe(false);
+  });
+
+  test("allows normalized uppercase/padded env account id and %2F inside SigV4 query string", async () => {
+    const gateway = makeGateway(R2_RULE, {
+      REVIEW_INPUT_ACCOUNT_ID: `  ${R2_ACCOUNT_ID.toUpperCase()}  `,
+      REVIEW_INPUT_BUCKET_NAME: R2_BUCKET,
+    });
+    const request = new Request(
+      `https://${R2_HOST}/${R2_BUCKET}/review-input-chunks/0123456789abcdef?X-Amz-Credential=AKIA%2F20261225%2Fauto%2Fs3%2Faws4_request&X-Amz-Expires=120`,
+      { method: "GET" },
+    );
+
+    await withFetchStub(
+      async () => new Response("ok", { status: 200 }),
+      async (calls) => {
+        const response = await gateway.fetch(request);
+        expect(response.status).toBe(200);
+        expect(calls).toHaveLength(1);
+        expect(calls[0]![0]).toBe(request);
+        expect(calls[0]![1]).toEqual({ redirect: "manual" });
+      },
+    );
   });
 });

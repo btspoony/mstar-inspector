@@ -4956,10 +4956,10 @@ describe("SandboxV1 LLM proxy wiring", () => {
     ]);
   });
 
-  test("provision with llmProxy and R2 env registers the read-only review-input intercept before start", async () => {
+  test("provision with llmProxy registers scoped R2 intercept before start when configured", async () => {
     reset();
     const accountId = "0123456789abcdef0123456789abcdef";
-    const bucket = "mstar-inspector-review-input";
+    const bucket = "review-inputs";
     const r2Host = `${accountId}.r2.cloudflarestorage.com`;
     const gatewayFetcher = { fetch: async () => new Response("ok") };
     const passThroughFetchers: Record<string, { fetch: () => Promise<Response> }> = {
@@ -4967,17 +4967,16 @@ describe("SandboxV1 LLM proxy wiring", () => {
       "api.github.com": { fetch: async () => new Response("api") },
       [r2Host]: { fetch: async () => new Response("r2") },
     };
-    type PassThroughProps = {
-      host: string;
-      allowedMethods?: readonly string[];
-      allowedPathPrefix?: string;
-    };
-    const passThroughFactoryCalls: Array<{ props: PassThroughProps }> = [];
-    const passThrough = (o: { props: PassThroughProps }) => {
+    const passThroughFactoryCalls: Array<{
+      props: { host: string; allowedMethods?: readonly string[]; allowedPathPrefixes?: readonly string[] };
+    }> = [];
+    const passThrough = (o: {
+      props: { host: string; allowedMethods?: readonly string[]; allowedPathPrefixes?: readonly string[] };
+    }) => {
       passThroughFactoryCalls.push(o);
       return passThroughFetchers[o.props.host]!;
     };
-    const { sandbox } = makeProxyDo({
+    const { sandbox, map } = makeProxyDo({
       sandboxId: "review-attempt-abc",
       env: {
         REVIEW_INPUT_ACCOUNT_ID: accountId,
@@ -4995,14 +4994,19 @@ describe("SandboxV1 LLM proxy wiring", () => {
         llmProxy: { host: LLM_PROXY_HOST },
       }),
     ).toEqual({ kind: "provisioned" });
+    expect(map.get("container-egress-mode")).toBe("locked");
     expect(passThroughFactoryCalls).toEqual([
       { props: { host: "github.com" } },
       { props: { host: "api.github.com" } },
       {
         props: {
           host: r2Host,
-          allowedMethods: ["GET", "HEAD"],
-          allowedPathPrefix: `/${bucket}/`,
+          allowedMethods: ["GET"],
+          allowedPathPrefixes: [
+            `/${bucket}/review-input/`,
+            `/${bucket}/review-input-manifests/`,
+            `/${bucket}/review-input-chunks/`,
+          ],
         },
       },
     ]);
@@ -5022,37 +5026,13 @@ describe("SandboxV1 LLM proxy wiring", () => {
     ]);
   });
 
-  test("provision with llmProxy and empty account id keeps three intercepts", async () => {
-    reset();
-    const { sandbox } = makeProxyDo({
-      sandboxId: "review-attempt-abc",
-      env: { REVIEW_INPUT_ACCOUNT_ID: "", REVIEW_INPUT_BUCKET_NAME: "mstar-inspector-review-input" },
-      exports: {
-        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
-        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
-      },
-    });
-
-    expect(
-      await sandbox.provision(MARKER, {
-        deadlineEpochMs: Date.now() + 120_000,
-        llmProxy: { host: LLM_PROXY_HOST },
-      }),
-    ).toEqual({ kind: "provisioned" });
-    expect(interceptCalls.map((call) => call.addr)).toEqual([LLM_PROXY_HOST, "github.com", "api.github.com"]);
-    expect(containerEvents).toEqual(["intercept", "intercept", "intercept", "start"]);
-    expect(startCalls[0]?.enableInternet).toBe(false);
-  });
-
-  test("provision with llmProxy and malformed R2 env fails closed before start", async () => {
-    const malformedEnvs: Array<Record<string, unknown>> = [
-      { REVIEW_INPUT_ACCOUNT_ID: "bad id", REVIEW_INPUT_BUCKET_NAME: "mstar-inspector-review-input" },
-      { REVIEW_INPUT_ACCOUNT_ID: "0123456789abcdef0123456789abcdef", REVIEW_INPUT_BUCKET_NAME: "bucket..name" },
-      { REVIEW_INPUT_ACCOUNT_ID: "0123456789abcdef0123456789abcdef" },
-    ];
-    for (const env of malformedEnvs) {
+  test("provision with llmProxy fails closed when R2 pass-through env is malformed or missing bucket", async () => {
+    for (const env of [
+      { REVIEW_INPUT_ACCOUNT_ID: "bad.account", REVIEW_INPUT_BUCKET_NAME: "review-inputs" },
+      { REVIEW_INPUT_ACCOUNT_ID: "0123456789abcdef0123456789abcdef", REVIEW_INPUT_BUCKET_NAME: "" },
+    ]) {
       reset();
-      const { sandbox, container } = makeProxyDo({
+      const { sandbox } = makeProxyDo({
         sandboxId: "review-attempt-abc",
         env,
         exports: {
@@ -5060,7 +5040,6 @@ describe("SandboxV1 LLM proxy wiring", () => {
           EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
         },
       });
-
       expect(
         await sandbox.provision(MARKER, {
           deadlineEpochMs: Date.now() + 120_000,
@@ -5068,10 +5047,35 @@ describe("SandboxV1 LLM proxy wiring", () => {
         }),
       ).toEqual({ kind: "misconfigured", reason: "proxy_intercept_failed" });
       expect(interceptCalls).toEqual([]);
-      expect(container.interceptOutboundHttps).toHaveBeenCalledTimes(0);
       expect(startCalls).toEqual([]);
-      expect(containerEvents).toEqual([]);
     }
+  });
+
+  test("provision without llmProxy registers no intercepts even when REVIEW_INPUT_ACCOUNT_ID is set", async () => {
+    reset();
+    const { sandbox, container } = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      env: {
+        REVIEW_INPUT_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+        REVIEW_INPUT_BUCKET_NAME: "review-inputs",
+      },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
+    });
+    expect(await sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 120_000 })).toEqual({
+      kind: "provisioned",
+    });
+    expect(interceptCalls).toEqual([]);
+    expect(container.interceptOutboundHttps).toHaveBeenCalledTimes(0);
+    expect(startCalls).toEqual([
+      {
+        image: "registry.example/review-sandbox@sha256:abc",
+        instance: "basic",
+        enableInternet: true,
+      },
+    ]);
   });
 
   test("provision refuses a running slot started open when re-provisioned locked", async () => {

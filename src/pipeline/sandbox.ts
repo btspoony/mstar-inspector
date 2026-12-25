@@ -22,7 +22,7 @@ import {
   EGRESS_PASS_THROUGH_HOSTS,
   type EgressPassThroughProps,
 } from "../worker/egress-pass-through";
-import { reviewInputPassThroughTarget } from "../store/review-input-url";
+import { resolveReviewInputPassThrough } from "../store/review-input-url";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import {
   PROCESS_RESULT_MAX_BYTES,
@@ -1200,13 +1200,11 @@ export class SandboxV1 extends DurableObject {
             ) {
               return { kind: "misconfigured", reason: "proxy_gateway_missing" };
             }
-            const r2Target = reviewInputPassThroughTarget(
-              (this.env ?? {}) as {
-                REVIEW_INPUT_ACCOUNT_ID?: string;
-                REVIEW_INPUT_BUCKET_NAME?: string;
-              },
-            );
-            if (r2Target.kind === "invalid") {
+            const env = this.env as
+              | { REVIEW_INPUT_ACCOUNT_ID?: string; REVIEW_INPUT_BUCKET_NAME?: string }
+              | undefined;
+            const r2PassThrough = resolveReviewInputPassThrough(env);
+            if (r2PassThrough === "invalid") {
               return { kind: "misconfigured", reason: "proxy_intercept_failed" };
             }
             try {
@@ -1220,16 +1218,10 @@ export class SandboxV1 extends DurableObject {
                   passThroughGateway({ props: { host } }),
                 );
               }
-              if (r2Target.kind === "target") {
+              if (r2PassThrough !== null) {
                 await container.interceptOutboundHttps(
-                  r2Target.host,
-                  passThroughGateway({
-                    props: {
-                      host: r2Target.host,
-                      allowedMethods: r2Target.allowedMethods,
-                      allowedPathPrefix: r2Target.allowedPathPrefix,
-                    },
-                  }),
+                  r2PassThrough.host,
+                  passThroughGateway({ props: r2PassThrough }),
                 );
               }
             } catch {

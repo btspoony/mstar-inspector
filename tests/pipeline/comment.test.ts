@@ -2835,4 +2835,92 @@ describe("createReviewCommenter — bounded transport seam + live App identity (
     expect(await commenter.getAppIdentity!()).toEqual({ githubAppId: 1001, slug: "acme-inspector" });
     expect(globalCalls).toEqual(["https://api.github.com/app"]);
   });
+
+  test("silences @octokit/rest default console.error/warn on HTTP 422 in a fresh module load while still throwing", async () => {
+    // @octokit/core binds console.error/console.warn at module load time, so
+    // an in-process spy installed after comment.ts is imported cannot observe
+    // the default logger. Run in a fresh Bun process and patch console first.
+    const pem = await testAppPem();
+    const script = `
+const errorCalls = [];
+const warnCalls = [];
+console.error = (...args) => { errorCalls.push(args); };
+console.warn = (...args) => { warnCalls.push(args); };
+globalThis.fetch = async () => {
+  throw new Error("global fetch must not be used");
+};
+
+const { createReviewCommenter } = await import("./src/pipeline/comment.ts");
+const env = { APP_ID: "1001", PRIVATE_KEY: process.env.TEST_APP_PEM };
+const scope = { appId: "app-1", installationId: 123, owner: "acme", repo: "widgets", prNumber: 42 };
+
+const rest422Fetch = async (input) => {
+  const url = String(input);
+  if (url.includes("/access_tokens")) {
+    return new Response(
+      JSON.stringify({
+        token: "ghs_test",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        repositories: [{ id: 1, name: "widgets" }],
+        permissions: { contents: "write", metadata: "read", pull_requests: "write", issues: "write" },
+        repository_selection: "selected",
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
+  return new Response(
+    JSON.stringify({ message: "Validation Failed", errors: [{ message: "Line could not be resolved" }] }),
+    { status: 422, headers: { "content-type": "application/json" } },
+  );
+};
+const auth422Fetch = async () =>
+  new Response(
+    JSON.stringify({ message: "Validation Failed" }),
+    { status: 422, headers: { "content-type": "application/json" } },
+  );
+
+let restStatus = null;
+try {
+  await createReviewCommenter(env, { fetchImpl: rest422Fetch }).planReviewUpsert({
+    ...scope,
+    body: "review body",
+    round: 1,
+  });
+} catch (err) {
+  restStatus = err?.status ?? null;
+}
+
+let authStatus = null;
+try {
+  await createReviewCommenter(env, { fetchImpl: auth422Fetch }).getInstallationToken({
+    scope,
+    purpose: "review-write",
+  });
+} catch (err) {
+  authStatus = err?.status ?? null;
+}
+
+process.stdout.write(JSON.stringify({ restStatus, authStatus, errorCalls: errorCalls.length, warnCalls: warnCalls.length }));
+`;
+    const proc = Bun.spawnSync(["bun", "-e", script], {
+      cwd: process.cwd(),
+      env: { ...process.env, TEST_APP_PEM: pem },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(0);
+    expect(new TextDecoder().decode(proc.stderr)).toBe("");
+    const result = JSON.parse(new TextDecoder().decode(proc.stdout)) as {
+      restStatus: number | null;
+      authStatus: number | null;
+      errorCalls: number;
+      warnCalls: number;
+    };
+    expect(result).toEqual({
+      restStatus: 422,
+      authStatus: 422,
+      errorCalls: 0,
+      warnCalls: 0,
+    });
+  });
 });

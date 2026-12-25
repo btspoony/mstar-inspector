@@ -6,6 +6,54 @@
  * never logged, stored, or passed through argv/env/stdin.
  */
 import { AwsClient } from "aws4fetch";
+import {
+  REVIEW_INPUT_CHUNK_PREFIX,
+  REVIEW_INPUT_MANIFEST_PREFIX,
+} from "./review-input-manifest";
+
+/** The legacy whole-object prefix; matches `OBJECT_PREFIX` in `review-input-store.ts`. */
+export const REVIEW_INPUT_OBJECT_PREFIX = "review-input/";
+
+const R2_ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9-]*$/i;
+const R2_BUCKET_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+/** Canonical R2 S3-compatible origin hostname for an account ID. */
+export function reviewInputOriginHost(accountId: string): string {
+  return `${accountId.trim().toLowerCase()}.r2.cloudflarestorage.com`;
+}
+
+/** Exact bucket-scoped key prefixes a sandbox may read from review-input R2. */
+export function reviewInputAllowedPathPrefixes(bucket: string): readonly string[] {
+  return [
+    `/${bucket}/${REVIEW_INPUT_OBJECT_PREFIX}`,
+    `/${bucket}/${REVIEW_INPUT_MANIFEST_PREFIX}`,
+    `/${bucket}/${REVIEW_INPUT_CHUNK_PREFIX}`,
+  ];
+}
+
+/**
+ * Resolve the scoped R2 egress pass-through rule for flag-on sandboxes.
+ * Returns `null` when `REVIEW_INPUT_ACCOUNT_ID` is unset, `"invalid"` when the
+ * configured account ID or bucket name fails validation (fail closed).
+ */
+export function resolveReviewInputPassThrough(
+  env: { REVIEW_INPUT_ACCOUNT_ID?: string; REVIEW_INPUT_BUCKET_NAME?: string } | undefined,
+): {
+  host: string;
+  allowedMethods: readonly ["GET"];
+  allowedPathPrefixes: readonly string[];
+} | null | "invalid" {
+  const accountId = env?.REVIEW_INPUT_ACCOUNT_ID?.trim() ?? "";
+  if (accountId === "") return null;
+  const bucket = env?.REVIEW_INPUT_BUCKET_NAME?.trim() ?? "";
+  if (!R2_ACCOUNT_ID_RE.test(accountId)) return "invalid";
+  if (bucket === "" || !R2_BUCKET_NAME_RE.test(bucket) || bucket.includes("..")) return "invalid";
+  return {
+    host: reviewInputOriginHost(accountId),
+    allowedMethods: ["GET"] as const,
+    allowedPathPrefixes: reviewInputAllowedPathPrefixes(bucket),
+  };
+}
 
 /** The deployment shape and credentials one signature needs. */
 type ReviewInputUrlEnv = {
@@ -27,48 +75,6 @@ export class ReviewInputUrlExpiredError extends Error {
     super("the attempt deadline leaves no window for a review input URL");
     this.name = "ReviewInputUrlExpiredError";
   }
-}
-
-/** The outbound pass-through posture for the review-input bucket. */
-export type ReviewInputPassThroughTarget =
-  | { kind: "none" }
-  | {
-      kind: "target";
-      host: string;
-      allowedMethods: readonly ["GET", "HEAD"];
-      allowedPathPrefix: string;
-    }
-  | { kind: "invalid"; reason: string };
-
-const ACCOUNT_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
-const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
-
-/**
- * Resolve the read-only R2 host the locked container may reach for presigned
- * review-input downloads. Missing account id disables the intercept; any
- * malformed value fails closed so provisioning refuses before start.
- */
-export function reviewInputPassThroughTarget(
-  env: Pick<ReviewInputUrlEnv, "REVIEW_INPUT_ACCOUNT_ID" | "REVIEW_INPUT_BUCKET_NAME">,
-): ReviewInputPassThroughTarget {
-  const accountId = env.REVIEW_INPUT_ACCOUNT_ID;
-  if (accountId === undefined || accountId === "") return { kind: "none" };
-  if (!ACCOUNT_ID_PATTERN.test(accountId)) return { kind: "invalid", reason: "account_id" };
-  const bucket = env.REVIEW_INPUT_BUCKET_NAME;
-  if (
-    bucket === undefined ||
-    bucket === "" ||
-    bucket.includes("..") ||
-    !BUCKET_PATTERN.test(bucket)
-  ) {
-    return { kind: "invalid", reason: "bucket" };
-  }
-  return {
-    kind: "target",
-    host: `${accountId.toLowerCase()}.r2.cloudflarestorage.com`,
-    allowedMethods: ["GET", "HEAD"] as const,
-    allowedPathPrefix: `/${bucket}/`,
-  };
 }
 
 /** The signer seam: production resolves credentials once per call from env. */
@@ -106,7 +112,7 @@ export function reviewInputUrlSigner(
         options.client ??
         new AwsClient({ accessKeyId, secretAccessKey, service: "s3", region: "auto" });
       const url = new URL(
-        `https://${accountId}.r2.cloudflarestorage.com/${bucket}/${key.replace(/^\/+/, "")}`,
+        `https://${reviewInputOriginHost(accountId)}/${bucket}/${key.replace(/^\/+/, "")}`,
       );
       url.searchParams.set("X-Amz-Expires", String(expiresSeconds));
       const signed = await client.sign(url.toString(), {
