@@ -18,7 +18,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const HEAD_RE = /^[0-9a-f]{40}$/;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
-export type ReviewInputManifestChunk = { key: string; bytes: number; digest: string };
+type ReviewInputManifestChunk = { key: string; bytes: number; digest: string };
 
 export type ReviewInputManifest = {
   version: 1;
@@ -101,7 +101,7 @@ export function bytesToDigest(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export type PlannedReviewInputManifest = {
+type PlannedReviewInputManifest = {
   manifest: ReviewInputManifest;
   /** The chunk bodies in ordinal order; a view into the source, never a copy. */
   bodies: Uint8Array[];
