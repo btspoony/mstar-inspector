@@ -45,7 +45,7 @@ export type TargetPolicySettings = {
  * `TargetSettingsPayload`, which is the App-settings payload's manage/blocked
  * union — a different wire face with a colliding name.
  */
-export const REVIEW_CONFIG_WIRE_KEYS = [
+const REVIEW_CONFIG_WIRE_KEYS = [
   "trigger_mode",
   "review_level",
   "check_min_score",
@@ -53,9 +53,9 @@ export const REVIEW_CONFIG_WIRE_KEYS = [
   "review_drafts",
   "review_enabled",
 ] as const;
-export type ReviewConfigWireKey = (typeof REVIEW_CONFIG_WIRE_KEYS)[number];
-export type TargetPolicyOverrides = Record<ReviewConfigWireKey, boolean>;
-export type RepositorySettingKey = "trigger" | "depth" | "gate" | "drafts" | "paused";
+type ReviewConfigWireKey = (typeof REVIEW_CONFIG_WIRE_KEYS)[number];
+type TargetPolicyOverrides = Record<ReviewConfigWireKey, boolean>;
+type RepositorySettingKey = "trigger" | "depth" | "gate" | "drafts" | "paused";
 
 const SETTING_RESTORE_KEYS: Record<RepositorySettingKey, readonly ReviewConfigWireKey[]> = {
   trigger: ["trigger_mode"],
@@ -179,7 +179,7 @@ const SETTING_DESC_KEYS: Record<RepositorySettingKey, DictionaryKey> = {
   paused: "targets.settings.pausedDesc",
 };
 const SWITCH_CLASS = "size-4 accent-(--tone-accent-solid)";
-export type ReviewSettingsPresentation = "repository" | "shared";
+type ReviewSettingsPresentation = "repository" | "shared";
 function RepositorySettingRow({
   locale,
   presentation,
