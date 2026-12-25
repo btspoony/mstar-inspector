@@ -107,6 +107,8 @@ app.route("/", opsCommercialApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);
+// Exact "/" only: the root SPA shell is answered by spaDispatch below.
+app.use("/", dashboardMaintenanceGate);
 app.use("*", spaDispatch());
 /**
  * Classifier outcome → delivery-record outcome (QC wave 1, S-2):

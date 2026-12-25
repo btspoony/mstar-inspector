@@ -12,10 +12,12 @@ import {
 import { LOCALE_COOKIE } from "../../src/i18n";
 import { SPA_BOOT_MARKER, type SpaBoot } from "../../src/spa/boot";
 import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
-import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
 import { seedSupportGrant } from "../helpers/support-grants";
 import { SPA_INDEX_HTML, htmlGetRequest } from "../helpers/spa";
 import { CSP_STATIC, SECURITY_HEADERS } from "../../src/worker/security-headers";
+import { setMaintenanceMode } from "../../src/dashboard/runtime-config-store";
+import { DASHBOARD_THEME_SCRIPT, DASHBOARD_THEME_SCRIPT_SHA256 } from "../../src/dashboard/views";
 
 function expectBaseSecurityHeaders(headers: Headers, context = ""): void {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
@@ -94,6 +96,14 @@ function makeEnv(overrides: Partial<Env> = {}): { env: Env; calls: AssetCall[] }
     ...overrides,
   };
   return { env, calls };
+}
+
+function seedWorkspace(db: TestD1, id: string, slug: string): void {
+  db.raw
+    .prepare(
+      "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, ?, NULL)",
+    )
+    .run(id, slug, slug, new Date().toISOString());
 }
 
 
@@ -262,6 +272,7 @@ describe("SPA dispatch", () => {
         "/setup/*",
         "/api/billing/*",
         "/api/ops/*",
+        "/",
         "/index.html",
         "/admin.html",
       ]);
@@ -277,6 +288,140 @@ describe("SPA dispatch", () => {
     const body = await res.text();
     expect(body).toContain("window.__BOOT__=");
     expect(body).not.toContain(SPA_BOOT_MARKER);
+  });
+
+  test("GET / unauthed returns SPA shell with nonce CSP and security headers", async () => {
+    const { env, calls } = makeEnv();
+    const res = await worker.fetch(htmlGetRequest("/"), env);
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([{ method: "GET", pathname: "/index.html" }]);
+    expectBaseSecurityHeaders(res.headers, "root unauthed");
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    const csp = res.headers.get("content-security-policy");
+    const nonce = nonceOf(csp);
+    const scriptSrc = (csp ?? "")
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("script-src "));
+    expect(scriptSrc).toBe(`script-src 'self' 'nonce-${nonce}'`);
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    const body = await res.text();
+    expect(body).toContain(`<script nonce="${nonce}">window.__BOOT__=`);
+    const themeAt = body.indexOf('localStorage.getItem("mstar.dashboard.theme")');
+    const themeTagAt = body.lastIndexOf("<script", themeAt);
+    expect(themeTagAt).toBeGreaterThan(-1);
+    expect(body.slice(themeTagAt, themeTagAt + 60)).toContain(`<script nonce="${nonce}">`);
+    expect(body).not.toContain("<script>");
+    expect(body).not.toContain(SPA_BOOT_MARKER);
+  });
+
+  test("GET / authed returns SPA shell", async () => {
+    const { env, calls } = makeEnv({ DB: memberDbStub() });
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      htmlGetRequest("/", { Cookie: `${SESSION_COOKIE}=${session}` }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([{ method: "GET", pathname: "/index.html" }]);
+    expectBaseSecurityHeaders(res.headers, "root authed");
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    const csp = res.headers.get("content-security-policy");
+    const nonce = nonceOf(csp);
+    const scriptSrc = (csp ?? "")
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("script-src "));
+    expect(scriptSrc).toBe(`script-src 'self' 'nonce-${nonce}'`);
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    const body = await res.text();
+    expect(body).toContain(`<script nonce="${nonce}">window.__BOOT__=`);
+    expect(body).toContain('"login":"octocat"');
+    const themeAt = body.indexOf('localStorage.getItem("mstar.dashboard.theme")');
+    const themeTagAt = body.lastIndexOf("<script", themeAt);
+    expect(themeTagAt).toBeGreaterThan(-1);
+    expect(body.slice(themeTagAt, themeTagAt + 60)).toContain(`<script nonce="${nonce}">`);
+    expect(body).not.toContain("<script>");
+    expect(body).not.toContain(SPA_BOOT_MARKER);
+  });
+
+  test("signed-in GET / with a workspace membership redirects to the signed-in landing", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-acme", "acme");
+    seedWorkspaceMember(db, "ws-acme", "octocat", "owner");
+    const { env, calls } = makeEnv({ DB: db as unknown as Env["DB"] });
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      htmlGetRequest("/", { Cookie: `${SESSION_COOKIE}=${session}` }),
+      env,
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expectBaseSecurityHeaders(res.headers, "root authed landing");
+    expect(calls).toEqual([]);
+  });
+
+  test("closed maintenance window answers 503 for unauthed GET /, authed GET /, and HEAD /", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-acme", "acme");
+    seedWorkspaceMember(db, "ws-acme", "octocat", "owner");
+    await setMaintenanceMode(
+      db,
+      { enabled: true, reason: "backfill", actor: "Support-Bot" },
+      "2026-11-17T09:00:00.000Z",
+    );
+    const { env, calls } = makeEnv({ DB: db as unknown as Env["DB"] });
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const cases: Array<[string, Request]> = [
+      ["unauthed GET", htmlGetRequest("/")],
+      ["authed GET", htmlGetRequest("/", { Cookie: `${SESSION_COOKIE}=${session}` })],
+      ["HEAD", new Request("https://worker.local/", { method: "HEAD" })],
+    ];
+    for (const [label, request] of cases) {
+      const res = await worker.fetch(request, env);
+      expect(res.status, label).toBe(503);
+      expect(res.headers.get("content-type"), label).toContain("text/html");
+      expect(res.headers.get("cache-control"), label).toBe("private, no-store");
+      expectBaseSecurityHeaders(res.headers, label);
+      const csp = res.headers.get("content-security-policy") ?? "";
+      expect(csp, label).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+      expect(csp, label).not.toContain("nonce-");
+      expect(csp, label).not.toContain("script-src 'self' 'unsafe-inline'");
+      const html = await res.text();
+      if (request.method === "GET") {
+        expect(html, label).toContain(`<script>${DASHBOARD_THEME_SCRIPT}</script>`);
+        expect(html, label).not.toContain("<script nonce=");
+      }
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("removed member GET / → session and last-workspace cookies expired + 302 login", async () => {
+    const { env, calls } = makeEnv({ DB: removedMemberDbStub() });
+    const session = await createSessionValue("mallory", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      htmlGetRequest("/", { Cookie: `${SESSION_COOKIE}=${session}` }),
+      env,
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("/dashboard/login");
+    const setCookie = res.headers.getSetCookie();
+    expect(setCookie).toHaveLength(2);
+    for (const name of [SESSION_COOKIE, LAST_WORKSPACE_COOKIE]) {
+      const cookie = setCookie.find((c) => c.startsWith(`${name}=;`));
+      expect(cookie, name).toBeDefined();
+      expect(cookie).toContain("Max-Age=0");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("HEAD / returns 200 with security headers", async () => {
+    const { env } = makeEnv();
+    const res = await worker.fetch(new Request("https://worker.local/", { method: "HEAD" }), env);
+    expect(res.status).toBe(200);
+    expectBaseSecurityHeaders(res.headers, "root head");
   });
 
   test("theme bootstrap precedes the injected boot and the bundle in the served shell", async () => {

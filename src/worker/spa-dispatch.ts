@@ -89,7 +89,7 @@ type ShellAuth =
   | { kind: "deny"; response: Response };
 
 function noSessionShell(c: SpaContext, locale: Locale): ShellAuth {
-  if (c.req.path === "/index.html" || c.req.path === "/dashboard/login") {
+  if (c.req.path === "/" || c.req.path === "/index.html" || c.req.path === "/dashboard/login") {
     return { kind: "shell", boot: { locale, login: null, name: null } };
   }
   return { kind: "redirect", location: "/dashboard/login" };
@@ -326,7 +326,7 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
   const routeRef = route !== null && "workspaceRef" in route ? route.workspaceRef : undefined;
   const login = auth.boot.login !== null && route?.page !== "login" ? auth.boot.login : null;
   const db = (c.env as Env & { DB?: DashboardD1 }).DB;
-  const isRootPath = DASHBOARD_ROOT_PATHS.has(c.req.path);
+  const isRootPath = DASHBOARD_ROOT_PATHS.has(c.req.path) || c.req.path === "/";
   const loadBoot = (): Promise<SpaBootBundle> =>
     login !== null && db && typeof db.batch === "function"
       ? loadBatchedSpaBoot(c, db, login, routeRef, deploymentMode, !isRootPath)
@@ -462,7 +462,7 @@ export function spaDispatch(): MiddlewareHandler<{ Bindings: Env; Variables: Das
     if (DASHBOARD_ROOT_PATHS.has(pathname) || (matchSpaRoute(pathname) && wantsHtml(accept))) {
       return serveSpaIndex(c);
     }
-    if (pathname === "/index.html") return serveSpaIndex(c);
+    if (pathname === "/" || pathname === "/index.html") return serveSpaIndex(c);
     if (isSpaAssetPath(pathname)) {
       const asset = await assets.fetch(new URL(c.req.url));
       if (!asset.ok) return withSecurityHeaders(asset as unknown as Response);

@@ -251,6 +251,7 @@
       "/setup/*",
       "/api/billing/*",
       "/api/ops/*",
+      "/",
       "/index.html",
       "/admin.html"
     ]
@@ -447,6 +448,7 @@
           "/setup/*",
           "/api/billing/*",
           "/api/ops/*",
+          "/",
           "/index.html",
           "/admin.html"
         ]
