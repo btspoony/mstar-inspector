@@ -109,7 +109,7 @@ function grantEntryStatement(
 export type PendingFreeGrant = { amountMicros: number; expiresAt: string };
 
 /** The deterministic identity and allowance of one month's Free lot. */
-export type PlannedFreeMonthlyGrant = {
+type PlannedFreeMonthlyGrant = {
   lotId: string;
   month: string;
   expiresAt: string;
@@ -330,7 +330,7 @@ export type CreditDebitInput = {
  * multi-row INSERT plus the trailing total-allocation guard, which aborts the
  * batch when the rows it actually inserted do not add up to the request.
  */
-export type PreparedCreditDebit = {
+type PreparedCreditDebit = {
   statements: D1StatementLike[];
   allocatedMicros: number;
   shortfallMicros: number;
