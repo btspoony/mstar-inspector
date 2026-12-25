@@ -8,6 +8,17 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-25
+
+### Fixed
+
+- **Flag-on sandbox R2 egress:** Under `platform.llm_proxy_enabled`, `SandboxV1.provision` now registers a scoped `GET`-only `<REVIEW_INPUT_ACCOUNT_ID>.r2.cloudflarestorage.com` pass-through intercept restricted to the configured bucket's `review-input/`, `review-input-manifests/`, and `review-input-chunks/` prefixes (with traversal/encoding rejection and env cross-checks), failing closed if `REVIEW_INPUT_ACCOUNT_ID` or `REVIEW_INPUT_BUCKET_NAME` is invalid.
+- **Octokit request logger:** Silenced `@octokit/rest`'s default `console.error`/`console.warn` logger in `createReviewCommenter` so expected or recovered HTTP 4xx/5xx responses (such as 422 during line fallback) no longer emit raw request-failure lines (`<METHOD> <path> - <status> with id <requestId> in <ms>ms`) that bypass structured logging and redaction or trigger false error-log alerts; callers still receive every thrown error.
+
+### Changed
+
+- **Internal store exports:** Narrowed 19 store-internal types and constants across `src/store/` that have no external readers; no runtime behavior change.
+
 ## [1.10.0] - 2026-12-25
 
 ### Changed
