@@ -8,10 +8,13 @@ import {
   creditPerReview,
   defaultBotChoice,
   estimateTierRows,
+  formatCreditsFromMicros,
   initialRepoSelection,
   isSelectedBotReady,
   QUICK_SETUP_PROVIDERS,
   quickSetupFailureClass,
+  resolveOnboardingBotSelection,
+  resolveSpendableCreditsDisplay,
   reviewMultiple,
   type BotChoice,
 } from "../../src/spa/pages/onboarding-model";
@@ -241,5 +244,139 @@ describe("creditPerReview", () => {
     for (const micros of [0, 50_000, 1_250_000]) {
       expect(creditPerReview(micros)).not.toMatch(/rp/i);
     }
+  });
+});
+
+describe("formatCreditsFromMicros and resolveSpendableCreditsDisplay", () => {
+  test("clamps negative micros to 0.00 and formats positive balances to two decimals", () => {
+    expect(formatCreditsFromMicros(-500_000)).toBe("0.00");
+    expect(formatCreditsFromMicros(0)).toBe("0.00");
+    expect(formatCreditsFromMicros(10_000_000)).toBe("10.00");
+    expect(formatCreditsFromMicros(9_600_000)).toBe("9.60");
+  });
+
+  test("prefers explicit spendableCreditMicros over billing context and estimates", () => {
+    const multiplierEstimates: ReviewEstimates = {
+      byokRateBps: 800,
+      shared: {
+        quick: { costMicros: 300_000, reviews: 33 },
+        standard: { costMicros: 600_000, reviews: 16 },
+        deep: { costMicros: 2_400_000, reviews: 4 },
+      },
+      byok: {
+        quick: { costMicros: 40_000, reviews: 250 },
+        standard: { costMicros: 80_000, reviews: 125 },
+        deep: { costMicros: 320_000, reviews: 31 },
+      },
+    };
+    expect(
+      resolveSpendableCreditsDisplay({
+        spendableCreditMicros: 10_000_000,
+        billingBalanceMicros: 7_500_000,
+        estimates: multiplierEstimates,
+      }),
+    ).toBe("10.00");
+    expect(
+      resolveSpendableCreditsDisplay({
+        spendableCreditMicros: 0,
+        billingBalanceMicros: 7_500_000,
+        estimates: multiplierEstimates,
+      }),
+    ).toBe("0.00");
+    expect(
+      resolveSpendableCreditsDisplay({
+        spendableCreditMicros: null,
+        billingBalanceMicros: 7_500_000,
+        estimates: multiplierEstimates,
+      }),
+    ).toBe("7.50");
+    expect(
+      resolveSpendableCreditsDisplay({
+        spendableCreditMicros: undefined,
+        billingBalanceMicros: undefined,
+        estimates: multiplierEstimates,
+      }),
+    ).toBe("9.60");
+    expect(
+      resolveSpendableCreditsDisplay({
+        spendableCreditMicros: -100,
+        billingBalanceMicros: 5_000_000,
+        estimates: multiplierEstimates,
+      }),
+    ).toBe("0.00");
+  });
+});
+
+describe("resolveOnboardingBotSelection", () => {
+  const shared = { id: "shared-1", name: "Official Shared" };
+  const existing = { id: "byok-existing", name: "Existing BYOK" };
+  const created = { id: "byok-created", name: "Created BYOK" };
+
+  test("derives botIds, botReady and willBindName from a single source of truth", () => {
+    expect(
+      resolveOnboardingBotSelection({
+        choice: "shared",
+        sharedEligible: true,
+        sharedBot: shared,
+        useExisting: true,
+        existingByokBot: existing,
+        createdBot: created,
+      }),
+    ).toEqual({ botIds: ["shared-1"], botReady: true, willBindName: "Official Shared" });
+
+    expect(
+      resolveOnboardingBotSelection({
+        choice: "shared",
+        sharedEligible: false,
+        sharedBot: shared,
+        useExisting: false,
+        existingByokBot: null,
+        createdBot: null,
+      }),
+    ).toEqual({ botIds: ["shared-1"], botReady: false, willBindName: "Official Shared" });
+
+    expect(
+      resolveOnboardingBotSelection({
+        choice: "shared",
+        sharedEligible: true,
+        sharedBot: null,
+        useExisting: false,
+        existingByokBot: null,
+        createdBot: null,
+      }),
+    ).toEqual({ botIds: [], botReady: false, willBindName: undefined });
+
+    expect(
+      resolveOnboardingBotSelection({
+        choice: "byok",
+        sharedEligible: false,
+        sharedBot: shared,
+        useExisting: true,
+        existingByokBot: existing,
+        createdBot: created,
+      }),
+    ).toEqual({ botIds: ["byok-existing"], botReady: true, willBindName: "Existing BYOK" });
+
+    expect(
+      resolveOnboardingBotSelection({
+        choice: "byok",
+        sharedEligible: false,
+        sharedBot: shared,
+        useExisting: false,
+        existingByokBot: existing,
+        createdBot: created,
+      }),
+    ).toEqual({ botIds: ["byok-created"], botReady: true, willBindName: "Created BYOK" });
+
+    expect(
+      resolveOnboardingBotSelection({
+        choice: "byok",
+        sharedEligible: false,
+        sharedBot: shared,
+        useExisting: true,
+        existingByokBot: null,
+        createdBot: null,
+      }),
+    ).toEqual({ botIds: [], botReady: false, willBindName: undefined });
   });
 });

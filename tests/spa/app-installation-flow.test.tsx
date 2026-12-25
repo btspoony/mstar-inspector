@@ -3029,6 +3029,46 @@ describe("CP2 memo-002 installation flow parity", () => {
     }
   });
 
+  test("InstallationFlowView passes spendable_credit_micros through to BotCompareCards and never prints 9.60", async () => {
+    const payload = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: ELIGIBLE_SHARED,
+      review_estimates: {
+        byokRateBps: 800,
+        shared: {
+          quick: { costMicros: 300_000, reviews: 33 },
+          standard: { costMicros: 600_000, reviews: 16 },
+          deep: { costMicros: 2_400_000, reviews: 4 },
+        },
+        byok: {
+          quick: { costMicros: 40_000, reviews: 250 },
+          standard: { costMicros: 80_000, reviews: 125 },
+          deep: { costMicros: 320_000, reviews: 31 },
+        },
+      },
+      spendable_credit_micros: 10_000_000,
+      selected_bot_ids: ["ready-bot"],
+      bots: [readyChoice("ready-bot")],
+    });
+    const html = renderView(payload, ["ready-bot"], { planId: "free", deploymentMode: "saas" });
+    await withMarkup(html, (container) => {
+      expect(container.querySelector('[data-choice="shared"] [data-variant="card"]')?.textContent).toContain(
+        "10.00 Credits",
+      );
+      expect(container.querySelector('[data-choice="byok"] [data-variant="card"]')?.textContent).toContain(
+        "10.00 Credits",
+      );
+      expect(container.querySelector('[data-slot="free-honest-hint"]')?.textContent).toBe(
+        t("en", "onboarding.freeSharedCreditsHint", { credits: "10.00", shared: 16 }),
+      );
+      expect(container.textContent).not.toContain("9.60");
+    });
+  });
+
   test("AppInstallationFlow controller passes boot plan so Pro/self-hosted show no Free hint", async () => {
     const raw = {
       ...memberStreamlinedRaw(),

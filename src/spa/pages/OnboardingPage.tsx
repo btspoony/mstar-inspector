@@ -25,7 +25,7 @@ import {
 import {
   defaultBotChoice,
   initialRepoSelection,
-  isSelectedBotReady,
+  resolveOnboardingBotSelection,
   type BotChoice,
 } from "./onboarding-model";
 
@@ -251,28 +251,17 @@ function OnboardingView({
   const estimates: ReviewEstimates | null =
     isSelfHosted || isUnlimited ? null : (setup.review_estimates ?? null);
 
-  const botIds: string[] =
-    choice === "shared"
-      ? sharedBot !== null
-        ? [sharedBot.id]
-        : []
-      : useExisting && existingByokBot !== null
-        ? [existingByokBot.id]
-        : createdBot !== null
-          ? [createdBot.id]
-          : [];
-
   const repoIds =
     admit?.status === "ready"
       ? admit.repositories.filter((r) => selectedRepoIds.has(r.repo_id)).map((r) => r.repo_id)
       : [];
-  const botReady = isSelectedBotReady({
+  const { botIds, botReady, willBindName } = resolveOnboardingBotSelection({
     choice,
     sharedEligible: eligibility.allowed,
-    hasSharedBot: sharedBot !== null,
+    sharedBot,
     useExisting,
-    hasExistingByok: existingByokBot !== null,
-    hasCreatedBot: createdBot !== null,
+    existingByokBot,
+    createdBot,
   });
   const submitDisabled = !canManage || busy || repoIds.length === 0 || !botReady;
 
@@ -401,13 +390,6 @@ function OnboardingView({
     }
   };
 
-  const willBindName =
-    choice === "shared"
-      ? sharedBot?.name
-      : choice === "byok" && useExisting && existingByokBot
-        ? existingByokBot.name
-        : createdBot?.name;
-
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -453,6 +435,7 @@ function OnboardingView({
             base={base}
             eligibility={eligibility}
             estimates={estimates}
+            spendableCreditMicros={setup.spendable_credit_micros ?? null}
             selected={choice}
             onSelect={selectChoice}
             readOnly={!canManage}

@@ -689,6 +689,63 @@ describe("BotCompareCards", () => {
     expect(await byokBoxText(1250, "en")).toContain("(12.5% rate)");
     expect(await byokBoxText(500, "zh_CN")).toContain("(5% 费率)");
   });
+
+  test("renders exact spendableCreditMicros (10.00 Credits) across Shared card, BYOK card and Free hint even under ×0.6 multiplier", async () => {
+    const multiplierEstimates: ReviewEstimates = {
+      byokRateBps: 800,
+      shared: {
+        quick: { costMicros: 300_000, reviews: 33 },
+        standard: { costMicros: 600_000, reviews: 16 },
+        deep: { costMicros: 2_400_000, reviews: 4 },
+      },
+      byok: {
+        quick: { costMicros: 40_000, reviews: 250 },
+        standard: { costMicros: 80_000, reviews: 125 },
+        deep: { costMicros: 320_000, reviews: 31 },
+      },
+    };
+    const m = await mountTracked(
+      createElement(BotCompareCards, {
+        locale: "en",
+        base: BASE,
+        eligibility: ELIGIBLE,
+        estimates: multiplierEstimates,
+        spendableCreditMicros: 10_000_000,
+        sharedBotMultiplier: 0.6,
+        selected: "shared",
+        onSelect: () => {},
+        readOnly: false,
+        showFreeHint: true,
+      }),
+    );
+    const sharedBox = m.container.querySelector('[data-choice="shared"] [data-variant="card"]');
+    const byokBox = m.container.querySelector('[data-choice="byok"] [data-variant="card"]');
+    const hint = m.container.querySelector('[data-slot="free-honest-hint"]');
+    expect(sharedBox?.textContent).toContain("10.00 Credits");
+    expect(byokBox?.textContent).toContain("10.00 Credits");
+    expect(hint?.textContent).toBe(
+      t("en", "onboarding.freeSharedCreditsHint", { credits: "10.00", shared: 16 }),
+    );
+    expect(m.container.textContent).not.toContain("9.60");
+
+    // Legacy fallback when spendableCreditMicros is absent still computes from estimates.
+    const fallback = await mountTracked(
+      createElement(BotCompareCards, {
+        locale: "en",
+        base: BASE,
+        eligibility: ELIGIBLE,
+        estimates: multiplierEstimates,
+        sharedBotMultiplier: 0.6,
+        selected: "shared",
+        onSelect: () => {},
+        readOnly: false,
+        showFreeHint: true,
+      }),
+    );
+    expect(fallback.container.querySelector('[data-choice="shared"] [data-variant="card"]')?.textContent).toContain(
+      "9.60 Credits",
+    );
+  });
 });
 
 type FetchCall = { url: string; method: string; body: unknown };

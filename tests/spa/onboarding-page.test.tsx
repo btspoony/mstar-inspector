@@ -74,6 +74,7 @@ type SetupOverrides = {
   bots?: InstallationBotChoice[];
   eligibility?: SharedBotEligibility;
   estimates?: ReviewEstimates | null;
+  spendableCreditMicros?: number | null;
 };
 
 function makeSetupBody(overrides: SetupOverrides = {}): Record<string, unknown> {
@@ -99,6 +100,9 @@ function makeSetupBody(overrides: SetupOverrides = {}): Record<string, unknown> 
     bots,
     retained_bots: [],
     review_estimates: overrides.estimates === undefined ? makeEstimates() : overrides.estimates,
+    ...(overrides.spendableCreditMicros === undefined
+      ? {}
+      : { spendable_credit_micros: overrides.spendableCreditMicros }),
     shared_bot_eligibility: overrides.eligibility ?? ELIGIBLE,
   };
 }
@@ -612,6 +616,41 @@ describe("OnboardingPage scenarios", () => {
       makeBoot({ memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "owner", plan: "Pro", planId: "pro" }] }),
     );
     expect(pro.container.querySelector('[data-slot="free-honest-hint"]')).toBeNull();
+  });
+
+  test("OnboardingPage passes spendable_credit_micros through to BotCompareCards and never displays floored product 9.60", async () => {
+    const multiplierEstimates: ReviewEstimates = {
+      byokRateBps: 800,
+      shared: {
+        quick: { costMicros: 300_000, reviews: 33 },
+        standard: { costMicros: 600_000, reviews: 16 },
+        deep: { costMicros: 2_400_000, reviews: 4 },
+      },
+      byok: {
+        quick: { costMicros: 40_000, reviews: 250 },
+        standard: { costMicros: 80_000, reviews: 125 },
+        deep: { costMicros: 320_000, reviews: 31 },
+      },
+    };
+    defaultFetch({
+      setup: {
+        eligibility: ELIGIBLE,
+        estimates: multiplierEstimates,
+        spendableCreditMicros: 10_000_000,
+        bots: [sharedChoice({ multiplier: 0.6 })],
+      },
+    });
+    const mounted = await mount(makeBoot());
+    expect(mounted.container.querySelector('[data-choice="shared"] [data-variant="card"]')?.textContent).toContain(
+      "10.00 Credits",
+    );
+    expect(mounted.container.querySelector('[data-choice="byok"] [data-variant="card"]')?.textContent).toContain(
+      "10.00 Credits",
+    );
+    expect(mounted.container.querySelector('[data-slot="free-honest-hint"]')?.textContent).toBe(
+      t("en", "onboarding.freeSharedCreditsHint", { credits: "10.00", shared: 16 }),
+    );
+    expect(mounted.container.textContent).not.toContain("9.60");
   });
 
   test("pro-org-14repos: zero pre-checked, search filter, select filtered and clear, excluded counts", async () => {

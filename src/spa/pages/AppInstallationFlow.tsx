@@ -607,6 +607,9 @@ export function InstallationFlowView({
                     selfHosted={isSelfHosted}
                     eligibility={sharedEligibility}
                     estimates={isSelfHosted ? null : (payload.review_estimates ?? null)}
+                    spendableCreditMicros={
+                      isSelfHosted ? null : (payload.spendable_credit_micros ?? null)
+                    }
                     showFreeHint={!isSelfHosted && planId === "free"}
                     selected={activeChoice}
                     onSelect={(next) => {

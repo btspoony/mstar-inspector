@@ -15,6 +15,7 @@ import {
   TargetsPage,
   loadTargetDetail,
   TargetsView,
+  targetsNavigation,
   targetStatusPill,
 } from "../../src/spa/pages/TargetsPage";
 import type { RepositoryOptionsState } from "../../src/spa/pages/TargetsPage";
@@ -81,6 +82,7 @@ const availableCard = (
     owned: boolean;
     is_platform: boolean;
     state: "installed" | "pending" | "not_installed";
+    connect_available: boolean;
   }> = {},
 ) => {
   const state = overrides.state ?? "installed";
@@ -94,6 +96,9 @@ const availableCard = (
     owner_workspace_name: "Acme",
     owned: overrides.owned ?? true,
     is_platform: overrides.is_platform ?? false,
+    ...(overrides.connect_available === undefined
+      ? {}
+      : { connect_available: overrides.connect_available }),
     installation:
       state === "installed"
         ? { state: "installed" as const, next_step: null, confirmed: true, ready_bot_count: 1 }
@@ -525,7 +530,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
   test("empty TargetsPage reads /api/apps once for the slug and renders the same-tab GitHub link", async () => {
     const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
       if (wire.url.endsWith("/api/apps")) {
-        return appsWirePayload([availableCard({ slug: "acme-inspector" })], {
+        return appsWirePayload([availableCard({ slug: "acme-inspector", state: "not_installed" })], {
           bot_id: "bot-1",
           github_app_id: 9401,
           platform_app: {
@@ -533,7 +538,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
             github_app_id: 9401,
             name: "Acme Inspector",
             slug: "acme-inspector",
-            installed: true,
+            installed: false,
           },
         });
       }
@@ -622,7 +627,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
     const zhBoot: SpaBoot = { ...BOOT, locale: "zh_CN" };
     const view = await mountTargets(createElement(TargetsPage, { boot: zhBoot }), (wire) => {
       if (wire.url.endsWith("/api/apps")) {
-        return appsWirePayload([availableCard()], {
+        return appsWirePayload([availableCard({ state: "not_installed" })], {
           bot_id: "bot-1",
           github_app_id: 9401,
           platform_app: {
@@ -630,7 +635,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
             github_app_id: 9401,
             name: "Acme Inspector",
             slug: "acme-inspector",
-            installed: true,
+            installed: false,
           },
         });
       }
@@ -732,7 +737,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
       {
         label: "slug null",
         respond: () =>
-          appsWirePayload([availableCard({ slug: null })], {
+          appsWirePayload([availableCard({ slug: null, state: "not_installed" })], {
             bot_id: "bot-1",
             github_app_id: 9401,
             platform_app: {
@@ -740,7 +745,7 @@ describe("the zero-target onboarding card (Task 3)", () => {
               github_app_id: 9401,
               name: "Acme Inspector",
               slug: null,
-              installed: true,
+              installed: false,
             },
           }),
       },
@@ -1056,6 +1061,383 @@ describe("the zero-target onboarding card (Task 3)", () => {
       expect(card?.querySelector('[role="note"]')?.textContent).toBe(t("en", "targets.emptyOnboarding.readOnly"));
     } finally {
       await view.unmount();
+    }
+  });
+
+  test("parseRepositoryApps validates optional connect_available and fails closed on malformed values", () => {
+    const payload = (connectAvailable?: unknown) => ({
+      viewer: { login: "alice", role: "owner" },
+      apps: [],
+      default_app: null,
+      available_apps: [
+        {
+          id: "plat-1",
+          github_app_id: 9401,
+          name: "Acme Inspector",
+          slug: "acme-inspector",
+          avatar_url: null,
+          description: null,
+          owner_workspace_name: null,
+          owned: false,
+          is_platform: true,
+          ...(connectAvailable === undefined ? {} : { connect_available: connectAvailable }),
+          installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
+        },
+      ],
+      shared_bots: [],
+    });
+    expect(parseRepositoryApps(payload())?.apps[0]?.connect_available).toBeUndefined();
+    expect(parseRepositoryApps(payload(true))?.apps[0]?.connect_available).toBe(true);
+    expect(parseRepositoryApps(payload(false))?.apps[0]?.connect_available).toBe(false);
+    for (const bad of ["true", 1, null, {}]) {
+      expect(parseRepositoryApps(payload(bad))).toBeNull();
+    }
+  });
+
+  test("not_installed with connect_available renders Install and Connect CTAs, POSTs connect-installations, and navigates same-tab", async () => {
+    const navigated: string[] = [];
+    const origAssign = targetsNavigation.assign;
+    targetsNavigation.assign = (href: string) => {
+      navigated.push(href);
+    };
+    const oauthUrl = "https://github.com/login/oauth/authorize?client_id=abc&state=xyz";
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload(
+          [
+            availableCard({
+              id: "plat-1",
+              github_app_id: 9401,
+              slug: "acme-inspector",
+              is_platform: true,
+              owned: false,
+              state: "not_installed",
+              connect_available: true,
+            }),
+          ],
+          {
+            bot_id: "plat-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "plat-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: "acme-inspector",
+              installed: false,
+            },
+          },
+        );
+      }
+      if (wire.url.endsWith("/api/apps/9401/connect-installations") && wire.method === "POST") {
+        return wireJson({ authorize_url: oauthUrl });
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const primary = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+      expect(primary?.tagName).toBe("A");
+      expect(primary?.getAttribute("href")).toBe(installUrl);
+      expect(primary?.getAttribute("target")).toBeNull();
+
+      const connectBtn = view.win.document.querySelector(
+        '[data-slot="repos-onboarding-connect"]',
+      ) as HTMLButtonElement | null;
+      expect(connectBtn).not.toBeNull();
+      expect(connectBtn?.textContent).toBe(t("en", "targets.emptyOnboarding.connectExisting"));
+      await view.click(connectBtn as unknown as DomElement);
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      const posts = view.sent.filter(
+        (wire) => wire.method === "POST" && wire.url.endsWith("/api/apps/9401/connect-installations"),
+      );
+      expect(posts).toHaveLength(1);
+      expect(navigated).toEqual([oauthUrl]);
+    } finally {
+      targetsNavigation.assign = origAssign;
+      await view.unmount();
+    }
+  });
+
+  test("connect existing shows inline error notice on invalid authorize_url or HTTP 500 and keeps page interactive", async () => {
+    const navigated: string[] = [];
+    const origAssign = targetsNavigation.assign;
+    targetsNavigation.assign = (href: string) => {
+      navigated.push(href);
+    };
+    const cases: Array<{ label: string; respond: () => Response }> = [
+      { label: "foreign url", respond: () => wireJson({ authorize_url: "https://evil.example/oauth" }) },
+      { label: "http 500", respond: () => wireJson({ error: "boom" }, 500) },
+    ];
+    try {
+      for (const item of cases) {
+        const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+          if (wire.url.endsWith("/api/apps")) {
+            return appsWirePayload(
+              [
+                availableCard({
+                  id: "plat-1",
+                  github_app_id: 9401,
+                  slug: "acme-inspector",
+                  is_platform: true,
+                  owned: false,
+                  state: "not_installed",
+                  connect_available: true,
+                }),
+              ],
+              {
+                bot_id: "plat-1",
+                github_app_id: 9401,
+                platform_app: {
+                  id: "plat-1",
+                  github_app_id: 9401,
+                  name: "Acme Inspector",
+                  slug: "acme-inspector",
+                  installed: false,
+                },
+              },
+            );
+          }
+          if (wire.url.endsWith("/api/apps/9401/connect-installations") && wire.method === "POST") {
+            return item.respond();
+          }
+          if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+          return wireJson({});
+        });
+        try {
+          for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+          const connectBtn = view.win.document.querySelector(
+            '[data-slot="repos-onboarding-connect"]',
+          ) as HTMLButtonElement | null;
+          await view.click(connectBtn as unknown as DomElement);
+          for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+          expect(navigated, item.label).toEqual([]);
+          const cardText = view.win.document.querySelector('[data-slot="repos-onboarding-card"]')?.textContent ?? "";
+          expect(cardText, item.label).toContain(t("en", "targets.emptyOnboarding.connectFailed"));
+          expect(connectBtn?.disabled, item.label).toBe(false);
+        } finally {
+          await view.unmount();
+        }
+      }
+    } finally {
+      targetsNavigation.assign = origAssign;
+    }
+  });
+
+  test("not_installed without connect_available hides the connect button", async () => {
+    for (const connectAvailable of [false, undefined] as const) {
+      const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+        if (wire.url.endsWith("/api/apps")) {
+          return appsWirePayload(
+            [
+              availableCard({
+                id: "plat-1",
+                github_app_id: 9401,
+                slug: "acme-inspector",
+                is_platform: true,
+                owned: false,
+                state: "not_installed",
+                ...(connectAvailable === undefined ? {} : { connect_available: connectAvailable }),
+              }),
+            ],
+            {
+              bot_id: "plat-1",
+              github_app_id: 9401,
+              platform_app: {
+                id: "plat-1",
+                github_app_id: 9401,
+                name: "Acme Inspector",
+                slug: "acme-inspector",
+                installed: false,
+              },
+            },
+          );
+        }
+        if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+        return wireJson({});
+      });
+      try {
+        for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+        expect(view.win.document.querySelector('[data-slot="repos-onboarding-connect"]')).toBeNull();
+        expect(view.win.document.querySelector('[data-slot="repos-onboarding-primary"]')?.getAttribute("href")).toBe(
+          installUrl,
+        );
+      } finally {
+        await view.unmount();
+      }
+    }
+  });
+
+  test("pending platform app links to /apps?install=<githubAppId>, never installations/new, and hides connect button", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload(
+          [
+            availableCard({
+              id: "plat-1",
+              github_app_id: 9401,
+              slug: "acme-inspector",
+              is_platform: true,
+              owned: false,
+              state: "pending",
+              connect_available: true,
+            }),
+          ],
+          {
+            bot_id: "plat-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "plat-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: "acme-inspector",
+              installed: false,
+            },
+          },
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const primary = view.win.document.querySelector('[data-slot="repos-onboarding-primary"]');
+      expect(primary?.tagName).toBe("A");
+      expect(primary?.getAttribute("href")).toBe("/dashboard/acme/apps?install=9401");
+      expect(primary?.textContent).toBe(t("en", "targets.emptyOnboarding.continueSetup"));
+      expect(view.win.document.querySelector('[data-slot="repos-onboarding-connect"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("installed platform app triggers Add repository instead of installations/new and hides connect button", async () => {
+    const view = await mountTargets(createElement(TargetsPage, { boot: BOOT }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload(
+          [
+            availableCard({
+              id: "plat-1",
+              github_app_id: 9401,
+              slug: "acme-inspector",
+              is_platform: true,
+              owned: false,
+              state: "installed",
+              connect_available: true,
+            }),
+          ],
+          {
+            bot_id: "plat-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "plat-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: "acme-inspector",
+              installed: true,
+            },
+          },
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      if (wire.url.includes("/installation-repositories")) {
+        return wireJson({ repositories: [], degraded: false });
+      }
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      const primary = view.win.document.querySelector(
+        '[data-slot="repos-onboarding-primary"]',
+      ) as HTMLButtonElement | null;
+      expect(primary?.tagName).toBe("BUTTON");
+      expect(primary?.textContent).toBe(t("en", "targets.add"));
+      expect(view.win.document.querySelector('a[href*="installations/new"]')).toBeNull();
+      expect(view.win.document.querySelector('[data-slot="repos-onboarding-connect"]')).toBeNull();
+      await view.click(primary as unknown as DomElement);
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(view.win.document.querySelector('[data-slot="add-repository-body"]')).not.toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("member read-only and self-hosted hide connect button even when connect_available is true", async () => {
+    const memberBoot: SpaBoot = {
+      ...BOOT,
+      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
+    };
+    const memberView = await mountTargets(createElement(TargetsPage, { boot: memberBoot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload(
+          [
+            availableCard({
+              id: "plat-1",
+              github_app_id: 9401,
+              slug: "acme-inspector",
+              is_platform: true,
+              owned: false,
+              state: "not_installed",
+              connect_available: true,
+            }),
+          ],
+          {
+            bot_id: "plat-1",
+            github_app_id: 9401,
+            platform_app: {
+              id: "plat-1",
+              github_app_id: 9401,
+              name: "Acme Inspector",
+              slug: "acme-inspector",
+              installed: false,
+            },
+          },
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(memberView.win.document.querySelector('[data-slot="repos-onboarding-connect"]')).toBeNull();
+      expect(
+        memberView.win.document.querySelector('[data-slot="repos-onboarding-card"] [role="note"]')?.textContent,
+      ).toBe(t("en", "targets.emptyOnboarding.readOnly"));
+    } finally {
+      await memberView.unmount();
+    }
+
+    const shBoot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted" };
+    const shView = await mountTargets(createElement(TargetsPage, { boot: shBoot }), (wire) => {
+      if (wire.url.endsWith("/api/apps")) {
+        return appsWirePayload(
+          [
+            availableCard({
+              id: "plat-1",
+              github_app_id: 9401,
+              slug: "acme-inspector",
+              is_platform: true,
+              owned: false,
+              state: "not_installed",
+              connect_available: true,
+            }),
+          ],
+          null,
+        );
+      }
+      if (wire.url.endsWith("/api/targets")) return wireJson({ targets: [] });
+      return wireJson({});
+    });
+    try {
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      expect(shView.win.document.querySelector('[data-slot="repos-onboarding-connect"]')).toBeNull();
+      expect(shView.win.document.querySelector('[data-slot="repos-onboarding-primary"]')?.getAttribute("href")).toBe(
+        "/dashboard/acme/apps",
+      );
+      expect(shView.sent.every((wire) => !wire.url.includes("/api/billing"))).toBe(true);
+    } finally {
+      await shView.unmount();
     }
   });
 });
