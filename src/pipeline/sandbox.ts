@@ -18,6 +18,10 @@ import {
   LLM_PROXY_CALLS_KEY,
   LLM_PROXY_RECORD_KEY,
 } from "../worker/llm-proxy";
+import {
+  EGRESS_PASS_THROUGH_HOSTS,
+  type EgressPassThroughHost,
+} from "../worker/egress-pass-through";
 import { ContainerNotRunningError, constantCause, execCause, execSensitiveValues } from "./sandbox-errors";
 import {
   PROCESS_RESULT_MAX_BYTES,
@@ -124,7 +128,14 @@ type ExecReplyLost = { kind: "reply-lost"; cause?: string } & ExecStreamed;
 export type ProvisionOutcome =
   | { kind: "provisioned" }
   | { kind: "unavailable" }
-  | { kind: "misconfigured"; reason: "image_missing" | "proxy_gateway_missing" | "proxy_intercept_failed" }
+  | {
+      kind: "misconfigured";
+      reason:
+        | "image_missing"
+        | "proxy_gateway_missing"
+        | "proxy_intercept_failed"
+        | "egress_mode_mismatch";
+    }
   | { kind: "retired" };
 
 /**
@@ -1030,6 +1041,7 @@ const MARKER_WRITE_COMMAND = shellCommand(
 const REVOKED_KEY = "attempt-revoked";
 
 const CONTAINER_IMAGE_KEY = "sandbox";
+const EGRESS_MODE_KEY = "container-egress-mode";
 const CONTAINER_INSTANCE = "basic" as const;
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -1157,6 +1169,7 @@ export class SandboxV1 extends DurableObject {
     return this.exclusive(async () => {
       if (this.revoked) return { kind: "retired" };
       const deadlineEpochMs = opts.deadlineEpochMs;
+      const requestedEgressMode = opts.llmProxy === undefined ? "open" : "locked";
       try {
         const container = this.container;
         if (!container.running) {
@@ -1169,10 +1182,21 @@ export class SandboxV1 extends DurableObject {
             // name is the sandbox id the gateway forwards back to this slot.
             const sandboxId = this.ctx.id?.name;
             const exports = this.ctx.exports as unknown as
-              | { LlmProxyGateway?: (opts: { props: { sandboxId: string } }) => Fetcher }
+              | {
+                  LlmProxyGateway?: (opts: { props: { sandboxId: string } }) => Fetcher;
+                  EgressPassThroughGateway?: (opts: {
+                    props: { host: EgressPassThroughHost };
+                  }) => Fetcher;
+                }
               | undefined;
             const gateway = exports?.LlmProxyGateway;
-            if (sandboxId === undefined || sandboxId === "" || gateway === undefined) {
+            const passThroughGateway = exports?.EgressPassThroughGateway;
+            if (
+              sandboxId === undefined ||
+              sandboxId === "" ||
+              gateway === undefined ||
+              passThroughGateway === undefined
+            ) {
               return { kind: "misconfigured", reason: "proxy_gateway_missing" };
             }
             try {
@@ -1180,16 +1204,41 @@ export class SandboxV1 extends DurableObject {
                 opts.llmProxy.host,
                 gateway({ props: { sandboxId } }),
               );
+              for (const host of EGRESS_PASS_THROUGH_HOSTS) {
+                await container.interceptOutboundHttps(
+                  host,
+                  passThroughGateway({ props: { host } }),
+                );
+              }
             } catch {
               return { kind: "misconfigured", reason: "proxy_intercept_failed" };
             }
           }
-          container.start({ image, instance: CONTAINER_INSTANCE, enableInternet: true });
+          await this.ctx.storage.put(EGRESS_MODE_KEY, requestedEgressMode);
+          container.start({
+            image,
+            instance: CONTAINER_INSTANCE,
+            enableInternet: opts.llmProxy === undefined,
+          });
           const armed = await boundedAwait(
             container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS),
             deadlineEpochMs,
           );
           if (armed === AWAIT_EXPIRED) return { kind: "unavailable" };
+        } else {
+          // A running slot keeps the posture it started with; a flag flip
+          // between provisions must not reuse it with the new snapshot's env.
+          let stored: string | undefined;
+          try {
+            stored = await this.ctx.storage.get<string>(EGRESS_MODE_KEY);
+          } catch {
+            stored = undefined;
+          }
+          const mismatch =
+            requestedEgressMode === "locked"
+              ? stored !== "locked"
+              : stored !== undefined && stored !== "open";
+          if (mismatch) return { kind: "misconfigured", reason: "egress_mode_mismatch" };
         }
         // A running slot keeps its disk, so the marker is rewritten only when
         // the bytes are ABSENT or different; the fresh-disk case is the branch

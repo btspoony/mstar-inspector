@@ -6,6 +6,11 @@ import {
   BILLING_PAST_DUE_GRACE_MAX,
   BILLING_PAST_DUE_GRACE_MIN,
   CHECK_TERMINALIZE_KEY,
+  GATE_SECRETS_RETENTION_AUDIT_SQL,
+  GATE_SECRETS_RETENTION_HOURS_DEFAULT,
+  GATE_SECRETS_RETENTION_HOURS_KEY,
+  GATE_SECRETS_RETENTION_HOURS_MAX,
+  GATE_SECRETS_RETENTION_HOURS_MIN,
   CHECK_UPDATE_KEY,
   COMMENT_CLAIM_ATTEMPTS_KEY,
   COMMENT_CLAIM_OUTBOX_KEY,
@@ -21,12 +26,15 @@ import {
   SYSTEM_CONCURRENCY_KEY,
   UnknownWorkspaceError,
   getBillingPastDueGrace,
+  getGateSecretsRetentionHours,
   getMaintenanceMode,
   isRuntimeSettingKey,
   readOfficialWorkspaceId,
   reviewRunState,
   parseBillingPastDueGrace,
+  parseGateSecretsRetention,
   setBillingPastDueGrace,
+  setGateSecretsRetentionHours,
   setMaintenanceMode,
   setOfficialWorkspace,
 } from "../../src/dashboard/runtime-config-store";
@@ -615,6 +623,7 @@ describe("key domain registry (contract § 7.2.5)", () => {
     MAINTENANCE_REASON_KEY,
     MAINTENANCE_SINCE_KEY,
     BILLING_PAST_DUE_GRACE_KEY,
+    GATE_SECRETS_RETENTION_HOURS_KEY,
   ];
 
   test("every registered domain is a prefix of at least one accepted key", () => {
@@ -636,6 +645,7 @@ describe("key domain registry (contract § 7.2.5)", () => {
       MAINTENANCE_REASON_KEY,
       MAINTENANCE_SINCE_KEY,
       BILLING_PAST_DUE_GRACE_KEY,
+      GATE_SECRETS_RETENTION_HOURS_KEY,
     ]);
     expect(isRuntimeSettingKey(OFFICIAL_WORKSPACE_KEY)).toBe(true);
   });
@@ -804,6 +814,115 @@ describe("past-due grace setting", () => {
     } as unknown as Parameters<typeof getBillingPastDueGrace>[0];
     expect(await getBillingPastDueGrace(broken)).toEqual({
       hours: 72,
+      degraded: true,
+      reason: "read-failed",
+    });
+  });
+});
+
+describe("gate secrets retention setting", () => {
+  function seedRetention(db: TestD1, value: string | null): void {
+    db.raw
+      .prepare("DELETE FROM review_runtime_settings WHERE key = ?")
+      .run(GATE_SECRETS_RETENTION_HOURS_KEY);
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, NULL)",
+      )
+      .run(GATE_SECRETS_RETENTION_HOURS_KEY, value, NOW);
+  }
+
+  test("the audit statement names the runtime action, key and target", () => {
+    expect(GATE_SECRETS_RETENTION_AUDIT_SQL).toContain("runtime.gate_secrets_retention_hours.set");
+    expect(GATE_SECRETS_RETENTION_AUDIT_SQL).toContain("'runtime'");
+    expect(GATE_SECRETS_RETENTION_AUDIT_SQL).toContain("'before'");
+    expect(GATE_SECRETS_RETENTION_AUDIT_SQL).toContain("'after'");
+  });
+
+  test("an absent row reads the documented 168-hour default", async () => {
+    const db = createMigratedTestD1();
+    expect(await getGateSecretsRetentionHours(db)).toEqual({ hours: 168, degraded: false });
+    expect(parseGateSecretsRetention(new Map())).toEqual({ hours: 168, degraded: false });
+  });
+
+  test("the floor and ceiling are the boundary the writer enforces", async () => {
+    const db = createMigratedTestD1();
+    await expect(
+      setGateSecretsRetentionHours(db, GATE_SECRETS_RETENTION_HOURS_MIN - 1, "operator"),
+    ).rejects.toThrow();
+    await expect(
+      setGateSecretsRetentionHours(db, GATE_SECRETS_RETENTION_HOURS_MAX + 1, "operator"),
+    ).rejects.toThrow();
+    expect(
+      await setGateSecretsRetentionHours(db, GATE_SECRETS_RETENTION_HOURS_MIN, "operator"),
+    ).toBe(GATE_SECRETS_RETENTION_HOURS_MIN);
+    expect(
+      await setGateSecretsRetentionHours(db, GATE_SECRETS_RETENTION_HOURS_MAX, "operator"),
+    ).toBe(GATE_SECRETS_RETENTION_HOURS_MAX);
+  });
+
+  test("both bounds are stored and read back", async () => {
+    const db = createMigratedTestD1();
+    expect(await setGateSecretsRetentionHours(db, 1, "operator")).toBe(1);
+    expect(await getGateSecretsRetentionHours(db)).toEqual({ hours: 1, degraded: false });
+    expect(await setGateSecretsRetentionHours(db, 720, "operator")).toBe(720);
+    expect(await getGateSecretsRetentionHours(db)).toEqual({ hours: 720, degraded: false });
+  });
+
+  test("a value outside the range writes neither a row nor an audit entry", async () => {
+    const db = createMigratedTestD1();
+    const before = audits(db).length;
+    for (const value of [0, 721, 1.5, Number.NaN, "abc" as unknown as number]) {
+      await expect(setGateSecretsRetentionHours(db, value, "operator")).rejects.toThrow();
+    }
+    expect(
+      db.raw
+        .query("SELECT COUNT(*) AS n FROM review_runtime_settings WHERE key = ?")
+        .get(GATE_SECRETS_RETENTION_HOURS_KEY),
+    ).toEqual({ n: 0 });
+    expect(audits(db)).toHaveLength(before);
+  });
+
+  test("an accepted write audits the before/after pair with the actor", async () => {
+    const db = createMigratedTestD1();
+    seedRetention(db, "48");
+    await setGateSecretsRetentionHours(db, 24, "Support-Bot");
+    expect(audits(db).at(-1)).toEqual({
+      action: "runtime.gate_secrets_retention_hours.set",
+      target_type: "runtime",
+      target_id: GATE_SECRETS_RETENTION_HOURS_KEY,
+      detail: { before: 48, after: 24 },
+    });
+  });
+
+  test("an untrusted stored value answers the default with a degraded reason", async () => {
+    const db = createMigratedTestD1();
+    for (const value of ["0", "721", "7.5", "", "abc"]) {
+      seedRetention(db, value);
+      expect(await getGateSecretsRetentionHours(db), value).toEqual({
+        hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT,
+        degraded: true,
+        reason: "untrusted",
+      });
+    }
+    expect(
+      parseGateSecretsRetention(new Map([[GATE_SECRETS_RETENTION_HOURS_KEY, undefined]])),
+    ).toEqual({ hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT, degraded: true, reason: "malformed" });
+    expect(parseGateSecretsRetention(undefined)).toEqual({
+      hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT,
+      degraded: true,
+      reason: "read-failed",
+    });
+  });
+
+  test("a failed read answers the default rather than throwing", async () => {
+    const broken = {
+      prepare: () => {
+        throw new Error("d1 down");
+      },
+    } as unknown as Parameters<typeof getGateSecretsRetentionHours>[0];
+    expect(await getGateSecretsRetentionHours(broken)).toEqual({
+      hours: 168,
       degraded: true,
       reason: "read-failed",
     });

@@ -171,6 +171,13 @@ export type BillingPastDueGraceConfig = {
   max: number;
   degraded: boolean;
 };
+/** The gate-secrets retention window as the operator API reports it. */
+export type GateSecretsRetentionConfig = {
+  value: number;
+  min: number;
+  max: number;
+  degraded: boolean;
+};
 /**
  * The low-balance warning threshold as the operator API reports it: the
  * share of Credits used or reserved, at or above which a workspace is warned.
@@ -352,6 +359,7 @@ export type RuntimeConfig = {
   llmProxyPolicy: LlmProxyPolicyConfig | null;
   freeSharedBotMinGithubAgeDays: FreeSharedBotMinGithubAgeDaysConfig | null;
   billingPastDueGraceHours: BillingPastDueGraceConfig | null;
+  gateSecretsRetentionHours: GateSecretsRetentionConfig | null;
   billingLowBalanceWarnPercent: BillingLowBalanceWarnConfig | null;
   checkBudgets: CheckBudgetConfig | null;
   commentClaim: CommentClaimConfig | null;
@@ -612,6 +620,17 @@ function parseBillingPastDueGrace(row: Json): BillingPastDueGraceConfig | null {
     degraded: bool(grace, "degraded"),
   };
 }
+export function parseGateSecretsRetention(row: Json): GateSecretsRetentionConfig | null {
+  const raw = row.gateSecretsRetentionHours;
+  if (raw === undefined) return null;
+  const retention = map(raw, "runtime gateSecretsRetentionHours");
+  return {
+    value: num(retention, "value"),
+    min: num(retention, "min"),
+    max: num(retention, "max"),
+    degraded: bool(retention, "degraded"),
+  };
+}
 function parseBillingLowBalanceWarnPercent(row: Json): BillingLowBalanceWarnConfig | null {
   const raw = row.billingLowBalanceWarnPercent;
   if (raw === undefined) return null;
@@ -796,6 +815,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     attemptCap: parseAttemptCap(body),
     seatSettings: parseSeatSettings(body),
     billingPastDueGraceHours: parseBillingPastDueGrace(body),
+    gateSecretsRetentionHours: parseGateSecretsRetention(body),
     billingLowBalanceWarnPercent: parseBillingLowBalanceWarnPercent(body),
     lostReplySettle: parseLostReplySettle(body),
     preemptionGrace: parsePreemptionGrace(body),
@@ -1191,6 +1211,18 @@ export async function setBillingPastDueGrace(hours: number): Promise<number> {
   const answer = await write("PATCH", "/runtime", { billingPastDueGraceHours: hours });
   if (typeof answer === "object" && answer !== null && "billingPastDueGraceHours" in answer) {
     return typeof answer.billingPastDueGraceHours === "number" ? answer.billingPastDueGraceHours : hours;
+  }
+  return hours;
+}
+/**
+ * Save the gate-secrets retention window, answering the value the server
+ * stored. A 2xx whose body is unreadable still landed the write, so the
+ * accepted request value stands in for the missing echo.
+ */
+export async function setGateSecretsRetention(hours: number): Promise<number> {
+  const answer = await write("PATCH", "/runtime", { gateSecretsRetentionHours: hours });
+  if (typeof answer === "object" && answer !== null && "gateSecretsRetentionHours" in answer) {
+    return typeof answer.gateSecretsRetentionHours === "number" ? answer.gateSecretsRetentionHours : hours;
   }
   return hours;
 }

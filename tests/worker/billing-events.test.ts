@@ -8,6 +8,7 @@ import {
   signBillingRequest,
 } from "../../src/worker/billing-gateway";
 import { billingApp } from "../../src/worker/billing-events";
+import { CSP_STATIC } from "../../src/worker/security-headers";
 import { BILLING_EVENT_VERSION } from "../../src/contracts/billing";
 import { BillingEventReceiptSchema, type BillingEventReceipt } from "../../src/contracts/billing-wire";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
@@ -131,6 +132,22 @@ describe("the signature gate", () => {
     const response = await signedPost(JSON.stringify(event()), { env: saasEnv(db()) });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ outcome: "applied", sequence: 1 });
+  });
+
+  test("the billing response carries the strict security headers", async () => {
+    const response = await signedPost(JSON.stringify(event()), { env: saasEnv(db()) });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("x-frame-options")).toBe("DENY");
+    expect(response.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    const csp = response.headers.get("content-security-policy") ?? "";
+    expect(csp).toBe(CSP_STATIC);
+    const scriptSrc =
+      csp
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith("script-src ")) ?? "";
+    expect(scriptSrc).not.toContain("'unsafe-inline'");
   });
 
   test("the signature covers the exact raw bytes, not a re-serialization", async () => {

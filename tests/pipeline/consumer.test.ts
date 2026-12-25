@@ -26,6 +26,7 @@ import {
 import {
   CHECK_TERMINALIZE_DEFAULT,
   CHECK_UPDATE_DEFAULT,
+  LLM_PROXY_ENABLED_KEY,
   REVIEW_ATTEMPT_CAP_DEFAULT_MS,
   REVIEW_LEVEL_KEY,
   SYSTEM_CONCURRENCY_DEFAULT,
@@ -143,7 +144,7 @@ import {
 } from "../helpers/consumer-harness";
 import { withFrozenClock } from "../helpers/clock";
 import { resolvedRunnerInput } from "../helpers/review-input-bucket";
-import { ContainerUnavailableError } from "../../src/pipeline/review-attempt";
+import { ContainerUnavailableError, LLM_PROXY_CA_CERT_PATH } from "../../src/pipeline/review-attempt";
 import { findIncrementBase } from "../../src/pipeline/review-attempt-execution";
 import { PR_CONTEXT_MAX_ISSUES, REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
 import { APPLIED_MODEL_PATH } from "../../packages/shared/src/runtime";
@@ -662,6 +663,32 @@ describe("createReviewConsumer", () => {
       },
     ]);
     expect(h.sandbox.destroyCalls).toBe(1);
+  });
+
+  test("flag on injects CA env into clone and gh exec env", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '1', ?, 'fixture')",
+      )
+      .run(LLM_PROXY_ENABLED_KEY, new Date().toISOString());
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await withFrozenClock(() => consumer(h.makeBatch(makePayload())));
+
+    const clone = h.sandbox.calls.find((c) => c.cmd.includes("git init '/workspace/repo'"))!;
+    const cloneEnv = (clone.opts as { env: Record<string, string> }).env;
+    expect(cloneEnv.GIT_SSL_CAINFO).toBe(LLM_PROXY_CA_CERT_PATH);
+    expect(cloneEnv.SSL_CERT_FILE).toBeUndefined();
+
+    const ghCalls = h.sandbox.calls.filter((c) => c.cmd.includes("gh "));
+    expect(ghCalls.length).toBeGreaterThan(0);
+    for (const call of ghCalls) {
+      const env = (call.opts as { env?: Record<string, string> }).env ?? {};
+      expect(env.SSL_CERT_FILE).toBe(LLM_PROXY_CA_CERT_PATH);
+      expect(env.GH_TOKEN).toBe(gh("s", "installation_token"));
+    }
   });
 
   test("the round's own wall clock rides the staged artifact into reviews.duration_ms", async () => {

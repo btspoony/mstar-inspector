@@ -70,6 +70,8 @@ import { adminApp } from "../admin/index";
 import { isFlagEnabled } from "../admin/flags";
 import { trailingSlashRedirect } from "./redirects";
 import { spaDispatch } from "./spa-dispatch";
+import { applySecurityHeaders } from "./security-headers";
+import { DASHBOARD_THEME_SCRIPT_SHA256 } from "../dashboard/views";
 import { billingApp } from "./billing-events";
 import { billingCatalogApp } from "./billing-catalog";
 import { opsCommercialApp } from "./ops-commercial";
@@ -77,6 +79,23 @@ import { writeWorkerLog } from "../observability/workers-log";
 import { APP_VERSION } from "../version";
 
 const app = new Hono<{ Bindings: Env }>();
+/**
+ * Registered before the mounted sub-apps so their terminal responses pass
+ * through it. Any response that still lacks a CSP gets the strict headers
+ * here. HTML is the dashboard SSR shell (static theme script only), so it gets
+ * the static hash CSP with no body rewrite. Responses that already carry a CSP
+ * (SPA/admin nonce CSP) are left untouched.
+ */
+app.use("*", async (c, next) => {
+  await next();
+  if (c.res.headers.has("content-security-policy")) return;
+  const contentType = c.res.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("text/html")) {
+    applySecurityHeaders(c.res.headers);
+    return;
+  }
+  applySecurityHeaders(c.res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
+});
 /**
  * The signed billing surface rides the SaaS app BEFORE the SPA fallback: the
  * canonical event intake and the inbound catalog webhook. Each answers 404 on

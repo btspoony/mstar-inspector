@@ -29,6 +29,7 @@ import type { AttemptRef, ProcessDeps } from "../../src/pipeline/review-attempt-
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import { idemKey } from "../../src/contracts/idem";
 import { decodeCredentialPayloadWithMode } from "../../packages/shared/src/credential-payload";
+import { gitTransportEnv } from "../../src/pipeline/gitops";
 import {
   hashCapabilityToken,
   type CapabilityRecord,
@@ -66,6 +67,7 @@ const { sha256Hex } = await import("../../src/pipeline/review-threads");
 const { handleLlmProxyRequest, LLM_PROXY_CALLS_KEY, LLM_PROXY_RECORD_KEY } = await import(
   "../../src/worker/llm-proxy"
 );
+const { observeSandbox } = await import("../../src/pipeline/sandbox-observer");
 
 const ATTEMPT = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
 const FALLBACK_PLAN: FallbackPlan = {
@@ -122,6 +124,7 @@ const FALLBACK_PLAN: FallbackPlan = {
   ],
 };
 const SHA = "b".repeat(40);
+const CA_CERT_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 const BUILTIN_FIXTURE_KEY = "sk-fixture-builtin-key-0001";
 const CUSTOM_FIXTURE_KEY = "sk-fixture-custom-key-0002";
 
@@ -210,6 +213,7 @@ type SandboxState = {
   provisionOpts?: CapturedProvisionOpts;
   writtenInput?: string;
   paidOpts?: CapturedPaidOpts;
+  runCalls: Array<{ command: string; opts?: unknown }>;
   armed: CapabilityRecord[];
 };
 
@@ -217,7 +221,7 @@ type LaunchSandbox = { events: string[]; state: SandboxState };
 
 function sandboxDouble(options: { arm?: boolean; provisionOutcome?: ProvisionOutcome } = {}) {
   const events: string[] = [];
-  const state: SandboxState = { armed: [] };
+  const state: SandboxState = { runCalls: [], armed: [] };
   const sandbox = {
     events,
     state,
@@ -226,8 +230,9 @@ function sandboxDouble(options: { arm?: boolean; provisionOutcome?: ProvisionOut
       state.provisionOpts = opts;
       return options.provisionOutcome ?? { kind: "provisioned" };
     },
-    async runCommand(command: string) {
+    async runCommand(command: string, opts?: unknown) {
       events.push(`run:${command.includes("rev-parse") ? "rev-parse" : "other"}`);
+      state.runCalls.push({ command, opts });
       return command.includes("rev-parse")
         ? { stdout: `${SHA}\n`, stderr: "", exitCode: 0 }
         : { stdout: "", stderr: "", exitCode: 0 };
@@ -351,6 +356,10 @@ describe("prepareReviewAttempt — LLM proxy flag gates provisioning", () => {
     expect(prepared.llmProxy).toEqual({ enabled: false, policy: DEFAULT_LLM_PROXY_POLICY });
     expect(sandbox.state.provisionOpts).toBeDefined();
     expect(sandbox.state.provisionOpts).not.toHaveProperty("llmProxy");
+    const cloneEnv = (sandbox.state.runCalls[0]?.opts as { env?: Record<string, string> } | undefined)?.env;
+    expect(cloneEnv).toEqual(gitTransportEnv(GRANT.token));
+    expect(cloneEnv?.GIT_SSL_CAINFO).toBeUndefined();
+    expect(cloneEnv?.SSL_CERT_FILE).toBeUndefined();
   });
 
   test("flag on: provision opts carry llmProxy { host: llm-proxy.internal } matching the snapshot", async () => {
@@ -361,6 +370,10 @@ describe("prepareReviewAttempt — LLM proxy flag gates provisioning", () => {
 
     expect(prepared.llmProxy).toEqual({ enabled: true, policy: DEFAULT_LLM_PROXY_POLICY });
     expect(sandbox.state.provisionOpts?.llmProxy).toEqual({ host: "llm-proxy.internal" });
+    const cloneEnv = (sandbox.state.runCalls[0]?.opts as { env?: Record<string, string> } | undefined)?.env;
+    expect(cloneEnv).toEqual(gitTransportEnv(GRANT.token, { caInfo: CA_CERT_PATH }));
+    expect(cloneEnv?.GIT_SSL_CAINFO).toBe(CA_CERT_PATH);
+    expect(cloneEnv?.SSL_CERT_FILE).toBeUndefined();
   });
 
   test("a misconfigured proxy_intercept_failed names the outbound intercept", async () => {
@@ -389,6 +402,8 @@ describe("launchReviewRunner — LLM proxy flag off", () => {
     const paidOpts = sandbox.state.paidOpts;
     expect(paidOpts).toBeDefined();
     expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBeUndefined();
+    expect(paidOpts?.env?.GIT_SSL_CAINFO).toBeUndefined();
+    expect(paidOpts?.env?.SSL_CERT_FILE).toBeUndefined();
     expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe("opencode-zen/deepseek-v4.1-flash");
 
     const decoded = decodeCredentialPayloadWithMode(paidOpts?.stdin ?? "");
@@ -462,9 +477,9 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(sandbox.state.armed).toHaveLength(1);
 
     const paidOpts = sandbox.state.paidOpts;
-    expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBe(
-      "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
-    );
+    expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBe(CA_CERT_PATH);
+    expect(paidOpts?.env?.GIT_SSL_CAINFO).toBe(CA_CERT_PATH);
+    expect(paidOpts?.env?.SSL_CERT_FILE).toBe(CA_CERT_PATH);
     expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe("opencode-zen/deepseek-v4.1-flash");
     expect(paidOpts?.env?.OPENCODE_API_KEY).toBeUndefined();
     expect(paidOpts?.env?.ANTHROPIC_API_KEY).toBeUndefined();
@@ -554,8 +569,10 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
     expect(secrets).toContain(capabilityToken);
     expect(secrets).not.toContain(BUILTIN_FIXTURE_KEY);
     expect(secrets).not.toContain(CUSTOM_FIXTURE_KEY);
+    expect(secrets).not.toContain(CA_CERT_PATH);
     expect(secrets.join("\n")).not.toContain(BUILTIN_FIXTURE_KEY);
     expect(secrets.join("\n")).not.toContain(CUSTOM_FIXTURE_KEY);
+    expect(secrets.join("\n")).not.toContain(CA_CERT_PATH);
   });
 
   test("freezes the stored policy into the capability record and uses its maxCalls", async () => {
@@ -811,6 +828,27 @@ describe("launchReviewRunner — LLM proxy flag on", () => {
       proxyMode?: ProxyModeJson;
     };
     expect(runtimeInput.proxyMode).toEqual({ host: "llm-proxy.internal", builtinProviders: [] });
+  });
+
+  test("an observeSandbox-wrapped sandbox forwards armLlmProxy and reaches exec", async () => {
+    const db = await claimedDb(true);
+    const inner = sandboxDouble();
+    const wrapped = observeSandbox(inner as unknown as ReviewSandbox, {
+      attemptId: ATTEMPT,
+      progress: progress(),
+    });
+
+    const launched = (await launchReviewRunner(
+      launchInput(wrapped as unknown as LaunchSandbox, db),
+    )) as PaidLaunch;
+
+    expect(launched.kind).toBe("launched");
+    expect(inner.state.armed).toHaveLength(1);
+    expect(inner.state.armed[0]!.attemptId).toBe(ATTEMPT);
+    const armIndex = inner.events.indexOf("arm");
+    const execIndex = inner.events.indexOf("exec");
+    expect(armIndex).toBeGreaterThanOrEqual(0);
+    expect(armIndex).toBeLessThan(execIndex);
   });
 
   test("a sandbox without armLlmProxy fails closed and starts no exec", async () => {
@@ -1087,9 +1125,9 @@ describe("launchReviewRunner — alias fallback plan mode", () => {
     expect(paidOpts?.env?.OMP_REVIEW_MODEL).toBe(
       "b0-opencode-zen/deepseek-v4.1-flash,b0-google/gemini-2.5-flash,b1-my-custom/custom-model",
     );
-    expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBe(
-      "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
-    );
+    expect(paidOpts?.env?.NODE_EXTRA_CA_CERTS).toBe(CA_CERT_PATH);
+    expect(paidOpts?.env?.GIT_SSL_CAINFO).toBe(CA_CERT_PATH);
+    expect(paidOpts?.env?.SSL_CERT_FILE).toBe(CA_CERT_PATH);
 
     const decoded = decodeCredentialPayloadWithMode(paidOpts?.stdin ?? "");
     expect(decoded.capability).toBe(true);

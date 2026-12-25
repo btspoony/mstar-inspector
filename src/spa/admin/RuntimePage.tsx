@@ -38,6 +38,7 @@ import {
   setDrainCushion,
   setFreeSharedBotAllowed,
   setFreeSharedBotMinGithubAgeDays,
+  setGateSecretsRetention,
   setLivenessHeartbeatTimeoutMs,
   setLlmProxyEnabled,
   setLlmProxyPolicy,
@@ -64,6 +65,7 @@ import {
   type DurationReport,
   type FreeSharedBotAllowedConfig,
   type FreeSharedBotMinGithubAgeDaysConfig,
+  type GateSecretsRetentionConfig,
   type LivenessHeartbeatConfig,
   type LlmProxyEnabledConfig,
   type LlmProxyPolicyConfig,
@@ -479,6 +481,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   >({});
   const [freeSharedBotMinAgeDraft, setFreeSharedBotMinAgeDraft] = useState<string | null>(null);
   const [billingGraceDraft, setBillingGraceDraft] = useState<string | null>(null);
+  const [gateRetentionDraft, setGateRetentionDraft] = useState<string | null>(null);
   const [billingLowBalanceDraft, setBillingLowBalanceDraft] = useState<string | null>(null);
   const [attemptCapDraft, setAttemptCapDraft] = useState<string | null>(null);
   const [attemptCapConfirming, setAttemptCapConfirming] = useState(false);
@@ -509,6 +512,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const llmProxyPolicySignal = useSaveSignal();
   const freeSharedBotMinAgeSignal = useSaveSignal();
   const billingGraceSignal = useSaveSignal();
+  const gateRetentionSignal = useSaveSignal();
   const billingLowBalanceSignal = useSaveSignal();
   const attemptCapSignal = useSaveSignal();
   const maintenanceSignal = useSaveSignal();
@@ -537,6 +541,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "llmProxyPolicy"
       | "freeSharedBotMinGithubAgeDays"
       | "billingPastDueGraceHours"
+      | "gateSecretsRetentionHours"
       | "billingLowBalanceWarnPercent"
       | "attemptCap"
       | "maintenance";
@@ -1378,6 +1383,45 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSaveGateRetention(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: GateSecretsRetentionConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    if (concurrencySubmitBlocked(stored.degraded, gateRetentionDraft)) return;
+    const value = Number((gateRetentionDraft ?? String(stored.value)).trim());
+    setBusy(true);
+    setNotice(null);
+    gateRetentionSignal.start();
+    try {
+      const saved = await setGateSecretsRetention(value);
+      update((data) => ({
+        ...data,
+        gateSecretsRetentionHours: { ...stored, value: saved, degraded: false },
+      }));
+      setGateRetentionDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.gateSecretsRetentionSaved"),
+        source: "gateSecretsRetentionHours",
+      });
+      gateRetentionSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.gateSecretsRetentionFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "gateSecretsRetentionHours",
+      });
+      gateRetentionSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onSaveBillingLowBalance(
     event: SubmitEvent<HTMLFormElement>,
     stored: BillingLowBalanceWarnConfig,
@@ -1554,6 +1598,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const llmProxyPolicy = data.llmProxyPolicy;
           const freeSharedBotMinAgeDays = data.freeSharedBotMinGithubAgeDays;
           const billingGrace = data.billingPastDueGraceHours;
+          const gateRetention = data.gateSecretsRetentionHours;
           const billingLowBalance = data.billingLowBalanceWarnPercent;
           const routeWorkflow = data.routeWorkflow;
           const drops = data.admissionDrops24h;
@@ -2396,6 +2441,71 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                 {billingGrace.degraded ? null : (
                   <p className="mt-2 text-xs text-muted-foreground" data-billing-grace="current">
                     {t(locale, "admin.runtime.billingGraceCurrent", { hours: billingGrace.hours })}
+                  </p>
+                )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {gateRetention === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.gateSecretsRetentionTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.gateSecretsRetentionDescription")}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground" data-gate-secrets-retention="range">
+                  {t(locale, "admin.runtime.gateSecretsRetentionRange", {
+                    min: gateRetention.min,
+                    max: gateRetention.max,
+                  })}
+                </p>
+                {notice?.source === "gateSecretsRetentionHours" ? (
+                  <CardOutcome notice={notice} status={gateRetentionSignal.status} />
+                ) : null}
+                {gateRetention.degraded ? (
+                  <div className="mt-4">
+                    <PageNotice kind="warn" message={t(locale, "admin.runtime.gateSecretsRetentionUnreadable")} />
+                  </div>
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSaveGateRetention(event, gateRetention)}
+                >
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="gate-secrets-retention-hours">
+                      {t(locale, "admin.runtime.gateSecretsRetentionLabel")}
+                    </label>
+                    <Input
+                      id="gate-secrets-retention-hours"
+                      type="number"
+                      min={gateRetention.min}
+                      max={gateRetention.max}
+                      className="w-32"
+                      autoComplete="off"
+                      required
+                      value={gateRetentionDraft ?? (gateRetention.degraded ? "" : String(gateRetention.value))}
+                      onChange={(event) => setGateRetentionDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy}
+                    status={gateRetentionSignal.status === "idle" ? undefined : gateRetentionSignal.status}
+                  >
+                    {t(locale, "admin.runtime.gateSecretsRetentionSave")}
+                  </Button>
+                  <SaveInFlight show={gateRetentionSignal.status === "loading"} locale={locale} />
+                  {gateRetention.degraded ? (
+                    <Button type="button" variant="secondary" onClick={reload}>
+                      {t(locale, "common.retry")}
+                    </Button>
+                  ) : null}
+                </form>
+                {gateRetention.degraded ? null : (
+                  <p className="mt-2 text-xs text-muted-foreground" data-gate-secrets-retention="current">
+                    {t(locale, "admin.runtime.gateSecretsRetentionCurrent", { value: gateRetention.value })}
                   </p>
                 )}
               </CardContent>

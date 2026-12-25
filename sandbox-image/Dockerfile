@@ -1,4 +1,4 @@
-# image-inputs: 66fe0c347a4df8972d912911f0267ea4
+# image-inputs: 7a949e66dd88c9a7197e0cc705bf7b8c
 # mstar-inspector review sandbox image (review-runner containerization).
 #
 # IMAGE INPUTS: this Dockerfile COPYs packages/{runner,shared}/src, but the
@@ -23,21 +23,20 @@
 # models.yml — no key value is ever in the image, its build
 # context, or any exec process environment.
 #
-# Outbound egress (architect verdict AL-4 — DOCUMENTED, NOT
-# enforced): the Sandbox SDK 1.0 container takes its egress posture from
-# `container.start({ enableInternet: true })` (src/pipeline/sandbox.ts) — this
-# repo relies on provider egress, so it is explicitly ON. The 1.0 DO Container
-# API's finer control surface (`interceptOutboundHttp` /
-# `interceptAllOutboundHttp`) is NOT activated: the host
-# inventory has no SSOT in this repo (18 built-in provider API hosts resolve
-# in omp's registry, outside the repo; the ark capability host is declared in
-# src/contracts/sandbox-images.ts — the omp registry entry, synthesized at
-# review time), per-App BYOK keeps the provider set open,
-# and a missing host fails CLOSED (review failure → DLQ) — a worse
-# failure mode than the documented de-facto boundary. See docs/deploy.md
-# § Network egress for the de-facto allowlist and the activation prerequisite
-# (provider-host SSOT + staging verification). No fake controls are installed
-# here — documentation only.
+# Outbound egress (architect verdict AL-4 — flag-gated): the Sandbox SDK 1.0
+# container takes its egress posture from `container.start(...)` in
+# src/pipeline/sandbox.ts. With `platform.llm_proxy_enabled` OFF (the default)
+# it starts with `enableInternet: true` and zero intercepts — this repo relies
+# on provider egress, so it is explicitly ON. With the flag ON it starts with
+# `enableInternet: false` and registers three `interceptOutboundHttps`
+# handlers before start(): `llm-proxy.internal` → LlmProxyGateway and
+# `github.com` / `api.github.com` → EgressPassThroughGateway (strict https +
+# exact-host pass-through, `redirect: "manual"`, no credential rewrite or
+# injection, no other hosts). The flag-on path also injects
+# `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO` and `SSL_CERT_FILE` for the
+# Cloudflare container CA. See docs/deploy.md § Network egress for the host
+# boundary and activation prerequisite (provider-host SSOT + staging
+# verification).
 #
 # Runtime provisioning (generic omp runtime, NO App
 # model configuration):
@@ -86,6 +85,11 @@ FROM docker.io/library/debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba51658492
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
+
+# Non-root runtime identity: the review container runs as `mstar` (uid/gid
+# 10001), never root. Created right after the apt layer so every later layer
+# can chown to it; `-m` creates /home/mstar.
+RUN groupadd -g 10001 mstar && useradd -m -u 10001 -g mstar -s /bin/bash mstar
 
 # The shim is digest-pinned for the same reason as the base: the tag alone is
 # mutable, so a rebuild could silently swap the helper binary inside the review
@@ -178,20 +182,25 @@ RUN sh /opt/verify-seat-supervision.sh
 # runs it, failing the build on a shebang regression or a version drift. Its
 # expected version is read from the manifest the install just consumed, so the
 # assertion cannot drift from the pin.
-COPY sandbox-image/cli-global/package.json sandbox-image/cli-global/bun.lock /root/.bun/install/global/
-RUN cd /root/.bun/install/global \
+# The global install lives under /opt/bun-global, NOT /root/.bun: /root is
+# 0700 root-owned and the non-root `mstar` user could not execute the CLI from
+# there. BUN_INSTALL keeps bun's own cache under the same tree.
+ENV BUN_INSTALL=/opt/bun-global
+COPY sandbox-image/cli-global/package.json sandbox-image/cli-global/bun.lock /opt/bun-global/install/global/
+RUN cd /opt/bun-global/install/global \
     && bun install --frozen-lockfile --production \
-    && mkdir -p /root/.bun/bin \
-    && ln -sf ../install/global/node_modules/.bin/mstar /root/.bun/bin/mstar \
-    && ln -sf ../install/global/node_modules/.bin/mstar-harness /root/.bun/bin/mstar-harness \
-    && sed -i --follow-symlinks '1s|.*|#!/usr/bin/env bun|' /root/.bun/bin/mstar
+    && mkdir -p /opt/bun-global/bin \
+    && ln -sf ../install/global/node_modules/.bin/mstar /opt/bun-global/bin/mstar \
+    && ln -sf ../install/global/node_modules/.bin/mstar-harness /opt/bun-global/bin/mstar-harness \
+    && sed -i --follow-symlinks '1s|.*|#!/usr/bin/env bun|' /opt/bun-global/bin/mstar \
+    && rm -rf /opt/bun-global/install/cache /root/.bun
 # The installed tree must BE the locked set: a stale/partial layer or a lock
 # edited after resolution would install "cleanly" while shipping versions the
 # lock never named. COPYed below the install layer so editing the script never
 # re-resolves anything; the check itself runs against the tree just installed.
 COPY sandbox-image/verify-cli-lock.sh /opt/verify-cli-lock.sh
 RUN sh /opt/verify-cli-lock.sh
-ENV PATH="/root/.bun/bin:${PATH}"
+ENV PATH="/opt/bun-global/bin:${PATH}"
 # The assertion script is COPYed below the install/PATH layer so editing it
 # never invalidates the network install layer; the check stays adjacent to it.
 COPY sandbox-image/verify-cli-shim.sh /opt/verify-cli-shim.sh
@@ -229,7 +238,7 @@ COPY packages/runner/package.json packages/runner/bun.lock ./
 RUN bun install --frozen-lockfile --production \
     && rm -rf node_modules/@huggingface node_modules/onnxruntime-node \
           node_modules/onnxruntime-web node_modules/sharp node_modules/@img \
-    && rm -rf /root/.bun/install/cache
+    && rm -rf /opt/bun-global/install/cache /root/.bun
 # The image mirrors the repository's `packages/` layout so a runner module's
 # `../../shared/src/*` import resolves to the same file here as it does in
 # the repo. src/pipeline, src/store and every other workerd face stay out, and
@@ -249,7 +258,28 @@ ENV HARNESS_PLUGIN_ROOT=/opt/mstar-harness
 COPY packages/runner/verify-synthesis.sh /opt/verify-synthesis.sh
 RUN chmod +x /opt/verify-synthesis.sh
 
+# Non-root runtime layout: /workspace and /opt/omp-agent are writable by
+# `mstar`; the installed runtime trees stay root-owned but world-readable
+# (`a+rX`) so the non-root user can execute them without owning them.
+RUN mkdir -p /workspace /opt/omp-agent \
+    && chown -R mstar:mstar /workspace /opt/omp-agent /home/mstar \
+    && chmod -R a+rX /opt/runner /opt/mstar-harness /opt/bun-global /opt/omp-agent /opt/verify-synthesis.sh /etc/mstar-image-versions
+
+# CA-bundle entrypoint + build-time non-root assertion. Both scripts are
+# COPYed as files (no COPY flags) and marked executable with RUN.
+COPY sandbox-image/entrypoint.sh /usr/local/bin/mstar-entrypoint
+RUN chmod +x /usr/local/bin/mstar-entrypoint
+COPY sandbox-image/verify-nonroot.sh /usr/local/bin/verify-nonroot.sh
+RUN chmod +x /usr/local/bin/verify-nonroot.sh
+
+# Everything from here on runs as the unprivileged `mstar` user (uid 10001);
+# the build asserts it can actually run the CLI and reach its runtime paths.
+USER mstar
+RUN /usr/local/bin/verify-nonroot.sh
+
 # 1.0 container model: the DO-managed container's MAIN process is the image
 # default command — it must be long-lived (main exit stops the instance and
-# every exec'd process with it).
+# every exec'd process with it). The entrypoint merges the Cloudflare
+# container CA into a non-root-readable bundle before exec'ing the command.
+ENTRYPOINT ["/usr/local/bin/mstar-entrypoint"]
 CMD ["sleep", "infinity"]

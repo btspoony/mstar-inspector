@@ -133,12 +133,19 @@ export function cloneCommand(owner: string, repo: string, prNumber: number, clon
  * which GitHub's git server rejects even on public repos. The token travels in
  * exec env only: never in a command string, never in the image, never in logs.
  */
-export function gitTransportEnv(token: string): Record<string, string> {
-  return {
+export function gitTransportEnv(
+  token: string,
+  opts?: { caInfo?: string },
+): Record<string, string> {
+  const env: Record<string, string> = {
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
     GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${btoa(`x-access-token:${token}`)}`,
   };
+  if (opts?.caInfo !== undefined && opts.caInfo !== "") {
+    env.GIT_SSL_CAINFO = opts.caInfo;
+  }
+  return env;
 }
 
 /**

@@ -205,7 +205,16 @@ async function bootFor(db: TestD1, mode: "saas" | "self-hosted"): Promise<SpaBoo
     withSpaAssets(envFor(db, { DEPLOYMENT_MODE: mode })),
   );
   expect(res.status).toBe(200);
-  return bootOf(await res.text());
+  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(res.headers.get("x-frame-options")).toBe("DENY");
+  expect(res.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+  const nonce = /script-src 'self' 'nonce-([^']+)'/.exec(
+    res.headers.get("content-security-policy") ?? "",
+  )?.[1];
+  expect(nonce).toBeDefined();
+  const html = await res.text();
+  expect(html).toContain(`<script nonce="${nonce}">window.__BOOT__=`);
+  return bootOf(html);
 }
 
 describe("workspace_creation_open in the boot payload", () => {

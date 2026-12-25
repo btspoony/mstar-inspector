@@ -4840,6 +4840,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
     exports?: unknown;
     env?: Record<string, unknown>;
     interceptError?: Error;
+    running?: boolean;
   };
 
   function makeProxyDo(opts: ProxyDoOptions = {}): {
@@ -4847,7 +4848,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
     container: FakeContainer;
     map: Map<string, unknown>;
   } {
-    containerRunning = false;
+    containerRunning = opts.running ?? false;
     const container = makeContainer();
     if (opts.interceptError !== undefined) {
       const error = opts.interceptError;
@@ -4886,7 +4887,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
 
   test("provision without llmProxy registers no outbound intercept and keeps start args", async () => {
     reset();
-    const { sandbox, container } = makeProxyDo({
+    const { sandbox, container, map } = makeProxyDo({
       sandboxId: "review-attempt-abc",
       exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
     });
@@ -4894,6 +4895,7 @@ describe("SandboxV1 LLM proxy wiring", () => {
     expect(await sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 120_000 })).toEqual({
       kind: "provisioned",
     });
+    expect(map.get("container-egress-mode")).toBe("open");
     expect(interceptCalls).toEqual([]);
     expect(container.interceptOutboundHttps).toHaveBeenCalledTimes(0);
     expect(startCalls).toEqual([
@@ -4913,9 +4915,18 @@ describe("SandboxV1 LLM proxy wiring", () => {
       gatewayFactoryCalls.push(o);
       return gatewayFetcher;
     };
-    const { sandbox } = makeProxyDo({
+    const passThroughFetchers: Record<string, { fetch: () => Promise<Response> }> = {
+      "github.com": { fetch: async () => new Response("github") },
+      "api.github.com": { fetch: async () => new Response("api") },
+    };
+    const passThroughFactoryCalls: Array<{ props: { host: string } }> = [];
+    const passThrough = (o: { props: { host: string } }) => {
+      passThroughFactoryCalls.push(o);
+      return passThroughFetchers[o.props.host]!;
+    };
+    const { sandbox, map } = makeProxyDo({
       sandboxId: "review-attempt-abc",
-      exports: { LlmProxyGateway: gateway },
+      exports: { LlmProxyGateway: gateway, EgressPassThroughGateway: passThrough },
     });
 
     expect(
@@ -4924,10 +4935,130 @@ describe("SandboxV1 LLM proxy wiring", () => {
         llmProxy: { host: LLM_PROXY_HOST },
       }),
     ).toEqual({ kind: "provisioned" });
+    expect(map.get("container-egress-mode")).toBe("locked");
     expect(gatewayFactoryCalls).toEqual([{ props: { sandboxId: "review-attempt-abc" } }]);
-    expect(interceptCalls).toEqual([{ addr: LLM_PROXY_HOST, binding: gatewayFetcher }]);
-    expect(containerEvents).toEqual(["intercept", "start"]);
-    expect(startCalls).toHaveLength(1);
+    expect(passThroughFactoryCalls).toEqual([
+      { props: { host: "github.com" } },
+      { props: { host: "api.github.com" } },
+    ]);
+    expect(interceptCalls).toEqual([
+      { addr: LLM_PROXY_HOST, binding: gatewayFetcher },
+      { addr: "github.com", binding: passThroughFetchers["github.com"] },
+      { addr: "api.github.com", binding: passThroughFetchers["api.github.com"] },
+    ]);
+    expect(containerEvents).toEqual(["intercept", "intercept", "intercept", "start"]);
+    expect(startCalls).toEqual([
+      {
+        image: "registry.example/review-sandbox@sha256:abc",
+        instance: "basic",
+        enableInternet: false,
+      },
+    ]);
+  });
+
+  test("provision refuses a running slot started open when re-provisioned locked", async () => {
+    reset();
+    markerBytes = MARKER;
+    const { sandbox, container } = makeProxyDo({
+      running: true,
+      sandboxId: "review-attempt-abc",
+      storage: new Map<string, unknown>([["container-egress-mode", "open"]]),
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
+    });
+
+    expect(
+      await sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured", reason: "egress_mode_mismatch" });
+    expect(interceptCalls).toEqual([]);
+    expect(container.interceptOutboundHttps).toHaveBeenCalledTimes(0);
+    expect(startCalls).toEqual([]);
+  });
+
+  test("provision refuses a running slot started locked when re-provisioned open", async () => {
+    reset();
+    markerBytes = MARKER;
+    const { sandbox, container } = makeProxyDo({
+      running: true,
+      sandboxId: "review-attempt-abc",
+      storage: new Map<string, unknown>([["container-egress-mode", "locked"]]),
+    });
+
+    expect(await sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 120_000 })).toEqual({
+      kind: "misconfigured",
+      reason: "egress_mode_mismatch",
+    });
+    expect(interceptCalls).toEqual([]);
+    expect(container.interceptOutboundHttps).toHaveBeenCalledTimes(0);
+    expect(startCalls).toEqual([]);
+  });
+
+  test("provision reuses a running slot when the requested egress mode matches", async () => {
+    reset();
+    markerBytes = MARKER;
+    const locked = makeProxyDo({
+      running: true,
+      sandboxId: "review-attempt-abc",
+      storage: new Map<string, unknown>([["container-egress-mode", "locked"]]),
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
+    });
+    expect(
+      await locked.sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "provisioned" });
+    expect(interceptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
+
+    reset();
+    markerBytes = MARKER;
+    const open = makeProxyDo({
+      running: true,
+      storage: new Map<string, unknown>([["container-egress-mode", "open"]]),
+    });
+    expect(
+      await open.sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 120_000 }),
+    ).toEqual({ kind: "provisioned" });
+    expect(interceptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
+  });
+
+  test("provision without a stored egress mode refuses locked but keeps legacy open slots", async () => {
+    reset();
+    markerBytes = MARKER;
+    const locked = makeProxyDo({
+      running: true,
+      sandboxId: "review-attempt-abc",
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
+    });
+    expect(
+      await locked.sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured", reason: "egress_mode_mismatch" });
+    expect(startCalls).toEqual([]);
+
+    reset();
+    markerBytes = MARKER;
+    const open = makeProxyDo({ running: true });
+    expect(
+      await open.sandbox.provision(MARKER, { deadlineEpochMs: Date.now() + 120_000 }),
+    ).toEqual({ kind: "provisioned" });
+    expect(interceptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
   });
 
   test("provision with llmProxy fails closed as misconfigured when the gateway or sandbox id is missing", async () => {
@@ -4944,7 +5075,10 @@ describe("SandboxV1 LLM proxy wiring", () => {
 
     reset();
     const noId = makeProxyDo({
-      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
     });
     expect(
       await noId.sandbox.provision(MARKER, {
@@ -4964,13 +5098,30 @@ describe("SandboxV1 LLM proxy wiring", () => {
       }),
     ).toEqual({ kind: "misconfigured", reason: "proxy_gateway_missing" });
     expect(startCalls).toEqual([]);
+
+    reset();
+    const noPassThrough = makeProxyDo({
+      sandboxId: "review-attempt-abc",
+      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+    });
+    expect(
+      await noPassThrough.sandbox.provision(MARKER, {
+        deadlineEpochMs: Date.now() + 120_000,
+        llmProxy: { host: LLM_PROXY_HOST },
+      }),
+    ).toEqual({ kind: "misconfigured", reason: "proxy_gateway_missing" });
+    expect(interceptCalls).toEqual([]);
+    expect(startCalls).toEqual([]);
   });
 
   test("provision with llmProxy reports image_missing when no container image is bound", async () => {
     reset();
     const { sandbox, container } = makeProxyDo({
       sandboxId: "review-attempt-abc",
-      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
     });
     delete container.images.sandbox;
 
@@ -4988,7 +5139,10 @@ describe("SandboxV1 LLM proxy wiring", () => {
     reset();
     const { sandbox } = makeProxyDo({
       sandboxId: "review-attempt-abc",
-      exports: { LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }) },
+      exports: {
+        LlmProxyGateway: () => ({ fetch: async () => new Response("ok") }),
+        EgressPassThroughGateway: () => ({ fetch: async () => new Response("ok") }),
+      },
       interceptError: new Error("intercept rejected"),
     });
 

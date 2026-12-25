@@ -65,8 +65,23 @@ import {
   wantsHtml,
 } from "../spa/routes";
 import { deploymentModeOf, type DeploymentMode, type Env } from "./env";
+import {
+  applySecurityHeaders,
+  generateCspNonce,
+  nonceInlineScripts,
+} from "./security-headers";
 
 type SpaContext = Context<{ Bindings: Env; Variables: DashboardVariables }>;
+
+function withSecurityHeaders(response: Response, nonce?: string): Response {
+  const headers = new Headers(response.headers);
+  applySecurityHeaders(headers, { nonce });
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 type ShellAuth =
   | { kind: "shell"; boot: SpaBoot; setCookies?: string[] }
@@ -273,20 +288,30 @@ async function loadLegacySpaBoot(
 
 export async function serveSpaIndex(c: SpaContext): Promise<Response> {
   const assets = c.env.ASSETS;
-  if (!assets) return new Response("SPA assets unbound", { status: 500 });
+  if (!assets) return withSecurityHeaders(new Response("SPA assets unbound", { status: 500 }));
   let deploymentMode: DeploymentMode;
   try {
     deploymentMode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   } catch (error) {
-    return c.text((error as Error).message, 500);
+    return withSecurityHeaders(c.text((error as Error).message, 500));
   }
   const auth = await readShellAuth(c);
-  if (auth.kind === "deny") return auth.response;
+  if (auth.kind === "deny") {
+    const contentType = auth.response.headers.get("content-type") ?? "";
+    if (contentType.toLowerCase().includes("text/html")) {
+      const nonce = generateCspNonce();
+      const html = nonceInlineScripts(await auth.response.text(), nonce);
+      const headers = new Headers(auth.response.headers);
+      applySecurityHeaders(headers, { nonce });
+      return new Response(html, { status: auth.response.status, headers });
+    }
+    return withSecurityHeaders(auth.response);
+  }
   if (auth.kind === "redirect") {
     if (getCookie(c, FIRST_INSTANCE_COOKIE) !== undefined) {
       c.header("Set-Cookie", expireCookie(FIRST_INSTANCE_COOKIE), { append: true });
     }
-    return c.redirect(auth.location, 302);
+    return withSecurityHeaders(c.redirect(auth.location, 302));
   }
   const firstInstance =
     deploymentMode === "self-hosted" &&
@@ -321,10 +346,10 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
         : Promise.resolve(null),
     ]);
     if (loaded.supportRef !== null) {
-      return c.redirect(`/dashboard/${loaded.supportRef}/repos`, 302);
+      return withSecurityHeaders(c.redirect(`/dashboard/${loaded.supportRef}/repos`, 302));
     }
     const landing = await signedInLanding(c.env, login, loaded.extras, preferredWorkspaceId);
-    if (landing !== "/dashboard") return c.redirect(landing, 302);
+    if (landing !== "/dashboard") return withSecurityHeaders(c.redirect(landing, 302));
     bootBundle = loaded;
     assetResponse = await assets.fetch(new URL("/index.html", c.req.url));
   } else {
@@ -365,14 +390,16 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
     ...(supportGrants === undefined ? {} : { supportGrants }),
   };
   if (c.req.method === "HEAD") {
-    return new Response(null, { status: assetResponse.status });
+    return withSecurityHeaders(new Response(null, { status: assetResponse.status }));
   }
-  if (!assetResponse.ok) return assetResponse as unknown as Response;
+  if (!assetResponse.ok) return withSecurityHeaders(assetResponse as unknown as Response);
   const html = await assetResponse.text();
+  const nonce = generateCspNonce();
   const headers = new Headers({
     "content-type": "text/html; charset=utf-8",
     "cache-control": "private, no-store",
   });
+  applySecurityHeaders(headers, { nonce });
   for (const cookie of auth.setCookies ?? []) headers.append("set-cookie", cookie);
   if (firstInstance) headers.append("set-cookie", expireCookie(FIRST_INSTANCE_COOKIE));
   const matchedMembership =
@@ -402,10 +429,13 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
     );
   }
   return new Response(
-    localizeDocument(
-      injectSpaBoot(html, boot),
-      boot.locale,
-      pageDocumentTitle(boot.locale, route?.page ?? null, documentFaceOf(boot)),
+    nonceInlineScripts(
+      localizeDocument(
+        injectSpaBoot(html, boot, nonce),
+        boot.locale,
+        pageDocumentTitle(boot.locale, route?.page ?? null, documentFaceOf(boot)),
+      ),
+      nonce,
     ),
     {
       status: assetResponse.status,
@@ -421,11 +451,11 @@ export function spaDispatch(): MiddlewareHandler<{ Bindings: Env; Variables: Das
     const url = new URL(c.req.url);
     const pathname = url.pathname;
     const settingsTarget = settingsTabRedirect(pathname, url.search);
-    if (settingsTarget !== null) return c.redirect(settingsTarget, 302);
+    if (settingsTarget !== null) return withSecurityHeaders(c.redirect(settingsTarget, 302));
     const renamedTargets = targetsFamilyRedirect(pathname);
-    if (renamedTargets !== null) return c.redirect(renamedTargets, 302);
+    if (renamedTargets !== null) return withSecurityHeaders(c.redirect(renamedTargets, 302));
     const legacyBots = legacyBotsTabRedirect(pathname, url.search);
-    if (legacyBots !== null) return c.redirect(legacyBots, 302);
+    if (legacyBots !== null) return withSecurityHeaders(c.redirect(legacyBots, 302));
     const assets = c.env.ASSETS;
     if (!assets) return next();
     const accept = c.req.header("Accept") ?? null;
@@ -435,13 +465,14 @@ export function spaDispatch(): MiddlewareHandler<{ Bindings: Env; Variables: Das
     if (pathname === "/index.html") return serveSpaIndex(c);
     if (isSpaAssetPath(pathname)) {
       const asset = await assets.fetch(new URL(c.req.url));
-      if (!asset.ok) return asset as unknown as Response;
+      if (!asset.ok) return withSecurityHeaders(asset as unknown as Response);
       // A fetch response's headers are immutable; rebuild them with the policy.
-      const headers: Record<string, string> = {};
+      const headers = new Headers();
       asset.headers.forEach((value, key) => {
-        headers[key] = value;
+        headers.set(key, value);
       });
-      headers["cache-control"] = APP_ASSET_CACHE_CONTROL;
+      headers.set("cache-control", APP_ASSET_CACHE_CONTROL);
+      applySecurityHeaders(headers);
       return new Response(asset.body, { status: asset.status, headers });
     }
     return next();

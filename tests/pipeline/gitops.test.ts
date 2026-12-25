@@ -297,6 +297,21 @@ describe("gitops command builders", () => {
     });
   });
 
+  test("gitTransportEnv adds GIT_SSL_CAINFO only when caInfo is given", () => {
+    const caInfo = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+    const base = {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${btoa("x-access-token:ghs_installation_token")}`,
+    };
+    expect(gitTransportEnv("ghs_installation_token", { caInfo })).toEqual({
+      ...base,
+      GIT_SSL_CAINFO: caInfo,
+    });
+    expect(gitTransportEnv("ghs_installation_token", {})).toEqual(base);
+    expect(gitTransportEnv("ghs_installation_token", { caInfo: "" })).toEqual(base);
+  });
+
   test("compareGateCommand / incrementDiffCommand reject a non-hex sha before any shell string", () => {
     for (const evil of ["", "ABC", "../../etc", "a".repeat(40) + ";rm -rf /", "zzzzzzz", "a".repeat(65)]) {
       expect(() => compareGateCommand("acme", "widgets", evil, "b".repeat(40))).toThrow(/unsafe base sha/);

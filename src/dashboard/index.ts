@@ -14,6 +14,7 @@ import {
 import { billingTopupCheckoutRoute } from "./billing-topup-routes";
 import { PR_VERDICTS, type PrVerdict } from "@mstar-harness/engine/review-qc";
 import { deploymentModeOf, type DeploymentMode, type Env } from "../worker/env";
+import { applySecurityHeaders } from "../worker/security-headers";
 import {
   BIND_OAUTH_SCOPE,
   buildAppAuthorizeUrl,
@@ -308,6 +309,7 @@ import {
 } from "./operator-store";
 import { isFlagEnabled } from "../admin/flags";
 import {
+  DASHBOARD_THEME_SCRIPT_SHA256,
   errorPage,
   forbiddenPage,
   maintenancePage,
@@ -816,9 +818,14 @@ export async function tenantNotFound(c: DashboardContext): Promise<Response> {
  */
 export function maintenanceResponse(c: DashboardContext, mode: MaintenanceMode): Response {
   c.header("Cache-Control", "private, no-store");
-  return /^\/dashboard\/(?:api\/|[^/]+\/api\/)/.test(c.req.path)
-    ? c.json({ maintenance: true, reason: mode.reason, since: mode.since }, 503)
-    : c.html(maintenancePage(mode.reason, mode.since, requestLocale(c)), 503);
+  if (/^\/dashboard\/(?:api\/|[^/]+\/api\/)/.test(c.req.path)) {
+    const res = c.json({ maintenance: true, reason: mode.reason, since: mode.since }, 503);
+    applySecurityHeaders(res.headers);
+    return res;
+  }
+  const res = c.html(maintenancePage(mode.reason, mode.since, requestLocale(c)), 503);
+  applySecurityHeaders(res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
+  return res;
 }
 
 /**
@@ -992,6 +999,19 @@ export const dashboardTenantGate: Handler<{
   return next();
 };
 
+dashboardApp.use("*", async (c, next) => {
+  await next();
+  // Responses that already carry their own CSP (maintenance pages) keep it.
+  if (c.res.headers.has("content-security-policy")) return;
+  const contentType = c.res.headers.get("content-type") ?? "";
+  // SSR HTML carries only the static theme script, so a static hash keeps the
+  // body byte-identical across identical pages (no per-request nonce rewrite).
+  if (!contentType.toLowerCase().includes("text/html")) {
+    applySecurityHeaders(c.res.headers);
+    return;
+  }
+  applySecurityHeaders(c.res.headers, { scriptHashes: [DASHBOARD_THEME_SCRIPT_SHA256] });
+});
 dashboardApp.use("*", dashboardTenantGate);
 dashboardApp.use("*", sameOriginGuard);
 

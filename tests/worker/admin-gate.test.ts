@@ -5,6 +5,7 @@ import { sameOriginMutation } from "../../src/dashboard/request-origin";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { CSP_STATIC, SECURITY_HEADERS } from "../../src/worker/security-headers";
 
 const SESSION_SECRET = ["test", "admin", "gate", "secret", "32-bytes!"].join("-");
 const OPERATOR = "Support-Bot";
@@ -72,6 +73,18 @@ describe("/_internal_admin on saas", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { users: Array<{ login: string }> };
     expect(body.users.map((user) => user.login)).toContain(OPERATOR);
+  });
+
+  test("admin API and unknown-path responses carry the base headers with static CSP", async () => {
+    const env = envFor("saas");
+    for (const path of ["/_internal_admin/api/users", "/_internal_admin/api/me"]) {
+      const res = await get(path, OPERATOR, env);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+        expect(res.headers.get(name), `${path} ${name}`).toBe(value);
+      }
+      expect(res.headers.get("content-security-policy"), path).toBe(CSP_STATIC);
+      expect(res.headers.get("content-security-policy"), path).not.toContain("nonce-");
+    }
   });
 
   test("there is no identity read: /api/me is the unknown-path 404", async () => {

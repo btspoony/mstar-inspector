@@ -1,7 +1,13 @@
 
 import { describe, expect, jest, mock, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { getSweepSettings, MAINTENANCE_MODE_SQL, setSweepSettings } from "../../src/dashboard/runtime-config-store";
+import {
+  GATE_SECRETS_RETENTION_HOURS_KEY,
+  getSweepSettings,
+  MAINTENANCE_MODE_SQL,
+  setGateSecretsRetentionHours,
+  setSweepSettings,
+} from "../../src/dashboard/runtime-config-store";
 import {
   createFailureStore,
   QUEUE_MAX_ATTEMPTS,
@@ -11,11 +17,13 @@ import type { D1Like, D1StatementLike } from "../../src/store/types";
 import {
   ALERT_MAINTENANCE_AUDIT_ACTION,
   ALERT_PAGING_AUDIT_ACTION,
+  GATE_SECRETS_RETENTION_CAP,
   runSweep,
   type SweepAlertFields,
   type SweepCommentClaimFields,
   type SweepCreditFields,
   type SweepDeps,
+  type SweepGateSecretsFields,
   type SweepInviteLapseFields,
   type SweepInflightFields,
   type SweepLog,
@@ -102,6 +110,7 @@ type WarnCall = {
     | SweepMaintenanceReplayFields
     | SweepInflightFields
     | SweepCreditFields
+    | SweepGateSecretsFields
     | ReviewSignalLogFields
     | CommentClaimSettingsLogFields;
   msg?: string;
@@ -2216,5 +2225,237 @@ describe("runSweep — review signal outbox lane", () => {
 
     expect(db.raw.query("SELECT COUNT(*) AS n FROM review_signal_outbox").get()).toEqual({ n: 0 });
     expect(queued).toHaveLength(0);
+  });
+});
+
+describe("runSweep — gate_secrets_enc retention lane", () => {
+  const HOUR_MS = 3_600_000;
+
+  type LaunchSeed = {
+    state?: "provisioned" | "launched" | "persisted" | "failed" | "abandoned";
+    persistedAtMs?: number | null;
+    envelope?: string | null;
+    checkOwedMs?: number | null;
+    revokedMs?: number | null;
+  };
+
+  function seedLaunch(db: TestD1, attemptId: string, seed: LaunchSeed = {}): void {
+    const state = seed.state ?? "persisted";
+    const persistedAtMs =
+      seed.persistedAtMs === undefined ? Date.now() - 200 * HOUR_MS : seed.persistedAtMs;
+    const envelope = seed.envelope === undefined ? `env-${attemptId}` : seed.envelope;
+    const checkOwedMs = seed.checkOwedMs ?? null;
+    const persisted = state === "persisted";
+    const failed = state === "failed";
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, failed_at_ms,
+            result_json, result_outcome, gate_secrets_enc, check_key, check_generation,
+            check_owed_ms, revoked_ms)
+         VALUES (?, ?, 0, 10, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        attemptId,
+        state,
+        persisted ? persistedAtMs : null,
+        failed ? 20 : null,
+        persisted ? '{"summary_md":"ok"}' : null,
+        persisted ? "persisted" : failed ? "failed" : null,
+        envelope,
+        checkOwedMs === null ? null : "check-key",
+        checkOwedMs === null ? null : 1,
+        checkOwedMs,
+        seed.revokedMs ?? null,
+      );
+  }
+
+  function seedHandoff(
+    db: TestD1,
+    attemptId: string,
+    opts: { settledMs?: number | null; deadLetter?: string | null } = {},
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms,
+            settled_ms, settlement_dead_letter)
+         VALUES (?, ?, '{}', 'created', 0, 0, ?, ?)`,
+      )
+      .run(`delivery-${attemptId}`, attemptId, opts.settledMs ?? null, opts.deadLetter ?? null);
+  }
+
+  function envelopes(db: TestD1): Record<string, string | null> {
+    const rows = db.raw
+      .query("SELECT attempt_id, gate_secrets_enc FROM review_launches ORDER BY attempt_id")
+      .all() as Array<{ attempt_id: string; gate_secrets_enc: string | null }>;
+    return Object.fromEntries(rows.map((row) => [row.attempt_id, row.gate_secrets_enc]));
+  }
+
+  // The terminal predicate has no revoked_ms condition: a revoked row past the
+  // retention window is purged like any other terminal row, while revoked rows
+  // with an open handoff, owed check or pending duty stay guarded.
+  test("clears expired terminal envelopes including revoked rows, and keeps every row a gate can still read", async () => {
+    const db = failureDb();
+    const now = Date.now();
+    seedLaunch(db, "terminal-old", { persistedAtMs: now - 169 * HOUR_MS });
+    seedLaunch(db, "terminal-fresh", { persistedAtMs: now - 167 * HOUR_MS });
+    seedLaunch(db, "terminal-settled-handoff", { persistedAtMs: now - 200 * HOUR_MS });
+    seedHandoff(db, "terminal-settled-handoff", { settledMs: 1 });
+    seedLaunch(db, "terminal-dead-letter-handoff", { persistedAtMs: now - 200 * HOUR_MS });
+    seedHandoff(db, "terminal-dead-letter-handoff", { deadLetter: "check-local-abandoned" });
+    seedLaunch(db, "open-handoff", { persistedAtMs: now - 200 * HOUR_MS });
+    seedHandoff(db, "open-handoff");
+    seedLaunch(db, "check-owed", { persistedAtMs: now - 200 * HOUR_MS, checkOwedMs: now });
+    seedLaunch(db, "revoked-expired", { persistedAtMs: now - 200 * HOUR_MS, revokedMs: now });
+    seedLaunch(db, "revoked-open-handoff", { persistedAtMs: now - 200 * HOUR_MS, revokedMs: now });
+    seedHandoff(db, "revoked-open-handoff");
+    seedLaunch(db, "revoked-check-owed", {
+      persistedAtMs: now - 200 * HOUR_MS,
+      revokedMs: now,
+      checkOwedMs: now,
+    });
+    seedLaunch(db, "revoked-recheck-duty", { persistedAtMs: now - 200 * HOUR_MS, revokedMs: now });
+    db.raw
+      .prepare(
+        `INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms)
+         VALUES (?, ?, NULL, 'ok', ?)`,
+      )
+      .run("revoked-recheck-duty", BASE.head_sha, now);
+    seedLaunch(db, "refusal-pending", { persistedAtMs: now - 200 * HOUR_MS });
+    db.raw
+      .prepare("INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)")
+      .run("refusal-pending", now);
+    seedLaunch(db, "recheck-duty", { persistedAtMs: now - 200 * HOUR_MS });
+    db.raw
+      .prepare(
+        `INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms)
+         VALUES (?, ?, NULL, 'ok', ?)`,
+      )
+      .run("recheck-duty", BASE.head_sha, now);
+    seedLaunch(db, "launched-envelope", { state: "launched", persistedAtMs: null });
+    seedLaunch(db, "failed-envelope", { state: "failed", persistedAtMs: null });
+
+    const { log, calls } = captureLog();
+    await runSweep(db, { log });
+
+    expect(envelopes(db)).toEqual({
+      "terminal-old": null,
+      "terminal-fresh": "env-terminal-fresh",
+      "terminal-settled-handoff": null,
+      "terminal-dead-letter-handoff": null,
+      "open-handoff": "env-open-handoff",
+      "check-owed": "env-check-owed",
+      "revoked-expired": null,
+      "revoked-open-handoff": "env-revoked-open-handoff",
+      "revoked-check-owed": "env-revoked-check-owed",
+      "revoked-recheck-duty": "env-revoked-recheck-duty",
+      "refusal-pending": "env-refusal-pending",
+      "recheck-duty": "env-recheck-duty",
+      "launched-envelope": "env-launched-envelope",
+      "failed-envelope": "env-failed-envelope",
+    });
+    expect(calls.find((call) => call.fields.event === "gate_secrets_swept")?.fields).toEqual({
+      event: "gate_secrets_swept",
+      deleted: 4,
+    });
+  });
+
+  test("honours the configured retention window in hours", async () => {
+    const db = failureDb();
+    await setGateSecretsRetentionHours(db, 2, "operator");
+    const now = Date.now();
+    seedLaunch(db, "over-window", { persistedAtMs: now - 3 * HOUR_MS });
+    seedLaunch(db, "inside-window", { persistedAtMs: now - 1 * HOUR_MS });
+
+    await runSweep(db, { log: captureLog().log });
+
+    expect(envelopes(db)).toEqual({
+      "over-window": null,
+      "inside-window": "env-inside-window",
+    });
+  });
+
+  test("caps the number of rows cleared per sweep, oldest first", async () => {
+    const db = failureDb();
+    const base = Date.now() - 500 * HOUR_MS;
+    const total = GATE_SECRETS_RETENTION_CAP + 2;
+    for (let i = 0; i < total; i += 1) {
+      seedLaunch(db, `att-${String(i).padStart(3, "0")}`, { persistedAtMs: base + i });
+    }
+    const { log, calls } = captureLog();
+    await runSweep(db, { log });
+
+    const rows = db.raw
+      .query("SELECT attempt_id, gate_secrets_enc FROM review_launches ORDER BY attempt_id")
+      .all() as Array<{ attempt_id: string; gate_secrets_enc: string | null }>;
+    expect(rows.filter((row) => row.gate_secrets_enc === null)).toHaveLength(GATE_SECRETS_RETENTION_CAP);
+    expect(rows.slice(-2).map((row) => row.gate_secrets_enc)).toEqual([
+      `env-att-${String(GATE_SECRETS_RETENTION_CAP).padStart(3, "0")}`,
+      `env-att-${String(GATE_SECRETS_RETENTION_CAP + 1).padStart(3, "0")}`,
+    ]);
+    expect(calls.find((call) => call.fields.event === "gate_secrets_swept")?.fields).toEqual({
+      event: "gate_secrets_swept",
+      deleted: GATE_SECRETS_RETENTION_CAP,
+    });
+  });
+
+  test("corrupt sweep settings skip the gate-secrets lane", async () => {
+    const db = failureDb();
+    await setSweepSettings(db, SWEEP_OVERRIDE, "operator");
+    db.raw.run("UPDATE review_runtime_settings SET value = 'bad' WHERE key = 'platform.sweep.retention_days'");
+    seedLaunch(db, "old", { persistedAtMs: Date.now() - 500 * HOUR_MS });
+    const { log, calls } = captureLog();
+
+    await runSweep(db, { log });
+
+    expect(envelopes(db)).toEqual({ old: "env-old" });
+    expect(calls.some((call) => call.fields.event === "ops_sweep_settings_unreadable")).toBe(true);
+  });
+
+  test("a degraded retention read falls back to the 168-hour default", async () => {
+    const db = failureDb();
+    db.raw
+      .prepare("INSERT INTO review_runtime_settings (key, value, updated_at) VALUES (?, ?, ?)")
+      .run(GATE_SECRETS_RETENTION_HOURS_KEY, "bad", new Date().toISOString());
+    const now = Date.now();
+    seedLaunch(db, "over-default", { persistedAtMs: now - 169 * HOUR_MS });
+    seedLaunch(db, "inside-default", { persistedAtMs: now - 100 * HOUR_MS });
+
+    await runSweep(db, { log: captureLog().log });
+
+    expect(envelopes(db)).toEqual({
+      "over-default": null,
+      "inside-default": "env-inside-default",
+    });
+  });
+
+  test("a gate-secrets sweep failure degrades to a warn and the sweep continues", async () => {
+    const db = failureDb();
+    seedLaunch(db, "old", { persistedAtMs: Date.now() - 500 * HOUR_MS });
+    const wrapped: D1Like = {
+      prepare(query: string): D1StatementLike {
+        if (query.includes("UPDATE review_launches SET gate_secrets_enc = NULL")) {
+          throw new Error("launch table locked");
+        }
+        return db.prepare(query);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+    const { log, calls } = captureLog();
+
+    const result = await runSweep(wrapped, { log });
+
+    expect(calls.find((call) => call.fields.event === "gate_secrets_sweep_failed")?.fields).toEqual({
+      event: "gate_secrets_sweep_failed",
+      detail: "launch table locked",
+    });
+    expect(envelopes(db)).toEqual({ old: "env-old" });
+    expect(result).toEqual({
+      failures24h: 0,
+      thresholdBreached: false,
+      invitesExpired: 0,
+      webhook: "not_attempted",
+    });
   });
 });

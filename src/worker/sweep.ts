@@ -17,6 +17,7 @@ import {
 import { createReviewBotsStore } from "../dashboard/apps-store";
 import { expireLapsedInvites } from "../dashboard/invite-store";
 import {
+  getGateSecretsRetentionHours,
   getMaintenanceMode,
   getReviewSignalSettings,
   getSweepSettings,
@@ -25,6 +26,7 @@ import {
 } from "../dashboard/runtime-config-store";
 import { retryMaintenanceReplay } from "../admin/maintenance-replay";
 import { pruneExpiredInflight } from "../store/inflight-store";
+import { settlementOpenSql } from "../store/review-route-store";
 import { expireCreditLots, releaseExpiredCreditHolds } from "../store/billing-credits";
 import {
   MAINTENANCE_DEFERRED_STAGE,
@@ -197,6 +199,15 @@ export type SweepCreditFields =
   | { event: "credit_holds_release_failed"; detail: string };
 
 /**
+ * Gate-secrets retention log fields: the bounded terminal-state purge of
+ * `review_launches.gate_secrets_enc`. A quiet run logs nothing; a failure
+ * degrades to a warn and leaves the rest for the next tick.
+ */
+export type SweepGateSecretsFields =
+  | { event: "gate_secrets_swept"; deleted: number }
+  | { event: "gate_secrets_sweep_failed"; detail: string };
+
+/**
  * The sweep only ever warns: a quiet system logs nothing. A warn-only view
  * of the consumer log channel — the `msg` parameter type is derived from
  * `ConsumerLog["warn"]` so the call shape cannot drift; the field union is
@@ -216,6 +227,7 @@ export type SweepLog = {
       | SweepMaintenanceReplayFields
       | SweepInflightFields
       | SweepCreditFields
+      | SweepGateSecretsFields
       | ReviewSignalLogFields
       | CommentClaimSettingsLogFields,
     msg?: Parameters<ConsumerLog["warn"]>[1],
@@ -233,6 +245,38 @@ export const defaultSweepLog: SweepLog = {
   info: (fields, msg) => writeWorkerLog("info", fields, msg),
   warn: (fields, msg) => writeWorkerLog("warn", fields, msg),
 };
+
+/**
+ * Cap on rows one sweep clears in the gate-secrets retention lane, so a backlog
+ * drains across ticks instead of holding one cron pass long.
+ */
+export const GATE_SECRETS_RETENTION_CAP = 500;
+
+/**
+ * The terminal-state predicate for clearing `review_launches.gate_secrets_enc`.
+ * A row is eligible only once its paid result is persisted past the retention
+ * window AND no consumer can still read the envelope: no open settlement
+ * handoff (same shape as `settlementOpenSql`), no owed Check, and no pending
+ * refusal/recheck duty (same completion condition as
+ * `finishSettlementCleanupStatement`). Binds: cutoffMs, limit.
+ */
+export const GATE_SECRETS_RETENTION_SQL = `UPDATE review_launches SET gate_secrets_enc = NULL
+  WHERE attempt_id IN (
+    SELECT l.attempt_id FROM review_launches l
+     WHERE l.gate_secrets_enc IS NOT NULL
+       AND l.state = 'persisted'
+       AND l.persisted_at_ms IS NOT NULL
+       AND l.persisted_at_ms <= ?
+       AND l.check_owed_ms IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM review_attempt_handoffs h
+          WHERE h.attempt_id = l.attempt_id AND ${settlementOpenSql("h")}
+       )
+       AND NOT EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = l.attempt_id)
+       AND NOT EXISTS (SELECT 1 FROM review_recheck_duties rd WHERE rd.attempt_id = l.attempt_id)
+     ORDER BY l.persisted_at_ms ASC
+     LIMIT ?
+  )`;
 
 const QUOTA_SPREAD_SQL = `(SELECT COUNT(DISTINCT t.workspace_id)
               FROM review_failures q
@@ -415,6 +459,24 @@ export async function runSweep(db: D1Like, deps: SweepDeps = {}): Promise<SweepR
       log.warn(
         { event: "pull_request_retention_swept_failed", detail: warnDetail(error, deps.alertUrl) },
         "pull_requests retention sweep failed — continuing",
+      );
+    }
+    try {
+      const retention = await getGateSecretsRetentionHours(db);
+      const purged = await db
+        .prepare(GATE_SECRETS_RETENTION_SQL)
+        .bind(Date.now() - retention.hours * 3_600_000, GATE_SECRETS_RETENTION_CAP)
+        .run();
+      if (purged.meta.changes > 0) {
+        log.warn(
+          { event: "gate_secrets_swept", deleted: purged.meta.changes },
+          "review_launches gate secrets retention sweep",
+        );
+      }
+    } catch (error) {
+      log.warn(
+        { event: "gate_secrets_sweep_failed", detail: warnDetail(error, deps.alertUrl) },
+        "review_launches gate secrets retention sweep failed — continuing",
       );
     }
   }

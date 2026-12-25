@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import worker from "../../src/worker/index";
@@ -45,6 +46,8 @@ import {
 } from "../../src/dashboard/manifest";
 import { createHoldValue } from "../helpers/hold-value";
 import {
+  DASHBOARD_THEME_SCRIPT,
+  DASHBOARD_THEME_SCRIPT_SHA256,
   errorPage,
   forbiddenPage,
   manifestConfirmPage,
@@ -63,6 +66,7 @@ import { SPA_POST_FORM_HEADER, SPA_POST_FORM_VALUE } from "../../src/spa/post-fo
 import { replaceWorkspaceRef } from "../../src/spa/routes";
 import { buildWorkspaceSwitcherModel } from "../../src/spa/shell";
 import { gh, OAUTH_CLIENT_SECRET, fakePem, pemBanner } from "../helpers/fake-secrets";
+import { CSP_STATIC, SECURITY_HEADERS } from "../../src/worker/security-headers";
 
 const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
 const CLIENT_ID = "oauth-client-id";
@@ -2845,6 +2849,69 @@ describe("SSR views honor the stored theme (F-13)", () => {
         expect(html, `${face}: ${fragment}`).toContain(fragment);
       }
     }
+  });
+});
+
+describe("dashboard security headers", () => {
+  function expectBaseHeaders(res: Response, context: string): void {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      expect(res.headers.get(name), `${context} ${name}`).toBe(value);
+    }
+  }
+
+  test("the static theme-script hash matches the rendered script content", () => {
+    const digest = createHash("sha256").update(DASHBOARD_THEME_SCRIPT).digest("base64");
+    expect(digest).toBe(DASHBOARD_THEME_SCRIPT_SHA256);
+  });
+
+  test("SSR HTML carries security headers and the static theme-script hash (no nonce rewrite)", async () => {
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const hold = await createHoldValue(CONVERSION, "octocat", SESSION_SECRET, START_APP_ID, "default");
+    const res = await worker.fetch(
+      dashboardRequest(
+        "/dashboard/manifest/confirm",
+        `${SESSION_COOKIE}=${session}; ${MANIFEST_HOLD_COOKIE}=${hold}`,
+      ),
+      makeEnv(),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expectBaseHeaders(res, "ssr");
+    const csp = res.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain(`script-src 'self' 'sha256-${DASHBOARD_THEME_SCRIPT_SHA256}'`);
+    expect(csp).not.toContain("nonce-");
+    expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
+    expect(csp).toContain("style-src 'self' 'unsafe-inline'");
+    expect(csp).toContain("form-action 'self' https://github.com");
+    expect(csp).toContain("img-src 'self' https://avatars.githubusercontent.com");
+    const body = await res.text();
+    expect(body).toContain(`<script>${DASHBOARD_THEME_SCRIPT}</script>`);
+    expect(body).toContain('localStorage.getItem("mstar.dashboard.theme")');
+    expect(body).not.toContain("<script nonce=");
+  });
+
+  test("API JSON carries the base headers with the static CSP and keeps cache-control", async () => {
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      dashboardRequest("/dashboard/default/api/apps", `${SESSION_COOKIE}=${session}`),
+      makeEnv(),
+    );
+    expect(res.status).toBe(200);
+    expectBaseHeaders(res, "api");
+    expect(res.headers.get("content-security-policy")).toBe(CSP_STATIC);
+    expect(res.headers.get("content-security-policy")).not.toContain("nonce-");
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+  });
+
+  test("redirects carry the base headers with the static CSP", async () => {
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    const res = await worker.fetch(
+      dashboardRequest("/dashboard/manifest/confirm", `${SESSION_COOKIE}=${session}`),
+      makeEnv(),
+    );
+    expect(res.status).toBe(302);
+    expectBaseHeaders(res, "redirect");
+    expect(res.headers.get("content-security-policy")).toBe(CSP_STATIC);
   });
 });
 

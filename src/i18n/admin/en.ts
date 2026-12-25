@@ -171,6 +171,17 @@ export const enAdmin = {
       billingGraceCurrent: "Pinned on the next past-due event: {hours} hours.",
       billingGraceUnreadable:
         "The stored past-due grace window could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      gateSecretsRetentionTitle: "Gate secrets retention",
+      gateSecretsRetentionDescription:
+        "How long encrypted gate secrets are kept on terminal review launches before the sweep clears them. In-flight and unsettled reviews are never purged.",
+      gateSecretsRetentionLabel: "Retention (hours)",
+      gateSecretsRetentionRange: "Accepted range: {min}–{max} hours. A value outside it is refused.",
+      gateSecretsRetentionSave: "Save",
+      gateSecretsRetentionSaved: "Saved.",
+      gateSecretsRetentionFailed: "Could not change the gate secrets retention window.",
+      gateSecretsRetentionCurrent: "Terminal gate secrets are purged after {value} hours.",
+      gateSecretsRetentionUnreadable:
+        "The stored gate secrets retention window could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
       billingLowBalanceTitle: "Low-balance warning",
       billingLowBalanceDescription:
         "The share of total Credits a workspace has used or reserved, at or above which it is warned about low balance. A change applies to later threshold checks.",

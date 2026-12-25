@@ -217,6 +217,7 @@ import {
   ConfigUnresolvedError,
   ContainerLostBeforePaidError,
   discardReviewAttempt,
+  LLM_PROXY_CA_CERT_PATH,
   type LaunchVerdict,
   type PaidLaunch,
   type ReviewAttemptExecution,
@@ -1467,7 +1468,9 @@ async function capturePrContext(
   fields: ConsumerLogFields,
   runnerDeadlineMs: number,
   onCapture?: (cause: ReportContextFailure, detail: string) => void,
+  caCertPath?: string,
 ): Promise<PrContext | undefined> {
+  const ghEnv = { GH_TOKEN: token, ...(caCertPath === undefined ? {} : { SSL_CERT_FILE: caCertPath }) };
   const warn = (cause: ReportContextFailure, issue?: number): void => {
     const detail = `report context ${cause}${issue === undefined ? "" : ` (issue #${issue})`} — report sections degrade to none`;
     log.warn(
@@ -1495,7 +1498,7 @@ async function capturePrContext(
   }
   const prRead = await sandbox
     .runCommand(prBodyCommand(payload.owner, payload.repo, payload.pr_number), {
-      env: { GH_TOKEN: token },
+      env: ghEnv,
       timeout: prTimeout,
     })
     .catch(() => null);
@@ -1524,7 +1527,7 @@ async function capturePrContext(
     }
     const issueRead = await sandbox
       .runCommand(issueViewCommand(payload.owner, payload.repo, issueNumber), {
-        env: { GH_TOKEN: token },
+        env: ghEnv,
         timeout: issueTimeout,
       })
       .catch(() => null);
@@ -2329,7 +2332,9 @@ async function oversizedDiffCapture(
   headSha: string,
   runnerDeadlineMs: number,
   diffCaptureDeadlineMs: number,
+  caCertPath?: string,
 ): Promise<{ run: { stdout: string; stderr: string; exitCode: number } } | DiffCaptureDecline> {
+  const ghEnv = { GH_TOKEN: token, ...(caCertPath === undefined ? {} : { SSL_CERT_FILE: caCertPath }) };
   if (runnerDeadlineMs - Date.now() <= EXEC_TIMEOUT_GIT_MS) {
     return { reason: "budget", step: "admission" };
   }
@@ -2350,7 +2355,7 @@ async function oversizedDiffCapture(
     if (left === null) return { reason: "step-timeout", step };
     const baseCmd = buildCommand(step, () => pullRequestBaseRefCommand(target.owner, target.repo, target.prNumber));
     if (typeof baseCmd !== "string") return baseCmd;
-    const base = await sandbox.runCommand(baseCmd, { env: { GH_TOKEN: token }, timeout: left });
+    const base = await sandbox.runCommand(baseCmd, { env: ghEnv, timeout: left });
     const baseRef = base.stdout.trim();
     if (base.exitCode !== 0 || baseRef === "") return { reason: "base-ref-empty", step, run: base };
 
@@ -2359,7 +2364,7 @@ async function oversizedDiffCapture(
     if (left === null) return { reason: "step-timeout", step };
     const mergeCmd = buildCommand(step, () => mergeBaseCommand(target.owner, target.repo, baseRef, headSha));
     if (typeof mergeCmd !== "string") return mergeCmd;
-    const merge = await sandbox.runCommand(mergeCmd, { env: { GH_TOKEN: token }, timeout: left });
+    const merge = await sandbox.runCommand(mergeCmd, { env: ghEnv, timeout: left });
     const mergeBaseSha = merge.stdout.trim();
     if (merge.exitCode !== 0 || mergeBaseSha === "") return { reason: "merge-base-empty", step, run: merge };
     if (!isApiSha(mergeBaseSha)) return { reason: "merge-base-unreadable", step, run: merge };
@@ -2369,7 +2374,10 @@ async function oversizedDiffCapture(
     if (left === null) return { reason: "step-timeout", step };
     const fetchCmd = buildCommand(step, () => fetchDepthOneCommand(CLONE_DIR, mergeBaseSha));
     if (typeof fetchCmd !== "string") return fetchCmd;
-    const fetched = await sandbox.runCommand(fetchCmd, { env: gitTransportEnv(token), timeout: left });
+    const fetched = await sandbox.runCommand(fetchCmd, {
+      env: gitTransportEnv(token, caCertPath === undefined ? undefined : { caInfo: caCertPath }),
+      timeout: left,
+    });
     if (fetched.exitCode !== 0) return { reason: "fetch-exit", step, run: fetched };
 
     step = "local diff";
@@ -4395,6 +4403,8 @@ async function preparePhase(
   const cmds = prepared.cmds;
   const headSha = prepared.headSha;
   observed.headSha = headSha;
+  const caCertPath = llmProxy.enabled ? LLM_PROXY_CA_CERT_PATH : undefined;
+  const ghEnv = { GH_TOKEN: token, ...(caCertPath === undefined ? {} : { SSL_CERT_FILE: caCertPath }) };
   await recordReviewedHead(deps.env.DB, { attemptId, headSha, nowMs: Date.now() });
   deps.credentials.set(attemptId, token);
 
@@ -4607,7 +4617,7 @@ async function preparePhase(
     try {
       const compare = await sandbox.runCommand(
         compareGateCommand(payload.owner, payload.repo, incrementBase, headSha),
-        { env: { GH_TOKEN: token }, timeout: EXEC_TIMEOUT_GIT_MS },
+        { env: ghEnv, timeout: EXEC_TIMEOUT_GIT_MS },
       );
       if (compare.exitCode !== 0) {
         const message = "incremental base not an ancestor of this head — reviewing the full diff";
@@ -4691,7 +4701,7 @@ async function preparePhase(
   const diffWindowMs = boundedStepTimeout(runnerDeadlineMs, EXEC_TIMEOUT_GIT_MS, "diff capture", "preparation");
   const diffCaptureDeadlineMs = diffStageNow + diffWindowMs;
   const diff = await sandbox.runCommand(cmds.diff, {
-    env: { GH_TOKEN: token },
+    env: ghEnv,
     timeout: diffWindowMs,
   });
   let diffStdout = diff.stdout;
@@ -4704,6 +4714,7 @@ async function preparePhase(
           headSha,
           runnerDeadlineMs,
           diffCaptureDeadlineMs,
+          caCertPath,
         )
       : null;
     if (captured === null) {
@@ -4765,7 +4776,7 @@ async function preparePhase(
     const increment = await sandbox.runCommand(
       incrementDiffCommand(payload.owner, payload.repo, sinceSha, headSha, DIFF_PATH),
       {
-        env: { GH_TOKEN: token },
+        env: ghEnv,
         timeout: boundedStepTimeout(runnerDeadlineMs, EXEC_TIMEOUT_GIT_MS, "increment diff", "preparation"),
       },
     );
@@ -5181,6 +5192,7 @@ async function preparePhase(
         null,
         detail,
       ),
+    caCertPath,
   );
 
   const diffSize = parseNumstatSize(numstat.stdout, diffFileState === "empty");

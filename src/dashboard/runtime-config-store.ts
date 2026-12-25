@@ -3025,6 +3025,105 @@ export async function setBillingPastDueGrace(
   return value;
 }
 
+/**
+ * PK of the gate-secrets retention window: how long a terminal attempt keeps
+ * its sealed gate credential set before the sweep clears it.
+ */
+export const GATE_SECRETS_RETENTION_HOURS_KEY = "platform.gate_secrets_retention_hours";
+/** Absent row: a terminal attempt keeps its sealed set for 7 days. */
+export const GATE_SECRETS_RETENTION_HOURS_DEFAULT = 168;
+/** Range of a stored window: one hour at the floor, 30 days at the ceiling. */
+export const GATE_SECRETS_RETENTION_HOURS_MIN = 1;
+export const GATE_SECRETS_RETENTION_HOURS_MAX = 720;
+
+/** The gate-secrets retention window and whether the stored row could be trusted. */
+export type GateSecretsRetentionRead = { hours: number; degraded: boolean; reason?: DegradedReason };
+
+/** The gate-secrets retention window parsed from one settings read. */
+export function parseGateSecretsRetention(
+  raw: RuntimeSettings | null | undefined,
+): GateSecretsRetentionRead {
+  if (raw === null || raw === undefined) {
+    return { hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT, degraded: true, reason: "read-failed" };
+  }
+  if (!raw.has(GATE_SECRETS_RETENTION_HOURS_KEY)) {
+    return { hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT, degraded: false };
+  }
+  const value = raw.get(GATE_SECRETS_RETENTION_HOURS_KEY);
+  if (value === undefined) {
+    return { hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT, degraded: true, reason: "malformed" };
+  }
+  const parsed = parseInRange(
+    value,
+    GATE_SECRETS_RETENTION_HOURS_MIN,
+    GATE_SECRETS_RETENTION_HOURS_MAX,
+  );
+  if (parsed === undefined || Number.isNaN(parsed)) {
+    // A present row that is not an in-range integer falls back to the default
+    // rather than pinning a window no operator asked for.
+    return { hours: GATE_SECRETS_RETENTION_HOURS_DEFAULT, degraded: true, reason: "untrusted" };
+  }
+  return { hours: parsed, degraded: false };
+}
+
+/** The gate-secrets retention window on its own. */
+export async function getGateSecretsRetentionHours(
+  db: SettingReadD1,
+): Promise<GateSecretsRetentionRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(GATE_SECRETS_RETENTION_HOURS_KEY)
+      .first<RuntimeSettingRow>();
+    return parseGateSecretsRetention(singleSetting(GATE_SECRETS_RETENTION_HOURS_KEY, row));
+  } catch {
+    return parseGateSecretsRetention(null);
+  }
+}
+
+export const GATE_SECRETS_RETENTION_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.gate_secrets_retention_hours.set', 'runtime', ?3,
+          json_object('before', ${storedBudgetSql("?5", "NULL", GATE_SECRETS_RETENTION_HOURS_MIN, GATE_SECRETS_RETENTION_HOURS_MAX)},
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Set the gate-secrets retention window. A value outside its range refuses the
+ * write (`invalid_value`) with no row and no audit entry; an accepted value is
+ * audited with the actor in ONE batch and returned.
+ */
+export async function setGateSecretsRetentionHours(
+  db: DashboardD1,
+  hours: number,
+  actor: string,
+): Promise<number> {
+  if (!isIntegerIn(hours, GATE_SECRETS_RETENTION_HOURS_MIN, GATE_SECRETS_RETENTION_HOURS_MAX)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      `gate_secrets_retention_hours must be an integer in ${GATE_SECRETS_RETENTION_HOURS_MIN}..${GATE_SECRETS_RETENTION_HOURS_MAX}`,
+    );
+  }
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(GATE_SECRETS_RETENTION_AUDIT_SQL)
+      .bind(
+        crypto.randomUUID(),
+        actor,
+        GATE_SECRETS_RETENTION_HOURS_KEY,
+        hours,
+        GATE_SECRETS_RETENTION_HOURS_KEY,
+        now,
+      ),
+    db
+      .prepare(SYSTEM_UPSERT_SQL)
+      .bind(GATE_SECRETS_RETENTION_HOURS_KEY, String(hours), now, actor),
+  ]);
+  return hours;
+}
+
 /** PK of the low-balance warning threshold: used plus reserved share percentage. */
 export const BILLING_LOW_BALANCE_WARN_PERCENT_KEY = "billing.low_balance_warn_percent";
 /** Absent row: warn once the used plus reserved share reaches 80 percent. */

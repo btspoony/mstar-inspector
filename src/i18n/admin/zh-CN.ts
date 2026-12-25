@@ -163,6 +163,17 @@ export const zhCNAdmin: AdminDictionary = {
       billingGraceCurrent: "下一次逾期事件生效值：{hours} 小时。",
       billingGraceUnreadable:
         "无法读取已存储的逾期宽限期，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      gateSecretsRetentionTitle: "门禁密钥保留时长",
+      gateSecretsRetentionDescription:
+        "终态审查启动记录中的加密门禁密钥在清扫任务清除前保留的小时数。进行中或未结算的审查不会被清除。",
+      gateSecretsRetentionLabel: "保留时长（小时）",
+      gateSecretsRetentionRange: "允许范围：{min}–{max} 小时。超出范围的值会被拒绝。",
+      gateSecretsRetentionSave: "保存",
+      gateSecretsRetentionSaved: "已保存。",
+      gateSecretsRetentionFailed: "修改门禁密钥保留时长失败。",
+      gateSecretsRetentionCurrent: "终态门禁密钥将在 {value} 小时后清除。",
+      gateSecretsRetentionUnreadable:
+        "无法读取已存储的门禁密钥保留时长，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
       billingLowBalanceTitle: "低余额预警",
       billingLowBalanceDescription:
         "工作区已用加预留的额度占总额度的比例达到或超过该值时，会被提示余额不足。修改对之后的阈值检查生效。",

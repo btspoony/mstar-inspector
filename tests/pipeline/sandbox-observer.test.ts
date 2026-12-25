@@ -12,6 +12,7 @@ import type {
   RunTaken,
 } from "../../src/pipeline/sandbox";
 import type { ReviewAttemptProgress } from "../../src/pipeline/review-attempt";
+import type { CapabilityRecord } from "../../packages/shared/src/capability-token";
 import { withFrozenClock } from "../helpers/clock";
 import "../helpers/cloudflare-workers-mock";
 
@@ -434,6 +435,28 @@ describe("observeSandbox transparency", () => {
     );
     expect(await preempted.preempt?.(MARKER, "att-preempt", { graceMs: 2500 })).toBe(outcome);
     expect(seen).toEqual([{ marker: MARKER, attemptId: "att-preempt", graceMs: 2500 }]);
+    expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
+  });
+
+  test("armLlmProxy stays absent when the handle has none and forwards to the handle when it has one", async () => {
+    const attemptId = "att-arm";
+    const plain = observeSandbox(handleOf(), { attemptId, progress: progressOf() });
+    expect(plain.armLlmProxy).toBeUndefined();
+
+    const seen: CapabilityRecord[] = [];
+    const receivers: unknown[] = [];
+    const armed = handleOf({
+      async armLlmProxy(this: ReviewSandbox, record: CapabilityRecord) {
+        receivers.push(this);
+        seen.push(record);
+      },
+    });
+    const observed = observeSandbox(armed, { attemptId, progress: progressOf() });
+    const record = { attemptId } as CapabilityRecord;
+    await observed.armLlmProxy?.(record);
+
+    expect(seen).toEqual([record]);
+    expect(receivers).toEqual([armed]);
     expect(drainSandboxDiagnostics(attemptId)).toEqual([]);
   });
 

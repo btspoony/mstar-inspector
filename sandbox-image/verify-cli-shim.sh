@@ -22,13 +22,13 @@ set -eu
 # The shim the install layer creates; PATH is consulted first so a caller can
 # point the assertion at another install (build-time or a local stub).
 shim="$(command -v mstar || true)"
-[ -n "$shim" ] || shim=/root/.bun/bin/mstar
+[ -n "$shim" ] || shim=/opt/bun-global/bin/mstar
 
 expected="${1:-}"
 if [ -z "$expected" ]; then
   for manifest in \
     "$(dirname "$0")/cli-global/package.json" \
-    /root/.bun/install/global/package.json; do
+    /opt/bun-global/install/global/package.json; do
     [ -f "$manifest" ] || continue
     expected="$(sed -n 's/.*"@mstar-harness\/cli": *"\([0-9][0-9.]*\)".*/\1/p' "$manifest" | head -n 1)"
     if [ -n "$expected" ]; then break; fi

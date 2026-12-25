@@ -47,9 +47,9 @@ export function readBoot(): SpaBoot {
  * Inject the boot script. `<` in JSON is escaped so a display name cannot
  * close the script tag.
  */
-export function injectSpaBoot(html: string, boot: SpaBoot): string {
+export function injectSpaBoot(html: string, boot: SpaBoot, nonce?: string): string {
   const json = JSON.stringify(boot).replaceAll("<", "\\u003c");
-  const tag = `<script>window.__BOOT__=${json};</script>`;
+  const tag = `<script${nonce ? ` nonce="${nonce}"` : ""}>window.__BOOT__=${json};</script>`;
   if (html.includes(SPA_BOOT_MARKER)) return html.replace(SPA_BOOT_MARKER, tag);
   const headClose = html.indexOf("</head>");
   if (headClose !== -1) return `${html.slice(0, headClose)}${tag}${html.slice(headClose)}`;
