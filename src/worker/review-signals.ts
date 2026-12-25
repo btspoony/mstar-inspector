@@ -31,7 +31,7 @@ import type { D1Like } from "../store/types";
  * `next_attempt_ms`, so a row held back by backoff lets younger rows overtake it
  * — the receiver tolerates a success arriving before the failure it recovers.
  */
-export const REVIEW_SIGNAL_OUTBOX_SQL = `SELECT event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
+const REVIEW_SIGNAL_OUTBOX_SQL = `SELECT event_id, kind, cause, stage, app_version, owner, repo, pr_number, head_sha,
             occurred_ms, recorded_ms, settlement, origin, attempts
        FROM review_signal_outbox
       WHERE state = 'pending' AND attempts < ? AND next_attempt_ms <= ?
@@ -39,11 +39,11 @@ export const REVIEW_SIGNAL_OUTBOX_SQL = `SELECT event_id, kind, cause, stage, ap
       LIMIT ?`;
 
 /** Base of the backoff `retry_ms · 2^(attempts−1)` (§4.5 default). */
-export const REVIEW_SIGNAL_RETRY_DEFAULT_MS = 60_000;
+const REVIEW_SIGNAL_RETRY_DEFAULT_MS = 60_000;
 /** Sender attempts before a row is filed `failed` / `exhausted` (§4.5 default). */
-export const REVIEW_SIGNAL_MAX_ATTEMPTS_DEFAULT = 8;
+const REVIEW_SIGNAL_MAX_ATTEMPTS_DEFAULT = 8;
 /** Rows posted per sweep — also the per-statement backfill cap (§4.5 default). */
-export const REVIEW_SIGNAL_OUTBOX_CAP_DEFAULT = 50;
+const REVIEW_SIGNAL_OUTBOX_CAP_DEFAULT = 50;
 /**
  * One backoff step never exceeds this. The ceiling is a sender protocol bound (it
  * keeps a poisoned receiver from parking signals for a day), not a tunable.
@@ -74,7 +74,7 @@ export type ReviewSignalDeps = {
 };
 
 /** Cloudflare Queues' per-`sendBatch` message cap; a larger due set is chunked. */
-export const REVIEW_SIGNAL_QUEUE_BATCH_MAX = 100;
+const REVIEW_SIGNAL_QUEUE_BATCH_MAX = 100;
 
 /**
  * The lane's two warn payloads: one summary per busy sweep (a quiet sweep says
@@ -90,11 +90,11 @@ export type ReviewSignalLogFields =
       unowned_failures: number;
     };
 
-export type ReviewSignalLog = {
+type ReviewSignalLog = {
   warn: (fields: ReviewSignalLogFields, msg?: string) => void;
 };
 
-export type ReviewSignalFlushCounts = { sent: number; failed: number; exhausted: number };
+type ReviewSignalFlushCounts = { sent: number; failed: number; exhausted: number };
 
 /** The generic secret-shape redaction, then cap the line. */
 function signalDetail(error: unknown): string {
@@ -151,7 +151,7 @@ const HANDOFF_FAILURE_EVIDENCE = `(instr(h.settled_effects, '"failure-row"') > 0
        OR EXISTS (SELECT 1 FROM review_failures p WHERE p.id = h.attempt_id || ':parse'))`;
 
 /** Binds: `fromMs`, `toMs`, `nowMs`, `cap`, then `REVIEW_HALT_CODES`. */
-export const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
+const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT h.attempt_id, 'failure',
          COALESCE(${settlementRecordOf("error_code")}, ${parseRowOf("error_code")}),
          COALESCE(${settlementRecordOf("stage")}, ${parseRowOf("stage")}), 'unknown',
@@ -181,7 +181,7 @@ export const REVIEW_SIGNAL_BACKFILL_FAILURES_SQL = `INSERT OR IGNORE INTO review
  * `fromMs`, `toMs`, `nowMs`, `cap` — and runs after the failure pass, whose rows
  * it matches.
  */
-export const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
+const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT h.attempt_id, 'success', NULL, NULL, 'unknown',
          COALESCE(lower(json_extract(h.payload_json, '$.owner')), ''),
          COALESCE(lower(json_extract(h.payload_json, '$.repo')), ''),
@@ -212,7 +212,7 @@ export const REVIEW_SIGNAL_BACKFILL_SUCCESSES_SQL = `INSERT OR IGNORE INTO revie
  * have their own lanes. Binds: `fromIso`, `toIso`, `nowMs`, `cap`, then
  * `REVIEW_HALT_CODES`.
  */
-export const REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
+const REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL = `INSERT OR IGNORE INTO review_signal_outbox ${BACKFILL_COLUMNS}
   SELECT 'rf:' || f.id, 'failure', f.error_code, f.stage, 'unknown', lower(f.owner), lower(f.repo),
          f.pr_number, f.head_sha,
          CAST(ROUND((julianday(f.created_at) - 2440587.5) * 86400000) AS INTEGER),
@@ -228,7 +228,7 @@ export const REVIEW_SIGNAL_BACKFILL_UNOWNED_SQL = `INSERT OR IGNORE INTO review_
      AND NOT EXISTS (SELECT 1 FROM review_signal_outbox o WHERE o.event_id = 'rf:' || f.id)
    LIMIT ?4`;
 
-export type ReviewSignalBackfillCounts = {
+type ReviewSignalBackfillCounts = {
   settled_failures: number;
   successes: number;
   unowned_failures: number;
