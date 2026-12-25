@@ -85,7 +85,7 @@ export function buildLineCommentBody(intent: Pick<LineIntent, "body" | "publicat
   return `${clean}\n\n${lineMarker({ publicationId: intent.publicationId, associationId: intent.associationId })}`;
 }
 
-export type BuildLineIntentInput = {
+type BuildLineIntentInput = {
   findingRowId: string;
   publicationId: string;
   associationId: string;
@@ -256,7 +256,7 @@ query($id: ID!, $before: String) {
   }
 }`;
 
-export type ThreadCapture = {
+type ThreadCapture = {
   thread: {
     id: string;
     isResolved: boolean;
@@ -374,7 +374,7 @@ query($owner: String!, $name: String!, $number: Int!, $before: String) {
   }
 }`;
 
-export type IssueCapture = {
+type IssueCapture = {
   headRefOid: string;
   comments: ThreadCommentEntry[];
   totalCount: number;
@@ -505,7 +505,7 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
   }
 }`;
 
-export type ReviewThreadStub = {
+type ReviewThreadStub = {
   id: string;
   isResolved: boolean;
   isOutdated: boolean;
@@ -517,7 +517,7 @@ export type ReviewThreadStub = {
   rootReviewRestId: string | null;
 };
 
-export type ReviewThreadsCapture = {
+type ReviewThreadsCapture = {
   threads: ReviewThreadStub[];
   complete: boolean;
   headRefOid: string;
@@ -528,7 +528,7 @@ export type ReviewThreadsCapture = {
  * pages of `reviewThreads(first:100, after:cursor)`. Each node contributes
  * its root comment via `comments(first:1)` (the oldest comment IS the root).
  */
-export async function fetchReviewThreads(
+async function fetchReviewThreads(
   octokit: GraphqlOctokit,
   input: { owner: string; repo: string; prNumber: number },
 ): Promise<ReviewThreadsCapture> {
@@ -592,7 +592,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }`;
 
-export type PrReviewStub = {
+type PrReviewStub = {
   id: string;
   fullDatabaseId: string;
   body: string;
@@ -606,7 +606,7 @@ export type PrReviewStub = {
  * review batches"): the PR's last 50 reviews with their bodies (the
  * line-batch marker proof) and commit oids (the original review commit SHA).
  */
-export async function fetchPrReviews(
+async function fetchPrReviews(
   octokit: GraphqlOctokit,
   input: { owner: string; repo: string; prNumber: number },
 ): Promise<PrReviewStub[]> {
@@ -634,7 +634,7 @@ export async function fetchPrReviews(
 
 
 /** Association lease duration (spec §7.7 step-8 parity: 120s, epoch-fenced). */
-export const ASSOCIATION_LEASE_MS = 120_000;
+const ASSOCIATION_LEASE_MS = 120_000;
 
 type AssociationRow = {
   id: string;
@@ -710,7 +710,7 @@ export type DiscoveryResult =
   | { kind: "found"; reviewId: number; commentId: number; threadId: string }
   | { kind: "unknown" | "ambiguous" | "foreign" };
 
-export type ReviewThreadsDeps = {
+type ReviewThreadsDeps = {
   db: D1Like;
   nowMs: () => number;
   getAppIdentity(input: { appId: string; installationId: number }): Promise<{ githubAppId: number; slug: string } | null>;
@@ -950,7 +950,7 @@ async function currentIssueDigest(ctx: AppContext, scope: Scope): Promise<string
  * the expected digest is never refreshed to bless new replies. See the
  * module docblock for the full gate ordering.
  */
-export async function resolveFindingThreadWithDeps(
+async function resolveFindingThreadWithDeps(
   deps: ReviewThreadsDeps,
   input: { scope: Scope; associationId: string; verified: VerifiedResolution },
 ): Promise<ResolveOutcome> {
