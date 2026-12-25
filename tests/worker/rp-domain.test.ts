@@ -270,6 +270,7 @@ describe("the SPA parser applies the same domain", () => {
     provider_workspace: "Default",
     owned: false,
     available: true,
+    scope: "shared",
     multiplier: 1,
     month_used_rp: 0,
     effective_monthly_rp: 1000,

@@ -51,6 +51,7 @@ function chainRow(overrides: Partial<AppChainEntry> & { position: number; bot_id
     provider_workspace: "Acme",
     owned: true,
     available: true,
+    scope: "owned",
     multiplier: 1,
     month_used_rp: 0,
     effective_monthly_rp: null,
@@ -70,10 +71,11 @@ const CHAIN: AppChainEntry[] = [
     name: "Shared Bot",
     provider_workspace: "platform",
     owned: false,
+    scope: "shared",
     month_used_rp: 45,
     effective_monthly_rp: 1000,
   }),
-  chainRow({ position: 3, bot_id: "bot-archived", name: "Archived Bot", owned: false, month_used_rp: 5, archived: true }),
+  chainRow({ position: 3, bot_id: "bot-archived", name: "Archived Bot", owned: false, scope: "shared", month_used_rp: 5, archived: true }),
 ];
 
 const INSTALLATIONS = [{ installation_id: 88123456, account_login: "mallory", seen_at: "2026-11-27 08:14" }];

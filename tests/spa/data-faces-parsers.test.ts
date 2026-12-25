@@ -33,6 +33,7 @@ const chainRow = {
   provider_workspace: "Acme",
   owned: true,
   available: true,
+  scope: "owned",
   multiplier: 1,
   month_used_rp: 40,
   effective_monthly_rp: null,
@@ -139,6 +140,26 @@ describe("parseSettings — chain row archived", () => {
     const { archived: _omitted, ...without } = chainRow;
     expect(parseSettings({ ...settingsPayload, chain: [without] })).toBeNull();
     expect(parseSettings({ ...settingsPayload, chain: [{ ...chainRow, archived: "yes" }] })).toBeNull();
+  });
+});
+
+describe("parseSettings — chain row scope", () => {
+  test("a chain row preserves owned and shared scopes", () => {
+    for (const scope of ["owned", "shared"] as const) {
+      const parsed = parseSettings({ ...settingsPayload, chain: [{ ...chainRow, scope }] });
+      expect(parsed?.chain?.[0]?.scope).toBe(scope);
+    }
+  });
+
+  test("a missing or invalid scope fails the parse", () => {
+    const { scope: _omitted, ...without } = chainRow;
+    expect(parseSettings({ ...settingsPayload, chain: [without] })).toBeNull();
+    for (const bad of ["public", "private", "", null, 1, true]) {
+      expect(
+        parseSettings({ ...settingsPayload, chain: [{ ...chainRow, scope: bad }] }),
+        String(bad),
+      ).toBeNull();
+    }
   });
 });
 

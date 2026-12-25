@@ -360,7 +360,7 @@ function botColumns(
     {
       header: t(locale, "bots.fieldMultiplier"),
       cell: (bot) => (
-        <span className="tabular-nums">×{effectiveMultiplier(bot.owned, bot.scope, bot.multiplier)}</span>
+        <span className="tabular-nums">×{effectiveMultiplier(bot.scope, bot.multiplier)}</span>
       ),
     },
     {

@@ -135,6 +135,60 @@ function readyIdsOf(payload: AppInstallationSetupPayload): string[] {
 }
 
 /**
+ * Merge visible owned draft rows back into the server's `selected_bot_ids` so
+ * hidden non-owned rows on self-hosted keep their original positions without
+ * duplicates. Newly added owned rows follow after the served slots.
+ */
+export function mergeHiddenSelectedIds(
+  payload: AppInstallationSetupPayload,
+  visibleDraft: readonly string[],
+  hiddenIdsOverride?: ReadonlySet<string>,
+): string[] {
+  const ownedIds = new Set(
+    [...payload.bots, ...payload.retained_bots]
+      .filter((bot) => bot.owned)
+      .map((bot) => bot.id),
+  );
+  const hiddenIds =
+    hiddenIdsOverride ?? new Set(payload.selected_bot_ids.filter((id) => !ownedIds.has(id)));
+  const uniqueDraft: string[] = [];
+  const draftSeen = new Set<string>();
+  for (const id of visibleDraft) {
+    if (!draftSeen.has(id)) {
+      draftSeen.add(id);
+      uniqueDraft.push(id);
+    }
+  }
+  if (hiddenIds.size === 0) return uniqueDraft;
+  const draftQueue = uniqueDraft.filter((id) => !hiddenIds.has(id));
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  let draftIndex = 0;
+  for (const id of payload.selected_bot_ids) {
+    if (hiddenIds.has(id)) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
+      continue;
+    }
+    const next = draftQueue[draftIndex++];
+    if (next !== undefined && !seen.has(next)) {
+      seen.add(next);
+      merged.push(next);
+    }
+  }
+  while (draftIndex < draftQueue.length) {
+    const next = draftQueue[draftIndex++];
+    if (next !== undefined && !seen.has(next)) {
+      seen.add(next);
+      merged.push(next);
+    }
+  }
+  return merged;
+}
+
+/**
  * On a fresh streamlined SaaS install the default shared card preselects its draft
  * id. Self-hosted never mounts a shared Bot: only served owned ids enter the draft,
  * defaulting to an already-ready owned Bot when the served chain is empty.
@@ -1049,6 +1103,10 @@ export function AppInstallationFlow({
   // refresh compares against it, so a Bot the server already offered — and the
   // reader declined — is never mistaken for one that just became ready.
   const servedReady = useRef<Set<string>>(new Set());
+  // Hidden non-owned ids reported by the latest confirm response, preventing a
+  // newly created owned Bot (not yet in `payload.bots`) from being treated as
+  // hidden and resurrected if removed before the next confirm.
+  const confirmedHiddenIds = useRef<Set<string> | null>(null);
   const addressed = useRef(base);
   addressed.current = base;
   const load = useCallback(async (): Promise<void> => {
@@ -1061,6 +1119,7 @@ export function AppInstallationFlow({
       return;
     }
     servedReady.current = new Set(readyIdsOf(payload));
+    confirmedHiddenIds.current = null;
     setRead({ kind: "ok", payload });
     // The served chain preselects the draft; nothing is written until the
     // reader confirms.
@@ -1132,6 +1191,7 @@ export function AppInstallationFlow({
       return;
     }
     servedReady.current = new Set(readyIdsOf(payload));
+    confirmedHiddenIds.current = null;
     setRead({ kind: "ok", payload });
     setDraft(initialInstallationDraft(payload, readBoot().deploymentMode === "self-hosted"));
     setNotice(null);
@@ -1161,6 +1221,7 @@ export function AppInstallationFlow({
   // this panel nor clear the flag this visit owns.
   useEffect(() => {
     ownership.retire();
+    confirmedHiddenIds.current = null;
     setBusy(false);
     setNotice(null);
     setConfigBotId(null);
@@ -1175,13 +1236,17 @@ export function AppInstallationFlow({
   }, []);
   const confirm = useCallback(async (): Promise<void> => {
     if (read.kind !== "ok") return;
+    const selfHosted = readBoot().deploymentMode === "self-hosted";
+    const botIds = selfHosted
+      ? mergeHiddenSelectedIds(read.payload, draft, confirmedHiddenIds.current ?? undefined)
+      : draft;
     const request = ownership.begin();
     const isCurrent = (): boolean => ownership.owns(request) && apiBase() === addressed.current;
     setBusy(true);
     setNotice(null);
     try {
       const answer = await patchJson(`${base}/api/apps/${githubAppId}/chain`, {
-        botIds: draft,
+        botIds,
         confirmInstallation: true,
       });
       if (!isCurrent()) return;
@@ -1204,6 +1269,9 @@ export function AppInstallationFlow({
         });
         return;
       }
+      confirmedHiddenIds.current = new Set(
+        parsed.chain.filter((row) => !row.owned).map((row) => row.bot_id),
+      );
       setRead({
         kind: "ok",
         payload: {
@@ -1212,7 +1280,11 @@ export function AppInstallationFlow({
           selected_bot_ids: parsed.chain.map((row) => row.bot_id),
         },
       });
-      setDraft(parsed.chain.map((row) => row.bot_id));
+      setDraft(
+        selfHosted
+          ? parsed.chain.filter((row) => row.owned).map((row) => row.bot_id)
+          : parsed.chain.map((row) => row.bot_id),
+      );
       // Only the server's own `installed` state completes the flow. A saved
       // selection that still reads unfinished keeps the panel open on the
       // steps that remain, so the reader is never told the App is installed

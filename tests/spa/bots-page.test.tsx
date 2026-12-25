@@ -10,6 +10,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import { BotsPage, BotsView, CreateBotDialog, type BotsReadState } from "../../src/spa/pages/BotsPage";
+import { effectiveMultiplier } from "../../src/spa/pages/credits";
 import { formatCreditMicros, type ReviewEstimates, type SharedBotEligibility, type UsableBotsPayload } from "../../src/spa/pages/data";
 import { PREFETCH_INTENT_MS } from "../../src/spa/query-cache";
 import { withLocation } from "./browser-stub";
@@ -772,6 +773,13 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
     expect(rowFor(shared.name)).toContain("×4");
     // usageCeilingDisplay survives next to the new cost column.
     expect(rowFor(shared.name)).toContain("0.09 / 5.00");
+  });
+
+  test("effectiveMultiplier returns stored factor for shared and 1 for owned", () => {
+    expect(effectiveMultiplier("shared", 0.6)).toBe(0.6);
+    expect(effectiveMultiplier("shared", 4)).toBe(4);
+    expect(effectiveMultiplier("owned", 3)).toBe(1);
+    expect(effectiveMultiplier("owned", 0.6)).toBe(1);
   });
 });
 

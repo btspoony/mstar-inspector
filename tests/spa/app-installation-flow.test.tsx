@@ -22,6 +22,7 @@ import {
   AppInstallationFlow,
   ContinueInstallationCta,
   InstallationFlowView,
+  mergeHiddenSelectedIds,
 } from "../../src/spa/pages/AppInstallationFlow";
 import { parseInstallIntent, withoutInstallIntent } from "../../src/spa/pages/app-install-intent";
 import {
@@ -201,6 +202,7 @@ function chainAnswer(botIds: string[], installation: AppInstallation = INSTALLED
       provider_workspace: "Acme",
       owned: true,
       available: true,
+      scope: "owned" as const,
       multiplier: 1,
       month_used_rp: 0,
       effective_monthly_rp: null,
@@ -3728,6 +3730,406 @@ describe("CP2 memo-002 installation flow parity", () => {
     }
   });
 
+  test("self-hosted confirm preserves hidden non-owned shared chain rows in original position", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedBot = readyChoice("shared-hidden", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const ownedBot = readyChoice("own-ready", {
+      name: "Own Ready",
+      owned: true,
+      can_manage: true,
+      eligible: true,
+    });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 2 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: ["shared-hidden", "own-ready"],
+      bots: [sharedBot, ownedBot],
+    };
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", memberships: [] };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: boot });
+    const patchBodies: unknown[] = [];
+    let installed = false;
+    const makeChainResponse = (installation: AppInstallation) => ({
+      saved: true,
+      refresh_needed: false,
+      chain: [
+        {
+          position: 1,
+          bot_id: "shared-hidden",
+          name: "Official Shared",
+          description: null,
+          provider_workspace: "Official",
+          owned: false,
+          available: true,
+          scope: "shared" as const,
+          multiplier: 1,
+          month_used_rp: 0,
+          effective_monthly_rp: null,
+          archived: false,
+          default_chain: null,
+          runtime: "omp",
+        },
+        {
+          position: 2,
+          bot_id: "own-ready",
+          name: "Own Ready",
+          description: null,
+          provider_workspace: "Acme",
+          owned: true,
+          available: true,
+          scope: "owned" as const,
+          multiplier: 1,
+          month_used_rp: 0,
+          effective_monthly_rp: null,
+          archived: false,
+          default_chain: null,
+          runtime: "omp",
+        },
+      ],
+      installation,
+    });
+    const pendingInstall: AppInstallation = {
+      state: "pending",
+      next_step: "bots",
+      confirmed: false,
+      ready_bot_count: 2,
+    };
+    const installedState: AppInstallation = {
+      state: "installed",
+      next_step: null,
+      confirmed: true,
+      ready_bot_count: 2,
+    };
+    const stub = stubFetch({
+      setup: () => json(raw),
+      patch: (_url, body) => {
+        patchBodies.push(body);
+        const installation = patchBodies.length === 1 ? pendingInstall : installedState;
+        return json(makeChainResponse(installation));
+      },
+    });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const draftIds = () =>
+      [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) =>
+        row.getAttribute("data-bot-id"),
+      );
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {
+              installed = true;
+            },
+          }),
+        ),
+      );
+      await settle();
+      expect(draftIds()).toEqual(["own-ready"]);
+
+      const confirm = () =>
+        [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+        ) as HTMLButtonElement | undefined;
+      expect(confirm()?.disabled).toBe(false);
+
+      // Pending response keeps the hidden shared row out of the visible self-hosted draft.
+      await clickNode(confirm());
+      expect(patchBodies[0]).toEqual({
+        botIds: ["shared-hidden", "own-ready"],
+        confirmInstallation: true,
+      });
+      expect(installed).toBe(false);
+      expect(draftIds()).toEqual(["own-ready"]);
+      expect(confirm()?.disabled).toBe(false);
+
+      // Second confirm completes with the full chain still intact.
+      await clickNode(confirm());
+      expect(patchBodies[1]).toEqual({
+        botIds: ["shared-hidden", "own-ready"],
+        confirmInstallation: true,
+      });
+      expect(installed).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
+  test("mergeHiddenSelectedIds deduplicates visibleDraft upfront so hidden rows keep their slots", () => {
+    const sharedHidden = readyChoice("shared-hidden", { owned: false, can_manage: false, eligible: true });
+    const own1 = readyChoice("own-1");
+    const own2 = readyChoice("own-2");
+
+    const withMiddleHidden = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 3 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      selected_bot_ids: ["own-1", "shared-hidden", "own-2"],
+      bots: [own1, sharedHidden, own2],
+    });
+    expect(mergeHiddenSelectedIds(withMiddleHidden, ["own-1", "own-1", "own-2"])).toEqual([
+      "own-1",
+      "shared-hidden",
+      "own-2",
+    ]);
+
+    const withTrailingHidden = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 3 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      selected_bot_ids: ["own-1", "own-2", "shared-hidden"],
+      bots: [own1, own2, sharedHidden],
+    });
+    expect(mergeHiddenSelectedIds(withTrailingHidden, ["own-1", "own-1", "own-2"])).toEqual([
+      "own-1",
+      "own-2",
+      "shared-hidden",
+    ]);
+
+    const withoutHidden = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 2 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      selected_bot_ids: ["own-1", "own-2"],
+      bots: [own1, own2],
+    });
+    expect(mergeHiddenSelectedIds(withoutHidden, ["own-1", "own-1", "own-2"])).toEqual([
+      "own-1",
+      "own-2",
+    ]);
+  });
+
+  test("self-hosted pending save does not resurrect a newly created owned Bot removed before next confirm", async () => {
+    const shElig: SharedBotEligibility = {
+      allowed: true,
+      reason: "not_in_plan",
+      minGithubAgeDays: 0,
+      currentAccountAgeDays: null,
+      remainingDays: null,
+    };
+    const sharedBot = readyChoice("shared-hidden", {
+      name: "Official Shared",
+      owned: false,
+      can_manage: false,
+      eligible: true,
+    });
+    const ownExisting = readyChoice("own-existing", {
+      name: "Own Existing",
+      owned: true,
+      can_manage: true,
+      eligible: true,
+    });
+    const raw = {
+      ...memberStreamlinedRaw(),
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 2 },
+      }),
+      can_manage: true,
+      shared_bot_allowed: true,
+      shared_bot_eligibility: shElig,
+      review_estimates: null,
+      selected_bot_ids: ["shared-hidden", "own-existing"],
+      bots: [sharedBot, ownExisting],
+    };
+    const boot: SpaBoot = { ...BOOT, deploymentMode: "self-hosted", memberships: [] };
+    const { win, cleanup } = installDom(`http://localhost/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`);
+    Object.assign(win, { __BOOT__: boot });
+    const patchBodies: unknown[] = [];
+    let installed = false;
+    let setupCall = 0;
+    const pendingRefresh = new Promise<Response>(() => {});
+    const pendingInstall: AppInstallation = {
+      state: "pending",
+      next_step: "bots",
+      confirmed: false,
+      ready_bot_count: 2,
+    };
+    const installedState: AppInstallation = {
+      state: "installed",
+      next_step: null,
+      confirmed: true,
+      ready_bot_count: 2,
+    };
+    const chainRow = (position: number, botId: string, name: string, owned: boolean) => ({
+      position,
+      bot_id: botId,
+      name,
+      description: null,
+      provider_workspace: owned ? "Acme" : "Official",
+      owned,
+      available: true,
+      scope: owned ? ("owned" as const) : ("shared" as const),
+      multiplier: 1,
+      month_used_rp: 0,
+      effective_monthly_rp: null,
+      archived: false,
+      default_chain: null,
+      runtime: "omp",
+    });
+    const stub = stubFetch({
+      // Keep the post-create refreshReadiness pending so payload.bots still omits bot-quick-sh.
+      setup: () => (setupCall++ === 0 ? json(raw) : pendingRefresh),
+      post: (url) =>
+        url.endsWith("/quick-setup/verify")
+          ? json({ ok: true, models: ["model-alpha"], defaultModel: "model-alpha" })
+          : json({
+              id: "bot-quick-sh",
+              name: "Self-hosted Quick Bot",
+              readiness: { ready: true, reason: null },
+              defaultChain: "model-alpha",
+            }),
+      patch: (_url, body) => {
+        patchBodies.push(body);
+        if (patchBodies.length === 1) {
+          return json({
+            saved: true,
+            refresh_needed: false,
+            chain: [
+              chainRow(1, "shared-hidden", "Official Shared", false),
+              chainRow(2, "bot-quick-sh", "Self-hosted Quick Bot", true),
+            ],
+            installation: pendingInstall,
+          });
+        }
+        return json({
+          saved: true,
+          refresh_needed: false,
+          chain: [
+            chainRow(1, "shared-hidden", "Official Shared", false),
+            chainRow(2, "own-existing", "Own Existing", true),
+          ],
+          installation: installedState,
+        });
+      },
+    });
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = async () => {
+      for (let flush = 0; flush < 8; flush += 1) await act(async () => {});
+    };
+    const clickNode = async (node: unknown) => {
+      await act(async () => {
+        (node as { dispatchEvent?: (event: unknown) => unknown } | null)?.dispatchEvent?.(
+          new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+        );
+      });
+      await settle();
+    };
+    const draftIds = () =>
+      [...container.querySelectorAll('[data-slot="install-draft-row"]')].map((row) =>
+        row.getAttribute("data-bot-id"),
+      );
+    const confirm = () =>
+      [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === t("en", "apps.installFlow.confirm"),
+      ) as HTMLButtonElement | undefined;
+    try {
+      await act(async () =>
+        root.render(
+          createElement(AppInstallationFlow, {
+            locale: "en",
+            base: `/dashboard/${WORKSPACE_REF}`,
+            githubAppId: GITHUB_ID,
+            onClose: () => {},
+            onInstalled: () => {
+              installed = true;
+            },
+          }),
+        ),
+      );
+      await settle();
+      expect(draftIds()).toEqual(["own-existing"]);
+
+      // Toggle new Quick Setup form and create bot-quick-sh (refreshReadiness stays pending).
+      const toggleBtn = container.querySelector('[data-slot="toggle-new-byok-form"]');
+      expect(toggleBtn).not.toBeNull();
+      await clickNode(toggleBtn);
+
+      const input = container.querySelector('input[data-slot="quick-setup-api-key"]') as unknown as HTMLInputElement;
+      const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setter?.call(input, "sk-selfhosted-key");
+        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      await clickNode(container.querySelector('button[data-slot="quick-setup-verify"]'));
+      await clickNode(container.querySelector('button[data-slot="quick-setup-create"]'));
+
+      expect(draftIds()).toEqual(["bot-quick-sh"]);
+      await clickNode(confirm());
+      expect(patchBodies[0]).toEqual({
+        botIds: ["shared-hidden", "bot-quick-sh"],
+        confirmInstallation: true,
+      });
+      expect(installed).toBe(false);
+
+      // Remove the newly created owned Bot (its aria-label uses its id while absent from payload.bots)
+      // and switch back to the existing owned Bot.
+      const removeCreated = [...container.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-label") === t("en", "apps.chain.removeBot", { bot: "bot-quick-sh" }),
+      );
+      expect(removeCreated).toBeDefined();
+      await clickNode(removeCreated);
+      const useExisting = container.querySelector('[data-slot="use-existing-byok"]');
+      expect(useExisting).not.toBeNull();
+      await clickNode(useExisting);
+      expect(draftIds()).toEqual(["own-existing"]);
+
+      await clickNode(confirm());
+      expect(patchBodies[1]).toEqual({
+        botIds: ["shared-hidden", "own-existing"],
+        confirmInstallation: true,
+      });
+      expect(installed).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      stub.restore();
+      cleanup();
+    }
+  });
+
   test("InstalledChainSection self-hosted hides shared rows and the Credits column", () => {
     const chain = [
       {
@@ -3738,6 +4140,7 @@ describe("CP2 memo-002 installation flow parity", () => {
         provider_workspace: "Platform",
         owned: false,
         available: true,
+        scope: "shared" as const,
         multiplier: 0.6,
         month_used_rp: 4500,
         effective_monthly_rp: null,
@@ -3753,6 +4156,7 @@ describe("CP2 memo-002 installation flow parity", () => {
         provider_workspace: "Acme",
         owned: true,
         available: true,
+        scope: "owned" as const,
         multiplier: 1,
         month_used_rp: 6200,
         effective_monthly_rp: null,

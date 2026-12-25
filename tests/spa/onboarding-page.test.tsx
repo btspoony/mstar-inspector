@@ -979,29 +979,56 @@ describe("OnboardingPage scenarios", () => {
   });
 
   test("member-readonly (admit-state 401/403 for member): read-only notice, all inputs/buttons disabled, zero writes", async () => {
-    const calls = stubFetch((call) => {
-      if (call.url.includes("/api/setup/admit-state")) {
-        return { status: 403, body: { error: "forbidden" } };
+    for (const locale of ["en", "zh_CN"] as const) {
+      const calls = stubFetch((call) => {
+        if (call.url.includes("/api/setup/admit-state")) {
+          return { status: 403, body: { error: "forbidden" } };
+        }
+        if (call.url.includes("/installation-setup")) {
+          return { status: 200, body: makeSetupBody({ canManage: false }) };
+        }
+        return { status: 200, body: {} };
+      });
+      const m = await mount(
+        makeBoot({
+          locale,
+          memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
+        }),
+      );
+      const readOnlyCopy = t(locale, "onboarding.page.readOnlyNotice");
+      const fullText = m.container.textContent ?? "";
+      expect(m.container.querySelector('[data-slot="onboarding-readonly"]')).not.toBeNull();
+      const notice = m.container.querySelector('[data-slot="onboarding-readonly"]')?.textContent ?? "";
+      expect(notice).toContain(readOnlyCopy);
+      expect(notice).not.toMatch(/repositories/i);
+      // Verbatim readOnlyNotice appears exactly once (no duplicate inside Section B).
+      expect(fullText.split(readOnlyCopy)).toHaveLength(2);
+      const reposPlaceholder = m.container.querySelector('[data-slot="onboarding-repos-readonly"]');
+      expect(reposPlaceholder?.textContent).toBe(t(locale, "onboarding.page.reposHiddenReadOnly"));
+      expect(reposPlaceholder?.textContent).not.toContain(readOnlyCopy);
+      // Action bar shows subtle permission hint when !canManage (distinct from owner/admin submit hints).
+      const permissionHint = m.container.querySelector('[data-slot="onboarding-readonly-hint"]');
+      expect(permissionHint?.textContent).toBe(t(locale, "onboarding.page.actionBarReadOnlyHint"));
+      expect(m.container.querySelector('[data-slot="onboarding-submit-hint"]')).toBeNull();
+      // OD-002 invariants: 0 checkboxes, 0 enabled write controls, 0 POSTs.
+      expect(checkboxes(m.container)).toHaveLength(0);
+      expect(submitButton(m.container).disabled).toBe(true);
+      for (const input of [...m.container.querySelectorAll("input")]) {
+        expect((input as HTMLInputElement).disabled).toBe(true);
       }
-      if (call.url.includes("/installation-setup")) {
-        return { status: 200, body: makeSetupBody({ canManage: false }) };
+      for (const button of [...m.container.querySelectorAll("button")]) {
+        expect((button as HTMLButtonElement).disabled).toBe(true);
       }
-      return { status: 200, body: {} };
-    });
-    const m = await mount(makeBoot({ memberships: [{ id: "ws-1", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }] }));
-    expect(m.container.querySelector('[data-slot="onboarding-readonly"]')).not.toBeNull();
-    const notice = m.container.querySelector('[data-slot="onboarding-readonly"]')?.textContent ?? "";
-    expect(notice).toContain(t("en", "onboarding.page.readOnlyNotice"));
-    expect(notice).not.toMatch(/repositories/i);
-    expect(submitButton(m.container).disabled).toBe(true);
-    for (const input of [...m.container.querySelectorAll("input")]) {
-      expect((input as HTMLInputElement).disabled).toBe(true);
+      await click(submitButton(m.container));
+      expect(calls.filter((c) => c.method !== "GET")).toHaveLength(0);
     }
-    for (const button of [...m.container.querySelectorAll("button")]) {
-      expect((button as HTMLButtonElement).disabled).toBe(true);
-    }
-    await click(submitButton(m.container));
-    expect(calls.filter((c) => c.method !== "GET")).toHaveLength(0);
+
+    // Absent when canManage is true.
+    defaultFetch({});
+    const manager = await mount(makeBoot());
+    expect(manager.container.querySelector('[data-slot="onboarding-readonly"]')).toBeNull();
+    expect(manager.container.querySelector('[data-slot="onboarding-repos-readonly"]')).toBeNull();
+    expect(manager.container.querySelector('[data-slot="onboarding-readonly-hint"]')).toBeNull();
   });
 
   test("member-readonly with admit list: repo checkboxes disabled and zero writes", async () => {

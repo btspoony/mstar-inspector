@@ -2842,6 +2842,7 @@ async function appListResponse(
           provider_workspace: bot.providerWorkspace,
           owned: bot.owned,
           available: bot.available,
+          scope: bot.scope,
           multiplier: bot.multiplier,
           month_used_rp: spend.get(bot.botId) ?? 0,
           effective_monthly_rp: bot.effectiveMonthlyRp,
@@ -3354,6 +3355,7 @@ const appDetailSettingsRoute = async (c: DashboardContext) => {
       provider_workspace: bot.providerWorkspace,
       owned: bot.owned,
       available: bot.available,
+      scope: bot.scope,
       multiplier: bot.multiplier,
       month_used_rp: spend.get(bot.botId) ?? 0,
       effective_monthly_rp: bot.effectiveMonthlyRp,
@@ -6328,6 +6330,7 @@ export type AppChainEntry = {
   provider_workspace: string;
   owned: boolean;
   available: boolean;
+  scope: BotScope;
   multiplier: number;
   month_used_rp: number;
   effective_monthly_rp: number | null;
@@ -6364,6 +6367,7 @@ async function appChainRead(
     provider_workspace: bot.providerWorkspace,
     owned: bot.owned,
     available: bot.available,
+    scope: bot.scope,
     multiplier: bot.multiplier,
     month_used_rp: spend.get(bot.botId) ?? 0,
     effective_monthly_rp: bot.effectiveMonthlyRp,

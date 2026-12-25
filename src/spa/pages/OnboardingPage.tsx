@@ -519,7 +519,9 @@ function OnboardingView({
         </div>
 
         {admit === null ? (
-          <p className="text-sm text-muted-foreground">{t(locale, "onboarding.page.readOnlyNotice")}</p>
+          <p data-slot="onboarding-repos-readonly" className="text-sm text-muted-foreground">
+            {t(locale, "onboarding.page.reposHiddenReadOnly")}
+          </p>
         ) : admit.status === "expired" ? (
           <div
             data-slot="onboarding-expired"
@@ -653,11 +655,15 @@ function OnboardingView({
       </section>
 
       <div className="flex flex-wrap items-center justify-end gap-3 border-t border-(--border-subtle) pt-4">
-        {canManage && (admit?.status === "expired" || admit?.status === "fallback_required") ? (
+        {!canManage ? (
+          <p data-slot="onboarding-readonly-hint" className="text-xs text-muted-foreground">
+            {t(locale, "onboarding.page.actionBarReadOnlyHint")}
+          </p>
+        ) : admit?.status === "expired" || admit?.status === "fallback_required" ? (
           <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
             {t(locale, "onboarding.page.submitHintTicketExpired")}
           </p>
-        ) : canManage && (!botReady || (admit?.status === "ready" && repoIds.length === 0)) ? (
+        ) : !botReady || (admit?.status === "ready" && repoIds.length === 0) ? (
           <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
             {botReady
               ? t(locale, "onboarding.page.submitHintNoRepo")
@@ -668,7 +674,7 @@ function OnboardingView({
                     : "onboarding.page.submitHintSharedUnavailable",
                 )}
           </p>
-        ) : canManage && admit?.status === "ready" && botReady && repoIds.length > 0 && willBindName ? (
+        ) : admit?.status === "ready" && botReady && repoIds.length > 0 && willBindName ? (
           <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
             {t(locale, "onboarding.page.willBind", { name: willBindName })}
           </p>

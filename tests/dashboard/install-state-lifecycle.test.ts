@@ -475,6 +475,7 @@ describe("the chain read batches its spend", () => {
         providerWorkspace: OTHER,
         owned: false,
         available: true,
+        scope: "shared",
         multiplier: 2.5,
         effectiveMonthlyRp: null,
         archived: false,
@@ -487,6 +488,7 @@ describe("the chain read batches its spend", () => {
     db.raw.run("UPDATE review_bots SET scope = 'owned' WHERE id = 'app-a'");
     const revoked = (await createReviewBotsStore(db).listInstallChainBots(OWNER)).get("app-a")!;
     expect(revoked[0]!.available).toBe(false);
+    expect(revoked[0]!.scope).toBe("owned");
     db.raw.close();
   });
 

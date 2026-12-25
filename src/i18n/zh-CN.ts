@@ -324,6 +324,8 @@ export const zhCN: WorkspaceDictionary = {
       sectionRepos: "B. 确认启用审查的仓库",
       selectedCount: "已选 {selected} / {total}",
       readOnlyNotice: "当前为 Member 只读视图：您可以查看 Bot 选项，但仅工作区所有者或管理员可以确认启用。",
+      reposHiddenReadOnly: "只读成员视图不显示仓库列表。",
+      actionBarReadOnlyHint: "需要所有者或管理员权限",
       largeReposNotice:
         "检测到 {count} 个管理员仓库：默认不预勾选，请搜索并选择要启用的仓库。",
       filterRepos: "搜索仓库名称",

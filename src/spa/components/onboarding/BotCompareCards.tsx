@@ -256,7 +256,7 @@ export function BotCompareCards({
           {sharedBotMultiplier !== null && sharedBotMultiplier !== undefined ? (
             <>
               <span data-slot="shared-multiplier" className="tabular-nums">
-                ×{effectiveMultiplier(false, "shared", sharedBotMultiplier)}
+                ×{effectiveMultiplier("shared", sharedBotMultiplier)}
               </span>
               {" · "}
             </>

@@ -95,6 +95,7 @@ function chainRow(overrides: Partial<AppChainEntry> & { position: number; bot_id
     provider_workspace: "ws_0123456789abcdefghijkl",
     owned: true,
     available: true,
+    scope: "owned",
     multiplier: 1,
     month_used_rp: 0,
     effective_monthly_rp: null,
@@ -1263,7 +1264,7 @@ describe("the creator face carries no chain (ADR)", () => {
     const markup = renderDetail(
       {
         ...identityPayload,
-        chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, multiplier: 1.5 })],
+        chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, scope: "shared", multiplier: 1.5 })],
       },
     );
     expect(markup).not.toContain('data-slot="app-chain"');
@@ -1277,7 +1278,7 @@ describe("the creator face carries no chain (ADR)", () => {
     const markup = renderDetail(
       {
         ...managePayload,
-        chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, multiplier: 1.5 })],
+        chain: [chainRow({ position: 1, bot_id: "bot-a", name: "Mstar Standard", owned: false, scope: "shared", multiplier: 1.5 })],
       },
     );
     expect(markup).not.toContain('data-slot="app-chain"');

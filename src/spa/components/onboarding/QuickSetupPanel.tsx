@@ -1,5 +1,5 @@
 import { Button, Input } from "@design-system";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { t, type Locale } from "../../../i18n";
 import { postJson } from "../../api";
 import {
@@ -51,15 +51,24 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
   const [error, setError] = useState<PanelError | null>(null);
   const [busy, setBusy] = useState<"verify" | "create" | null>(null);
   const [created, setCreated] = useState(false);
+  const verifySeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      verifySeqRef.current += 1;
+    };
+  }, []);
 
   const isCustom = providerId === "custom";
   const customBody = isCustom ? { custom: { api: customApi, baseUrl } } : {};
 
   function resetVerified(): void {
+    verifySeqRef.current += 1;
     setModels(null);
     setModelId("");
     setError(null);
     setCreated(false);
+    setBusy((prev) => (prev === "verify" ? null : prev));
   }
 
   async function runVerify() {
@@ -68,6 +77,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
       setError({ source: "baseUrl" });
       return;
     }
+    const seq = ++verifySeqRef.current;
     setBusy("verify");
     try {
       const { status, body } = await postJson(`${base}/api/review-bots/quick-setup/verify`, {
@@ -75,6 +85,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
         apiKey,
         ...customBody,
       });
+      if (seq !== verifySeqRef.current) return;
       let raw: unknown = null;
       try {
         raw = JSON.parse(body);
@@ -84,16 +95,19 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
       const parsed = parseQuickSetupVerify(raw);
       if (status >= 200 && status < 300 && parsed?.ok === true) {
         setModels(parsed.models);
-        setModelId(parsed.defaultModel);
+        setModelId((prev) => (prev !== "" && parsed.models.includes(prev) ? prev : parsed.defaultModel));
         setError(null);
       } else {
         const reason = parsed && !parsed.ok ? parsed.reason : "other";
         setError({ source: "verify", kind: quickSetupFailureClass(reason) });
       }
     } catch {
+      if (seq !== verifySeqRef.current) return;
       setError({ source: "verify", kind: "unreachable" });
     } finally {
-      setBusy(null);
+      if (seq === verifySeqRef.current) {
+        setBusy(null);
+      }
     }
   }
 
