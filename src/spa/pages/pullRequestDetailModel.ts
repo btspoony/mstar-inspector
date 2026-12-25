@@ -45,7 +45,7 @@ export const SEVERITY_FILTER_OPTIONS = [
 /** A tone a severity bucket can wear. */
 export type SeverityTone = "danger" | "warn" | "neutral";
 
-export type SeverityGroup = {
+type SeverityGroup = {
   key: string;
   label: string;
   tone: SeverityTone;
@@ -89,7 +89,7 @@ export function severityGroups(
 }
 
 /** One rendered `label count` pair on a review row's second line. */
-export type ReviewClassCount = { key: string; label: string; count: number };
+type ReviewClassCount = { key: string; label: string; count: number };
 
 /**
  * A review round's tally as the row's second line reads it: the merge-class
@@ -219,13 +219,13 @@ export function copyOutcomeLabel(
  * renders `TIMELINE_LIMIT + 1` rows when the history fits the cap and
  * `TIMELINE_LIMIT + 2` at most, which is the DOM the cap tests pin.
  */
-export const TIMELINE_LIMIT = 7;
+const TIMELINE_LIMIT = 7;
 
 /** How long the copy action's outcome stays on the button before it reverts. */
 export const COPY_OUTCOME_MS = 2000;
 
 /** One merged activity row: a review, a failure, or the PR's first sighting. */
-export type ActivityEntry = {
+type ActivityEntry = {
   at: string;
   key: string;
   tone: ActivityTone;
@@ -238,7 +238,7 @@ export type ActivityEntry = {
  * dropped; it describes events NEWER than the first sighting, so it sits
  * directly above that row rather than under it.
  */
-export type TimelineRow = ActivityEntry | { key: "timeline-truncated"; hidden: number };
+type TimelineRow = ActivityEntry | { key: "timeline-truncated"; hidden: number };
 
 /**
  * Derive the aside timeline from the LOADED pages: the merged review/failure

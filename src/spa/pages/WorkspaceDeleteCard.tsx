@@ -19,7 +19,7 @@ import type { WorkspaceRole } from "./data";
 import { NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 
 /** The delete route's answer: status plus the `error` code its JSON body names. */
-export type DeleteOutcome = { status: number; error: string | null };
+type DeleteOutcome = { status: number; error: string | null };
 
 /**
  * What a refused delete must say and do next — the ONE owner of the refusal
@@ -34,7 +34,7 @@ export type DeleteOutcome = { status: number; error: string | null };
  * entry stays for a later attempt once the designation moves. Everything else
  * keeps the generic retry copy and the page untouched.
  */
-export type DeleteRefusal =
+type DeleteRefusal =
   | { next: "leave" }
   | { next: "retire"; kind: NoticeKind; key: "workspace.deleteNotOwner" }
   | {

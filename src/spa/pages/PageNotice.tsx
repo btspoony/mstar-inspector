@@ -41,7 +41,7 @@ export function PageNotice({
  */
 export type OpNotice = { kind: NoticeKind; message: string };
 
-export const SUCCESS_NOTICE_LIFETIME_MS = 3000;
+const SUCCESS_NOTICE_LIFETIME_MS = 3000;
 
 export function NoticeRegion({ notice }: { notice: OpNotice | null }) {
   const [timedOut, setTimedOut] = useState(false);
