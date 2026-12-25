@@ -25,11 +25,12 @@ export const ATTEMPT_EVENT_SOURCES = Object.freeze([
   "check",
   "reconcile",
   "log",
+  "proxy",
 ] as const);
 export type AttemptEventSource = (typeof ATTEMPT_EVENT_SOURCES)[number];
 
 /**
- * The catalog's 54 unique names. `side_store_fault`, `consumer_settings_degraded`
+ * The catalog's 55 unique names. `side_store_fault`, `consumer_settings_degraded`
  * and `check_update_finished` have more than one `source`; the emit point picks
  * it, the name is stored once.
  *
@@ -93,6 +94,7 @@ const ATTEMPT_EVENT_NAMES = Object.freeze([
   "reconcile_publication_finished",
   "side_store_fault",
   "log_budget_exhausted",
+  "proxy_key_attempt",
 ] as const);
 export type AttemptEventName = (typeof ATTEMPT_EVENT_NAMES)[number];
 
@@ -183,6 +185,25 @@ const WORKFLOW_PERSISTED_STATES = Object.freeze(["persisted", "unknown"] as cons
 /** Whether the pre-return checkpoint itself reached the store. */
 const WORKFLOW_CHECKPOINT_STATES = Object.freeze(["recorded", "refused"] as const);
 
+/** Closed reason set for `proxy_key_attempt.reason`; an off-vocabulary value refuses the event. */
+export const PROXY_KEY_ATTEMPT_REASONS = Object.freeze([
+  "http_401",
+  "http_403",
+  "http_429",
+  "http_5xx",
+  "connect_reset",
+  "bad_request",
+  "context_length",
+  "post_first_byte",
+  "cooldown",
+  "pool_empty",
+  "deadline",
+  "capability_invalid",
+  "scrub_failed",
+  "ok",
+] as const);
+export type ProxyKeyAttemptReason = (typeof PROXY_KEY_ATTEMPT_REASONS)[number];
+
 /**
  * The closed `data` enums of the catalog. A present value outside its set
  * refuses the whole event; an absent or `null` value is the caller's "not
@@ -268,7 +289,9 @@ const ATTEMPT_EVENT_DATA_ENUMS: Partial<Record<AttemptEventName, Record<string, 
   },
   workflow_settlement_finished: { kind: ["ok", "unknown", "budget-exhausted"] },
   workflow_successor_recorded: { outcome: ["enqueued", "owed", "none"] },
+  // Optional `key_ids: string[]` (ordered 16-hex) rides only on `accepted` events.
   workflow_credential_pool: { state: ["accepted", "dropped", "empty"] },
+  proxy_key_attempt: { reason: PROXY_KEY_ATTEMPT_REASONS },
   workflow_input_capture: {
     input: [
       "report_context",
@@ -483,6 +506,24 @@ const MAX_DATA_DEPTH = 4;
 /** Optional non-negative safe-integer `data` fields per event; absent or null means not applicable. */
 const ATTEMPT_EVENT_DATA_INTEGERS: Partial<Record<AttemptEventName, readonly string[]>> = {
   webhook_enqueued: ["coordinator_generation"],
+  proxy_key_attempt: [
+    "key_index",
+    "key_attempt",
+    "pool_size",
+    "status",
+    "cooldown_until_ms",
+    "fallback_reserve_remaining_ms",
+  ],
+};
+
+/** Present non-null scalar `data` fields whose whole value must match a pattern (16-hex key ids). */
+const ATTEMPT_EVENT_DATA_PATTERNS: Partial<Record<AttemptEventName, Record<string, RegExp>>> = {
+  proxy_key_attempt: { key_id: /^[0-9a-f]{16}$/ },
+};
+
+/** Present non-null array `data` fields whose every item must match a pattern (16-hex key ids). */
+const ATTEMPT_EVENT_DATA_ARRAY_PATTERNS: Partial<Record<AttemptEventName, Record<string, RegExp>>> = {
+  workflow_credential_pool: { key_ids: /^[0-9a-f]{16}$/ },
 };
 
 /**
@@ -808,6 +849,20 @@ export function buildAttemptEvent(
       const value = data[key];
       if (value === undefined || value === null) continue;
       if (typeof value !== "string" || !allowed.includes(value)) return null;
+    }
+  }
+
+  for (const [key, pattern] of Object.entries(ATTEMPT_EVENT_DATA_PATTERNS[input.event] ?? {})) {
+    const value = data[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== "string" || !pattern.test(value)) return null;
+  }
+  for (const [key, pattern] of Object.entries(ATTEMPT_EVENT_DATA_ARRAY_PATTERNS[input.event] ?? {})) {
+    const value = data[key];
+    if (value === undefined || value === null) continue;
+    if (!Array.isArray(value)) return null;
+    for (const item of value) {
+      if (typeof item !== "string" || !pattern.test(item)) return null;
     }
   }
 
