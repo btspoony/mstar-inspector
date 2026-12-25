@@ -650,11 +650,11 @@ describe("handleLlmProxyRequest — non-2xx scrubbing", () => {
     expect(text).not.toContain(BUILTIN_KEY);
   });
 
-  test("fails closed with a generic 502 and no original bytes when a JSON error body cannot be parsed", async () => {
+  test("preserves the upstream status and scrubs both key forms when a JSON error body is malformed", async () => {
     const db = await seedWorld();
     const { fetchImpl } = countingFetch(
       () =>
-        new Response(`{broken ${BUILTIN_KEY}`, {
+        new Response(`{broken raw=${BUILTIN_KEY} escaped=${ESCAPED_BUILTIN_KEY}`, {
           status: 400,
           headers: { "content-type": "application/json" },
         }),
@@ -662,13 +662,35 @@ describe("handleLlmProxyRequest — non-2xx scrubbing", () => {
     const { deps } = makeDeps(db, { fetchImpl });
 
     const response = await handleLlmProxyRequest(proxyRequest(), deps);
-    expect(response.status).toBe(502);
-    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBeNull();
     const text = await response.text();
+    expect(text).toContain("broken");
     expect(text).not.toContain(BUILTIN_KEY);
-    expect(text).not.toContain("broken");
-    expect(text).not.toContain("prefix");
-    expect(JSON.parse(text)).toEqual({ error: "upstream_error" });
+    expect(text).not.toContain(ESCAPED_BUILTIN_KEY);
+    expect(text).toContain("[REDACTED]");
+  });
+
+  test("preserves the upstream status and scrubs keys when a >64 KiB JSON error body is truncated", async () => {
+    const db = await seedWorld();
+    const truncated = `{"error":"raw ${BUILTIN_KEY} escaped ${ESCAPED_BUILTIN_KEY}","padding":"${"x".repeat(70_000)}"}`;
+    const { fetchImpl } = countingFetch(
+      () =>
+        new Response(truncated, {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const { deps } = makeDeps(db, { fetchImpl });
+
+    const response = await handleLlmProxyRequest(proxyRequest(), deps);
+    expect(response.status).toBe(500);
+    expect(response.headers.get("x-should-retry")).toBeNull();
+    const text = await response.text();
+    expect(text.length).toBeLessThanOrEqual(64 * 1024);
+    expect(text).not.toContain(BUILTIN_KEY);
+    expect(text).not.toContain(ESCAPED_BUILTIN_KEY);
+    expect(text).toContain("[REDACTED]");
   });
 
   test("fails closed with 504 and no original bytes when reading the error body times out", async () => {

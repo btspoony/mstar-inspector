@@ -5600,6 +5600,7 @@ export async function launchReviewAttempt(
       level,
       appCfg: runner.appCfg,
       fields,
+      botId: payload.botRef.botId,
       modelOverrides: runner.modelOverrides,
       customProviders: runner.customProviders,
       ...(launchDecision === undefined
@@ -5757,6 +5758,7 @@ export async function reviewAttempt(
       level,
       appCfg: runner.appCfg,
       fields,
+      botId: payload.botRef.botId,
       modelOverrides: runner.modelOverrides,
       customProviders: runner.customProviders,
       ...(launchDecision === undefined

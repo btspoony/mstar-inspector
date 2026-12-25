@@ -186,8 +186,12 @@ function scrubErrorBody(bytes: Uint8Array, contentType: string | null, realKey: 
   const forms = exactSecretForms(realKey);
   const text = new TextDecoder().decode(bytes);
   if (contentType !== null && contentType.toLowerCase().includes("json")) {
-    const parsed: unknown = JSON.parse(text);
-    return JSON.stringify(scrubJsonValue(parsed, forms));
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return JSON.stringify(scrubJsonValue(parsed, forms));
+    } catch {
+      return redactExactSecrets(redactSecrets(text), forms);
+    }
   }
   return redactExactSecrets(redactSecrets(text), forms);
 }

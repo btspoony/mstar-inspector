@@ -2268,11 +2268,11 @@ async function prepareCapabilityPlan(
   attemptId: string,
   deadlineMs: number,
   log: AttemptLog,
+  botId: string | undefined,
 ): Promise<CapabilityPlan> {
-  const botId = fields.app_id;
   if (typeof botId !== "string" || botId === "") {
     throw new ConfigUnresolvedError(
-      `attempt ${attemptId}: the LLM proxy needs the App id in the log fields — nothing was launched`,
+      `attempt ${attemptId}: the LLM proxy needs the selected bot id — nothing was launched`,
     );
   }
   const { providers, builtinRuntimeIds, skippedRuntimeIds } = buildCapabilityProviders(
@@ -3268,6 +3268,8 @@ export type RunReviewAttemptInput = {
   level: ReviewLevel;
   appCfg: RunnerAppConfig;
   fields: AttemptLogFields;
+  /** The selected review bot whose credentials the proxy resolves. */
+  botId?: string;
   modelOverrides: Record<string, string> | undefined;
   customProviders: readonly CustomProviderConsumerConfig[] | undefined;
   runnerAnchor: RunnerBudgetAnchor;
@@ -3363,6 +3365,7 @@ export async function launchReviewRunner(
     level,
     appCfg,
     fields,
+    botId,
     modelOverrides,
     customProviders,
     runnerAnchor,
@@ -3439,7 +3442,15 @@ export async function launchReviewRunner(
   const runnerCustomProviders = runnerProvider.customProviders;
   const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
   const capability = llmProxyEnabled.value
-    ? await prepareCapabilityPlan(appCfg, customProviders, fields, attemptId, deadlineMs, deps.log)
+    ? await prepareCapabilityPlan(
+        appCfg,
+        customProviders,
+        fields,
+        attemptId,
+        deadlineMs,
+        deps.log,
+        botId,
+      )
     : undefined;
   const runnerProxyCustomProviders =
     capability === undefined || runnerCustomProviders === undefined
