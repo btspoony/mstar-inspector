@@ -24,13 +24,13 @@
 #
 # Usage: verify-cli-lock.sh [install-root]
 #   install-root  the global install dir holding bun.lock + node_modules;
-#                 defaults to /root/.bun/install/global (where the build
+#                 defaults to /opt/bun-global/install/global (where the build
 #                 COPYs the committed manifest + lock).
 #
 # Offline, no node: POSIX shell plus sed/grep/head/wc/mktemp from the Debian base.
 set -eu
 
-root="${1:-/root/.bun/install/global}"
+root="${1:-/opt/bun-global/install/global}"
 lock="$root/bun.lock"
 modules="$root/node_modules"
 

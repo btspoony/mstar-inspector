@@ -1755,6 +1755,33 @@ docker run --rm --entrypoint /opt/verify-synthesis.sh <image>
 # surface this one-shot script's exit code.
 ```
 
+### Sandbox image — non-root runtime, CA entrypoint and build-time assertion
+
+The image runs as the unprivileged `mstar` user (uid/gid 10001), created in
+the Dockerfile right after the apt layer. The global Bun CLI install lives at
+`/opt/bun-global` (not `/root/.bun`, which is root-only) with its bin dir on
+`PATH`, so `mstar` can execute it. `/workspace`, `/opt/omp-agent` and
+`/home/mstar` are owned by `mstar`; the installed runtime trees
+(`/opt/runner`, `/opt/mstar-harness`, `/opt/bun-global`) and the version file
+stay root-owned but are made world-readable (`chmod -R a+rX`).
+
+`ENTRYPOINT ["/usr/local/bin/mstar-entrypoint"]` (`sandbox-image/entrypoint.sh`)
+runs as `mstar` before the command (`CMD ["sleep", "infinity"]`). When both
+`/etc/ssl/certs/ca-certificates.crt` and the Cloudflare container CA
+(`/etc/cloudflare/certs/cloudflare-containers-ca.crt`) are readable, it
+concatenates them into `/tmp/mstar-ca-bundle.crt` (mode 644) and exports
+`GIT_SSL_CAINFO`, `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` pointing at that
+bundle; when the Cloudflare CA is absent it leaves the system defaults in
+place and creates nothing. It never rewrites `/etc/ssl/certs` and never runs
+`update-ca-certificates` (the container is non-root). The paths can be
+overridden through the `CF_CA`, `SYSTEM_CA` and `OUT_BUNDLE` env vars (used by
+`tests/contracts/sandbox-image-entrypoint.test.ts`).
+
+The build asserts the runtime identity with `RUN /usr/local/bin/verify-nonroot.sh`
+after `USER mstar`: uid 10001, user `mstar`, writable `/workspace` and
+`/home/mstar`, readable `/opt/runner` and `/opt/mstar-harness`, and a runnable
+`mstar --version`. Success prints `NONROOT_VERIFY=pass`.
+
 ## Post-deploy smoke
 
 > The Deploy workflow runs the automated smoke on every deploy: healthz

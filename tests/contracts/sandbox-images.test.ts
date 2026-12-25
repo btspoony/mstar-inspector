@@ -51,4 +51,55 @@ describe("Dockerfile harness clone ref mirrors the registry pin", () => {
   });
 });
 
+describe("Dockerfile non-root runtime shape", () => {
+  const dockerfile = readFileSync(join(REPO_ROOT, OMP_IMAGE.dockerfilePath), "utf8");
+  const lines = dockerfile.split("\n").map((line) => line.trim());
+
+  test("declares the mstar user and group with uid/gid 10001", () => {
+    expect(dockerfile).toMatch(/groupadd -g 10001 mstar/);
+    expect(dockerfile).toMatch(/useradd -m -u 10001 -g mstar -s \/bin\/bash mstar/);
+  });
+
+  test("runs as USER mstar after the build-time non-root assertion", () => {
+    const userIndex = lines.indexOf("USER mstar");
+    expect(userIndex).toBeGreaterThan(-1);
+    const verifyIndex = lines.indexOf("RUN /usr/local/bin/verify-nonroot.sh");
+    expect(verifyIndex).toBeGreaterThan(userIndex);
+    const entrypointIndex = lines.indexOf('ENTRYPOINT ["/usr/local/bin/mstar-entrypoint"]');
+    expect(entrypointIndex).toBeGreaterThan(verifyIndex);
+    expect(lines).toContain('CMD ["sleep", "infinity"]');
+  });
+
+  test("moves the global bun CLI to /opt/bun-global and puts it on PATH", () => {
+    expect(dockerfile).toContain("ENV BUN_INSTALL=/opt/bun-global");
+    expect(dockerfile).toContain('ENV PATH="/opt/bun-global/bin:${PATH}"');
+    expect(dockerfile).toContain("/opt/bun-global/install/global");
+    expect(dockerfile).toContain("/opt/bun-global/bin/mstar");
+    expect(dockerfile).not.toContain("/root/.bun/bin");
+  });
+
+  test("prepares writable paths for mstar and keeps runtime paths readable", () => {
+    expect(dockerfile).toMatch(/chown -R mstar:mstar [^\n]*\/workspace[^\n]*\/opt\/omp-agent[^\n]*\/home\/mstar/);
+    expect(dockerfile).toMatch(/chmod -R a\+rX [^\n]*\/opt\/runner[^\n]*\/opt\/mstar-harness[^\n]*\/opt\/bun-global/);
+  });
+
+  test("COPYs the entrypoint and verify-nonroot scripts as files and marks them executable", () => {
+    expect(dockerfile).toContain("COPY sandbox-image/entrypoint.sh /usr/local/bin/mstar-entrypoint");
+    expect(dockerfile).toContain("COPY sandbox-image/verify-nonroot.sh /usr/local/bin/verify-nonroot.sh");
+    expect(dockerfile).toContain("RUN chmod +x /usr/local/bin/mstar-entrypoint");
+    expect(dockerfile).toContain("RUN chmod +x /usr/local/bin/verify-nonroot.sh");
+    expect(dockerfile).not.toMatch(/COPY\s+--(chown|chmod)/);
+  });
+
+  test("verify-cli scripts default to the /opt/bun-global install root", () => {
+    const lock = readFileSync(join(REPO_ROOT, "sandbox-image", "verify-cli-lock.sh"), "utf8");
+    const shim = readFileSync(join(REPO_ROOT, "sandbox-image", "verify-cli-shim.sh"), "utf8");
+    expect(lock).toContain("/opt/bun-global/install/global");
+    expect(lock).not.toContain("/root/.bun");
+    expect(shim).toContain("/opt/bun-global/install/global");
+    expect(shim).toContain("/opt/bun-global/bin/mstar");
+    expect(shim).not.toContain("/root/.bun");
+  });
+});
+
 
