@@ -777,6 +777,9 @@ async function resolveSandboxImage(payload: ReviewJobPayload, deps: ProcessDeps)
     if (!image.enabled) {
       throw new Error(`sandbox image id ${JSON.stringify(imageId)} is disabled`);
     }
+    if (image.runtime !== "omp") {
+      throw new Error(`sandbox image id ${JSON.stringify(imageId)} is not an omp runtime`);
+    }
     return image;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);

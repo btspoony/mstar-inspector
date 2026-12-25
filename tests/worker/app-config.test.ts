@@ -2332,7 +2332,9 @@ describe("sandbox image selection (payload + op=save-sandbox-image)", () => {
         sandbox_image_id: imageId,
       });
       expect(res.status).toBe(400);
-      expect(await res.text()).toContain("Unknown or disabled runtime harness");
+      const body = (await res.json()) as { key: string; message: string };
+      expect(body.key).toBe("settings.error.runtimeHarnessUnknown");
+      expect(body.message).toContain("Unknown or disabled runtime harness");
     }
     const row = db.raw
       .query("SELECT sandbox_image_id, updated_at FROM review_bots WHERE id = ?")

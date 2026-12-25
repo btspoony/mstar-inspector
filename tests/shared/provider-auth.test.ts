@@ -11,6 +11,7 @@ import {
   endpointMatches,
   expectedEndpointPath,
   extractCapabilityToken,
+  fallbackProviderAlias,
   googleModelFromPath,
   proxyBaseUrl,
   upstreamAuthFor,
@@ -25,6 +26,29 @@ describe("proxy host helpers", () => {
     expect(LLM_PROXY_HOST).toBe("llm-proxy.internal");
     expect(proxyBaseUrl("opencode-zen")).toBe("https://llm-proxy.internal/opencode-zen");
     expect(proxyBaseUrl("my provider")).toBe("https://llm-proxy.internal/my%20provider");
+  });
+});
+
+describe("fallbackProviderAlias", () => {
+  test("prefixes the bot index and keeps safe provider characters", () => {
+    expect(fallbackProviderAlias(0, "opencode-zen")).toBe("b0-opencode-zen");
+    expect(fallbackProviderAlias(3, "my_provider-2")).toBe("b3-my_provider-2");
+  });
+
+  test("replaces invalid characters with underscores", () => {
+    expect(fallbackProviderAlias(2, "my provider/v1")).toBe("b2-my_provider_v1");
+    expect(fallbackProviderAlias(1, "a.b:c")).toBe("b1-a_b_c");
+  });
+
+  test("truncates the sanitized provider segment to 40 characters", () => {
+    const alias = fallbackProviderAlias(1, "x".repeat(50));
+    expect(alias).toBe(`b1-${"x".repeat(40)}`);
+    expect(alias.length).toBe(43);
+  });
+
+  test("an empty provider id falls back to the literal `provider`", () => {
+    expect(fallbackProviderAlias(0, "")).toBe("b0-provider");
+    expect(fallbackProviderAlias(4, "")).toBe("b4-provider");
   });
 });
 

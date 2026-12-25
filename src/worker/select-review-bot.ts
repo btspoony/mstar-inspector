@@ -23,7 +23,7 @@ import {
 } from "../store/quota-store";
 
 /** One row of the install's chain, as the relay walks it. */
-type ChainBot = {
+export type ChainBot = {
   botId: string;
   position: number;
   workspaceId: string;
@@ -55,6 +55,14 @@ export type RelayInput = {
   target: ReviewTargetRow;
   now: Date;
   level: "quick" | "default" | "deep";
+};
+
+/** Window into the chain for multi-bot evaluation (after a bot, or excluding some). */
+export type ChainEvalOptions = {
+  afterBotId?: string;
+  excludeBotIds?: ReadonlySet<string>;
+  /** Single-bot callers stop at the first eligible candidate without reading later ones. */
+  stopAfterFirst?: boolean;
 };
 
 /** The install's ordered chain. One statement; no per-row read. */
@@ -232,14 +240,29 @@ async function readSharedBotReads(
  * once, so a plan without it refuses (or falls through to an own bot) without
  * issuing any quota read.
  */
-export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> {
+export async function selectReviewBotChain(
+  input: RelayInput,
+  opts?: ChainEvalOptions,
+): Promise<{ kind: "selected"; bots: ChainBot[] } | { kind: "refused"; refusal: RelayRefusal }> {
   const { db, mode, target, now, level } = input;
   const chain = await readChain(db, target.app_id, target.workspace_id);
   if (chain.length === 0) return { kind: "refused", refusal: { kind: "no-review-bot" } };
 
+  let candidates = chain;
+  if (opts?.afterBotId !== undefined) {
+    const after = chain.find((bot) => bot.botId === opts.afterBotId);
+    if (after === undefined) return { kind: "refused", refusal: { kind: "no-review-bot" } };
+    candidates = candidates.filter((bot) => bot.position > after.position);
+  }
+  if (opts?.excludeBotIds !== undefined) {
+    const excluded = opts.excludeBotIds;
+    candidates = candidates.filter((bot) => !excluded.has(bot.botId));
+  }
+  if (candidates.length === 0) return { kind: "refused", refusal: { kind: "no-review-bot" } };
+
   const month = quotaMonth(now);
   // Every bot a shared-bot read can be about: shared, and not the caller's own.
-  const sharedBotIds = chain
+  const sharedBotIds = candidates
     .filter((bot) => bot.scope === "shared" && bot.workspaceId !== target.workspace_id)
     .map((bot) => bot.botId);
 
@@ -249,75 +272,106 @@ export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> 
   let planBlocked = false;
   let capabilityBlocked = false;
   let botBlocked: string | null = null;
+  const eligible: ChainBot[] = [];
+  const stopAfterFirst = opts?.stopAfterFirst === true;
+  const collectedOr = (
+    refusal: RelayRefusal,
+  ): { kind: "selected"; bots: ChainBot[] } | { kind: "refused"; refusal: RelayRefusal } =>
+    eligible.length > 0
+      ? { kind: "selected", bots: eligible }
+      : { kind: "refused", refusal };
+  const collect = (bot: ChainBot): boolean => {
+    eligible.push(bot);
+    return stopAfterFirst;
+  };
 
-  for (const bot of chain) {
+  for (const bot of candidates) {
     if (bot.scope !== "shared" && bot.workspaceId !== target.workspace_id) {
       continue;
     }
     if (bot.workspaceId === target.workspace_id) {
-      return { kind: "selected", botId: bot.botId };
+      if (collect(bot)) return { kind: "selected", bots: eligible };
+      continue;
     }
     if (mode === "self-hosted") {
-      return { kind: "selected", botId: bot.botId };
-    }
-
-    plan ??= await readSharedBotPlan(db, target.workspace_id, now);
-    if (!plan.sharedBotAllowed) {
-      capabilityBlocked = true;
+      if (collect(bot)) return { kind: "selected", bots: eligible };
       continue;
     }
 
-    eligibility ??= await resolveSharedBotEligibilityForPlan(
-      db,
-      target.workspace_id,
-      plan,
-      mode,
-      now,
-    );
-    if (!eligibility.allowed) {
-      capabilityBlocked = true;
-      continue;
-    }
-
-    reads ??= await readSharedBotReads(
-      db,
-      target.workspace_id,
-      month,
-      sharedBotIds,
-      now.toISOString(),
-      now,
-      plan,
-    );
-
-    const cost = rpFor(level, bot.multiplier, reads.profile);
-    if (cost === null) return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-    // Unlimited is the non-commercial tier: no Credit admission read or price.
-    if (plan.id !== UNLIMITED_PLAN_ID) {
-      if (reads.rpPerCredit === null) {
-        return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-      }
-      const priceMicros = sharedCreditPriceMicros(cost, reads.rpPerCredit);
-      if (priceMicros === null) {
-        return { kind: "refused", refusal: { kind: "entitlement-unreadable" } };
-      }
-      if (reads.spendableMicros < priceMicros) {
-        planBlocked = true;
+    try {
+      plan ??= await readSharedBotPlan(db, target.workspace_id, now);
+      if (!plan.sharedBotAllowed) {
+        capabilityBlocked = true;
         continue;
       }
+
+      eligibility ??= await resolveSharedBotEligibilityForPlan(
+        db,
+        target.workspace_id,
+        plan,
+        mode,
+        now,
+      );
+      if (!eligibility.allowed) {
+        capabilityBlocked = true;
+        continue;
+      }
+
+      reads ??= await readSharedBotReads(
+        db,
+        target.workspace_id,
+        month,
+        sharedBotIds,
+        now.toISOString(),
+        now,
+        plan,
+      );
+
+      const cost = rpFor(level, bot.multiplier, reads.profile);
+      if (cost === null) return collectedOr({ kind: "entitlement-unreadable" });
+      // Unlimited is the non-commercial tier: no Credit admission read or price.
+      if (plan.id !== UNLIMITED_PLAN_ID) {
+        if (reads.rpPerCredit === null) {
+          return collectedOr({ kind: "entitlement-unreadable" });
+        }
+        const priceMicros = sharedCreditPriceMicros(cost, reads.rpPerCredit);
+        if (priceMicros === null) {
+          return collectedOr({ kind: "entitlement-unreadable" });
+        }
+        if (reads.spendableMicros < priceMicros) {
+          planBlocked = true;
+          continue;
+        }
+      }
+
+      const ceiling = reads.overrides.has(bot.botId) ? reads.overrides.get(bot.botId)! : bot.monthlyRp;
+      const botUsed = reads.botUsage.get(bot.botId) ?? 0;
+      if (ceiling !== null && botUsed + cost > ceiling) {
+        botBlocked = botBlocked ?? bot.botId;
+        continue;
+      }
+    } catch (error) {
+      if (eligible.length > 0) return { kind: "selected", bots: eligible };
+      throw error;
     }
 
-    const ceiling = reads.overrides.has(bot.botId) ? reads.overrides.get(bot.botId)! : bot.monthlyRp;
-    const botUsed = reads.botUsage.get(bot.botId) ?? 0;
-    if (ceiling !== null && botUsed + cost > ceiling) {
-      botBlocked = botBlocked ?? bot.botId;
-      continue;
-    }
-
-    return { kind: "selected", botId: bot.botId };
+    if (collect(bot)) return { kind: "selected", bots: eligible };
   }
 
+  if (eligible.length > 0) return { kind: "selected", bots: eligible };
   if (planBlocked) return { kind: "refused", refusal: { kind: "quota-plan" } };
   if (botBlocked !== null) return { kind: "refused", refusal: { kind: "quota-bot", botId: botBlocked } };
   if (capabilityBlocked) return { kind: "refused", refusal: { kind: "shared-bot-not-included" } };
   return { kind: "refused", refusal: { kind: "no-review-bot" } };
+}
+
+/**
+ * The relay's single-bot selection: the first eligible bot of the chain. The
+ * chain evaluator owns all eligibility logic; this keeps the original outcome
+ * shape unchanged.
+ */
+export async function selectReviewBot(input: RelayInput): Promise<RelayOutcome> {
+  const outcome = await selectReviewBotChain(input, { stopAfterFirst: true });
+  if (outcome.kind === "refused") return outcome;
+  return { kind: "selected", botId: outcome.bots[0]!.botId };
 }

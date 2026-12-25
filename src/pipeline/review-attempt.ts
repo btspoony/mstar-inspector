@@ -6,13 +6,21 @@ import type { FailureCode } from "../contracts/failure-codes";
 import type { AttemptEventInput } from "../contracts/log-event";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import {
+  createAppConfigStore,
   providerKeyId,
+  type AppConfigD1,
   type CustomProviderConsumerConfig,
   type CustomProviderModelMeta,
   type CustomProviderModelsMeta,
 } from "../dashboard/app-config-store";
+import { createReviewBotsStore } from "../dashboard/apps-store";
+import { readBotSetupReadiness } from "../dashboard/bot-setup-readiness";
+import type { ReviewTargetRow } from "../dashboard/targets-store";
+import type { DashboardD1 } from "../dashboard/users";
+import { getSandboxImage } from "../contracts/sandbox-images";
 import { createSecretbox } from "../dashboard/secretbox";
-import { hasUsageEventForExecutionToken } from "../store/usage-store";
+import { hasUsageEventForAttempt } from "../store/usage-store";
+import { idemKey } from "../contracts/idem";
 import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
@@ -24,13 +32,32 @@ import {
 import {
   mintCapabilityToken,
   type CapabilityRecord,
+  type FallbackPlan,
+  type FallbackPlanBot,
+  type FrozenCustomProvider,
+  type FrozenCustomProviderModelMeta,
+  type ProxyAliasRecord,
   type ProxyProviderRecord,
 } from "../../packages/shared/src/capability-token";
-import { LLM_PROXY_HOST, proxyBaseUrl } from "../../packages/shared/src/provider-auth";
+import {
+  fallbackProviderAlias,
+  LLM_PROXY_HOST,
+  proxyBaseUrl,
+} from "../../packages/shared/src/provider-auth";
+import type {
+  ModelsProxyAliasModel,
+  ModelsProxyAliasProvider,
+} from "../../packages/runner/src/models-synthesis";
 import { validateUpstreamBaseUrl } from "../../packages/shared/src/upstream-url";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import { buildPoolManifest } from "../../packages/shared/src/pool-manifest";
 import { getLlmProxyEnabled, getLlmProxyPolicy } from "../dashboard/runtime-config-store";
+import {
+  readChain,
+  selectReviewBotChain,
+  type ChainBot,
+  type RelayRefusal,
+} from "../worker/select-review-bot";
 import {
   LEGACY_BUILTIN_RUNTIME_IDS,
   PROVIDER_CATALOG,
@@ -1250,7 +1277,7 @@ export type PreparedReviewAttempt = {
   token: string;
   cmds: GitOpsCommands;
   headSha: string;
-  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan };
 };
 
 /** What the paid step left in the container for collection. */
@@ -2016,7 +2043,7 @@ function buildRunnerEnv(
   appCfg: RunnerAppConfig,
   customProviderIds: ReadonlySet<string>,
   attemptId: string,
-  opts?: { llmProxy?: boolean },
+  opts?: { llmProxy?: boolean; aliasModelChain?: string },
 ): Record<string, string> {
   const runnerEnv: Record<string, string> = {
     HARNESS_PLUGIN_ROOT: HARNESS_ROOT,
@@ -2026,9 +2053,13 @@ function buildRunnerEnv(
     // stderr → Workers Logs forwarding path.
     MSTAR_ATTEMPT_ID: attemptId,
   };
-  const { chain } = effectiveModelChain(appCfg);
-  if (chain !== undefined) {
-    runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain, customProviderIds);
+  if (opts?.aliasModelChain !== undefined) {
+    runnerEnv.OMP_REVIEW_MODEL = opts.aliasModelChain;
+  } else {
+    const { chain } = effectiveModelChain(appCfg);
+    if (chain !== undefined) {
+      runnerEnv.OMP_REVIEW_MODEL = runtimeModelChain(chain, customProviderIds);
+    }
   }
   if (opts?.llmProxy === true) {
     runnerEnv.NODE_EXTRA_CA_CERTS = LLM_PROXY_CA_CERT_PATH;
@@ -2075,7 +2106,7 @@ function catalogEntryForProvider(storedProviderId: string, runtimeId: string) {
 
 type LegacyLane = { api: string | null; baseUrl: string | null; models: readonly string[] };
 
-type LegacyLaneSkipReason =
+export type LegacyLaneSkipReason =
   | "missing_catalog_entry"
   | "unsupported_api"
   | "invalid_base_url"
@@ -2205,14 +2236,13 @@ function legacyProviderSkipReason(
   return legacyLaneSkipReason(runtimeId, catalogLanes(entry));
 }
 
-/** Fail closed when the App's model chain or a role override names a legacy
- * provider the proxy refused to expose, naming the provider and the refusal reason. */
-function assertCapabilityChainSupported(
+/** The first legacy provider in the default chain or a role override that the
+ * proxy refuses to expose, with its refusal reason, or null when supported. */
+export function proxySupportRefusal(
   appCfg: RunnerAppConfig,
   customProviders: readonly CustomProviderConsumerConfig[] | undefined,
-  attemptId: string,
   modelOverrides?: Record<string, string>,
-): void {
+): { provider: string; reason: LegacyLaneSkipReason } | null {
   const { chain } = effectiveModelChain(appCfg);
   const chains: string[] = chain === undefined ? [] : [chain];
   for (const overrideChain of Object.values(modelOverrides ?? {})) {
@@ -2227,13 +2257,467 @@ function assertCapabilityChainSupported(
       const provider = selector.split("/")[0] ?? "";
       if (provider === "" || customIds.has(provider) || BUILTIN_PROVIDER_IDS[provider] !== true) continue;
       const reason = legacyProviderSkipReason(provider, runtimeProviderId(provider));
-      if (reason !== undefined) {
+      if (reason !== undefined) return { provider, reason };
+    }
+  }
+  return null;
+}
+
+/** Fail closed when the App's model chain or a role override names a legacy
+ * provider the proxy refused to expose, naming the provider and the refusal reason. */
+function assertCapabilityChainSupported(
+  appCfg: RunnerAppConfig,
+  customProviders: readonly CustomProviderConsumerConfig[] | undefined,
+  attemptId: string,
+  modelOverrides?: Record<string, string>,
+): void {
+  const refusal = proxySupportRefusal(appCfg, customProviders, modelOverrides);
+  if (refusal !== null) {
+    throw new ConfigUnresolvedError(
+      `attempt ${attemptId}: provider ${refusal.provider} is not supported by the LLM proxy (${refusal.reason})`,
+    );
+  }
+}
+
+function toFrozenCustomProvider(provider: CustomProviderConsumerConfig): FrozenCustomProvider {
+  const declaration = toRunnerCustomProvider(provider);
+  return {
+    provider_id: declaration.provider_id,
+    base_url: declaration.base_url,
+    api: declaration.api,
+    model_ids: [...declaration.model_ids],
+    ...(declaration.models_meta === undefined ? {} : { models_meta: declaration.models_meta }),
+  };
+}
+
+type FallbackBotConfigRead = {
+  appCfg: RunnerAppConfig;
+  modelOverrides: Record<string, string>;
+  customProviders: readonly CustomProviderConsumerConfig[];
+};
+
+type FallbackConfigReader = {
+  getAppConfig(botId: string): Promise<{ keys: Record<string, string[]>; modelChain: string | null }>;
+  getModelOverridesForConsumer(botId: string): Promise<Record<string, string>>;
+  getCustomProvidersForConsumer(botId: string): Promise<CustomProviderConsumerConfig[]>;
+};
+
+/** Read one bot's non-secret config for the fallback plan; null on read error
+ * or an empty model chain (never logs key material). */
+async function readFallbackBotConfig(
+  configStore: FallbackConfigReader,
+  botId: string,
+): Promise<FallbackBotConfigRead | null> {
+  try {
+    const appCfg = await configStore.getAppConfig(botId);
+    const modelOverrides = await configStore.getModelOverridesForConsumer(botId);
+    const customProviders = await configStore.getCustomProvidersForConsumer(botId);
+    if (appCfg.modelChain === null || appCfg.modelChain.trim() === "") return null;
+    return { appCfg, modelOverrides, customProviders };
+  } catch {
+    console.warn(`llm proxy fallback plan: bot ${botId} config read failed — skipped`);
+    return null;
+  }
+}
+
+/** Freeze one eligible bot's config: key ids in pool order, no plaintext keys. */
+async function freezeFallbackBot(
+  bot: ChainBot,
+  config: FallbackBotConfigRead,
+  sandboxImageId: string,
+): Promise<FallbackPlanBot> {
+  const rawKeyIds: Record<string, string[]> = {};
+  const addKeyIds = async (provider: string, keys: readonly string[]): Promise<void> => {
+    for (const key of keys) {
+      if (key.trim() === "") continue;
+      (rawKeyIds[provider] ??= []).push(await providerKeyId(key));
+    }
+  };
+  for (const [provider, keys] of Object.entries(config.appCfg.keys)) {
+    if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
+      continue;
+    }
+    await addKeyIds(provider, keys);
+  }
+  for (const decl of config.customProviders) {
+    await addKeyIds(decl.provider_id, decl.api_keys);
+  }
+  const keyIds: Record<string, readonly string[]> = {};
+  for (const provider of Object.keys(rawKeyIds).sort()) {
+    const pool = rawKeyIds[provider]!;
+    if (pool.length > 0) keyIds[provider] = pool;
+  }
+  const modelOverrides: Record<string, string> = {};
+  for (const role of Object.keys(config.modelOverrides).sort()) {
+    modelOverrides[role] = config.modelOverrides[role]!;
+  }
+  const customProviders = [...config.customProviders]
+    .sort((a, b) => (a.provider_id < b.provider_id ? -1 : a.provider_id > b.provider_id ? 1 : 0))
+    .map(toFrozenCustomProvider);
+  const scope: "own" | "shared" = bot.scope === "shared" ? "shared" : "own";
+  return {
+    botId: bot.botId,
+    position: bot.position,
+    scope,
+    workspaceId: bot.workspaceId,
+    source: scope === "shared" ? "shared" : "byok",
+    multiplier: bot.multiplier,
+    modelChain: config.appCfg.modelChain!,
+    modelOverrides,
+    customProviders,
+    keyIds,
+    sandboxImageId,
+  };
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  let hex = "";
+  for (const byte of new Uint8Array(digest)) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function canonicalModelsMeta(
+  meta: Record<string, FrozenCustomProviderModelMeta> | undefined,
+): Record<string, Record<string, unknown>> | undefined {
+  if (meta === undefined) return undefined;
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const modelId of Object.keys(meta).sort()) {
+    const entry = meta[modelId]!;
+    const canonical: Record<string, unknown> = {};
+    if (entry.name !== undefined) canonical.name = entry.name;
+    if (entry.reasoning !== undefined) canonical.reasoning = entry.reasoning;
+    if (entry.input !== undefined) canonical.input = [...entry.input];
+    if (entry.contextWindow !== undefined) canonical.contextWindow = entry.contextWindow;
+    if (entry.maxTokens !== undefined) canonical.maxTokens = entry.maxTokens;
+    out[modelId] = canonical;
+  }
+  return out;
+}
+
+/** Deterministic JSON for the bots array: fixed field order, sorted keys. */
+function canonicalFallbackPlanJson(bots: readonly FallbackPlanBot[]): string {
+  return JSON.stringify(
+    bots.map((bot) => {
+      const modelOverrides: Record<string, string> = {};
+      for (const role of Object.keys(bot.modelOverrides).sort()) {
+        modelOverrides[role] = bot.modelOverrides[role]!;
+      }
+      const customProviders = [...bot.customProviders]
+        .sort((a, b) => (a.provider_id < b.provider_id ? -1 : a.provider_id > b.provider_id ? 1 : 0))
+        .map((provider) => {
+          const modelsMeta = canonicalModelsMeta(provider.models_meta);
+          return {
+            provider_id: provider.provider_id,
+            base_url: provider.base_url,
+            api: provider.api,
+            model_ids: [...provider.model_ids],
+            ...(modelsMeta === undefined ? {} : { models_meta: modelsMeta }),
+          };
+        });
+      const keyIds: Record<string, readonly string[]> = {};
+      for (const provider of Object.keys(bot.keyIds).sort()) {
+        keyIds[provider] = [...bot.keyIds[provider]!];
+      }
+      return {
+        botId: bot.botId,
+        position: bot.position,
+        scope: bot.scope,
+        workspaceId: bot.workspaceId,
+        source: bot.source,
+        multiplier: bot.multiplier,
+        modelChain: bot.modelChain,
+        modelOverrides,
+        customProviders,
+        keyIds,
+        sandboxImageId: bot.sandboxImageId,
+      };
+    }),
+  );
+}
+
+/**
+ * Freeze the ordered eligible bot chain into a fallback plan at admission.
+ * Candidates are skipped deterministically when their image is not an enabled
+ * omp image, they are not setup-ready, their config cannot be read, or a chain
+ * provider is unsupported by the proxy. An empty result refuses.
+ */
+export async function buildFallbackPlan(input: {
+  db: D1Like;
+  mode: "saas" | "self-hosted";
+  appId: string;
+  workspaceId: string;
+  level: ReviewLevel;
+  now: Date;
+  encryptionKey: string | undefined;
+  attemptId: string;
+  admissionBotId?: string;
+}): Promise<
+  { kind: "planned"; plan: FallbackPlan } | { kind: "refused"; refusal: RelayRefusal | { kind: "no-proxy-supported-bot" } }
+> {
+  const { db, mode, appId, workspaceId, level, now, encryptionKey, attemptId, admissionBotId } = input;
+  const chainOutcome = await selectReviewBotChain({
+    db: db as unknown as DashboardD1,
+    mode,
+    target: { app_id: appId, workspace_id: workspaceId } as ReviewTargetRow,
+    now,
+    level,
+  });
+  if (chainOutcome.kind === "refused") return { kind: "refused", refusal: chainOutcome.refusal };
+
+  const botsStore = createReviewBotsStore(db as unknown as Parameters<typeof createReviewBotsStore>[0]);
+  const configStore = createAppConfigStore(db as unknown as AppConfigD1, encryptionKey);
+  if (admissionBotId !== undefined) {
+    const admissionConfig = await readFallbackBotConfig(configStore, admissionBotId);
+    if (admissionConfig !== null) {
+      const refusal = proxySupportRefusal(
+        admissionConfig.appCfg,
+        admissionConfig.customProviders,
+        admissionConfig.modelOverrides,
+      );
+      if (refusal !== null) {
         throw new ConfigUnresolvedError(
-          `attempt ${attemptId}: provider ${provider} is not supported by the LLM proxy (${reason})`,
+          `attempt ${attemptId}: provider ${refusal.provider} is not supported by the LLM proxy (${refusal.reason})`,
         );
       }
     }
   }
+  const bots: FallbackPlanBot[] = [];
+  for (const chainBot of chainOutcome.bots) {
+    const imageId = await botsStore.getSandboxImageId(chainBot.botId);
+    if (imageId === null) continue;
+    const image = getSandboxImage(imageId);
+    if (image === undefined || !image.enabled || image.runtime !== "omp") continue;
+    const readiness = await readBotSetupReadiness(
+      db as unknown as AppConfigD1,
+      workspaceId,
+      [chainBot.botId],
+    );
+    if (readiness.get(chainBot.botId)?.ready !== true) continue;
+    const config = await readFallbackBotConfig(configStore, chainBot.botId);
+    if (config === null) continue;
+    if (proxySupportRefusal(config.appCfg, config.customProviders, config.modelOverrides) !== null) continue;
+    bots.push(await freezeFallbackBot(chainBot, config, imageId));
+  }
+  if (bots.length === 0) {
+    return { kind: "refused", refusal: { kind: "no-proxy-supported-bot" } };
+  }
+  const configDigest = await sha256Hex(canonicalFallbackPlanJson(bots));
+  return { kind: "planned", plan: { attemptId, workspaceId, appId, bots, configDigest } };
+}
+
+/**
+ * Re-check a frozen plan against live state: every bot must still be in the
+ * chain with the same scope/owner/multiplier, still on an enabled omp image,
+ * and its rebuilt config must reproduce the frozen digest.
+ */
+export async function revalidateFallbackPlanDigest(input: {
+  db: D1Like;
+  encryptionKey: string | undefined;
+  plan: FallbackPlan;
+}): Promise<{ ok: true } | { ok: false; reason: "bot_missing" | "bot_not_omp" | "config_changed" }> {
+  const { db, encryptionKey, plan } = input;
+  const chain = await readChain(db as unknown as DashboardD1, plan.appId, plan.workspaceId);
+  const chainById = new Map(chain.map((row) => [row.botId, row]));
+  const botsStore = createReviewBotsStore(db as unknown as Parameters<typeof createReviewBotsStore>[0]);
+  const configStore = createAppConfigStore(db as unknown as AppConfigD1, encryptionKey);
+  const rebuilt: FallbackPlanBot[] = [];
+  for (const frozen of plan.bots) {
+    const row = chainById.get(frozen.botId);
+    if (row === undefined) return { ok: false, reason: "bot_missing" };
+    const scope: "own" | "shared" = row.scope === "shared" ? "shared" : "own";
+    if (scope !== frozen.scope || row.workspaceId !== frozen.workspaceId || row.multiplier !== frozen.multiplier) {
+      return { ok: false, reason: "bot_missing" };
+    }
+    const imageId = await botsStore.getSandboxImageId(frozen.botId);
+    const image = imageId === null ? undefined : getSandboxImage(imageId);
+    if (image === undefined || !image.enabled || image.runtime !== "omp") {
+      return { ok: false, reason: "bot_not_omp" };
+    }
+    const config = await readFallbackBotConfig(configStore, frozen.botId);
+    if (config === null) return { ok: false, reason: "config_changed" };
+    rebuilt.push(await freezeFallbackBot(row, config, imageId!));
+  }
+  const digest = await sha256Hex(canonicalFallbackPlanJson(rebuilt));
+  return digest === plan.configDigest ? { ok: true } : { ok: false, reason: "config_changed" };
+}
+
+export type AliasPlan = {
+  aliases: ProxyAliasRecord[];
+  aliasProviders: ModelsProxyAliasProvider[];
+  aliasIds: string[];
+  defaultChain: string;
+  roleOverrides: Record<string, string>;
+};
+
+function aliasChainForBot(
+  chain: string,
+  bot: FallbackPlanBot,
+  botAliases: Readonly<Record<string, string>>,
+  attemptId: string,
+): string[] {
+  const customIds = new Set(bot.customProviders.map((provider) => provider.provider_id));
+  const selectors: string[] = [];
+  for (const segment of chain.split(",")) {
+    const selector = segment.trim();
+    if (selector === "") continue;
+    const provider = selector.split("/")[0] ?? "";
+    const mappedProvider = customIds.has(provider) ? provider : runtimeProviderId(provider);
+    const alias = botAliases[mappedProvider];
+    if (alias === undefined) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: bot ${bot.botId} provider ${provider} has no proxy alias — nothing was launched`,
+      );
+    }
+    selectors.push(alias + selector.slice(provider.length));
+  }
+  return selectors;
+}
+
+/**
+ * Build the logical alias table and Bot-major selector chains from a frozen
+ * multi-bot fallback plan: one alias per bot/provider with keys, and default
+ * chain + role overrides mapped provider-segment by provider-segment.
+ */
+export function buildAliasPlan(plan: FallbackPlan): AliasPlan {
+  const aliases: ProxyAliasRecord[] = [];
+  const aliasProviders: ModelsProxyAliasProvider[] = [];
+  const usedAliases = new Set<string>();
+  const aliasByBotProvider: Array<Record<string, string>> = [];
+  const allocateAlias = (botIndex: number, providerId: string): string => {
+    const base = fallbackProviderAlias(botIndex, providerId);
+    let alias = base;
+    let suffix = 2;
+    while (usedAliases.has(alias)) {
+      alias = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedAliases.add(alias);
+    return alias;
+  };
+  const pushAlias = (
+    botIndex: number,
+    bot: FallbackPlanBot,
+    botAliases: Record<string, string>,
+    record: Omit<ProxyAliasRecord, "alias" | "configDigest" | "workspaceId">,
+    provider: Omit<ModelsProxyAliasProvider, "alias">,
+  ): void => {
+    const alias = allocateAlias(botIndex, record.providerId);
+    botAliases[record.providerId] = alias;
+    aliases.push({
+      ...record,
+      alias,
+      configDigest: plan.configDigest,
+      workspaceId: plan.workspaceId,
+    });
+    aliasProviders.push({ alias, ...provider });
+  };
+
+  for (const bot of plan.bots) {
+    const botIndex = aliasByBotProvider.length;
+    const botAliases: Record<string, string> = Object.create(null) as Record<string, string>;
+    aliasByBotProvider.push(botAliases);
+    const seenBuiltin = new Set<string>();
+    for (const [provider, keyIds] of Object.entries(bot.keyIds)) {
+      if (!keyIds.some((keyId) => keyId.trim() !== "")) continue;
+      if (providerEnvName(provider) === undefined && !Object.hasOwn(LEGACY_BUILTIN_RUNTIME_IDS, provider)) {
+        continue;
+      }
+      const runtimeId = runtimeProviderId(provider);
+      if (seenBuiltin.has(runtimeId)) continue;
+      seenBuiltin.add(runtimeId);
+      const entry = catalogEntryForProvider(provider, runtimeId);
+      if (entry === undefined) continue;
+      const lanes = catalogLanes(entry);
+      if (legacyLaneSkipReason(runtimeId, lanes) !== undefined) continue;
+      const usable = usableLegacyLanes(lanes);
+      const builtin = builtinProxyProvider(runtimeId, usable);
+      const models = [...new Set(usable.flatMap((lane) => lane.models))];
+      const aliasProvider: Omit<ModelsProxyAliasProvider, "alias"> =
+        "wideScope" in builtin
+          ? { api: null, wideScopeModelIds: [...builtin.modelIds] }
+          : { api: builtin.api, models: builtin.models.map(({ id, api }) => ({ id, api })) };
+      pushAlias(
+        botIndex,
+        bot,
+        botAliases,
+        {
+          botId: bot.botId,
+          providerId: runtimeId,
+          runtimeId,
+          custom: false,
+          lanes: usable.map((lane) => ({ api: lane.api, baseUrl: lane.baseUrl })),
+          models,
+          scope: bot.scope,
+          source: bot.source,
+          multiplier: bot.multiplier,
+        },
+        aliasProvider,
+      );
+    }
+    for (const decl of bot.customProviders) {
+      const keyIds = bot.keyIds[decl.provider_id];
+      if (keyIds === undefined || !keyIds.some((keyId) => keyId.trim() !== "")) continue;
+      const check = validateUpstreamBaseUrl(decl.base_url);
+      if (!check.ok) {
+        throw new ConfigUnresolvedError(
+          `attempt ${plan.attemptId}: custom provider ${decl.provider_id} upstream base URL is not allowed (${check.reason}) — nothing was launched`,
+        );
+      }
+      const models: ModelsProxyAliasModel[] = decl.model_ids.map((id) => {
+        const model: ModelsProxyAliasModel = { id };
+        const meta = decl.models_meta?.[id];
+        if (meta?.name !== undefined) model.name = meta.name;
+        if (meta?.reasoning !== undefined) model.reasoning = meta.reasoning;
+        if (meta?.input !== undefined) model.input = [...meta.input];
+        if (meta?.contextWindow !== undefined) model.contextWindow = meta.contextWindow;
+        if (meta?.maxTokens !== undefined) model.maxTokens = meta.maxTokens;
+        return model;
+      });
+      pushAlias(
+        botIndex,
+        bot,
+        botAliases,
+        {
+          botId: bot.botId,
+          providerId: decl.provider_id,
+          runtimeId: decl.provider_id,
+          custom: true,
+          lanes: [{ api: decl.api, baseUrl: decl.base_url }],
+          models: [...decl.model_ids],
+          scope: bot.scope,
+          source: bot.source,
+          multiplier: bot.multiplier,
+        },
+        { api: decl.api, models },
+      );
+    }
+  }
+
+  const defaultSelectors: string[] = [];
+  const roleNames = new Set<string>();
+  plan.bots.forEach((bot, index) => {
+    defaultSelectors.push(...aliasChainForBot(bot.modelChain, bot, aliasByBotProvider[index]!, plan.attemptId));
+    for (const role of Object.keys(bot.modelOverrides)) roleNames.add(role);
+  });
+  const roleOverrides: Record<string, string> = {};
+  for (const role of [...roleNames].sort()) {
+    const selectors: string[] = [];
+    plan.bots.forEach((bot, index) => {
+      const chain = bot.modelOverrides[role] ?? bot.modelChain;
+      selectors.push(...aliasChainForBot(chain, bot, aliasByBotProvider[index]!, plan.attemptId));
+    });
+    roleOverrides[role] = selectors.join(",");
+  }
+  return {
+    aliases,
+    aliasProviders,
+    aliasIds: aliases.map((alias) => alias.alias),
+    defaultChain: defaultSelectors.join(","),
+    roleOverrides,
+  };
 }
 
 /** Freeze the per-lane upstream table the DO proxy will allow for one attempt. */
@@ -2320,6 +2804,16 @@ type CapabilityPlan = {
   record: CapabilityRecord;
   builtinProviders: BuiltinProxyProvider[];
   credentialProviderIds: string[];
+  aliasPlan?: AliasPlan;
+};
+
+type CapabilityFallback = {
+  plan: FallbackPlan;
+  workspaceId: string;
+  appId: string;
+  reviewId: string;
+  level: ReviewLevel;
+  deploymentMode: "saas" | "self-hosted";
 };
 
 async function prepareCapabilityPlan(
@@ -2332,7 +2826,60 @@ async function prepareCapabilityPlan(
   botId: string | undefined,
   policy: LlmProxyPolicy,
   modelOverrides?: Record<string, string>,
+  fallback?: CapabilityFallback,
 ): Promise<CapabilityPlan> {
+  if (fallback !== undefined) {
+    const aliasPlan = buildAliasPlan(fallback.plan);
+    const recordBotId =
+      typeof botId === "string" && botId !== "" ? botId : fallback.plan.bots[0]?.botId;
+    if (recordBotId === undefined) {
+      throw new ConfigUnresolvedError(
+        `attempt ${attemptId}: the LLM proxy fallback plan names no bot — nothing was launched`,
+      );
+    }
+    const { token, digest } = await mintCapabilityToken();
+    const models = [...new Set(aliasPlan.aliases.flatMap((alias) => alias.models))];
+    const record: CapabilityRecord = {
+      attemptId,
+      botId: recordBotId,
+      tokenDigest: digest,
+      providers: [],
+      models,
+      maxCalls: policy.maxCallsPerAttempt,
+      expiresAt: deadlineMs + CAPABILITY_EXPIRY_SKEW_MS,
+      policy,
+      workspaceId: fallback.workspaceId,
+      appId: fallback.appId,
+      reviewId: fallback.reviewId,
+      level: fallback.level,
+      deploymentMode: fallback.deploymentMode,
+      bots: fallback.plan.bots.map((bot) => {
+        const customIds = new Set(bot.customProviders.map((provider) => provider.provider_id));
+        const keyIds: Record<string, readonly string[]> = {};
+        for (const [provider, ids] of Object.entries(bot.keyIds)) {
+          keyIds[customIds.has(provider) ? provider : runtimeProviderId(provider)] = ids;
+        }
+        return {
+          botId: bot.botId,
+          workspaceId: bot.workspaceId,
+          scope: bot.scope,
+          source: bot.source,
+          multiplier: bot.multiplier,
+          configDigest: fallback.plan.configDigest,
+          keyIds,
+        };
+      }),
+      aliases: aliasPlan.aliases,
+      configDigest: fallback.plan.configDigest,
+    };
+    return {
+      token,
+      record,
+      builtinProviders: [],
+      credentialProviderIds: aliasPlan.aliasIds,
+      aliasPlan,
+    };
+  }
   if (typeof botId !== "string" || botId === "") {
     throw new ConfigUnresolvedError(
       `attempt ${attemptId}: the LLM proxy needs the selected bot id — nothing was launched`,
@@ -3112,6 +3659,17 @@ export class MovedHeadError extends Error {
   }
 }
 
+/** The review id every usage row, hold and capability record binds to. */
+export function reviewIdForPayload(payload: ReviewJobPayload): string {
+  return idemKey({
+    installation_id: payload.installation_id,
+    owner: payload.owner,
+    repo: payload.repo,
+    pr_number: payload.pr_number,
+    head_sha: payload.head_sha || "no-sha",
+  });
+}
+
 /**
  * Acquire the attempt's container, mint its purpose-scoped read credential,
  * clone the PR head and resolve the AUTHORITATIVE checkout SHA. The caller's
@@ -3140,6 +3698,8 @@ export async function prepareReviewAttempt(input: {
   sandbox: ReviewSandbox | null;
   onSandbox: (sandbox: ReviewSandbox) => void;
   progress: ReviewAttemptProgress;
+  /** One flag/policy snapshot read by the caller; absent reads the DB here. */
+  llmProxy?: { enabled: boolean; policy: LlmProxyPolicy; plan?: FallbackPlan };
   /**
    * The attempt's derived pre-runner cutoff. REQUIRED: provisioning is the one
    * step that must not invent its own window, or a cold start can overrun the
@@ -3205,9 +3765,10 @@ export async function prepareReviewAttempt(input: {
     "preparation",
   );
   progress.failureStage = "sandbox";
-  const llmProxyEnabled = await getLlmProxyEnabled(deps.env.DB);
-  const llmProxyPolicy = await getLlmProxyPolicy(deps.env.DB);
-  const llmProxy = { enabled: llmProxyEnabled.value, policy: llmProxyPolicy.value };
+  const llmProxy = input.llmProxy ?? {
+    enabled: (await getLlmProxyEnabled(deps.env.DB)).value,
+    policy: (await getLlmProxyPolicy(deps.env.DB)).value,
+  };
   const provisioned = await sandbox.provision(marker, {
     deadlineEpochMs: Date.now() + provisionMs,
     ...(llmProxy.enabled ? { llmProxy: { host: LLM_PROXY_HOST } } : {}),
@@ -3382,7 +3943,15 @@ export type RunReviewAttemptInput = {
   decision?: { providerConfigDigest: string };
   targetId?: string;
   usageWorkspaceId?: string;
+  /** Billing identity the multi-bot fallback capability record binds to. */
+  reviewId?: string;
+  deploymentMode?: "saas" | "self-hosted";
   llmProxy?: { enabled: boolean; policy: LlmProxyPolicy };
+  fallback?: {
+    plan: FallbackPlan;
+    reviewId: string;
+    deploymentMode: "saas" | "self-hosted";
+  };
 };
 
 export type PaidLaunch = {
@@ -3518,27 +4087,68 @@ export async function launchReviewRunner(
   const customProviderIds: ReadonlySet<string> = new Set(
     (customProviders ?? []).map((provider) => provider.provider_id),
   );
-  const runnerProvider = runnerProviderConfig(modelOverrides, customProviders);
-  const runnerModelOverrides = runnerProvider.modelOverrides;
-  const runnerCustomProviders = runnerProvider.customProviders;
   const llmProxy =
     input.llmProxy ?? {
       enabled: (await getLlmProxyEnabled(deps.env.DB)).value,
       policy: (await getLlmProxyPolicy(deps.env.DB)).value,
     };
-  const capability = llmProxy.enabled
-    ? await prepareCapabilityPlan(
-        appCfg,
-        customProviders,
-        fields,
-        attemptId,
-        deadlineMs,
-        deps.log,
-        botId,
-        llmProxy.policy,
-        modelOverrides,
-      )
-    : undefined;
+  const fallback = input.fallback;
+  let capability: CapabilityPlan | undefined;
+  if (llmProxy.enabled) {
+    let capabilityFallback: CapabilityFallback | undefined;
+    if (fallback !== undefined) {
+      const reviewId = input.reviewId;
+      const deploymentMode = input.deploymentMode;
+      if (
+        typeof reviewId !== "string" ||
+        reviewId === "" ||
+        deploymentMode === undefined ||
+        typeof usageWorkspaceId !== "string" ||
+        usageWorkspaceId === ""
+      ) {
+        throw new ConfigUnresolvedError(
+          `attempt ${attemptId}: the LLM proxy multi-bot fallback needs its billing identity — nothing was launched`,
+        );
+      }
+      const appId =
+        typeof fields.app_id === "string" && fields.app_id !== ""
+          ? fields.app_id
+          : fallback.plan.appId;
+      capabilityFallback = {
+        plan: fallback.plan,
+        workspaceId: usageWorkspaceId,
+        appId,
+        reviewId,
+        level,
+        deploymentMode,
+      };
+    }
+    capability = await prepareCapabilityPlan(
+      appCfg,
+      customProviders,
+      fields,
+      attemptId,
+      deadlineMs,
+      deps.log,
+      botId,
+      llmProxy.policy,
+      modelOverrides,
+      capabilityFallback,
+    );
+  }
+  const aliasPlan = capability?.aliasPlan;
+  const runnerProvider =
+    aliasPlan === undefined
+      ? runnerProviderConfig(modelOverrides, customProviders)
+      : {
+          modelOverrides:
+            Object.keys(aliasPlan.roleOverrides).length === 0
+              ? undefined
+              : aliasPlan.roleOverrides,
+          customProviders: undefined,
+        };
+  const runnerModelOverrides = runnerProvider.modelOverrides;
+  const runnerCustomProviders = runnerProvider.customProviders;
   const runnerProxyCustomProviders =
     capability === undefined || runnerCustomProviders === undefined
       ? runnerCustomProviders
@@ -3549,7 +4159,9 @@ export async function launchReviewRunner(
   const proxyMode =
     capability === undefined
       ? undefined
-      : { host: LLM_PROXY_HOST, builtinProviders: capability.builtinProviders };
+      : aliasPlan !== undefined
+        ? { host: LLM_PROXY_HOST, aliases: aliasPlan.aliasProviders }
+        : { host: LLM_PROXY_HOST, builtinProviders: capability.builtinProviders };
   const runtimeInput = {
     worktreePath: CLONE_DIR,
     reconFacts,
@@ -3726,7 +4338,11 @@ export async function launchReviewRunner(
     appCfg,
     customProviderIds,
     attemptId,
-    capability === undefined ? undefined : { llmProxy: true },
+    capability === undefined
+      ? undefined
+      : aliasPlan === undefined
+        ? { llmProxy: true }
+        : { llmProxy: true, aliasModelChain: aliasPlan.defaultChain },
   );
   const credentials = await buildRunnerCredentials(
     appCfg,
@@ -3807,10 +4423,7 @@ export async function launchReviewRunner(
     if (launch.reason === "decision-moved") {
       // Payment is proven only by the attempt's own durable usage row; a lost
       // read means "cannot prove a charge", so the honest wording is used.
-      const charged = await hasUsageEventForExecutionToken(
-        deps.env.DB,
-        `usage-attempt:${attemptId}`,
-      ).catch(() => false);
+      const charged = await hasUsageEventForAttempt(deps.env.DB, attemptId).catch(() => false);
       throw new ConfigDecisionMovedError(attemptId, charged);
     }
     throw new AttemptUnknownError(

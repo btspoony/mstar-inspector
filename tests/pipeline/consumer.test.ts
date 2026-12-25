@@ -514,6 +514,18 @@ describe("createReviewConsumer", () => {
     expect(reviewCount(db)).toBe(1);
   });
 
+  test("unknown sandbox image id fails closed before any sandbox call with the per-App prefix", async () => {
+    const db = await createSeededTestD1();
+    db.raw.prepare("UPDATE review_bots SET sandbox_image_id = 'retired-image' WHERE id = ?").run(TEST_APP_ID);
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
+
+    await expect(consumer(h.makeBatch(makePayload()))).rejects.toThrow(
+      `per-App sandbox image resolution failed: bot ${TEST_APP_ID}: unknown sandbox image id "retired-image"`,
+    );
+    expect(h.sandbox.calls).toHaveLength(0);
+  });
+
   test("full flow: clone → rev-parse → diff → numstat → input → runner → parse → post → insert → KV done → destroy", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();

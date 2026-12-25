@@ -157,6 +157,9 @@ describe("0142 table shape", () => {
       "created_at",
       "expires_at",
       "resolved_at",
+      // 0177 adds serving-segment attribution.
+      "bot_id",
+      "segment_id",
     ]);
     // 0142's own columns, asserted as a contract rather than an exact list:
     // later migrations add columns to this journal (0145 adds the intent
@@ -1315,5 +1318,165 @@ describe("0175 adds Top-Up packs and widens the command journal", () => {
         maxQuantity: 0,
       }),
     ).toThrow(/CHECK/);
+  });
+});
+
+describe("0177 adds the proxy call ledger and segment hold attribution", () => {
+  const SEGMENT_MIGRATION = "0177_proxy_segment_billing.sql";
+  const PREVIOUS_MIGRATION = "0176_user_github_created_at.sql";
+
+  function ledgerColumns(database: TestD1): Array<{
+    name: string;
+    type: string;
+    notnull: number;
+    pk: number;
+  }> {
+    return database.raw
+      .query(
+        `SELECT name, type, "notnull", pk FROM pragma_table_info('proxy_call_ledger') ORDER BY cid`,
+      )
+      .all() as Array<{ name: string; type: string; notnull: number; pk: number }>;
+  }
+
+  test("applies after 0176 and shapes proxy_call_ledger with its primary key and index", () => {
+    expect(migrationsAfter(176)).toContain(SEGMENT_MIGRATION);
+
+    const database = db();
+    expect(database.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+
+    expect(ledgerColumns(database)).toEqual([
+      { name: "attempt_id", type: "TEXT", notnull: 1, pk: 1 },
+      { name: "call_seq", type: "INTEGER", notnull: 1, pk: 2 },
+      { name: "segment_id", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "workspace_id", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "bot_id", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "source", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "multiplier", type: "REAL", notnull: 1, pk: 0 },
+      { name: "provider", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "model", type: "TEXT", notnull: 0, pk: 0 },
+      { name: "key_id", type: "TEXT", notnull: 0, pk: 0 },
+      { name: "config_digest", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "started_at", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "outcome", type: "TEXT", notnull: 1, pk: 0 },
+      { name: "token_usage_json", type: "TEXT", notnull: 0, pk: 0 },
+    ]);
+
+    const index = database.raw
+      .query(
+        `SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'proxy_call_ledger' AND name = 'proxy_call_ledger_segment'`,
+      )
+      .get() as { name: string; sql: string } | null;
+    expect(index?.name).toBe("proxy_call_ledger_segment");
+    expect(index?.sql).toMatch(/ON proxy_call_ledger\(segment_id\)/);
+  });
+
+  test("proxy_call_ledger enforces the composite primary key and closed value domains", () => {
+    const database = db();
+    const insert = database.raw.prepare(
+      `INSERT INTO proxy_call_ledger (
+         attempt_id, call_seq, segment_id, workspace_id, bot_id, source, multiplier,
+         provider, model, key_id, config_digest, started_at, outcome, token_usage_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const base: Array<string | number | null> = [
+      "attempt-1",
+      1,
+      "attempt-1:bot-a",
+      WORKSPACE,
+      "bot-a",
+      "byok",
+      1,
+      "openai",
+      "gpt-test",
+      "0123456789abcdef",
+      "d".repeat(64),
+      AT,
+      "ok",
+      null,
+    ];
+    insert.run(...base);
+    expect(() => insert.run(...base)).toThrow(/UNIQUE/);
+    const second = [...base];
+    second[1] = 2;
+    expect(() => insert.run(...second)).not.toThrow();
+
+    const badSource = [...base];
+    badSource[0] = "attempt-2";
+    badSource[5] = "unknown";
+    expect(() => insert.run(...badSource)).toThrow(/CHECK/);
+
+    const badMultiplier = [...base];
+    badMultiplier[0] = "attempt-3";
+    badMultiplier[6] = 0;
+    expect(() => insert.run(...badMultiplier)).toThrow(/CHECK/);
+  });
+
+  test("billing_credit_holds gains nullable bot_id and segment_id and keeps historical rows readable", () => {
+    const database = new Database(":memory:");
+    applyMigration(
+      database,
+      migrationsAfter(0).filter(
+        (name) => migrationNumber(name) <= migrationNumber(PREVIOUS_MIGRATION),
+      ),
+    );
+    const test = wrapDb(database);
+    seedCatalog(test, "cat-legacy");
+    test.raw
+      .prepare(
+        `INSERT INTO billing_credit_holds (
+           execution_token, workspace_id, amount_micros, status, catalog_version_id,
+           review_id, quota_profile_id, level, source, multiplier, period_start,
+           subscription_ref, created_at, expires_at, resolved_at
+         ) VALUES ('hold-legacy', ?, 300000, 'active', 'cat-legacy', 'review-legacy',
+                   'quota-v1', 'quick', 'shared', 1, NULL, NULL, ?, ?, NULL)`,
+      )
+      .run(WORKSPACE, AT, AT);
+
+    applyMigration(database, [SEGMENT_MIGRATION]);
+
+    const columnsInfo = test.raw
+      .query(
+        `SELECT name, "notnull" FROM pragma_table_info('billing_credit_holds')
+          WHERE name IN ('bot_id', 'segment_id') ORDER BY cid`,
+      )
+      .all() as Array<{ name: string; notnull: number }>;
+    expect(columnsInfo).toEqual([
+      { name: "bot_id", notnull: 0 },
+      { name: "segment_id", notnull: 0 },
+    ]);
+    expect(
+      test.raw
+        .query(
+          `SELECT execution_token, workspace_id, amount_micros, status, review_id, bot_id, segment_id
+             FROM billing_credit_holds WHERE execution_token = 'hold-legacy'`,
+        )
+        .get(),
+    ).toEqual({
+      execution_token: "hold-legacy",
+      workspace_id: WORKSPACE,
+      amount_micros: 300000,
+      status: "active",
+      review_id: "review-legacy",
+      bot_id: null,
+      segment_id: null,
+    });
+
+    test.raw
+      .prepare(
+        `INSERT INTO billing_credit_holds (
+           execution_token, workspace_id, amount_micros, status, catalog_version_id,
+           review_id, quota_profile_id, level, source, multiplier, period_start,
+           subscription_ref, created_at, expires_at, resolved_at, bot_id, segment_id
+         ) VALUES ('hold-segment', ?, 300000, 'active', 'cat-legacy', 'review-segment',
+                   'quota-v1', 'quick', 'shared', 1, NULL, NULL, ?, ?, NULL, 'bot-a', 'attempt-1:bot-a')`,
+      )
+      .run(WORKSPACE, AT, AT);
+    expect(
+      test.raw
+        .query(
+          `SELECT bot_id, segment_id FROM billing_credit_holds WHERE execution_token = 'hold-segment'`,
+        )
+        .get(),
+    ).toEqual({ bot_id: "bot-a", segment_id: "attempt-1:bot-a" });
   });
 });

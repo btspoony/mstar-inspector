@@ -125,11 +125,10 @@ describe("cooldownDurationMs", () => {
     expect(
       cooldownDurationMs({
         reason: "http_403",
-        bodyText: "Invalid API key",
         nowMs: NOW,
         policy,
       }),
-    ).toBe(policy.cooldownForbiddenCredentialMs);
+    ).toBe(policy.cooldownForbiddenGenericMs);
     expect(cooldownDurationMs({ reason: "http_403_revoked", nowMs: NOW, policy })).toBe(
       policy.cooldownForbiddenCredentialMs,
     );
@@ -211,7 +210,6 @@ describe("recordCooldown", () => {
     const expiresAtMs = NOW + 1_000;
     const first = await recordCooldown(storage, "openai", "0123456789abcdef", {
       reason: "http_401",
-      bodyText: "Invalid API key sk-secret-123",
       retryAfterHeader: "5",
       nowMs: NOW,
       policy: DEFAULT_LLM_PROXY_POLICY,
@@ -236,7 +234,6 @@ describe("recordCooldown", () => {
     const key = "cooldown:openai:0123456789abcdef";
     expect(store.get(key)).toEqual(first);
     expect(JSON.stringify(store.get(key))).not.toContain("sk-secret");
-    expect(JSON.stringify(store.get(key))).not.toContain("Invalid");
 
     const second = await recordCooldown(storage, "openai", "0123456789abcdef", {
       reason: "http_5xx",

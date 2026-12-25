@@ -122,7 +122,12 @@ import {
   formatFailureAttribution,
   walkSeatGates,
 } from "./seat-failover-probe";
-import { type ModelsProxyMode, writePerReviewModelsYaml } from "./models-synthesis";
+import {
+  type ModelsProxyAliasModel,
+  type ModelsProxyAliasProvider,
+  type ModelsProxyMode,
+  writePerReviewModelsYaml,
+} from "./models-synthesis";
 import type { PoolManifest } from "../../shared/src/pool-manifest";
 import {
   ReviewNoOutputFailure,
@@ -504,9 +509,8 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
     if (typeof mode.host !== "string" || mode.host.trim() === "") {
       throw new Error("input JSON field `proxyMode`.host must be a non-empty string when present");
     }
-    if (mode.builtinProviders === undefined) {
-      input.proxyMode = { host: mode.host };
-    } else {
+    const parsedProxyMode: ModelsProxyMode = { host: mode.host };
+    if (mode.builtinProviders !== undefined) {
       const rawBuiltin = mode.builtinProviders;
       if (!Array.isArray(rawBuiltin)) {
         throw new Error(
@@ -557,8 +561,127 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
         });
         return { id: value.id, api: value.api, models };
       });
-      input.proxyMode = { host: mode.host, builtinProviders };
+      parsedProxyMode.builtinProviders = builtinProviders;
     }
+    if (mode.aliases !== undefined) {
+      const at = "input JSON field `proxyMode.aliases`";
+      const rawAliases = mode.aliases;
+      if (!Array.isArray(rawAliases)) {
+        throw new Error(`${at} must be an array when present`);
+      }
+      const seenAliases = new Set<string>();
+      parsedProxyMode.aliases = rawAliases.map((entry, index): ModelsProxyAliasProvider => {
+        const entryAt = `${at}[${index}]`;
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+          throw new Error(`${entryAt} must be an object`);
+        }
+        const value = entry as Record<string, unknown>;
+        for (const key of Object.keys(value)) {
+          if (!["alias", "api", "models", "wideScopeModelIds"].includes(key)) {
+            throw new Error(`${entryAt} has unknown key \`${key}\``);
+          }
+        }
+        if (typeof value.alias !== "string" || !/^[A-Za-z0-9_-]+$/.test(value.alias)) {
+          throw new Error(`${entryAt}.alias must match /^[A-Za-z0-9_-]+$/`);
+        }
+        if (seenAliases.has(value.alias)) {
+          throw new Error(`${entryAt}.alias duplicates \`${value.alias}\``);
+        }
+        seenAliases.add(value.alias);
+        if (value.api !== null && (typeof value.api !== "string" || value.api === "")) {
+          throw new Error(`${entryAt}.api must be a non-empty string or null`);
+        }
+        let models: ModelsProxyAliasModel[] | undefined;
+        if (value.models !== undefined) {
+          if (!Array.isArray(value.models)) {
+            throw new Error(`${entryAt}.models must be an array when present`);
+          }
+          models = value.models.map((model, modelIndex): ModelsProxyAliasModel => {
+            const modelAt = `${entryAt}.models[${modelIndex}]`;
+            if (model === null || typeof model !== "object" || Array.isArray(model)) {
+              throw new Error(`${modelAt} must be an object`);
+            }
+            const m = model as Record<string, unknown>;
+            for (const key of Object.keys(m)) {
+              if (!["id", "api", "name", "reasoning", "input", "contextWindow", "maxTokens"].includes(key)) {
+                throw new Error(`${modelAt} has unknown key \`${key}\``);
+              }
+            }
+            if (typeof m.id !== "string" || m.id === "") {
+              throw new Error(`${modelAt}.id must be a non-empty string`);
+            }
+            const parsed: ModelsProxyAliasModel = { id: m.id };
+            if (m.api !== undefined) {
+              if (typeof m.api !== "string" || m.api === "") {
+                throw new Error(`${modelAt}.api must be a non-empty string`);
+              }
+              parsed.api = m.api;
+            }
+            if (m.name !== undefined) {
+              if (typeof m.name !== "string") {
+                throw new Error(`${modelAt}.name must be a string`);
+              }
+              parsed.name = m.name;
+            }
+            if (m.reasoning !== undefined) {
+              if (typeof m.reasoning !== "boolean") {
+                throw new Error(`${modelAt}.reasoning must be a boolean`);
+              }
+              parsed.reasoning = m.reasoning;
+            }
+            if (m.input !== undefined) {
+              if (!Array.isArray(m.input) || m.input.some((modality: unknown) => typeof modality !== "string")) {
+                throw new Error(`${modelAt}.input must be an array of strings`);
+              }
+              parsed.input = [...(m.input as string[])];
+            }
+            if (m.contextWindow !== undefined) {
+              if (
+                typeof m.contextWindow !== "number" ||
+                !Number.isSafeInteger(m.contextWindow) ||
+                m.contextWindow <= 0
+              ) {
+                throw new Error(`${modelAt}.contextWindow must be a safe positive integer`);
+              }
+              parsed.contextWindow = m.contextWindow;
+            }
+            if (m.maxTokens !== undefined) {
+              if (
+                typeof m.maxTokens !== "number" ||
+                !Number.isSafeInteger(m.maxTokens) ||
+                m.maxTokens <= 0
+              ) {
+                throw new Error(`${modelAt}.maxTokens must be a safe positive integer`);
+              }
+              parsed.maxTokens = m.maxTokens;
+            }
+            return parsed;
+          });
+        }
+        let wideScopeModelIds: string[] | undefined;
+        if (value.wideScopeModelIds !== undefined) {
+          if (
+            !Array.isArray(value.wideScopeModelIds) ||
+            value.wideScopeModelIds.some((id: unknown) => typeof id !== "string" || id === "")
+          ) {
+            throw new Error(`${entryAt}.wideScopeModelIds must be an array of non-empty strings`);
+          }
+          wideScopeModelIds = [...(value.wideScopeModelIds as string[])];
+        }
+        const hasApi = value.api !== null;
+        if (hasApi === (wideScopeModelIds !== undefined)) {
+          throw new Error(`${entryAt} must declare exactly one of api with models or wideScopeModelIds`);
+        }
+        if (hasApi && (models === undefined || models.length === 0)) {
+          throw new Error(`${entryAt}.models must be a non-empty array when api is set`);
+        }
+        const parsed: ModelsProxyAliasProvider = { alias: value.alias, api: value.api as string | null };
+        if (models !== undefined) parsed.models = models;
+        if (wideScopeModelIds !== undefined) parsed.wideScopeModelIds = wideScopeModelIds;
+        return parsed;
+      });
+    }
+    input.proxyMode = parsedProxyMode;
   }
   if (record.poolManifest !== undefined) {
     const at = "input JSON field `poolManifest`";

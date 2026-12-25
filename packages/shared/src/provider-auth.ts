@@ -43,6 +43,12 @@ export function proxyBaseUrl(providerId: string): string {
   return `https://${LLM_PROXY_HOST}/${encodeURIComponent(providerId)}`;
 }
 
+/** Logical provider alias for one bot/provider pair in alias proxy mode. */
+export function fallbackProviderAlias(botIndex: number, providerId: string): string {
+  const sanitized = providerId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40) || "provider";
+  return `b${botIndex}-${sanitized}`;
+}
+
 export type UpstreamAuthHeader = { header: string; prefix: string };
 
 export type ProviderEndpoint = {

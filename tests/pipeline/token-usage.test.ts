@@ -1,7 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import "../helpers/cloudflare-workers-mock";
 import { providerKeyId } from "../../src/dashboard/app-config-store";
-import { TEST_KEY, failingDb } from "../helpers/consumer-fixtures";
+import { LLM_PROXY_ENABLED_KEY } from "../../src/dashboard/runtime-config-store";
+import { createArtifactStore } from "../../src/store/artifact-store";
+import { createFailureStore } from "../../src/store/failure-store";
+import { createTargetsStore } from "../../src/dashboard/targets-store";
+import {
+  TEST_APP_ID,
+  TEST_KEY,
+  TEST_OWNER,
+  TEST_PR_NUMBER,
+  TEST_REPO,
+  createSeededTestD1,
+  failingDb,
+  registerGitOpsCommands,
+} from "../helpers/consumer-fixtures";
+import { createConsumerHarness, makePayload } from "../helpers/consumer-harness";
+import type { AttemptRef, ProcessDeps } from "../../src/pipeline/review-attempt-execution";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 
 // `await import` keeps module evaluation AFTER the cloudflare-workers mock
@@ -13,6 +28,7 @@ const {
   readReviewLaunch,
   runReviewAttempt,
 } = await import("../../src/pipeline/review-attempt");
+const { prepareAttempt } = await import("../../src/pipeline/review-attempt-execution");
 const { TOKEN_USAGE_PATH } = await import("../../packages/shared/src/token-usage-wire");
 const { RUNNER_PATH, readTokenUsageCommand } = await import("../../src/pipeline/gitops");
 
@@ -638,5 +654,91 @@ describe("runner document reads", () => {
       .flat()
       .filter((event) => event.event === "side_store_fault");
     expect(faults).toEqual([expect.objectContaining({ data: expect.objectContaining({ store: "launch", op: "write" }) })]);
+  });
+});
+
+describe("proxy-mode prepare emits no upfront usage", () => {
+  test("no usage-attempt row and no workflow_usage_applied event in proxy mode", async () => {
+    const h = createConsumerHarness();
+    const db = await createSeededTestD1();
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '1', ?, 'fixture')",
+      )
+      .run(LLM_PROXY_ENABLED_KEY, new Date().toISOString());
+    const deps: ProcessDeps = {
+      env: await h.makeEnv({ DB: db as never }),
+      store: createArtifactStore(db as never),
+      targets: createTargetsStore(db as never),
+      failureStore: createFailureStore(db as never),
+      appCommenters: new Map(),
+      createAppCommenter: () => h.fakeCommenter,
+      log: h.testLog,
+      getSandbox: h.overrides.getSandbox,
+      selectPrHead: async () => null,
+      findIncrementBase: async () => null,
+      attemptCapMs: 900_000,
+      runnerConfigs: new Map(),
+      checkSettlements: new Map(),
+      credentials: new Map(),
+    };
+    deps.appCommenters.set(TEST_APP_ID, {
+      commenter: h.fakeCommenter,
+      fingerprint: "test-fingerprint",
+      githubAppId: 424242,
+    });
+    deps.runnerConfigs.set(`${TEST_APP_ID}:${TEST_APP_ID}`, {
+      appCfg: { keys: { opencode: ["sk-test"] }, modelChain: "opencode/deepseek-v4.1-flash" },
+      modelOverrides: undefined,
+      customProviders: undefined,
+    });
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref: AttemptRef = {
+      attemptId: ATTEMPT,
+      payload,
+      level: "default",
+      roundStartedAt: Date.now(),
+      budgetStartMs: Date.now(),
+      deadlineMs: Date.now() + 900_000,
+      githubAppId: 424242,
+      usageWorkspaceId: "default",
+      usageSource: "byok",
+      checkBudgets: null,
+      checkClaimSha: null,
+      inflight: {
+        key: {
+          installation_id: 123,
+          owner: TEST_OWNER,
+          repo: TEST_REPO,
+          pr_number: TEST_PR_NUMBER,
+          workspace_id: "default",
+        },
+        attemptId: ATTEMPT,
+        ttlSeconds: 900,
+      },
+      attempts: 1,
+    };
+
+    const step = await prepareAttempt(deps, ref);
+    await Promise.allSettled(pending);
+
+    expect(step.kind).toBe("prepared");
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.llmProxy?.enabled).toBe(true);
+    expect(step.llmProxy?.plan?.attemptId).toBe(ATTEMPT);
+    const usage = db.raw
+      .query("SELECT COUNT(*) AS n FROM usage_events WHERE execution_token = ?")
+      .get(`usage-attempt:${ATTEMPT}`) as { n: number };
+    expect(usage.n).toBe(0);
+    const events = db.raw
+      .prepare(
+        "SELECT event FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_usage_applied'",
+      )
+      .all(ATTEMPT);
+    expect(events).toEqual([]);
   });
 });

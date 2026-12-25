@@ -30,6 +30,7 @@ import { recordInputAdmission } from "../../src/store/review-route-store";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
+import { LLM_PROXY_ENABLED_KEY } from "../../src/dashboard/runtime-config-store";
 import {
   cleanupAttempt,
   failureCodeOf,
@@ -310,6 +311,34 @@ describe("prepareAttempt — a SaaS Credit refusal blocks before the sandbox", (
     expect(step.kind).toBe("prepared");
     expect(billingReads).toBe(0);
     expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    db.raw.close();
+  });
+});
+
+describe("prepareAttempt — proxy mode skips the upfront Credit hold and charge", () => {
+  test("an unfunded SaaS workspace prepares with a fallback plan and no hold or usage row", async () => {
+    const db = await newDatabase();
+    seedUnfundedPaidWorkspace(db);
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at, updated_by) VALUES (?, '1', ?, 'fixture')",
+      )
+      .run(LLM_PROXY_ENABLED_KEY, new Date().toISOString());
+    const deps = await buildDeps(db, { deploymentMode: "saas" });
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+
+    expect(step.kind).toBe("prepared");
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.llmProxy?.enabled).toBe(true);
+    expect(step.llmProxy?.plan?.attemptId).toBe(ATTEMPT_ID);
+    expect(step.llmProxy?.plan?.workspaceId).toBe(WORKSPACE);
+    expect(step.llmProxy?.plan?.bots.length).toBeGreaterThan(0);
+    expect(holdOf(db, `usage-attempt:${ATTEMPT_ID}`)).toBeNull();
+    expect(usageRows(db)).toHaveLength(0);
     db.raw.close();
   });
 });
@@ -1049,6 +1078,45 @@ describe("chargeUsage — the charge carries the attempt's decision authority", 
       .prepare("SELECT COUNT(*) AS n FROM workspace_quota_binding WHERE workspace_id = ?")
       .get(WORKSPACE) as { n: number };
     expect(binding.n).toBe(0);
+    db.raw.close();
+  });
+});
+
+describe("authorizeReviewExecution — serving-segment attribution", () => {
+  test("a segment hold stores bot_id/segment_id, replays them, and refuses a mismatched replay", async () => {
+    const db = await newDatabase();
+    const token = "usage-segment:attempt-seg-0001:bot-a";
+    const input = {
+      mode: "saas" as const,
+      workspaceId: WORKSPACE,
+      reviewId: "review-segment",
+      executionToken: token,
+      level: "default" as const,
+      source: "byok" as const,
+      multiplier: 1,
+      botId: "bot-a",
+      segmentId: "attempt-seg-0001:bot-a",
+      now: new Date(),
+    };
+
+    const first = await authorizeReviewExecution(db as never, input);
+    expect(first.kind).toBe("authorized");
+    if (first.kind !== "authorized") throw new Error("expected an authorization");
+    expect(first.botId).toBe("bot-a");
+    expect(first.segmentId).toBe("attempt-seg-0001:bot-a");
+    expect(
+      db.raw
+        .query(`SELECT bot_id, segment_id FROM billing_credit_holds WHERE execution_token = ?`)
+        .get(token),
+    ).toEqual({ bot_id: "bot-a", segment_id: "attempt-seg-0001:bot-a" });
+
+    expect(await authorizeReviewExecution(db as never, input)).toEqual(first);
+    await expect(
+      authorizeReviewExecution(db as never, { ...input, botId: "bot-b" }),
+    ).rejects.toThrow(/different bot/);
+    await expect(
+      authorizeReviewExecution(db as never, { ...input, segmentId: "attempt-seg-0001:bot-b" }),
+    ).rejects.toThrow(/different segment/);
     db.raw.close();
   });
 });

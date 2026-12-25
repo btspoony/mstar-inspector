@@ -1683,6 +1683,24 @@ describe("ompAgentRuntime.runReview — per-role model overrides", () => {
     });
   });
 
+  test("quick/default: a comma-separated mstar-review-seat override splits into selectors", async () => {
+    seatResults = [{ data: seatPayload() }, { data: seatPayload({ findings: [] }) }];
+    await ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      modelOverrides: {
+        "mstar-review-seat": " ark/deepseek-v4-flash:high, , b0-opencode-zen/zen-model ",
+      },
+    });
+
+    expect(subagentRequests).toHaveLength(2);
+    for (const request of subagentRequests) {
+      expect(request.model).toEqual([
+        "ark/deepseek-v4-flash:high",
+        "b0-opencode-zen/zen-model",
+      ]);
+    }
+  });
+
   test("quick/default: the App chain stays the session-level retry fallback under a seat override", async () => {
     seatResults = [{ data: seatPayload() }];
     await ompAgentRuntime.runReview({
