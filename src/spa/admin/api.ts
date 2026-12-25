@@ -3,6 +3,12 @@ import { RECONCILE_FIELDS, type ReconcileConfig, type ReconcileLimits, type Reco
 import { SWEEP_FIELDS, type SweepConfig, type SweepField, type SweepLimits, type SweepValues } from "../../contracts/sweep-settings";
 import { REVIEW_ANSWERS, type ReviewsRunAnswer } from "../../contracts/review-answer";
 import { isByokRateBps } from "../../contracts/rp-limits";
+import {
+  LLM_PROXY_POLICY_FIELDS,
+  parseLlmProxyPolicy,
+  type LlmProxyPolicy,
+  type LlmProxyPolicyField,
+} from "../../../packages/shared/src/llm-proxy-policy";
 import { ApiError, fetchJson } from "../api";
 const BASE = "/_internal_admin/api";
 export type FlagRow = { key: string; enabled: boolean };
@@ -233,6 +239,12 @@ export type LlmProxyEnabledConfig = {
   value: boolean;
   degraded: boolean;
 };
+/** The LLM proxy retry, cooldown and budget policy as the operator API reports it. */
+export type LlmProxyPolicyConfig = {
+  value: LlmProxyPolicy;
+  bounds: LlmProxyPolicyField[];
+  degraded: boolean;
+};
 /** The minimum GitHub account age for the Free shared bot. */
 export type FreeSharedBotMinGithubAgeDaysConfig = {
   value: number;
@@ -337,6 +349,7 @@ export type RuntimeConfig = {
   proAppLimit: ProAppLimitConfig | null;
   freeSharedBotAllowed: FreeSharedBotAllowedConfig | null;
   llmProxyEnabled: LlmProxyEnabledConfig | null;
+  llmProxyPolicy: LlmProxyPolicyConfig | null;
   freeSharedBotMinGithubAgeDays: FreeSharedBotMinGithubAgeDaysConfig | null;
   billingPastDueGraceHours: BillingPastDueGraceConfig | null;
   billingLowBalanceWarnPercent: BillingLowBalanceWarnConfig | null;
@@ -422,6 +435,38 @@ function parseLlmProxyEnabled(row: Json): LlmProxyEnabledConfig | null {
     value: bool(group, "value"),
     degraded: bool(group, "degraded"),
   };
+}
+/** Strict parse of the LLM proxy policy group: 17 fields, 17 bounds, degraded; malformed is null. */
+export function parseLlmProxyPolicyConfig(row: Json): LlmProxyPolicyConfig | null {
+  const raw = row.llmProxyPolicy;
+  if (raw === undefined || raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const group = raw as Json;
+  const parsed = parseLlmProxyPolicy(group.value);
+  if (!parsed.ok) return null;
+  const rawBounds = group.bounds;
+  if (!Array.isArray(rawBounds) || rawBounds.length !== LLM_PROXY_POLICY_FIELDS.length) return null;
+  const bounds: LlmProxyPolicyField[] = [];
+  for (const field of LLM_PROXY_POLICY_FIELDS) {
+    const item = rawBounds.find((candidate) => {
+      if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+        return false;
+      }
+      return "key" in candidate && candidate.key === field.key;
+    });
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+    if (!("min" in item) || !("max" in item)) return null;
+    if (
+      typeof item.min !== "number" ||
+      !Number.isSafeInteger(item.min) ||
+      typeof item.max !== "number" ||
+      !Number.isSafeInteger(item.max)
+    ) {
+      return null;
+    }
+    bounds.push({ key: field.key, min: item.min, max: item.max });
+  }
+  if (typeof group.degraded !== "boolean") return null;
+  return { value: parsed.policy, bounds, degraded: group.degraded };
 }
 function parseFreeSharedBotMinGithubAgeDays(row: Json): FreeSharedBotMinGithubAgeDaysConfig | null {
   const raw = row.freeSharedBotMinGithubAgeDays;
@@ -740,6 +785,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     proAppLimit: parseProAppLimit(body),
     freeSharedBotAllowed: parseFreeSharedBotAllowed(body),
     llmProxyEnabled: parseLlmProxyEnabled(body),
+    llmProxyPolicy: parseLlmProxyPolicyConfig(body),
     freeSharedBotMinGithubAgeDays: parseFreeSharedBotMinGithubAgeDays(body),
     checkBudgets: parseCheckBudgets(body),
     commentClaim: parseCommentClaim(body),
@@ -955,6 +1001,19 @@ export async function setLlmProxyEnabled(value: boolean): Promise<boolean> {
   const answer = await write("PATCH", "/runtime", { llmProxyEnabled: value });
   if (typeof answer === "object" && answer !== null && "llmProxyEnabled" in answer) {
     return typeof answer.llmProxyEnabled === "boolean" ? answer.llmProxyEnabled : value;
+  }
+  return value;
+}
+/**
+ * Save the LLM proxy policy, answering the policy the server stored. A 2xx
+ * whose body is unreadable still landed the write, so the accepted request
+ * value stands in for the missing echo.
+ */
+export async function setLlmProxyPolicy(value: LlmProxyPolicy): Promise<LlmProxyPolicy> {
+  const answer = await write("PATCH", "/runtime", { llmProxyPolicy: value });
+  if (typeof answer === "object" && answer !== null && "llmProxyPolicy" in answer) {
+    const parsed = parseLlmProxyPolicy(answer.llmProxyPolicy);
+    if (parsed.ok) return parsed.policy;
   }
   return value;
 }

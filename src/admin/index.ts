@@ -76,6 +76,7 @@ import {
   parseFreeSharedBotMinGithubAgeDays,
   parseLivenessHeartbeatTimeout,
   parseLlmProxyEnabled,
+  parseLlmProxyPolicySetting,
   parseLostReplySettle,
   parseMaintenanceSettings,
   parseMultiPushSettings,
@@ -104,6 +105,7 @@ import {
   setFreeSharedBotMinGithubAgeDays,
   setLivenessHeartbeatTimeoutMs,
   setLlmProxyEnabled,
+  setLlmProxyPolicy,
   setLostReplySettleMs,
   setMaintenanceMode,
   setMultiPushSettings,
@@ -126,6 +128,7 @@ import {
   type RuntimeSettings,
 } from "../dashboard/runtime-config-store";
 import { REVIEW_LEVELS, type ReviewLevel } from "../../packages/shared/src/runtime";
+import { LLM_PROXY_POLICY_FIELDS } from "../../packages/shared/src/llm-proxy-policy";
 import { resolveLocale, t } from "../i18n/server";
 import { injectSpaBoot } from "../spa/boot";
 import { localizeDocument } from "../worker/document-locale";
@@ -398,6 +401,7 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const freeSharedBotAllowed = parseFreeSharedBotAllowed(settings);
   const freeSharedBotMinGithubAgeDays = parseFreeSharedBotMinGithubAgeDays(settings);
   const llmProxyEnabled = parseLlmProxyEnabled(settings);
+  const llmProxyPolicy = parseLlmProxyPolicySetting(settings);
   const billingGrace = parseBillingPastDueGrace(settings);
   const lowBalanceWarn = parseBillingLowBalanceWarnPercent(settings);
   const budgets = parseCheckBudgets(settings);
@@ -459,6 +463,11 @@ async function readRuntime(c: AdminContext): Promise<Response> {
     llmProxyEnabled: {
       value: llmProxyEnabled.value,
       degraded: llmProxyEnabled.degraded,
+    },
+    llmProxyPolicy: {
+      value: llmProxyPolicy.value,
+      bounds: LLM_PROXY_POLICY_FIELDS,
+      degraded: llmProxyPolicy.degraded,
     },
     billingPastDueGraceHours: {
       hours: billingGrace.hours,
@@ -689,6 +698,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawFreeSharedBotAllowed: unknown;
   let rawFreeSharedBotMinGithubAgeDays: unknown;
   let rawLlmProxyEnabled: unknown;
+  let rawLlmProxyPolicy: unknown;
   let rawBillingGrace: unknown;
   let rawBillingLowBalanceWarn: unknown;
   try {
@@ -716,6 +726,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       freeSharedBotAllowed?: unknown;
       freeSharedBotMinGithubAgeDays?: unknown;
       llmProxyEnabled?: unknown;
+      llmProxyPolicy?: unknown;
       billingPastDueGraceHours?: unknown;
       billingLowBalanceWarnPercent?: unknown;
     };
@@ -742,6 +753,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawFreeSharedBotAllowed = body.freeSharedBotAllowed;
     rawFreeSharedBotMinGithubAgeDays = body.freeSharedBotMinGithubAgeDays;
     rawLlmProxyEnabled = body.llmProxyEnabled;
+    rawLlmProxyPolicy = body.llmProxyPolicy;
     rawBillingGrace = body.billingPastDueGraceHours;
     rawBillingLowBalanceWarn = body.billingLowBalanceWarnPercent;
   } catch {
@@ -779,6 +791,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawFreeSharedBotAllowed,
       rawFreeSharedBotMinGithubAgeDays,
       rawLlmProxyEnabled,
+      rawLlmProxyPolicy,
       rawBillingGrace,
       rawBillingLowBalanceWarn,
     ].filter((value) => value !== undefined).length > 1
@@ -786,7 +799,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent",
+          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent | llmProxyPolicy",
       },
       400,
     );
@@ -1132,6 +1145,23 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     try {
       return c.json({
         llmProxyEnabled: await setLlmProxyEnabled(db, rawLlmProxyEnabled, login),
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawLlmProxyPolicy !== undefined) {
+    if (
+      typeof rawLlmProxyPolicy !== "object" ||
+      rawLlmProxyPolicy === null ||
+      Array.isArray(rawLlmProxyPolicy)
+    ) {
+      return c.json({ error: "body must be { llmProxyPolicy: <object> }" }, 400);
+    }
+    try {
+      return c.json({
+        llmProxyPolicy: await setLlmProxyPolicy(db, rawLlmProxyPolicy, login),
       });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);

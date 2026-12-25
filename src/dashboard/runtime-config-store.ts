@@ -11,6 +11,11 @@ import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { RECONCILE_FIELDS, RECONCILE_RULES, RECONCILE_DEFAULTS, invalidReconcileRelations, type ReconcileField, type ReconcileValues } from "../contracts/reconcile-settings";
 import { CHECK_UPDATE_MIN } from "../contracts/check-budgets";
 import { isFlagEnabled } from "../admin/flags";
+import {
+  DEFAULT_LLM_PROXY_POLICY,
+  parseLlmProxyPolicy,
+  type LlmProxyPolicy,
+} from "../../packages/shared/src/llm-proxy-policy";
 
 export { CHECK_UPDATE_MIN } from "../contracts/check-budgets";
 
@@ -2707,6 +2712,91 @@ export async function setLlmProxyEnabled(
       .bind(LLM_PROXY_ENABLED_KEY, value ? "1" : "0", now, actor),
   ]);
   return value;
+}
+
+/** PK of the operator-tunable LLM proxy retry, cooldown and budget policy (JSON row). */
+export const LLM_PROXY_POLICY_KEY = "platform.llm_proxy_policy";
+
+/** The LLM proxy policy and whether the stored row could be trusted. */
+export type LlmProxyPolicyRead = {
+  value: LlmProxyPolicy;
+  degraded: boolean;
+  reason?: DegradedReason;
+};
+
+/** The LLM proxy policy parsed from one settings read. */
+export function parseLlmProxyPolicySetting(settings: RuntimeSettings | null): LlmProxyPolicyRead {
+  if (settings === null) {
+    return { value: DEFAULT_LLM_PROXY_POLICY, degraded: true, reason: "read-failed" };
+  }
+  if (!settings.has(LLM_PROXY_POLICY_KEY)) {
+    return { value: DEFAULT_LLM_PROXY_POLICY, degraded: false };
+  }
+  const raw = settings.get(LLM_PROXY_POLICY_KEY);
+  if (raw === undefined) {
+    return { value: DEFAULT_LLM_PROXY_POLICY, degraded: true, reason: "malformed" };
+  }
+  if (typeof raw !== "string") {
+    return { value: DEFAULT_LLM_PROXY_POLICY, degraded: true, reason: "untrusted" };
+  }
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch {
+    return { value: DEFAULT_LLM_PROXY_POLICY, degraded: true, reason: "untrusted" };
+  }
+  const parsed = parseLlmProxyPolicy(decoded);
+  if (!parsed.ok) {
+    return { value: DEFAULT_LLM_PROXY_POLICY, degraded: true, reason: "untrusted" };
+  }
+  return { value: parsed.policy, degraded: false };
+}
+
+/** The LLM proxy policy on its own. */
+export async function getLlmProxyPolicy(db: SettingReadD1): Promise<LlmProxyPolicyRead> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(LLM_PROXY_POLICY_KEY)
+      .first<RuntimeSettingRow>();
+    return parseLlmProxyPolicySetting(singleSetting(LLM_PROXY_POLICY_KEY, row));
+  } catch {
+    return parseLlmProxyPolicySetting(null);
+  }
+}
+
+const LLM_PROXY_POLICY_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.llm_proxy_policy.set', 'runtime', ?3,
+          json_object('before', (SELECT CASE WHEN json_valid(value) THEN json(value) ELSE NULL END
+                             FROM review_runtime_settings WHERE key = ?5),
+                      'after', json(?4)),
+          ?6)`;
+
+/**
+ * Set the LLM proxy policy. A value the shared parser rejects refuses the
+ * write (`invalid_value`) with no row and no audit entry; an accepted policy
+ * is stored as its JSON text and audited with JSON before/after in ONE batch.
+ */
+export async function setLlmProxyPolicy(
+  db: DashboardD1,
+  value: unknown,
+  actor: string,
+): Promise<LlmProxyPolicy> {
+  const parsed = parseLlmProxyPolicy(value);
+  if (!parsed.ok) {
+    throw new RuntimeConfigError("invalid_value", `llm_proxy_policy: ${parsed.reason}`);
+  }
+  const stored = JSON.stringify(parsed.policy);
+  const now = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(LLM_PROXY_POLICY_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, LLM_PROXY_POLICY_KEY, stored, LLM_PROXY_POLICY_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(LLM_PROXY_POLICY_KEY, stored, now, actor),
+  ]);
+  return parsed.policy;
 }
 
 /** PK of the minimum GitHub account age that qualifies a Free workspace. */

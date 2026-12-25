@@ -115,6 +115,32 @@ export const zhCNAdmin: AdminDictionary = {
       llmProxyEnabledFailed: "修改 LLM 代理开关失败。",
       llmProxyEnabledUnreadable:
         "无法读取已存储的 LLM 代理开关，因此正在使用文档默认值。切换并保存可写入新值，重新读取会重新检查该行。",
+      llmProxyPolicyTitle: "LLM 代理策略",
+      llmProxyPolicyDescription:
+        "平台 LLM 代理在每次评审中使用的重试、冷却与预算边界。修改保存在此处，下一次评审生效，无需部署。",
+      llmProxyPolicySave: "保存",
+      llmProxyPolicySaved: "已保存。",
+      llmProxyPolicyFailed: "修改 LLM 代理策略失败。",
+      llmProxyPolicyUnreadable:
+        "无法读取已存储的 LLM 代理策略，因此正在使用文档默认值。输入范围内的值可保存为新策略，重新读取会重新检查该行。",
+      llmProxyPolicyFieldMaxCallsPerAttempt: "每次尝试最大代理调用数",
+      llmProxyPolicyFieldMaxKeyAttempts: "每个请求最大密钥尝试数",
+      llmProxyPolicyFieldPreFirstByteAttemptTimeoutMs: "单密钥首字节前超时（毫秒）",
+      llmProxyPolicyFieldPreFirstByteTotalBudgetPerRequestMs: "每请求首字节前总预算（毫秒）",
+      llmProxyPolicyFieldKeyRetryTotalBudgetPerReviewAttemptMs:
+        "每次评审尝试密钥重试总预算（毫秒）",
+      llmProxyPolicyFieldFallbackReserveCapMs: "回退预留上限（毫秒）",
+      llmProxyPolicyFieldFallbackReservePct: "回退预留比例（%）",
+      llmProxyPolicyFieldMaxRequestBodyBytes: "最大请求体（字节）",
+      llmProxyPolicyFieldCooldownUnauthorizedMs: "401 后冷却（毫秒）",
+      llmProxyPolicyFieldCooldownForbiddenGenericMs: "普通 403 后冷却（毫秒）",
+      llmProxyPolicyFieldCooldownForbiddenCredentialMs: "凭据 403 后冷却（毫秒）",
+      llmProxyPolicyFieldCooldownRateLimitDefaultMs: "无 Retry-After 的 429 后冷却（毫秒）",
+      llmProxyPolicyFieldCooldownRateLimitMinMs: "429 最小冷却（毫秒）",
+      llmProxyPolicyFieldCooldownRateLimitMaxMs: "429 最大冷却（毫秒）",
+      llmProxyPolicyFieldCooldownServerErrorBaseMs: "5xx/连接失败冷却基数（毫秒）",
+      llmProxyPolicyFieldCooldownServerErrorMaxMs: "5xx/连接失败冷却上限（毫秒）",
+      llmProxyPolicyFieldCooldownRetentionMs: "过期冷却记录保留（毫秒）",
       freeSharedBotMinGithubAgeDaysTitle: "Free 共享 Bot 的 GitHub 账号年龄",
       freeSharedBotMinGithubAgeDaysDescription:
         "Free 工作区的所有者 GitHub 账号需存在多少天后才可使用共享 Bot。修改保存在此处，无需部署即可生效。",
