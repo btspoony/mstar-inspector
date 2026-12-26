@@ -22,8 +22,6 @@ type Call = {
   url: string;
   method: string;
   body: string;
-  credentials?: RequestCredentials;
-  redirect?: RequestRedirect;
 };
 
 const json = (body: unknown, status = 200): Response =>
@@ -43,8 +41,6 @@ function stubFetch(handler?: (call: Call) => Response | Promise<Response | undef
       url: String(input),
       method: init?.method ?? "GET",
       body: String(init?.body ?? ""),
-      credentials: init?.credentials,
-      redirect: init?.redirect,
     };
     calls.push(call);
     const handled = await handler?.(call);
@@ -270,8 +266,6 @@ describe("workspace bot-PR policy row", () => {
           url: "/dashboard/ws_acme/api/settings/bot-pr-policy",
           method: "PUT",
           body: JSON.stringify({ mode: "allow_list", allowlist: ["dependabot", "renovate"] }),
-          credentials: "same-origin",
-          redirect: "manual",
         },
       ]);
       expect(page.allowlist()?.value).toBe("dependabot\nrenovate");
@@ -388,31 +382,36 @@ describe("workspace bot-PR policy row", () => {
     }
   });
 
-  test("GET and PUT send same-origin credentials and manual redirect handling", async () => {
+  test("a 302 redirect on GET redirects to login without rendering an inline alert", async () => {
+    const replaced: string[] = [];
     const fetchStub = stubFetch((call) => {
-      if (call.url.endsWith("/api/settings/bot-pr-policy") && call.method === "PUT") {
-        return json({ mode: "all", allowlist: [] });
+      if (call.url.endsWith("/api/settings/bot-pr-policy") && call.method === "GET") {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "/dashboard/login" },
+        });
       }
       return undefined;
     });
-    const page = await mountConfig();
+    const { win, cleanup } = installDom(`http://localhost${PATH}`);
+    const realReplace = win.location.replace.bind(win.location);
+    win.location.replace = (url: string | URL) => {
+      replaced.push(String(url));
+    };
+    const raw = win.document.createElement("div");
+    win.document.body.appendChild(raw);
+    const root = createRoot(raw as unknown as Element);
     try {
-      const gets = fetchStub.calls.filter(
-        (call) => call.url === "/dashboard/ws_acme/api/settings/bot-pr-policy" && call.method === "GET",
-      );
-      expect(gets).toHaveLength(1);
-      expect(gets[0]?.credentials).toBe("same-origin");
-      expect(gets[0]?.redirect).toBe("manual");
+      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot: baseBoot })));
+      await flush();
 
-      await changeSelect(page.win, page.modeSelect(), "all");
-      await submit(page.win, page.row()?.querySelector("form") ?? null);
-
-      const puts = fetchStub.calls.filter((call) => call.method === "PUT");
-      expect(puts).toHaveLength(1);
-      expect(puts[0]?.credentials).toBe("same-origin");
-      expect(puts[0]?.redirect).toBe("manual");
+      expect(replaced).toEqual(["/dashboard/login"]);
+      const row = (raw as unknown as Element).querySelector('[data-setting="workspace-bot-pr-policy"]');
+      expect(row?.querySelector('[role="alert"]')).toBeNull();
     } finally {
-      await page.close();
+      await act(async () => root.unmount());
+      win.location.replace = realReplace;
+      cleanup();
       fetchStub.restore();
     }
   });

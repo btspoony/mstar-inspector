@@ -1140,7 +1140,7 @@ export const zhCN: WorkspaceDictionary = {
     botPrPolicyLoadFailed: "无法加载 Bot PR 审查策略。",
     botPrPolicyRetry: "重试",
     botPrPolicySaved: "Bot PR 审查策略已更新。",
-    botPrPolicySaveFailed: "保存 Bot PR 审查策略失败，请重试。",
+    botPrPolicySaveFailed: "Bot PR 审查策略保存失败，请重试。",
     deleteHeading: "删除工作区",
     deleteDescription: "永久移除本工作区及全部内容（仅所有者可操作）。",
     deleteButton: "删除工作区",
