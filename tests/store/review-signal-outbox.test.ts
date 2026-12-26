@@ -12,6 +12,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { buildReviewSignalBody } from "../../src/contracts/review-signal";
+import { REVIEW_HALT_CODES } from "../../src/contracts/failure-codes";
 import { APP_VERSION } from "../../src/version";
 import { createFailureStore, type ReviewFailureInput } from "../../src/store/failure-store";
 import {
@@ -144,6 +145,22 @@ describe("review_signal_outbox triggers", () => {
         last_error: null,
       },
     ]);
+  });
+
+  test("a halt-code failure settles without a signal row", async () => {
+    for (const code of REVIEW_HALT_CODES) {
+      const db = createSignalDb();
+      await reserve(db);
+      await recordSettlementRecord(db, { code });
+
+      expect(await markAttemptSettled(db, DELIVERY_KEY, ["failure-row"], ["failure-row"], SETTLED_MS)).toBe(true);
+
+      expect(rows(db), code).toEqual([]);
+      const failures = db.raw.query("SELECT COUNT(*) AS n FROM review_failures WHERE error_code = ?").get(code) as {
+        n: number;
+      };
+      expect(failures.n, code).toBe(1);
+    }
   });
 
   test("a terminal success writes one success row with no cause, no stage and no head", async () => {

@@ -565,9 +565,6 @@ export async function claimAttempt(
     throw new Error("review-checks: claim requires a nonblank holder identity");
   }
   const { nowMs, scope } = input;
-  if (input.executionDeadlineMs <= nowMs) {
-    throw new Error("review-checks: execution deadline must be after the claim time");
-  }
   const key = attemptKey({
     appId: scope.appId,
     installationId: scope.installationId,
@@ -580,11 +577,18 @@ export async function claimAttempt(
     rerunCheckRunId: input.rerunCheckRunId,
   });
   if (input.expect !== undefined) {
+    // The expectation probe is a read-only lookup of an existing generation
+    // (the settlement's frozen-pair adoption). It mints nothing, so the
+    // claim-time deadline guard below must not turn a deadline-boundary probe
+    // into a throw.
     const active = await db
       .prepare(`SELECT * FROM review_checks WHERE attempt_key = ? AND ${NONTERMINAL_WHERE} ORDER BY generation DESC LIMIT 1`)
       .bind(input.expect.key)
       .first<ReviewCheckRow>();
     return active === null ? { kind: "absent" } : { kind: "busy", attempt: attemptOf(active) };
+  }
+  if (input.executionDeadlineMs <= nowMs) {
+    throw new Error("review-checks: execution deadline must be after the claim time");
   }
   const attemptId = input.attemptId ?? crypto.randomUUID();
   // An identity the caller persisted before its remote create is never minted a
@@ -773,6 +777,19 @@ export async function getCheckAttempt(db: D1Like, id: string): Promise<CheckAtte
   const row = await db.prepare(`SELECT * FROM review_checks WHERE id = ?`).bind(id).first<ReviewCheckRow>();
   return row === null ? null : attemptOf(row);
 }
+
+/** One Check attempt by its frozen `(attempt_key, generation)` pair. */
+export async function readCheckAttemptByPair(
+  db: D1Like,
+  key: string,
+  generation: number,
+): Promise<CheckAttempt | null> {
+  const row = await db
+    .prepare(`SELECT * FROM review_checks WHERE attempt_key = ? AND generation = ?`)
+    .bind(key, generation)
+    .first<ReviewCheckRow>();
+  return row === null ? null : attemptOf(row);
+}
 function isUniqueViolation(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /UNIQUE constraint failed/i.test(message);
@@ -890,9 +907,10 @@ export async function adoptReleasedCheckAttempt(
   if (input.holder.length === 0) {
     throw new Error("review-checks: adoption requires a nonblank holder identity");
   }
-  if (input.executionDeadlineMs <= input.nowMs) {
-    throw new Error("review-checks: execution deadline must be after the adoption time");
-  }
+  // A spent deadline claims no execution lease. The SQL fence
+  // (`execution_deadline_ms > nowMs`) would refuse it anyway, so answer the
+  // refusal deterministically instead of throwing at the deadline boundary.
+  if (input.executionDeadlineMs <= input.nowMs) return null;
   const sameAttemptArm =
     input.sameAttempt === undefined
       ? ""

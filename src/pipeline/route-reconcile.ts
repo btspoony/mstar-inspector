@@ -4,7 +4,7 @@ import type { ReviewJobPayload } from "../contracts/review-job";
 import type { createProcessDeps } from "./consumer";
 import { getLostReplySettleMs, getReconcileSettings } from "../dashboard/runtime-config-store";
 import { expireInflightStatement } from "../store/inflight-store";
-import { readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
+import { attemptSandboxId, readReviewLaunch, recordReviewFailureStatement } from "./review-attempt";
 import {
   adoptStoredResult,
   artifactMatchesAdmission,
@@ -13,6 +13,7 @@ import {
   decodeWorkflowInput,
   enqueueDiagnostic,
   payloadIdentityFields,
+  retireTerminalLaunchIfSafe,
   settleAttemptFailureResult,
   type AttemptRef,
   reviewExecutionSummaryOf,
@@ -1313,6 +1314,27 @@ async function cleanupSettledAttempts(env: ReviewRouteEnv, nowMs: number): Promi
           landed: [],
           reason: "accounting-still-owed",
         });
+      }
+      // The batch clears refusal/recheck duties and finishes the settlement
+      // cleanup; a terminal launch held by a duty retires now, without a
+      // second teardown event.
+      const retirementFields = {
+        ...payloadIdentityFields(handoff.payload),
+        attempt_id: handoff.attemptId,
+        sandbox_id: attemptSandboxId(handoff.attemptId),
+      };
+      try {
+        await retireTerminalLaunchIfSafe(env.DB, handoff.attemptId, {
+          fields: retirementFields,
+          warn: (logFields, message) => deps.log.warn(logFields, message),
+        });
+      } catch (err) {
+        deps.log.warn(
+          retirementFields,
+          `launch retirement failed after settled cleanup (the retention sweep retries the purge): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
       }
     } catch {
       // The due instant remains durable; a later pass retries teardown.

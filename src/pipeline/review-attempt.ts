@@ -605,6 +605,19 @@ export async function readGateSecretsEnvelope(db: D1Like, attemptId: string): Pr
   return row?.gate_secrets_enc ?? null;
 }
 
+/**
+ * Drop the sealed gate credential set once the attempt is terminal. Teardown
+ * calls this so the envelope never outlives a finished attempt until the
+ * retention sweep; `true` means this write cleared a present envelope.
+ */
+export async function clearGateSecretsEnvelope(db: D1Like, attemptId: string): Promise<boolean> {
+  const written = await db
+    .prepare(`UPDATE review_launches SET gate_secrets_enc = NULL WHERE attempt_id = ? AND gate_secrets_enc IS NOT NULL`)
+    .bind(attemptId)
+    .run();
+  return written.meta.changes === 1;
+}
+
 const RECORD_LAUNCH_FAILURE_SQL = `
 UPDATE review_launches
 SET state = 'failed', failed_at_ms = ?, result_outcome = 'failed'
