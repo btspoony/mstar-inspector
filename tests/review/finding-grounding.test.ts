@@ -474,6 +474,39 @@ describe("groundFindings", () => {
     expect(outcome.dropped).toEqual([]);
   });
 
+  test("strips pure tool commands regardless of subcommand, pattern, or executable path", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const shapes = [
+      "cargo test tests/missing.rs fails.",
+      "deno run src/missing.ts exits nonzero.",
+      "grep timeout src/missing.ts.",
+      "rg TODO src/missing.ts.",
+      "awk '{print}' src/missing.ts.",
+      "vitest run tests/missing.test.ts.",
+      "mocha tests/missing.test.ts.",
+      "playwright test tests/missing.spec.ts.",
+      "turbo run src/missing.ts.",
+      "docker build -f docker/missing.Dockerfile .",
+      "make -f build/missing.mk test",
+      "npx ./node_modules/.bin/eslint src/missing.ts.",
+      "bunx ./node_modules/.bin/eslint src/missing.ts.",
+      "git restore src/missing.ts.",
+      "git switch src/missing.ts.",
+      "git apply patches/missing.patch.",
+      "echo x >> src/missing.ts.",
+      "find src -name missing.ts.",
+    ];
+    const findings = shapes.map((shape, index) =>
+      finding({
+        title: `Command shape ${index + 1}`,
+        body: `- **Evidence**: ${shape}`,
+      }),
+    );
+    const outcome = groundFindings(findings, { worktreePath: root, diffPath: missingDiff() });
+    expect(outcome.findings).toEqual(findings);
+    expect(outcome.dropped).toEqual([]);
+  });
+
   test("keeps citations in prose after ordinary command-like words", () => {
     const absentRoot = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
     for (const word of ["export", "find", "echo", "touch", "cat", "node"]) {
@@ -563,10 +596,17 @@ describe("groundFindings", () => {
     expect(outcome.findings).toEqual([fixSection, proposedSection]);
     expect(outcome.dropped).toEqual([]);
   });
-  test("skips Suggestion, Recommendation, and Remediation proposal sections", () => {
+  test("skips singular and plural Suggestion/Recommendation/Remediation proposal sections", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
     const findings: MstarReviewFinding[] = [];
-    for (const label of ["Suggestion", "Recommendation", "Remediation"]) {
+    for (const label of [
+      "Suggestion",
+      "Suggestions",
+      "Recommendation",
+      "Recommendations",
+      "Remediation",
+      "Remediations",
+    ]) {
       findings.push(
         finding({
           title: `${label} bullet`,

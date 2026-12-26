@@ -313,7 +313,7 @@ type Section = { label: string | null; lines: string[] };
 
 const BOLD_HEADER = /^\s*(?:[-*]\s+)?\*\*([^*]+?)(:?)\*\*\s*(:?)\s?(.*)$/;
 const PLAIN_SUGGESTED = /^\s*(?:[-*]\s+)?Suggested\s*:\s?(.*)$/i;
-const SKIPPED_SECTION = /^(?:fix\b|suggested\b|suggestion\b|recommendation\b|remediation\b|proposed[\s-]+fix\b)/i;
+const SKIPPED_SECTION = /^(?:fix(?:es)?\b|suggest(?:ed|ions?)?\b|recommend(?:ations?)?\b|remediat(?:ions?)?\b|propos(?:ed|als?)\b)/i;
 
 function parseSections(body: string): Section[] {
   const sections: Section[] = [];
@@ -342,19 +342,22 @@ function parseSections(body: string): Section[] {
 
 type Token = { token: string; quoted: boolean };
 
-const PACKAGE_RUNNER_COMMANDS: Record<string, true> = { bunx: true, npx: true };
-
-const COMMAND_WORDS: Record<string, true> = {
+/** Tool names that are never ordinary prose: any following token starts a command span. */
+const PURE_COMMAND_WORDS: Record<string, true> = {
   bun: true,
   bunx: true,
   npm: true,
   npx: true,
   yarn: true,
   pnpm: true,
+  git: true,
   tsc: true,
   tsx: true,
   vitest: true,
   jest: true,
+  mocha: true,
+  playwright: true,
+  turbo: true,
   eslint: true,
   prettier: true,
   cargo: true,
@@ -379,43 +382,44 @@ const COMMAND_WORDS: Record<string, true> = {
   docker: true,
   kubectl: true,
   gh: true,
-  node: true,
   rm: true,
   cp: true,
   mv: true,
   mkdir: true,
-  touch: true,
-  echo: true,
-  export: true,
-  cat: true,
   ls: true,
-  find: true,
   jq: true,
   chmod: true,
   ln: true,
-  diff: true,
-  sort: true,
-  head: true,
-  tail: true,
   wc: true,
   xargs: true,
   tar: true,
   zip: true,
   unzip: true,
-  env: true,
   printf: true,
+  nx: true,
+  vite: true,
+  poetry: true,
 };
 
-const SUBCOMMAND_COMMANDS: Record<string, Record<string, true>> = {
-  bun: { run: true, test: true, build: true, install: true, add: true, remove: true, x: true, exec: true, typecheck: true, lint: true, fmt: true, i: true, pm: true },
-  npm: { run: true, test: true, install: true, ci: true, exec: true, publish: true, version: true, pack: true, ls: true, view: true, audit: true, init: true },
-  yarn: { run: true, test: true, install: true, add: true, build: true, exec: true, dlx: true },
-  pnpm: { run: true, test: true, install: true, add: true, build: true, exec: true, dlx: true },
-  git: { diff: true, status: true, log: true, show: true, grep: true, "ls-files": true, "rev-parse": true, branch: true, checkout: true, add: true, commit: true, blame: true, "cat-file": true, describe: true, tag: true, fetch: true, pull: true, push: true, stash: true, rebase: true, merge: true, worktree: true, "show-ref": true, config: true, remote: true },
-  go: { test: true, build: true, run: true, vet: true, env: true, mod: true, get: true, install: true, fmt: true },
+/** Words that are also ordinary English: only a command-like tail starts a span. */
+const AMBIGUOUS_COMMAND_WORDS: Record<string, true> = {
+  export: true,
+  find: true,
+  echo: true,
+  touch: true,
+  cat: true,
+  node: true,
+  diff: true,
+  sort: true,
+  head: true,
+  tail: true,
+  env: true,
 };
 
-/** True when the token after a command word looks like an argument, not prose. */
+const COMMAND_FLAG = /^--?[A-Za-z]/;
+const SHELL_OPERATOR = /(?:>>?|<<?|\|)|^&&?$/;
+
+/** True when the token after an ambiguous word looks like an argument, not prose. */
 function isCommandArgumentLike(token: string): boolean {
   const bare = token.replace(/^[`"'(\[]+/, "").replace(/[`"')\]},.;:]+$/, "");
   if (bare === "") return false;
@@ -426,21 +430,14 @@ function isCommandArgumentLike(token: string): boolean {
   return /\.[A-Za-z0-9]+$/.test(bare);
 }
 
-function isCommandStart(token: string, next: string | undefined): boolean {
+function isCommandStart(token: string, next: string | undefined, rest: readonly string[] = []): boolean {
   if (token === "$") return next !== undefined && next !== "";
   if (next === undefined || next === "") return false;
   const lower = token.toLowerCase();
-  if (PACKAGE_RUNNER_COMMANDS[lower] === true) {
-    if (next.startsWith("-")) return true;
-    const bare = next.replace(/^[`"'(\[]+/, "").replace(/[`"')\]},.;:]+$/, "");
-    return /^@?[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9._-]+)?(?:@[A-Za-z0-9._-]+)?$/.test(bare);
-  }
-  const subcommands = SUBCOMMAND_COMMANDS[lower];
-  if (subcommands !== undefined) {
-    return next.startsWith("-") || subcommands[next.toLowerCase()] === true;
-  }
-  if (COMMAND_WORDS[lower] !== true) return false;
-  return isCommandArgumentLike(next);
+  if (PURE_COMMAND_WORDS[lower] === true) return true;
+  if (AMBIGUOUS_COMMAND_WORDS[lower] !== true) return false;
+  if (isCommandArgumentLike(next)) return true;
+  return rest.some((piece) => COMMAND_FLAG.test(piece) || SHELL_OPERATOR.test(piece));
 }
 
 function looksLikeShellCommand(inner: string): boolean {
@@ -450,7 +447,7 @@ function looksLikeShellCommand(inner: string): boolean {
   const first = (words[0] ?? "").replace(/^[(\[]+/, "");
   const second = words[1];
   if (second === undefined) return false;
-  return isCommandStart(first, second);
+  return isCommandStart(first, second, words.slice(2));
 }
 
 function stripCommandsInClause(clause: string): string {
@@ -466,7 +463,8 @@ function stripCommandsInClause(clause: string): string {
     if (!skipping) {
       const bare = piece.replace(/^[(\[]+/, "").replace(/[.,;:)\]]+$/, "");
       const next = pieces[i + 2];
-      if (isCommandStart(bare, next === undefined ? undefined : next.trim())) {
+      const rest = pieces.slice(i + 2).filter((part) => part.trim() !== "");
+      if (isCommandStart(bare, next === undefined ? undefined : next.trim(), rest)) {
         skipping = true;
         continue;
       }
