@@ -13,7 +13,7 @@ export function creditAmount(rp: number, rpPerCredit?: number): string {
 export function effectiveMultiplier(scope: "owned" | "shared", stored: number): number {
   return scope === "shared" ? stored : 1;
 }
-export type UsageCeilingDisplay =
+type UsageCeilingDisplay =
   | { kind: "text"; text: string }
   | { kind: "unlimited"; used: string; label: string };
 /**

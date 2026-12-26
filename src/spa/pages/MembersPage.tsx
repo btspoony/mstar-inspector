@@ -54,7 +54,7 @@ type PendingAction =
 
 
 /** The page's loaded state; null when the member list itself did not parse. */
-export type MembersPageData = {
+type MembersPageData = {
   members: MemberRow[];
   role: WorkspaceRole;
   invites: InviteRow[];
@@ -127,7 +127,7 @@ export function showsPendingInvites(role: WorkspaceRole | null, invites: readonl
 }
 
 /** The four member writes the page issues, before the URL is resolved. */
-export type MemberWrite =
+type MemberWrite =
   | { kind: "invite"; login: string; role: "admin" | "member" }
   | { kind: "revoke"; inviteId: string }
   | { kind: "role"; userId: string; nextRole: "admin" | "member" }
