@@ -669,6 +669,27 @@ export function groundFindings(
 }
 
 
+/** Case-insensitive substring check: true when the summary narrates a dropped finding. */
+function summaryReferencesDropped(
+  summary: string,
+  dropped: readonly DroppedFinding[],
+  worktreePath: string,
+): boolean {
+  const haystack = summary.toLowerCase();
+  for (const { finding, paths } of dropped) {
+    const refs = [finding.title, finding.file_path ?? "", ...paths];
+    if (finding.file_path) {
+      const normalized = normalizeCitation(finding.file_path, worktreePath);
+      if (normalized !== null) refs.push(normalized);
+    }
+    for (const raw of refs) {
+      const needle = raw.trim().toLowerCase();
+      if (needle !== "" && haystack.includes(needle)) return true;
+    }
+  }
+  return false;
+}
+
 function boundedDroppedPaths(dropped: readonly DroppedFinding[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -710,8 +731,14 @@ export function applyFindingGrounding(
           unscanned: droppedPaths.length > 0 ? droppedPaths : [FALLBACK_UNSCANNED],
         }
       : undefined);
+  const safeSummary =
+    envelope.summary_md !== undefined &&
+    !summaryReferencesDropped(envelope.summary_md, outcome.dropped, opts.worktreePath)
+      ? envelope.summary_md
+      : undefined;
   return synthesizeReview({
     findings: kept,
+    ...(safeSummary !== undefined ? { summary_md: safeSummary } : {}),
     ...(envelope.target !== undefined ? { target: envelope.target } : {}),
     ...(incomplete !== undefined ? { incomplete } : {}),
   });

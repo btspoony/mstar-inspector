@@ -4138,7 +4138,7 @@ describe("ompAgentRuntime.runReview — finding path grounding before the report
       {
         schema: "mstar.review/v1",
         verdict: "blocked",
-        summary_md: "## Review\n\nGrounded finding plus Hallucinated blocker: Cites a file that does not exist.",
+        summary_md: "## Review\n\nGrounded finding plus Hallucinated blocker in src/missing.ts: Cites a file that does not exist.",
         findings: [
           {
             mergeClass: "must-fix",

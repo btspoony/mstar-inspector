@@ -80,6 +80,32 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+/** Probe whether the platform enforces chmod 0o000 on directories (root and some filesystems do not). */
+function permissionBitsEnforced(): boolean {
+  if (process.getuid?.() === 0) return false;
+  const probe = mkdtempSync(join(tmpdir(), "finding-grounding-perm-"));
+  const locked = join(probe, "locked");
+  try {
+    mkdirSync(locked);
+    writeFileSync(join(locked, "b.ts"), "export const b = 2;\n");
+    chmodSync(locked, 0o000);
+    try {
+      readdirSync(locked);
+      return false;
+    } catch {
+      return true;
+    }
+  } finally {
+    try {
+      chmodSync(locked, 0o755);
+    } catch {}
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
+
+const PERMISSION_BITS_ENFORCED = permissionBitsEnforced();
+
+
 describe("buildGroundedFileSet", () => {
   test("walks a non-git worktree and skips .git, node_modules, .omp, and symlinks", () => {
     const root = makeWorktree({
@@ -186,19 +212,11 @@ describe("buildGroundedFileSet", () => {
     expect(outcome.dropped).toEqual([]);
   });
 
-  test("is unavailable when the filesystem walk hits an unreadable directory", () => {
-    if (process.getuid?.() === 0) return;
+  test.skipIf(!PERMISSION_BITS_ENFORCED)("is unavailable when the filesystem walk hits an unreadable directory", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n", "locked/b.ts": "export const b = 2;\n" });
     const locked = join(root, "locked");
     chmodSync(locked, 0o000);
     try {
-      let enforced = false;
-      try {
-        readdirSync(locked);
-      } catch {
-        enforced = true;
-      }
-      if (!enforced) return;
       const grounded = buildGroundedFileSet(root, missingDiff());
       expect(grounded.readable).toBe(false);
       const findings = [finding({ file_path: "locked/b.ts", title: "Hidden", body: "Hidden." })];
@@ -684,7 +702,8 @@ describe("applyFindingGrounding", () => {
     });
     const envelope = synthesizeReview({
       findings: [bugOne, bugTwo],
-      summary_md: "## Review\n\nBUG-01 and BUG-02 are blocking.",
+      summary_md:
+        "## Review\n\nBUG-01: release config is never loaded and BUG-02: tag verification is skipped are blocking.",
       target: { owner: "btspoony", repo: "mstar-factory", pr: 127 },
     });
     expect(envelope.verdict).toBe("blocked");
@@ -839,7 +858,7 @@ describe("applyFindingGrounding", () => {
     expect(validateMstarReviewV1(result).ok).toBe(true);
   });
 
-  test("omits summary_md and keeps target through re-synthesis", () => {
+  test("preserves summary_md that does not reference any dropped finding", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
     const envelope = synthesizeReview({
       findings: [finding({ file_path: "src/ghost.ts", title: "Ghost", body: "- **Evidence**: `src/ghost.ts:1`." })],
@@ -849,11 +868,39 @@ describe("applyFindingGrounding", () => {
     const { result } = captureErrorEvents(() =>
       applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
     );
-    expect(result.summary_md).toBeUndefined();
-    expect(result).not.toHaveProperty("summary_md");
+    expect(result.summary_md).toBe("Original review narrative.");
     expect(result.target).toEqual({ owner: "acme", repo: "demo", pr: 9, head_sha: "abc123" });
     expect(result.verdict).toBe("incomplete");
     expect(validateMstarReviewV1(result).ok).toBe(true);
+  });
+
+  test("omits summary_md that references a dropped finding's title or path", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const droppedBodySentinel = "DROPPED_BODY_SENTINEL_DO_NOT_NARRATE";
+    const ghost = finding({
+      file_path: "src/ghost.ts",
+      title: "Ghost blocker",
+      body: `- **Evidence**: \`src/ghost.ts:1\`.\n\n${droppedBodySentinel}`,
+    });
+    const summaries = [
+      "## Review\n\nGhost blocker must be fixed.",
+      "## Review\n\nSee src/ghost.ts for the blocker.",
+      "## Review\n\nghost blocker must be fixed.",
+    ];
+    for (const summary of summaries) {
+      const envelope = synthesizeReview({
+        findings: [ghost],
+        summary_md: summary,
+        target: { owner: "acme", repo: "demo", pr: 9 },
+      });
+      const { result } = captureErrorEvents(() =>
+        applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
+      );
+      expect(result).not.toHaveProperty("summary_md");
+      expect(result.summary_md).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain(droppedBodySentinel);
+      expect(validateMstarReviewV1(result).ok).toBe(true);
+    }
   });
 
   test("preserves an existing incomplete fact when a blocking finding is dropped", () => {
