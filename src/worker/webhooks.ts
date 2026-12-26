@@ -167,6 +167,8 @@ const BOT_LOGIN = /\[bot\]$/i;
 
 const BOT_PR_REASON = "PR authored by a bot account";
 export const SELF_APP_BOT_PR_REASON = "PR authored by this App's own bot account";
+export const SELF_APP_SLUG_UNSYNCED_REASON =
+  "cannot verify bot PR author while App slug is unsynced";
 
 const MISSING_AUTHOR_REASON = "payload carried no PR author login";
 
@@ -180,6 +182,7 @@ export const DRAFT_PULL_REQUEST_REASON = "draft pull request";
 
 const BOT_AUTHOR_LABEL = "bot_author";
 const SELF_APP_BOT_AUTHOR_LABEL = "self_app_bot_author";
+const SELF_APP_SLUG_UNSYNCED_LABEL = "self_app_slug_unsynced";
 const MISSING_AUTHOR_LABEL = "missing_author";
 
 function ignoredForAuthor(
@@ -190,7 +193,8 @@ function ignoredForAuthor(
   botPrPolicy?: BotPrPolicy,
   appSlug?: string,
 ): WebhookOutcome | null {
-  if (!login) {
+  const trimmedLogin = login?.trim();
+  if (!trimmedLogin) {
     log?.info(
       {
         event,
@@ -201,30 +205,51 @@ function ignoredForAuthor(
     );
     return { kind: "ignore", reason: MISSING_AUTHOR_REASON };
   }
-  if (!BOT_LOGIN.test(login)) {
+  if (!BOT_LOGIN.test(trimmedLogin)) {
     return null;
   }
-  if (typeof appSlug === "string" && appSlug.trim().length > 0) {
-    if (normalizeBotLogin(login) === normalizeBotLogin(appSlug)) {
-      log?.info(
-        {
-          event,
-          reason: SELF_APP_BOT_AUTHOR_LABEL,
-          detail: `author=${login} pr=${prNumber}`,
-        },
-        "review skipped — PR author is this App's own bot account",
-      );
-      return { kind: "ignore", reason: SELF_APP_BOT_PR_REASON };
-    }
+  const policy = botPrPolicy ?? DEFAULT_BOT_PR_POLICY;
+  if (policy.mode === "ignore") {
+    log?.info(
+      {
+        event,
+        reason: BOT_AUTHOR_LABEL,
+        detail: `author=${trimmedLogin} pr=${prNumber}`,
+      },
+      "review skipped — PR author is not reviewable",
+    );
+    return { kind: "ignore", reason: BOT_PR_REASON };
   }
-  if (isBotLoginAllowed(login, botPrPolicy ?? DEFAULT_BOT_PR_POLICY, appSlug)) {
+  if (typeof appSlug !== "string" || appSlug.trim().length === 0) {
+    log?.info(
+      {
+        event,
+        reason: SELF_APP_SLUG_UNSYNCED_LABEL,
+        detail: `author=${trimmedLogin} pr=${prNumber}`,
+      },
+      "review skipped — cannot verify bot PR author while App slug is unsynced",
+    );
+    return { kind: "ignore", reason: SELF_APP_SLUG_UNSYNCED_REASON };
+  }
+  if (normalizeBotLogin(trimmedLogin) === normalizeBotLogin(appSlug)) {
+    log?.info(
+      {
+        event,
+        reason: SELF_APP_BOT_AUTHOR_LABEL,
+        detail: `author=${trimmedLogin} pr=${prNumber}`,
+      },
+      "review skipped — PR author is this App's own bot account",
+    );
+    return { kind: "ignore", reason: SELF_APP_BOT_PR_REASON };
+  }
+  if (isBotLoginAllowed(trimmedLogin, policy, appSlug)) {
     return null;
   }
   log?.info(
     {
       event,
       reason: BOT_AUTHOR_LABEL,
-      detail: `author=${login} pr=${prNumber}`,
+      detail: `author=${trimmedLogin} pr=${prNumber}`,
     },
     "review skipped — PR author is not reviewable",
   );

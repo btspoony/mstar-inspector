@@ -19,10 +19,10 @@ export type BotPrPolicy = {
   allowlist: string[];
 };
 
-export const DEFAULT_BOT_PR_POLICY: BotPrPolicy = {
+export const DEFAULT_BOT_PR_POLICY: BotPrPolicy = Object.freeze({
   mode: "ignore",
-  allowlist: [],
-};
+  allowlist: Object.freeze([] as string[]) as string[],
+});
 
 export const BOT_PR_ALLOWLIST_MAX_ENTRIES = 50;
 export const BOT_PR_ALLOWLIST_MAX_ENTRY_LENGTH = 100;
@@ -171,24 +171,28 @@ export function parseStoredBotPrPolicy(row: StoredBotPrPolicyRow | null): BotPrP
 
 /**
  * Decide whether a bot-authored PR login is admitted under `policy`.
- * Hard anti-self-loop guard: this App's own bot login (`appSlug`) is ALWAYS
- * denied regardless of `mode` or `allowlist`.
+ * Hard anti-self-loop guards:
+ * - Under non-`ignore` modes, an empty/unsynced `appSlug` fails closed so this
+ *   App can never accidentally review its own bot PRs.
+ * - This App's own bot login (`appSlug`) is ALWAYS denied regardless of `mode`
+ *   or `allowlist`.
  */
 export function isBotLoginAllowed(
   login: string,
   policy: BotPrPolicy,
   appSlug?: string,
 ): boolean {
+  if (policy.mode === "ignore") {
+    return false;
+  }
   const normalizedLogin = normalizeBotLogin(login);
   if (normalizedLogin.length === 0) {
     return false;
   }
-  if (typeof appSlug === "string" && appSlug.trim().length > 0) {
-    if (normalizedLogin === normalizeBotLogin(appSlug)) {
-      return false;
-    }
+  if (typeof appSlug !== "string" || appSlug.trim().length === 0) {
+    return false;
   }
-  if (policy.mode === "ignore") {
+  if (normalizedLogin === normalizeBotLogin(appSlug)) {
     return false;
   }
   if (policy.mode === "all") {

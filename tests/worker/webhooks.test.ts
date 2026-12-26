@@ -8,6 +8,7 @@ import {
   payloadMentionsALogin,
   PULL_REQUEST_ACTIONS,
   SELF_APP_BOT_PR_REASON,
+  SELF_APP_SLUG_UNSYNCED_REASON,
   verifySignature,
   type DeliveryIdentity,
   type ReviewTriggerContext,
@@ -1422,6 +1423,70 @@ describe("classifyEvent — workspace bot-PR policy matrix & anti-loop invariant
         reason: "payload carried no PR author login",
       });
     }
+  });
+
+  test("hard anti-loop: unsynced/empty appSlug fails closed under allow_list and all, keeps BOT_PR_REASON under ignore", () => {
+    for (const appSlug of ["", "   "]) {
+      for (const botPrPolicy of [
+        { mode: "allow_list" as const, allowlist: ["dependabot"] },
+        { mode: "all" as const, allowlist: [] },
+      ]) {
+        const logPr = makeLog();
+        expect(
+          classifyEvent("pull_request", botPrBody("dependabot[bot]"), logPr, {
+            mode: "every_push",
+            appSlug,
+            botPrPolicy,
+          }),
+          `${botPrPolicy.mode} pull_request appSlug=${JSON.stringify(appSlug)}`,
+        ).toEqual({ kind: "ignore", reason: SELF_APP_SLUG_UNSYNCED_REASON });
+        expect(logPr.info).toHaveBeenCalledWith(
+          {
+            event: "pull_request",
+            reason: "self_app_slug_unsynced",
+            detail: "author=dependabot[bot] pr=42",
+          },
+          expect.any(String),
+        );
+
+        const logComment = makeLog();
+        expect(
+          classifyEvent("issue_comment", botPrCommentBody("dependabot[bot]"), logComment, {
+            mode: "every_push",
+            appSlug,
+            botPrPolicy,
+          }),
+          `${botPrPolicy.mode} issue_comment appSlug=${JSON.stringify(appSlug)}`,
+        ).toEqual({ kind: "ignore", reason: SELF_APP_SLUG_UNSYNCED_REASON });
+        expect(logComment.info).toHaveBeenCalledWith(
+          {
+            event: "issue_comment",
+            reason: "self_app_slug_unsynced",
+            detail: "author=dependabot[bot] pr=42",
+          },
+          expect.any(String),
+        );
+      }
+    }
+
+    expect(
+      classifyEvent("pull_request", botPrBody("dependabot[bot]"), undefined, {
+        mode: "every_push",
+        appSlug: "",
+        botPrPolicy: { mode: "ignore", allowlist: [] },
+      }),
+    ).toEqual({ kind: "ignore", reason: "PR authored by a bot account" });
+
+    expect(
+      classifyEvent(
+        "pull_request",
+        pullRequestBody("opened", {
+          pull_request: { number: 42, head: { sha: HEAD_SHA }, user: { login: "   " } },
+        }),
+        undefined,
+        { mode: "every_push", appSlug: APP_SLUG, botPrPolicy: { mode: "all", allowlist: [] } },
+      ),
+    ).toEqual({ kind: "ignore", reason: "payload carried no PR author login" });
   });
 
   test("guard precedence: admitted bot PR still obeys draft gate, trigger mode, and comment actor allowlist", () => {

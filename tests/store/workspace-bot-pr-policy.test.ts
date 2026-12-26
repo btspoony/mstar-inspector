@@ -206,6 +206,21 @@ describe("workspace-bot-pr-policy helpers and store", () => {
     ).toBe(false);
     expect(isBotLoginAllowed("my-app[bot]", { mode: "all", allowlist: [] }, "my-app")).toBe(false);
     expect(isBotLoginAllowed("my-app[bot]", { mode: "ignore", allowlist: [] }, "my-app")).toBe(false);
+
+    // Unsynced/empty appSlug fails closed under non-ignore modes.
+    expect(isBotLoginAllowed("dependabot[bot]", { mode: "all", allowlist: [] }, "")).toBe(false);
+    expect(isBotLoginAllowed("dependabot[bot]", { mode: "all", allowlist: [] }, "   ")).toBe(false);
+    expect(isBotLoginAllowed("dependabot[bot]", { mode: "all", allowlist: [] }, undefined)).toBe(false);
+    expect(
+      isBotLoginAllowed("dependabot[bot]", { mode: "allow_list", allowlist: ["dependabot"] }, ""),
+    ).toBe(false);
+    expect(
+      isBotLoginAllowed("dependabot[bot]", { mode: "all", allowlist: [] }, "inspector-bot"),
+    ).toBe(true);
+
+    // DEFAULT_BOT_PR_POLICY and its allowlist array are frozen.
+    expect(Object.isFrozen(DEFAULT_BOT_PR_POLICY)).toBe(true);
+    expect(Object.isFrozen(DEFAULT_BOT_PR_POLICY.allowlist)).toBe(true);
   });
 
   test("readWorkspaceBotPrPolicy and setWorkspaceBotPrPolicy round-trip and respect deleted_at", async () => {
