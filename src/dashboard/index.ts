@@ -6254,6 +6254,7 @@ async function insightsSummaryJson(
     daily_trend: insights.dailyTrend,
     findings_distribution: insights.findingsDistribution,
     repos: insights.repos,
+    quality_metrics: insights.qualityMetrics,
   });
 }
 

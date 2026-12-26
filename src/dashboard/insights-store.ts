@@ -45,6 +45,39 @@ export type FindingsDistributionBucket = {
   by_severity: Record<string, number>;
 };
 
+/** Lifecycle counts for one merge class of `qualityMetrics.by_merge_class`. */
+export type MergeClassCounts = { total: number; addressed: number; dismissed: number; open: number };
+
+/**
+ * The truthful quality metrics aggregation (additive on `Insights`). Wire
+ * shape is snake_case and passes through the route untouched; zero internal
+ * RP terminology appears here.
+ */
+export type QualityMetrics = {
+  total_findings: number;
+  addressed_count: number;
+  dismissed_count: number;
+  open_count: number;
+  addressed_rate: number | null;
+  dismissal_rate: number | null;
+  by_merge_class: Record<"must-fix" | "should-fix" | "may-fix" | "nit", MergeClassCounts>;
+  verified_fix_count: number;
+  non_fix_dismissal_count: number;
+  unverifiable_count: number;
+  unverifiable_by_reason: Record<string, number>;
+  top_categories: Array<{ category: string; count: number }>;
+  hotspot_files: Array<{ file_path: string; total: number; addressed: number; open: number }>;
+  total_credit_micros: number;
+  cost_per_addressed_finding_micros: number | null;
+  by_bot: Array<{
+    bot_id: string;
+    reviews: number;
+    addressed_findings: number;
+    total_credit_micros: number;
+    cost_per_addressed_finding_micros: number | null;
+  }>;
+};
+
 /** The full insights aggregation shape. */
 export type Insights = {
   reviewsTotal: number;
@@ -54,6 +87,7 @@ export type Insights = {
   dailyTrend: DayBucket[];
   repos: string[];
   findingsDistribution: FindingsDistributionBucket[];
+  qualityMetrics: QualityMetrics;
 };
 
 type InsightsStatement = {
@@ -94,10 +128,41 @@ const WEEK_BUCKET_SQL = weekBucketSql("r.reviewed_at");
  * Constant shape — one subquery, one workspace
  * bind — and the same NOCASE collation as the target store's identity rules.
  */
-const REPO_WHERE_SQL = `r.target_id IN (
+function repoWhereSql(alias: string): string {
+  return `${alias}.target_id IN (
       SELECT t.id FROM review_targets t
       WHERE t.workspace_id = ? AND t.deleted_at IS NULL
         AND t.repo_owner = ? COLLATE NOCASE AND t.repo_name = ? COLLATE NOCASE)`;
+}
+
+const REPO_WHERE_SQL = repoWhereSql("r");
+
+/**
+ * The live-target tenant predicate for `alias` (`reviews r` or
+ * `review_findings rf`): workspace arm resolves to the workspace's live
+ * targets, target arm binds the target id AND the workspace that must own it.
+ * Constant shape — one subquery, never one bind per target.
+ */
+function tenantWhereSql(alias: string, kind: InsightsScope["kind"]): string {
+  return kind === "workspace"
+    ? `${alias}.target_id IN (SELECT t.id FROM review_targets t WHERE t.workspace_id = ? AND t.deleted_at IS NULL)`
+    : `${alias}.target_id = ? AND EXISTS (SELECT 1 FROM review_targets t WHERE t.id = ${alias}.target_id AND t.workspace_id = ? AND t.deleted_at IS NULL)`;
+}
+
+/** Integer-ms window predicate (`review_findings` / `review_finding_rounds`). */
+function windowMsSql(alias: string): string {
+  return `${alias}.created_ms >= CAST(strftime('%s','now','-' || ? || ' days') AS INTEGER) * 1000`;
+}
+
+/** ISO-8601 window predicate (`usage_events.occurred_at`). */
+const USAGE_WINDOW_SQL = "u.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')";
+
+const MERGE_CLASSES = ["must-fix", "should-fix", "may-fix", "nit"] as const;
+type MergeClass = (typeof MERGE_CLASSES)[number];
+
+function isMergeClass(value: unknown): value is MergeClass {
+  return typeof value === "string" && (MERGE_CLASSES as readonly string[]).includes(value);
+}
 
 /**
  * Resolve the insights aggregation for the review store behind `db`.
@@ -121,27 +186,42 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
 
   const windowEraWhere = "r.reviewed_at >= datetime('now', '-' || ? || ' days') AND r.envelope IS NOT NULL";
 
-  const tenantWhere =
-    opts.kind === "workspace"
-      ? "r.target_id IN (SELECT t.id FROM review_targets t WHERE t.workspace_id = ? AND t.deleted_at IS NULL)"
-      : "r.target_id = ? AND EXISTS (SELECT 1 FROM review_targets t WHERE t.id = r.target_id AND t.workspace_id = ? AND t.deleted_at IS NULL)";
-  const tenantBinds =
-    opts.kind === "workspace"
-      ? [opts.workspaceId]
-      : [opts.targetId, opts.workspaceId];
+  const tenantWhere = tenantWhereSql("r", opts.kind);
+  const tenantBinds = opts.kind === "workspace" ? [opts.workspaceId] : [opts.targetId, opts.workspaceId];
+  const repoFilter = repo !== undefined && opts.kind === "workspace" ? repo : undefined;
 
   const where: string[] = [tenantWhere];
   const binds: unknown[] = [...tenantBinds];
-  if (repo !== undefined && opts.kind === "workspace") {
+  if (repoFilter !== undefined) {
     where.push(REPO_WHERE_SQL);
-    binds.push(opts.workspaceId, repo.owner, repo.repo);
+    binds.push(opts.workspaceId, repoFilter.owner, repoFilter.repo);
   }
   where.push(windowEraWhere);
   binds.push(windowDays);
   const whereSql = where.join(" AND ");
 
+  const repoBinds = repoFilter === undefined ? [] : [opts.workspaceId, repoFilter.owner, repoFilter.repo];
+  const rWhere = repoFilter === undefined ? tenantWhere : `${tenantWhere} AND ${REPO_WHERE_SQL}`;
+  const rBinds = [...tenantBinds, ...repoBinds];
+  const rfTenantWhere = tenantWhereSql("rf", opts.kind);
+  const rfWhere = repoFilter === undefined ? rfTenantWhere : `${rfTenantWhere} AND ${repoWhereSql("rf")}`;
+  const rfBinds = [...tenantBinds, ...repoBinds];
+  const rfWindowWhere = `${rfWhere} AND ${windowMsSql("rf")}`;
+  const rfWindowBinds = [...rfBinds, windowDays];
+
   type DayTrendRow = { day_start: string; reviews: number; findings: number };
   type DistributionRow = { bucket_start: string; severity: string; count: number };
+  type LifecycleRow = { merge_class: string | null; state: string; count: number };
+  type RecheckRow = { disposition: string | null; reason: string; count: number };
+  type CategoryRow = { category: string; count: number };
+  type HotspotRow = { file_path: string; total: number; addressed: number; open: number };
+  type TotalCostRow = { total: number };
+  type BotRow = {
+    bot_id: string;
+    reviews: number;
+    addressed_findings: number;
+    total_credit_micros: number;
+  };
 
   const statements: InsightsStatement[] = [
     db
@@ -202,11 +282,127 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     );
   }
 
+  const qualityBase = statements.length;
+  statements.push(
+    db
+      .prepare(
+        `SELECT json_extract(rf.original_json,'$.mergeClass') AS merge_class, rf.state AS state, COUNT(*) AS count
+         FROM review_findings rf
+         WHERE ${rfWindowWhere}
+         GROUP BY merge_class, state`,
+      )
+      .bind(...rfWindowBinds),
+    db
+      .prepare(
+        `SELECT json_extract(rfr.assessment_json,'$.disposition') AS disposition,
+                COALESCE(NULLIF(json_extract(rfr.assessment_json,'$.reason'), ''), 'unknown') AS reason,
+                COUNT(*) AS count
+         FROM review_finding_rounds rfr JOIN review_findings rf ON rf.id = rfr.finding_row_id
+         WHERE ${rfWhere} AND ${windowMsSql("rfr")}
+         GROUP BY disposition, reason`,
+      )
+      .bind(...rfWindowBinds),
+    db
+      .prepare(
+        `SELECT COALESCE(NULLIF(LOWER(TRIM(json_extract(rf.original_json,'$.category'))), ''), 'uncategorized') AS category,
+                COUNT(*) AS count
+         FROM review_findings rf
+         WHERE ${rfWindowWhere}
+         GROUP BY category
+         ORDER BY count DESC, category ASC
+         LIMIT 10`,
+      )
+      .bind(...rfWindowBinds),
+    db
+      .prepare(
+        `SELECT json_extract(rf.original_json,'$.filePath') AS file_path,
+                COUNT(*) AS total,
+                SUM(CASE WHEN rf.state = 'addressed' THEN 1 ELSE 0 END) AS addressed,
+                SUM(CASE WHEN rf.state = 'open' THEN 1 ELSE 0 END) AS open
+         FROM review_findings rf
+         WHERE ${rfWindowWhere}
+           AND json_extract(rf.original_json,'$.filePath') IS NOT NULL
+           AND TRIM(json_extract(rf.original_json,'$.filePath')) <> ''
+         GROUP BY file_path
+         ORDER BY total DESC, file_path ASC
+         LIMIT 10`,
+      )
+      .bind(...rfWindowBinds),
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(-e.amount_micros), 0) AS total
+         FROM billing_credit_entries e
+         JOIN usage_events u ON u.review_id = e.review_id AND u.seq = e.seq AND u.workspace_id = e.workspace_id
+         JOIN reviews r ON r.id = u.review_id
+         WHERE e.kind = 'consume' AND e.workspace_id = ? AND u.workspace_id = ?
+           AND ${USAGE_WINDOW_SQL}
+           AND ${rWhere}`,
+      )
+      .bind(opts.workspaceId, opts.workspaceId, windowDays, ...rBinds),
+    db
+      .prepare(
+        `WITH usage_agg AS (
+           SELECT u.bot_id AS bot_id, COUNT(DISTINCT u.review_id) AS reviews
+           FROM usage_events u JOIN reviews r ON r.id = u.review_id
+           WHERE u.bot_id IS NOT NULL AND u.workspace_id = ?
+             AND ${USAGE_WINDOW_SQL}
+             AND ${rWhere}
+           GROUP BY u.bot_id
+         ),
+         credit_agg AS (
+           SELECT u.bot_id AS bot_id, COALESCE(SUM(-e.amount_micros), 0) AS total_credit_micros
+           FROM billing_credit_entries e
+           JOIN usage_events u ON u.review_id = e.review_id AND u.seq = e.seq AND u.workspace_id = e.workspace_id
+           JOIN reviews r ON r.id = u.review_id
+           WHERE e.kind = 'consume' AND e.workspace_id = ? AND u.workspace_id = ?
+             AND u.bot_id IS NOT NULL
+             AND ${USAGE_WINDOW_SQL}
+             AND ${rWhere}
+           GROUP BY u.bot_id
+         ),
+         addressed_agg AS (
+           SELECT r2.bot_id AS bot_id, COUNT(DISTINCT rf.id) AS addressed_findings
+           FROM review_findings rf
+           JOIN reviews r2 ON r2.target_id = rf.target_id AND r2.owner = rf.owner AND r2.repo = rf.repo AND r2.pr_number = rf.pr_number
+           WHERE rf.state = 'addressed'
+             AND ${rfWhere}
+             AND ${windowMsSql("rf")}
+             AND r2.bot_id IS NOT NULL
+           GROUP BY r2.bot_id
+         )
+         SELECT ua.bot_id AS bot_id,
+                ua.reviews AS reviews,
+                COALESCE(aa.addressed_findings, 0) AS addressed_findings,
+                COALESCE(ca.total_credit_micros, 0) AS total_credit_micros
+         FROM usage_agg ua
+         LEFT JOIN credit_agg ca ON ca.bot_id = ua.bot_id
+         LEFT JOIN addressed_agg aa ON aa.bot_id = ua.bot_id
+         ORDER BY total_credit_micros DESC, ua.bot_id ASC
+         LIMIT 10`,
+      )
+      .bind(
+        opts.workspaceId,
+        windowDays,
+        ...rBinds,
+        opts.workspaceId,
+        opts.workspaceId,
+        windowDays,
+        ...rBinds,
+        ...rfWindowBinds,
+      ),
+  );
+
   const batchResults = await runD1Batch(db, statements);
   const verdictRows = batchResults[0]!.results as VerdictCount[];
   const distributionRows = batchResults[1]!.results as DistributionRow[];
   const trendRaw = batchResults[2]!.results;
   const repoRaw = includeRepos ? (batchResults[3]!.results as Array<{ repo: string }>) : [];
+  const lifecycleRows = batchResults[qualityBase]!.results as LifecycleRow[];
+  const recheckRows = batchResults[qualityBase + 1]!.results as RecheckRow[];
+  const categoryRows = batchResults[qualityBase + 2]!.results as CategoryRow[];
+  const hotspotRows = batchResults[qualityBase + 3]!.results as HotspotRow[];
+  const totalCostRows = batchResults[qualityBase + 4]!.results as TotalCostRow[];
+  const botRows = batchResults[qualityBase + 5]!.results as BotRow[];
 
   const reviewsTotal = verdictRows.reduce((sum, row) => sum + Number(row.count), 0);
 
@@ -272,6 +468,86 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     weeklyTrend = trendRaw as WeekBucket[];
   }
 
+  const by_merge_class: Record<MergeClass, MergeClassCounts> = {
+    "must-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
+    "should-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
+    "may-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
+    nit: { total: 0, addressed: 0, dismissed: 0, open: 0 },
+  };
+  let totalFindings = 0;
+  let addressedCount = 0;
+  let dismissedCount = 0;
+  let openCount = 0;
+  for (const row of lifecycleRows) {
+    const count = Number(row.count);
+    totalFindings += count;
+    if (row.state === "addressed") addressedCount += count;
+    else if (row.state === "dismissed") dismissedCount += count;
+    else if (row.state === "open") openCount += count;
+    if (isMergeClass(row.merge_class)) {
+      const bucket = by_merge_class[row.merge_class];
+      bucket.total += count;
+      if (row.state === "addressed") bucket.addressed += count;
+      else if (row.state === "dismissed") bucket.dismissed += count;
+      else if (row.state === "open") bucket.open += count;
+    }
+  }
+
+  let verifiedFixCount = 0;
+  let nonFixDismissalCount = 0;
+  let unverifiableCount = 0;
+  const unverifiableReasons: Record<string, number> = {};
+  for (const row of recheckRows) {
+    const count = Number(row.count);
+    if (row.disposition === "addressed") verifiedFixCount += count;
+    else if (row.disposition === "dismissed") nonFixDismissalCount += count;
+    else if (row.disposition === "unverifiable") {
+      unverifiableCount += count;
+      const reason = row.reason ?? "unknown";
+      unverifiableReasons[reason] = (unverifiableReasons[reason] ?? 0) + count;
+    }
+  }
+  const unverifiable_by_reason = Object.fromEntries(
+    Object.entries(unverifiableReasons).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+
+  const totalCreditMicros = Number(totalCostRows[0]?.total ?? 0);
+  const qualityMetrics: QualityMetrics = {
+    total_findings: totalFindings,
+    addressed_count: addressedCount,
+    dismissed_count: dismissedCount,
+    open_count: openCount,
+    addressed_rate: totalFindings === 0 ? null : addressedCount / totalFindings,
+    dismissal_rate: totalFindings === 0 ? null : dismissedCount / totalFindings,
+    by_merge_class,
+    verified_fix_count: verifiedFixCount,
+    non_fix_dismissal_count: nonFixDismissalCount,
+    unverifiable_count: unverifiableCount,
+    unverifiable_by_reason,
+    top_categories: categoryRows.map((row) => ({ category: String(row.category), count: Number(row.count) })),
+    hotspot_files: hotspotRows.map((row) => ({
+      file_path: String(row.file_path),
+      total: Number(row.total),
+      addressed: Number(row.addressed),
+      open: Number(row.open),
+    })),
+    total_credit_micros: totalCreditMicros,
+    cost_per_addressed_finding_micros:
+      addressedCount === 0 ? null : Math.round(totalCreditMicros / addressedCount),
+    by_bot: botRows.map((row) => {
+      const total_credit_micros = Number(row.total_credit_micros);
+      const addressed_findings = Number(row.addressed_findings);
+      return {
+        bot_id: String(row.bot_id),
+        reviews: Number(row.reviews),
+        addressed_findings,
+        total_credit_micros,
+        cost_per_addressed_finding_micros:
+          addressed_findings === 0 ? null : Math.round(total_credit_micros / addressed_findings),
+      };
+    }),
+  };
+
   return {
     reviewsTotal,
     findingsBySeverity,
@@ -280,5 +556,6 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     dailyTrend,
     repos: repoRaw.map((row) => row.repo).filter((name) => name.length > 0),
     findingsDistribution: starts.map((bucket_start) => distributionBuckets.get(bucket_start)!),
+    qualityMetrics,
   };
 }

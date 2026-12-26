@@ -293,6 +293,29 @@ describe("createInsightsStore", () => {
         granularity: "day" as const,
         by_severity: { "must-fix": 0, "should-fix": 0, "may-fix": 0, nit: 0 },
       })),
+      qualityMetrics: {
+        total_findings: 0,
+        addressed_count: 0,
+        dismissed_count: 0,
+        open_count: 0,
+        addressed_rate: null,
+        dismissal_rate: null,
+        by_merge_class: {
+          "must-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
+          "should-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
+          "may-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
+          nit: { total: 0, addressed: 0, dismissed: 0, open: 0 },
+        },
+        verified_fix_count: 0,
+        non_fix_dismissal_count: 0,
+        unverifiable_count: 0,
+        unverifiable_by_reason: {},
+        top_categories: [],
+        hotspot_files: [],
+        total_credit_micros: 0,
+        cost_per_addressed_finding_micros: null,
+        by_bot: [],
+      },
     });
   });
 

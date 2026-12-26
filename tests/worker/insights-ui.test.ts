@@ -164,6 +164,7 @@ describe("GET /dashboard/api/targets/:targetId/insights/summary", () => {
       daily_trend: Array<{ day_start: string; reviews: number; findings: number }>;
       findings_distribution: unknown[];
       repos: string[];
+      quality_metrics: unknown;
     };
     expect(Object.keys(body).sort()).toEqual(
       [
@@ -175,6 +176,7 @@ describe("GET /dashboard/api/targets/:targetId/insights/summary", () => {
         "daily_trend",
         "findings_distribution",
         "repos",
+        "quality_metrics",
       ].sort(),
     );
     expect(body.window_days).toBe(30);

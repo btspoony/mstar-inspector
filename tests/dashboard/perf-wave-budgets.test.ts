@@ -328,7 +328,7 @@ describe("Task 4 D1 wave and statement budgets", () => {
     ]);
   });
 
-  test("createInsightsStore runs 1 db.batch() of <=4 statements and matches reference 7-query SQL output across day/week windows", async () => {
+  test("createInsightsStore runs 1 db.batch() of <=10 statements and matches reference 7-query SQL output across day/week windows", async () => {
     const db = createMigratedTestD1();
     seedBot(db, "bot-ins", 9301);
     const targetA = seedTarget(db, "bot-ins", {
@@ -387,7 +387,7 @@ describe("Task 4 D1 wave and statement budgets", () => {
       const actual = await createInsightsStore(observed, opts);
       expect(events).toHaveLength(1);
       expect(events[0]!.kind).toBe("batch");
-      expect(events[0]!.sqls.length).toBeLessThanOrEqual(opts.includeRepos ? 4 : 3);
+      expect(events[0]!.sqls.length).toBeLessThanOrEqual(opts.includeRepos ? 10 : 9);
 
       // Independent reference SQL comparison on db.raw
       const scopeWhere =
