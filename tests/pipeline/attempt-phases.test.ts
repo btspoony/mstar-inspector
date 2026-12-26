@@ -13634,3 +13634,493 @@ describe("settlement token usage", () => {
     });
   });
 });
+
+describe("stale failed journal settlement (AC-1, AC-2)", () => {
+  const STALE_PUBLICATION_ID = "pub-stale-failed";
+
+  function stalePublicationPayload(body: string, admittedAttemptId: string) {
+    return {
+      version: 1,
+      scope: SCOPE,
+      headSha: SHA,
+      kind: "review",
+      round: 1,
+      targetCommentId: null,
+      body,
+      bodySha256: "a".repeat(64),
+      artifact: null,
+      lifecycle: null,
+      lineIntents: [],
+      admittedAttemptId,
+    };
+  }
+
+  function seedPublication(
+    db: TestD1,
+    input: { id: string; phase: string; body: string; admittedAttemptId: string; lastError: string | null },
+  ): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, proof_json, attempts, recovery_state, last_error, created_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'review', ?, ?, NULL, 1, 'pending', ?, 1, 1)`,
+      )
+      .run(
+        input.id,
+        SCOPE.appId,
+        SCOPE.installationId,
+        SCOPE.owner,
+        SCOPE.repo,
+        SCOPE.prNumber,
+        SHA,
+        input.phase,
+        JSON.stringify(stalePublicationPayload(input.body, input.admittedAttemptId)),
+        input.lastError,
+      );
+  }
+
+  function publicationRows(db: TestD1): Array<{
+    id: string;
+    phase: string;
+    payload_json: string;
+    proof_json: string | null;
+    attempts: number;
+    recovery_state: string;
+    holder: string | null;
+    lease_until_ms: number | null;
+    last_error: string | null;
+  }> {
+    return db.raw
+      .prepare(
+        `SELECT id, phase, payload_json, proof_json, attempts, recovery_state, holder, lease_until_ms, last_error
+           FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id`,
+      )
+      .all(SHA) as Array<{
+      id: string;
+      phase: string;
+      payload_json: string;
+      proof_json: string | null;
+      attempts: number;
+      recovery_state: string;
+      holder: string | null;
+      lease_until_ms: number | null;
+      last_error: string | null;
+    }>;
+  }
+
+  async function persistedReview() {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: ref.roundStartedAt,
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+    const reviewed = await reviewAttempt(deps, ref, prepared);
+    if (!("state" in reviewed)) throw new Error(`review did not persist: ${reviewed.failure.message}`);
+    return { deps, db, ref, payload, prepared };
+  }
+
+  function launchRow(db: TestD1): {
+    state: string;
+    revoked_ms: number | null;
+    gate_secrets_enc: string | null;
+  } {
+    return db.raw
+      .prepare("SELECT state, revoked_ms, gate_secrets_enc FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; revoked_ms: number | null; gate_secrets_enc: string | null };
+  }
+
+  function teardownEvents(db: TestD1): Array<{ event: string }> {
+    return db.raw
+      .prepare("SELECT event FROM review_attempt_events WHERE attempt_id = ? AND event = 'sandbox_teardown'")
+      .all(ATTEMPT_ID) as Array<{ event: string }>;
+  }
+
+  test("a stale failed publication collision supersedes the old row, settles terminally and tears the launch down", async () => {
+    const { deps, db } = await makeDeps();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    seedPublication(db, {
+      id: STALE_PUBLICATION_ID,
+      phase: "failed",
+      body: "historical failed body",
+      admittedAttemptId: "attempt-historical",
+      lastError: "definitive rejection before send",
+    });
+
+    await runReviewAttemptWorkflow(deps, ref, inlineWorkflowStep(), async () => {});
+    await Promise.allSettled(pending);
+
+    const rows = publicationRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: STALE_PUBLICATION_ID,
+      phase: "superseded",
+      proof_json: null,
+      attempts: 1,
+      recovery_state: "done",
+      holder: null,
+      lease_until_ms: null,
+    });
+    expect(JSON.parse(rows[0]!.payload_json).body).toBe("historical failed body");
+    expect(rows[0]!.last_error).toContain("definitive rejection before send");
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+
+    const failures = failureRows(db);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ error_code: "review.internal.unclassified" });
+    expect(String(failures[0]!.error)).toContain("publication journal conflict");
+
+    const handoff = db.raw
+      .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
+    expect(handoff.settled_ms).toEqual(expect.any(Number));
+    expect(handoff.settled_effects).toContain("failure-row");
+
+    const outbox = db.raw
+      .prepare("SELECT event_id, kind, cause, state FROM review_signal_outbox WHERE event_id = ?")
+      .get(ATTEMPT_ID) as { event_id: string; kind: string; cause: string | null; state: string } | null;
+    expect(outbox).toEqual({
+      event_id: ATTEMPT_ID,
+      kind: "failure",
+      cause: "review.internal.unclassified",
+      state: "pending",
+    });
+
+    expect(teardownEvents(db)).toHaveLength(1);
+    const launch = launchRow(db);
+    expect(launch.state).toBe("persisted");
+    expect(launch.revoked_ms).toEqual(expect.any(Number));
+    expect(launch.gate_secrets_enc).toBeNull();
+  });
+
+  test("a foreign non-terminal journal keeps the attempt recovery-held with immutable fencing", async () => {
+    const { deps, db, ref, prepared } = await persistedReview();
+    const launchBefore = launchRow(db);
+    expect(launchBefore.state).toBe("persisted");
+    expect(launchBefore.gate_secrets_enc).not.toBeNull();
+    seedPublication(db, {
+      id: "pub-foreign-sending",
+      phase: "sending",
+      body: "foreign active body",
+      admittedAttemptId: "attempt-other",
+      lastError: null,
+    });
+    const before = db.raw
+      .prepare("SELECT phase, payload_json, proof_json, last_error FROM review_publications WHERE id = 'pub-foreign-sending'")
+      .get() as { phase: string; payload_json: string; proof_json: string | null; last_error: string | null };
+
+    const collected = await collectAttempt(deps, ref, prepared);
+    expect(collected).toMatchObject({
+      kind: "settled",
+      outcome: { kind: "unknown" },
+      discharge: { discharged: false, owner: "publication-recovery", reason: "recovery-held" },
+    });
+
+    const rows = publicationRows(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: "pub-foreign-sending",
+      phase: "sending",
+      proof_json: null,
+      last_error: null,
+    });
+    expect(JSON.parse(rows[0]!.payload_json).body).toBe("foreign active body");
+    expect(
+      db.raw
+        .prepare("SELECT phase, payload_json, proof_json, last_error FROM review_publications WHERE id = 'pub-foreign-sending'")
+        .get(),
+    ).toEqual(before);
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+    expect(failureRows(db)).toHaveLength(0);
+
+    const handoff = db.raw
+      .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { settled_ms: number | null };
+    expect(handoff.settled_ms).toBeNull();
+    const launchAfter = launchRow(db);
+    expect(launchAfter).toEqual(launchBefore);
+    expect(launchAfter.revoked_ms).toBeNull();
+  });
+});
+
+describe("cleanupAttempt terminal launch revocation and gate-secret purge (AC-2)", () => {
+  test("a persisted launch is revoked and its sealed gate secrets purged at teardown", async () => {
+    const { deps, db, ref } = await persistedReviewFixture();
+    const before = launchRowOf(db);
+    expect(before.state).toBe("persisted");
+    expect(before.revoked_ms).toBeNull();
+    expect(before.gate_secrets_enc).not.toBeNull();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
+    await Promise.allSettled(pending);
+
+    const after = launchRowOf(db);
+    expect(after.state).toBe("persisted");
+    expect(after.revoked_ms).toEqual(expect.any(Number));
+    expect(after.gate_secrets_enc).toBeNull();
+    expect(teardownEventsOf(db)).toHaveLength(1);
+  });
+
+  test("a failed launch is revoked and purged at teardown", async () => {
+    const { deps, db, ref } = await persistedReviewFixture();
+    db.raw
+      .prepare(
+        `UPDATE review_launches
+            SET state = 'failed', failed_at_ms = ?, result_outcome = 'failed', persisted_at_ms = NULL, result_json = NULL
+          WHERE attempt_id = ?`,
+      )
+      .run(Date.now(), ATTEMPT_ID);
+    const before = launchRowOf(db);
+    expect(before.state).toBe("failed");
+    expect(before.revoked_ms).toBeNull();
+    expect(before.gate_secrets_enc).not.toBeNull();
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
+    await Promise.allSettled(pending);
+
+    const after = launchRowOf(db);
+    expect(after.state).toBe("failed");
+    expect(after.revoked_ms).toEqual(expect.any(Number));
+    expect(after.gate_secrets_enc).toBeNull();
+    expect(teardownEventsOf(db)).toHaveLength(1);
+  });
+
+  test("an unsettled launched row keeps its authority and sealed secrets at teardown", async () => {
+    const { deps, db } = await makeDeps();
+    const ref = makeRef(makePayload());
+    await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
+    expect(await claimReviewLaunch(db as never, ATTEMPT_ID, Date.now())).toEqual({ ok: true });
+    const sealed = await sealGateSecrets(TEST_KEY, ATTEMPT_ID, ["sk-live-secret"]);
+    db.raw.prepare("UPDATE review_launches SET gate_secrets_enc = ? WHERE attempt_id = ?").run(sealed, ATTEMPT_ID);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "unknown", released: false });
+    await Promise.allSettled(pending);
+
+    const after = launchRowOf(db);
+    expect(after.state).toBe("launched");
+    expect(after.revoked_ms).toBeNull();
+    expect(after.gate_secrets_enc).toBe(sealed);
+    expect(teardownEventsOf(db)).toHaveLength(1);
+  });
+
+  async function persistedReviewFixture() {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const reviewed = await reviewAttempt(deps, ref, JSON.parse(JSON.stringify(step.prepared)));
+    if (!("state" in reviewed)) throw new Error(`review did not persist: ${reviewed.failure.message}`);
+    return { deps, db, ref };
+  }
+
+  function launchRowOf(db: TestD1): {
+    state: string;
+    revoked_ms: number | null;
+    gate_secrets_enc: string | null;
+  } {
+    return db.raw
+      .prepare("SELECT state, revoked_ms, gate_secrets_enc FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { state: string; revoked_ms: number | null; gate_secrets_enc: string | null };
+  }
+
+  function teardownEventsOf(db: TestD1): Array<{ event: string }> {
+    return db.raw
+      .prepare("SELECT event FROM review_attempt_events WHERE attempt_id = ? AND event = 'sandbox_teardown'")
+      .all(ATTEMPT_ID) as Array<{ event: string }>;
+  }
+});
+
+describe("deadline-boundary Check settlement begin (AC-3)", () => {
+  async function expiredCheckFixture() {
+    const { deps, db } = await makeDeps();
+    const now = Date.now();
+    const past = now - 60_000;
+    const expiredDeadline = now - 1_000;
+    const claimed = await claimAttempt(db as never, {
+      scope: SCOPE,
+      githubAppId: 424242,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: `consumer:attempt:${ATTEMPT_ID}`,
+      nowMs: past,
+      executionDeadlineMs: expiredDeadline,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`seed failed: ${claimed.kind}`);
+    const checkId = claimed.attempt.identity.attemptId;
+    expect(await setCheckCreateState(db as never, checkId, claimed.lease, "sending", undefined, past)).toBe(true);
+    expect(await attachCheckRunId(db as never, checkId, claimed.lease, 4242, past)).toBe(true);
+    const row = db.raw
+      .prepare(
+        `SELECT attempt_key, generation, lease_epoch, execution_deadline_ms
+           FROM review_checks WHERE id = ?`,
+      )
+      .get(checkId) as {
+      attempt_key: string;
+      generation: number;
+      lease_epoch: number;
+      execution_deadline_ms: number;
+    };
+    expect(await claimReviewAttempt(db as never, ATTEMPT_ID, past, null)).toBe("claimed");
+    expect(await freezeAttemptIdentity(db as never, ATTEMPT_ID, { key: row.attempt_key, generation: row.generation })).toBe(
+      true,
+    );
+    return { deps, db, checkId, row, expiredDeadline };
+  }
+
+  test("begin at the deadline boundary reclaims the attempt's own expired Check row without minting a generation", async () => {
+    const { deps, db, checkId, row, expiredDeadline } = await expiredCheckFixture();
+    let beginCalls = 0;
+    deps.checks = {
+      begin: async () => {
+        beginCalls += 1;
+        throw new Error("the deadline-boundary begin must not mint a new Check claim");
+      },
+      terminalize: async () => {},
+    };
+    const settlement = createCheckSettlement({
+      deps,
+      payload: makePayload(),
+      attemptId: ATTEMPT_ID,
+      checkBudgets: null,
+      deadlineMs: Date.now() - 1,
+    });
+
+    const handle = await settlement.begin(SCOPE, 424242, SHA, { key: row.attempt_key, generation: row.generation });
+
+    expect(beginCalls).toBe(0);
+    expect(handle).not.toBeNull();
+    expect(handle).toMatchObject({
+      attemptId: checkId,
+      reviewAttemptId: ATTEMPT_ID,
+      scope: SCOPE,
+      githubAppId: 424242,
+      headSha: SHA,
+    });
+    expect(handle!.lease.holder.startsWith("settlement:")).toBe(true);
+    expect(handle!.lease.epoch).toBe(row.lease_epoch + 1);
+    expect(handle!.lease.untilMs).toBeGreaterThan(Date.now());
+
+    const after = db.raw
+      .prepare(
+        `SELECT holder, lease_epoch, lease_until_ms, generation, terminal_ms, execution_deadline_ms, desired
+           FROM review_checks WHERE id = ?`,
+      )
+      .get(checkId) as {
+      holder: string | null;
+      lease_epoch: number;
+      lease_until_ms: number | null;
+      generation: number;
+      terminal_ms: number | null;
+      execution_deadline_ms: number;
+      desired: string;
+    };
+    expect(after.holder?.startsWith("settlement:")).toBe(true);
+    expect(after.lease_epoch).toBe(row.lease_epoch + 1);
+    expect(after.generation).toBe(row.generation);
+    expect(after.terminal_ms).toBeNull();
+    expect(after.execution_deadline_ms).toBe(expiredDeadline);
+    expect(after.desired).toBe("in_progress");
+    const count = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_checks WHERE attempt_key = ?")
+      .get(row.attempt_key) as { n: number };
+    expect(count.n).toBe(1);
+  });
+
+  test("a plain begin with a spent deadline returns null without touching the Check", async () => {
+    const { deps, db, checkId, row } = await expiredCheckFixture();
+    let beginCalls = 0;
+    deps.checks = {
+      begin: async () => {
+        beginCalls += 1;
+        return HANDLE;
+      },
+      terminalize: async () => {},
+    };
+    const settlement = createCheckSettlement({
+      deps,
+      payload: makePayload(),
+      attemptId: ATTEMPT_ID,
+      checkBudgets: null,
+      deadlineMs: Date.now() - 1,
+    });
+
+    expect(await settlement.begin(SCOPE, 424242, SHA)).toBeNull();
+    expect(beginCalls).toBe(0);
+    const after = db.raw
+      .prepare("SELECT holder, lease_epoch FROM review_checks WHERE id = ?")
+      .get(checkId) as { holder: string | null; lease_epoch: number };
+    expect(after).toEqual({ holder: `consumer:attempt:${ATTEMPT_ID}`, lease_epoch: row.lease_epoch });
+  });
+
+  test("an unreclaimable or missing frozen Check row returns null deterministically", async () => {
+    const { deps, db, checkId, row } = await expiredCheckFixture();
+    let beginCalls = 0;
+    deps.checks = {
+      begin: async () => {
+        beginCalls += 1;
+        return HANDLE;
+      },
+      terminalize: async () => {},
+    };
+    const settlement = createCheckSettlement({
+      deps,
+      payload: makePayload(),
+      attemptId: ATTEMPT_ID,
+      checkBudgets: null,
+      deadlineMs: Date.now() - 1,
+    });
+
+    expect(
+      await settlement.begin(SCOPE, 424242, SHA, { key: row.attempt_key, generation: row.generation + 1 }),
+    ).toBeNull();
+    expect(
+      await settlement.begin(SCOPE, 424242, SHA, { key: `${row.attempt_key}-other`, generation: row.generation }),
+    ).toBeNull();
+    db.raw.prepare("UPDATE review_checks SET desired = 'failure' WHERE id = ?").run(checkId);
+    expect(
+      await settlement.begin(SCOPE, 424242, SHA, { key: row.attempt_key, generation: row.generation }),
+    ).toBeNull();
+    expect(beginCalls).toBe(0);
+
+    const after = db.raw
+      .prepare("SELECT holder, desired, terminal_ms FROM review_checks WHERE id = ?")
+      .get(checkId) as { holder: string | null; desired: string; terminal_ms: number | null };
+    expect(after.holder).toBe(`consumer:attempt:${ATTEMPT_ID}`);
+    expect(after.desired).toBe("failure");
+    expect(after.terminal_ms).toBeNull();
+    const count = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_checks WHERE attempt_key = ?")
+      .get(row.attempt_key) as { n: number };
+    expect(count.n).toBe(1);
+  });
+});

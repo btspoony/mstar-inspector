@@ -457,6 +457,80 @@ describe("claimAttempt (spec §7.9 claim protocol)", () => {
   });
 });
 
+describe("deadline-boundary claim probes (spec §7.9)", () => {
+  test("an expectation probe past the deadline answers busy or absent without throwing", async () => {
+    const db = seededDb();
+    const { attempt } = await claim(db);
+    const key = attemptKey({
+      appId: APP_ID,
+      installationId: 123,
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 42,
+      headSha: SHA,
+      triggeredBy: "octocat",
+      action: "review",
+    });
+    const busy = await claimAttempt(
+      db,
+      claimInput({
+        holder: "probe",
+        nowMs: DEADLINE + 5_000,
+        executionDeadlineMs: DEADLINE,
+        expect: { key, generation: 1 },
+      }),
+    );
+    expect(busy.kind).toBe("busy");
+    if (busy.kind === "busy") expect(busy.attempt.identity.attemptId).toBe(attempt.identity.attemptId);
+    expect(await rowCount(db)).toBe(1);
+
+    const empty = seededDb();
+    const absent = await claimAttempt(
+      empty,
+      claimInput({
+        holder: "probe",
+        nowMs: DEADLINE + 5_000,
+        executionDeadlineMs: DEADLINE,
+        expect: { key, generation: 1 },
+      }),
+    );
+    expect(absent).toEqual({ kind: "absent" });
+    expect(await rowCount(empty)).toBe(0);
+  });
+
+  test("a fresh claim past its deadline still refuses with the claim-time error", async () => {
+    const db = seededDb();
+    await expect(
+      claimAttempt(db, claimInput({ holder: "run-late", nowMs: DEADLINE, executionDeadlineMs: DEADLINE })),
+    ).rejects.toThrow("review-checks: execution deadline must be after the claim time");
+    expect(await rowCount(db)).toBe(0);
+  });
+
+  test("adoption past its deadline answers null without touching the row", async () => {
+    const db = seededDb();
+    const { attempt, lease } = await claim(db, { holder: "delivery:mine", attachDeliveryId: "mine" });
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    expect(await releaseCheckClaim(db, id, lease, T0)).toBe(true);
+    const before = await rawRow(db, id);
+
+    expect(
+      await adoptReleasedCheckAttempt(db, {
+        attemptId: id,
+        githubAppId: APP_NUMERIC_ID,
+        holder: "consumer:attempt:late",
+        executionDeadlineMs: DEADLINE,
+        nowMs: DEADLINE,
+      }),
+    ).toBeNull();
+    const after = await rawRow(db, id);
+    expect(after.holder).toBe(before.holder);
+    expect(after.lease_epoch).toBe(before.lease_epoch);
+    expect(after.lease_until_ms).toBe(before.lease_until_ms);
+    expect(after.execution_deadline_ms).toBe(before.execution_deadline_ms);
+  });
+});
+
 describe("fenced mutations (spec §7.9)", () => {
   test("every writer refuses a wrong holder, a stale epoch and a wrong lease end", async () => {
     const db = seededDb();

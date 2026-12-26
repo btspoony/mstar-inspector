@@ -1689,6 +1689,88 @@ describe("definitive pre-send failure is a durable phase (spec §7.7, P67-QC-010
   });
 });
 
+describe("terminal failed journal supersede (spec §7.7)", () => {
+  test("a staging collision with a stale terminal failed row supersedes it and preserves its audit", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-old", payload: payload({ body: "historical failed body" }), nowMs: 1_000 });
+    const lease = await claimPublication(db, "pub-old", "holder", 2_000, "prepared");
+    if (lease === null) throw new Error("setup: claim failed");
+    expect(await markPublicationFailed(db, "pub-old", lease, "definitive rejection before send", 3_000)).toBe(true);
+
+    const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(staged).toMatchObject({
+      id: "pub-old",
+      phase: "superseded",
+      recoveryState: "done",
+      lease: null,
+      attempts: 1,
+    });
+    expect(staged?.payload.body).toBe("historical failed body");
+
+    const rows = db.raw
+      .prepare(
+        `SELECT id, phase, payload_json, proof_json, attempts, recovery_state, holder, lease_until_ms, last_error
+           FROM review_publications WHERE head_sha = ? AND kind = 'review'`,
+      )
+      .all(SHA) as Array<{
+      id: string;
+      phase: string;
+      payload_json: string;
+      proof_json: string | null;
+      attempts: number;
+      recovery_state: string;
+      holder: string | null;
+      lease_until_ms: number | null;
+      last_error: string | null;
+    }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: "pub-old",
+      phase: "superseded",
+      proof_json: null,
+      attempts: 1,
+      recovery_state: "done",
+      holder: null,
+      lease_until_ms: null,
+    });
+    expect(JSON.parse(rows[0]!.payload_json).body).toBe("historical failed body");
+    expect(rows[0]!.last_error).toContain("definitive rejection before send");
+    expect(await listPublicationRecovery(db, 10_000, 10, RECONCILE_DEFAULTS.lifecycleMaxAttempts)).toEqual([]);
+  });
+
+  test("a failed row with a live lease is not superseded by a collision", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-old", payload: payload({ body: "historical failed body" }), nowMs: 1_000 });
+    db.raw
+      .prepare("UPDATE review_publications SET phase = 'failed', holder = 'holder', lease_until_ms = 20_000 WHERE id = 'pub-old'")
+      .run();
+
+    const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(staged).toMatchObject({ id: "pub-old", phase: "failed" });
+    expect(staged?.payload.body).toBe("historical failed body");
+    const row = db.raw
+      .prepare("SELECT phase, holder, lease_until_ms FROM review_publications WHERE id = 'pub-old'")
+      .get() as { phase: string; holder: string | null; lease_until_ms: number | null };
+    expect(row).toEqual({ phase: "failed", holder: "holder", lease_until_ms: 20_000 });
+  });
+
+  test("non-terminal journal phases keep immutable payload fencing on a collision", async () => {
+    for (const phase of ["prepared", "sending", "unknown", "confirmed", "applied"] as const) {
+      const db = createSeededTestD1();
+      await stagePublication(db, { id: "pub-old", payload: payload({ body: "existing body" }), nowMs: 1_000 });
+      db.raw.prepare("UPDATE review_publications SET phase = ? WHERE id = 'pub-old'").run(phase);
+
+      const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+      expect(staged, phase).toMatchObject({ id: "pub-old", phase });
+      expect(staged?.payload.body, phase).toBe("existing body");
+      const count = db.raw
+        .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+        .get(SHA) as { n: number };
+      expect(count.n, phase).toBe(1);
+    }
+  });
+});
+
 describe("degraded-cleanup journal gate (spec §7.7 step 11, P67-QC-008)", () => {
   test("an unproven degraded publication blocks cleanup; proof or a terminal failure unblocks it", async () => {
     const db = createSeededTestD1();
