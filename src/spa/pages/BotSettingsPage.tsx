@@ -205,6 +205,9 @@ export function BotPricingSection({
             <Input
               aria-label={t(locale, "botDetail.share.multiplier")}
               inputMode="decimal"
+              min="0.01"
+              max="10"
+              step="0.01"
               className="w-32"
               disabled={!shared}
               value={shared ? multiplier : "1"}
@@ -214,6 +217,7 @@ export function BotPricingSection({
                 edited.current.multiplier = true;
               }}
             />
+            <span className="text-xs text-muted-foreground">{t(locale, "botDetail.share.multiplierHint")}</span>
           </label>
           <label className="flex flex-col gap-1 text-sm">
             <span className="text-muted-foreground">{t(locale, "botDetail.share.monthlyCap")}</span>

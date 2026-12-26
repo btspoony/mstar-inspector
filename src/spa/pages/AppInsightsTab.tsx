@@ -38,6 +38,13 @@ import {
   type ReadScope,
 } from "./data";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
+import {
+  formatMicrosAsCredits,
+  formatRate,
+  parseQualityMetrics,
+  topUnverifiableReasons,
+  type QualityMetrics,
+} from "./insights-quality-data";
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
 import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import type { ChartSlot } from "@/components/charts/chartSlots";
@@ -85,6 +92,7 @@ export function AppInsightsTab({
   onSearch: (next: AppDetailSearch) => void;
 }) {
   const [data, setData] = useState<InsightsSummary | null>(null);
+  const [quality, setQuality] = useState<QualityMetrics | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const [reloadNonce, setReloadNonce] = useState(0);
   const scopeKey = readScopeKey(scope);
@@ -104,6 +112,7 @@ export function AppInsightsTab({
           return;
         }
         setData(parsed);
+        setQuality(parseQualityMetrics((raw as { quality_metrics?: unknown } | null)?.quality_metrics));
         setState("ok");
       })
       .catch(() => {
@@ -181,7 +190,12 @@ export function AppInsightsTab({
           {t(locale, "common.loadFailed")}
         </p>
       ) : null}
-      {data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
+      {data !== null ? (
+        <>
+          <InsightsRecordsView locale={locale} data={data} />
+          {quality !== null ? <QualityMetricsSection locale={locale} metrics={quality} /> : null}
+        </>
+      ) : null}
       <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
     </div>
   );
@@ -639,6 +653,151 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
             />
           </div>
         )}
+      </FlowSection>
+    </div>
+  );
+}
+
+/**
+ * Truthful quality metrics (`quality_metrics`) on the same hairline plane as
+ * `InsightsRecordsView`. Mounted only when the independent parse succeeded;
+ * pure `t()` + `DataTable` so tests can static-render a fixture directly.
+ */
+export function QualityMetricsSection({
+  locale,
+  metrics,
+}: {
+  locale: SpaBoot["locale"];
+  metrics: QualityMetrics;
+}) {
+  const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason);
+  const recheckTotal =
+    metrics.verified_fix_count + metrics.non_fix_dismissal_count + metrics.unverifiable_count;
+  const kpis: Array<{ label: string; value: string | number; context: string; detail: string | null }> = [
+    {
+      label: t(locale, "insights.quality.addressedRate"),
+      value: formatRate(metrics.addressed_rate),
+      context: t(locale, "insights.quality.addressedContext", {
+        addressed: metrics.addressed_count,
+        total: metrics.total_findings,
+      }),
+      detail: null,
+    },
+    {
+      label: t(locale, "insights.quality.dismissalRate"),
+      value: formatRate(metrics.dismissal_rate),
+      context: t(locale, "insights.quality.dismissalContext", { count: metrics.dismissed_count }),
+      detail: null,
+    },
+    {
+      label: t(locale, "insights.quality.recheckTruthfulness"),
+      value: formatRate(recheckTotal === 0 ? null : metrics.verified_fix_count / recheckTotal),
+      context: t(locale, "insights.quality.recheckContext", {
+        verified: metrics.verified_fix_count,
+        nonFix: metrics.non_fix_dismissal_count,
+        unverifiable: metrics.unverifiable_count,
+      }),
+      detail:
+        reasons.length === 0
+          ? t(locale, "insights.quality.noUnverifiable")
+          : t(locale, "insights.quality.topReasons", {
+              reasons: reasons.map((row) => `${row.reason} (${row.count})`).join(" · "),
+            }),
+    },
+    {
+      label: t(locale, "insights.quality.costPerAddressed"),
+      value: formatMicrosAsCredits(metrics.cost_per_addressed_finding_micros),
+      context: t(locale, "insights.quality.totalCostContext", {
+        cost: formatMicrosAsCredits(metrics.total_credit_micros),
+      }),
+      detail: null,
+    },
+  ];
+  const categoryColumns: DataTableColumn<QualityMetrics["top_categories"][number]>[] = [
+    { header: t(locale, "insights.quality.category"), cell: (row) => row.category },
+    { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.count, align: "right" },
+  ];
+  const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
+    {
+      header: t(locale, "insights.quality.file"),
+      cell: (row) => <span className="font-mono text-xs text-(--text-primary)">{row.file_path}</span>,
+    },
+    { header: t(locale, "insights.quality.total"), cell: (row) => row.total, align: "right" },
+    { header: t(locale, "insights.quality.addressed"), cell: (row) => row.addressed, align: "right" },
+    { header: t(locale, "insights.quality.open"), cell: (row) => row.open, align: "right" },
+  ];
+  const botColumns: DataTableColumn<QualityMetrics["by_bot"][number]>[] = [
+    { header: t(locale, "insights.quality.bot"), cell: (row) => row.bot_id },
+    { header: t(locale, "insights.quality.reviews"), cell: (row) => row.reviews, align: "right" },
+    { header: t(locale, "insights.quality.addressedFindings"), cell: (row) => row.addressed_findings, align: "right" },
+    {
+      header: t(locale, "insights.quality.creditsSpent"),
+      cell: (row) => formatMicrosAsCredits(row.total_credit_micros),
+      align: "right",
+    },
+    {
+      header: t(locale, "insights.quality.costPerAddressedColumn"),
+      cell: (row) => formatMicrosAsCredits(row.cost_per_addressed_finding_micros),
+      align: "right",
+    },
+  ];
+
+  return (
+    <div data-slot="insights-quality" className="flex flex-col">
+      <FlowSection title={t(locale, "insights.quality.heading")} subtitle={t(locale, "insights.quality.subtitle")}>
+        <div
+          data-slot="insights-quality-kpis"
+          className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) pb-4 sm:grid-cols-2 lg:grid-cols-4"
+        >
+          {kpis.map((cell) => (
+            <div key={cell.label} data-slot="insights-quality-kpi" className="flex flex-col gap-1.5">
+              <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+                {cell.label}
+              </span>
+              <span className="font-mono text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
+                {cell.value}
+              </span>
+              <span className="font-mono text-xs text-(--text-muted) tabular-nums">{cell.context}</span>
+              {cell.detail !== null ? <span className="text-xs text-(--text-muted)">{cell.detail}</span> : null}
+            </div>
+          ))}
+        </div>
+        <section
+          data-slot="insights-quality-categories"
+          className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
+        >
+          <h3 className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.quality.categoriesHeading")}</h3>
+          <DataTable
+            columns={categoryColumns}
+            rows={metrics.top_categories}
+            rowKey={(row) => row.category}
+            empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyCategories")}</p>}
+          />
+        </section>
+        <section
+          data-slot="insights-quality-hotspots"
+          className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
+        >
+          <h3 className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.quality.hotspotsHeading")}</h3>
+          <DataTable
+            columns={hotspotColumns}
+            rows={metrics.hotspot_files}
+            rowKey={(row) => row.file_path}
+            empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyHotspots")}</p>}
+          />
+        </section>
+        <section
+          data-slot="insights-quality-bots"
+          className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
+        >
+          <h3 className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.quality.botsHeading")}</h3>
+          <DataTable
+            columns={botColumns}
+            rows={metrics.by_bot}
+            rowKey={(row) => row.bot_id}
+            empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyBots")}</p>}
+          />
+        </section>
       </FlowSection>
     </div>
   );

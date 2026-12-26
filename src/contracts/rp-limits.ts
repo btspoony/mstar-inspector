@@ -12,16 +12,16 @@
  * 1,000 RP per Credit): far above any real allowance, and a safe integer with
  * room to spare so a sum of ceilings never loses precision.
  *
- * `BOT_MULTIPLIER_MAX` keeps the PRICE representable at the largest level
- * weight a profile may carry (`QUOTA_BASE_MAX` = 1,000 RP): a
- * single-bot review then costs at most 1,000 × 1,000 = 1,000,000 RP. A multiplier past it
- * would price a single review above any ceiling that can be stored, so no
- * consumer could ever afford it.
+ * `BOT_MULTIPLIER_MAX` is the write ceiling for a single bot's factor: `10`
+ * over the largest level weight a profile may carry (`QUOTA_BASE_MAX` = 1,000
+ * RP), so a single-bot review costs at most 1,000 × 10 = 10,000 RP. A factor
+ * past it would let one bot price a review far beyond the profile's own weight
+ * ceiling.
  *
  * `CHAIN_MULTIPLIER_MAX` is the same price rule for a CHAIN's aggregate factor
  * — the product the Apps list serves as `month.multiplier`. It is not one
- * stored value, so it legitimately exceeds the single-bot bound (two 100× bots
- * give 10,000); it bounds what a NEW mount may produce, so no chain an operator
+ * stored value, so it legitimately exceeds the single-bot bound (two 10× bots
+ * give 100); it bounds what a NEW mount may produce, so no chain an operator
  * builds prices a review above any storable ceiling.
  *
  * It is a WRITE bound only. A served product can leave that range without any
@@ -58,7 +58,7 @@ import { BYOK_RATE_MAX_BPS } from "./billing";
 
 export const RP_CEILING_MAX = 1_000_000_000;
 export const QUOTA_BASE_MAX = 1_000;
-export const BOT_MULTIPLIER_MAX = 1_000;
+export const BOT_MULTIPLIER_MAX = 10;
 export const BOT_MULTIPLIER_MIN = 0.01;
 export const CHAIN_MULTIPLIER_MAX = Math.floor(RP_CEILING_MAX / QUOTA_BASE_MAX);
 export const RP_PER_CREDIT_MAX = RP_CEILING_MAX;

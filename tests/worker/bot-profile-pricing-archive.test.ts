@@ -276,6 +276,27 @@ describe("PATCH /api/review-bots/:botId/pricing", () => {
     expect(stored(HOME_BOT_ROW).multiplier).toBe(1);
   });
 
+  test("the multiplier write domain is 0.01 to 10, and the refusal names it", async () => {
+    world();
+    db.raw.prepare("UPDATE review_bots SET multiplier = 1, monthly_rp = NULL WHERE id = ?").run(HOME_BOT_ROW);
+
+    for (const multiplier of [0.009, 10.01]) {
+      const res = await patch(OFFICIAL, HOME_BOT_ROW, "pricing", "dana", { multiplier });
+      expect(res.status, String(multiplier)).toBe(400);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toContain("0.01");
+      expect(body.error).toContain("10");
+      expect(body.error).not.toContain("1,000");
+    }
+    expect(stored(HOME_BOT_ROW).multiplier).toBe(1);
+
+    for (const multiplier of [0.01, 10]) {
+      const res = await patch(OFFICIAL, HOME_BOT_ROW, "pricing", "dana", { multiplier });
+      expect(res.status, String(multiplier)).toBe(200);
+      expect(stored(HOME_BOT_ROW).multiplier).toBe(multiplier);
+    }
+  });
+
   test("a ceiling-only save omits the multiplier, which stays untouched", async () => {
     world();
     // The page omits `multiplier` while unshared; the ceiling must still save.

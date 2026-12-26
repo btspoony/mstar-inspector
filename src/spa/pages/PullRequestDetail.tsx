@@ -65,6 +65,7 @@ import {
   type RecordFamily,
   type SeverityTone,
 } from "./pullRequestDetailModel";
+import { buildPrFixPrompt } from "./pr-fix-prompt";
 /**
  * One detail read, stamped with the pr it belongs to (S2/N1). A read whose
  * stamp mismatches the ACTIVE pr is a different PR's result — view, error
@@ -347,6 +348,7 @@ export function PullRequestDetail({
           <PullRequestDetailView
             locale={locale}
             detail={current.data}
+            scope={scope}
             records={records}
             onEnsureSection={ensureSection}
             onLoadPage={loadPage}
@@ -398,6 +400,7 @@ const ROUND_CHIP =
 export function PullRequestDetailView({
   locale,
   detail,
+  scope,
   records,
   onEnsureSection,
   onLoadPage,
@@ -408,6 +411,7 @@ export function PullRequestDetailView({
 }: {
   locale: SpaBoot["locale"];
   detail: PullRequestDetail;
+  scope?: ReadScope;
   records: RecordSections;
   onEnsureSection: (section: RecordSection) => void;
   onLoadPage: (section: RecordSection, page: Partial<PageRequest>) => void;
@@ -465,6 +469,54 @@ export function PullRequestDetailView({
         return next;
       });
     }, COPY_OUTCOME_MS);
+  };
+  const fixPromptOutcome = copyOutcome["fix-prompt"];
+  const fixPromptInFlight = useRef(false);
+  const writeFixPrompt = async (): Promise<void> => {
+    if (fixPromptInFlight.current) return;
+    const clipboard: Clipboard | undefined =
+      typeof navigator === "undefined" ? undefined : navigator.clipboard;
+    if (clipboard === undefined || typeof clipboard.writeText !== "function") {
+      announceCopy("fix-prompt", "failed");
+      return;
+    }
+    fixPromptInFlight.current = true;
+    try {
+      const ref = { owner: pr.owner, repo: pr.repo, number: pr.number };
+      const findings: Array<RecordPageItems["findings"]> = [];
+      let offset = 0;
+      for (let pagesRead = 0; pagesRead < 40 && findings.length < 2000; pagesRead += 1) {
+        const raw = await fetchJson(
+          scopedPullRequestRecordsUrl(apiBase(), scope ?? { kind: "workspace" }, ref, "findings", {
+            offset,
+            limit: 50,
+          }),
+        );
+        const page = parseRecordPage("findings", raw);
+        if (page === null) {
+          announceCopy("fix-prompt", "failed");
+          return;
+        }
+        findings.push(...page.items);
+        offset += page.items.length;
+        if (page.items.length === 0 || findings.length >= page.total) break;
+      }
+      if (!mounted.current) return;
+      const prompt = buildPrFixPrompt({
+        pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha },
+        findings,
+      });
+      if (prompt === null) {
+        announceCopy("fix-prompt", "failed");
+        return;
+      }
+      await clipboard.writeText(prompt);
+      announceCopy("fix-prompt", "copied");
+    } catch {
+      announceCopy("fix-prompt", "failed");
+    } finally {
+      fixPromptInFlight.current = false;
+    }
   };
   const selectFamily = (next: string): void => {
     if (next !== "findings" && next !== "reviews" && next !== "failures") return;
@@ -667,6 +719,48 @@ export function PullRequestDetailView({
             ) : null}
           </TabsTrigger>
         </TabsList>
+          <div className="flex flex-wrap items-center gap-2">
+          {counts.findings > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                data-slot="copy-fix-prompt"
+                type="button"
+                variant="outline"
+                size="sm"
+                className={cn(
+                  fixPromptOutcome === "failed" && "text-(--tone-danger-fg)",
+                  fixPromptOutcome === "copied" && "text-(--tone-success-fg)",
+                )}
+                aria-label={t(locale, "pullRequests.fixPrompt.label")}
+                onClick={writeFixPrompt}
+              >
+                <Copy aria-hidden="true" />
+                {fixPromptOutcome === "copied"
+                  ? t(locale, "pullRequests.fixPrompt.copied")
+                  : fixPromptOutcome === "failed"
+                    ? t(locale, "pullRequests.fixPrompt.failed")
+                    : t(locale, "pullRequests.fixPrompt.label")}
+              </Button>
+              {fixPromptOutcome === undefined ? null : (
+                <span
+                  data-slot="fix-prompt-feedback"
+                  data-outcome={fixPromptOutcome}
+                  role="status"
+                  aria-live="polite"
+                  className={cn(
+                    "text-(length:--typo-label-12-size) leading-(--typo-label-12-line)",
+                    fixPromptOutcome === "copied"
+                      ? "text-(--tone-success-fg)"
+                      : "text-(--tone-danger-fg)",
+                  )}
+                >
+                  {fixPromptOutcome === "copied"
+                    ? t(locale, "pullRequests.fixPrompt.copied")
+                    : t(locale, "pullRequests.fixPrompt.failed")}
+                </span>
+              )}
+            </div>
+          ) : null}
           {family === "findings" && counts.findings > 0 ? (
             <div data-slot="severity-filter" className="flex items-center gap-2">
               <Select
@@ -694,6 +788,7 @@ export function PullRequestDetailView({
               </Select>
             </div>
           ) : null}
+          </div>
         </div>
           <div data-slot="record-list" className="min-w-0 flex-1">
             <TabsContent value="findings">
