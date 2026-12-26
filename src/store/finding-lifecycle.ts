@@ -333,57 +333,67 @@ export async function stagePublication(
   // A payload naming no attempt (a legacy/degraded caller) binds NULL: `attempt_id
   // = NULL` never matches, so only a named attempt is fenced.
   const attemptId = input.payload.admittedAttemptId ?? input.payload.attemptId ?? null;
-  const insert = await db
-    .prepare(
-      `INSERT INTO review_publications
-         (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
-          payload_json, created_ms, updated_ms)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared', ?9, ?10, ?11
-        WHERE NOT EXISTS (
-          SELECT 1 FROM review_attempt_handoffs h
-           WHERE h.attempt_id = ?12
-             AND (
-               h.settle_attempt_ms IS NOT NULL
-               OR h.settled_ms IS NOT NULL
-               OR h.settlement_dead_letter IS NOT NULL
-             )
-        )
-        -- One host stages: a PRESENT fence whose token is not the caller's
-        -- refuses this INSERT, so a replaced host cannot stage after a
-        -- takeover. An absent fence keeps the legacy behavior.
-        AND NOT EXISTS (
-          SELECT 1 FROM review_attempt_handoffs h2
-           WHERE h2.attempt_id = ?12
-             AND h2.adoption_fence IS NOT NULL
-             AND (
-               json_extract(h2.adoption_fence, '$.owner') <> ?14
-               OR COALESCE(json_extract(h2.adoption_fence, '$.until'), 0) <> COALESCE(?15, 0)
-             )
-        )
-       ON CONFLICT DO NOTHING`,
-    )
-    .bind(
-      input.id, scope.appId, scope.installationId, scope.owner, scope.repo,
-      scope.prNumber, input.payload.headSha, input.payload.kind,
-      payloadJson, input.nowMs, input.nowMs, attemptId, input.nowMs,
-      // Omitted means "refuse any present fence": a scheduled host must never
-      // be treated as the live attempt by default.
-      input.adoptionToken?.owner ?? "",
-      input.adoptionToken?.untilMs ?? null,
-    )
-    .run();
+  const insertStatement = () =>
+    db
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared', ?9, ?10, ?11
+          WHERE NOT EXISTS (
+            SELECT 1 FROM review_attempt_handoffs h
+             WHERE h.attempt_id = ?12
+               AND (
+                 h.settle_attempt_ms IS NOT NULL
+                 OR h.settled_ms IS NOT NULL
+                 OR h.settlement_dead_letter IS NOT NULL
+               )
+          )
+          -- One host stages: a PRESENT fence whose token is not the caller's
+          -- refuses this INSERT, so a replaced host cannot stage after a
+          -- takeover. An absent fence keeps the legacy behavior.
+          AND NOT EXISTS (
+            SELECT 1 FROM review_attempt_handoffs h2
+             WHERE h2.attempt_id = ?12
+               AND h2.adoption_fence IS NOT NULL
+               AND (
+                 json_extract(h2.adoption_fence, '$.owner') <> ?14
+                 OR COALESCE(json_extract(h2.adoption_fence, '$.until'), 0) <> COALESCE(?15, 0)
+               )
+          )
+         ON CONFLICT DO NOTHING`,
+      )
+      .bind(
+        input.id, scope.appId, scope.installationId, scope.owner, scope.repo,
+        scope.prNumber, input.payload.headSha, input.payload.kind,
+        payloadJson, input.nowMs, input.nowMs, attemptId, input.nowMs,
+        // Omitted means "refuse any present fence": a scheduled host must never
+        // be treated as the live attempt by default.
+        input.adoptionToken?.owner ?? "",
+        input.adoptionToken?.untilMs ?? null,
+      );
+  const insert = await insertStatement().run();
 
   if (insert.meta.changes === 0) {
-    const existing =
-      (await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>()) ??
-      (await db
+    // The partial active-key index admits many `superseded` rows beside one
+    // active row; the deterministic order keeps history from shadowing an
+    // active or blocking `failed` row on conflict lookup.
+    const readKeyed = () =>
+      db
         .prepare(
           `SELECT * FROM review_publications
            WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
-             AND head_sha = ? AND kind = ?`,
+             AND head_sha = ? AND kind = ?
+           ORDER BY CASE WHEN phase NOT IN ('failed','superseded') THEN 0
+                         WHEN phase = 'failed' THEN 1 ELSE 2 END,
+                    created_ms DESC, id DESC
+           LIMIT 1`,
         )
         .bind(scope.appId, scope.installationId, scope.owner, scope.repo, scope.prNumber, input.payload.headSha, input.payload.kind)
-        .first<ReviewPublicationRow>());
+        .first<ReviewPublicationRow>();
+    const existing =
+      (await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>()) ??
+      (await readKeyed());
     // Ownership refusal OUTRANKS the conflict, and it is re-read AFTER the
     // journal read: a recovery pass can take the attempt between the INSERT's
     // fence and this read, and a caller that then treated the foreign row as a
@@ -416,46 +426,59 @@ export async function stagePublication(
       // refused. Anything else is the unreadable-conflict fault it always was.
       throw new Error("finding-lifecycle: staging conflict but the existing row is unreadable");
     }
+    // Same-id replay returns the existing row as-is, whatever phase it reached.
+    if (existing.id === input.id) return publicationRowOf(existing);
+    const retryInsertOnce = async (): Promise<PublicationRow | null> => {
+      const retried = await insertStatement().run();
+      if (retried.meta.changes !== 1) return null;
+      const row = await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>();
+      if (row === null) throw new Error("finding-lifecycle: staged publication row disappeared immediately after insert");
+      return publicationRowOf(row);
+    };
+    const retryOrExisting = async (): Promise<PublicationRow> =>
+      (await retryInsertOnce()) ?? publicationRowOf((await readKeyed()) ?? existing);
     // A historical terminal `failed` row blocks every later attempt for this
-    // scope/head/kind. Move it to the terminal non-blocking `superseded` phase
-    // under a condition that it is still failed with a free lease AND its owner
-    // attempt has no open settlement handoff (settled, dead-lettered, or no
-    // owner attempt), preserving its payload/proof/error audit. A failed row
-    // whose owner is still being settled keeps its `failed` phase so the
-    // owner's own settlement lane still recognises it; the caller sees the
-    // terminal phase and settles its attempt terminally either way.
-    // `review_publications` is UNIQUE on (scope, head_sha, kind), so the
-    // superseded row still owns the key and no second row can be staged for
-    // this head.
-    if (
-      existing.id !== input.id &&
-      existing.phase === "failed" &&
-      (existing.lease_until_ms === null || existing.lease_until_ms <= input.nowMs)
-    ) {
-      await db
-        .prepare(
-          `UPDATE review_publications
-              SET phase = 'superseded', recovery_state = 'done',
-                  holder = NULL, lease_until_ms = NULL, updated_ms = ?
-            WHERE id = ? AND phase = 'failed'
-              AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
-              AND NOT EXISTS (
-                SELECT 1 FROM review_attempt_handoffs h
-                 WHERE h.attempt_id = COALESCE(
-                         json_extract(review_publications.payload_json, '$.admittedAttemptId'),
-                         json_extract(review_publications.payload_json, '$.attemptId')
-                       )
-                   AND ${settlementOpenSql("h")}
-              )`,
-        )
-        .bind(input.nowMs, existing.id, input.nowMs)
-        .run();
-      const current = await db
-        .prepare(`SELECT * FROM review_publications WHERE id = ?`)
-        .bind(existing.id)
-        .first<ReviewPublicationRow>();
-      return publicationRowOf(current ?? existing);
+    // scope/head/kind until it is explicitly moved to the terminal non-blocking
+    // `superseded` phase under a guard that it is still failed with a free
+    // lease AND its owner attempt has no open settlement handoff (settled,
+    // dead-lettered, or no owner attempt), preserving its payload/proof/error
+    // audit. The partial active-key index keeps the failed row mutually
+    // exclusive until that guarded transition lands; only after it commits may
+    // the new row be staged.
+    if (existing.phase === "failed") {
+      if (existing.lease_until_ms === null || existing.lease_until_ms <= input.nowMs) {
+        await db
+          .prepare(
+            `UPDATE review_publications
+                SET phase = 'superseded', recovery_state = 'done',
+                    holder = NULL, lease_until_ms = NULL, updated_ms = ?
+              WHERE id = ? AND phase = 'failed'
+                AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_attempt_handoffs h
+                   WHERE h.attempt_id = COALESCE(
+                           json_extract(review_publications.payload_json, '$.admittedAttemptId'),
+                           json_extract(review_publications.payload_json, '$.attemptId')
+                         )
+                     AND ${settlementOpenSql("h")}
+                )`,
+          )
+          .bind(input.nowMs, existing.id, input.nowMs)
+          .run();
+        const current = await db
+          .prepare(`SELECT * FROM review_publications WHERE id = ?`)
+          .bind(existing.id)
+          .first<ReviewPublicationRow>();
+        if (current?.phase === "superseded") return await retryOrExisting();
+        return publicationRowOf(current ?? existing);
+      }
+      return publicationRowOf(existing);
     }
+    // Superseded history never owns the key: retry the insert once (defensive
+    // fallback) and return the deterministic owner if another row won.
+    if (existing.phase === "superseded") return await retryOrExisting();
+    // Active phases (`prepared`/`sending`/`unknown`/`confirmed`/`applied`)
+    // keep immutable payload fencing: the existing row is returned unchanged.
     return publicationRowOf(existing);
   }
 
@@ -1403,6 +1426,7 @@ export async function readPublicationProof(
        WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
          AND head_sha = ? AND proof_json IS NOT NULL
        ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
+                CASE WHEN phase NOT IN ('failed','superseded') THEN 0 ELSE 1 END,
                 CASE WHEN kind = 'review' THEN 0 ELSE 1 END,
                 created_ms, id
        LIMIT 1`,

@@ -1690,7 +1690,7 @@ describe("definitive pre-send failure is a durable phase (spec §7.7, P67-QC-010
 });
 
 describe("terminal failed journal supersede (spec §7.7)", () => {
-  test("a staging collision with a stale terminal failed row supersedes it and preserves its audit", async () => {
+  test("a staging collision with a stale terminal failed row supersedes it and stages a fresh prepared row", async () => {
     const db = createSeededTestD1();
     await stagePublication(db, { id: "pub-old", payload: payload({ body: "historical failed body" }), nowMs: 1_000 });
     const lease = await claimPublication(db, "pub-old", "holder", 2_000, "prepared");
@@ -1699,18 +1699,18 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
 
     const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
     expect(staged).toMatchObject({
-      id: "pub-old",
-      phase: "superseded",
-      recoveryState: "done",
+      id: "pub-new",
+      phase: "prepared",
+      recoveryState: "pending",
       lease: null,
-      attempts: 1,
+      attempts: 0,
     });
-    expect(staged?.payload.body).toBe("historical failed body");
+    expect(staged?.payload.body).toBe("new body");
 
     const rows = db.raw
       .prepare(
         `SELECT id, phase, payload_json, proof_json, attempts, recovery_state, holder, lease_until_ms, last_error
-           FROM review_publications WHERE head_sha = ? AND kind = 'review'`,
+           FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id`,
       )
       .all(SHA) as Array<{
       id: string;
@@ -1723,8 +1723,9 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
       lease_until_ms: number | null;
       last_error: string | null;
     }>;
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
+    expect(rows).toHaveLength(2);
+    const historical = rows.find((row) => row.id === "pub-old")!;
+    expect(historical).toMatchObject({
       id: "pub-old",
       phase: "superseded",
       proof_json: null,
@@ -1733,9 +1734,22 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
       holder: null,
       lease_until_ms: null,
     });
-    expect(JSON.parse(rows[0]!.payload_json).body).toBe("historical failed body");
-    expect(rows[0]!.last_error).toContain("definitive rejection before send");
-    expect(await listPublicationRecovery(db, 10_000, 10, RECONCILE_DEFAULTS.lifecycleMaxAttempts)).toEqual([]);
+    expect(JSON.parse(historical.payload_json).body).toBe("historical failed body");
+    expect(historical.last_error).toContain("definitive rejection before send");
+    const fresh = rows.find((row) => row.id === "pub-new")!;
+    expect(fresh).toMatchObject({
+      id: "pub-new",
+      phase: "prepared",
+      proof_json: null,
+      attempts: 0,
+      recovery_state: "pending",
+      holder: null,
+      lease_until_ms: null,
+    });
+    expect(JSON.parse(fresh.payload_json).body).toBe("new body");
+    // Only the fresh active row is recovery work; superseded history is never selected.
+    const recovery = await listPublicationRecovery(db, 10_000, 10, RECONCILE_DEFAULTS.lifecycleMaxAttempts);
+    expect(recovery.map((row) => row.id)).toEqual(["pub-new"]);
   });
 
   test("a failed row with a live lease is not superseded by a collision", async () => {
@@ -1752,6 +1766,10 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
       .prepare("SELECT phase, holder, lease_until_ms FROM review_publications WHERE id = 'pub-old'")
       .get() as { phase: string; holder: string | null; lease_until_ms: number | null };
     expect(row).toEqual({ phase: "failed", holder: "holder", lease_until_ms: 20_000 });
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([{ id: "pub-old", phase: "failed" }]);
   });
 
   test("non-terminal journal phases keep immutable payload fencing on a collision", async () => {
@@ -1834,8 +1852,15 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
       db.raw.prepare(`UPDATE review_attempt_handoffs SET ${resolution} WHERE attempt_id = ?`).run("attempt-old");
 
       const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
-      expect(staged, resolution).toMatchObject({ id: "pub-old", phase: "superseded" });
-      expect(staged?.payload.body, resolution).toBe("historical failed body");
+      expect(staged, resolution).toMatchObject({ id: "pub-new", phase: "prepared" });
+      expect(staged?.payload.body, resolution).toBe("new body");
+      const rows = db.raw
+        .prepare("SELECT id, phase, payload_json FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+        .all(SHA) as Array<{ id: string; phase: string; payload_json: string }>;
+      expect(rows.map((row) => row.id), resolution).toEqual(["pub-new", "pub-old"]);
+      const historical = rows.find((row) => row.id === "pub-old")!;
+      expect(historical.phase, resolution).toBe("superseded");
+      expect(JSON.parse(historical.payload_json).body, resolution).toBe("historical failed body");
     }
   });
 
@@ -1849,22 +1874,174 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
 
     db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 5_000 WHERE attempt_id = ?").run("attempt-legacy");
     const superseded = await stagePublication(db, { id: "pub-new-2", payload: payload({ body: "new body" }), nowMs: 11_000 });
-    expect(superseded).toMatchObject({ id: "pub-old", phase: "superseded" });
+    expect(superseded).toMatchObject({ id: "pub-new-2", phase: "prepared" });
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([
+      { id: "pub-new-2", phase: "prepared" },
+      { id: "pub-old", phase: "superseded" },
+    ]);
   });
 
-  test("a second collision after supersede keeps the row terminal and stages no second publication", async () => {
+  test("a second collision after supersede fences the newly staged active row", async () => {
     const db = createSeededTestD1();
     await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
     const first = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
-    expect(first).toMatchObject({ id: "pub-old", phase: "superseded" });
+    expect(first).toMatchObject({ id: "pub-new", phase: "prepared" });
+    expect(first?.payload.body).toBe("new body");
 
     const second = await stagePublication(db, { id: "pub-third", payload: payload({ body: "third body" }), nowMs: 11_000 });
-    expect(second).toMatchObject({ id: "pub-old", phase: "superseded" });
-    expect(second?.payload.body).toBe("historical failed body");
+    expect(second).toMatchObject({ id: "pub-new", phase: "prepared" });
+    expect(second?.payload.body).toBe("new body");
     const rows = db.raw
-      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
       .all(SHA) as Array<{ id: string; phase: string }>;
-    expect(rows).toEqual([{ id: "pub-old", phase: "superseded" }]);
+    expect(rows).toEqual([
+      { id: "pub-new", phase: "prepared" },
+      { id: "pub-old", phase: "superseded" },
+    ]);
+  });
+
+  test("staging succeeds directly when only superseded history exists for the key", async () => {
+    const db = createSeededTestD1();
+    for (const id of ["pub-hist-1", "pub-hist-2"]) {
+      await stagePublication(db, { id, payload: payload({ body: `${id} body` }), nowMs: 1_000 });
+      db.raw
+        .prepare("UPDATE review_publications SET phase = 'superseded', recovery_state = 'done' WHERE id = ?")
+        .run(id);
+    }
+
+    const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(staged).toMatchObject({ id: "pub-new", phase: "prepared" });
+    expect(staged?.payload.body).toBe("new body");
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([
+      { id: "pub-hist-1", phase: "superseded" },
+      { id: "pub-hist-2", phase: "superseded" },
+      { id: "pub-new", phase: "prepared" },
+    ]);
+  });
+
+  test("same-id replay returns the existing row regardless of phase", async () => {
+    for (const phase of ["prepared", "sending", "unknown", "confirmed", "applied", "failed", "superseded"] as const) {
+      const db = createSeededTestD1();
+      await stagePublication(db, { id: "pub-1", payload: payload({ body: "existing body" }), nowMs: 1_000 });
+      db.raw.prepare("UPDATE review_publications SET phase = ? WHERE id = 'pub-1'").run(phase);
+
+      const replay = await stagePublication(db, { id: "pub-1", payload: payload({ body: "replayed body" }), nowMs: 10_000 });
+      expect(replay, phase).toMatchObject({ id: "pub-1", phase });
+      expect(replay?.payload.body, phase).toBe("existing body");
+      const rows = db.raw.prepare("SELECT id, phase FROM review_publications").all() as Array<{ id: string; phase: string }>;
+      expect(rows, phase).toEqual([{ id: "pub-1", phase }]);
+    }
+  });
+
+  test("conflict lookup prefers an active row over newer superseded history", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-active", payload: payload({ body: "active body" }), nowMs: 1_000 });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase, payload_json, created_ms, updated_ms)
+         SELECT 'pub-history', app_id, installation_id, owner, repo, pr_number, head_sha, kind, 'superseded', payload_json, 9_000, 9_000
+           FROM review_publications WHERE id = 'pub-active'`,
+      )
+      .run();
+
+    const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(staged).toMatchObject({ id: "pub-active", phase: "prepared" });
+    expect(staged?.payload.body).toBe("active body");
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([
+      { id: "pub-active", phase: "prepared" },
+      { id: "pub-history", phase: "superseded" },
+    ]);
+  });
+
+  test("conflict lookup prefers a stale failed row over newer superseded history", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase, payload_json, created_ms, updated_ms)
+         SELECT 'pub-history', app_id, installation_id, owner, repo, pr_number, head_sha, kind, 'superseded', payload_json, 9_000, 9_000
+           FROM review_publications WHERE id = 'pub-old'`,
+      )
+      .run();
+
+    const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(staged).toMatchObject({ id: "pub-new", phase: "prepared" });
+    expect(staged?.payload.body).toBe("new body");
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([
+      { id: "pub-history", phase: "superseded" },
+      { id: "pub-new", phase: "prepared" },
+      { id: "pub-old", phase: "superseded" },
+    ]);
+  });
+
+  test("conflict lookup keeps a blocking failed row ahead of superseded history", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    db.raw
+      .prepare("UPDATE review_publications SET holder = 'holder', lease_until_ms = 20_000 WHERE id = 'pub-old'")
+      .run();
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase, payload_json, created_ms, updated_ms)
+         SELECT 'pub-history', app_id, installation_id, owner, repo, pr_number, head_sha, kind, 'superseded', payload_json, 9_000, 9_000
+           FROM review_publications WHERE id = 'pub-old'`,
+      )
+      .run();
+
+    const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(staged).toMatchObject({ id: "pub-old", phase: "failed" });
+    expect(staged?.payload.body).toBe("historical failed body");
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([
+      { id: "pub-history", phase: "superseded" },
+      { id: "pub-old", phase: "failed" },
+    ]);
+  });
+
+  test("readPublicationProof prefers an active row's proof over older terminal history", async () => {
+    const db = createSeededTestD1();
+    await stageClaimProve(db, "pub-active", payload(), 9_000);
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase, payload_json, proof_json, created_ms, updated_ms)
+         SELECT ?, app_id, installation_id, owner, repo, pr_number, head_sha, kind, 'superseded', payload_json, ?, 1_000, 1_000
+           FROM review_publications WHERE id = 'pub-active'`,
+      )
+      .run("pub-history", JSON.stringify(proof("pub-history", payload(), 1_000)));
+
+    const byScope = await readPublicationProof(db, { scope: SCOPE, headSha: SHA });
+    expect(byScope?.publicationId).toBe("pub-active");
+    const byId = await readPublicationProof(db, { scope: SCOPE, headSha: SHA, publicationId: "pub-history" });
+    expect(byId?.publicationId).toBe("pub-history");
+  });
+
+  test("readPublicationProof selects terminal history deterministically when no active row exists", async () => {
+    const db = createSeededTestD1();
+    await stageClaimProve(db, "pub-a", payload(), 1_000);
+    db.raw.prepare("UPDATE review_publications SET phase = 'superseded' WHERE id = 'pub-a'").run();
+    await stageClaimProve(db, "pub-b", payload(), 2_000);
+    db.raw.prepare("UPDATE review_publications SET phase = 'superseded' WHERE id = 'pub-b'").run();
+
+    const read = await readPublicationProof(db, { scope: SCOPE, headSha: SHA });
+    expect(read?.publicationId).toBe("pub-a");
   });
 });
 

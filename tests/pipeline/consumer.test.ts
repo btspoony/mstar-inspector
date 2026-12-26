@@ -6560,7 +6560,7 @@ describe("degraded publication journal conflict guard (spec §7.7, P67-QC-012)",
         `INSERT INTO review_publications
            (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
             payload_json, created_ms, updated_ms)
-         VALUES ('existing-deg', ?, 123, 'acme', 'widgets', 42, ?, 'degraded', 'failed', ?, 1, 1)`,
+         VALUES ('existing-deg', ?, 123, 'acme', 'widgets', 42, ?, 'degraded', 'applied', ?, 1, 1)`,
       )
       .run(TEST_APP_ID, SHA, JSON.stringify({ version: 1, body: "existing immutable payload" }));
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
