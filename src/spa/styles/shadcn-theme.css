@@ -76,7 +76,10 @@
      would fall back to the resting fill through `unset`). The derived face
      arrives in the guarded block at the end of this file. */
   --destructive-hover: var(--tone-danger-solid);
-  --destructive-foreground: var(--on-brand);
+  /* Label on the filled danger solid: dark ink on dark's light red, white on
+     light's deep red. `on-brand` is fixed navy ink for the gold accent and
+     would only reach 3.23:1 on light's danger solid. */
+  --destructive-foreground: var(--on-danger-solid);
   --border: var(--border-default);
   --input: var(--border-default);
   /* Focus and links stay on the blue duty: the accent cyan never takes

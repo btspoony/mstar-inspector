@@ -150,6 +150,7 @@ const darkSemantics = {
   "brand-mark-navy": "#10243f",
   "brand-mark-gold": "#e6b450",
   "on-brand": "#10243f",
+  "on-danger-solid": "#10243f",
   "focus-ring": v("blue-700"),
 
   "shadow-card": "0 1px 2px #02061766, 0 2px 8px #02061733",
@@ -214,6 +215,7 @@ const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
   "brand-mark-navy": "#10243f",
   "brand-mark-gold": "#e6b450",
   "on-brand": "#10243f",
+  "on-danger-solid": "#ffffff",
   "focus-ring": v("blue-700"),
 
   "shadow-card": "0 1px 2px #10192814, 0 2px 8px #1019280f",

@@ -1,7 +1,7 @@
 ---
 version: "0.6"
 name: mstar-inspector Console
-description: "Deep Navy + Gold design system for the mstar-inspector developer dashboard. Calm, authoritative, state through color + copy; one confident gold accent on deep navy surfaces with blue reserved for focus and links. v0.6 migrates the palette and semantic tokens to Deep Navy + Gold on the generated fixture: the D14 band-rule palette (the 26 surviving steps, recolored), a 129-token semantic layer (50 color tokens including theme-fixed brand-mark-navy / brand-mark-gold) that component and page code consume exclusively, and a component layer composed from it. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
+description: "Deep Navy + Gold design system for the mstar-inspector developer dashboard. Calm, authoritative, state through color + copy; one confident gold accent on deep navy surfaces with blue reserved for focus and links. v0.6 migrates the palette and semantic tokens to Deep Navy + Gold on the generated fixture: the D14 band-rule palette (the 26 surviving steps, recolored), a 130-token semantic layer (51 color tokens including theme-fixed brand-mark-navy / brand-mark-gold) that component and page code consume exclusively, and a component layer composed from it. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
 
 # Runtime default = dark. Top-level colors: mirrors themes.dark.colors so
 # {colors.X} component refs resolve to the console default. Light values
@@ -87,6 +87,7 @@ colors:
   brand-mark-navy: "#10243f"
   brand-mark-gold: "#e6b450"
   on-brand: "#10243f"
+  on-danger-solid: "#10243f"
   focus-ring: "#4ea1ff"
 
 themes:
@@ -175,6 +176,7 @@ themes:
       brand-mark-navy: "#10243f"
       brand-mark-gold: "#e6b450"
       on-brand: "#10243f"
+      on-danger-solid: "#10243f"
       focus-ring: "#4ea1ff"
   light:
     colors:
@@ -255,6 +257,7 @@ themes:
       brand-mark-navy: "#10243f"
       brand-mark-gold: "#e6b450"
       on-brand: "#10243f"
+      on-danger-solid: "#ffffff"
       focus-ring: "#0066cc"
 
 typography:
@@ -628,7 +631,7 @@ one file under `themes:`.
 | Layer | Count | Contains | May reference |
 |-------|-------|----------|---------------|
 | primitive | 32 | 26 palette steps, 2 font stacks, 4 breakpoints | nothing — raw values only |
-| semantic | 129 | 50 colour tokens, 5 control/row heights, 3 radii, 9 spacing steps, 55 typography properties, 5 motion values, 2 shadows | the primitive layer |
+| semantic | 130 | 51 colour tokens, 5 control/row heights, 3 radii, 9 spacing steps, 55 typography properties, 5 motion values, 2 shadows | the primitive layer |
 | component | 33 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the deeper gold step `#dca73e` in both themes, distinct from the `#e6b450` gold fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md`, `field-padding`) are literals, not tokens |
 
 The boundary rule is a **fact** of the tree as of 2026-11-01 (the console
@@ -741,7 +744,9 @@ the brand-mark tokens. Carve-outs keep the rule honest:
   `brand-600`; light `chart-1` and the calibrated slot fills are literals —
   see the chart split section below.
 - **`on-brand` is a fixed label face**, not a palette reference: deep navy ink
-  `#10243f` in both themes on the gold accent solid.
+  `#10243f` in both themes on the gold accent solid. Its sibling
+  `on-danger-solid` is the label on `tone-danger-solid` — `#10243f` in dark
+  (on light red `#f87171`) and `#ffffff` in light (on deep red `#dc2626`).
 - **`brand-mark-navy` and `brand-mark-gold` are theme-fixed brand assets**:
   `#10243f` and `#e6b450` in both themes, so the brand mark keeps the canonical
   Morning Star navy-and-gold identity without a literal hex in component code.
@@ -1513,25 +1518,20 @@ on. Pairs below their bar are **listed with their disposition, not buried**.
 
 The `destructive` Button variant paints `text-destructive-foreground` on
 `bg-destructive`; `src/spa/styles/shadcn-theme.css` resolves that pair to
-`on-brand` on `tone-danger-solid`, and the hover face is the derived 12% mix.
-Measured on those rendered faces:
+`on-danger-solid` on `tone-danger-solid`, and the hover face is the derived
+12% mix. Measured on those rendered faces:
 
 | Pair | Dark | Light | Disposition |
 |------|------|-------|-------------|
-| `destructive-foreground` on `tone-danger-solid` | 5.64 | **3.23** | dark passes; light is below 4.5 — open STOP item (below) |
-| `destructive-foreground` on the derived hover face (`#f78181` / `#c42629`) | 6.25 | **2.72** | dark passes; light is below 4.5 — open STOP item (below) |
+| `destructive-foreground` on `tone-danger-solid` | 5.64 | 4.83 | passes both themes |
+| `destructive-foreground` on the derived hover face (`#f78181` / `#c42629`) | 6.25 | 5.74 | passes both themes |
 
-**Open STOP item from the v0.6 token migration.** In v0.6 `on-brand` became the
-fixed navy ink `#10243f` (previously white `#ffffff` in light), while the bridge
-still points `--destructive-foreground` at `var(--on-brand)` and light
-`tone-danger-solid` stays `#dc2626`. Navy ink on light's danger solid therefore
-measures 3.23:1 (and 2.72:1 on hover), below the 4.5:1 text bar. The failing
-assertion in `tests/spa/tokens.test.ts` and its 4.5 threshold were deliberately
-left unchanged, and neither the bridge nor the primitive label class was
-touched inside the token-only task scope. Resolution belongs to the bridge /
-primitive owner: give destructive its own label token (or re-point
-`--destructive-foreground` away from `on-brand`) so light's filled danger label
-clears 4.5:1 on both rest and hover.
+`on-danger-solid` is a dedicated theme-varying label token (`#10243f` in dark,
+`#ffffff` in light), separate from the theme-fixed `on-brand` accent label:
+dark `tone-danger-solid` (`#f87171`) needs dark ink while light
+`tone-danger-solid` (`#dc2626`) needs white ink. Pointing the bridge at
+`on-danger-solid` keeps the filled danger button ≥4.5:1 on both rest and hover
+in both themes without coupling danger labels to the gold accent's label face.
 
 The destructive variant keeps its single token chain without an authored
 `dark:` fill split: the token cascade is the one sanctioned theme mechanism.
@@ -1560,7 +1560,7 @@ would be 1.91:1 and is never used for the accent button label):
 | accent | 9.08 (and `on-brand` label 8.18) | 1.91 with white — not a label pairing; `on-brand` label = **8.18** | passes with its `on-brand` label in both themes |
 | success | 9.94 | **3.30** | below 4.5 in light — approved exception; short status words at `label-12` only, never running text |
 | warn | 10.38 | **3.19** | below 4.5 in light — approved exception; same constraint |
-| danger | 6.26 | 4.83 | passes against `surface-page` (see the destructive bridge STOP above when labelled via `on-brand`) |
+| danger | 6.26 | 4.83 | passes against `surface-page`; the filled button uses `on-danger-solid` (see the destructive section above) |
 
 Only two light `surface-page` solids remain below 4.5 (`success` 3.30 and
 `warn` 3.19): the solid strength is a badge-scale face and the soft strength
