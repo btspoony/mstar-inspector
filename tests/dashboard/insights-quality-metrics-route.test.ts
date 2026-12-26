@@ -261,7 +261,7 @@ function seedConsume(
     `INSERT INTO billing_credit_entries
        (id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
         execution_token, catalog_version_id, created_at)
-     VALUES (?, ?, ?, 'consume', ?, ?, ?, ?, NULL, '2026-01-01T00:00:00.000Z')`,
+     VALUES (?, ?, ?, 'consume', ?, ?, ?, ?, NULL, '${isoAgo(1)}')`,
     opts.id,
     opts.workspaceId,
     opts.lotId,

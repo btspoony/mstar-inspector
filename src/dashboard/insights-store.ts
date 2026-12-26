@@ -157,6 +157,9 @@ function windowMsSql(alias: string): string {
 /** ISO-8601 window predicate (`usage_events.occurred_at`). */
 const USAGE_WINDOW_SQL = "u.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')";
 
+/** ISO-8601 window predicate (`billing_credit_entries.created_at`). */
+const LEDGER_WINDOW_SQL = "e.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')";
+
 const MERGE_CLASSES = ["must-fix", "should-fix", "may-fix", "nit"] as const;
 type MergeClass = (typeof MERGE_CLASSES)[number];
 
@@ -336,9 +339,10 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
          JOIN reviews r ON r.id = u.review_id
          WHERE e.kind = 'consume' AND e.workspace_id = ? AND u.workspace_id = ?
            AND ${USAGE_WINDOW_SQL}
-           AND ${rWhere}`,
+           AND ${rWhere}
+           AND ${LEDGER_WINDOW_SQL}`,
       )
-      .bind(opts.workspaceId, opts.workspaceId, windowDays, ...rBinds),
+      .bind(opts.workspaceId, opts.workspaceId, windowDays, ...rBinds, windowDays),
     db
       .prepare(
         `WITH usage_agg AS (
@@ -358,6 +362,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
              AND u.bot_id IS NOT NULL
              AND ${USAGE_WINDOW_SQL}
              AND ${rWhere}
+             AND ${LEDGER_WINDOW_SQL}
            GROUP BY u.bot_id
          ),
          addressed_agg AS (
@@ -388,6 +393,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
         opts.workspaceId,
         windowDays,
         ...rBinds,
+        windowDays,
         ...rfWindowBinds,
       ),
   );
@@ -496,7 +502,8 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   let verifiedFixCount = 0;
   let nonFixDismissalCount = 0;
   let unverifiableCount = 0;
-  const unverifiableReasons: Record<string, number> = {};
+  // Null prototype so a reason such as "__proto__" cannot pollute Object.prototype.
+  const unverifiableReasons: Record<string, number> = Object.create(null);
   for (const row of recheckRows) {
     const count = Number(row.count);
     if (row.disposition === "addressed") verifiedFixCount += count;

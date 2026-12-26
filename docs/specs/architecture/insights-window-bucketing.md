@@ -44,12 +44,14 @@ Additive `quality_metrics` object on both the workspace-scope and target-scope i
 - `top_categories`: up to 10 `{ category, count }` rows. Category is lowercased and trimmed; missing or empty becomes `uncategorized`. Tie-break is `count DESC, category ASC`.
 - `hotspot_files`: up to 10 `{ file_path, total, addressed, open }` rows. Missing or whitespace-only `filePath` is excluded. Tie-break is `total DESC, file_path ASC`.
 - Cost efficiency: `total_credit_micros` (sum of consumed credits in the window), `cost_per_addressed_finding_micros` (`round(total_credit_micros / addressed_count)`), and `by_bot` rows `{ bot_id, reviews, addressed_findings, total_credit_micros, cost_per_addressed_finding_micros }` ordered `total_credit_micros DESC, bot_id ASC`, limited to 10.
+- `by_bot[].reviews` is `COUNT(DISTINCT u.review_id)` over windowed `usage_events` (started executions), a different population from `reviews_total`, which counts windowed `reviews.reviewed_at`; the two counts need not match.
+- `by_bot[].addressed_findings` is attributed per PR-scoped bot review: addressed findings join `reviews.bot_id` on `(target_id, owner, repo, pr_number)`. When multiple bots reviewed the same PR, the same addressed finding can be counted for each bot, so the sum of `by_bot[].addressed_findings` is not necessarily additive with top-level `addressed_count`.
 
 Data sources:
 
 - `review_findings`: lifecycle, merge-class, category and hotspot queries filter on `created_ms` within the clamped window (`now - windowDays` in ms) and read `original_json` fields `mergeClass`, `category`, `filePath`.
 - `review_finding_rounds`: recheck queries filter on `created_ms` within the clamped window and read `assessment_json.disposition` / `assessment_json.reason`.
-- `usage_events` + `billing_credit_entries`: credit totals and per-bot credits filter `usage_events.occurred_at` within the window and count `billing_credit_entries.kind = 'consume'` only, joined by `(review_id, seq, workspace_id)`. The per-bot aggregation starts from usage rows and LEFT JOINs credit and addressed-finding aggregates, so a bot with zero credited consumption (for example a BYOK zero-rate review) still appears with `total_credit_micros: 0`.
+- `usage_events` + `billing_credit_entries`: credit totals and per-bot credits filter both `usage_events.occurred_at` and `billing_credit_entries.created_at` within the same clamped window, and count `billing_credit_entries.kind = 'consume'` only, joined by `(review_id, seq, workspace_id)`. The per-bot aggregation starts from usage rows and LEFT JOINs credit and addressed-finding aggregates, so a bot with zero credited consumption (for example a BYOK zero-rate review) still appears with `total_credit_micros: 0`.
 - `reviews`: every query joins through the review's tenant target scope; the workspace `repo` filter also narrows usage/credit/recheck rows.
 
 Scoping:

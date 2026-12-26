@@ -236,6 +236,7 @@ function seedEntry(
     reviewId?: string | null;
     seq?: number | null;
     executionToken?: string | null;
+    daysAgo?: number;
   },
 ): void {
   db.raw
@@ -243,7 +244,7 @@ function seedEntry(
       `INSERT INTO billing_credit_entries
          (id, workspace_id, lot_id, kind, amount_micros, review_id, seq,
           execution_token, catalog_version_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '2026-01-01T00:00:00.000Z')`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
     )
     .run(
       opts.id,
@@ -254,6 +255,7 @@ function seedEntry(
       opts.reviewId ?? null,
       opts.seq ?? null,
       opts.executionToken ?? null,
+      isoAgo(opts.daysAgo ?? 1),
     );
 }
 
@@ -624,6 +626,7 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(mine.qualityMetrics.verified_fix_count).toBe(1);
     expect(mine.qualityMetrics.total_credit_micros).toBe(1_000_000);
     expect(mine.qualityMetrics.top_categories.some((row) => row.category === "other-only")).toBe(false);
+    expect(mine.qualityMetrics.hotspot_files.some((row) => row.file_path === "other/file.ts")).toBe(false);
     expect(mine.qualityMetrics.by_bot.map((row) => row.bot_id)).toEqual(["bot-a", "bot-b"]);
 
     const theirs = await createInsightsStore(db, { kind: "workspace", workspaceId: OTHER_WORKSPACE });
@@ -633,6 +636,10 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(theirs.qualityMetrics.dismissal_rate).toBe(0);
     expect(theirs.qualityMetrics.verified_fix_count).toBe(1);
     expect(theirs.qualityMetrics.total_credit_micros).toBe(900_000);
+    expect(theirs.qualityMetrics.top_categories).toEqual([{ category: "other-only", count: 1 }]);
+    expect(theirs.qualityMetrics.hotspot_files).toEqual([
+      { file_path: "other/file.ts", total: 1, addressed: 1, open: 0 },
+    ]);
     expect(theirs.qualityMetrics.by_bot).toEqual([
       {
         bot_id: "bot-other",
@@ -1155,6 +1162,7 @@ describe("createInsightsStore qualityMetrics", () => {
         reviewId: `r-${row.suffix}`,
         seq: 1,
         executionToken: `tok-${row.suffix}`,
+        daysAgo: row.daysAgo,
       });
     }
     // An old round on a recent finding: the round window is rfr.created_ms.
@@ -1186,6 +1194,128 @@ describe("createInsightsStore qualityMetrics", () => {
 
     const clamped = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE, windowDays: 200 });
     expect(clamped.qualityMetrics).toEqual(d90.qualityMetrics);
+  });
+
+  test("credit spend with zero addressed findings yields null cost_per_addressed_finding_micros", async () => {
+    const db = createMigratedTestD1();
+    seedTenant(db, {
+      workspaceId: WORKSPACE,
+      botId: "bot-spend",
+      targetId: "target-spend",
+      owner: "acme",
+      repo: "spend",
+      repoId: 6101,
+      githubAppId: 9411,
+    });
+    seedReview(db, {
+      id: "r-spend",
+      targetId: "target-spend",
+      botId: "bot-spend",
+      owner: "acme",
+      repo: "spend",
+      prNumber: 1,
+    });
+    seedPublication(db, { id: "pub-spend", botId: "bot-spend", owner: "acme", repo: "spend", prNumber: 1 });
+    seedFinding(db, {
+      id: "f-spend",
+      botId: "bot-spend",
+      targetId: "target-spend",
+      owner: "acme",
+      repo: "spend",
+      prNumber: 1,
+      publicationId: "pub-spend",
+      state: "open",
+      original: { mergeClass: "must-fix", category: "logic", filePath: "src/s.ts" },
+    });
+    seedUsage(db, { reviewId: "r-spend", seq: 1, token: "tok-spend", botId: "bot-spend" });
+    seedLot(db, "lot-spend", { grantedMicros: 500_000, remainingMicros: 500_000, sequence: 1 });
+    seedEntry(db, {
+      id: "consume-spend",
+      lotId: "lot-spend",
+      kind: "consume",
+      amountMicros: -500_000,
+      reviewId: "r-spend",
+      seq: 1,
+      executionToken: "tok-spend",
+    });
+
+    const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    const qm = insights.qualityMetrics;
+    expect(qm.addressed_count).toBe(0);
+    expect(qm.total_credit_micros).toBe(500_000);
+    expect(qm.cost_per_addressed_finding_micros).toBeNull();
+    expect(qm.by_bot).toEqual([
+      {
+        bot_id: "bot-spend",
+        reviews: 1,
+        addressed_findings: 0,
+        total_credit_micros: 500_000,
+        cost_per_addressed_finding_micros: null,
+      },
+    ]);
+  });
+
+  test("consume entries whose created_at falls outside the clamped window are excluded", async () => {
+    const db = createMigratedTestD1();
+    seedTenant(db, {
+      workspaceId: WORKSPACE,
+      botId: "bot-ledger",
+      targetId: "target-ledger",
+      owner: "acme",
+      repo: "ledger",
+      repoId: 8101,
+      githubAppId: 9611,
+    });
+    seedReview(db, {
+      id: "r-ledger",
+      targetId: "target-ledger",
+      botId: "bot-ledger",
+      owner: "acme",
+      repo: "ledger",
+      prNumber: 1,
+      daysAgo: 1,
+    });
+    // Usage is in-window for every window; only each entry's created_at decides.
+    seedUsage(db, { reviewId: "r-ledger", seq: 1, token: "tok-ledger", daysAgo: 1, botId: "bot-ledger" });
+    seedLot(db, "lot-ledger", { grantedMicros: 1_000_000, remainingMicros: 1_000_000, sequence: 1 });
+    seedEntry(db, {
+      id: "consume-recent",
+      lotId: "lot-ledger",
+      kind: "consume",
+      amountMicros: -100_000,
+      reviewId: "r-ledger",
+      seq: 1,
+      executionToken: "tok-ledger-recent",
+      daysAgo: 1,
+    });
+    seedEntry(db, {
+      id: "consume-40d",
+      lotId: "lot-ledger",
+      kind: "consume",
+      amountMicros: -200_000,
+      reviewId: "r-ledger",
+      seq: 1,
+      executionToken: "tok-ledger-40d",
+      daysAgo: 40,
+    });
+    seedEntry(db, {
+      id: "consume-100d",
+      lotId: "lot-ledger",
+      kind: "consume",
+      amountMicros: -400_000,
+      reviewId: "r-ledger",
+      seq: 1,
+      executionToken: "tok-ledger-100d",
+      daysAgo: 100,
+    });
+
+    const d30 = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(d30.qualityMetrics.total_credit_micros).toBe(100_000);
+    expect(d30.qualityMetrics.by_bot[0]!.total_credit_micros).toBe(100_000);
+
+    const d90 = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE, windowDays: 90 });
+    expect(d90.qualityMetrics.total_credit_micros).toBe(300_000);
+    expect(d90.qualityMetrics.by_bot[0]!.total_credit_micros).toBe(300_000);
   });
 
   test("qualityMetrics contains zero internal RP keys anywhere in its payload", async () => {
@@ -1233,7 +1363,7 @@ describe("createInsightsStore qualityMetrics", () => {
     seedBaseFixture(db);
 
     const forbiddenScan =
-      /\bSCAN\s+(?:billing_credit_entries|usage_events|review_findings|review_finding_rounds|reviews|e|u|rf|rfr|r|r2)\b/i;
+      /\bSCAN\s+(?:billing_credit_entries|usage_events|review_findings|review_finding_rounds|reviews|review_targets|e|u|rf|rfr|r|r2|t|rt|f)\b/i;
     const newTableMarkers = ["review_findings", "review_finding_rounds", "billing_credit_entries", "usage_events"];
 
     for (const opts of [
@@ -1252,6 +1382,9 @@ describe("createInsightsStore qualityMetrics", () => {
           .join("\n");
         expect(plan, stmt.sql).toMatch(/\bSEARCH\b/);
         expect(plan, stmt.sql).not.toMatch(forbiddenScan);
+        if (stmt.sql.includes("billing_credit_entries")) {
+          expect(plan, stmt.sql).toContain("billing_credit_entries_workspace_recent");
+        }
       }
     }
   });
