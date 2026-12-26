@@ -54,6 +54,100 @@ function insertPublication(db: TestD1, row: PublicationSeed): void {
     .run(row.id, row.headSha, row.kind ?? "review", row.phase);
 }
 
+/** The child tables whose foreign keys point at `review_publications(id)`. */
+const CHILD_TABLES = [
+  "review_findings",
+  "review_finding_rounds",
+  "review_threads",
+  "review_checks",
+  "review_publication_trigger_actions",
+  "check_recovery_owed",
+] as const;
+
+type ChildTable = (typeof CHILD_TABLES)[number];
+
+function seedChildRow(db: TestD1, table: ChildTable, publicationId: string, key: string): void {
+  switch (table) {
+    case "review_findings":
+      db.raw
+        .prepare(
+          `INSERT INTO review_findings
+             (id, app_id, installation_id, owner, repo, pr_number, finding_id, original_json,
+              first_publication_id, last_publication_id, first_seen_sha, last_seen_sha,
+              first_seen_round, last_seen_round, state, created_ms, updated_ms)
+           VALUES (?, 'app-1', 123, 'acme', 'widgets', 42, ?, '{}', ?, ?, ?, ?, 1, 1, 'open', 1000, 1000)`,
+        )
+        .run(`finding-${key}`, `fp-${key}`, publicationId, publicationId, "a".repeat(40), "a".repeat(40));
+      break;
+    case "review_finding_rounds":
+      db.raw
+        .prepare(
+          `INSERT INTO review_finding_rounds
+             (id, finding_row_id, publication_id, head_sha, round, assessment_json, created_ms)
+           VALUES (?, 'finding-ok', ?, ?, 1, '{}', 1000)`,
+        )
+        .run(`round-${key}`, publicationId, "a".repeat(40));
+      break;
+    case "review_threads":
+      db.raw
+        .prepare(
+          `INSERT INTO review_threads
+             (id, finding_row_id, publication_id, app_id, installation_id, owner, repo, pr_number,
+              original_sha, round, intent_json, resolution_state, created_ms, updated_ms)
+           VALUES (?, 'finding-ok', ?, 'app-1', 123, 'acme', 'widgets', 42, ?, 1, '{}', 'pending', 1000, 1000)`,
+        )
+        .run(`thread-${key}`, publicationId, "a".repeat(40));
+      break;
+    case "review_checks":
+      db.raw
+        .prepare(
+          `INSERT INTO review_checks
+             (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+              triggered_by, action, attempt_key, generation, external_id, create_state,
+              execution_deadline_ms, desired, observed, recovery_state, publication_id,
+              created_ms, updated_ms)
+           VALUES (?, 'app-1', 1001, 123, 'acme', 'widgets', 42, ?, 'pull_request', 'opened', ?, 1, ?, 'not-sent',
+                  9000, 'in_progress', 'unknown', 'pending', ?, 1000, 1000)`,
+        )
+        .run(`check-${key}`, "a".repeat(40), `attempt-${key}`, `external-${key}`, publicationId);
+      break;
+    case "review_publication_trigger_actions":
+      db.raw
+        .prepare(
+          `INSERT INTO review_publication_trigger_actions
+             (id, publication_id, trigger_id, actor, prior_evidence, prior_recovery_state, prior_action,
+              prior_reason, action_generation, outcome, reason, next_ms, created_ms)
+           VALUES (?, ?, ?, 'operator', NULL, 'pending', 'idle', NULL, 1, 'armed', 'admitted', NULL, 1000)`,
+        )
+        .run(`trigger-${key}`, publicationId, `trigger-${key}`);
+      break;
+    case "check_recovery_owed":
+      db.raw
+        .prepare(
+          `INSERT INTO check_recovery_owed
+             (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number, head_sha,
+              triggered_by, action, cause, create_state, check_attempt_id, alert, attempts, next_attempt_ms,
+              created_ms, updated_ms)
+           VALUES (?, ?, ?, 'app-1', 123, 'acme', 'widgets', 42, ?, 'pull_request', 'opened', 'create-failed',
+                   'not-sent', NULL, 'alert', 0, 1000, 1000, 1000)`,
+        )
+        .run(`owed-${key}`, publicationId, `owed-${key}`, "a".repeat(40));
+      break;
+  }
+}
+
+function publicationForeignKeys(db: TestD1, table: ChildTable): string[] {
+  const rows = db.raw.query(`PRAGMA foreign_key_list(${table})`).all() as Array<{
+    table: string;
+    from: string;
+    to: string;
+  }>;
+  return rows
+    .filter((row) => row.table === "review_publications" && row.to === "id")
+    .map((row) => row.from)
+    .sort();
+}
+
 /** The exact live column list through 0178, audited from the migrated schema. */
 const EXPECTED_COLUMNS: Array<[string, string, number, string | null, number]> = [
   ["id", "TEXT", 0, null, 1],
@@ -373,5 +467,42 @@ describe("0179 publication active-key unique migration", () => {
       { id: "fresh-1", kind: "review", phase: "prepared" },
       { id: "fresh-degraded", kind: "degraded", phase: "prepared" },
     ]);
+  });
+
+  test("the D1-shaped transactional apply preserves populated child rows and their foreign keys", () => {
+    const db = preMigrationDb();
+    insertPublication(db, { id: "pub-parent", headSha: "3".repeat(40), phase: "prepared" });
+    // review_findings first: rounds and threads reference finding-ok.
+    for (const table of CHILD_TABLES) {
+      seedChildRow(db, table, "pub-parent", "ok");
+    }
+    const before = new Map(
+      CHILD_TABLES.map((table) => [table, db.raw.query(`SELECT * FROM ${table} ORDER BY id`).all()]),
+    );
+    for (const table of CHILD_TABLES) {
+      expect(before.get(table), table).toHaveLength(1);
+    }
+
+    if (ACTIVE_UNIQUE_MIGRATION === undefined) {
+      throw new Error("0179 publication active-unique migration is missing");
+    }
+    // FK ON inside one transaction with defer_foreign_keys, mirroring D1.
+    applyMigration(db.raw, [ACTIVE_UNIQUE_MIGRATION]);
+
+    for (const table of CHILD_TABLES) {
+      const after = db.raw.query(`SELECT * FROM ${table} ORDER BY id`).all();
+      expect(after, table).toEqual(before.get(table)!);
+      expect(publicationForeignKeys(db, table), table).toEqual(
+        table === "review_findings" ? ["first_publication_id", "last_publication_id"] : ["publication_id"],
+      );
+    }
+    expect(db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+
+    for (const table of CHILD_TABLES) {
+      expect(
+        () => seedChildRow(db, table, "missing-publication", `orphan-${table}`),
+        table,
+      ).toThrow(/FOREIGN KEY constraint failed/);
+    }
   });
 });

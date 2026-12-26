@@ -375,6 +375,32 @@ export async function stagePublication(
   const insert = await insertStatement().run();
 
   if (insert.meta.changes === 0) {
+    // Ownership refusal OUTRANKS any journal conflict: a recovery take or an
+    // adoption ownership transfer means the row in front of us is not ours to
+    // join. It is re-read after every journal read (and after a retry INSERT),
+    // so a takeover that wins between the INSERT's fence and the read is
+    // refused too and the caller never writes losing effects.
+    const ownershipRefuses = async (): Promise<boolean> => {
+      if (attemptId === null) return false;
+      if (await attemptSettlementOwned(db, attemptId)) return true;
+      if (input.adoptionToken === undefined) return false;
+      const fence = await db
+        .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
+        .bind(attemptId)
+        .first<{ adoption_fence: string | null }>();
+      if (fence?.adoption_fence == null) return false;
+      let owner = "";
+      let untilMs: number | null = null;
+      try {
+        const parsed = JSON.parse(fence.adoption_fence) as { owner?: unknown; until?: unknown };
+        owner = typeof parsed.owner === "string" ? parsed.owner : "";
+        untilMs = typeof parsed.until === "number" ? parsed.until : null;
+      } catch {
+        owner = "";
+        untilMs = null;
+      }
+      return owner !== input.adoptionToken.owner || untilMs !== input.adoptionToken.untilMs;
+    };
     // The partial active-key index admits many `superseded` rows beside one
     // active row; the deterministic order keeps history from shadowing an
     // active or blocking `failed` row on conflict lookup.
@@ -394,33 +420,11 @@ export async function stagePublication(
     const existing =
       (await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>()) ??
       (await readKeyed());
-    // Ownership refusal OUTRANKS the conflict, and it is re-read AFTER the
-    // journal read: a recovery pass can take the attempt between the INSERT's
-    // fence and this read, and a caller that then treated the foreign row as a
-    // conflict would go on to write losing Check/publication effects.
-    if (attemptId !== null && (await attemptSettlementOwned(db, attemptId))) return null;
-    // Ownership transfer outranks any journal: a PRESENT fence whose owner/until
-    // is not this caller's token means another host owns the attempt now, so the
-    // row in front of us is not ours to join.
-    if (attemptId !== null && input.adoptionToken !== undefined) {
-      const fence = await db
-        .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
-        .bind(attemptId)
-        .first<{ adoption_fence: string | null }>();
-      if (fence?.adoption_fence != null) {
-        let owner = "";
-        let untilMs: number | null = null;
-        try {
-          const parsed = JSON.parse(fence.adoption_fence) as { owner?: unknown; until?: unknown };
-          owner = typeof parsed.owner === "string" ? parsed.owner : "";
-          untilMs = typeof parsed.until === "number" ? parsed.until : null;
-        } catch {
-          owner = "";
-          untilMs = null;
-        }
-        if (owner !== input.adoptionToken.owner || untilMs !== input.adoptionToken.untilMs) return null;
-      }
-    }
+    // Ownership refusal is re-read AFTER the journal read: a recovery pass can
+    // take the attempt between the INSERT's fence and this read, and a caller
+    // that then treated the foreign row as a conflict would go on to write
+    // losing Check/publication effects (F-015).
+    if (await ownershipRefuses()) return null;
     if (existing === null) {
       // Nothing was written and nothing already exists: the settlement fence
       // refused. Anything else is the unreadable-conflict fault it always was.
@@ -428,15 +432,19 @@ export async function stagePublication(
     }
     // Same-id replay returns the existing row as-is, whatever phase it reached.
     if (existing.id === input.id) return publicationRowOf(existing);
-    const retryInsertOnce = async (): Promise<PublicationRow | null> => {
+    const retryOrExisting = async (): Promise<PublicationRow | null> => {
       const retried = await insertStatement().run();
-      if (retried.meta.changes !== 1) return null;
-      const row = await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>();
-      if (row === null) throw new Error("finding-lifecycle: staged publication row disappeared immediately after insert");
-      return publicationRowOf(row);
+      if (retried.meta.changes === 1) {
+        const row = await db.prepare(`SELECT * FROM review_publications WHERE id = ?`).bind(input.id).first<ReviewPublicationRow>();
+        if (row === null) throw new Error("finding-lifecycle: staged publication row disappeared immediately after insert");
+        return publicationRowOf(row);
+      }
+      // A zero-change retry is either a journal conflict or a refusal by the
+      // retry INSERT's own settlement/adoption fences. Ownership refusal
+      // outranks the conflict: re-check before falling back to the keyed read.
+      if (await ownershipRefuses()) return null;
+      return publicationRowOf((await readKeyed()) ?? existing);
     };
-    const retryOrExisting = async (): Promise<PublicationRow> =>
-      (await retryInsertOnce()) ?? publicationRowOf((await readKeyed()) ?? existing);
     // A historical terminal `failed` row blocks every later attempt for this
     // scope/head/kind until it is explicitly moved to the terminal non-blocking
     // `superseded` phase under a guard that it is still failed with a free

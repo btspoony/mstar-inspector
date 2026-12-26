@@ -1826,6 +1826,81 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
     expect(await markPublicationFailed(db, "pub-old", lease, "definitive rejection before send", 3_000)).toBe(true);
   }
 
+  /**
+   * A takeover that wins after the guarded failed->superseded UPDATE but before
+   * the retry INSERT: the retry's own fence refuses the INSERT, so the caller
+   * must see `null`, never the historical superseded row.
+   */
+  function takeoverAfterSupersede(db: TestD1, takeover: () => void): D1Like {
+    let taken = false;
+    const wrap = (sql: string, statement: D1StatementLike): D1StatementLike => ({
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      first: async <T = Record<string, unknown>>() => statement.first<T>(),
+      all: async <T = Record<string, unknown>>() => statement.all<T>(),
+      run: async <T = Record<string, unknown>>() => {
+        const result = await statement.run<T>();
+        if (!taken && sql.includes("UPDATE review_publications") && sql.includes("SET phase = 'superseded'")) {
+          taken = true;
+          takeover();
+        }
+        return result;
+      },
+    });
+    return {
+      prepare: (sql: string) => wrap(sql, db.prepare(sql)),
+      batch: (statements: D1StatementLike[]) => db.batch(statements),
+      raw: db.raw,
+    } as unknown as D1Like;
+  }
+
+  test("a settlement takeover after the guarded supersede refuses the retry and returns null", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    const attemptId = "attempt-new";
+    await seedOpenHandoff(db, attemptId);
+
+    const staged = await stagePublication(
+      takeoverAfterSupersede(db, () => {
+        db.raw.prepare("UPDATE review_attempt_handoffs SET settle_attempt_ms = 9 WHERE attempt_id = ?").run(attemptId);
+      }),
+      { id: "pub-new", payload: payload({ body: "new body", admittedAttemptId: attemptId }), nowMs: 10_000 },
+    );
+    expect(staged).toBeNull();
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([{ id: "pub-old", phase: "superseded" }]);
+  });
+
+  test("an adoption-fence transfer after the guarded supersede refuses the retry and returns null", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    const attemptId = "attempt-new";
+    await seedOpenHandoff(db, attemptId);
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+      .run(JSON.stringify({ owner: "host-a", until: 5_000 }), attemptId);
+
+    const staged = await stagePublication(
+      takeoverAfterSupersede(db, () => {
+        db.raw
+          .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+          .run(JSON.stringify({ owner: "host-b", until: 5_000 }), attemptId);
+      }),
+      {
+        id: "pub-new",
+        payload: payload({ body: "new body", admittedAttemptId: attemptId }),
+        nowMs: 10_000,
+        adoptionToken: { owner: "host-a", untilMs: 5_000 },
+      },
+    );
+    expect(staged).toBeNull();
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([{ id: "pub-old", phase: "superseded" }]);
+  });
+
   test("a stale failed row whose owner handoff is still open is not superseded", async () => {
     const db = createSeededTestD1();
     await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
