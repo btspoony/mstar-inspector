@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  HEAD_SLICE_ID_PREFIX,
   normalizeQuoteText,
   validateRecheckDoc,
   validateRecheckStructure,
@@ -224,6 +225,43 @@ describe("validateRecheckStructure — row-level rowId isolation", () => {
     expect(outcome.rejected).toHaveLength(1);
     expect(outcome.rejected[0]!.index).toBe(1);
     expect(outcome.rejected[0]!.error).toContain("duplicate row ID");
+  });
+
+  test("omitted relatedCurrentFindingIndexes defaults to [] and removed-code 0-0 blank quote passes structure gate", () => {
+    expect(HEAD_SLICE_ID_PREFIX).toBe("head-ev-");
+    const outcome = validateRecheckStructure(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          {
+            rowId: "row-1",
+            disposition: "addressed",
+            reason: "verified-fix",
+            evidence: {
+              kind: "removed-code",
+              sliceId: `${HEAD_SLICE_ID_PREFIX}1`,
+              startLine: 0,
+              endLine: 0,
+              quote: "",
+              explanation: "Absent at HEAD.",
+            },
+          },
+          {
+            rowId: "row-2",
+            disposition: "unverifiable",
+            reason: "no-evidence",
+            evidence: null,
+          },
+        ],
+      },
+      { headSha: SHA, rowIds },
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.rejected).toEqual([]);
+    expect(outcome.doc.results.map((row) => row.relatedCurrentFindingIndexes)).toEqual([[], []]);
   });
 });
 

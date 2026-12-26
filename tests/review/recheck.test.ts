@@ -1,10 +1,43 @@
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { PR_REVIEW_TIER_BUDGETS } from "@mstar-harness/engine/review-qc";
 import type { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 
-import { anchorRecheckDeadline, currentRecheckBudget, OUTER_RUNNER_CAP_MS, PUBLICATION_TAIL_MS, RECHECK_OUTPUT_SCHEMA, recheckAssignment, recheckBudget, recheckRoundStatus, remainingOuterMs, remainingSoftMinutes, resetRecheckAnchor, runRecheckSeat } from "../../packages/runner/src/recheck";
-import { MODEL_ITEM_MAX_CHARS, MODEL_MAX_ITEMS, MODEL_TOTAL_MAX_CHARS, RECHECK_MAX_RUNTIME_MS, RECHECK_MIN_REMAINING_MS, type Assessment, type RecheckDoc, type RecheckGateResult, type RecheckInput, type RecheckRowRejection } from "../../packages/shared/src/recheck-wire";
+import {
+  anchorRecheckDeadline,
+  currentRecheckBudget,
+  HEAD_CATALOG_MAX_BYTES,
+  HEAD_WINDOW_MAX_BYTES,
+  HEAD_WINDOW_RADIUS,
+  OUTER_RUNNER_CAP_MS,
+  PUBLICATION_TAIL_MS,
+  RECHECK_AGENT_NAME,
+  RECHECK_OUTPUT_SCHEMA,
+  recheckAssignment,
+  recheckBudget,
+  recheckRoundStatus,
+  remainingOuterMs,
+  remainingSoftMinutes,
+  resetRecheckAnchor,
+  runRecheckSeat,
+  supplementHeadEvidence,
+} from "../../packages/runner/src/recheck";
+import {
+  HEAD_SLICE_ID_PREFIX,
+  MODEL_ITEM_MAX_CHARS,
+  MODEL_MAX_ITEMS,
+  MODEL_TOTAL_MAX_CHARS,
+  RECHECK_MAX_RUNTIME_MS,
+  RECHECK_MIN_REMAINING_MS,
+  type Assessment,
+  type RecheckDoc,
+  type RecheckGateResult,
+  type RecheckInput,
+  type RecheckRowRejection,
+} from "../../packages/shared/src/recheck-wire";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -110,7 +143,7 @@ describe("RECHECK_OUTPUT_SCHEMA (strict seat yield shape)", () => {
       }
     ).properties.results.items;
     expect(item.additionalProperties).toBe(false);
-    expect(item.required).toEqual(["rowId", "disposition", "reason", "evidence", "relatedCurrentFindingIndexes"]);
+    expect(item.required).toEqual(["rowId", "disposition", "reason", "evidence"]);
     expect(item.properties.disposition.enum).toEqual(["addressed", "dismissed", "unverifiable"]);
     expect(item.properties.reason.enum).toEqual([
       "verified-fix",
@@ -185,6 +218,9 @@ describe("recheckAssignment", () => {
   test("states the output contract: one mstar.recheck/v1 yield, headSha equality, no foreign rows", () => {
     const assignment = recheckAssignment(recheckInput());
 
+    expect(assignment).not.toContain("using only your read-only tools");
+    expect(assignment).toContain("current-head-window");
+    expect(assignment).toContain("file-absent-at-head");
     expect(assignment).toContain("mstar.recheck/v1");
     expect(assignment).toContain("verified-fix");
     expect(assignment).toContain("non-fix-dismissal");
@@ -406,6 +442,19 @@ describe("remainingOuterMs (the outer exec guard, as opposed to the soft clock)"
 });
 
 describe("runRecheckSeat — ONE retry on a failed first round", () => {
+  const SEAT_DOC: RecheckDoc = {
+    schema: "mstar.recheck/v1",
+    headSha: SHA,
+    results: [
+      {
+        rowId: "r1",
+        disposition: "unverifiable",
+        reason: "no-evidence",
+        evidence: null,
+        relatedCurrentFindingIndexes: [],
+      },
+    ],
+  };
   const VALID_DOC: RecheckDoc = {
     schema: "mstar.recheck/v1",
     headSha: SHA,
@@ -419,7 +468,7 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
       },
     ],
   };
-  const STALE_DOC = { ...VALID_DOC, headSha: "f".repeat(40) };
+  const STALE_DOC = { ...SEAT_DOC, headSha: "f".repeat(40) };
 
   function seatReply(answer: {
     structuredOutput?:
@@ -436,7 +485,7 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
       result: {
         index: 0,
         id: "seat-1",
-        agent: "mstar-review-seat",
+        agent: RECHECK_AGENT_NAME,
         exitCode: answer.exitCode ?? (answer.error !== undefined ? 1 : undefined),
         output: "",
         stderr: "",
@@ -457,9 +506,11 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
   function run(retrySeat: (call: number, maxRuntimeMs?: number) => unknown, signal = new AbortController().signal) {
     let calls = 0;
     const maxRuntimeMs: (number | undefined)[] = [];
-    const runSeat = (async (request: { maxRuntimeMs?: number }) => {
+    const agents: (string | undefined)[] = [];
+    const runSeat = (async (request: { maxRuntimeMs?: number; agent?: string }) => {
       calls += 1;
       maxRuntimeMs.push(request.maxRuntimeMs);
+      agents.push(request.agent);
       return retrySeat(calls, request.maxRuntimeMs);
     }) as unknown as typeof runStructuredSubagent;
     return runRecheckSeat({
@@ -468,7 +519,7 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
       model: ["test-model"],
       signal,
       runSeat,
-    }).then((result) => ({ ...result, calls, maxRuntimeMs }));
+    }).then((result) => ({ ...result, calls, maxRuntimeMs, agents }));
   }
 
   beforeEach(() => {
@@ -492,13 +543,14 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
             source: "caller",
             mode: "strict",
             status: "valid",
-            data: call === 1 ? STALE_DOC : VALID_DOC,
+            data: call === 1 ? STALE_DOC : SEAT_DOC,
           },
         }),
       );
       expect(result.doc).toEqual(VALID_DOC);
       expect(result.status.outcome).toBe("ok");
       expect(result.calls).toBe(2);
+      expect(result.agents).toEqual([RECHECK_AGENT_NAME, RECHECK_AGENT_NAME]);
       expect(result.maxRuntimeMs[0]).toBeGreaterThan(0);
       expect(result.maxRuntimeMs[1]).toBeGreaterThan(0);
     } finally {
@@ -548,7 +600,7 @@ describe("runRecheckSeat — ONE retry on a failed first round", () => {
           source: "caller",
           mode: "strict",
           status: "valid",
-          data: call === 1 ? STALE_DOC : VALID_DOC,
+          data: call === 1 ? STALE_DOC : SEAT_DOC,
         },
       }),
     );
@@ -626,5 +678,462 @@ describe("recheckRoundStatus (a round that delivered nothing is failed, never cl
     ];
     expect(recheckRoundStatus(gateOf(survived, []), 1, SHA)).toMatchObject({ outcome: "ok", reason: null });
     expect(recheckRoundStatus(gateOf([], []), 0, SHA)).toMatchObject({ outcome: "ok", reason: null });
+  });
+});
+
+describe("short row keys and rejected-row logging", () => {
+  beforeEach(() => {
+    resetRecheckAnchor();
+  });
+
+  afterEach(() => {
+    resetRecheckAnchor();
+  });
+
+  test("echoing original UUID instead of assigned short key is rejected as foreign and logged", async () => {
+    const logged: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    const twoTargets = recheckInput({
+      targets: [
+        ...recheckInput().targets,
+        {
+          ...recheckInput().targets[0]!,
+          rowId: "row-2",
+          findingId: "f-2",
+          associationIds: [],
+        },
+      ],
+    });
+    const runSeat = (async () => ({
+      result: {
+        index: 0,
+        id: "seat-1",
+        agent: RECHECK_AGENT_NAME,
+        exitCode: 0,
+        output: "",
+        stderr: "",
+        structuredOutput: {
+          source: "caller",
+          mode: "strict",
+          status: "valid",
+          data: {
+            schema: "mstar.recheck/v1",
+            headSha: SHA,
+            results: [
+              { rowId: "r1", disposition: "unverifiable", reason: "no-evidence", evidence: null },
+              { rowId: "row-2", disposition: "unverifiable", reason: "no-evidence", evidence: null },
+            ],
+          },
+        },
+      },
+      policy: {},
+      mergeSummary: "",
+      changesApplied: null,
+      artifactsDir: "/tmp/fake-artifacts",
+      temporaryArtifacts: true,
+    })) as unknown as typeof runStructuredSubagent;
+    try {
+      const result = await runRecheckSeat({
+        session: {} as never,
+        input: twoTargets,
+        model: ["test-model"],
+        signal: new AbortController().signal,
+        runSeat,
+      });
+      expect(result.status.outcome).toBe("ok");
+      expect(result.doc?.results.map((r) => r.rowId)).toEqual(["row-1"]);
+      expect(result.doc?.results[0]?.relatedCurrentFindingIndexes).toEqual([]);
+      expect(result.status.rejected_row_ids).toEqual(["foreign:row-2"]);
+    } finally {
+      console.error = original;
+    }
+    const events = logged
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(events.find((e) => e.event === "recheck_rows_rejected")).toMatchObject({
+      event: "recheck_rows_rejected",
+      headSha: SHA,
+      rejected: 1,
+      rejected_row_ids: ["foreign:row-2"],
+    });
+  });
+});
+
+describe("supplementHeadEvidence", () => {
+  function withWorktree(fn: (root: string, outside: string) => void): void {
+    const root = mkdtempSync(join(tmpdir(), "recheck-head-wt-"));
+    const outside = mkdtempSync(join(tmpdir(), "recheck-head-out-"));
+    try {
+      fn(root, outside);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  }
+
+  function targetAt(filePath: string | null, lineStart: number | null, lineEnd: number | null, rowId = "row-1") {
+    return {
+      rowId,
+      findingId: `f-${rowId}`,
+      original: {
+        title: "Concern",
+        body: "Body",
+        filePath,
+        lineStart,
+        lineEnd,
+        mergeClass: "should-fix" as const,
+        category: "logic",
+        fingerprintHint: null,
+      },
+      firstSeenSha: SHA,
+      lastAssessment: null,
+      associationIds: [],
+    };
+  }
+
+  test("adds current-head-window around uncovered target range and skips already covered targets", () => {
+    withWorktree((root) => {
+      const lines = Array.from({ length: 120 }, (_, i) => `const line_${i + 1} = ${i + 1};`);
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "src/reaper.ts"), lines.join("\n") + "\n");
+
+      const base = recheckInput({
+        targets: [
+          targetAt("src/reaper.ts", 50, 52, "row-uncovered"),
+          targetAt("src/reaper.ts", 8, 10, "row-covered"),
+        ],
+      });
+      const out = supplementHeadEvidence(base, root);
+      const added = out.evidence.filter((s) => s.id.startsWith(HEAD_SLICE_ID_PREFIX));
+      expect(added).toHaveLength(1);
+      expect(added[0]).toMatchObject({
+        kind: "current-head-window",
+        path: "src/reaper.ts",
+        oldStart: 50 - HEAD_WINDOW_RADIUS,
+        newStart: 50 - HEAD_WINDOW_RADIUS,
+        addedNewLines: [],
+        absentAtHead: false,
+        complete: true,
+      });
+      expect(added[0]!.newLines).toHaveLength(52 + HEAD_WINDOW_RADIUS - (50 - HEAD_WINDOW_RADIUS) + 1);
+      expect(added[0]!.newLines[0]).toBe("const line_20 = 20;");
+      expect(added[0]!.newLines.at(-1)).toBe("const line_82 = 82;");
+    });
+  });
+
+  test("uses lines 1..min(total, 61) when lineStart and lineEnd are null", () => {
+    withWorktree((root) => {
+      const lines = Array.from({ length: 100 }, (_, i) => `L${i + 1}`);
+      writeFileSync(join(root, "a.ts"), lines.join("\n"));
+      const out = supplementHeadEvidence(
+        recheckInput({ targets: [targetAt("a.ts", null, null)], evidence: [] }),
+        root,
+      );
+      expect(out.evidence).toHaveLength(1);
+      expect(out.evidence[0]!.newStart).toBe(1);
+      expect(out.evidence[0]!.newLines).toHaveLength(61);
+      expect(out.evidence[0]!.complete).toBe(true);
+    });
+  });
+
+  test("emits file-absent-at-head for a missing regular path inside the worktree", () => {
+    withWorktree((root) => {
+      mkdirSync(join(root, "src"), { recursive: true });
+      const out = supplementHeadEvidence(
+        recheckInput({ targets: [targetAt("src/deleted.ts", 10, 12)], evidence: [] }),
+        root,
+      );
+      expect(out.evidence).toHaveLength(1);
+      expect(out.evidence[0]).toMatchObject({
+        id: `${HEAD_SLICE_ID_PREFIX}1`,
+        kind: "file-absent-at-head",
+        path: "src/deleted.ts",
+        oldStart: 0,
+        oldLines: [],
+        newStart: 0,
+        newLines: [],
+        addedNewLines: [],
+        absentAtHead: true,
+        complete: true,
+      });
+    });
+  });
+
+  test("rejects traversal, absolute, .git, backslash, control chars, escaping symlinks, and symlinked parent ENOENT", () => {
+    withWorktree((root, outside) => {
+      writeFileSync(join(outside, "secret.txt"), "SECRET");
+      mkdirSync(join(root, ".git"), { recursive: true });
+      writeFileSync(join(root, ".git/config"), "[core]\n");
+      symlinkSync(join(outside, "secret.txt"), join(root, "escape-file.ts"));
+      symlinkSync(join(outside, "does-not-exist.ts"), join(root, "dangling.ts"));
+      symlinkSync(outside, join(root, "escape-dir"));
+      symlinkSync(join(root, ".git/config"), join(root, "git-config-link.ts"));
+      symlinkSync(join(root, ".git"), join(root, "git-dir-link"));
+
+      const badPaths = [
+        "/etc/passwd",
+        "../outside/secret.txt",
+        "src/../../etc/passwd",
+        "src\\reaper.ts",
+        "src/bad\u0000.ts",
+        "src/bad\n.ts",
+        ".git/config",
+        ".GIT/config",
+        "escape-file.ts",
+        "dangling.ts",
+        "escape-dir/secret.txt",
+        "escape-dir/missing.txt",
+        "git-config-link.ts",
+        "git-dir-link/config",
+        "git-dir-link/missing.txt",
+      ];
+      const out = supplementHeadEvidence(
+        recheckInput({
+          targets: badPaths.map((p, i) => targetAt(p, 1, 1, `bad-${i}`)),
+          evidence: [],
+        }),
+        root,
+      );
+      expect(out.evidence).toEqual([]);
+      expect(JSON.stringify(out.evidence)).not.toContain("[core]");
+    });
+  });
+
+  test("normalizes leading ./ when matching existing slices and does not treat incomplete slices as covering", () => {
+    withWorktree((root) => {
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "src/foo.ts"), "export const v = 1;\n");
+
+      const coveredByNormalized = supplementHeadEvidence(
+        recheckInput({
+          targets: [targetAt("./src/foo.ts", 1, 1, "row-dot")],
+          evidence: [
+            {
+              id: "slice-foo",
+              headSha: SHA,
+              baseSha: SHA,
+              path: "src/foo.ts",
+              oldPath: null,
+              kind: "current-head-window",
+              oldStart: 1,
+              oldLines: [],
+              newStart: 1,
+              newLines: ["export const v = 1;"],
+              addedNewLines: [],
+              oldBlobOid: null,
+              headBlobOid: null,
+              absentAtHead: false,
+              complete: true,
+            },
+          ],
+        }),
+        root,
+      );
+      expect(coveredByNormalized.evidence.filter((s) => s.id.startsWith(HEAD_SLICE_ID_PREFIX))).toEqual([]);
+
+      const incompleteOnly = supplementHeadEvidence(
+        recheckInput({
+          targets: [targetAt("././src/foo.ts", 1, 1, "row-incomplete")],
+          evidence: [
+            {
+              id: "slice-incomplete",
+              headSha: SHA,
+              baseSha: SHA,
+              path: "src/foo.ts",
+              oldPath: null,
+              kind: "hunk",
+              oldStart: 1,
+              oldLines: ["export const v = 0;"],
+              newStart: 1,
+              newLines: ["export const v = 1;"],
+              addedNewLines: [1],
+              oldBlobOid: "old",
+              headBlobOid: "new",
+              absentAtHead: false,
+              complete: false,
+            },
+          ],
+        }),
+        root,
+      );
+      const added = incompleteOnly.evidence.filter((s) => s.id.startsWith(HEAD_SLICE_ID_PREFIX));
+      expect(added).toHaveLength(1);
+      expect(added[0]).toMatchObject({
+        kind: "current-head-window",
+        path: "src/foo.ts",
+        complete: true,
+      });
+    });
+  });
+
+  test("handles huge target ranges without quadratic line-by-line trimming", () => {
+    withWorktree((root) => {
+      const lines = Array.from({ length: 50_000 }, (_, i) => `const x_${i + 1} = ${i + 1};`);
+      writeFileSync(join(root, "huge.ts"), lines.join("\n"));
+      const out = supplementHeadEvidence(
+        recheckInput({ targets: [targetAt("huge.ts", 1, 50_000)], evidence: [] }),
+        root,
+      );
+      expect(out.evidence).toHaveLength(1);
+      expect(out.evidence[0]!.complete).toBe(false);
+      expect(Buffer.byteLength(JSON.stringify(out.evidence[0]))).toBeLessThanOrEqual(HEAD_WINDOW_MAX_BYTES);
+    });
+  });
+
+  test("skips directories, binary files, and invalid UTF-8 files", () => {
+    withWorktree((root) => {
+      mkdirSync(join(root, "subdir"), { recursive: true });
+      writeFileSync(join(root, "bin.dat"), Buffer.from([0x61, 0x00, 0x62]));
+      writeFileSync(join(root, "bad-utf8.txt"), Buffer.from([0xff, 0xfe, 0xfd]));
+
+      const out = supplementHeadEvidence(
+        recheckInput({
+          targets: [
+            targetAt("subdir", 1, 1, "r-dir"),
+            targetAt("bin.dat", 1, 1, "r-bin"),
+            targetAt("bad-utf8.txt", 1, 1, "r-utf8"),
+          ],
+          evidence: [],
+        }),
+        root,
+      );
+      expect(out.evidence).toEqual([]);
+    });
+  });
+
+  test("clamps oversized windows to HEAD_WINDOW_MAX_BYTES with complete=false and respects HEAD_CATALOG_MAX_BYTES", () => {
+    withWorktree((root) => {
+      const bigLines = Array.from({ length: 80 }, (_, i) => `const v${i + 1} = "${"x".repeat(300)}";`);
+      writeFileSync(join(root, "big.ts"), bigLines.join("\n"));
+      const single = supplementHeadEvidence(
+        recheckInput({ targets: [targetAt("big.ts", 40, 40)], evidence: [] }),
+        root,
+      );
+      expect(single.evidence).toHaveLength(1);
+      expect(single.evidence[0]!.complete).toBe(false);
+      expect(Buffer.byteLength(JSON.stringify(single.evidence[0]))).toBeLessThanOrEqual(HEAD_WINDOW_MAX_BYTES);
+      expect(single.evidence[0]!.newLines.some((line) => line.includes("const v40 ="))).toBe(true);
+
+      const targets = Array.from({ length: 12 }, (_, i) => {
+        const file = `big-${i}.ts`;
+        writeFileSync(join(root, file), bigLines.join("\n"));
+        return targetAt(file, 40, 40, `row-${i}`);
+      });
+      const many = supplementHeadEvidence(recheckInput({ targets, evidence: [] }), root);
+      const totalBytes = many.evidence.reduce((sum, slice) => sum + Buffer.byteLength(JSON.stringify(slice)), 0);
+      expect(totalBytes).toBeLessThanOrEqual(HEAD_CATALOG_MAX_BYTES);
+      expect(many.evidence.length).toBeLessThan(targets.length);
+    });
+  });
+});
+
+describe("runRecheckSeat end-to-end with worktreePath HEAD evidence", () => {
+  beforeEach(() => {
+    resetRecheckAnchor();
+  });
+
+  afterEach(() => {
+    resetRecheckAnchor();
+  });
+
+  test("validates addressed current-head-window and file-absent-at-head yields end-to-end", async () => {
+    const root = mkdtempSync(join(tmpdir(), "recheck-e2e-"));
+    try {
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "src/fixed.ts"), "export const x = null ?? 1;\n");
+      const input: RecheckInput = recheckInput({
+        targets: [
+          {
+            ...recheckInput().targets[0]!,
+            rowId: "uuid-fixed",
+            original: { ...recheckInput().targets[0]!.original, filePath: "src/fixed.ts", lineStart: 1, lineEnd: 1 },
+          },
+          {
+            ...recheckInput().targets[0]!,
+            rowId: "uuid-gone",
+            original: { ...recheckInput().targets[0]!.original, filePath: "src/gone.ts", lineStart: 5, lineEnd: 6 },
+          },
+        ],
+        evidence: [],
+      });
+      const runSeat = (async (request: { assignment: string }) => {
+        const header = "Input document (mstar.recheck-input/v1):\n\n";
+        const start = request.assignment.indexOf(header);
+        const end = request.assignment.indexOf("\n\nDocument sections:", start);
+        const asked = JSON.parse(request.assignment.slice(start + header.length, end)) as RecheckInput;
+        const fixedSlice = asked.evidence.find((s) => s.path === "src/fixed.ts")!;
+        const goneSlice = asked.evidence.find((s) => s.path === "src/gone.ts")!;
+        return {
+          result: {
+            index: 0,
+            id: "seat-1",
+            agent: RECHECK_AGENT_NAME,
+            exitCode: 0,
+            output: "",
+            stderr: "",
+            structuredOutput: {
+              source: "caller",
+              mode: "strict",
+              status: "valid",
+              data: {
+                schema: "mstar.recheck/v1",
+                headSha: SHA,
+                results: [
+                  {
+                    rowId: "r1",
+                    disposition: "addressed",
+                    reason: "verified-fix",
+                    evidence: {
+                      kind: "current-code",
+                      sliceId: fixedSlice.id,
+                      startLine: 1,
+                      endLine: 1,
+                      quote: "export const x = null ?? 1;",
+                      explanation: "Fixed at HEAD.",
+                    },
+                  },
+                  {
+                    rowId: "r2",
+                    disposition: "addressed",
+                    reason: "verified-fix",
+                    evidence: {
+                      kind: "removed-code",
+                      sliceId: goneSlice.id,
+                      startLine: 0,
+                      endLine: 0,
+                      quote: "",
+                      explanation: "Deleted at HEAD.",
+                    },
+                  },
+                ],
+              },
+            },
+          },
+          policy: {},
+          mergeSummary: "",
+          changesApplied: null,
+          artifactsDir: "/tmp/fake-artifacts",
+          temporaryArtifacts: true,
+        };
+      }) as unknown as typeof runStructuredSubagent;
+
+      const out = await runRecheckSeat({
+        session: {} as never,
+        input,
+        model: ["test-model"],
+        signal: new AbortController().signal,
+        worktreePath: root,
+        runSeat,
+      });
+      expect(out.status).toMatchObject({ outcome: "ok", reason: null, rejected: 0 });
+      expect(out.doc?.results.map((r) => r.rowId)).toEqual(["uuid-fixed", "uuid-gone"]);
+      expect(out.doc?.results.every((r) => r.disposition === "addressed")).toBe(true);
+      expect(out.doc?.results.every((r) => r.relatedCurrentFindingIndexes.length === 0)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

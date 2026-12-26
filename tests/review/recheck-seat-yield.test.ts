@@ -215,9 +215,16 @@ function thrownSeatError(message: string, settled?: Record<string, unknown>): Er
   return Object.assign(new Error(message), settled === undefined ? {} : { result: settled });
 }
 
+const shortKeyOf = (index: number): string => `r${index + 1}`;
+const shortKeyFor = (rowId: string): string => {
+  const index = INPUT.targets.findIndex((target) => target.rowId === rowId);
+  if (index < 0) throw new Error(`unknown target rowId: ${rowId}`);
+  return shortKeyOf(index);
+};
+
 describe("recheck seat yield at the documented input limits", () => {
   test("(a) a valid document over the max-size input survives whole — 25/25 assessed", async () => {
-    const results = INPUT.targets.map((target) => row(target.rowId));
+    const results = INPUT.targets.map((_, index) => row(shortKeyOf(index)));
     seatResult = {
       stderr: "",
       structuredOutput: { source: "caller", mode: "strict", status: "valid", data: doc(results) },
@@ -228,8 +235,8 @@ describe("recheck seat yield at the documented input limits", () => {
   });
 
   test("(b) one malformed row among 25 keeps the other 24 — the bad row is named, not the round", async () => {
-    const results = INPUT.targets.map((target) => row(target.rowId));
-    results[7] = { ...row("row-7"), threadId: 1234 };
+    const results = INPUT.targets.map((_, index) => row(shortKeyOf(index)));
+    results[7] = { ...row(shortKeyFor("row-7")), threadId: 1234 };
     seatResult = {
       stderr: "",
       structuredOutput: { source: "caller", mode: "strict", status: "valid", data: doc(results) },
@@ -259,8 +266,8 @@ describe("recheck seat yield at the documented input limits", () => {
   });
 
   test("(b2) a duplicate rowId keeps the first occurrence and drops only the later copy — the round stays ok", async () => {
-    const results = INPUT.targets.map((target) => row(target.rowId));
-    results[RECHECK_MAX_TARGETS - 1] = row("row-0");
+    const results = INPUT.targets.map((_, index) => row(shortKeyOf(index)));
+    results[RECHECK_MAX_TARGETS - 1] = row(shortKeyFor("row-0"));
     seatResult = {
       stderr: "",
       structuredOutput: { source: "caller", mode: "strict", status: "valid", data: doc(results) },
@@ -383,7 +390,7 @@ describe("recheck seat yield at the documented input limits", () => {
   });
 
   test("(n) a child that reports error but yields a valid document keeps the document", async () => {
-    const results = INPUT.targets.map((target) => row(target.rowId));
+    const results = INPUT.targets.map((_, index) => row(shortKeyOf(index)));
     seatResult = {
       stderr: "",
       error: "trailing warning",
@@ -474,7 +481,7 @@ describe("recheck seat yield at the documented input limits", () => {
   });
 
   test("(w) a rejection carrying a valid settled document returns it through the validator", async () => {
-    const results = INPUT.targets.map((target) => row(target.rowId));
+    const results = INPUT.targets.map((_, index) => row(shortKeyOf(index)));
     seatReject = thrownSeatError("isolation merge failed", {
       structuredOutput: { source: "caller", mode: "strict", status: "valid", data: doc(results) },
     });
@@ -505,7 +512,7 @@ describe("the recheck seat's wall clock comes from the anchored tier", () => {
 
   test("(i) the dispatched cap is the tier's clock, not the outer guard", async () => {
     anchorRecheckDeadline(Date.now(), "quick");
-    seatResult = answerAll(INPUT);
+    seatAnswer = answerAll;
     await run();
     expect(seatCalls).toHaveLength(1);
     expect(seatCalls[0]!.maxRuntimeMs).toBe(300_000);
@@ -513,7 +520,7 @@ describe("the recheck seat's wall clock comes from the anchored tier", () => {
 
   test("(j) a late dispatch keeps the contract floor instead of skipping", async () => {
     anchorRecheckDeadline(Date.now() - OUTER_RUNNER_CAP_MS.default + 100_000, "default");
-    seatResult = answerAll(INPUT);
+    seatAnswer = answerAll;
     const { status } = await run();
     expect(status.outcome).not.toBe("skipped");
     expect(seatCalls).toHaveLength(1);
@@ -582,18 +589,19 @@ function addressedRow(rowId: string, slice: EvidenceSlice): Record<string, unkno
 
 describe("the ask fits the seat's context budget", () => {
   test("a max-size round is asked inside the budget, every row still reachable", async () => {
-    seatResult = answerAll(INPUT);
+    seatAnswer = answerAll;
     const { doc: seatDoc, status } = await run();
     expect(seatCalls).toHaveLength(1);
     const assignment = seatCalls[0]!.assignment;
 
     expect(Buffer.byteLength(assignment)).toBeLessThanOrEqual(RECHECK_ASSIGNMENT_MAX_BYTES);
     const asked = askedDocument(assignment);
-    expect(asked.targets.map((target) => target.rowId)).toEqual(INPUT.targets.map((target) => target.rowId));
+    expect(asked.targets.map((target) => target.rowId)).toEqual(INPUT.targets.map((_, index) => shortKeyOf(index)));
     expect(asked.evidence.length).toBeGreaterThan(0);
     expect(asked.evidence.length).toBeLessThan(INPUT.evidence.length);
     for (const slice of asked.evidence) expect(INPUT.evidence).toContainEqual(slice);
     expect(seatDoc?.results).toHaveLength(RECHECK_MAX_TARGETS);
+    expect(seatDoc?.results.map((entry) => entry.rowId)).toEqual(INPUT.targets.map((target) => target.rowId));
     expect(status).toMatchObject({ outcome: "ok", reason: null });
   });
 
@@ -615,7 +623,7 @@ describe("the ask fits the seat's context budget", () => {
       expect(expected[next]).toEqual(slice);
       at = next;
     }
-    expect(asked.targets.map((target) => target.rowId)).toEqual(INPUT.targets.map((target) => target.rowId));
+    expect(asked.targets.map((target) => target.rowId)).toEqual(INPUT.targets.map((_, index) => shortKeyOf(index)));
     expect(new Set(asked.evidence.map((slice) => slice.path)).size).toBe(asked.evidence.length);
   });
 
@@ -681,18 +689,24 @@ describe("the ask fits the seat's context budget", () => {
   test("a citation of a slice the fit omitted drops that row instead of publishing it addressed", async () => {
     let starvedRowId = "";
     seatAnswer = (asked) => {
-      const starved = asked.targets.find(
+      const starvedIndex = asked.targets.findIndex(
         (target) => !asked.evidence.some((slice) => slice.path === target.original.filePath),
       );
-      if (starved === undefined) throw new Error("the fit starved no row");
+      if (starvedIndex < 0) throw new Error("the fit starved no row");
+      const starved = asked.targets[starvedIndex]!;
       const omitted = INPUT.evidence.find(
         (slice) => slice.path === starved.original.filePath && slice.addedNewLines.includes(slice.newStart),
       )!;
-      starvedRowId = starved.rowId;
+      starvedRowId = INPUT.targets[starvedIndex]!.rowId;
       const claimed = asked.targets.map((target) =>
         target.rowId === starved.rowId ? addressedRow(target.rowId, omitted) : row(target.rowId),
       );
-      const full = validateRecheckDoc(doc(claimed), INPUT);
+      const fullClaimed = asked.targets.map((target, index) =>
+        target.rowId === starved.rowId
+          ? addressedRow(INPUT.targets[index]!.rowId, omitted)
+          : row(INPUT.targets[index]!.rowId),
+      );
+      const full = validateRecheckDoc(doc(fullClaimed), INPUT);
       if (!full.ok) throw new Error(full.error);
       if (full.rejected.length > 0) throw new Error(full.rejected[0]!.error);
       return {
@@ -719,14 +733,15 @@ describe("the ask fits the seat's context budget", () => {
     let servedRowId = "";
     let retainedSliceId = "";
     seatAnswer = (asked) => {
-      const served = asked.targets.find((target) =>
+      const servedIndex = asked.targets.findIndex((target) =>
         asked.evidence.some((slice) => slice.path === target.original.filePath),
       );
-      if (served === undefined) throw new Error("the fit served no row");
+      if (servedIndex < 0) throw new Error("the fit served no row");
+      const served = asked.targets[servedIndex]!;
       const retained = asked.evidence.find(
         (slice) => slice.path === served.original.filePath && slice.addedNewLines.includes(slice.newStart),
       )!;
-      servedRowId = served.rowId;
+      servedRowId = INPUT.targets[servedIndex]!.rowId;
       retainedSliceId = retained.id;
       const claimed = asked.targets.map((target) =>
         target.rowId === served.rowId ? addressedRow(target.rowId, retained) : row(target.rowId),
@@ -773,12 +788,12 @@ describe("the ask fits the seat's context budget", () => {
 
 describe("the ask budget is the operator's setting, not a runner constant", () => {
   test("a larger budget retains more slices than the documented default", async () => {
-    seatResult = answerAll(INPUT);
+    seatAnswer = answerAll;
     await run();
     const defaultRetained = askedDocument(seatCalls[0]!.assignment).evidence.length;
     seatCalls.length = 0;
 
-    seatResult = answerAll(INPUT);
+    seatAnswer = answerAll;
     const { status } = await runRecheckSeat({
       session: {} as never,
       input: INPUT,

@@ -27,6 +27,7 @@ import {
   processEvidenceDir,
   pullRequestBaseRefCommand,
   readRecheckCommand,
+  readRecheckHeadCatalogCommand,
   readRecheckStatusCommand,
   readReportCommand,
   runnerCommand,
@@ -112,6 +113,16 @@ describe("gitops command builders", () => {
             rejected_unnamed: 0,
             reason: null,
             error: null,
+          }),
+        },
+        {
+          name: "recheck-head-catalog",
+          maxBytes: RECHECK_FILE_MAX_BYTES,
+          command: (path: string) => readRecheckHeadCatalogCommand(path),
+          fit: JSON.stringify({
+            schema: "mstar.recheck-head-catalog/v1",
+            headSha: "x",
+            slices: [],
           }),
         },
         {

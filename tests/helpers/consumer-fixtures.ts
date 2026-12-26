@@ -18,6 +18,7 @@ import {
   prBodyCommand,
   pullRequestBaseRefCommand,
   readRecheckCommand,
+  readRecheckHeadCatalogCommand,
   readRecheckStatusCommand,
   readReportCommand,
   readTokenUsageCommand,
@@ -34,7 +35,7 @@ import type {
   WriteFileOutcome,
 } from "../../src/pipeline/sandbox";
 import { APPLIED_MODEL_PATH, REVIEW_LEVELS } from "../../packages/shared/src/runtime";
-import { RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
+import { RECHECK_HEAD_CATALOG_PATH, RECHECK_OUTPUT_PATH, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
 import { WORKFLOW_INPUT_MAX_BYTES } from "../../src/review-budget";
 import { syncSplitPair, createMigratedTestD1, type TestD1 } from "../store/helpers";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
@@ -372,6 +373,7 @@ export const RUNNER_CMDS = {
 const DIFF_READ = boundedFileReadCommand(DIFF_PATH, DIFF_PREFETCH_MAX_BYTES);
 const RECHECK_DOC_READ = readRecheckCommand(RECHECK_OUTPUT_PATH);
 const RECHECK_STATUS_READ = readRecheckStatusCommand(RECHECK_STATUS_PATH);
+const RECHECK_HEAD_CATALOG_READ = readRecheckHeadCatalogCommand(RECHECK_HEAD_CATALOG_PATH);
 const REPORT_READ = readReportCommand();
 const APPLIED_MODEL_READ = readReportCommand(APPLIED_MODEL_PATH);
 const TOKEN_USAGE_READ = readTokenUsageCommand();
@@ -437,6 +439,9 @@ export type FakeSandboxState = {
   recheckStatusContent: string | null;
   recheckStatusOverflow: string;
   recheckStatusExitCode: number;
+  recheckHeadCatalogContent: string | null;
+  recheckHeadCatalogOverflow: string;
+  recheckHeadCatalogExitCode: number;
   reportFileContent: string;
   reportFileOverflow: string;
   reportFileExitCode: number;
@@ -534,6 +539,9 @@ export function initialFakeSandboxState(): FakeSandboxState {
     recheckStatusContent: null,
     recheckStatusOverflow: "0",
     recheckStatusExitCode: 0,
+    recheckHeadCatalogContent: null,
+    recheckHeadCatalogOverflow: "0",
+    recheckHeadCatalogExitCode: 0,
     reportFileContent: "",
     reportFileOverflow: "0",
     reportFileExitCode: 0,
@@ -626,6 +634,17 @@ function answerCommand(cmd: string, _opts: unknown, state: FakeSandboxState): Ex
     }
     if (state.recheckStatusContent === null) return { stdout: "", stderr: "no such file", exitCode: 1 };
     return { stdout: `${state.recheckStatusContent}\n${state.recheckStatusOverflow}\n`, stderr: "", exitCode: 0 };
+  }
+  if (cmd === RECHECK_HEAD_CATALOG_READ) {
+    if (state.recheckHeadCatalogExitCode !== 0) {
+      return { stdout: "", stderr: "read failed", exitCode: state.recheckHeadCatalogExitCode };
+    }
+    if (state.recheckHeadCatalogContent === null) return { stdout: "", stderr: "no such file", exitCode: 1 };
+    return {
+      stdout: `${state.recheckHeadCatalogContent}\n${state.recheckHeadCatalogOverflow}\n`,
+      stderr: "",
+      exitCode: 0,
+    };
   }
   if (cmd.startsWith(COMPARE.head) && cmd.endsWith(COMPARE.tail)) {
     if (state.compareExitCode !== 0) return { stdout: "", stderr: "gh failed", exitCode: state.compareExitCode };

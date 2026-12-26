@@ -1,6 +1,10 @@
 
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
-import { RECHECK_FILE_MAX_BYTES, RECHECK_STATUS_PATH } from "../../packages/shared/src/recheck-wire";
+import {
+  RECHECK_FILE_MAX_BYTES,
+  RECHECK_HEAD_CATALOG_PATH,
+  RECHECK_STATUS_PATH,
+} from "../../packages/shared/src/recheck-wire";
 import { REPORT_FILE_MAX_BYTES, REPORT_OUTPUT_PATH } from "../../packages/shared/src/report-wire";
 import { TOKEN_USAGE_MAX_BYTES, TOKEN_USAGE_PATH } from "../../packages/shared/src/token-usage-wire";
 import { shellCommand, type ShellCommand } from "./shell-command";
@@ -405,6 +409,15 @@ export function readRecheckCommand(path: string): ShellCommand {
  * recorded".
  */
 export function readRecheckStatusCommand(path: string = RECHECK_STATUS_PATH): ShellCommand {
+  return readRecheckCommand(path);
+}
+
+/**
+ * Bounded read of the runner's current-HEAD evidence slice sidecar
+ * (`RECHECK_HEAD_CATALOG_PATH`) — the same audited byte-bounded transport as
+ * the recheck document and status reads.
+ */
+export function readRecheckHeadCatalogCommand(path: string = RECHECK_HEAD_CATALOG_PATH): ShellCommand {
   return readRecheckCommand(path);
 }
 

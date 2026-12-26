@@ -525,11 +525,12 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
       findingId: "finding-unprovable",
       original: {
         title: "Unprovable concern",
-        filePath: "src/elsewhere.ts",
-        lineStart: 1,
       },
       nowMs: 2_100,
     });
+    db.raw
+      .prepare(`UPDATE review_findings SET original_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ ...TARGET_ORIGINAL, title: "Unprovable concern", filePath: null, lineStart: null, lineEnd: null }), excludedRowId);
     await seedAssociation(db, "PRRT_thread1");
     const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
 
@@ -1271,9 +1272,12 @@ describe("the recheck ask is FITTED to the operator's assignment budget (§7.3/�
     await seedOpenTarget(catalogDb, {
       rowId: unprovableRowId,
       findingId: "catalog-excluded-finding",
-      original: { filePath: "src/not-in-diff.ts", lineStart: 4, lineEnd: 4, fingerprintHint: "unprovable-fp" },
+      original: { fingerprintHint: "unprovable-fp" },
       nowMs: 1_500,
     });
+    catalogDb.raw
+      .prepare(`UPDATE review_findings SET original_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ ...TARGET_ORIGINAL, filePath: null, lineStart: null, lineEnd: null, fingerprintHint: "unprovable-fp" }), unprovableRowId);
     const [provableRowId] = await seedRotation(catalogDb, 1, 200);
     const catalogConsumer = createReviewConsumer(
       await h.makeEnv({ DB: catalogDb as never }),

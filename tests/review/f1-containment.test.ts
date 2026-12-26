@@ -602,11 +602,18 @@ function recheckInput(): Record<string, unknown> {
   };
 }
 
-function assertSeatSessionPolicy(seatSession: Parameters<typeof spawnDenial>[0]): void {
-  expect(seatSession.getSessionSpawns()).toBe("mstar-review-seat");
-  expect(spawnDenial(seatSession, "mstar-review-seat")).toBeUndefined();
-  for (const denied of ["reviewer", "task", "code-reviewer", "scout", "evil", "evil-plugin"]) {
-    expect(spawnDenial(seatSession, denied), `${denied} must be denied in seat sessions`).toBeDefined();
+function assertSeatSessionPolicy(
+  seatSession: Parameters<typeof spawnDenial>[0],
+  expectedSpawns: string,
+  allowed: readonly string[],
+  denied: readonly string[],
+): void {
+  expect(seatSession.getSessionSpawns()).toBe(expectedSpawns);
+  for (const name of allowed) {
+    expect(spawnDenial(seatSession, name), `${name} must be allowed in seat session`).toBeUndefined();
+  }
+  for (const name of denied) {
+    expect(spawnDenial(seatSession, name), `${name} must be denied in seat session`).toBeDefined();
   }
 }
 
@@ -815,12 +822,12 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(options.enableLsp).toBe(false);
       expect(options.requireYieldTool).toBe(false);
 
-      // Seat sessions may only spawn the runner-installed review seat, and the tool session
-      // forwards the underlying session's spawn policy to runStructuredSubagent.
+      // Seat sessions may only spawn the runner-installed review and recheck seats, and the tool
+      // session forwards the underlying session's spawn policy to runStructuredSubagent.
       const policy = resolveSpawnPolicy(options.spawns as string | undefined);
       expect(policy.enabled).toBe(true);
       expect(policy.defaultAgent).toBe("mstar-review-seat");
-      expect(policy.allowedAgents).toEqual(["mstar-review-seat"]);
+      expect(policy.allowedAgents).toEqual(["mstar-review-seat", "mstar-recheck-seat"]);
 
       const events = quarantineEvents(lines);
       expect(events).toHaveLength(1);
@@ -837,7 +844,12 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
 
       const seatSession = request.session as Parameters<typeof spawnDenial>[0];
       expect(typeof seatSession.getSessionSpawns).toBe("function");
-      assertSeatSessionPolicy(seatSession);
+      assertSeatSessionPolicy(
+        seatSession,
+        "mstar-review-seat,mstar-recheck-seat",
+        ["mstar-review-seat", "mstar-recheck-seat"],
+        ["reviewer", "task", "code-reviewer", "scout", "evil", "evil-plugin"],
+      );
 
       expect(captured.existingSeededAtCreation.filter((path) => discoveryPaths.includes(path))).toEqual([]);
       expect(captured.existingSeededAtCreation).toContain("src/a.ts");
@@ -846,7 +858,7 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
 
       const projectAgents = captured.discoveredAgents.filter((agent) => agent.source === "project");
       expect(projectAgents.map((agent) => agent.name)).toEqual(["mstar-review-seat"]);
-      const allowedQuickNames = new Set(["mstar-review-seat"]);
+      const allowedQuickNames = new Set(["mstar-review-seat", "mstar-recheck-seat"]);
       const allowedQuickTools = new Set<string>([...REVIEW_TOOL_NAMES]);
       for (const agent of captured.discoveredAgents) {
         if (allowedQuickNames.has(agent.name)) {
@@ -899,11 +911,38 @@ describe("F1 containment — PR-supplied project-level discovery", () => {
       expect(structuredSubagentCalls.length).toBeGreaterThanOrEqual(2);
       const seatSessions = new Set<unknown>();
       for (const request of structuredSubagentCalls) {
-        expect(request.agent).toBe("mstar-review-seat");
         seatSessions.add(request.session);
-        assertSeatSessionPolicy(request.session as Parameters<typeof spawnDenial>[0]);
+        if (request.agent === "mstar-recheck-seat") {
+          assertSeatSessionPolicy(
+            request.session as Parameters<typeof spawnDenial>[0],
+            "mstar-recheck-seat",
+            ["mstar-recheck-seat"],
+            ["mstar-review-seat", "reviewer", "task", "code-reviewer", "scout", "evil", "evil-plugin"],
+          );
+        } else {
+          expect(request.agent).toBe("mstar-review-seat");
+          assertSeatSessionPolicy(
+            request.session as Parameters<typeof spawnDenial>[0],
+            "mstar-review-seat",
+            ["mstar-review-seat"],
+            ["mstar-recheck-seat", "reviewer", "task", "code-reviewer", "scout", "evil", "evil-plugin"],
+          );
+        }
       }
       expect(seatSessions.size).toBe(2);
+      const recheckCaptured = created[1]!;
+      expect(recheckCaptured.projectAgentsAtCreation).toEqual(
+        [...DEEP_SEAT_ROLES, "mstar-recheck-seat", "mstar-review-seat"].map((name) => `${name}.md`).sort(),
+      );
+      const recheckAgent = recheckCaptured.discoveredAgents.find((agent) => agent.name === "mstar-recheck-seat");
+      expect(recheckAgent?.source).toBe("project");
+      expect(recheckAgent?.tools).toEqual(["yield"]);
+      const reviewAgent = recheckCaptured.discoveredAgents.find((agent) => agent.name === "mstar-review-seat");
+      expect(reviewAgent?.source).toBe("project");
+      expect(reviewAgent?.tools).toEqual([...REVIEW_TOOL_NAMES]);
+      expect(existsSync(join(worktree, ".omp", "agents", "mstar-recheck-seat.md"))).toBe(false);
+      expect(existsSync(join(worktree, ".omp", "agents", "mstar-review-seat.md"))).toBe(false);
+      expect(readdirSync(join(worktree, ".omp", "agents")).sort()).toEqual(["evil.md"]);
     } finally {
       rmSync(worktree, { recursive: true, force: true });
     }

@@ -1,3 +1,4 @@
+import { readRecheckDoc } from "../../src/pipeline/review-attempt";
 import { beforeEach, describe, expect, test } from "bun:test";
 import { RECHECK_ASSIGNMENT_PROSE_BYTES } from "../../packages/shared/src/recheck-wire";
 import {
@@ -6,6 +7,7 @@ import {
   TARGET_ROW_ID,
   VALID_DIFF,
   VALID_OUTPUT,
+  createFakeSandbox,
   createSeededTestD1,
   recheckDocWith,
   seedAssociation,
@@ -124,7 +126,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
-  test("an empty capture with an empty numstat is a genuinely empty PR: a normal round", async () => {
+  test("an empty capture with an empty numstat is a genuinely empty PR: non-null path target rides with empty evidence", async () => {
     h.sandbox.diffStdout = "";
     h.sandbox.numstatStdout = "";
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
@@ -137,14 +139,17 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     expect(h.logLines.some((l) => l.fields.diff_capture !== undefined)).toBe(false);
+    const writtenInput = await resolvedRunnerInput(h, db) as {
+      recheck?: { targets: Array<{ rowId: string }>; evidence: unknown[] };
+    };
+    expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
+    expect(writtenInput.recheck?.evidence).toEqual([]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (no-evidence)");
     expect(prepared.body).not.toContain("context-incomplete");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
     expect(findingRow.last_assessed_ms).toBeNull();
-    expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
   test("an over-bound capture with a valid retained prefix stays context-incomplete, never a fabricated no-evidence per row", async () => {
@@ -200,7 +205,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
-  test("a row the trusted catalog cannot prove never rides the wire: no-evidence, never budget, never assessed", async () => {
+  test("a target with a non-null filePath absent from the diff rides the wire with empty evidence; a null filePath stays excluded", async () => {
     h.sandbox.diffStdout = VALID_DIFF;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
@@ -215,19 +220,42 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
-    const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
-    expect(writtenInput.recheck).toBeUndefined();
+    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(true);
+    const writtenInput = await resolvedRunnerInput(h, db) as {
+      recheck?: { targets: Array<{ rowId: string }>; evidence: unknown[] };
+    };
+    expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
+    expect(writtenInput.recheck?.evidence).toEqual([]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
-    expect(prepared.body).toContain("unverifiable (no-evidence)");
     expect(prepared.body).not.toContain("unverifiable (budget)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
     expect(findingRow.last_assessed_ms).toBeNull();
-    expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
+
+    // A target with null filePath has no HEAD path to resolve and stays excluded.
+    h = createConsumerHarness();
+    h.sandbox.diffStdout = VALID_DIFF;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const dbNull = await createSeededTestD1();
+    await seedPriorPublication(dbNull);
+    await seedOpenTarget(dbNull);
+    dbNull.raw.prepare(`UPDATE review_findings SET original_json = ? WHERE id = ?`).run(
+      JSON.stringify({ ...TARGET_ORIGINAL, filePath: null }),
+      TARGET_ROW_ID,
+    );
+    await seedAssociation(dbNull, "PRRT_thread1");
+    const consumerNull = createReviewConsumer(await h.makeEnv({ DB: dbNull as never }), h.testLog, h.overrides);
+
+    await consumerNull(h.makeBatch(makePayload()));
+
+    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
+    const nullInput = await resolvedRunnerInput(h, dbNull) as { recheck?: unknown };
+    expect(nullInput.recheck).toBeUndefined();
+    const nullPrepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
+    expect(nullPrepared.body).toContain("unverifiable (no-evidence)");
+    expect(dbNull.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
   test("slices belonging to a budget-excluded row do not ride the recheck input, and the budget is measured without them", async () => {
@@ -630,10 +658,13 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
-    const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (no-evidence)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
+    const writtenInput = await resolvedRunnerInput(h, db) as {
+      recheck?: { targets: Array<{ rowId: string }>; evidence: unknown[] };
+    };
+    // Oversized diff slice is excluded, while the target rides with empty
+    // evidence so the runner can supplement a bounded current-head-window.
+    expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
+    expect(writtenInput.recheck?.evidence).toEqual([]);
   });
   test("a head that fits with its full body carries no truncation marker", async () => {
     h.sandbox.diffStdout = catalogBudgetDiff(1);
@@ -662,6 +693,117 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(runnerInput.recheck.targets[0]!.original.body).toBe(body);
     expect(runnerInput.recheck.targets[0]!.original.body).not.toContain("[... body truncated ...]");
     expect(runnerInput.recheck.evidence).toHaveLength(0);
+  });
+
+  test("shared fake sandbox models empty and populated head-catalog sidecars for legacy full-load readRecheckDoc", async () => {
+    const forgedDoc = {
+      schema: "mstar.recheck/v1",
+      headSha: SHA,
+      results: [
+        {
+          rowId: TARGET_ROW_ID,
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: "head-ev-99",
+            startLine: 1,
+            endLine: 1,
+            quote: "const forged = true;",
+            explanation: "Forged head slice not present in empty catalog.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+      ],
+    };
+    const full = {
+      schema: "mstar.recheck-input/v1" as const,
+      headSha: SHA,
+      targets: [
+        {
+          rowId: TARGET_ROW_ID,
+          findingId: "f-head",
+          original: { ...TARGET_ORIGINAL, mergeClass: "should-fix" as const, filePath: "src/head.ts", lineStart: 1, lineEnd: 1 },
+          firstSeenSha: SHA,
+          lastAssessment: null,
+          associationIds: [],
+        },
+      ],
+      evidence: [],
+      discussion: {
+        items: [],
+        issueCoverage: "complete" as const,
+        issueModelCoverage: "complete" as const,
+        issueDigest: "",
+        capturedMs: 0,
+        threads: [],
+      },
+    };
+    h.sandbox.recheckFileContent = JSON.stringify(forgedDoc);
+    h.sandbox.recheckHeadCatalogContent = JSON.stringify({
+      schema: "mstar.recheck-head-catalog/v1",
+      headSha: SHA,
+      slices: [],
+    });
+
+    const sandbox = createFakeSandbox(h.sandbox);
+    const emptyRead = await readRecheckDoc(sandbox, "m", {
+      headSha: SHA,
+      rowIds: new Set([TARGET_ROW_ID]),
+      full,
+    });
+    expect(emptyRead.docFailure).toBeNull();
+    expect(emptyRead.doc?.results).toEqual([]);
+    expect([...emptyRead.rejected]).toEqual([TARGET_ROW_ID]);
+
+    h.sandbox.recheckHeadCatalogContent = JSON.stringify({
+      schema: "mstar.recheck-head-catalog/v1",
+      headSha: SHA,
+      slices: [
+        {
+          id: "head-ev-1",
+          headSha: SHA,
+          baseSha: SHA,
+          path: "src/head.ts",
+          oldPath: null,
+          kind: "current-head-window",
+          oldStart: 1,
+          oldLines: [],
+          newStart: 1,
+          newLines: ["const guarded = true;"],
+          addedNewLines: [],
+          oldBlobOid: null,
+          headBlobOid: null,
+          absentAtHead: false,
+          complete: true,
+        },
+      ],
+    });
+    h.sandbox.recheckFileContent = JSON.stringify({
+      ...forgedDoc,
+      results: [
+        {
+          ...forgedDoc.results[0]!,
+          evidence: {
+            kind: "current-code",
+            sliceId: "head-ev-1",
+            startLine: 1,
+            endLine: 1,
+            quote: "const guarded = true;",
+            explanation: "Present in runner HEAD window.",
+          },
+        },
+      ],
+    });
+
+    const populatedRead = await readRecheckDoc(sandbox, "m", {
+      headSha: SHA,
+      rowIds: new Set([TARGET_ROW_ID]),
+      full,
+    });
+    expect(populatedRead.docFailure).toBeNull();
+    expect(populatedRead.doc?.results.map((r) => r.rowId)).toEqual([TARGET_ROW_ID]);
+    expect([...populatedRead.rejected]).toEqual([]);
   });
 
 });

@@ -30,6 +30,7 @@ import {
 import { PR_DIFF_PATH, REVIEW_SEATS, RUNNER_MAX_BUDGET_MS, type AgentRuntime, type AgentRuntimeRunInput, type ReviewLevel, type ReviewRunResult } from "../../shared/src/runtime";
 import {
   PUBLICATION_TAIL_MS,
+  RECHECK_AGENT_NAME,
   remainingOuterMs,
   remainingSoftMinutes,
   runRecheckSeat,
@@ -46,6 +47,7 @@ import type { ReviewCoverage } from "../../shared/src/coverage-wire";
 import { RECHECK_MIN_REMAINING_MS, type RecheckDoc } from "../../shared/src/recheck-wire";
 import { logRunnerEvent, runnerEventLine } from "./logging";
 import { applyFindingGrounding } from "./finding-grounding";
+import { formatPrContextFence } from "./pr-context-fence";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../shared/src/budget-exhausted-wire";
 import {
   bucketsFromSession,
@@ -286,6 +288,7 @@ export function buildSessionOptions(opts: {
   fallbackChain?: string[];
   agentDir: string;
   authStorage: AuthStorage;
+  spawns?: string;
 }): CreateAgentSessionOptions {
   return {
     cwd: opts.cwd,
@@ -293,7 +296,7 @@ export function buildSessionOptions(opts: {
     settings: Settings.isolated(baseIsolationSettings(opts.fallbackChain)),
     restrictToolNames: true,
     toolNames: [...REVIEW_TOOL_NAMES],
-    spawns: SEAT_SESSION_SPAWNS,
+    spawns: opts.spawns ?? SEAT_SESSION_SPAWNS,
     disableExtensionDiscovery: true,
     noContextFiles: true,
     rules: [],
@@ -311,7 +314,7 @@ export function buildSessionOptions(opts: {
   };
 }
 
-const SEAT_SESSION_SPAWNS = "mstar-review-seat";
+const SEAT_SESSION_SPAWNS = `mstar-review-seat,${RECHECK_AGENT_NAME}`;
 
 function asToolSession(session: AgentSession, cwd: string, spawns: string): ToolSession {
   return new Proxy(session, {
@@ -802,7 +805,10 @@ function seatAssignment(input: AgentRuntimeRunInput, pluginRoot: string, plan: S
     ...(diffFile === undefined ? {} : { diffFile }),
     budgetRemainingMinutes: dispatchBudgetMinutes(input.level),
   });
-  return `${prompt}\n\n${QUARANTINE_SEAT_NOTICE}`;
+  const prContextFence = formatPrContextFence(input.prContext);
+  const parts = [`${prompt}\n\n${QUARANTINE_SEAT_NOTICE}`];
+  if (prContextFence !== null) parts.push(prContextFence);
+  return parts.join("\n\n");
 }
 
 type SeatGap = { plan: SeatPlan; reason?: string };
@@ -915,12 +921,20 @@ export function mergeSeatOutputs(outputs: readonly SeatOutput[]): MstarReviewFin
 }
 
 const SEAT_AGENT_FILE = "mstar-review-seat.md";
+const RECHECK_AGENT_FILE = "mstar-recheck-seat.md";
 
 async function installSeatAgent(cwd: string): Promise<void> {
   const definition = await readFile(join(import.meta.dir, "seat-agent.md"), "utf8");
   const agentsDir = join(cwd, ".omp", "agents");
   await mkdir(agentsDir, { recursive: true });
   await writeFile(join(agentsDir, SEAT_AGENT_FILE), definition);
+}
+
+async function installRecheckAgent(cwd: string): Promise<void> {
+  const definition = await readFile(join(import.meta.dir, "recheck-agent.md"), "utf8");
+  const agentsDir = join(cwd, ".omp", "agents");
+  await mkdir(agentsDir, { recursive: true });
+  await writeFile(join(agentsDir, RECHECK_AGENT_FILE), definition);
 }
 
 /**
@@ -1203,6 +1217,7 @@ async function deepAssignment(input: AgentRuntimeRunInput, pluginRoot: string): 
   const command = await readFile(join(pluginRoot, "commands", "amazing-pr-review.md"), "utf8");
   const capMinutes = PR_REVIEW_TIER_BUDGETS[input.level].wallClockMinutes;
   const remainingMinutes = dispatchBudgetMinutes(input.level);
+  const prContextFence = formatPrContextFence(input.prContext);
   return [
     "Review budget — the shared soft clock this session must finish inside:",
     `- Tier: \`${input.level}\` — review strength for this session.`,
@@ -1228,6 +1243,7 @@ async function deepAssignment(input: AgentRuntimeRunInput, pluginRoot: string): 
     "",
     "Recon facts:",
     ...input.reconFacts.map((fact) => `- ${fact}`),
+    ...(prContextFence === null ? [] : ["", prContextFence]),
     "",
     `The review worktree is ${input.worktreePath} (read-only clone; your cwd).`,
     "The review seat definitions (code-reviewer / fullstack-dev /",
@@ -1319,9 +1335,9 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
   const cwd = input.worktreePath;
   const wantsRecheck = input.recheck !== undefined;
   const wantsSeatAgent = wantsRecheck || input.prContext !== undefined;
-  const installedFiles: readonly string[] = wantsSeatAgent
-    ? [SEAT_AGENT_FILE, ...DEEP_SEAT_ROLE_FILES]
-    : DEEP_SEAT_ROLE_FILES;
+  const installedFiles: string[] = [...DEEP_SEAT_ROLE_FILES];
+  if (wantsSeatAgent) installedFiles.push(SEAT_AGENT_FILE);
+  if (wantsRecheck) installedFiles.push(RECHECK_AGENT_FILE);
   let session: AgentSession | undefined;
   let recheckSession: AgentSession | undefined;
   let reportSession: AgentSession | undefined;
@@ -1334,6 +1350,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
     installStarted = true;
     await installDeepSeatAgents(cwd, pluginRoot);
     if (wantsSeatAgent) await installSeatAgent(cwd);
+    if (wantsRecheck) await installRecheckAgent(cwd);
     return await withoutGitHubTokenEnv(async () => {
       const created = await createAgentSession(
         deepSessionOptions({
@@ -1350,7 +1367,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       const parentSession = created.session;
       session = parentSession;
 
-      const createSeatSession = async (): Promise<AgentSession> =>
+      const createSeatSession = async (spawns: string): Promise<AgentSession> =>
         (
           await createAgentSession(
             buildSessionOptions({
@@ -1361,6 +1378,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
               fallbackChain: [...input.modelSelectors],
               agentDir: input.agentDir,
               authStorage: input.authStorage,
+              spawns,
             }),
           )
         ).session;
@@ -1393,14 +1411,15 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         else input.signal.addEventListener("abort", abortFlush, { once: true });
       }
       if (input.recheck !== undefined) {
-        const liveRecheckSession = await createSeatSession();
+        const liveRecheckSession = await createSeatSession(RECHECK_AGENT_NAME);
         recheckSession = liveRecheckSession;
         recheckWork = tracedRecheck(
           runRecheckSeat({
-            session: asToolSession(liveRecheckSession, cwd, SEAT_SESSION_SPAWNS),
+            session: asToolSession(liveRecheckSession, cwd, RECHECK_AGENT_NAME),
             input: input.recheck,
             model: seatModelChain(input),
             signal: composeSignal(recheckController, input),
+            worktreePath: cwd,
             ...(input.recheckAssignmentMaxBytes === undefined
               ? {}
               : { assignmentMaxBytes: input.recheckAssignmentMaxBytes }),
@@ -1626,8 +1645,8 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       const report = await tracedReportSeatFor(
         input,
         async () => {
-          reportSession = await createSeatSession();
-          return asToolSession(reportSession, cwd, SEAT_SESSION_SPAWNS);
+          reportSession = await createSeatSession("mstar-review-seat");
+          return asToolSession(reportSession, cwd, "mstar-review-seat");
         },
         envelope,
         settled?.doc ?? null,
@@ -1644,6 +1663,9 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         envelope,
         recheck: settled?.doc ?? null,
         ...(settled !== null ? { recheckStatus: settled.status } : {}),
+        ...(settled?.headSlices !== undefined && settled.headSlices.length > 0
+          ? { recheckHeadSlices: settled.headSlices }
+          : {}),
         report,
         ...(appliedModel === undefined ? {} : { appliedModel }),
         tokenUsage,
@@ -1751,6 +1773,10 @@ export const ompAgentRuntime: AgentRuntime = {
     const pluginRoot = resolveHarnessRoot();
     const skills = await loadHarnessSkills(pluginRoot);
     const cwd = input.worktreePath;
+    const wantsRecheck = input.recheck !== undefined;
+    const installedFiles: readonly string[] = wantsRecheck
+      ? [SEAT_AGENT_FILE, RECHECK_AGENT_FILE]
+      : [SEAT_AGENT_FILE];
     let session: AgentSession | undefined;
     let abortFlush: (() => void) | undefined;
     let quarantine: ProjectDiscoveryQuarantine | undefined;
@@ -1761,6 +1787,7 @@ export const ompAgentRuntime: AgentRuntime = {
       quarantine = await quarantineProjectDiscovery(cwd);
       installStarted = true;
       await installSeatAgent(cwd);
+      if (wantsRecheck) await installRecheckAgent(cwd);
       traceStage("seat_installed");
       const seatModels = seatModelChain(input);
       traceStage("models_resolved");
@@ -1792,6 +1819,7 @@ export const ompAgentRuntime: AgentRuntime = {
                 input: recheckDoc,
                 model: seatModels,
                 signal: composeSignal(recheckController, input),
+                worktreePath: cwd,
                 ...(input.recheckAssignmentMaxBytes === undefined
                   ? {}
                   : { assignmentMaxBytes: input.recheckAssignmentMaxBytes }),
@@ -2056,6 +2084,9 @@ export const ompAgentRuntime: AgentRuntime = {
         ...(coverage === undefined ? {} : { coverage }),
         recheck: settled?.doc ?? null,
         ...(settled !== null ? { recheckStatus: settled.status } : {}),
+        ...(settled?.headSlices !== undefined && settled.headSlices.length > 0
+          ? { recheckHeadSlices: settled.headSlices }
+          : {}),
         report,
         ...(appliedModel === undefined ? {} : { appliedModel }),
         tokenUsage: runTokenUsage(
@@ -2073,7 +2104,7 @@ export const ompAgentRuntime: AgentRuntime = {
           console.error("omp review runtime session dispose failed", error);
         }
       }
-      if (installStarted) await removeInstalledAgents(cwd, [SEAT_AGENT_FILE]);
+      if (installStarted) await removeInstalledAgents(cwd, installedFiles);
       await quarantine?.restore();
     }
   },

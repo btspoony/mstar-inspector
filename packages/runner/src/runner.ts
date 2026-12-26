@@ -137,7 +137,14 @@ import {
 } from "../../shared/src/budget-exhausted-wire";
 import { decodeCredentialPayloadWithMode } from "../../shared/src/credential-payload";
 import { APPLIED_MODEL_PATH, type AppliedModelDoc } from "../../shared/src/runtime";
-import { RECHECK_STATUS_PATH, type RecheckInput, type RecheckStatus } from "../../shared/src/recheck-wire";
+import {
+  RECHECK_HEAD_CATALOG_PATH,
+  RECHECK_STATUS_PATH,
+  type EvidenceSlice,
+  type RecheckHeadCatalog,
+  type RecheckInput,
+  type RecheckStatus,
+} from "../../shared/src/recheck-wire";
 import { isReviewCoverage } from "../../shared/src/coverage-wire";
 import { type PrContext } from "../../shared/src/report-wire";
 import { TOKEN_USAGE_PATH, type TokenUsageBucket, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
@@ -1250,6 +1257,30 @@ export function writeRecheckStatus(
 }
 
 /**
+ * Write the runner-supplemented current-HEAD evidence slices sidecar to `path`
+ * (production: RECHECK_HEAD_CATALOG_PATH; `MSTAR_RECHECK_HEAD_CATALOG_PATH`
+ * redirects it for tests). Best-effort by contract, matching
+ * `writeRecheckStatus`: written on every recheck round, overwriting any stale
+ * or forged file with the current head's slices (including empty catalogs).
+ */
+export function writeRecheckHeadCatalog(
+  headSha: string,
+  slices: readonly EvidenceSlice[],
+  path: string = process.env.MSTAR_RECHECK_HEAD_CATALOG_PATH?.trim() || RECHECK_HEAD_CATALOG_PATH,
+): void {
+  const doc: RecheckHeadCatalog = {
+    schema: "mstar.recheck-head-catalog/v1",
+    headSha,
+    slices: [...slices],
+  };
+  try {
+    writeFileSync(path, JSON.stringify(doc));
+  } catch (error) {
+    console.error(`review: cannot write recheck head catalog ${path}: ${(error as Error).message}`);
+  }
+}
+
+/**
  * The failed round's per-selector disposition, produced by the seat-failover
  * probe's OWN gate walker (one rule, one place). No live context exists at
  * this point, so the context gate is reported as not evaluated rather than
@@ -1469,6 +1500,7 @@ export async function main(
   appliedModelPath: string = APPLIED_MODEL_PATH,
   tokenUsagePath: string = TOKEN_USAGE_PATH,
   signal?: AbortSignal,
+  headCatalogPath: string = process.env.MSTAR_RECHECK_HEAD_CATALOG_PATH?.trim() || RECHECK_HEAD_CATALOG_PATH,
 ): Promise<number> {
   const stoppedCode = (code: number): number => (signal?.aborted === true ? 143 : code);
   let level: string;
@@ -1488,7 +1520,7 @@ export async function main(
     return 2;
   }
   const stale: string[] = [];
-  if (recheckOutPath !== undefined) stale.push(recheckOutPath, statusPath);
+  if (recheckOutPath !== undefined) stale.push(recheckOutPath, statusPath, headCatalogPath);
   if (reportOutPath !== undefined) stale.push(reportOutPath);
   stale.push(appliedModelPath);
   for (const path of stale) {
@@ -1580,7 +1612,7 @@ export async function main(
     }
 
     try {
-      const { envelope, coverage, recheck, recheckStatus, report, appliedModel, tokenUsage } = await runtime.runReview(input);
+      const { envelope, coverage, recheck, recheckStatus, recheckHeadSlices, report, appliedModel, tokenUsage } = await runtime.runReview(input);
       if (appliedModel === undefined) {
         try {
           rmSync(appliedModelPath, { force: true });
@@ -1618,6 +1650,7 @@ export async function main(
           console.error(`review: cannot write recheck output ${recheckOutPath}: ${(error as Error).message}`);
           return 1;
         }
+        writeRecheckHeadCatalog(recheck.headSha, recheckHeadSlices ?? [], headCatalogPath);
       }
       if (reportOutPath !== undefined && report !== null) {
         try {

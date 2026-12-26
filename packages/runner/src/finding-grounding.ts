@@ -111,7 +111,30 @@ const AMBIGUOUS_BASENAMES: Record<string, true> = {
 const LEADING_WRAPPERS = /^[`"'(\s]+/;
 const TRAILING_WRAPPERS = /[`"')\]},.;:\s]+$/;
 const LINE_SUFFIX = /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?(?::\d+)?)$/;
+const LINE_RANGE_SUFFIX = /(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?(?::\d+)?)$/;
 const IP_WITH_OPTIONAL_PORT = /^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/;
+
+type LineRange = { lineStart: number; lineEnd: number };
+type CandidateDetail = { path: string; lineRange: LineRange | null; source: "evidence" | "other" };
+
+function parseLineRange(raw: string): LineRange | null {
+  let value = stripMarkdownEmphasis(raw).trim();
+  for (let i = 0; i < 3; i += 1) {
+    const next = value.replace(LEADING_WRAPPERS, "").replace(TRAILING_WRAPPERS, "");
+    if (next === value) break;
+    value = next;
+  }
+  const match = LINE_RANGE_SUFFIX.exec(value);
+  if (match === null) return null;
+  const startRaw = match[1] ?? match[3];
+  const endRaw = match[2] ?? match[4] ?? startRaw;
+  if (startRaw === undefined || endRaw === undefined) return null;
+  const lineStart = Number.parseInt(startRaw, 10);
+  const lineEnd = Number.parseInt(endRaw, 10);
+  if (!Number.isSafeInteger(lineStart) || !Number.isSafeInteger(lineEnd)) return null;
+  if (lineStart < 1 || lineEnd < lineStart) return null;
+  return { lineStart, lineEnd };
+}
 
 function basenameOf(path: string): string {
   const slash = path.lastIndexOf("/");
@@ -589,17 +612,59 @@ function isGroundedPath(
   return false;
 }
 
+function resolveCanonicalPath(
+  path: string,
+  files: ReadonlySet<string>,
+  basenameToUnique: ReadonlyMap<string, string | null>,
+): string | null {
+  if (files.has(path)) return path;
+  if (!path.includes("/")) return basenameToUnique.get(path) ?? null;
+  if ((path.startsWith("a/") || path.startsWith("b/")) && files.has(path.slice(2))) {
+    return path.slice(2);
+  }
+  return null;
+}
+
+function resolveFallbackCitation(
+  candidateDetails: readonly CandidateDetail[],
+  files: ReadonlySet<string>,
+  basenameToUnique: ReadonlyMap<string, string | null>,
+): { path: string; lineRange: LineRange | null } | null {
+  for (const candidate of candidateDetails) {
+    const canonical = resolveCanonicalPath(candidate.path, files, basenameToUnique);
+    if (canonical !== null) return { path: canonical, lineRange: candidate.lineRange };
+  }
+  return null;
+}
+
+function enrichFinding(
+  finding: MstarReviewFinding,
+  resolved: { path: string; lineRange: LineRange | null },
+): MstarReviewFinding {
+  const next: MstarReviewFinding = { ...finding, file_path: resolved.path };
+  if (finding.line_start == null && resolved.lineRange !== null) {
+    if (finding.line_end == null) {
+      next.line_start = resolved.lineRange.lineStart;
+      next.line_end = resolved.lineRange.lineEnd;
+    } else if (resolved.lineRange.lineStart <= finding.line_end) {
+      next.line_start = resolved.lineRange.lineStart;
+    }
+  }
+  return next;
+}
+
 function extractFindingCitations(
   finding: MstarReviewFinding,
   worktreePath: string,
 ): {
   explicit: string | null;
   candidates: string[];
+  candidateDetails: CandidateDetail[];
 } {
   const explicit =
     typeof finding.file_path === "string" && finding.file_path.trim() !== "" ? finding.file_path : null;
   const evidenceTokens: Token[] = [];
-  const otherTexts: string[] = [finding.title];
+  const otherTexts: string[] = [];
   for (const section of parseSections(finding.body)) {
     const label = section.label ?? "";
     if (label.toLowerCase() === "evidence") {
@@ -608,20 +673,32 @@ function extractFindingCitations(
       otherTexts.push(section.lines.join("\n"));
     }
   }
-  const seen = new Set<string>();
+  otherTexts.push(finding.title);
+  const byPath = new Map<string, CandidateDetail>();
   const candidates: string[] = [];
-  const push = (path: string | null): void => {
-    if (path === null || seen.has(path)) return;
-    seen.add(path);
+  const candidateDetails: CandidateDetail[] = [];
+  const push = (path: string | null, rawToken: string, source: "evidence" | "other"): void => {
+    if (path === null) return;
+    const lineRange = parseLineRange(rawToken);
+    const existing = byPath.get(path);
+    if (existing !== undefined) {
+      if (existing.lineRange === null && lineRange !== null && existing.source === source) {
+        existing.lineRange = lineRange;
+      }
+      return;
+    }
+    const detail: CandidateDetail = { path, lineRange, source };
+    byPath.set(path, detail);
     candidates.push(path);
+    candidateDetails.push(detail);
   };
   for (const { token, quoted } of evidenceTokens) {
-    push(classifyCitation(token, quoted, "evidence", worktreePath));
+    push(classifyCitation(token, quoted, "evidence", worktreePath), token, "evidence");
   }
   for (const { token, quoted } of tokensFromText(otherTexts.join("\n"))) {
-    push(classifyCitation(token, quoted, "strict", worktreePath));
+    push(classifyCitation(token, quoted, "strict", worktreePath), token, "other");
   }
-  return { explicit, candidates };
+  return { explicit, candidates, candidateDetails };
 }
 
 export function groundFindings(
@@ -631,9 +708,12 @@ export function groundFindings(
   const { files, readable } = buildGroundedFileSet(opts.worktreePath, opts.diffPath);
   if (!readable) return { status: "unavailable", findings: [...findings], dropped: [] };
   const basenames = new Set<string>();
+  const basenameToUnique = new Map<string, string | null>();
   const directories = new Set<string>();
   for (const file of files) {
-    basenames.add(basenameOf(file));
+    const base = basenameOf(file);
+    basenames.add(base);
+    basenameToUnique.set(base, basenameToUnique.has(base) ? null : file);
     for (let slash = file.indexOf("/"); slash !== -1; slash = file.indexOf("/", slash + 1)) {
       directories.add(file.slice(0, slash));
     }
@@ -641,7 +721,10 @@ export function groundFindings(
   const kept: MstarReviewFinding[] = [];
   const dropped: DroppedFinding[] = [];
   for (const finding of findings) {
-    const { explicit: rawExplicit, candidates } = extractFindingCitations(finding, opts.worktreePath);
+    const { explicit: rawExplicit, candidates, candidateDetails } = extractFindingCitations(
+      finding,
+      opts.worktreePath,
+    );
     if (rawExplicit !== null) {
       const normalized = normalizeCitation(rawExplicit, opts.worktreePath);
       const grounded =
@@ -662,6 +745,13 @@ export function groundFindings(
     ) {
       dropped.push({ finding, paths: candidates });
       continue;
+    }
+    if (rawExplicit === null) {
+      const fallback = resolveFallbackCitation(candidateDetails, files, basenameToUnique);
+      if (fallback !== null) {
+        kept.push(enrichFinding(finding, fallback));
+        continue;
+      }
     }
     kept.push(finding);
   }
@@ -722,7 +812,18 @@ export function applyFindingGrounding(
   opts: { worktreePath: string; diffPath?: string },
 ): MstarReviewV1 {
   const outcome = groundFindings(envelope.findings, opts);
-  if (outcome.dropped.length === 0) return envelope;
+  const enriched =
+    outcome.findings.length !== envelope.findings.length ||
+    outcome.findings.some((finding, index) => finding !== envelope.findings[index]);
+  if (outcome.dropped.length === 0 && !enriched) return envelope;
+  if (outcome.dropped.length === 0) {
+    return synthesizeReview({
+      findings: outcome.findings,
+      ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
+      ...(envelope.target !== undefined ? { target: envelope.target } : {}),
+      ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+    });
+  }
   const blockingCount = outcome.dropped.filter(
     (entry) => entry.finding.mergeClass === "must-fix" || entry.finding.mergeClass === "should-fix",
   ).length;
