@@ -632,6 +632,240 @@ describe("the restart round trip", () => {
   });
 });
 
+describe("same-attempt Check resumption after an isolate recycle (spec §7.9a)", () => {
+  const OTHER_ATTEMPT_ID = "attempt-4b-other";
+
+  function realLifecycle(db: TestD1, onTerminalUpdate?: (params: { conclusion?: unknown }) => Promise<void>) {
+    const octokit = {
+      rest: {
+        checks: {
+          create: async (params: { name: string; head_sha: string; external_id: string }) => {
+            return {
+              data: {
+                id: 4242,
+                name: params.name,
+                head_sha: params.head_sha,
+                external_id: params.external_id,
+                status: "queued",
+                conclusion: null,
+                app: { id: 424242 },
+              },
+            };
+          },
+          update: async (params: { conclusion?: unknown; output?: unknown }) => {
+            if (params.conclusion !== undefined) await onTerminalUpdate?.(params);
+            const row = db.raw
+              .prepare("SELECT external_id, head_sha FROM review_checks WHERE check_run_id = ? ORDER BY created_ms DESC LIMIT 1")
+              .get(4242) as { external_id: string; head_sha: string } | null;
+            return {
+              data: {
+                id: 4242,
+                name: CHECK_NAME,
+                head_sha: row?.head_sha ?? SHA,
+                external_id: row?.external_id ?? "",
+                status: params.conclusion === undefined ? "in_progress" : "completed",
+                conclusion: params.conclusion ?? null,
+                output: params.output,
+                app: { id: 424242 },
+              },
+            };
+          },
+          get: async () => {
+            throw new Error("no get expected");
+          },
+          listForRef: async () => {
+            throw new Error("no list expected");
+          },
+        },
+      },
+    } as ChecksOctokit;
+    const adapter = createChecksAdapter({
+      db: db as never,
+      nowMs: () => Date.now(),
+      getOctokit: async () => octokit,
+    });
+    return createCheckLifecycle({
+      db: db as never,
+      nowMs: () => Date.now(),
+      getAdapter: () => adapter,
+      getCheckGate: async () => ({ minScore: 0, passVerdicts: ["needs fixes"] }),
+    });
+  }
+
+  async function prepareLiveConsumerCheck() {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify({
+      ...VALID_OUTPUT,
+      tally: {
+        verdict: "needs fixes",
+        scorePct: 90,
+        tally: { mustFix: 0, shouldFix: 1, nit: 0 },
+        chatHeader: "h",
+      },
+    });
+    const ref = { ...makeRef(payload), checkClaimSha: SHA };
+    deps.checks = realLifecycle(db);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+    const handle = deps.checkSettlements.get(ATTEMPT_ID)?.handle ?? null;
+    if (handle === null) throw new Error("prepare did not claim its Check");
+    return { db, payload, ref, prepared, checkId: handle.attemptId, lease: handle.lease };
+  }
+
+  test("a fresh isolate resumes settlement of the SAME attempt inline without check_owed_ms", async () => {
+    const { db, ref, prepared, checkId, lease } = await prepareLiveConsumerCheck();
+    const claimed = db.raw
+      .prepare(
+        `SELECT holder, lease_epoch, lease_until_ms, execution_deadline_ms, create_state, check_run_id, desired
+           FROM review_checks WHERE id = ?`,
+      )
+      .get(checkId) as {
+      holder: string | null;
+      lease_epoch: number;
+      lease_until_ms: number | null;
+      execution_deadline_ms: number;
+      create_state: string;
+      check_run_id: number | null;
+      desired: string;
+    };
+    expect(claimed.holder).toBe(`consumer:attempt:${ATTEMPT_ID}`);
+    expect(claimed.lease_epoch).toBe(1);
+    expect(claimed.lease_until_ms).toBe(ref.deadlineMs);
+    expect(claimed.execution_deadline_ms).toBe(ref.deadlineMs);
+    expect(claimed.create_state).toBe("known");
+    expect(claimed.check_run_id).toBe(4242);
+    expect(claimed.desired).toBe("in_progress");
+
+    const { deps: reviewing } = await makeDeps({ db });
+    await reviewAttempt(reviewing, ref, prepared);
+    const { deps: collecting } = await makeDeps({ db });
+    const collected = await collectAttempt(collecting, ref, prepared);
+    if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
+
+    const staleWrites: boolean[] = [];
+    const publishing = await makeDeps({ db });
+    expect(publishing.deps.checkSettlements.size).toBe(0);
+    publishing.deps.checks = realLifecycle(db, async () => {
+      staleWrites.push(await releaseCheckClaim(db as never, checkId, lease, Date.now()));
+    });
+
+    const published = await publishAttempt(publishing.deps, ref, collected.collected.publicationId);
+    expect(published).toMatchObject({ outcome: { kind: "ok" } });
+
+    const settled = db.raw
+      .prepare(
+        `SELECT holder, lease_epoch, lease_until_ms, execution_deadline_ms, desired, observed, terminal_ms
+           FROM review_checks WHERE id = ?`,
+      )
+      .get(checkId) as {
+      holder: string | null;
+      lease_epoch: number;
+      lease_until_ms: number | null;
+      execution_deadline_ms: number;
+      desired: string;
+      observed: string;
+      terminal_ms: number | null;
+    };
+    expect(settled.holder).toBeNull();
+    expect(settled.lease_until_ms).toBeNull();
+    expect(settled.lease_epoch).toBe(lease.epoch + 1);
+    expect(settled.execution_deadline_ms).toBe(ref.deadlineMs);
+    expect(settled.desired).toBe("success");
+    expect(settled.observed).toBe("success");
+    expect(settled.terminal_ms).not.toBeNull();
+    expect(staleWrites).toEqual([false]);
+
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(launch.check_owed_ms).toBeNull();
+  });
+
+  test("a DIFFERENT attempt resuming against the active consumer:attempt lease is refused untouched", async () => {
+    const { db, payload, ref, checkId, lease } = await prepareLiveConsumerCheck();
+    const frozen = db.raw
+      .prepare("SELECT attempt_key, attempt_generation FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { attempt_key: string; attempt_generation: number };
+
+    const other = await makeDeps({ db });
+    expect(other.deps.checkSettlements.size).toBe(0);
+    other.deps.checks = realLifecycle(db);
+    const otherSettlement = createCheckSettlement({
+      deps: other.deps,
+      payload,
+      attemptId: OTHER_ATTEMPT_ID,
+      checkBudgets: null,
+      deadlineMs: ref.deadlineMs,
+    });
+    expect(
+      await otherSettlement.begin(SCOPE, 424242, SHA, {
+        key: frozen.attempt_key,
+        generation: frozen.attempt_generation,
+      }),
+    ).toBeNull();
+
+    const row = db.raw
+      .prepare("SELECT holder, lease_epoch, lease_until_ms, terminal_ms, desired FROM review_checks WHERE id = ?")
+      .get(checkId) as {
+      holder: string | null;
+      lease_epoch: number;
+      lease_until_ms: number | null;
+      terminal_ms: number | null;
+      desired: string;
+    };
+    expect(row.holder).toBe(`consumer:attempt:${ATTEMPT_ID}`);
+    expect(row.lease_epoch).toBe(lease.epoch);
+    expect(row.lease_until_ms).toBe(lease.untilMs);
+    expect(row.terminal_ms).toBeNull();
+    expect(row.desired).toBe("in_progress");
+  });
+
+  test("a resumed step with no frozen attempt identity claims nothing and leaves the lease untouched", async () => {
+    const { db, ref, prepared, checkId, lease } = await prepareLiveConsumerCheck();
+    const { deps: reviewing } = await makeDeps({ db });
+    await reviewAttempt(reviewing, ref, prepared);
+    const { deps: collecting } = await makeDeps({ db });
+    const collected = await collectAttempt(collecting, ref, prepared);
+    if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
+
+    db.raw
+      .prepare("UPDATE review_launches SET attempt_key = NULL, attempt_generation = NULL WHERE attempt_id = ?")
+      .run(ATTEMPT_ID);
+
+    let terminalUpdates = 0;
+    const publishing = await makeDeps({ db });
+    publishing.deps.checks = realLifecycle(db, async () => {
+      terminalUpdates += 1;
+    });
+    const published = await publishAttempt(publishing.deps, ref, collected.collected.publicationId);
+    expect(published).toMatchObject({ outcome: { kind: "ok" } });
+
+    expect(terminalUpdates).toBe(0);
+    const row = db.raw
+      .prepare("SELECT holder, lease_epoch, lease_until_ms, terminal_ms, desired FROM review_checks WHERE id = ?")
+      .get(checkId) as {
+      holder: string | null;
+      lease_epoch: number;
+      lease_until_ms: number | null;
+      terminal_ms: number | null;
+      desired: string;
+    };
+    expect(row.holder).toBe(`consumer:attempt:${ATTEMPT_ID}`);
+    expect(row.lease_epoch).toBe(lease.epoch);
+    expect(row.lease_until_ms).toBe(lease.untilMs);
+    expect(row.terminal_ms).toBeNull();
+    expect(row.desired).toBe("in_progress");
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(launch.check_owed_ms).toBeNull();
+  });
+});
+
 describe("§7.9a condition 2 — the no-Check lane's post-apply line batch", () => {
   test("foreground and recovery share one dispatch intent; the batch lands once even after its claim lapses", async () => {
     const { deps, db } = await makeDeps();
@@ -1403,6 +1637,55 @@ describe("the owed Check mark", () => {
     expect(launch.check_generation).toBe(row.generation);
     expect(launch.check_owed_ms).toBeGreaterThan(Date.now());
     expect((await readPublication(db as never, collected.collected.publicationId))?.proof).not.toBeNull();
+  });
+
+  test("a no-settlement publisher releases its own live consumer lease once the create is known", async () => {
+    const { db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const { prepared, row } = await preparedWithIdentity(db, ref);
+    db.raw
+      .prepare(
+        "UPDATE review_checks SET holder = ?, create_state = 'known', check_run_id = 4242, desired = 'in_progress', lease_until_ms = ? WHERE id = ?",
+      )
+      .run(`consumer:attempt:${ATTEMPT_ID}`, Date.now() + 600_000, row.id);
+    const { deps: reviewing } = await makeDeps({ db });
+    await reviewAttempt(reviewing, ref, prepared);
+    const { deps: collecting } = await makeDeps({ db });
+    const collected = await collectAttempt(collecting, ref, prepared);
+    if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
+
+    const publishing = await makeDeps({ db });
+    publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({
+      outcome: { kind: "ok" },
+    });
+
+    const check = db.raw
+      .prepare(
+        "SELECT holder, lease_until_ms, desired, check_run_id, create_state, terminal_ms FROM review_checks WHERE id = ?",
+      )
+      .get(row.id) as {
+      holder: string | null;
+      lease_until_ms: number | null;
+      desired: string;
+      check_run_id: number | null;
+      create_state: string;
+      terminal_ms: number | null;
+    };
+    expect(check.holder).toBeNull();
+    expect(check.lease_until_ms).toBeNull();
+    expect(check.desired).toBe("in_progress");
+    expect(check.check_run_id).toBe(4242);
+    expect(check.create_state).toBe("known");
+    expect(check.terminal_ms).toBeNull();
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(launch.check_owed_ms).not.toBeNull();
   });
 
   test("the mark uses the ROW's frozen identity, never a recomputation", async () => {
@@ -7206,6 +7489,7 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
         return HANDLE;
       },
       abandon: async () => false,
+      beginForSettlement: async () => null,
       terminalize: async () => {
         concluded.push("terminalize");
       },

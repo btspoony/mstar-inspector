@@ -857,6 +857,13 @@ export async function claimCheckRecovery(
  * from the attach's own holder is refused by the same fence every other
  * mutation uses.
  *
+ * A THIRD shape is adoptable only when the caller passes `sameAttempt`: the
+ * SAME review attempt resuming its own live `consumer:attempt:<id>` lease after
+ * an isolate recycle, and only while the row's frozen `(attempt_key, generation)`
+ * still matches. Duplicate deliveries and different attempts carry no matching
+ * `sameAttempt` and stay refused; the epoch bump fences the stale pre-recycle
+ * writer.
+ *
  * `execution_deadline_ms` is NARROWED here to the adopted lease: the attach
  * window is long only so a queued message can still find its run, while the
  * execution window is whatever the caller passes as `executionDeadlineMs` —
@@ -871,6 +878,13 @@ export async function adoptReleasedCheckAttempt(
     holder: string;
     executionDeadlineMs: number;
     nowMs: number;
+    /**
+     * The SAME review attempt resuming its own live consumer lease after an
+     * isolate recycle. Only when supplied (and matching the row's frozen
+     * attempt_key + generation) may the active `consumer:attempt:<id>` holder be
+     * adopted; duplicate deliveries and different attempts never pass it.
+     */
+    sameAttempt?: { attemptId: string; key: string; generation: number };
   },
 ): Promise<Lease | null> {
   if (input.holder.length === 0) {
@@ -879,6 +893,10 @@ export async function adoptReleasedCheckAttempt(
   if (input.executionDeadlineMs <= input.nowMs) {
     throw new Error("review-checks: execution deadline must be after the adoption time");
   }
+  const sameAttemptArm =
+    input.sameAttempt === undefined
+      ? ""
+      : " OR (holder = ? AND attempt_key = ? AND generation = ? AND lease_until_ms > ?)";
   const adopted = await db
     .prepare(
       `UPDATE review_checks
@@ -892,7 +910,7 @@ export async function adoptReleasedCheckAttempt(
           AND execution_deadline_ms > ?
           AND (
             (holder IS NULL AND lease_until_ms IS NULL)
-            OR (holder LIKE 'delivery:%' AND lease_until_ms > ? AND updated_ms <= ?)
+            OR (holder LIKE 'delivery:%' AND lease_until_ms > ? AND updated_ms <= ?)${sameAttemptArm}
           )`,
     )
     .bind(
@@ -905,6 +923,14 @@ export async function adoptReleasedCheckAttempt(
       input.nowMs,
       input.nowMs,
       input.nowMs - CHECK_ATTACH_HOLDER_STALE_MS,
+      ...(input.sameAttempt === undefined
+        ? []
+        : [
+            `consumer:attempt:${input.sameAttempt.attemptId}`,
+            input.sameAttempt.key,
+            input.sameAttempt.generation,
+            input.nowMs,
+          ]),
     )
     .run();
   if (adopted.meta.changes !== 1) return null;

@@ -893,6 +893,7 @@ export type CheckLifecycleHooks = {
     latch?: CheckBeginLatch;
     botId?: string;
     noTerminal?: boolean;
+    reviewAttemptId?: string;
   }): Promise<CheckHandle | null>;
   beginForSettlement?(input: {
     scope: Scope;
@@ -3318,6 +3319,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           executionDeadlineMs: deadlineMs,
           latch: beginLatch,
           botId: payload.botRef.botId,
+          reviewAttemptId: attemptId,
           ...(expect === undefined ? {} : { expect }),
           ...(options?.noTerminal === true ? { noTerminal: true } : {}),
         }),
@@ -3581,6 +3583,7 @@ async function noteOwedCheck(
   ref: AttemptRef,
   headSha: string,
   checkAttemptId?: string,
+  releaseLease?: boolean,
 ): Promise<boolean> {
   const scope = scopeOf(ref.payload);
   if (scope === undefined || deps.checks === undefined) return false;
@@ -3591,11 +3594,14 @@ async function noteOwedCheck(
     }
     return false;
   }
+  const nowMs = Date.now();
   const owed = await noteCheckOwed(deps.env.DB, {
     attemptId: ref.attemptId,
     checkKey: identity.key,
     checkGeneration: identity.generation,
-    dueMs: Date.now() + CHECK_BACKOFF_MS[0]!,
+    dueMs: nowMs + CHECK_BACKOFF_MS[0]!,
+    nowMs,
+    releaseLease: releaseLease ?? checkAttemptId === undefined,
   });
   if (!owed) return false;
   deps.log.warn(
@@ -6404,7 +6410,7 @@ async function collectPhase(
     } else {
       await check?.terminalize(degradedOutcome.publicationId, "publication-unknown");
       if (degradedOutcome.phase === "confirmed") {
-        await noteOwedCheck(deps, ref, headSha, check?.handle?.attemptId);
+        await noteOwedCheck(deps, ref, headSha, degradedCheckAttemptId, check === undefined);
         await settleAttemptPublication(deps, attemptId, fields, ["publication"]);
         try {
           await deps.failureStore.reclassify({
@@ -7358,7 +7364,7 @@ async function publishPhase(
   }
 
   await check?.terminalize(stagedId, "publication-unknown");
-  const checkOwed = await noteOwedCheck(deps, ref, headSha, check?.handle?.attemptId);
+  const checkOwed = await noteOwedCheck(deps, ref, headSha, checkAttemptId, check === undefined);
   await settleAttemptPublication(deps, attemptId, fields, ["publication"]);
   // The review is published and applied. What is NOT settled is the Check: its
   // own obligation mark is the reconciler's entry, so this conclusion is owed.
