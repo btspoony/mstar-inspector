@@ -1,0 +1,409 @@
+# Feature: Stateless Remote MCP Server
+
+## Scope
+
+Workspace-scoped, read-only remote Model Context Protocol (MCP) access to review data in `mstar-inspector`. External MCP clients connect over stateless Streamable HTTP to `/mcp` with a workspace bearer token and call six read-only tools covering repositories, pull requests, reviews, open findings, agent fix prompts, and quality insights. Workspace owners and admins mint, list, and revoke tokens from Workspace Settings; tokens are stored encrypted at rest with a one-way hash for lookup and revoked immediately.
+
+Non-goals:
+
+- No OAuth 2.1 flow, OAuth client registration, or RFC 9728 `/.well-known/oauth-protected-resource` metadata. Authentication is static bearer tokens only (`WWW-Authenticate: Bearer` carries no resource metadata).
+- No write or mutation tools (no review rerun, settings writes, or repository mutations).
+- No Durable Objects, no MCP session state (`Mcp-Session-Id` is neither issued nor required), and no server-initiated SSE stream (`GET /mcp` returns `405`).
+- No new runtime npm dependency: the endpoint is Hono plus Zod (already a project dependency) speaking JSON-RPC 2.0 directly.
+
+## Endpoint and Wrangler routing
+
+- **Endpoint URL:** `POST /mcp` (canonical production URL `https://inspector.mstar.page/mcp`). The trailing-slash boundary `POST /mcp/` runs the exact same handler.
+- **Worker mount:** `mcpApp` (`src/mcp/index.ts`) is mounted on the root Worker Hono app (`app.route("/", mcpApp)` in `src/worker/index.ts`) after `opsCommercialApp` and before `trailingSlashRedirect()` and `spaDispatch()`. It is reachable in both SaaS and self-hosted deployments and never falls through to SPA HTML serving or `/dashboard/login`.
+- **Wrangler configuration (`wrangler.jsonc`):**
+  - Both top-level `assets.run_worker_first` and `env.production.assets.run_worker_first` include `"/mcp*"` (placed after `"/api/ops/*"` and before `"/"`). Requests to `/mcp*` therefore invoke the Worker instead of short-circuiting to static assets.
+  - `env.production.routes` includes `{ "pattern": "inspector.mstar.page/mcp*", "zone_name": "mstar.page" }` so the route wins longest-match over the marketing Worker route on `inspector.mstar.page/*`. The route-count comment reflects ten patterns.
+  - `containers` configuration is unchanged.
+- **No session, CSRF, or cookie coupling on `/mcp`:** `/mcp` does not use dashboard cookies, `sameOriginGuard`, or CSRF checks; it relies solely on `Authorization: Bearer <token>`.
+
+## Authentication and token lifecycle
+
+### Bearer token format and verification
+
+Clients send `Authorization: Bearer msm_<43-char base64url>` (header scheme `Bearer` is case-insensitive; surrounding whitespace is trimmed, and the token itself must contain no whitespace). Minted secrets are `msm_` followed by base64url encoding of 32 cryptographically random bytes.
+
+Every `/mcp` request re-authenticates from scratch (stateless, no auth cache):
+
+1. `Authorization` header missing or malformed → reject.
+2. `DASHBOARD_ENCRYPTION_KEY` (the secretbox master key) is missing/invalid, or `env.DB` is absent → server configuration error, HTTP `503` with `{ "error": "mcp_unconfigured" }` (not `401`).
+3. Compute the SHA-256 hex digest of the presented token and look up `workspace_mcp_tokens` by unique `token_hash` (indexed O(1) lookup).
+4. Require a row to exist and `revoked_at` to be `NULL`; otherwise reject.
+5. Decrypt `secret_enc` with `createSecretbox(DASHBOARD_ENCRYPTION_KEY)` under the row-bound additional authenticated data (AAD) `workspace_mcp_tokens.secret_enc:<id>`. Any decryption failure or mismatch between decrypted plaintext and presented token (checked with a constant-time byte comparison) → reject. Moving ciphertext to another row fails AAD verification.
+6. Require the token's `scopes_json` array to include `"read"`; otherwise reject.
+7. Best-effort update `last_used_at` when it is unset or at least 60 seconds old (`LAST_USED_THROTTLE_MS = 60_000`); a failed touch write never fails authentication.
+
+On success, the authenticated context carries `workspaceId` (from the token row), `tokenId`, and `scopes` (all minted tokens have `scopes: ["read"]`).
+
+### Storage and schema
+
+Migration `0181_workspace_mcp_tokens.sql` creates `workspace_mcp_tokens` with a foreign key `workspace_id -> workspaces(id)` and no seed rows:
+
+| Column | Meaning |
+|---|---|
+| `id` | UUID primary key (`crypto.randomUUID()`) |
+| `workspace_id` | Owning workspace ID; sole source of workspace scope |
+| `label` | Human label, trimmed, 1–64 characters |
+| `secret_enc` | AES-256-GCM secretbox envelope under AAD `workspace_mcp_tokens.secret_enc:<id>` |
+| `token_hash` | SHA-256 hex of the plaintext secret; `UNIQUE` |
+| `fingerprint` | Metadata display fingerprint `sha256:<first 12 hex chars of SHA-256>` |
+| `scopes_json` | JSON array of scopes; always `["read"]` |
+| `created_by`, `created_at` | Creator GitHub login and ISO creation timestamp |
+| `last_used_at` | Last successful authentication timestamp (throttled updates), or `NULL` |
+| `revoked_at`, `revoked_by` | Revocation timestamp and revoker GitHub login when revoked, else `NULL` |
+
+Index `workspace_mcp_tokens_active` on `(workspace_id, revoked_at, created_at)` supports the active-cap count and active-first listing.
+
+### Active cap, listing, and immediate revocation
+
+- **Active cap:** at most **10** simultaneously active tokens per workspace (`MAX_ACTIVE_MCP_TOKENS_PER_WORKSPACE = 10`). Minting uses a conditional `INSERT ... SELECT ... WHERE (SELECT COUNT(*) FROM workspace_mcp_tokens WHERE workspace_id = ? AND revoked_at IS NULL) < 10`, so concurrent mints cannot exceed the cap. An 11th active token fails with `limit_reached` (HTTP `409` from the settings API). Revoked tokens do not count toward the cap.
+- **Plaintext shown once:** the plaintext secret is returned only in the successful mint response and the one-time UI reveal. It is never written to logs or stored unencrypted, and subsequent list/read responses never include `secret`, `secret_enc`, or `token_hash`.
+- **Metadata listing:** up to 100 rows (`WORKSPACE_MCP_TOKEN_LIST_LIMIT`), active rows first then newest first (`(revoked_at IS NOT NULL) ASC, created_at DESC, rowid DESC`). Each row has only `id`, `label`, `fingerprint`, `scopesJson` (JSON string, e.g. `"[\"read\"]"`), `createdBy`, `createdAt`, `lastUsedAt`, `revokedAt`, `revokedBy`.
+- **Immediate revocation:** revocation sets `revoked_at` and `revoked_by` only on an active row matching both `id` and `workspace_id`. Because `/mcp` authenticates on every request and rejects `revoked_at IS NOT NULL`, a revoked token's very next `/mcp` call returns HTTP `401`. Missing, already-revoked, and foreign-workspace token IDs are indistinguishable and return `not_found` (HTTP `404` from the settings API).
+
+## HTTP behavior of `/mcp`
+
+| Request | HTTP status | Headers / body |
+|---|---|---|
+| Any method on `/mcp` or `/mcp/` without a valid active token (missing, malformed, unknown, revoked, decrypt mismatch, missing `read` scope) | `401` | `WWW-Authenticate: Bearer`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
+| Non-`POST` method (`GET`, `DELETE`, `PUT`, `PATCH`, `OPTIONS`, …) on `/mcp` or `/mcp/` with a valid token or regardless of token | `405` | `Allow: POST`, `Content-Type: application/json; charset=utf-8`, body `{"error":"method_not_allowed"}` (non-`POST` never enters the JSON-RPC handler) |
+| `POST /mcp` or `POST /mcp/` with valid token and JSON-RPC payload | `200` (or `202` for notification) | `application/json; charset=utf-8`, JSON-RPC 2.0 response object |
+| `POST /mcp` or `/mcp/` with valid token when encryption key / DB is not configured | `503` | `{"error":"mcp_unconfigured"}` |
+| Any method on unknown `/mcp/*` subpath (other than `/mcp/` itself) | `404` | `{"error":"not_found"}` — never `spaDispatch` or login redirect |
+
+`/mcp` never responds `302 /dashboard/login` and never rejects with a CSRF `403`.
+
+## MCP protocol (`2025-03-26`)
+
+The server implements stateless **Streamable HTTP** transport at protocol version `2025-03-26` over **JSON-RPC 2.0**. Every request is independent: there is no `initialize`-bound session, no session header requirement, and batch arrays are not supported (a JSON array or other non-object body returns `-32600`).
+
+Supported JSON-RPC methods on `POST /mcp` (all require HTTP-level bearer authentication first):
+
+| Method | Params | Result / behavior |
+|---|---|---|
+| `initialize` | Any object (`protocolVersion` is not negotiated down) | `result: { "protocolVersion": "2025-03-26", "capabilities": { "tools": {} }, "serverInfo": { "name": "mstar-inspector", "version": APP_VERSION } }` where `APP_VERSION` comes from `src/version.ts` |
+| `notifications/initialized` | Notification without `id` | HTTP `202` with empty body (no JSON-RPC response object, never an error) |
+| `notifications/initialized` (sent with `id`) | Any | `result: {}` |
+| `ping` | Any | `result: {}` |
+| `tools/list` | Any | `result: { "tools": [...] }` listing exactly the 6 tools below, each `{ name, description, inputSchema }` |
+| `tools/call` | `{ name: string, arguments?: object }` | Success: `result: { content: [{ type: "text", text: JSON.stringify(payload) }] }` (no `isError` field, or falsy). Failure: HTTP `200` `result` with `content: [{ type: "text", text: <message> }]` and `isError: true`. |
+
+Error handling rules:
+
+- Malformed JSON body → HTTP `200` with `{ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } }`.
+- Non-object JSON (including batch arrays) or invalid `id` type (allowed: string, finite number, `null`) → `-32600` `"Invalid Request"` with `id: null` and HTTP `200`.
+- Missing/wrong `jsonrpc` (`!== "2.0"`), missing or blank `method` → `-32600` `"Invalid Request"` with the valid echoed `id` (or `null` if absent) and HTTP `200`.
+- Unknown `method` → `-32601` `"Method not found: <method>"`.
+- `tools/call` with missing `params` or non-string `params.name` → `-32602` `"Invalid params: tool name is required"`.
+- Unknown tool `name` → `-32602` `"Unknown tool: <name>"`.
+- Non-object `params.arguments` (when present and non-null) → tool result with `isError: true` and text `"Invalid arguments: arguments must be an object"`.
+- Zod argument validation failure or thrown tool error → HTTP `200` `result` with `isError: true` and a descriptive text message (`Invalid arguments: <field>: <issue>` for Zod errors); the underlying query is not executed for validation failures. Internal errors never produce an HTTP `500` from `tools/call`.
+- The JSON-RPC `id` (string, number, or `null`) is echoed unchanged in responses that carry one.
+
+## Workspace isolation and response data safety
+
+- **Token-bound `workspace_id` only:** `McpToolContext` is constructed as `{ db, workspaceId: auth.workspaceId }` from the authenticated token row. Tool schemas expose no `workspaceId`, `workspace`, `tenant`, or similar parameter; a caller cannot select or override a workspace through tool arguments.
+- **SQL-level scoping on every tool:** every query filters `review_targets` (`t`) on `t.workspace_id = ?1 AND t.deleted_at IS NULL` and joins child tables (`pull_requests p`, `reviews r`, `review_findings rf`) through `target_id`. Soft-deleted (`deleted_at` set) targets and other workspaces' targets are excluded everywhere. `pull_requests`, `reviews`, and `review_findings` have no `workspace_id` column of their own, so isolation is enforced exclusively through this live-target join.
+- **No cross-workspace existence disclosure:** `get_pr_review` and `get_fix_prompt` return not-found payloads (`{ "found": false }` and `{ "prompt": null, "pr": null }`) for foreign-workspace or deleted-target PRs, identical to nonexistent PRs. Token revocation in the settings API is likewise scoped by `workspace_id` and returns `404` for foreign IDs.
+- **Zero internal RP fields:** no MCP tool response or settings response exposes internal billing/accounting fields such as `rp_per_credit`, `rpPerCredit`, `cost_rp`, or any `rp_*` key. Raw internal blobs (`original_json`) and storage secrets (`secret_enc`, `token_hash`) are never returned. `get_quality_insights` exposes cost figures only as `*_credit_micros` fields from `quality_metrics`.
+
+## Read-only tools reference
+
+`tools/list` returns these six tools in this exact order. None of them mutate state (apart from the transport's throttled `last_used_at` touch on authentication).
+
+### Finding object shape (shared)
+
+`get_pr_review` (`findings` array) and `list_open_findings` return finding objects with these fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | Finding row ID |
+| `owner`, `repo` | string | Repository coordinates |
+| `prNumber` | number | Pull request number |
+| `findingId` | string | Finding identifier within the review |
+| `mergeClass` | string \| null | `must-fix`, `should-fix`, `may-fix`, or `nit` (read from `original_json.mergeClass`) |
+| `severity` | string \| null | Mirrors `mergeClass` |
+| `title`, `filePath`, `body` | string \| null | Extracted from `original_json` |
+| `lineStart` | number \| null | Start line extracted from `original_json` |
+| `state` | string | Finding lifecycle state (`open` in open-only queries) |
+| `firstSeenRound`, `lastSeenRound` | number | Review rounds where the finding appeared |
+| `createdAt` | string | ISO 8601 timestamp derived from `created_ms` |
+
+### 1. `list_repositories`
+
+List live repositories reviewed in the authenticated workspace (`review_targets` where `workspace_id` matches and `deleted_at IS NULL`, ordered by `created_at DESC, id DESC`).
+
+- **Parameters:**
+  - `limit` (integer, optional, 1–100, default `50`)
+- **Response payload:**
+  ```json
+  {
+    "repositories": [
+      {
+        "id": "target-uuid",
+        "name": "mstar-inspector",
+        "owner": "org",
+        "repo": "mstar-inspector",
+        "reviewEnabled": true,
+        "reviewLevel": "standard",
+        "createdAt": "2026-01-01T00:00:00.000Z"
+      }
+    ]
+  }
+  ```
+  `owner` and `repo` are projected from `review_targets.repo_owner` and `review_targets.repo_name` (either may be `null` for legacy rows without identity); `reviewEnabled` is a boolean. Internal application/config columns are omitted.
+
+### 2. `list_pull_requests`
+
+List tracked pull requests belonging to live targets in the authenticated workspace (direct SQL over `pull_requests` joined to `review_targets`), ordered by `last_seen_at DESC, pr_number DESC`.
+
+- **Parameters:**
+  - `owner` (string, optional, non-empty) — filters `p.owner`; works with or without `repo`.
+  - `repo` (string, optional, non-empty) — filters `p.repo`; works with or without `owner`.
+  - `limit` (integer, optional, 1–100, default `30`) — applied as SQL `LIMIT`.
+- **Response payload:**
+  ```json
+  {
+    "pull_requests": [
+      {
+        "owner": "org",
+        "repo": "mstar-inspector",
+        "prNumber": 123,
+        "title": "Fix retry budget",
+        "state": "open",
+        "headSha": "0123456789abcdef",
+        "lastSeenAt": "2026-12-01T12:00:00.000Z",
+        "latestVerdict": "approve",
+        "latestReviewedAt": "2026-12-01T12:05:00.000Z"
+      }
+    ]
+  }
+  ```
+  `title` and `headSha` may be `null`; `latestVerdict` and `latestReviewedAt` are `null` when the PR has no review yet (the latest review is picked by `reviewed_at DESC, rowid DESC`).
+
+### 3. `get_pr_review`
+
+Read one pull request's head summary, recent review rounds, and open findings within the authenticated workspace.
+
+- **Parameters:**
+  - `owner` (string, required, non-empty)
+  - `repo` (string, required, non-empty)
+  - `prNumber` (integer, required, >= 1)
+- **Response payload:**
+  - When the PR is not visible in the authenticated workspace (nonexistent, foreign workspace, or deleted target): `{ "found": false }`.
+  - Otherwise:
+    ```json
+    {
+      "found": true,
+      "owner": "org",
+      "repo": "mstar-inspector",
+      "prNumber": 123,
+      "title": "Fix retry budget",
+      "state": "open",
+      "headSha": "0123456789abcdef",
+      "latestReview": {
+        "id": "review-uuid",
+        "verdict": "request_changes",
+        "summaryMd": "Summary markdown",
+        "reviewedAt": "2026-12-01T12:05:00.000Z",
+        "headSha": "0123456789abcdef",
+        "round": 2
+      },
+      "reviews": [],
+      "findings": [],
+      "round": 2
+    }
+    ```
+    - `reviews`: up to 20 newest reviews (`reviewed_at DESC, rowid DESC`), each `{ id, verdict, summaryMd, reviewedAt, headSha, round }` (`summaryMd` may be `null`; `round` uses `COALESCE(r.round, ROW_NUMBER() OVER (ORDER BY reviewed_at ASC, rowid ASC))`).
+    - `latestReview`: `reviews[0]` or `null`; `round` is `latestReview.round` or `null`.
+    - `findings`: up to 100 open findings (`rf.state = 'open'`, `created_ms DESC, rowid DESC`) in the shared Finding object shape. Raw `original_json` is never returned.
+
+### 4. `list_open_findings`
+
+List open review findings across live targets in the authenticated workspace (`review_findings rf` JOIN `review_targets t`, `rf.state = 'open'`, `t.deleted_at IS NULL`, `t.workspace_id` from token).
+
+- **Parameters:**
+  - `owner` (string, optional, non-empty) — filters `rf.owner`.
+  - `repo` (string, optional, non-empty) — filters `rf.repo`.
+  - `prNumber` (integer, optional, >= 1) — filters `rf.pr_number`.
+  - `mergeClass` (string enum, optional): one of `"must-fix"`, `"should-fix"`, `"may-fix"`, `"nit"` — filters `json_extract(rf.original_json, '$.mergeClass')`.
+  - `limit` (integer, optional, 1–100, default `50`).
+  - Results are ordered by `rf.created_ms DESC, rf.rowid DESC`.
+- **Response payload:** `{ "findings": [ /* shared Finding objects */ ] }`.
+
+### 5. `get_fix_prompt`
+
+Build a deterministic agent fix prompt from one pull request's open findings, reusing `buildAgentFixPrompt` (`src/pipeline/fix-prompt.ts`).
+
+- **Parameters:**
+  - `owner` (string, required, non-empty)
+  - `repo` (string, required, non-empty)
+  - `prNumber` (integer, required, >= 1)
+  - `includeNit` (boolean, optional, default `false`) — pass `true` to include `nit` findings.
+  - `maxChars` (integer, optional, 1–`65536`) — prompt character budget, clamped to `GITHUB_COMMENT_MAX_CHARS` (`65,536`).
+- **Behavior:**
+  - Looks up the PR within live workspace targets; if not found, returns `{ "prompt": null, "pr": null }`.
+  - Loads only open findings for that workspace-scoped PR and explicitly maps camelCase `original_json` (`filePath`, `lineStart`, `lineEnd`, `mergeClass`, `category`, `title`, `body`) to the `ReviewFinding` shape (`file_path`, `line_start`, `line_end`, `mergeClass`, `category`, `title`, `body`) consumed by `buildAgentFixPrompt`. Rows that fail JSON parse or lack a valid `mergeClass`, non-blank `title`, or non-blank `body` are skipped.
+  - Passes `{ pr: { owner, repo, prNumber, headSha }, findings, includeNit, maxChars }` to `buildAgentFixPrompt`. `headSha` falls back to `""` if the stored PR head SHA is `null`.
+- **Response payload:** `{ "prompt": string | null, "pr": { "owner": string, "repo": string, "prNumber": number, "headSha": string } | null }`. `prompt` is `null` when there are no actionable findings (or only excluded `nit` items).
+
+### 6. `get_quality_insights`
+
+Read workspace-level review quality metrics and trends, reusing `createInsightsStore` with scope `{ kind: "workspace", workspaceId, windowDays, repo, includeRepos: true }`.
+
+- **Parameters:**
+  - `windowDays` (integer, optional, 1–90, default `30`) — also passed through `clampWindow`.
+  - `repo` (string, optional, pattern `^[^/\s]+/[^/\s]+$`, i.e. `"owner/repo"`) — restricts metrics to one repository in the workspace.
+- **Response payload** (snake_case summary shape matching dashboard insights serialization):
+
+  ```json
+  {
+    "window_days": 30,
+    "reviews_total": 42,
+    "findings_by_severity": [],
+    "verdict_distribution": [],
+    "weekly_trend": [],
+    "daily_trend": [],
+    "findings_distribution": [],
+    "repos": [],
+    "quality_metrics": {}
+  }
+  ```
+
+  - Top-level keys: `window_days`, optional `repo` (echoed only when the `repo` argument was provided), `reviews_total`, `findings_by_severity`, `verdict_distribution`, `weekly_trend`, `daily_trend`, `findings_distribution`, `repos`, `quality_metrics`.
+  - `quality_metrics` contains finding/addressed/dismissal counts and rates, per-`mergeClass` counts (`by_merge_class`), verification/recheck counters and `unverifiable_by_reason`, `top_categories`, `hotspot_files`, `total_credit_micros`, `cost_per_addressed_finding_micros`, and per-bot `by_bot` aggregates with credit-micros costs. It contains zero internal RP fields.
+
+## Workspace settings API (browser session)
+
+These routes live on `dashboardApp` (`src/dashboard/index.ts`) under the dashboard prefix, wrapped in `workspaceOnly`, and use dashboard session cookies plus standard dashboard CSRF/origin protections (unlike `/mcp`). All three require:
+
+- Resolvable workspace tenant (`workspaceOnly`; otherwise falls through).
+- Authenticated dashboard session via `requireMember`: unauthenticated requests receive HTTP `302` redirect to `/dashboard/login` (not `401`).
+- Valid workspace membership/tenant scope: unknown or inaccessible workspace returns HTTP `404` via `tenantNotFound`.
+- Workspace owner or admin role via `canManageApp(member.scope)`: plain members receive HTTP `403` with `{ "error": "forbidden" }` on all three routes (including `GET`).
+
+Base path: `/dashboard/:workspaceRef/api/settings/mcp-tokens` (metadata type below is `WorkspaceMcpTokenMetadata`).
+
+| Route | Success | Error responses |
+|---|---|---|
+| `GET /dashboard/:workspaceRef/api/settings/mcp-tokens` | `200` `{ "tokens": WorkspaceMcpTokenMetadata[] }` — metadata only, up to 100 rows | `302` login, `403` `{ "error": "forbidden" }` (member), `404` unknown workspace |
+| `POST /dashboard/:workspaceRef/api/settings/mcp-tokens` | `201` `{ "token": WorkspaceMcpTokenMetadata, "secret": "msm_..." }` — `secret` returned exactly once here | Malformed JSON body → `400` `{ "error": "invalid_json" }`; `label` not string or trimmed length outside 1–64 → `400` `{ "error": "invalid_label" }`; 10 active tokens → `409` `{ "error": "mcp_token_limit_reached" }`; encryption key unconfigured → `503` `{ "error": "mcp_unconfigured" }`; plus common `302`/`403`/`404` |
+| `DELETE /dashboard/:workspaceRef/api/settings/mcp-tokens/:id` | `200` `{ "token": WorkspaceMcpTokenMetadata }` (returned metadata has `revokedAt` and `revokedBy` set); token immediately rejected at `/mcp` | `:id` not matching UUID pattern → `400` `{ "error": "invalid_token_id" }`; unknown, already-revoked, or other-workspace `:id` → `404` `{ "error": "mcp_token_not_found" }`; plus common `302`/`403`/`404` |
+
+`WorkspaceMcpTokenMetadata` fields: `id`, `label`, `fingerprint`, `scopesJson` (stringified JSON array such as `"[\"read\"]"`), `createdBy`, `createdAt`, `lastUsedAt` (`string | null`), `revokedAt` (`string | null`), `revokedBy` (`string | null`). `secret_enc`, `token_hash`, and plaintext are never part of this type.
+
+## Workspace Settings UI surface
+
+On the SPA Workspace Settings page (`WorkspaceSettingsPage.tsx`), the `?tab=configuration` tab's `workspace-configuration-rows` section renders `<WorkspaceMcpTokensRow locale={boot.locale} workspaceRef={ref} />` immediately after `WorkspaceBotPrPolicyRow`, inside the existing `canManage` (owner/admin) gate. Plain members never see or fetch the MCP management block (they see the page's existing settings permission notice).
+
+For owner/admin users, the block (`data-slot="settings-row"`, `data-setting="workspace-mcp-tokens"`, Atelier Stream components and tokens) provides:
+
+- **Endpoint URL:** displays `${window.location.origin}/mcp` with a Copy button and a bearer-auth hint (`Authorization: Bearer <token>`).
+- **Honest clipboard feedback:** checks `navigator.clipboard.writeText` availability and wraps writes in `try/catch`. A button shows `Copied` only when `writeText` resolves; on rejection or a missing Clipboard API, any prior `Copied` state is cleared and an inline alert (`mcpTokensCopyFailed`) tells the user to select and copy manually. It never shows a false `Copied`.
+- **Mint form:** label input (`maxLength` 64, trimmed 1–64 validation) and Create button posting to `/dashboard/:workspaceRef/api/settings/mcp-tokens` (`postJson` via workspace API base). `409 mcp_token_limit_reached` maps to a dedicated limit message; other failures show a mint-failed error.
+- **One-time secret reveal:** after a `201` mint, shows the plaintext secret in a `<code>` element with a Copy button, a "shown only once" notice, and a Dismiss button, and automatically refreshes the token list. Dismissing removes the plaintext from UI state; it cannot be retrieved again.
+- **Metadata list and revoke:** loaded via explicit **Load tokens** / **Refresh** buttons (plus automatic refresh after mint) — the list GET is intentionally not fired on configuration-tab mount so existing configuration-tab fetch-sequence contracts stay intact. Loading, load-failed + Retry, and empty states are explicit. Each row shows label, fingerprint, scopes (parsed from `scopes` or `scopesJson`), created timestamp, last-used timestamp (or `Never`), and an Active/Revoked `StatusBadge`. Active rows offer an inline two-step **Revoke → Confirm revoke / Cancel** flow calling `DELETE` (with manual redirect handling to `/dashboard/login` on unauthenticated redirect); a failed DELETE leaves the row active and shows an error alert, while a successful DELETE updates the row from the returned `{ token }`.
+- **i18n:** all UI strings come from paired `workspace.mcpTokens*` keys in `src/i18n/en.ts` and `src/i18n/zh-CN.ts` (bidirectional key parity verified by `tests/i18n/i18n.test.ts`), switching locale without losing loaded token state.
+
+## Client setup examples
+
+Prerequisites:
+
+1. Sign in to the dashboard as a workspace **owner** or **admin**, open **Workspace Settings → Configuration**, find **MCP access tokens**, create a token with a descriptive label (e.g. `Claude Code laptop`), and copy the `msm_...` secret from the one-time reveal.
+2. Use your deployment origin as `<origin>` (SaaS production: `https://inspector.mstar.page`) and append `/mcp`.
+3. Keep the token secret out of committed config files: prefer environment variable references or user-level config where supported. The token is read-only and scoped to one workspace; mint separate tokens per client/machine so each can be revoked independently.
+
+### Claude Code
+
+CLI registration (streamable HTTP transport with an Authorization header):
+
+```bash
+export MSTAR_MCP_TOKEN="msm_REPLACE_WITH_YOUR_TOKEN"
+claude mcp add --transport http mstar-inspector "https://inspector.mstar.page/mcp" \
+  --header "Authorization: Bearer ${MSTAR_MCP_TOKEN}"
+```
+
+Or a project/user `.mcp.json` entry (Claude Code expands `${ENV_VAR}` references from the environment):
+
+```json
+{
+  "mcpServers": {
+    "mstar-inspector": {
+      "type": "http",
+      "url": "https://inspector.mstar.page/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MSTAR_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+### Cursor
+
+Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project). Cursor supports `${env:VAR}` interpolation from environment variables:
+
+```json
+{
+  "mcpServers": {
+    "mstar-inspector": {
+      "url": "https://inspector.mstar.page/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:MSTAR_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+After saving, reload MCP servers in Cursor Settings and verify that the six `mstar-inspector` tools appear.
+
+### Google Antigravity
+
+Edit `mcp_config.json` (`~/.gemini/config/mcp_config.json` globally, or open **Agent → Manage MCP Servers / Customizations → Open `mcp_config.json`** in Antigravity). Antigravity uses `serverUrl` for Streamable HTTP endpoints and `headers` for static headers:
+
+```json
+{
+  "mcpServers": {
+    "mstar-inspector": {
+      "serverUrl": "https://inspector.mstar.page/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MSTAR_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Save the file and refresh/restart MCP servers from the Antigravity MCP manager so the new server is connected.
+
+### OMP
+
+Add an HTTP MCP server entry to OMP's `mcp.json` (`~/.omp/agent/mcp.json` for user-level configuration, or a project-level `mcp.json` merged into the session). OMP HTTP entries use `"type": "http"`, `"url"`, and `"headers"`:
+
+```json
+{
+  "mcpServers": {
+    "mstar-inspector": {
+      "type": "http",
+      "url": "https://inspector.mstar.page/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MSTAR_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+With `export MSTAR_MCP_TOKEN="msm_..."` in the environment before launching `omp`, start a new `omp` session and confirm the `mstar-inspector` tools are available. (If a given client version does not interpolate environment variables in headers, paste the literal `Bearer msm_...` value into a user-level config file only, never a committed project file.)
+
+## Operational and security notes
+
+- **Transport security:** always use `https://` endpoints outside local development; bearer tokens grant read access to all review data in their workspace.
+- **Revocation procedure:** revoke from Workspace Settings (`DELETE` under the hood) — no restart or redeploy is needed, and subsequent requests with that token immediately fail with `401` and `WWW-Authenticate: Bearer`.
+- **Loss of plaintext:** a lost token cannot be recovered because only ciphertext and SHA-256 hash are stored; mint a replacement token and revoke the old one.
+- **Troubleshooting `401` vs `503`:** `401` means the token is absent, malformed, revoked, or invalid — mint or re-copy a token. `503 {"error":"mcp_unconfigured"}` means the deployment is missing a valid `DASHBOARD_ENCRYPTION_KEY` or D1 binding and must be fixed by the operator.
