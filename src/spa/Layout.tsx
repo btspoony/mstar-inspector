@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Menu, Moon, Sun } from "lucide-react";
 import { Button, Sheet, SheetTrigger, SidebarInset, SidebarProvider } from "@design-system";
 import { t } from "../i18n";
@@ -99,7 +99,11 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   return (
     <WorkspaceBillingProvider boot={boot} workspaceRef={workspaceRefOf(pathname)}>
       <Sheet open={navOpen} onOpenChange={onNavOpenChange}>
-        <SidebarProvider defaultOpen className="h-svh overflow-hidden print:h-auto print:overflow-visible">
+        <SidebarProvider
+          defaultOpen
+          style={{ "--sidebar-width": "220px" } as CSSProperties}
+          className="h-svh overflow-hidden print:h-auto print:overflow-visible"
+        >
           <a
             href="#content"
             className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-(--radius-control) focus:bg-(--surface-raised) focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-(--text-primary) focus:no-underline"
@@ -123,7 +127,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             tabIndex={-1}
             className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
           >
-            <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-(--surface-raised) px-4">
+            <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-(--border-subtle) bg-(--surface-shell) px-4">
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <SheetTrigger asChild>
                   <Button

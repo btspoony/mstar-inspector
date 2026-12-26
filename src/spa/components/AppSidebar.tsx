@@ -51,16 +51,15 @@ function prefetchDestination(href: string): void {
 /**
  * Brand mark: the sidebar wordmark mark is the single source —
  * the login face's wordmark echo imports this same silhouette instead of
- * duplicating it. Color rides `currentColor` (`text-primary` = brand-700
- * through the shadcn bridge); size is set at the usage site.
+ * duplicating it. Fills ride the theme-fixed brand-mark tokens; default size is 24px.
  */
 export function Logo() {
   return (
-    <svg className="size-6 shrink-0 text-primary" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" strokeWidth="1.5" />
+    <svg viewBox="0 0 512 512" width="24" height="24" aria-hidden="true" className="size-6 shrink-0">
+      <rect width="512" height="512" rx="112" fill="var(--brand-mark-navy)" />
       <path
-        d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z"
-        fill="currentColor"
+        fill="var(--brand-mark-gold)"
+        d="M256 72l36 140 140 36-140 36-36 156-36-156-140-36 140-36 36-140z"
       />
     </svg>
   );
@@ -196,7 +195,12 @@ function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate
                 const Icon = NAV_ICONS[item.href.split("/").pop() as keyof typeof NAV_ICONS];
                 return (
                   <SidebarMenuItem key={item.href}>
-                    <SidebarMenuButton asChild isActive={item.current} tooltip={item.label}>
+                    <SidebarMenuButton
+                      asChild
+                      isActive={item.current}
+                      tooltip={item.label}
+                      className="relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-solid)"
+                    >
                       <a
                         href={item.href}
                         aria-current={item.current ? "page" : undefined}

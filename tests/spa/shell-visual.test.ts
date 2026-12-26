@@ -114,14 +114,31 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(themeCSS).toMatch(/--color-sidebar-primary:\s*var\(--sidebar-primary\)/);
   });
 
-  test("sidebar brand block is a typographic wordmark (no image/logo assets) on token classes", () => {
+  test("sidebar brand block pairs the canonical token-painted mark with a typographic wordmark (no image assets)", () => {
     expect(sidebar).toContain("tracking-tight");
+    expect(sidebar).toContain('viewBox="0 0 512 512"');
+    expect(sidebar).toContain('rx="112"');
+    expect(sidebar).toContain('fill="var(--brand-mark-navy)"');
+    expect(sidebar).toContain('fill="var(--brand-mark-gold)"');
+    expect(sidebar).toContain('d="M256 72l36 140 140 36-140 36-36 156-36-156-140-36 140-36 36-140z"');
     expect(sidebar).not.toMatch(/<img\b|url\(/);
     expect(sidebar).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  test("navbar sits on a shell chrome token, zero raw hex", () => {
+  test("active nav carries a 2px gold left bar on semantic tokens without touching hover /40 or motion rules", () => {
+    expect(sidebar).toContain("data-[active=true]:before:w-0.5");
+    expect(sidebar).toContain("data-[active=true]:before:bg-(--tone-accent-solid)");
+    expect(sidebar).not.toMatch(/before:bg-\(--brand-/);
+  });
+
+  test("navbar is a 44px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
+    const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
+    expect(headerTag).toContain("h-11");
+    expect(headerTag).not.toContain("h-14");
+    expect(headerTag).toContain("bg-(--surface-shell)");
+    expect(headerTag).toContain("border-b border-(--border-subtle)");
     expect(layout).toMatch(/<header[^>]*bg-\(--[a-z0-9-]+\)/);
+    expect(layout).toContain('"--sidebar-width": "220px"');
     expect(layout).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 });

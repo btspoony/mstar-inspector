@@ -114,7 +114,7 @@ export function WorkspaceSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="outline" size="sm" className="max-w-40 min-w-0 shrink overflow-hidden sm:max-w-64" aria-label={model.label}>
+          <Button variant="outline" size="sm" className="max-w-40 min-w-0 shrink overflow-hidden sm:max-w-64">
             <span className="min-w-0 truncate">{current?.name ?? model.label}</span>
             {plan === undefined ? null : (
               <span className="shrink-0 rounded-full border border-primary/40 px-1.5 text-xs text-primary">

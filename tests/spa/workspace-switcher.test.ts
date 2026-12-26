@@ -261,6 +261,13 @@ function renderSwitcher(boot: SpaBoot, pathname: string): string {
   );
 }
 
+function triggerOf(html: string): { tag: string; body: string } {
+  const match = /<button[^>]*data-slot="dropdown-menu-trigger"[^>]*>([\s\S]*?)<\/button>/.exec(html);
+  expect(match, "switcher trigger button renders").not.toBeNull();
+  const full = match![0];
+  return { tag: full.slice(0, full.indexOf(">") + 1), body: match![1]! };
+}
+
 describe("workspace switcher — rendered surface", () => {
   test("renders no control for a login with no membership", () => {
     expect(renderSwitcher({ ...boot, memberships: [] }, "/dashboard/acme/apps")).toBe("");
@@ -268,9 +275,10 @@ describe("workspace switcher — rendered surface", () => {
 
   test("renders one labelled menu trigger naming the current workspace (no href, so no navigation to bypass)", () => {
     const html = renderSwitcher(boot, "/dashboard/acme/apps");
-    expect(html).toContain('aria-label="Workspace"');
+    const trigger = triggerOf(html);
+    expect(trigger.tag).not.toContain("aria-label");
     expect(html).toContain('data-slot="dropdown-menu-trigger"');
-    expect(html).toContain("Acme");
+    expect(trigger.body).toContain(">Acme<");
     expect(html).not.toContain("<form");
     expect(html).not.toContain("<a ");
   });
@@ -278,13 +286,17 @@ describe("workspace switcher — rendered surface", () => {
   test("the plan chip is a saas surface: rendered there, absent in self-hosted", () => {
     expect(renderSwitcher({ ...boot, deploymentMode: "saas" }, "/dashboard/acme/apps")).toContain("Free");
     const selfHosted = renderSwitcher({ ...boot, deploymentMode: "self-hosted" }, "/dashboard/acme/apps");
-    expect(selfHosted).toContain('aria-label="Workspace"');
+    const trigger = triggerOf(selfHosted);
+    expect(trigger.tag).not.toContain("aria-label");
+    expect(trigger.body).toContain(">Acme<");
     expect(selfHosted).not.toContain("Free");
   });
 
   test("a navigator names no workspace on the trigger — the label and no plan chip stand in", () => {
     const html = renderSwitcher(boot, "/dashboard");
-    expect(html).toContain('aria-label="Workspace"');
+    const trigger = triggerOf(html);
+    expect(trigger.tag).not.toContain("aria-label");
+    expect(trigger.body).toContain(">Workspace<");
     expect(html).not.toContain("Acme");
     expect(html).not.toContain("Free");
   });
@@ -293,10 +305,33 @@ describe("workspace switcher — rendered surface", () => {
     const model = buildWorkspaceSwitcherModel(boot, "/dashboard/gone/apps");
     expect(model?.currentRef).toBeNull();
     const html = renderToStaticMarkup(createElement(WorkspaceSwitcher, { model, boot }));
-    expect(html).toContain('aria-label="Workspace"');
+    expect(triggerOf(html).tag).not.toContain("aria-label");
     expect(html).not.toContain("Acme");
     expect(html).toContain(">Workspace<");
     expect(html).not.toContain("Free");
+  });
+
+  test("accessible name comes from visible workspace name and localized plan label, never a generic aria-label override", () => {
+    const en = triggerOf(renderSwitcher(boot, "/dashboard/acme/apps"));
+    expect(en.tag).not.toContain("aria-label");
+    expect(en.tag).not.toContain("aria-labelledby");
+    expect(en.body).toContain(">Acme<");
+    expect(en.body).toContain(">Free<");
+
+    const zh = triggerOf(renderSwitcher({ ...boot, locale: "zh_CN" }, "/dashboard/ws_7d41/apps"));
+    expect(zh.tag).not.toContain("aria-label");
+    expect(zh.tag).not.toContain("aria-labelledby");
+    expect(zh.body).toContain(">Side project<");
+    expect(zh.body).toContain("无限版");
+
+    const selfHosted = triggerOf(renderSwitcher({ ...boot, deploymentMode: "self-hosted" }, "/dashboard/acme/apps"));
+    expect(selfHosted.tag).not.toContain("aria-label");
+    expect(selfHosted.body).toContain(">Acme<");
+    expect(selfHosted.body).not.toContain("Free");
+
+    const noWorkspace = triggerOf(renderSwitcher(boot, "/dashboard"));
+    expect(noWorkspace.tag).not.toContain("aria-label");
+    expect(noWorkspace.body).toContain(">Workspace<");
   });
 
   test("the option values are the stable ids, so a slug-addressed page switches to the id", () => {
@@ -316,13 +351,15 @@ describe("workspace switcher — rendered surface", () => {
     const headerStart = html.indexOf("<header");
     const header = html.slice(headerStart, html.indexOf("</header>"));
     expect(headerStart).toBeGreaterThan(-1);
-    expect(header).toContain('aria-label="Workspace"');
+    const trigger = triggerOf(header);
+    expect(trigger.tag).not.toContain("aria-label");
+    expect(trigger.body).toContain(">Acme<");
     const sidebarHeader = html.slice(
       html.indexOf('data-slot="sidebar-header"'),
       html.indexOf('data-slot="sidebar-content"'),
     );
     expect(sidebarHeader).toContain("Morning Star Inspector");
-    expect(sidebarHeader).not.toContain('aria-label="Workspace"');
+    expect(sidebarHeader).not.toContain('data-slot="dropdown-menu-trigger"');
   });
 });
 

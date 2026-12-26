@@ -97,7 +97,15 @@ describe("dashboard shell scroll contract (SSR)", () => {
     const sidebar = tagOf(html, "sidebar");
     expect(sidebar).toContain("h-full");
     expect(sidebar).not.toContain("h-svh");
+    expect(tagOf(html, "sidebar-wrapper")).toMatch(/--sidebar-width:\s*220px/);
     expect(html.indexOf('data-slot="sidebar"')).toBeLessThan(html.indexOf('data-slot="sidebar-inset"'));
     expect(html).not.toContain('data-slot="sidebar-container"');
+  });
+
+  test("the top bar is a 44px shell surface with a hairline bottom border", () => {
+    const header = html.match(/<header[^>]*>/)?.[0] ?? "";
+    expect(header).toContain("h-11");
+    expect(header).toContain("bg-(--surface-shell)");
+    expect(header).toContain("border-(--border-subtle)");
   });
 });

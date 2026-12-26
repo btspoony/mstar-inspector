@@ -45,6 +45,15 @@ describe("dashboard shell accessibility", () => {
       expect(landmarks).toHaveLength(1);
       expect(landmarks[0]?.getAttribute("aria-label")).toBe(t("en", "nav.primary"));
 
+      const header = win.document.querySelector("header");
+      expect(header?.className).toContain("h-11");
+      expect(header?.className).toContain("bg-(--surface-shell)");
+      expect(header?.className).toContain("border-(--border-subtle)");
+      const switcherTrigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
+      expect(switcherTrigger).not.toBeNull();
+      expect(switcherTrigger?.getAttribute("aria-label")).toBeNull();
+      expect(switcherTrigger?.textContent).toContain("Acme");
+
       const focusables = container.querySelectorAll('a[href], button, [tabindex]:not([tabindex="-1"])');
       expect((focusables[0] as unknown as Element | undefined)?.getAttribute("href")).toBe("#content");
       expect(focusables[0]?.textContent).toBe(t("en", "nav.skipToContent"));
