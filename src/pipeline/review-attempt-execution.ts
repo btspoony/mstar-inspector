@@ -10044,16 +10044,19 @@ export type CleanupInput = {
 };
 
 /**
- * Whether a terminal launch can be retired at teardown: no consumer can still
- * read its sealed gate set — no owed Check, no open settlement handoff, and no
- * pending refusal/recheck duty (the sweep's retention predicate without its
- * 24h window). A missing handoff row is settled/none and does not block.
+ * Whether a terminal launch can be retired at teardown: its state is
+ * `persisted` or `failed` (an unsettled `launched` row keeps its authority) and
+ * no consumer can still read its sealed gate set — no owed Check, no open
+ * settlement handoff, and no pending refusal/recheck duty (the sweep's
+ * retention predicate without its 24h window). A missing handoff row is
+ * settled/none and does not block.
  */
 async function launchRetirable(db: D1Database, attemptId: string): Promise<boolean> {
   const row = await db
     .prepare(
       `SELECT 1 AS present FROM review_launches l
         WHERE l.attempt_id = ?
+          AND l.state IN ('persisted', 'failed')
           AND l.check_owed_ms IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM review_attempt_handoffs h
@@ -10065,6 +10068,56 @@ async function launchRetirable(db: D1Database, attemptId: string): Promise<boole
     .bind(attemptId)
     .first<{ present: number }>();
   return row !== null;
+}
+
+export type TerminalLaunchRetirement = {
+  fields: ConsumerLogFields;
+  warn?: (fields: ConsumerLogFields, message: string) => void;
+};
+
+/**
+ * Retire a terminal launch once no consumer can still read its sealed gate
+ * set: revoke the launch and drop the sealed gate secrets. Never emits a
+ * teardown event — the caller owns that. Each step is isolated so one fault
+ * never blocks the next; a predicate read fault fails closed.
+ */
+export async function retireTerminalLaunchIfSafe(
+  db: D1Database,
+  attemptId: string,
+  options: TerminalLaunchRetirement,
+): Promise<boolean> {
+  const { fields, warn } = options;
+  let retirable = false;
+  try {
+    retirable = await launchRetirable(db, attemptId);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    warn?.(
+      fields,
+      `launch retirement check failed after teardown (the retention sweep retries the purge): ${detail}`,
+    );
+    return false;
+  }
+  if (!retirable) return false;
+  try {
+    await markAttemptRevoked(db, attemptId, Date.now());
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    warn?.(
+      fields,
+      `launch revocation failed after teardown (the retention sweep does not cover revocation): ${detail}`,
+    );
+  }
+  try {
+    await clearGateSecretsEnvelope(db, attemptId);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    warn?.(
+      fields,
+      `gate secrets purge failed after teardown (the retention sweep retries it): ${detail}`,
+    );
+  }
+  return true;
 }
 
 export async function cleanupAttempt(
@@ -10262,36 +10315,10 @@ export async function cleanupAttempt(
   // duty). An unsettled `launched` row is deliberately untouched: its paid
   // child may still need the launch's authority.
   if ((launchState?.state === "persisted" || launchState?.state === "failed") && !containerUnproven) {
-    let retirable = false;
-    try {
-      retirable = await launchRetirable(deps.env.DB, attemptId);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      deps.log.warn(
-        { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
-        `launch retirement check failed after teardown (the retention sweep retries the purge): ${detail}`,
-      );
-    }
-    if (retirable) {
-      try {
-        await markAttemptRevoked(deps.env.DB, attemptId, Date.now());
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        deps.log.warn(
-          { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
-          `launch revocation failed after teardown (the retention sweep does not cover revocation): ${detail}`,
-        );
-      }
-      try {
-        await clearGateSecretsEnvelope(deps.env.DB, attemptId);
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        deps.log.warn(
-          { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
-          `gate secrets purge failed after teardown (the retention sweep retries it): ${detail}`,
-        );
-      }
-    }
+    await retireTerminalLaunchIfSafe(deps.env.DB, attemptId, {
+      fields: { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
+      warn: (logFields, message) => deps.log.warn(logFields, message),
+    });
   }
   emitExecutionEvent(
     deps,

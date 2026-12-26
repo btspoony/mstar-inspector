@@ -3,7 +3,16 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import "../helpers/cloudflare-workers-mock";
 
 import type { WorkflowStep, WorkflowStepConfig, WorkflowStepContext } from "cloudflare:workers";
-import { TEST_APP_ID, TEST_INSTALLATION_ID, TEST_OWNER, TEST_PR_NUMBER, TEST_REPO, createSeededTestD1 } from "../helpers/consumer-fixtures";
+import {
+  SHA,
+  TEST_APP_ID,
+  TEST_INSTALLATION_ID,
+  TEST_KEY,
+  TEST_OWNER,
+  TEST_PR_NUMBER,
+  TEST_REPO,
+  createSeededTestD1,
+} from "../helpers/consumer-fixtures";
 import { createConsumerHarness, failureRows, makePayload } from "../helpers/consumer-harness";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore, type FailureStore } from "../../src/store/failure-store";
@@ -48,7 +57,7 @@ const { createReviewConsumer, priorAttemptStopEvidence } = await import("../../s
 const { cleanupAttempt, settleAttemptFailure } = await import(
   "../../src/pipeline/review-attempt-execution"
 );
-const { claimReviewAttempt, claimReviewLaunch } = await import(
+const { claimReviewAttempt, claimReviewLaunch, sealGateSecrets } = await import(
   "../../src/pipeline/review-attempt"
 );
 
@@ -5502,6 +5511,40 @@ describe("the settled cleanup lane", () => {
     return row.state;
   }
 
+  function insertTerminalLaunch(db: TestD1, state: "persisted" | "failed", gateSecretsEnc: string): void {
+    const sandboxId = `review-${ATTEMPT_ID.toLowerCase()}`;
+    if (state === "persisted") {
+      db.raw
+        .prepare(
+          `INSERT INTO review_launches
+             (attempt_id, state, claimed_at_ms, launched_at_ms, persisted_at_ms, result_json, result_outcome, sandbox_id, activated_ms, gate_secrets_enc)
+           VALUES (?, 'persisted', 900, 950, 990, '{"run":{"stdout":"","exitCode":0}}', 'persisted', ?, 900, ?)`,
+        )
+        .run(ATTEMPT_ID, sandboxId, gateSecretsEnc);
+      return;
+    }
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches
+           (attempt_id, state, claimed_at_ms, launched_at_ms, failed_at_ms, result_outcome, sandbox_id, activated_ms, gate_secrets_enc)
+         VALUES (?, 'failed', 900, 950, 990, 'failed', ?, 900, ?)`,
+      )
+      .run(ATTEMPT_ID, sandboxId, gateSecretsEnc);
+  }
+
+  function launchRetirement(db: TestD1): { revoked_ms: number | null; gate_secrets_enc: string | null } {
+    return db.raw
+      .prepare("SELECT revoked_ms, gate_secrets_enc FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { revoked_ms: number | null; gate_secrets_enc: string | null };
+  }
+
+  function teardownEventCount(db: TestD1): number {
+    const row = db.raw
+      .prepare("SELECT COUNT(*) AS n FROM review_attempt_events WHERE attempt_id = ? AND event = 'sandbox_teardown'")
+      .get(ATTEMPT_ID) as { n: number };
+    return row.n;
+  }
+
   function holdAdmission(db: TestD1, payload: ReviewJobPayload): void {
     db.raw
       .prepare(
@@ -5567,10 +5610,14 @@ describe("the settled cleanup lane", () => {
     const db = await createSeededTestD1();
     const payload = makePayload();
     await seedHandoff(db, payload);
+    const sealed = await sealGateSecrets(TEST_KEY, ATTEMPT_ID, ["sk-live-secret"]);
     const runs = h.sandbox.destroyCalls;
     db.raw
-      .prepare(`INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms) VALUES (?, 'launched', 900, 950)`)
-      .run(ATTEMPT_ID);
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms, gate_secrets_enc)
+         VALUES (?, 'launched', 900, 950, ?)`,
+      )
+      .run(ATTEMPT_ID, sealed);
     settleCleanup(db, NOW);
 
     const env = await routeEnv(db);
@@ -5581,11 +5628,135 @@ describe("the settled cleanup lane", () => {
     // exactly as the owed disposition names it.
     expect(h.sandbox.destroyCalls).toBe(runs);
     expect(launchState(db)).toBe("launched");
+    expect(launchRetirement(db)).toEqual({ revoked_ms: null, gate_secrets_enc: sealed });
     expect(cleanupDue(db)).toBe(NOW + HANDOFF_RECOVERY_AFTER_MS);
 
     // Before that instant the row is not selected: no re-claim, no extra write.
     await reconcileReviewRoute(env, NOW + 1);
     expect(cleanupDue(db)).toBe(NOW + HANDOFF_RECOVERY_AFTER_MS);
+  });
+
+  test("pending refusal and recheck duties are cleared before the settled lane retires the launch", async () => {
+    const blockers: Array<{ name: string; apply: (db: TestD1) => void }> = [
+      {
+        name: "review_refusal_pending",
+        apply: (db) => {
+          db.raw
+            .prepare("INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)")
+            .run(ATTEMPT_ID, 1_000);
+        },
+      },
+      {
+        name: "review_recheck_duties",
+        apply: (db) => {
+          db.raw
+            .prepare(
+              "INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms) VALUES (?, ?, NULL, 'ok', ?)",
+            )
+            .run(ATTEMPT_ID, SHA, 1_000);
+        },
+      },
+    ];
+    for (const blocker of blockers) {
+      h = createConsumerHarness();
+      const db = await createSeededTestD1();
+      const payload = makePayload();
+      await seedHandoff(db, payload);
+      const sealed = await sealGateSecrets(TEST_KEY, ATTEMPT_ID, ["sk-live-secret"]);
+      insertTerminalLaunch(db, "failed", sealed);
+      settleCleanup(db, NOW);
+      blocker.apply(db);
+
+      await reconcileReviewRoute(await routeEnv(db), NOW);
+
+      expect(cleanupDue(db), blocker.name).toBeNull();
+      expect(
+        db.raw.prepare("SELECT COUNT(*) AS n FROM review_refusal_pending WHERE attempt_id = ?").get(ATTEMPT_ID),
+        blocker.name,
+      ).toEqual({ n: 0 });
+      expect(
+        db.raw.prepare("SELECT COUNT(*) AS n FROM review_recheck_duties WHERE attempt_id = ?").get(ATTEMPT_ID),
+        blocker.name,
+      ).toEqual({ n: 0 });
+      const retired = launchRetirement(db);
+      expect(retired.revoked_ms, blocker.name).toEqual(expect.any(Number));
+      expect(retired.gate_secrets_enc, blocker.name).toBeNull();
+      expect(teardownEventCount(db), blocker.name).toBe(1);
+    }
+  });
+
+  test("a persisted launch with a pending recheck duty retires after the settled cleanup", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedHandoff(db, payload);
+    const sealed = await sealGateSecrets(TEST_KEY, ATTEMPT_ID, ["sk-live-secret"]);
+    insertTerminalLaunch(db, "persisted", sealed);
+    settleCleanup(db, NOW);
+    db.raw
+      .prepare(
+        "INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms) VALUES (?, ?, NULL, 'ok', ?)",
+      )
+      .run(ATTEMPT_ID, SHA, 1_000);
+
+    await reconcileReviewRoute(await routeEnv(db), NOW);
+
+    expect(cleanupDue(db)).toBeNull();
+    const retired = launchRetirement(db);
+    expect(retired.revoked_ms).toEqual(expect.any(Number));
+    expect(retired.gate_secrets_enc).toBeNull();
+    expect(teardownEventCount(db)).toBe(1);
+  });
+
+  test("an owed Check keeps the terminal launch unrevoked and sealed after settled cleanup", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedHandoff(db, payload);
+    const sealed = await sealGateSecrets(TEST_KEY, ATTEMPT_ID, ["sk-live-secret"]);
+    insertTerminalLaunch(db, "failed", sealed);
+    db.raw
+      .prepare("UPDATE review_launches SET check_key = ?, check_generation = 1, check_owed_ms = ? WHERE attempt_id = ?")
+      .run(`check:${ATTEMPT_ID}`, NOW, ATTEMPT_ID);
+    settleCleanup(db, NOW);
+
+    await reconcileReviewRoute(await routeEnv(db), NOW);
+
+    expect(cleanupDue(db)).toBeNull();
+    expect(launchRetirement(db)).toEqual({ revoked_ms: null, gate_secrets_enc: sealed });
+    expect(teardownEventCount(db)).toBe(1);
+  });
+
+  test("an open settlement handoff keeps the launch unrevoked and sealed", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedHandoff(db, payload);
+    const sealed = await sealGateSecrets(TEST_KEY, ATTEMPT_ID, ["sk-live-secret"]);
+    insertTerminalLaunch(db, "failed", sealed);
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET cleanup_due_ms = ? WHERE attempt_id = ?")
+      .run(NOW, ATTEMPT_ID);
+
+    await reconcileReviewRoute(await routeEnv(db), NOW);
+
+    expect(h.sandbox.destroyCalls).toBe(0);
+    expect(cleanupDue(db)).toBe(NOW);
+    expect(launchRetirement(db)).toEqual({ revoked_ms: null, gate_secrets_enc: sealed });
+    expect(teardownEventCount(db)).toBe(0);
+  });
+
+  test("an unproven teardown of a persisted launch leaves it unrevoked and sealed for the next pass", async () => {
+    const db = await createSeededTestD1();
+    const payload = makePayload();
+    await seedHandoff(db, payload);
+    const sealed = await sealGateSecrets(TEST_KEY, ATTEMPT_ID, ["sk-live-secret"]);
+    insertTerminalLaunch(db, "persisted", sealed);
+    h.sandbox.destroyMarked = "unknown";
+    settleCleanup(db, NOW);
+
+    await reconcileReviewRoute(await routeEnv(db), NOW);
+
+    expect(cleanupDue(db)).toBe(NOW + HANDOFF_RECOVERY_AFTER_MS);
+    expect(launchRetirement(db)).toEqual({ revoked_ms: null, gate_secrets_enc: sealed });
+    expect(teardownEventCount(db)).toBe(1);
   });
 });
 

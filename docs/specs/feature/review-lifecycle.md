@@ -1019,7 +1019,9 @@ only to genuinely owed automatic lanes): cleanup records one `sandbox_teardown` 
 when the teardown PROVED the container stopped, retires a terminal paid launch
 (`review_launches.revoked_ms`, state `persisted` or `failed`) and clears the sealed gate credential
 set (`gate_secrets_enc = NULL`). The same guarded retirement runs for every cleanup teardown of a
-terminal paid launch, a successful publication cleanup included. Revocation and purge happen only
+terminal paid launch, a successful publication cleanup included, and the settled-cleanup lane runs
+it again after its batch clears the refusal/recheck duties and finishes settlement cleanup (no
+second `sandbox_teardown` event). Revocation and purge happen only
 when no consumer can still read the sealed set: no open settlement handoff, no owed Check
 (`check_owed_ms IS NULL`), no pending refusal (`review_refusal_pending`) and no pending recheck
 duty (`review_recheck_duties`) — the retention sweep's predicate without its 24h window. An
