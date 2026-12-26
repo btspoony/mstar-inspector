@@ -743,59 +743,58 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
   });
 });
 
-describe("DESIGN.md self-hosted Geist Sans typeface (AD-572)", () => {
+describe("DESIGN.md self-hosted Outfit typeface", () => {
   const FONTS_CSS = new URL("../../src/spa/styles/fonts.css", import.meta.url);
   const FONT_DIR = fileURLToPath(new URL("../../src/spa/assets/fonts/", import.meta.url));
-  const GEIST_STACK = '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
-  const MONO_STACK = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
-  const VENDORED = ["geist-sans-latin-400.woff2", "geist-sans-latin-500.woff2", "geist-sans-latin-600.woff2"];
+  const OUTFIT_STACK = '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+  const MONO_STACK = '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  const VENDORED = ["outfit-latin-variable.woff2"];
 
-  test("@font-face registers three Geist weights with swap and a zh-excluding range", async () => {
+  test("@font-face registers the Outfit 100–900 variable face with swap and a zh-excluding range", async () => {
     const css = await Bun.file(FONTS_CSS).text();
     const blocks = [...css.matchAll(/@font-face\s*\{([^}]*)\}/g)].map((m) => m[1]!);
-    expect(blocks).toHaveLength(3);
+    expect(blocks).toHaveLength(1);
 
-    const weights: number[] = [];
-    for (const block of blocks) {
-      expect(block).toContain('font-family: "Geist Sans"');
-      expect(block).toContain("font-display: swap");
-      expect(block).toContain('format("woff2")');
-      expect(block).toContain('url("../assets/fonts/geist-sans-latin-');
-      weights.push(Number(block.match(/font-weight:\s*(\d+)/)?.[1]));
-      const probes: [number, string][] = [
-        [0x3000, "ideographic space"],
-        [0x3042, "hiragana"],
-        [0x4e00, "first CJK ideograph"],
-        [0xff0c, "fullwidth comma"],
-      ];
-      for (const m of block.matchAll(/U\+([0-9A-Fa-f]{4,6})(?:-([0-9A-Fa-f]{4,6}))?/g)) {
-        const lo = parseInt(m[1]!, 16);
-        const hi = parseInt(m[2] ?? m[1]!, 16);
-        for (const [cp, label] of probes) {
-          const covered = cp >= lo && cp <= hi;
-          expect(covered, `range U+${lo.toString(16)}-${hi.toString(16)} covers ${label} U+${cp.toString(16)}`).toBe(false);
-        }
+    const block = blocks[0]!;
+    expect(block).toContain('font-family: "Outfit"');
+    expect(block).toContain("font-weight: 100 900");
+    expect(block).toContain("font-display: swap");
+    expect(block).toContain('format("woff2")');
+    expect(block).toContain('url("../assets/fonts/outfit-latin-variable.woff2")');
+    const probes: [number, string][] = [
+      [0x3000, "ideographic space"],
+      [0x3042, "hiragana"],
+      [0x4e00, "first CJK ideograph"],
+      [0xff0c, "fullwidth comma"],
+    ];
+    for (const m of block.matchAll(/U\+([0-9A-Fa-f]{4,6})(?:-([0-9A-Fa-f]{4,6}))?/g)) {
+      const lo = parseInt(m[1]!, 16);
+      const hi = parseInt(m[2] ?? m[1]!, 16);
+      for (const [cp, label] of probes) {
+        const covered = cp >= lo && cp <= hi;
+        expect(covered, `range U+${lo.toString(16)}-${hi.toString(16)} covers ${label} U+${cp.toString(16)}`).toBe(false);
       }
     }
-    expect(weights.sort((a, b) => a - b)).toEqual([400, 500, 600]);
   });
 
-  test("the Geist stack is identical at all three value sites; mono stays system", async () => {
+  test("the Outfit and mono stacks are identical at all three value sites", async () => {
     const fm = await loadFrontmatter();
     const css = await Bun.file(TOKENS_CSS).text();
     const { errorPage } = await import("../../src/dashboard/views");
 
     for (const [name, fields] of Object.entries(fm.typography)) {
       if (name === "mono-13") continue;
-      expect(fields.fontFamily, name).toBe(GEIST_STACK);
+      expect(fields.fontFamily, name).toBe(OUTFIT_STACK);
     }
     expect(fm.typography["mono-13"]!.fontFamily).toBe(MONO_STACK);
 
-    expect(cssCustomProperties(extractBlock(css, ":root {"))["font-sans"]).toBe(GEIST_STACK);
+    const rootProps = cssCustomProperties(extractBlock(css, ":root {"));
+    expect(rootProps["font-sans"]).toBe(OUTFIT_STACK);
+    expect(rootProps["font-mono"]).toBe(MONO_STACK);
 
     const html = errorPage("boom");
     const style = html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
-    expect(style.match(/--font-sans: ([^;]+);/)?.[1]).toBe(GEIST_STACK);
+    expect(style.match(/--font-sans: ([^;]+);/)?.[1]).toBe(OUTFIT_STACK);
   });
 
   test("vendored binaries are real woff2, inside the 150KB budget, with the OFL license", () => {

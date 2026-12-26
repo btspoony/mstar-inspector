@@ -262,67 +262,67 @@ themes:
 
 typography:
   heading-32:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "32px"
     fontWeight: "600"
     lineHeight: "1.2"
     letterSpacing: "-0.02em"
   heading-24:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "24px"
     fontWeight: "600"
     lineHeight: "1.25"
     letterSpacing: "-0.01em"
   heading-20:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "20px"
     fontWeight: "600"
     lineHeight: "1.3"
     letterSpacing: "-0.01em"
   heading-16:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "16px"
     fontWeight: "600"
     lineHeight: "1.4"
     letterSpacing: "0"
   label-14:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "14px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
   label-12:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "12px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0.01em"
   copy-16:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "16px"
     fontWeight: "400"
     lineHeight: "1.6"
     letterSpacing: "0"
   copy-14:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "14px"
     fontWeight: "400"
     lineHeight: "1.55"
     letterSpacing: "0"
   button-14:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "14px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
   button-12:
-    fontFamily: '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "12px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
   mono-13:
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+    fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
     fontSize: "13px"
     fontWeight: "400"
     lineHeight: "1.5"
@@ -901,17 +901,20 @@ that differ by more than value:
 
 ## Typography
 
-Frontmatter `typography:` is the SSOT. The type identity is **Geist Sans**
-(AD-572): the unmodified full-latin woff2 binaries of `geist@1.7.2`
-(shipped upstream as full builds, not subsets — provenance sha256 recorded
-in the `fonts.css` header) self-hosted at `src/spa/assets/fonts/` with
-`@font-face` declarations in `src/spa/styles/fonts.css` — weights 400/500/600,
-exactly the three the scale declares. `font-display: swap` keeps first paint
-on the system stack; the declared `unicode-range` excludes CJK codepoints,
-so zh text never selects the face or triggers a download and falls back to
-the system entries of `--font-sans`. The face ships native tabular figures
-(`tnum`). License: SIL OFL 1.1, vendored as `src/spa/assets/fonts/OFL.txt`.
-The mono scale stays the system mono stack.
+Frontmatter `typography:` is the SSOT. The type identity is **Outfit**: a
+single unmodified latin variable woff2 binary
+(`src/spa/assets/fonts/outfit-latin-variable.woff2`, 32,292 bytes, covering
+weights 100–900; provenance sha256 `6c18d579…e887` recorded in the
+`fonts.css` header) self-hosted with one `@font-face` declaration in
+`src/spa/styles/fonts.css`. `font-display: swap` keeps first paint on the
+system stack; the declared `unicode-range` excludes CJK codepoints, so zh
+text never selects the face or triggers a download and falls back to the
+system CJK entries of `--font-sans` (`PingFang SC`, `Hiragino Sans GB`,
+`Microsoft YaHei`). License: SIL OFL 1.1, vendored as
+`src/spa/assets/fonts/OFL.txt`. The mono scale (`mono-13`) uses
+`--font-mono`, which prefers `JetBrains Mono` from the system stack and
+falls back to `"SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas,
+monospace` — no JetBrains Mono binary is bundled or preloaded.
 
 - `heading-32` — rare page heroes (login wordmark-scale titles).
 - `heading-24` — page title.
@@ -1434,7 +1437,7 @@ The commercial surfaces share the existing vocabulary and add no tokens:
 | `themes.<theme>.colors.X` | `--X` custom properties: dark on `:root`, light on `:root[data-theme="light"]` (`src/spa/styles/tokens.css`, generated) |
 | `spacing.N` | `--spacing-N` |
 | `rounded.sm` / `md` / `full` | `--radius-control` / `--radius-container` / `--radius-pill` |
-| `typography.T` | `--typo-T-*` |
+| `typography.T` | `--typo-T-*` (family from `--font-sans` = Outfit + system/CJK fallbacks, or `--font-mono` = JetBrains Mono system-first stack) |
 | `motion.X` | `--duration-*` / `--ease-*` on `:root` (theme-independent); the reduce media query folds durations to 1ms |
 | `elevation.shadow-*` | `--shadow-card`, `--shadow-pop` — dark on `:root`, light on the stored-light branch |
 | `components.C` | `--button-*` / `--field-*` / `--card-*`, referencing semantic vars only |

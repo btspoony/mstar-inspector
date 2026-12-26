@@ -126,8 +126,8 @@ export const transitionalSteps: TransitionalSteps = [];
 export const survivorSteps: readonly SurvivorStep[] = Object.keys(survivorDark) as SurvivorStep[];
 
 const invariant = {
-  "font-sans": '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-  "font-mono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+  "font-sans": '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+  "font-mono": '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
   "breakpoint-sm": "640px",
   "breakpoint-md": "768px",
   "breakpoint-lg": "900px",
