@@ -34,6 +34,38 @@ The shared window-to-bucket contract for `findings_distribution`, `weekly_trend`
 - The 90-day trend card reads `weekly_trend`, not duplicated weekly data. SPA display zero-fills it using the payload `findings_distribution.bucket_start` grid; no API key changes.
 - Category names are model-produced open-set free slugs, unstable across providers; their union is not a comparable metric. `by_category` is absent. Recurrence likewise has no stable cross-repository App-level meaning. Window predicates, granularity, grids and trend row shapes are unchanged by that exclusion.
 
+### Quality metrics
+
+Additive `quality_metrics` object on both the workspace-scope and target-scope insights summary; snake_case wire shape passes through the route untouched. Existing summary keys (`window_days`, `reviews_total`, `findings_by_severity`, `verdict_distribution`, `weekly_trend`, `daily_trend`, `findings_distribution`, `repos`) keep their names and values.
+
+- Lifecycle outcomes: `total_findings`, `addressed_count`, `dismissed_count`, `open_count`, `addressed_rate`, `dismissal_rate`.
+- `by_merge_class`: always all four keys `must-fix`, `should-fix`, `may-fix`, `nit`, each `{ total, addressed, dismissed, open }`. A finding whose `original_json.mergeClass` is missing or not one of the four still counts in the top-level lifecycle totals but lands in no merge-class bucket.
+- Recheck truthfulness: `verified_fix_count` (`assessment_json.disposition = 'addressed'`), `non_fix_dismissal_count` (`disposition = 'dismissed'`), `unverifiable_count` (`disposition = 'unverifiable'`), and `unverifiable_by_reason` mapping reason to count. A missing or empty reason falls back to `unknown`; reason keys are ordered ascending.
+- `top_categories`: up to 10 `{ category, count }` rows. Category is lowercased and trimmed; missing or empty becomes `uncategorized`. Tie-break is `count DESC, category ASC`.
+- `hotspot_files`: up to 10 `{ file_path, total, addressed, open }` rows. Missing or whitespace-only `filePath` is excluded. Tie-break is `total DESC, file_path ASC`.
+- Cost efficiency: `total_credit_micros` (sum of consumed credits in the window), `cost_per_addressed_finding_micros` (`round(total_credit_micros / addressed_count)`), and `by_bot` rows `{ bot_id, reviews, addressed_findings, total_credit_micros, cost_per_addressed_finding_micros }` ordered `total_credit_micros DESC, bot_id ASC`, limited to 10.
+- `by_bot[].reviews` is `COUNT(DISTINCT u.review_id)` over windowed `usage_events` (started executions), a different population from `reviews_total`, which counts windowed `reviews.reviewed_at`; the two counts need not match.
+- `by_bot[].addressed_findings` is attributed per PR-scoped bot review: addressed findings join `reviews.bot_id` on `(target_id, owner, repo, pr_number)`. When multiple bots reviewed the same PR, the same addressed finding can be counted for each bot, so the sum of `by_bot[].addressed_findings` is not necessarily additive with top-level `addressed_count`.
+
+Data sources:
+
+- `review_findings`: lifecycle, merge-class, category and hotspot queries filter on `created_ms` within the clamped window (`now - windowDays` in ms) and read `original_json` fields `mergeClass`, `category`, `filePath`.
+- `review_finding_rounds`: recheck queries filter on `created_ms` within the clamped window and read `assessment_json.disposition` / `assessment_json.reason`.
+- `usage_events` + `billing_credit_entries`: credit totals and per-bot credits filter both `usage_events.occurred_at` and `billing_credit_entries.created_at` within the same clamped window, and count `billing_credit_entries.kind = 'consume'` only, joined by `(review_id, seq, workspace_id)`. The per-bot aggregation starts from usage rows and LEFT JOINs credit and addressed-finding aggregates, so a bot with zero credited consumption (for example a BYOK zero-rate review) still appears with `total_credit_micros: 0`.
+- `reviews`: every query joins through the review's tenant target scope; the workspace `repo` filter also narrows usage/credit/recheck rows.
+
+Scoping:
+
+- Target vs workspace scope follows the same live `review_targets` (`deleted_at IS NULL`) predicate as the rest of the aggregation.
+- Workspace `repo=` matches the live target `repo_owner`/`repo_name` with `COLLATE NOCASE`; a target-scope read ignores `repo=` and never echoes it.
+- The window is the shared clamped `windowDays <= 90`; every statement binds a constant number of parameters (no per-target binds).
+
+Null and default semantics:
+
+- `addressed_rate` and `dismissal_rate` are `null` when `total_findings === 0`; `cost_per_addressed_finding_micros` is `null` when the addressed count is 0; a `by_bot` row's cost is `null` when its `addressed_findings` is 0.
+- An empty workspace or window returns the full zero-filled default shape (`0` counts, `null` rates and cost, all four merge-class buckets at zero, empty arrays/objects).
+- Wire field names contain zero internal `RP` terminology: no key is `rp`, and no key contains `_rp` or `rp_` (case-insensitive).
+
 ### SPA mirrors
 
 - `parseInsights` requires aggregation keys; missing/malformed data falls back to null. Only opt-in `repos` tolerates absence; `daily_trend` is required.
@@ -44,6 +76,7 @@ The shared window-to-bucket contract for `findings_distribution`, `weekly_trend`
 
 - Never introduce a second SQL or JavaScript day/week definition: every week-bucketed query builds through `weekBucketSql`, every grid through `dayGrid`/`weekGrid`.
 - All consumers use the one clamped window and Monday-anchored grid.
+- Quality metrics wire keys never expose internal `RP` terminology; null rates/costs are explicit wire `null`, never omitted or coerced to zero.
 - Review counts include zero-finding reviews; findings count actual finding rows.
 - Attempt counts are distinct `attempt_id` values over usage rows; one attempt may carry several provider/model rows, and a retry is a separate attempt. The payload attempt total is the sum of the trend's per-bucket counts — an attempt's rows share one `occurred_at` and are replaced atomically, so each attempt lands in exactly one bucket and no separate count query runs.
 
@@ -55,6 +88,7 @@ The shared window-to-bucket contract for `findings_distribution`, `weekly_trend`
 - `src/spa/pages/data.ts`: `parseInsights` and wire guards.
 - `src/spa/components/charts/TrendChart.tsx`, `src/spa/components/charts/StackedBarChart.tsx`: display grids and label cadence.
 - `tests/dashboard/insights-store.test.ts`, `tests/dashboard/target-token-usage-routes.test.ts`: bucket/count/grid pins.
+- `tests/dashboard/insights-quality-metrics.test.ts`, `tests/dashboard/insights-quality-metrics-route.test.ts`: quality-metrics store and route contract pins.
 
 ## Change obligations
 

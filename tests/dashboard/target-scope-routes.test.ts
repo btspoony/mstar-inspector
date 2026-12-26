@@ -167,6 +167,7 @@ describe("GET /dashboard/<ref>/api/targets/:targetId/insights/summary", () => {
         "daily_trend",
         "findings_distribution",
         "repos",
+        "quality_metrics",
       ].sort(),
     );
     expect(body.reviews_total).toBe(1);
