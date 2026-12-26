@@ -27,10 +27,10 @@ Non-goals:
 
 Clients send `Authorization: Bearer msm_<43-char base64url>` (header scheme `Bearer` is case-insensitive; surrounding whitespace is trimmed, and the token itself must contain no whitespace). Minted secrets are `msm_` followed by base64url encoding of 32 cryptographically random bytes.
 
-Every `/mcp` request re-authenticates from scratch (stateless, no auth cache):
+Every `POST /mcp` request with a well-formed Bearer header re-authenticates from scratch (stateless, no auth cache) after the non-`POST` → `405` boundary check:
 
-1. `Authorization` header missing or malformed → reject.
-2. `DASHBOARD_ENCRYPTION_KEY` (the secretbox master key) is missing/invalid, or `env.DB` is absent → server configuration error, HTTP `503` with `{ "error": "mcp_unconfigured" }` (not `401`).
+1. `Authorization` header missing or malformed → HTTP `401` `{ "error": "unauthorized" }` (checked before `env.DB` and encryption-key checks).
+2. `env.DB` is absent, or `DASHBOARD_ENCRYPTION_KEY` (the secretbox master key) is missing/invalid → server configuration error, HTTP `503` with `{ "error": "mcp_unconfigured" }` (not `401`).
 3. Compute the SHA-256 hex digest of the presented token and look up `workspace_mcp_tokens` by unique `token_hash` (indexed O(1) lookup).
 4. Require a row to exist and `revoked_at` to be `NULL`; otherwise reject.
 5. Decrypt `secret_enc` with `createSecretbox(DASHBOARD_ENCRYPTION_KEY)` under the row-bound additional authenticated data (AAD) `workspace_mcp_tokens.secret_enc:<id>`. Any decryption failure or mismatch between decrypted plaintext and presented token (checked with a constant-time byte comparison) → reject. Moving ciphertext to another row fails AAD verification.
@@ -67,13 +67,16 @@ Index `workspace_mcp_tokens_active` on `(workspace_id, revoked_at, created_at)` 
 
 ## HTTP behavior of `/mcp`
 
+Precedence: unknown `/mcp/*` subpaths other than `/mcp/` return `404` first; on `/mcp` and `/mcp/`, `handleMcpBoundary` returns `405` for any non-`POST` method before authentication, then `handleMcpRequest` checks Bearer header syntax (`401`), `env.DB` and encryption-key configuration (`503`), token validity (`401`), and finally the JSON-RPC payload.
+
 | Request | HTTP status | Headers / body |
 |---|---|---|
-| Any method on `/mcp` or `/mcp/` without a valid active token (missing, malformed, unknown, revoked, decrypt mismatch, missing `read` scope) | `401` | `WWW-Authenticate: Bearer`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
-| Non-`POST` method (`GET`, `DELETE`, `PUT`, `PATCH`, `OPTIONS`, …) on `/mcp` or `/mcp/` with a valid token or regardless of token | `405` | `Allow: POST`, `Content-Type: application/json; charset=utf-8`, body `{"error":"method_not_allowed"}` (non-`POST` never enters the JSON-RPC handler) |
-| `POST /mcp` or `POST /mcp/` with valid token and JSON-RPC payload | `200` (or `202` for notification) | `application/json; charset=utf-8`, JSON-RPC 2.0 response object |
-| `POST /mcp` or `/mcp/` with valid token when encryption key / DB is not configured | `503` | `{"error":"mcp_unconfigured"}` |
-| Any method on unknown `/mcp/*` subpath (other than `/mcp/` itself) | `404` | `{"error":"not_found"}` — never `spaDispatch` or login redirect |
+| Non-`POST` method (`GET`, `DELETE`, `PUT`, `PATCH`, `OPTIONS`, …) on `/mcp` or `/mcp/` (regardless of token) | `405` | `Allow: POST`, `Content-Type: application/json; charset=utf-8`, body `{"error":"method_not_allowed"}` (never reaches authentication or the JSON-RPC handler) |
+| `POST /mcp` or `POST /mcp/` with missing or malformed `Authorization: Bearer` header | `401` | `WWW-Authenticate: Bearer`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
+| `POST /mcp` or `POST /mcp/` with a well-formed Bearer header when `env.DB` is absent or `DASHBOARD_ENCRYPTION_KEY` is missing/invalid (regardless of whether the token itself is valid) | `503` | `Content-Type: application/json; charset=utf-8`, body `{"error":"mcp_unconfigured"}` |
+| `POST /mcp` or `POST /mcp/` with a well-formed Bearer header on a configured server when the token is unknown, revoked, fails decrypt/plaintext match, or lacks `read` scope | `401` | `WWW-Authenticate: Bearer`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
+| `POST /mcp` or `POST /mcp/` with valid token and JSON-RPC payload | `200` (or `202` for any valid notification without `id`) | `200`: `Content-Type: application/json; charset=utf-8`, JSON-RPC 2.0 response object; `202`: empty body |
+| Any method on unknown `/mcp/*` subpath (other than `/mcp/` itself) | `404` | `Content-Type: application/json; charset=utf-8`, body `{"error":"not_found"}` — never `spaDispatch` or login redirect |
 
 `/mcp` never responds `302 /dashboard/login` and never rejects with a CSRF `403`.
 
@@ -406,4 +409,4 @@ With `export MSTAR_MCP_TOKEN="msm_..."` in the environment before launching `omp
 - **Transport security:** always use `https://` endpoints outside local development; bearer tokens grant read access to all review data in their workspace.
 - **Revocation procedure:** revoke from Workspace Settings (`DELETE` under the hood) — no restart or redeploy is needed, and subsequent requests with that token immediately fail with `401` and `WWW-Authenticate: Bearer`.
 - **Loss of plaintext:** a lost token cannot be recovered because only ciphertext and SHA-256 hash are stored; mint a replacement token and revoke the old one.
-- **Troubleshooting `401` vs `503`:** `401` means the token is absent, malformed, revoked, or invalid — mint or re-copy a token. `503 {"error":"mcp_unconfigured"}` means the deployment is missing a valid `DASHBOARD_ENCRYPTION_KEY` or D1 binding and must be fixed by the operator.
+- **Troubleshooting `401` vs `503`:** on `POST /mcp`, `401` (always with `WWW-Authenticate: Bearer`) means the Bearer header is missing/malformed or — on a configured server — the token is unknown, revoked, or invalid: fix the header or mint/re-copy a token. `503 {"error":"mcp_unconfigured"}` (returned on `POST` with a well-formed Bearer header) means the deployment is missing a valid `DASHBOARD_ENCRYPTION_KEY` or D1 binding and must be fixed by the operator. Non-`POST` methods on `/mcp` return `405` regardless of token or configuration.
