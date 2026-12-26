@@ -226,6 +226,7 @@ export const en = {
       overview: "Overview",
       config: "Config",
     },
+    editDefaultChain: "Edit default chain",
     identity: {
       title: "Basic info",
       name: "Name",
@@ -1478,6 +1479,8 @@ export const en = {
       summaryOne:
         "{total} key · {ok} verified · {reachable} endpoint reachable · {failed} failed · {unverified} unverified",
       verifiedAt: "verified {time}",
+      manageKeys: "Manage keys",
+      hideKeys: "Hide keys",
       modelCount: "{count} models",
       modelCountOne: "{count} model",
       catalogVocabulary: "catalog vocabulary",

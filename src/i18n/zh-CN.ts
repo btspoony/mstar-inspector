@@ -199,6 +199,7 @@ export const zhCN: WorkspaceDictionary = {
       overview: "概览",
       config: "配置",
     },
+    editDefaultChain: "编辑默认链",
     identity: {
       title: "基本信息",
       name: "名称",
@@ -1366,6 +1367,8 @@ export const zhCN: WorkspaceDictionary = {
       summary: "{total} 个密钥 · {ok} 已验证 · {reachable} 端点可达 · {failed} 验证失败 · {unverified} 未验证",
       summaryOne: "{total} 个密钥 · {ok} 已验证 · {reachable} 端点可达 · {failed} 验证失败 · {unverified} 未验证",
       verifiedAt: "{time} 验证通过",
+      manageKeys: "管理密钥",
+      hideKeys: "收起密钥",
       modelCount: "{count} 个模型",
       modelCountOne: "{count} 个模型",
       catalogVocabulary: "目录词表",
