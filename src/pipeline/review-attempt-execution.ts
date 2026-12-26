@@ -893,6 +893,7 @@ export type CheckLifecycleHooks = {
     latch?: CheckBeginLatch;
     botId?: string;
     noTerminal?: boolean;
+    reviewAttemptId?: string;
   }): Promise<CheckHandle | null>;
   beginForSettlement?(input: {
     scope: Scope;
@@ -3318,6 +3319,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           executionDeadlineMs: deadlineMs,
           latch: beginLatch,
           botId: payload.botRef.botId,
+          reviewAttemptId: attemptId,
           ...(expect === undefined ? {} : { expect }),
           ...(options?.noTerminal === true ? { noTerminal: true } : {}),
         }),
@@ -3591,11 +3593,13 @@ async function noteOwedCheck(
     }
     return false;
   }
+  const nowMs = Date.now();
   const owed = await noteCheckOwed(deps.env.DB, {
     attemptId: ref.attemptId,
     checkKey: identity.key,
     checkGeneration: identity.generation,
-    dueMs: Date.now() + CHECK_BACKOFF_MS[0]!,
+    dueMs: nowMs + CHECK_BACKOFF_MS[0]!,
+    nowMs,
   });
   if (!owed) return false;
   deps.log.warn(

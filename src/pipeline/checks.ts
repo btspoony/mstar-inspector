@@ -1548,6 +1548,13 @@ export type CheckLifecycle = {
      * instead of minting a second run.
      */
     attemptId?: string;
+    /**
+     * The review attempt this begin belongs to. When present, the consumer
+     * holder is the deterministic `consumer:attempt:${reviewAttemptId}` so a
+     * resumed invocation of the SAME attempt can re-adopt its own live lease;
+     * absent callers keep the random fallback.
+     */
+    reviewAttemptId?: string;
   }): Promise<CheckLifecycleHandle | null>;
   /**
    * The post-deadline claim (spec §7.9): the execution lease is capped at the
@@ -1888,6 +1895,10 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
     async begin(input) {
       const adapter = deps.getAdapter(input.scope);
       if (adapter === null) return null;
+      const consumerHolder =
+        input.reviewAttemptId === undefined
+          ? `consumer:${crypto.randomUUID()}`
+          : `consumer:attempt:${input.reviewAttemptId}`;
       const claim = await claimAttempt(deps.db, {
         scope: input.scope,
         githubAppId: input.githubAppId,
@@ -1895,7 +1906,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         triggeredBy: input.triggeredBy,
         action: input.action,
         rerunCheckRunId: input.rerunCheckRunId,
-        holder: `consumer:${crypto.randomUUID()}`,
+        holder: consumerHolder,
         nowMs: deps.nowMs(),
         executionDeadlineMs: input.executionDeadlineMs,
         ...(input.expect === undefined ? {} : { expect: input.expect }),
@@ -1910,13 +1921,18 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
       }
       if (claim.kind === "busy") {
         const busy = claim.attempt;
+        const sameAttempt =
+          input.expect !== undefined && input.reviewAttemptId !== undefined
+            ? { attemptId: input.reviewAttemptId, key: input.expect.key, generation: input.expect.generation }
+            : undefined;
         const adopt = (): Promise<Lease | null> =>
           adoptReleasedCheckAttempt(deps.db, {
             attemptId: busy.identity.attemptId,
             githubAppId: input.githubAppId,
-            holder: `consumer:${crypto.randomUUID()}`,
+            holder: consumerHolder,
             executionDeadlineMs: input.executionDeadlineMs,
             nowMs: deps.nowMs(),
+            ...(sameAttempt === undefined ? {} : { sameAttempt }),
           });
         let adopted = await adopt();
         if (adopted === null && retryableOverlap(busy)) {

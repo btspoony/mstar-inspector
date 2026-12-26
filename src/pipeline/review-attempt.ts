@@ -650,6 +650,16 @@ WHERE attempt_id = ? AND check_owed_ms IS NULL
   )
 `;
 
+const RELEASE_OWED_CHECK_LEASE_SQL = `
+UPDATE review_checks
+SET holder = NULL, lease_until_ms = NULL, updated_ms = ?
+WHERE attempt_key = ?
+  AND generation = ?
+  AND terminal_ms IS NULL
+  AND holder = 'consumer:attempt:' || ?
+  AND desired = 'in_progress'
+`;
+
 const BUMP_CHECK_OWED_SQL = `
 UPDATE review_launches
 SET check_owed_ms = ?
@@ -974,10 +984,22 @@ export async function recordReviewFailure(
  * Record that this attempt's Check settlement is still owed, on the attempt row
  * (see NOTE_CHECK_OWED_SQL). Idempotent; `false` means the row is gone or the
  * obligation was already stamped.
+ *
+ * After stamping the obligation, release ONLY this attempt's own consumer
+ * lease (`consumer:attempt:<attemptId>`) when the row is nonterminal and still
+ * wants `in_progress` — never another holder, a delivery lease, a frozen intent
+ * or a terminal row. The recovery lane can then select the owed row at
+ * `check_owed_ms` instead of waiting out the execution lease.
  */
 export async function noteCheckOwed(
   db: D1Like,
-  input: { attemptId: string; checkKey: string; checkGeneration: number; dueMs: number },
+  input: {
+    attemptId: string;
+    checkKey: string;
+    checkGeneration: number;
+    dueMs: number;
+    nowMs?: number;
+  },
 ): Promise<boolean> {
   const written = await db
     .prepare(NOTE_CHECK_OWED_SQL)
@@ -989,6 +1011,10 @@ export async function noteCheckOwed(
       input.checkKey,
       input.checkGeneration,
     )
+    .run();
+  await db
+    .prepare(RELEASE_OWED_CHECK_LEASE_SQL)
+    .bind(input.nowMs ?? Date.now(), input.checkKey, input.checkGeneration, input.attemptId)
     .run();
   return written.meta.changes === 1;
 }
