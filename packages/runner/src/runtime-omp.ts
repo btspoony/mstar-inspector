@@ -45,6 +45,7 @@ import type { PrContext, ReportDoc } from "../../shared/src/report-wire";
 import type { ReviewCoverage } from "../../shared/src/coverage-wire";
 import { RECHECK_MIN_REMAINING_MS, type RecheckDoc } from "../../shared/src/recheck-wire";
 import { logRunnerEvent, runnerEventLine } from "./logging";
+import { applyFindingGrounding } from "./finding-grounding";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../shared/src/budget-exhausted-wire";
 import {
   bucketsFromSession,
@@ -1611,6 +1612,15 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       } finally {
         await supervision;
       }
+      envelope = applyFindingGrounding(envelope, {
+        worktreePath: input.worktreePath,
+        diffPath: seatDiffFile(),
+      });
+      const groundedGate = validateMstarReviewV1(envelope);
+      if (!groundedGate.ok) {
+        const detail = groundedGate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
+        throw new Error(`grounded review failed mstar.review/v1 validation: ${detail}`);
+      }
       if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
       const settled = recheckWork ? await recheckWork : null;
       const report = await tracedReportSeatFor(
@@ -2014,9 +2024,13 @@ export const ompAgentRuntime: AgentRuntime = {
       if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
       const settled = recheckWork ? await recheckWork : null;
       const findings = mergeSeatOutputs(outputs);
-      const envelope = synthesizeReview({
+      const synthesized = synthesizeReview({
         findings,
         target: parseTarget(input.reconFacts),
+      });
+      const envelope = applyFindingGrounding(synthesized, {
+        worktreePath: input.worktreePath,
+        diffPath: seatDiffFile(),
       });
       const gate = validateMstarReviewV1(envelope);
       if (!gate.ok) {

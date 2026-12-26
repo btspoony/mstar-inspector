@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as realSdkRoot from "@oh-my-pi/pi-coding-agent";
@@ -4023,5 +4023,159 @@ describe("ompAgentRuntime.runReview — per-turn onTokenUsage hook", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("ompAgentRuntime.runReview — finding path grounding before the report seat", () => {
+  const REPORT = {
+    schema: "mstar.report/v1" as const,
+    overview: "Adds an expiry guard.",
+    linkedIssueAc: "none",
+    verified: "none",
+    rejected: "none",
+    planToFix: "none",
+  };
+  const PR_CONTEXT = {
+    prBody: "Closes #7",
+    issues: [{ number: 7, title: "Guard", body: "- reject expired tokens" }],
+  };
+  let groundedWorktree: string;
+  let groundedDiff: string;
+
+  beforeEach(() => {
+    groundedWorktree = mkdtempSync(join(tmpdir(), "omp-grounding-worktree-"));
+    mkdirSync(join(groundedWorktree, "src"), { recursive: true });
+    writeFileSync(join(groundedWorktree, "src", "a.ts"), "export const a = 1;\n");
+    groundedDiff = join(tmpdir(), `omp-grounding-diff-${crypto.randomUUID()}.diff`);
+    writeFileSync(groundedDiff, GUARD_DIFF);
+    process.env.MSTAR_REVIEW_DIFF_PATH = groundedDiff;
+  });
+
+  afterEach(() => {
+    delete process.env.MSTAR_REVIEW_DIFF_PATH;
+    rmSync(groundedWorktree, { recursive: true, force: true });
+    rmSync(groundedDiff, { force: true });
+  });
+
+  test("bun-fanout: drops an ungrounded blocking finding before synthesis, report seat and return", async () => {
+    seatResults = [
+      {
+        data: {
+          findings: [
+            {
+              mergeClass: "should-fix",
+              title: "Grounded finding",
+              body: "The handler assumes the payload is always present.",
+              file_path: "src/a.ts",
+              line_start: 1,
+            },
+            {
+              mergeClass: "must-fix",
+              title: "Hallucinated blocker",
+              body: "Cites a file that does not exist.",
+              file_path: "src/missing.ts",
+              line_start: 3,
+            },
+          ],
+        },
+      },
+      { data: { findings: [] } },
+      { data: REPORT },
+    ];
+    const result = await ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      worktreePath: groundedWorktree,
+      prContext: PR_CONTEXT,
+    });
+
+    expect(result.envelope.verdict).toBe("incomplete");
+    expect(result.envelope.incomplete).toBeDefined();
+    expect(validateMstarReviewV1(result.envelope).ok).toBe(true);
+    expect(result.envelope.findings.map((finding) => finding.title)).toEqual(["Grounded finding"]);
+    expect(result.envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
+    expect(result.report).not.toBeNull();
+    expect(subagentRequests).toHaveLength(3);
+    const assignment = subagentRequests[2]!.assignment as string;
+    expect(assignment).toContain(JSON.stringify(result.envelope));
+    expect(assignment).not.toContain("Hallucinated blocker");
+  });
+
+  test("bun-fanout: drops an ungrounded non-blocking finding and re-tallies kept findings only", async () => {
+    seatResults = [
+      {
+        data: {
+          findings: [
+            {
+              mergeClass: "should-fix",
+              title: "Grounded finding",
+              body: "The handler assumes the payload is always present.",
+              file_path: "src/a.ts",
+              line_start: 1,
+            },
+            {
+              mergeClass: "nit",
+              title: "Ungrounded nit",
+              body: "Cites a file that does not exist.",
+              file_path: "src/ghost.ts",
+              line_start: 2,
+            },
+          ],
+        },
+      },
+      { data: { findings: [] } },
+    ];
+    const result = await ompAgentRuntime.runReview({ ...BASE_INPUT, worktreePath: groundedWorktree });
+
+    expect(result.envelope.verdict).toBe("needs fixes");
+    expect(result.envelope.incomplete).toBeUndefined();
+    expect(validateMstarReviewV1(result.envelope).ok).toBe(true);
+    expect(result.envelope.findings.map((finding) => finding.title)).toEqual(["Grounded finding"]);
+    expect(result.envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
+  });
+
+  test("deep: drops an ungrounded blocking finding before the report seat and return", async () => {
+    parentYields = [
+      {
+        schema: "mstar.review/v1",
+        verdict: "blocked",
+        summary_md: "## Review\n\nGrounded finding plus Hallucinated blocker in src/missing.ts: Cites a file that does not exist.",
+        findings: [
+          {
+            mergeClass: "must-fix",
+            title: "Grounded finding",
+            body: "The handler assumes the payload is always present.",
+            file_path: "src/a.ts",
+            line_start: 1,
+          },
+          {
+            mergeClass: "must-fix",
+            title: "Hallucinated blocker",
+            body: "Cites a file that does not exist.",
+            file_path: "src/missing.ts",
+            line_start: 3,
+          },
+        ],
+        target: { owner: "acme", repo: "widgets", pr: 7, head_sha: HEAD_SHA },
+      },
+    ];
+    seatResults = [{ data: REPORT }];
+    const result = await ompAgentRuntime.runReview({
+      ...DEEP_INPUT,
+      worktreePath: groundedWorktree,
+      prContext: PR_CONTEXT,
+    });
+
+    expect(result.envelope.verdict).toBe("incomplete");
+    expect(result.envelope.incomplete).toBeDefined();
+    expect(validateMstarReviewV1(result.envelope).ok).toBe(true);
+    expect(result.envelope.findings.map((finding) => finding.title)).toEqual(["Grounded finding"]);
+    expect(result.report).not.toBeNull();
+    expect(subagentRequests).toHaveLength(1);
+    const assignment = subagentRequests[0]!.assignment as string;
+    expect(result.envelope).not.toHaveProperty("summary_md");
+    expect(assignment).toContain(JSON.stringify(result.envelope));
+    expect(assignment).not.toContain("Hallucinated blocker");
+    expect(assignment).not.toContain("Cites a file that does not exist.");
+    expect(assignment).not.toContain("Grounded finding plus Hallucinated blocker");
   });
 });
