@@ -30,9 +30,15 @@ const between = (from: string, to: string) => {
 };
 
 describe("ListRowGroup", () => {
-  test("container is the in-card inset group", () => {
+  test("container divides rows by hairlines without an outer box or radius", () => {
+    const groupTag = html.slice(0, html.indexOf(">"));
+    const groupClasses = groupTag.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
     expect(html).toContain('data-slot="list-row-group"');
-    expect(html).toContain("overflow-hidden");
+    expect(groupClasses).toContain("overflow-hidden");
+    expect(groupClasses).toContain("divide-y");
+    expect(groupClasses).toContain("divide-(--border-subtle)");
+    expect(groupClasses.filter((name) => name.startsWith("border"))).toEqual([]);
+    expect(groupClasses.filter((name) => name.startsWith("rounded"))).toEqual([]);
     expect(html).not.toMatch(PRIMITIVE_STEP);
   });
 

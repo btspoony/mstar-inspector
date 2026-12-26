@@ -13,7 +13,10 @@ export function GroupCard({ className, ...props }: ComponentProps<typeof Card>) 
   return (
     <Card
       data-slot="group-card"
-      className={cn("gap-0 p-0", className)}
+      className={cn(
+        "gap-0 rounded-none border-0 border-b border-(--border-subtle) bg-transparent p-0",
+        className,
+      )}
       {...props}
     />
   );

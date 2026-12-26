@@ -6,7 +6,7 @@ export function ListRowGroup({ children, className }: { children: ReactNode; cla
     <div
       data-slot="list-row-group"
       className={cn(
-        "flex flex-col divide-y divide-(--border-subtle) overflow-hidden rounded-(--radius-control) border border-(--border-default)",
+        "flex flex-col divide-y divide-(--border-subtle) overflow-hidden",
         className,
       )}
     >
