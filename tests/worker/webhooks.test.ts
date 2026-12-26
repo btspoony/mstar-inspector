@@ -7,6 +7,8 @@ import {
   NO_TARGET_REASON,
   payloadMentionsALogin,
   PULL_REQUEST_ACTIONS,
+  SELF_APP_BOT_PR_REASON,
+  SELF_APP_SLUG_UNSYNCED_REASON,
   verifySignature,
   type DeliveryIdentity,
   type ReviewTriggerContext,
@@ -1258,5 +1260,270 @@ describe("classifyEvent — check_run.rerequested", () => {
 
   test("malformed check_run JSON is rejected 400", () => {
     expect(classifyEvent("check_run", "{not json")).toEqual({ kind: "reject", status: 400, reason: "invalid JSON body" });
+  });
+});
+
+describe("classifyEvent — workspace bot-PR policy matrix & anti-loop invariants", () => {
+  const botPrBody = (authorLogin: string, overrides: Record<string, unknown> = {}) =>
+    pullRequestBody("opened", {
+      pull_request: { number: 42, head: { sha: HEAD_SHA }, user: { login: authorLogin } },
+      ...overrides,
+    });
+
+  const botPrCommentBody = (
+    authorLogin: string,
+    sender: { type: string; login: string } = { type: "User", login: "test-owner" },
+  ) =>
+    issueCommentBody({
+      issue: {
+        number: 42,
+        user: { login: authorLogin },
+        pull_request: { url: "https://api.github.com/repos/test-owner/test-repo/pulls/42" },
+      },
+      sender,
+    });
+
+  test("mode matrix × pull_request and human issue_comment", () => {
+    const cases: Array<{
+      label: string;
+      policy: ReviewTriggerContext["botPrPolicy"];
+      author: string;
+      expectAllowed: boolean;
+    }> = [
+      { label: "ignore rejects dependabot", policy: { mode: "ignore", allowlist: ["dependabot"] }, author: "dependabot[bot]", expectAllowed: false },
+      { label: "allow_list admits case-insensitive login without [bot]", policy: { mode: "allow_list", allowlist: ["dependabot"] }, author: "Dependabot[bot]", expectAllowed: true },
+      { label: "allow_list admits entry stored with [bot]", policy: { mode: "allow_list", allowlist: ["renovate[bot]"] }, author: "renovate[bot]", expectAllowed: true },
+      { label: "allow_list rejects unlisted bot", policy: { mode: "allow_list", allowlist: ["dependabot"] }, author: "renovate[bot]", expectAllowed: false },
+      { label: "all admits any other bot", policy: { mode: "all", allowlist: [] }, author: "renovate[bot]", expectAllowed: true },
+      { label: "omitted policy defaults to ignore", policy: undefined, author: "dependabot[bot]", expectAllowed: false },
+    ];
+
+    for (const c of cases) {
+      const trigger: ReviewTriggerContext = {
+        mode: "every_push",
+        appSlug: APP_SLUG,
+        ...(c.policy ? { botPrPolicy: c.policy } : {}),
+      };
+      const prOutcome = classifyEvent("pull_request", botPrBody(c.author), undefined, trigger);
+      const commentOutcome = classifyEvent("issue_comment", botPrCommentBody(c.author), undefined, trigger);
+      if (c.expectAllowed) {
+        expect(prOutcome.kind, `${c.label} (pull_request)`).toBe("job");
+        expect(commentOutcome.kind, `${c.label} (issue_comment)`).toBe("job");
+      } else {
+        expect(prOutcome, `${c.label} (pull_request)`).toEqual({
+          kind: "ignore",
+          reason: "PR authored by a bot account",
+        });
+        expect(commentOutcome, `${c.label} (issue_comment)`).toEqual({
+          kind: "ignore",
+          reason: "PR authored by a bot account",
+        });
+      }
+    }
+  });
+
+  test("hard anti-loop: sender.type === 'Bot' on issue_comment stays ignored under all modes", () => {
+    const cases: Array<{
+      policy: NonNullable<ReviewTriggerContext["botPrPolicy"]>;
+      author: string;
+    }> = [
+      // Under ignore mode, use a human PR author so the comment reaches sender.type === 'Bot'.
+      { policy: { mode: "ignore", allowlist: [] }, author: "test-author" },
+      { policy: { mode: "allow_list", allowlist: ["dependabot"] }, author: "dependabot[bot]" },
+      { policy: { mode: "all", allowlist: [] }, author: "dependabot[bot]" },
+    ];
+    for (const { policy: botPrPolicy, author } of cases) {
+      const outcome = classifyEvent(
+        "issue_comment",
+        botPrCommentBody(author, { type: "Bot", login: "dependabot[bot]" }),
+        undefined,
+        { mode: "every_push", appSlug: APP_SLUG, botPrPolicy },
+      );
+      expect(outcome, `${botPrPolicy.mode} (${author})`).toEqual({
+        kind: "ignore",
+        reason: "comment sent by a bot (self-comment loop guard)",
+      });
+    }
+  });
+
+  test("hard anti-loop: Inspector's own app bot login stays ignored on both events under allow_list and all", () => {
+    const policies: NonNullable<ReviewTriggerContext["botPrPolicy"]>[] = [
+      { mode: "allow_list", allowlist: [APP_SLUG] },
+      { mode: "all", allowlist: [] },
+    ];
+    for (const botPrPolicy of policies) {
+      const logPr = makeLog();
+      const prOutcome = classifyEvent(
+        "pull_request",
+        botPrBody(`${APP_SLUG.toUpperCase()}[bot]`),
+        logPr,
+        { mode: "every_push", appSlug: APP_SLUG, botPrPolicy },
+      );
+      expect(prOutcome, `${botPrPolicy.mode} pull_request`).toEqual({
+        kind: "ignore",
+        reason: SELF_APP_BOT_PR_REASON,
+      });
+      expect(logPr.info).toHaveBeenCalledWith(
+        {
+          event: "pull_request",
+          reason: "self_app_bot_author",
+          detail: `author=${APP_SLUG.toUpperCase()}[bot] pr=42`,
+        },
+        expect.any(String),
+      );
+
+      const commentOutcome = classifyEvent(
+        "issue_comment",
+        botPrCommentBody(`${APP_SLUG}[BOT]`),
+        undefined,
+        { mode: "every_push", appSlug: APP_SLUG, botPrPolicy },
+      );
+      expect(commentOutcome, `${botPrPolicy.mode} issue_comment`).toEqual({
+        kind: "ignore",
+        reason: SELF_APP_BOT_PR_REASON,
+      });
+    }
+  });
+
+  test("hard anti-loop: missing/empty PR author stays ignored under all modes", () => {
+    const policies: NonNullable<ReviewTriggerContext["botPrPolicy"]>[] = [
+      { mode: "ignore", allowlist: [] },
+      { mode: "allow_list", allowlist: ["dependabot"] },
+      { mode: "all", allowlist: [] },
+    ];
+    for (const botPrPolicy of policies) {
+      const prOutcome = classifyEvent(
+        "pull_request",
+        pullRequestBody("opened", {
+          pull_request: { number: 42, head: { sha: HEAD_SHA }, user: { login: "" } },
+        }),
+        undefined,
+        { mode: "every_push", appSlug: APP_SLUG, botPrPolicy },
+      );
+      expect(prOutcome, `${botPrPolicy.mode} pull_request`).toEqual({
+        kind: "ignore",
+        reason: "payload carried no PR author login",
+      });
+
+      const commentOutcome = classifyEvent(
+        "issue_comment",
+        issueCommentBody({
+          issue: {
+            number: 42,
+            user: null,
+            pull_request: { url: "https://api.github.com/repos/test-owner/test-repo/pulls/42" },
+          },
+          sender: { type: "User", login: "test-owner" },
+        }),
+        undefined,
+        { mode: "every_push", appSlug: APP_SLUG, botPrPolicy },
+      );
+      expect(commentOutcome, `${botPrPolicy.mode} issue_comment`).toEqual({
+        kind: "ignore",
+        reason: "payload carried no PR author login",
+      });
+    }
+  });
+
+  test("hard anti-loop: unsynced/empty appSlug fails closed under allow_list and all, keeps BOT_PR_REASON under ignore", () => {
+    for (const appSlug of ["", "   "]) {
+      for (const botPrPolicy of [
+        { mode: "allow_list" as const, allowlist: ["dependabot"] },
+        { mode: "all" as const, allowlist: [] },
+      ]) {
+        const logPr = makeLog();
+        expect(
+          classifyEvent("pull_request", botPrBody("dependabot[bot]"), logPr, {
+            mode: "every_push",
+            appSlug,
+            botPrPolicy,
+          }),
+          `${botPrPolicy.mode} pull_request appSlug=${JSON.stringify(appSlug)}`,
+        ).toEqual({ kind: "ignore", reason: SELF_APP_SLUG_UNSYNCED_REASON });
+        expect(logPr.info).toHaveBeenCalledWith(
+          {
+            event: "pull_request",
+            reason: "self_app_slug_unsynced",
+            detail: "author=dependabot[bot] pr=42",
+          },
+          expect.any(String),
+        );
+
+        const logComment = makeLog();
+        expect(
+          classifyEvent("issue_comment", botPrCommentBody("dependabot[bot]"), logComment, {
+            mode: "every_push",
+            appSlug,
+            botPrPolicy,
+          }),
+          `${botPrPolicy.mode} issue_comment appSlug=${JSON.stringify(appSlug)}`,
+        ).toEqual({ kind: "ignore", reason: SELF_APP_SLUG_UNSYNCED_REASON });
+        expect(logComment.info).toHaveBeenCalledWith(
+          {
+            event: "issue_comment",
+            reason: "self_app_slug_unsynced",
+            detail: "author=dependabot[bot] pr=42",
+          },
+          expect.any(String),
+        );
+      }
+    }
+
+    expect(
+      classifyEvent("pull_request", botPrBody("dependabot[bot]"), undefined, {
+        mode: "every_push",
+        appSlug: "",
+        botPrPolicy: { mode: "ignore", allowlist: [] },
+      }),
+    ).toEqual({ kind: "ignore", reason: "PR authored by a bot account" });
+
+    expect(
+      classifyEvent(
+        "pull_request",
+        pullRequestBody("opened", {
+          pull_request: { number: 42, head: { sha: HEAD_SHA }, user: { login: "   " } },
+        }),
+        undefined,
+        { mode: "every_push", appSlug: APP_SLUG, botPrPolicy: { mode: "all", allowlist: [] } },
+      ),
+    ).toEqual({ kind: "ignore", reason: "payload carried no PR author login" });
+  });
+
+  test("guard precedence: admitted bot PR still obeys draft gate, trigger mode, and comment actor allowlist", () => {
+    const trigger: ReviewTriggerContext = {
+      mode: "manual",
+      appSlug: APP_SLUG,
+      reviewDrafts: false,
+      botPrPolicy: { mode: "all", allowlist: [] },
+    };
+    expect(
+      classifyEvent(
+        "pull_request",
+        pullRequestBody("opened", {
+          pull_request: { number: 42, head: { sha: HEAD_SHA }, user: { login: "dependabot[bot]" }, draft: true },
+        }),
+        undefined,
+        trigger,
+      ),
+    ).toEqual({ kind: "ignore", reason: DRAFT_PULL_REQUEST_REASON });
+
+    expect(
+      classifyEvent("pull_request", botPrBody("dependabot[bot]"), undefined, trigger),
+    ).toEqual({
+      kind: "ignore",
+      reason: "pull_request action opened does not auto-trigger in manual mode",
+    });
+
+    expect(
+      classifyEvent(
+        "issue_comment",
+        botPrCommentBody("dependabot[bot]", { type: "User", login: "stranger" }),
+        undefined,
+        trigger,
+      ),
+    ).toEqual({
+      kind: "ignore",
+      reason: "comment actor is not the PR author or repo owner",
+    });
   });
 });

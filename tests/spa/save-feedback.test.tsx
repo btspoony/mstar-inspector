@@ -306,6 +306,12 @@ function stubWorkspaceSettingsFetch(put: (body: string) => Response) {
     const url = String(input);
     const method = init?.method ?? "GET";
     if (method === "PUT") return put(String(init?.body ?? ""));
+    if (url.endsWith("/api/settings/bot-pr-policy")) {
+      return new Response(JSON.stringify({ mode: "ignore", allowlist: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.endsWith("/api/settings/review-usage")) {
       return new Response(
         JSON.stringify({
@@ -580,6 +586,12 @@ describe("in-flight save announcement", () => {
       const url = String(input);
       const method = init?.method ?? "GET";
       if (method === "PUT" && url.endsWith("/api/settings/name")) return putGate.promise;
+      if (url.endsWith("/api/settings/bot-pr-policy")) {
+        return new Response(JSON.stringify({ mode: "ignore", allowlist: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       return new Response(JSON.stringify({ grants: [] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -625,6 +637,12 @@ describe("in-flight save announcement", () => {
       const url = String(input);
       const method = init?.method ?? "GET";
       if (method === "PUT" && url.endsWith("/api/settings/name")) return putGate.promise;
+      if (url.endsWith("/api/settings/bot-pr-policy")) {
+        return new Response(JSON.stringify({ mode: "ignore", allowlist: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       return new Response(JSON.stringify({ grants: [] }), {
         status: 200,
         headers: { "Content-Type": "application/json" },

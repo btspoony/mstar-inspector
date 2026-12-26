@@ -162,6 +162,11 @@ import {
   type WorkspaceRow,
 } from "./workspace-store";
 import {
+  parseBotPrPolicyInput,
+  readWorkspaceBotPrPolicy,
+  setWorkspaceBotPrPolicy,
+} from "../store/workspace-bot-pr-policy";
+import {
   ACCEPT_MEMBER_CAP_REFUSAL,
   FREE_SLOT_REFUSAL,
   FreeWorkspaceSlotError,
@@ -2355,6 +2360,37 @@ const workspaceNameRoute = async (c: DashboardContext) => {
   const row = await setWorkspaceName(member.db, member.scope.workspaceId, name);
   if (row === null) return await tenantNotFound(c);
   return c.json({ name: row.name });
+};
+
+const botPrPolicyReadRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  const policy = await readWorkspaceBotPrPolicy(member.db, member.scope.workspaceId);
+  return c.json(policy);
+};
+
+const botPrPolicyWriteRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const parsed = parseBotPrPolicyInput(raw);
+  if (!parsed.ok) {
+    return c.json({ error: parsed.error }, 400);
+  }
+  const updated = await setWorkspaceBotPrPolicy(member.db, member.scope.workspaceId, parsed.policy);
+  if (!updated) return await tenantNotFound(c);
+  return c.json(parsed.policy);
 };
 
 const reviewUsageReadRoute = async (c: DashboardContext) => {
@@ -10143,6 +10179,14 @@ for (const route of APP_ROUTES) {
 }
 
 dashboardApp.put("/:workspaceRef/api/settings/name", workspaceOnly(workspaceNameRoute));
+dashboardApp.get(
+  "/:workspaceRef/api/settings/bot-pr-policy",
+  workspaceOnly(botPrPolicyReadRoute),
+);
+dashboardApp.put(
+  "/:workspaceRef/api/settings/bot-pr-policy",
+  workspaceOnly(botPrPolicyWriteRoute),
+);
 dashboardApp.get(
   "/:workspaceRef/api/settings/review-usage",
   workspaceOnly(reviewUsageReadRoute),

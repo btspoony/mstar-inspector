@@ -90,6 +90,9 @@ function stubPageFetch(calls?: string[]): typeof fetch {
     if (url.endsWith("/api/settings/review-usage")) {
       return json(usage(url.startsWith("/dashboard/ws_beta/")));
     }
+    if (url.endsWith("/api/settings/bot-pr-policy")) {
+      return json({ mode: "ignore", allowlist: [] });
+    }
     if (url.endsWith("/api/billing/catalog")) {
       return json({ plans: [] });
     }
@@ -721,7 +724,7 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("opening Configuration triggers no extra settings reads once plan usage has loaded", async () => {
+  test("opening Configuration triggers only the bot-PR policy read once plan usage has loaded", async () => {
     const calls: string[] = [];
     const page = await mountPage("en", { calls });
     try {
@@ -730,11 +733,12 @@ describe("workspace settings tabs", () => {
       expect(countAfterPlan).toBeGreaterThan(0);
 
       await click(page.win, pageTabs(page.container)[2]);
-      expect(calls).toHaveLength(countAfterPlan);
+      expect(calls.slice(countAfterPlan)).toEqual(["/dashboard/ws_acme/api/settings/bot-pr-policy"]);
 
+      const countAfterConfig = calls.length;
       await click(page.win, pageTabs(page.container)[0]);
       await click(page.win, pageTabs(page.container)[2]);
-      expect(calls).toHaveLength(countAfterPlan);
+      expect(calls).toHaveLength(countAfterConfig);
     } finally {
       await page.close();
     }
