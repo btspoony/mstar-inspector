@@ -191,6 +191,49 @@ describe("standalone home shell and redirect behavior", () => {
     }
   });
 
+  test("sets initial lang and localized title on / and /index.html for en and zh_CN", async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response("{}", {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    try {
+      for (const pathname of ["/", "/index.html"]) {
+        for (const locale of ["en", "zh_CN"] as const) {
+          for (const flags of [{}, { needsWorkspace: true }, { supportOnly: true }]) {
+            const boot: SpaBoot = { ...EN_MEMBER, ...flags, locale };
+            const { win, cleanup } = installDom(`http://localhost${pathname}`);
+            win.document.documentElement.lang = "initial-stale";
+            const host = win.document.createElement("div");
+            win.document.body.appendChild(host);
+            const root = createRoot(host as unknown as Element);
+            try {
+              await act(async () => {
+                root.render(
+                  <Layout boot={boot} pathname={pathname} flash={null}>
+                    <DashboardPage route={matchRoute(pathname)} boot={boot} />
+                  </Layout>,
+                );
+              });
+              expect(win.document.documentElement.lang).toBe(locale === "zh_CN" ? "zh-CN" : "en");
+              expect(win.document.title).toBe(
+                pageDocumentTitle(locale, "home", documentFaceOf(boot)),
+              );
+              expect(win.document.activeElement).toBe(win.document.body);
+            } finally {
+              await act(async () => root.unmount());
+              cleanup();
+            }
+          }
+        }
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+      clearQueryCache();
+    }
+  });
+
   test("unauthenticated visits stay on home and login, and redirect everything else", () => {
     expect(unauthenticatedRedirect(null, matchRoute("/"))).toBeNull();
     expect(unauthenticatedRedirect(null, matchRoute("/index.html"))).toBeNull();

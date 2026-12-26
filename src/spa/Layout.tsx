@@ -197,12 +197,14 @@ export function Layout({ boot, pathname, flash: bootFlash, children }: LayoutPro
   }, [pathname]);
   const announcedOn = useRef(pathname);
   const page = route?.page ?? null;
+  const face = documentFaceOf(boot);
   useLayoutEffect(() => {
+    document.documentElement.lang = boot.locale === "zh_CN" ? "zh-CN" : "en";
+    document.title = pageDocumentTitle(boot.locale, page, face);
     if (announcedOn.current === pathname) return;
     announcedOn.current = pathname;
-    document.title = pageDocumentTitle(boot.locale, page, documentFaceOf(boot));
     document.getElementById("main")?.focus();
-  }, [pathname, boot.locale, page]);
+  }, [pathname, boot.locale, page, face]);
   if (route?.page === "login" || route?.page === "home") {
     return <LoginChrome>{children}</LoginChrome>;
   }
