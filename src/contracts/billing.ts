@@ -93,9 +93,6 @@ export const BILLING_ENTRY_KINDS = Object.freeze([
 ] as const);
 export type BillingEntryKind = (typeof BILLING_ENTRY_KINDS)[number];
 
-const BILLING_HOLD_STATUSES = Object.freeze(["active", "consumed", "released"] as const);
-type BillingHoldStatus = (typeof BILLING_HOLD_STATUSES)[number];
-
 /**
  * The closed canonical event vocabulary. Top-Up purchase and refund are
  * gateway-owned financial facts; every other event keeps its own source.
@@ -250,13 +247,6 @@ export type CreditLot = {
   createdAt: string;
 };
 
-const BILLING_COMMAND_KINDS = Object.freeze([
-  "subscription.checkout",
-  "subscription.portal",
-  "subscription.cancel",
-  "credit.top_up_checkout",
-] as const);
-
 export type BillingGatewayCommandPayload =
   | { kind: "subscription.checkout"; planId: string; catalogVersionId: string }
   | { kind: "subscription.portal" }
@@ -267,8 +257,6 @@ export type BillingGatewayCommandPayload =
       packVersionId: string;
       quantity: number;
     };
-
-type BillingGatewayCommandStatus = "pending" | "sent" | "failed";
 
 /** A rebuildable read model for display and reconstruction, never enforcement. */
 export type WorkspaceBillingProjection = {
