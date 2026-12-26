@@ -237,12 +237,8 @@ function RepositorySettingRow({
         }
       }}
       className={cn(
-        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) px-4 py-4 last:border-b-0 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4 md:px-6",
-        unreadable
-          ? "border-l-2 border-l-(--tone-danger-solid)"
-          : isRepository && overridden
-            ? "border-l-2 border-l-(--tone-warn-solid)"
-            : "",
+        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-4 last:border-b-0 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4",
+        unreadable && "border-l-2 border-l-(--tone-danger-fg) pl-3",
       )}
     >
       <div className="min-w-0">
@@ -384,7 +380,7 @@ function RepositorySettingEditor({
       ref={containerRef}
       data-slot="repo-config-editor"
       data-setting={settingKey}
-      className="flex flex-col gap-3 rounded-sm border border-(--border-default) bg-(--surface-raised) p-4 md:col-span-3"
+      className="flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-4 md:col-span-3"
     >
       {presentation === "repository" ? (
         <p className="text-xs text-(--text-muted)">
@@ -650,16 +646,16 @@ export function ReviewSettingsCards({
       }
       return (
         <>
-          <div className="text-sm font-medium text-(--text-primary)">
+          <div className="text-sm font-medium text-(--text-primary) tabular-nums">
             {t(locale, "targets.settings.gateScoreValue", { score: settings.check_min_score })}
           </div>
-          <div className="mt-1 flex flex-wrap gap-1">
-            {settings.check_pass_verdicts.map((verdict) => (
-              <StatusBadge key={verdict} tone="neutral" strength="quiet">
-                {verdict}
-              </StatusBadge>
-            ))}
-          </div>
+          {settings.check_pass_verdicts.length > 0 ? (
+            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-1 font-mono text-xs text-(--text-secondary)">
+              {settings.check_pass_verdicts.map((verdict) => (
+                <span key={verdict}>{verdict}</span>
+              ))}
+            </div>
+          ) : null}
           {settings.check_pass_verdicts.length === 0 ? (
             <p role="status" className="mt-1 text-xs text-(--tone-warn-fg)">
               {t(locale, "settings.reviewGateFailClosed")}
@@ -688,7 +684,7 @@ export function ReviewSettingsCards({
   }
 
   return (
-    <section className="overflow-hidden rounded-md border border-(--border-default) bg-(--surface-card)">
+    <section className="flex flex-col border-b border-(--border-subtle)">
       {(["trigger", "depth", "gate"] as const).map((key) => (
         <RepositorySettingRow
           key={key}
@@ -730,7 +726,7 @@ export function ReviewSettingsCards({
           ) : null}
         </RepositorySettingRow>
       ))}
-      <div className="flex flex-wrap items-baseline justify-between gap-2 border-y border-(--border-default) bg-(--surface-shell) px-4 py-3 md:px-6">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-(--border-subtle) py-3">
         <div>
           <h2 className="text-sm font-semibold text-(--text-primary)">
             {t(locale, "targets.settings.sectionState")}
@@ -838,7 +834,7 @@ export function TargetSettingsTab({
                 : "targets.settings.statePartial",
           )}
         </StatusBadge>
-        <span className="text-xs text-(--text-muted)">
+        <span className="text-xs text-(--text-muted) tabular-nums">
           {t(locale, "targets.settings.summary", {
             inherited: inheritedCount,
             overridden: overriddenCount,

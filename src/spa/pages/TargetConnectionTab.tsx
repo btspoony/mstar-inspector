@@ -75,12 +75,12 @@ export function TargetConnectionTab({
           href={null}
         >
           {repo === "" ? null : (
-            <span className="text-sm text-muted-foreground">{repo}</span>
+            <span className="font-mono text-xs text-(--text-muted)">{repo}</span>
           )}
         </AppInstallIdentity>
       </FlowSection>
       <FlowSection title={t(locale, "targets.connection.dangerTitle")}>
-        <p className="text-sm text-muted-foreground">{t(locale, "targets.connection.dangerBody")}</p>
+        <p className="text-sm text-(--text-muted)">{t(locale, "targets.connection.dangerBody")}</p>
         {canManage ? (
           <>
             <div>
@@ -113,7 +113,7 @@ export function TargetConnectionTab({
             </Dialog>
           </>
         ) : (
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm text-(--text-muted)">
             {t(locale, "targets.connection.memberReadOnly")}
           </p>
         )}
