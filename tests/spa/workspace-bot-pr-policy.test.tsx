@@ -18,7 +18,13 @@ const baseBoot: SpaBoot = {
   memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
 };
 
-type Call = { url: string; method: string; body: string };
+type Call = {
+  url: string;
+  method: string;
+  body: string;
+  credentials?: RequestCredentials;
+  redirect?: RequestRedirect;
+};
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -37,6 +43,8 @@ function stubFetch(handler?: (call: Call) => Response | Promise<Response | undef
       url: String(input),
       method: init?.method ?? "GET",
       body: String(init?.body ?? ""),
+      credentials: init?.credentials,
+      redirect: init?.redirect,
     };
     calls.push(call);
     const handled = await handler?.(call);
@@ -109,6 +117,12 @@ async function mountConfig(options: {
   return {
     win,
     container: raw as unknown as Element,
+    rerender: async (nextLocale: SpaBoot["locale"]) => {
+      await act(async () =>
+        root.render(createElement(WorkspaceSettingsPage, { boot: { ...activeBoot, locale: nextLocale } })),
+      );
+      await flush();
+    },
     row: () => (raw as unknown as Element).querySelector('[data-setting="workspace-bot-pr-policy"]'),
     modeSelect: () =>
       (raw as unknown as Element).querySelector("#workspace-bot-pr-policy-mode") as HTMLSelectElement | null,
@@ -256,6 +270,8 @@ describe("workspace bot-PR policy row", () => {
           url: "/dashboard/ws_acme/api/settings/bot-pr-policy",
           method: "PUT",
           body: JSON.stringify({ mode: "allow_list", allowlist: ["dependabot", "renovate"] }),
+          credentials: "same-origin",
+          redirect: "manual",
         },
       ]);
       expect(page.allowlist()?.value).toBe("dependabot\nrenovate");
@@ -366,6 +382,65 @@ describe("workspace bot-PR policy row", () => {
       expect(
         fetchStub.calls.some((call) => call.url === "/dashboard/ws_beta/api/settings/bot-pr-policy"),
       ).toBe(true);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("GET and PUT send same-origin credentials and manual redirect handling", async () => {
+    const fetchStub = stubFetch((call) => {
+      if (call.url.endsWith("/api/settings/bot-pr-policy") && call.method === "PUT") {
+        return json({ mode: "all", allowlist: [] });
+      }
+      return undefined;
+    });
+    const page = await mountConfig();
+    try {
+      const gets = fetchStub.calls.filter(
+        (call) => call.url === "/dashboard/ws_acme/api/settings/bot-pr-policy" && call.method === "GET",
+      );
+      expect(gets).toHaveLength(1);
+      expect(gets[0]?.credentials).toBe("same-origin");
+      expect(gets[0]?.redirect).toBe("manual");
+
+      await changeSelect(page.win, page.modeSelect(), "all");
+      await submit(page.win, page.row()?.querySelector("form") ?? null);
+
+      const puts = fetchStub.calls.filter((call) => call.method === "PUT");
+      expect(puts).toHaveLength(1);
+      expect(puts[0]?.credentials).toBe("same-origin");
+      expect(puts[0]?.redirect).toBe("manual");
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("switching locale while editing does not refetch or lose unsaved draft", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.url.endsWith("/api/settings/bot-pr-policy") && call.method === "GET"
+        ? json({ mode: "ignore", allowlist: [] })
+        : undefined,
+    );
+    const page = await mountConfig({ locale: "en" });
+    try {
+      expect(
+        fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/bot-pr-policy")),
+      ).toHaveLength(1);
+
+      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await typeTextarea(page.win, page.allowlist(), "dependabot[bot]");
+
+      await page.rerender("zh_CN");
+
+      expect(
+        fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/bot-pr-policy")),
+      ).toHaveLength(1);
+      expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.botPrPolicyHeading"));
+      expect(page.modeSelect()?.value).toBe("allow_list");
+      expect(page.allowlist()?.value).toBe("dependabot[bot]");
+      expect(page.saveButton("zh_CN")?.disabled).toBe(false);
     } finally {
       await page.close();
       fetchStub.restore();

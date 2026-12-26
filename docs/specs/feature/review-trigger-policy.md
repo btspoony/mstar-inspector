@@ -48,15 +48,18 @@ Ignored paths keep today's structured-log discipline; classification never rejec
 
 Guard precedence (the order the ignore `reason` labels follow): the action
 whitelist first, then the malformed-payload reject, then the author rule
-(missing login, then non-bot login passes; for `[bot]` logins: this App's own
-bot `self_app_bot_author` unconditionally first, then workspace Bot-PR policy
-check returning `bot_author` when denied), then the mode gate on the
-`pull_request` face. On `issue_comment`: whitelist, reject, not-a-PR gate,
-author rule (same order), mention grammar, sender-bot guard, actor allowlist. A
-`pull_request.closed` by a bot therefore reports the action reason, an
-`opened` by this App's own bot reports `self_app_bot_author` even when
-`mode = 'all'`, and an `opened` by a disallowed external bot in `open` mode
-reports `bot_author`.
+(missing/whitespace login → `missing_author`; non-`[bot]` login passes; for
+`[bot]` logins: `policy.mode === "ignore"` → `bot_author`; empty/unsynced
+`appSlug` → `self_app_slug_unsynced`; this App's own bot →
+`self_app_bot_author`; workspace Bot-PR policy check → `bot_author` when
+denied), then the mode gate on the `pull_request` face. On `issue_comment`:
+whitelist, reject, not-a-PR gate, author rule (same order), mention grammar,
+sender-bot guard, actor allowlist. A `pull_request.closed` by a bot therefore
+reports the action reason, an `opened` by any bot when `mode = 'ignore'`
+reports `bot_author`, an `opened` by any bot under `allow_list`/`all` while
+`github_slug` is unsynced reports `self_app_slug_unsynced`, and an `opened` by
+this App's own bot when `appSlug` is synced reports `self_app_bot_author` even
+when `mode = 'all'`.
 
 On `check_run`: whitelist (`rerequested` only), reject, then the owning-App
 check (`check_run.app.id` vs. the resolved row's `github_app_id`) — a run
@@ -123,17 +126,18 @@ they remain retryable, and so does every other classification.
 
 | Field | Contract |
 |---|---|
-| Storage | `workspaces.review_bot_prs TEXT NOT NULL DEFAULT 'ignore' CHECK (review_bot_prs IN ('ignore','allow_list','all'))` and `workspaces.review_bot_allowlist_json TEXT NOT NULL DEFAULT '[]'` (migration `0178_workspace_bot_pr_policy.sql`) |
+| Storage | `workspaces.review_bot_prs TEXT CHECK (review_bot_prs IS NULL OR review_bot_prs IN ('ignore', 'allow_list', 'all'))` and `workspaces.review_bot_allowlist_json TEXT` (migration `0178_workspace_bot_pr_policy.sql`). Both columns are **nullable with no SQL `DEFAULT`**: absent/`NULL` rows read as `{ mode: "ignore", allowlist: [] }` through `readWorkspaceBotPrPolicy`, and corrupt/invalid stored JSON fails safe to `allowlist: []` |
 | Scope | Per workspace, independent of `review_targets` and `review_config_override_mask` bits. Applies uniformly to both `pull_request` auto-triggers (combined with the target's trigger mode) and human-authored `issue_comment` bot-mention triggers on bot-opened PRs |
 | Modes | `ignore` (default when absent/NULL/unrecognized): skip all `[bot]`-authored PRs. `allow_list`: admit only external `[bot]` logins present in `allowlist`. `all`: admit all external `[bot]`-authored PRs |
 | Normalization & bounds | `BOT_PR_ALLOWLIST_MAX_ENTRIES = 50`, `BOT_PR_ALLOWLIST_MAX_ENTRY_LENGTH = 100`. Entries are trimmed, ASCII-lowercased, stripped of a single trailing `[bot]`, validated against GitHub login syntax (`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`), and deduplicated before storage. `allowlist` is validated strictly even when `mode !== 'allow_list'`. Malformed stored JSON fails safe to `[]` |
 | Read path | `readWorkspaceBotPrPolicy(db, workspaceId)` reads `workspaces` directly for live (`deleted_at IS NULL`) rows inside the webhook handler alongside `readEffectiveTargetSettings` — independent of `review_targets` override bits. Missing/NULL/unrecognized rows fall back to `{ mode: "ignore", allowlist: [] }` |
-| Write/read API | `GET /:workspaceRef/api/settings/bot-pr-policy` and `PUT /:workspaceRef/api/settings/bot-pr-policy` (`src/dashboard/index.ts`), gated to workspace owner and admin (`canManageApp`; members receive `403`). `PUT` accepts JSON `{ mode, allowlist? }`, returns `200` with the normalized stored `{ mode, allowlist }`, or `400` with `{ error }` on invalid JSON, unknown mode, invalid login, or count/length overflow |
+| Write/read API | `GET /:workspaceRef/api/settings/bot-pr-policy` and `PUT /:workspaceRef/api/settings/bot-pr-policy` (`src/dashboard/index.ts`), gated to workspace owner and admin (`canManageApp`; members receive `403`). `PUT` accepts JSON `{ mode, allowlist? }` — omitting `allowlist` normalizes to `[]` and overwrites any previously stored allowlist, so callers switching modes must pass the list explicitly to preserve it — returns `200` with the normalized stored `{ mode, allowlist }`, or `400` with `{ error }` on invalid JSON, unknown mode, invalid login, or count/length overflow |
 | UI surface | `WorkspaceSettingsPage.tsx` (`?tab=configuration`), rendered inline inside `data-slot="workspace-configuration-rows"` as `data-setting="workspace-bot-pr-policy"` for owners and admins. Shows the allowlist input only when `mode === "allow_list"` and saves explicitly via `common.save` |
 
 Hard anti-self-loop invariants:
 - `sender.type === "Bot"` is unconditionally ignored on `issue_comment`, regardless of mode or allowlist.
 - This App's own bot login (`<appSlug>[bot]`, ASCII case-insensitive after stripping `[bot]`) is unconditionally excluded under all modes and even if manually listed in `allowlist` (logs `self_app_bot_author` and returns `SELF_APP_BOT_PR_REASON`).
+- When `appSlug` is empty or unsynced (`github_slug IS NULL`), bot-authored PRs under `allow_list` or `all` fail closed (logs `self_app_slug_unsynced` and returns `SELF_APP_SLUG_UNSYNCED_REASON`: `"cannot verify bot PR author while App slug is unsynced"`); under `ignore` they continue reporting `bot_author` (`"PR authored by a bot account"`).
 - Missing or empty PR author login is unconditionally ignored (`missing_author`).
 
 ### 3. Bot-mention comment trigger (normative)
@@ -171,7 +175,7 @@ Hard anti-self-loop invariants:
 ## Where it lives
 
 - `src/store/workspace-bot-pr-policy.ts`: `readWorkspaceBotPrPolicy`, `setWorkspaceBotPrPolicy`, `parseBotPrPolicyInput`, `parseStoredBotPrPolicy`, `isBotLoginAllowed`, `normalizeBotLogin`, `isValidBotAllowlistEntry`, `BOT_PR_ALLOWLIST_MAX_ENTRIES`, `BOT_PR_ALLOWLIST_MAX_ENTRY_LENGTH`.
-- `src/worker/webhooks.ts`: `classifyWebhook`, `classifyEvent`, `classifyPullRequest`, `classifyIssueComment`, `checkRunSchema`, `classifyCheckRun`, `SELF_APP_BOT_PR_REASON`.
+- `src/worker/webhooks.ts`: `classifyWebhook`, `classifyEvent`, `classifyPullRequest`, `classifyIssueComment`, `checkRunSchema`, `classifyCheckRun`, `SELF_APP_BOT_PR_REASON`, `SELF_APP_SLUG_UNSYNCED_REASON`.
 - `src/worker/index.ts`: streamed-body cap, target resolution by repository, direct `readWorkspaceBotPrPolicy` read per delivery, pause gates and durable comment claim/enqueue; `check_rerun` → `review_checks` resolution via `findCheckAttemptByRunId` and the job merge (`resolveCheckRerunOutcome` maps the unresolved arm to `ignored`; the delivery's own owner/repo win over the row's historical names).
 - `src/store/review-checks.ts`: `findCheckAttemptByRunId` — the `(github_app_id, check_run_id)` attempt lookup.
 - `src/contracts/review-job.ts`: `ReviewJobPayload`.

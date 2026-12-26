@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type SubmitEvent } from "react";
 import { t, type Locale } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
 import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from "@design-system";
+import { ApiError, fetchJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { SettingsRow } from "../components/SettingsRow";
 import { useActivatedTabs } from "../components/use-activated-tabs";
@@ -18,6 +19,8 @@ import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 
 export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration";
 
+// Mirror pure validation bounds/rules from src/store/workspace-bot-pr-policy.ts
+// to avoid importing the store module into tsconfig.spa.json.
 const BOT_PR_POLICY_MODES = ["ignore", "allow_list", "all"] as const;
 type BotPrPolicyMode = (typeof BOT_PR_POLICY_MODES)[number];
 type BotPrPolicy = {
@@ -125,6 +128,22 @@ function readServerError(raw: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+function isRedirectApiError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    ((err.status >= 300 && err.status < 400) || (err.cause === "unauthorized" && err.status === 0))
+  );
+}
+
+function parseJsonText(text: string): unknown {
+  if (text.length === 0) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 function WorkspaceBotPrPolicyRow({
   locale,
   workspaceRef,
@@ -137,40 +156,42 @@ function WorkspaceBotPrPolicyRow({
   const [allowlistText, setAllowlistText] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
     const url = `${apiBase()}/api/settings/bot-pr-policy`;
     setLoading(true);
-    setLoadError(null);
+    setLoadFailed(false);
     setSaveError(null);
     setSavedCopy(null);
     setBaseline(null);
     void (async () => {
       try {
-        const res = await fetch(url);
-        if (!alive) return;
-        if (!res.ok) {
-          setLoadError(t(locale, "workspace.botPrPolicyLoadFailed"));
-          return;
-        }
-        const raw: unknown = await res.json();
+        const raw = await fetchJson(url);
         if (!alive) return;
         const parsed = parseBotPrPolicyResponse(raw);
         if (parsed === null) {
-          setLoadError(t(locale, "workspace.botPrPolicyLoadFailed"));
+          setLoadFailed(true);
           return;
         }
         setBaseline(parsed);
         setMode(parsed.mode);
         setAllowlistText(parsed.allowlist.join("\n"));
-      } catch {
-        if (!alive) return;
-        setLoadError(t(locale, "workspace.botPrPolicyLoadFailed"));
+      } catch (err) {
+        if (!alive || isRedirectApiError(err)) return;
+        setLoadFailed(true);
       } finally {
         if (alive) setLoading(false);
       }
@@ -178,7 +199,7 @@ function WorkspaceBotPrPolicyRow({
     return () => {
       alive = false;
     };
-  }, [locale, workspaceRef, reloadTick]);
+  }, [workspaceRef, reloadTick]);
 
   const draftAllowlist = mode === "allow_list" ? parseAllowlistDraft(allowlistText, locale) : null;
   const validationError = draftAllowlist !== null && !draftAllowlist.ok ? draftAllowlist.error : null;
@@ -190,7 +211,8 @@ function WorkspaceBotPrPolicyRow({
         draftAllowlist.ok &&
         !sameStringArray(draftAllowlist.allowlist, baseline.allowlist)));
   const saveDisabled =
-    loading || saving || loadError !== null || baseline === null || !dirty || validationError !== null;
+    loading || saving || loadFailed || baseline === null || !dirty || validationError !== null;
+  const loadError = loadFailed ? t(locale, "workspace.botPrPolicyLoadFailed") : null;
   const shownError = saveError ?? validationError;
   const modeSelectId = "workspace-bot-pr-policy-mode";
   const allowlistId = "workspace-bot-pr-policy-allowlist";
@@ -209,18 +231,13 @@ function WorkspaceBotPrPolicyRow({
     setSaveError(null);
     setSavedCopy(null);
     try {
-      const res = await fetch(`${apiBase()}/api/settings/bot-pr-policy`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, allowlist: payloadAllowlist }),
+      const { status, body: rawText } = await putJson(`${apiBase()}/api/settings/bot-pr-policy`, {
+        mode,
+        allowlist: payloadAllowlist,
       });
-      let body: unknown = null;
-      try {
-        body = await res.json();
-      } catch {
-        body = null;
-      }
-      if (!res.ok) {
+      if (!aliveRef.current) return;
+      const body = parseJsonText(rawText);
+      if (status < 200 || status >= 300) {
         setSaveError(readServerError(body) ?? t(locale, "workspace.botPrPolicySaveFailed"));
         return;
       }
@@ -233,10 +250,11 @@ function WorkspaceBotPrPolicyRow({
       setMode(parsed.mode);
       setAllowlistText(parsed.allowlist.join("\n"));
       setSavedCopy(t(locale, "workspace.botPrPolicySaved"));
-    } catch {
+    } catch (err) {
+      if (!aliveRef.current || isRedirectApiError(err)) return;
       setSaveError(t(locale, "workspace.botPrPolicySaveFailed"));
     } finally {
-      setSaving(false);
+      if (aliveRef.current) setSaving(false);
     }
   }
 
