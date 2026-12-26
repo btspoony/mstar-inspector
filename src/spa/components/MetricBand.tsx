@@ -24,7 +24,7 @@ export function MetricBand({ metrics }: { metrics: readonly Metric[] }) {
             ) : null}
             <div
               data-slot="metric"
-              className="flex min-w-0 flex-1 flex-col items-center gap-1 px-(--spacing-2) py-(--spacing-3) text-center md:px-(--spacing-6)"
+              className="flex min-w-0 flex-1 flex-col items-start gap-1 px-(--spacing-4) py-(--spacing-3) text-left first:pl-0 last:pr-0"
             >
               <span
                 data-slot="metric-key"
@@ -35,7 +35,7 @@ export function MetricBand({ metrics }: { metrics: readonly Metric[] }) {
               <span
                 data-slot="metric-value"
                 data-tone={metric.tone}
-                className={`text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking) font-(weight:--typo-heading-20-weight) tabular-nums${
+                className={`font-mono text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking) font-(weight:--typo-heading-20-weight) tabular-nums${
                   metric.tone === "danger" ? " text-(--tone-danger-fg)" : ""
                 }`}
               >

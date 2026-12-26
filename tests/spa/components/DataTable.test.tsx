@@ -35,6 +35,8 @@ describe("DataTable", () => {
     expect(html.match(/<table/g)).toHaveLength(1);
     expect(html).toMatch(/<thead[^>]*>.*>App<\/th>/);
     expect(html).not.toMatch(PRIMITIVE_STEP);
+    const shell = html.slice(0, html.indexOf(">"));
+    expect(shell).not.toMatch(/(?:\s|^)(?:border|rounded)(?:-|\s|$)/);
   });
 
   test("every body row renders its cells, under one header row", () => {
@@ -83,6 +85,7 @@ describe("DataTable", () => {
     expect(headClass(html, "Findings")).toContain("text-right");
     expect(headClass(html, "App")).not.toContain("text-right");
     expect(cellClass(html, "3")).toContain("text-right");
+    expect(cellClass(html, "3")).toContain("tabular-nums");
     expect(cellClass(html, "7")).toContain("text-right");
     expect(cellClass(html, "demo")).not.toContain("text-right");
   });

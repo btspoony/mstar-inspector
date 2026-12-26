@@ -69,7 +69,11 @@ describe("ListRow", () => {
 
   test("row padding, column gap and trailing action placement", () => {
     const row = between('data-slot="list-row"', 'data-slot="list-row-identity"');
+    const rowClasses = row.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
     expect(row).not.toContain("py-[9px]");
+    expect(rowClasses).not.toContain("bg-(--surface-inset)");
+    expect(rowClasses).toContain("hover:bg-(--surface-inset)");
+    expect(rowClasses).toContain("h-(--row-h-compact)");
     expect(row).toContain("px-3");
     expect(row).toContain("gap-3");
     const actions = between('data-slot="list-row-actions"', "</div>");

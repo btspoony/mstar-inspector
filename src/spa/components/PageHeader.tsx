@@ -14,11 +14,8 @@ export function PageHeader({
   metrics?: ReactNode;
 }) {
   return (
-    <header
-      data-slot="page-header"
-      className="flex flex-col border-b border-(--border-subtle) bg-(--surface-shell)"
-    >
-      <div className="flex flex-col gap-3 px-(--spacing-6) pt-(--spacing-6) pb-(--spacing-4)">
+    <header data-slot="page-header" className="flex flex-col border-b border-(--border-subtle)">
+      <div className="flex flex-col gap-3 pb-(--spacing-4)">
         {backLink}
         <div className="flex flex-col gap-1.5">
           <div className="flex flex-wrap items-start justify-between gap-(--spacing-4)">

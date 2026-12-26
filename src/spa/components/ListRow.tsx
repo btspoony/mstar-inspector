@@ -29,7 +29,7 @@ export function ListRow({
   return (
     <div
       data-slot="list-row"
-      className="flex h-(--row-h-compact) items-center gap-3 bg-(--surface-inset) px-3"
+      className="flex h-(--row-h-compact) items-center gap-3 px-3 transition-colors hover:bg-(--surface-inset)"
     >
       <span
         data-slot="list-row-identity"
