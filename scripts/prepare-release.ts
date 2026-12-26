@@ -17,7 +17,7 @@ type Fragment = {
   cn: string;
 };
 
-export type PrepareOptions = {
+type PrepareOptions = {
   version?: string;
   bump: "patch" | "minor";
   allowEmpty: boolean;
@@ -25,7 +25,7 @@ export type PrepareOptions = {
   date?: string;
 };
 
-export type PrepareResult = {
+type PrepareResult = {
   current: string;
   version: string;
   fragments: string[];

@@ -37,7 +37,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** What a verdict established, with the paths the message can print. */
-export type InstallVerdict =
+type InstallVerdict =
   | { kind: "local"; target: string; modules: string; manager?: string }
   | { kind: "inherited"; target: string; modules: string }
   | { kind: "none"; target: string }
@@ -81,7 +81,7 @@ function holdsPackages(modules: string): Presence {
   }
 }
 
-export type AncestorInstall =
+type AncestorInstall =
   | { kind: "inherited"; modules: string }
   | { kind: "none" }
   | { kind: "unknown"; path: string; reason: string };
@@ -92,7 +92,7 @@ export type AncestorInstall =
  * caller already decided it has no install. An ancestor whose `node_modules`
  * cannot be inspected is `unknown`, never `none`.
  */
-export function inheritedInstall(dir: string): AncestorInstall {
+function inheritedInstall(dir: string): AncestorInstall {
   for (let current = dirname(dir); ; current = dirname(current)) {
     const modules = join(current, "node_modules");
     const answer = probe(modules);
@@ -204,7 +204,7 @@ function inspectLocal(target: string, modules: string): InstallVerdict {
  * reached through a link must be judged where it lands. Throws when `dir` does
  * not exist — the caller refuses rather than guesses.
  */
-export function evaluateInstall(dir: string): InstallVerdict {
+function evaluateInstall(dir: string): InstallVerdict {
   const target = realpathSync(resolve(dir));
   const local = join(target, "node_modules");
   const localAnswer = probe(local);

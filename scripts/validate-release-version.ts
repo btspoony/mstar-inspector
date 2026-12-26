@@ -6,7 +6,7 @@ import {
   readSurfaceVersion,
 } from "./release-surfaces";
 
-export type ValidateResult = {
+type ValidateResult = {
   ok: boolean;
   lines: string[];
 };
