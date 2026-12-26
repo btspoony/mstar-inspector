@@ -985,11 +985,15 @@ export async function recordReviewFailure(
  * (see NOTE_CHECK_OWED_SQL). Idempotent; `false` means the row is gone or the
  * obligation was already stamped.
  *
- * After stamping the obligation, release ONLY this attempt's own consumer
- * lease (`consumer:attempt:<attemptId>`) when the row is nonterminal and still
- * wants `in_progress` — never another holder, a delivery lease, a frozen intent
- * or a terminal row. The recovery lane can then select the owed row at
- * `check_owed_ms` instead of waiting out the execution lease.
+ * In the same batch, release ONLY this attempt's own consumer lease
+ * (`consumer:attempt:<attemptId>`) when the row is nonterminal and still wants
+ * `in_progress` — never another holder, a delivery lease, a frozen intent or a
+ * terminal row. The release runs whether or not this call stamped the
+ * obligation, so it self-heals a prior torn stamp. Its authority is
+ * identity-bound rather than lease-triple fenced: the caller's frozen attempt
+ * identity (holder string + check key/generation) is the fence. The recovery
+ * lane can then select the owed row at `check_owed_ms` instead of waiting out
+ * the execution lease.
  */
 export async function noteCheckOwed(
   db: D1Like,
@@ -1001,22 +1005,22 @@ export async function noteCheckOwed(
     nowMs?: number;
   },
 ): Promise<boolean> {
-  const written = await db
-    .prepare(NOTE_CHECK_OWED_SQL)
-    .bind(
-      input.dueMs,
-      input.checkKey,
-      input.checkGeneration,
-      input.attemptId,
-      input.checkKey,
-      input.checkGeneration,
-    )
-    .run();
-  await db
-    .prepare(RELEASE_OWED_CHECK_LEASE_SQL)
-    .bind(input.nowMs ?? Date.now(), input.checkKey, input.checkGeneration, input.attemptId)
-    .run();
-  return written.meta.changes === 1;
+  const results = await db.batch([
+    db
+      .prepare(NOTE_CHECK_OWED_SQL)
+      .bind(
+        input.dueMs,
+        input.checkKey,
+        input.checkGeneration,
+        input.attemptId,
+        input.checkKey,
+        input.checkGeneration,
+      ),
+    db
+      .prepare(RELEASE_OWED_CHECK_LEASE_SQL)
+      .bind(input.nowMs ?? Date.now(), input.checkKey, input.checkGeneration, input.attemptId),
+  ]);
+  return results[0]?.meta.changes === 1;
 }
 
 /**

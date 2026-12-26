@@ -5942,6 +5942,51 @@ describe("owed Check own-lease release (spec §7.11.2)", () => {
     expect(DUE_MS).toBeLessThan(DEADLINE);
   });
 
+  test("a second owed note is idempotent: false, holder stays NULL, epoch and check_owed_ms unchanged", async () => {
+    const db = seededDb();
+    const { id, lease, identity } = await owedCheck(db);
+    expect(await owed(db, identity)).toBe(true);
+    const firstRow = await rawRow(db, id);
+    expect(firstRow.holder).toBeNull();
+    expect(firstRow.lease_until_ms).toBeNull();
+    const firstLaunch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(REVIEW_ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(firstLaunch.check_owed_ms).toBe(DUE_MS);
+
+    expect(await owed(db, identity)).toBe(false);
+
+    const secondRow = await rawRow(db, id);
+    expect(secondRow.holder).toBeNull();
+    expect(secondRow.lease_until_ms).toBeNull();
+    expect(secondRow.lease_epoch).toBe(firstRow.lease_epoch);
+    expect(secondRow.lease_epoch).toBe(lease.epoch);
+    const secondLaunch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(REVIEW_ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(secondLaunch.check_owed_ms).toBe(DUE_MS);
+  });
+
+  test("claimCheckRecovery refuses one millisecond before check_owed_ms and claims at check_owed_ms", async () => {
+    const db = seededDb();
+    const { id, identity } = await owedCheck(db);
+    expect(await owed(db, identity)).toBe(true);
+    const released = await rawRow(db, id);
+
+    expect(await claimCheckRecovery(db, id, "reconciler", DUE_MS - 1, RECONCILE_DEFAULTS.checkMaxAttempts)).toBeNull();
+    const beforeDue = await rawRow(db, id);
+    expect(beforeDue.holder).toBeNull();
+    expect(beforeDue.lease_until_ms).toBeNull();
+    expect(beforeDue.lease_epoch).toBe(released.lease_epoch);
+
+    const claimed = await claimCheckRecovery(db, id, "reconciler", DUE_MS, RECONCILE_DEFAULTS.checkMaxAttempts);
+    expect(claimed).not.toBeNull();
+    expect(claimed!.holder).toBe("reconciler");
+    const afterDue = await rawRow(db, id);
+    expect(afterDue.holder).toBe("reconciler");
+    expect(afterDue.lease_epoch).toBe(Number(released.lease_epoch) + 1);
+  });
+
   test("a delivery lease is never released by the owed handoff", async () => {
     const db = seededDb();
     const { id, lease, identity } = await owedCheck(db, { holder: "delivery:attach-owed" });

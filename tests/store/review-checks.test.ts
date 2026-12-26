@@ -1441,6 +1441,74 @@ describe("same-attempt adoption of a live consumer lease (spec §7.9)", () => {
       expect(after.execution_deadline_ms).toBe(before.execution_deadline_ms);
     }
   });
+
+  test("each remaining adopt guard is falsified on its own while the same attempt matches", async () => {
+    const variants: {
+      name: string;
+      mutate: (db: TestD1, id: string, lease: Lease) => Promise<void> | void;
+      assertGuard: (row: Record<string, string | number | null>) => void;
+    }[] = [
+      {
+        name: "frozen desired intent",
+        mutate: async (db, id, lease) => {
+          expect(await setCheckDesired(db, id, lease, CONCLUSION, null, T0)).toBe(true);
+        },
+        assertGuard: (row) => expect(row.desired).toBe("success"),
+      },
+      {
+        name: "create_state not known",
+        mutate: (db, id) => {
+          db.raw.prepare("UPDATE review_checks SET create_state = 'sending' WHERE id = ?").run(id);
+        },
+        assertGuard: (row) => expect(row.create_state).toBe("sending"),
+      },
+      {
+        name: "check_run_id NULL",
+        mutate: (db, id) => {
+          db.raw.prepare("UPDATE review_checks SET check_run_id = NULL WHERE id = ?").run(id);
+        },
+        assertGuard: (row) => expect(row.check_run_id).toBeNull(),
+      },
+      {
+        name: "execution_deadline_ms at nowMs",
+        mutate: (db, id) => {
+          db.raw.prepare("UPDATE review_checks SET execution_deadline_ms = ? WHERE id = ?").run(T0 + 1, id);
+        },
+        assertGuard: (row) => expect(row.execution_deadline_ms).toBe(T0 + 1),
+      },
+    ];
+
+    for (const variant of variants) {
+      const db = seededDb();
+      const { id, lease, holder } = await claimedConsumerAttempt(db, REVIEW_ATTEMPT_ID);
+      await variant.mutate(db, id, lease);
+      const before = await rawRow(db, id);
+      variant.assertGuard(before);
+      // The lease stays live in every variant so only the named guard can refuse.
+      expect(before.holder).toBe(holder);
+      expect(Number(before.lease_until_ms)).toBeGreaterThan(T0 + 1);
+
+      const refused = await adoptReleasedCheckAttempt(db, {
+        attemptId: id,
+        githubAppId: APP_NUMERIC_ID,
+        holder,
+        executionDeadlineMs: T0 + CHECK_LEASE_MS * 2 + 1_000,
+        nowMs: T0 + 1,
+        sameAttempt: {
+          attemptId: REVIEW_ATTEMPT_ID,
+          key: String(before.attempt_key),
+          generation: Number(before.generation),
+        },
+      });
+
+      expect(refused, variant.name).toBeNull();
+      const after = await rawRow(db, id);
+      expect(after.holder, variant.name).toBe(before.holder);
+      expect(after.lease_epoch, variant.name).toBe(before.lease_epoch);
+      expect(after.lease_until_ms, variant.name).toBe(before.lease_until_ms);
+      expect(after.execution_deadline_ms, variant.name).toBe(before.execution_deadline_ms);
+    }
+  });
 });
 
 describe("listCheckReconcileBatch (spec §7.11.2 predicate)", () => {

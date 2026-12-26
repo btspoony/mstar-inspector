@@ -2836,6 +2836,41 @@ describe("adoption of a released attach row (spec §7.9)", () => {
   });
 });
 
+describe("consumer holder fallback (spec §7.9)", () => {
+  test("begin without a review attempt id mints a random consumer:<uuid> holder and claims the row", async () => {
+    const db = await seededDb();
+    CLOCK = T0;
+    const fake = fakeChecks({ create: echoCreate });
+    const lifecycle = createCheckLifecycle({
+      db,
+      nowMs: () => CLOCK,
+      getAdapter: () => adapterFor(db, fake.octokit),
+      getCheckGate: async () => GATE,
+    });
+
+    const handle = await lifecycle.begin({
+      scope: SCOPE,
+      githubAppId: GITHUB_APP_ID,
+      headSha: SHA,
+      triggeredBy: "octocat",
+      action: "review",
+      executionDeadlineMs: T0 + CHECK_LEASE_MS,
+    });
+
+    expect(handle).not.toBeNull();
+    expect(handle!.lease.holder).toMatch(/^consumer:[0-9a-f-]{36}$/);
+    expect(handle!.lease.holder.startsWith("consumer:attempt:")).toBe(false);
+    const row = (await db
+      .prepare("SELECT * FROM review_checks WHERE id = ?")
+      .bind(handle!.attemptId)
+      .first()) as Record<string, string | number | null>;
+    expect(row.holder).toBe(handle!.lease.holder);
+    expect(row.lease_epoch).toBe(handle!.lease.epoch);
+    expect(row.desired).toBe("in_progress");
+    expect(fake.creates).toHaveLength(1);
+  });
+});
+
 describe("skip settlement (spec §7.9 / RL-10)", () => {
   async function attachedAttempt(
     db: TestD1,
