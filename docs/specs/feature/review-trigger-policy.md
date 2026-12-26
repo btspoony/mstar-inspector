@@ -13,7 +13,7 @@ Each repository target runs with the trigger mode its effective settings answer 
 2. **`every_push`** (the workspace default) — review on `opened`, `synchronize`, and `reopened`. This is the automatic behavior, and the default preserves it exactly for human-authored PRs.
 3. **`manual`** — the target never auto-reviews. Only a bot mention starts a review.
 
-In every mode, a comment that @mentions the App's bot can (re-)start a review — on-demand re-run for auto modes, the only trigger for `manual`. This excludes PRs opened by a bot account (§2.1), which are never reviewed on either face.
+In every mode, a comment that @mentions the App's bot can (re-)start a review — on-demand re-run for auto modes, the only trigger for `manual`. Whether PRs opened by external `[bot]` accounts are reviewed on either face is governed by the workspace's Bot-PR review policy (§2.3), which defaults to `ignore`. This App's own bot account, bot comment senders, and authorless PRs are always excluded under every mode.
 
 The comment trigger is a **bare mention**: no slash command, no magic wording. `/review` is retired.
 
@@ -35,22 +35,28 @@ The comment trigger is a **bare mention**: no slash command, no magic wording. `
 | `pull_request.synchronize` | ignore | enqueue | ignore |
 | `pull_request.reopened` | ignore | enqueue | ignore |
 | other `pull_request` actions | ignore | ignore | ignore |
-| any `pull_request` action whose PR author login ends in `[bot]` (case-insensitive; `dependabot[bot]`, `github-actions[bot]`, another App's `<slug>[bot]`) | ignore | ignore | ignore |
+| any `pull_request` action whose PR author login matches this App's own bot (`<appSlug>[bot]`, case-insensitive) | ignore | ignore | ignore |
+| `pull_request` action whose PR author is an external `[bot]` account allowed by the workspace Bot-PR policy (§2.3) | follows mode | follows mode | ignore |
+| `pull_request` action whose PR author is an external `[bot]` account denied by the workspace Bot-PR policy (including default `ignore`) | ignore | ignore | ignore |
 | any `pull_request` action whose payload carries no author login | ignore | ignore | ignore |
-| `issue_comment.created` (allowed actor, bot mention, on a PR) | enqueue | enqueue | enqueue |
+| `issue_comment.created` (allowed human actor, bot mention, on a human PR or an external bot-authored PR allowed by §2.3) | enqueue | enqueue | enqueue |
 | `check_run.rerequested` (a run this App's `review_checks` names — Re-run on the Checks page) | enqueue | enqueue | enqueue |
 | `check_run` — any other action, a run another App created, or a run id no `review_checks` row names | ignore | ignore | ignore |
-| `issue_comment.created` (disallowed actor / no mention / not a PR / bot sender / PR opened by a `[bot]` account / PR author login missing) | ignore | ignore | ignore |
+| `issue_comment.created` (disallowed actor / no mention / not a PR / bot sender / this App's own bot PR / disallowed external bot PR / PR author login missing) | ignore | ignore | ignore |
 
 Ignored paths keep today's structured-log discipline; classification never rejects (4xx) an event for policy reasons — reject is reserved for malformed payloads. The action whitelist still runs first; the malformed reject then precedes every author/mode/mention policy gate on both faces (the comment face's 400 can therefore fire earlier than it used to, on a whitelisted action that could not have enqueued anyway).
 
 Guard precedence (the order the ignore `reason` labels follow): the action
 whitelist first, then the malformed-payload reject, then the author rule
-(bot login, then missing login), then the mode gate on the `pull_request`
-face. On `issue_comment`: whitelist, reject, not-a-PR gate, author rule,
-mention grammar, sender-bot guard, actor allowlist. A `pull_request.closed`
-by a bot therefore reports the action reason, while an `opened` by a bot in
-`open` mode reports the author reason.
+(missing login, then non-bot login passes; for `[bot]` logins: this App's own
+bot `self_app_bot_author` unconditionally first, then workspace Bot-PR policy
+check returning `bot_author` when denied), then the mode gate on the
+`pull_request` face. On `issue_comment`: whitelist, reject, not-a-PR gate,
+author rule (same order), mention grammar, sender-bot guard, actor allowlist. A
+`pull_request.closed` by a bot therefore reports the action reason, an
+`opened` by this App's own bot reports `self_app_bot_author` even when
+`mode = 'all'`, and an `opened` by a disallowed external bot in `open` mode
+reports `bot_author`.
 
 On `check_run`: whitelist (`rerequested` only), reject, then the owning-App
 check (`check_run.app.id` vs. the resolved row's `github_app_id`) — a run
@@ -113,12 +119,29 @@ they remain retryable, and so does every other classification.
   `unknown-failure` → `failure` (fail-closed), never `neutral`.
 
 
+### 2.3 Workspace Bot-PR review policy (normative)
+
+| Field | Contract |
+|---|---|
+| Storage | `workspaces.review_bot_prs TEXT NOT NULL DEFAULT 'ignore' CHECK (review_bot_prs IN ('ignore','allow_list','all'))` and `workspaces.review_bot_allowlist_json TEXT NOT NULL DEFAULT '[]'` (migration `0178_workspace_bot_pr_policy.sql`) |
+| Scope | Per workspace, independent of `review_targets` and `review_config_override_mask` bits. Applies uniformly to both `pull_request` auto-triggers (combined with the target's trigger mode) and human-authored `issue_comment` bot-mention triggers on bot-opened PRs |
+| Modes | `ignore` (default when absent/NULL/unrecognized): skip all `[bot]`-authored PRs. `allow_list`: admit only external `[bot]` logins present in `allowlist`. `all`: admit all external `[bot]`-authored PRs |
+| Normalization & bounds | `BOT_PR_ALLOWLIST_MAX_ENTRIES = 50`, `BOT_PR_ALLOWLIST_MAX_ENTRY_LENGTH = 100`. Entries are trimmed, ASCII-lowercased, stripped of a single trailing `[bot]`, validated against GitHub login syntax (`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`), and deduplicated before storage. `allowlist` is validated strictly even when `mode !== 'allow_list'`. Malformed stored JSON fails safe to `[]` |
+| Read path | `readWorkspaceBotPrPolicy(db, workspaceId)` reads `workspaces` directly for live (`deleted_at IS NULL`) rows inside the webhook handler alongside `readEffectiveTargetSettings` — independent of `review_targets` override bits. Missing/NULL/unrecognized rows fall back to `{ mode: "ignore", allowlist: [] }` |
+| Write/read API | `GET /:workspaceRef/api/settings/bot-pr-policy` and `PUT /:workspaceRef/api/settings/bot-pr-policy` (`src/dashboard/index.ts`), gated to workspace owner and admin (`canManageApp`; members receive `403`). `PUT` accepts JSON `{ mode, allowlist? }`, returns `200` with the normalized stored `{ mode, allowlist }`, or `400` with `{ error }` on invalid JSON, unknown mode, invalid login, or count/length overflow |
+| UI surface | `WorkspaceSettingsPage.tsx` (`?tab=configuration`), rendered inline inside `data-slot="workspace-configuration-rows"` as `data-setting="workspace-bot-pr-policy"` for owners and admins. Shows the allowlist input only when `mode === "allow_list"` and saves explicitly via `common.save` |
+
+Hard anti-self-loop invariants:
+- `sender.type === "Bot"` is unconditionally ignored on `issue_comment`, regardless of mode or allowlist.
+- This App's own bot login (`<appSlug>[bot]`, ASCII case-insensitive after stripping `[bot]`) is unconditionally excluded under all modes and even if manually listed in `allowlist` (logs `self_app_bot_author` and returns `SELF_APP_BOT_PR_REASON`).
+- Missing or empty PR author login is unconditionally ignored (`missing_author`).
+
 ### 3. Bot-mention comment trigger (normative)
 
 - **Mention target:** the App's own bot identity, taken from the row's cached `github_slug` — GitHub's App slug, refreshed from `GET /app` at manifest conversion and on every metadata refresh (migration `0036`). The webhook face routes by `{workspaceId}/{appId}` (workspace id and internal App id) and resolves the row before classification, so matching is keyed to the resolved row — one App's mention never triggers another App. A comment body matches when it contains `@{github_slug}` (ASCII case-insensitive compare against the cached slug, matched as a literal) as a **standalone token**: the character immediately before `@` and the character immediately after the match, when present, must both be outside the GitHub login continuation set `A-Z a-z 0-9 -`. GitHub logins may contain hyphens, so `-` continues a mention rather than ending it: `@{github_slug}-other` and `@{github_slug}bot` never match, and an email-shaped body (`name@{github_slug}.host`) never matches. `@{github_slug}`, the canonical `@{github_slug}[bot]`, `@{github_slug},`, `@{github_slug}.` and a match at either end of the body all match (`[` is not a continuation character, so the `[bot]` suffix needs no separate grammar).
 - **No target before the first sync:** `github_slug` is NULL until the first successful metadata fetch, so a comment has nothing to match and no review starts — fail-safe, never a guessed slug. An App renamed on GitHub answers to the new slug from the next refresh (24h TTL, or immediately via the manager's manual refresh), never to the old one.
 - **Bare mention:** any position in the body; no required wording. Presence of the mention is the entire grammar — no natural-language interpretation (RL-7 discipline of [review lifecycle](review-lifecycle.md) is preserved).
-- **Authorization gate (extended by the bot-author exclusion):** `issue_comment.created` only; the comment must be on a PR thread; `sender.type === "Bot"` is ignored (self-comment loop guard); a PR whose author login ends in `[bot]` is ignored regardless of commenter; only the PR author or the repository owner may trigger; disallowed actors produce the existing structured warn.
+- **Authorization gate (extended by the Bot-PR policy):** `issue_comment.created` only; the comment must be on a PR thread; `sender.type === "Bot"` is ignored (self-comment loop guard); a PR whose author login is missing, matches this App's own bot (`<appSlug>[bot]`), or is an external `[bot]` account not admitted by the workspace Bot-PR policy (§2.3) is ignored regardless of commenter; only the PR author or the repository owner may trigger; disallowed actors produce the existing structured warn.
 - **Guard order:** malformed payloads reject (400) before any author policy on both faces; the PR-thread gate and the bot/missing-author check then run before the mention grammar and the sender guard, so a bot-authored PR never surfaces the unsynced-App `mention_unresolved` diagnose (its reason is the author one, never the mention miss) — with or without a cached slug the outcome is the same ignore. A comment on a plain issue reports the not-a-PR reason rather than the mention miss, so it never emits that diagnose either.
 - **Enqueue semantics:** `head_sha = null`, the target's business pause and the bot's operational pause checked before enqueue, and a **durable per-comment claim**. The worker inserts one `comment_trigger_claims` row (`state='queued'`, the full payload, `attempts=0`) into D1 **before** the queue send, keyed by the primary key `(installation_id, owner, repo, pr_number, comment_id)`; a second delivery of the same comment — concurrent, or after the KV claim's 24h TTL lapsed — finds the row already present and is skipped (`duplicate comment trigger`). The one exception is admission's abandoned-delivery replacement: the same unique key is requeued (`ON CONFLICT … DO UPDATE SET state='queued', payload_json=<replacement payload>, attempts=0, queued_ms=…, consumed_ms=NULL`) so the replacement has a consumable claim, while a healthy duplicate still skips. The KV key `idemc:{installation_id}:{owner}/{repo}:{pr_number}:{comment_id}` remains a 24h fast path only, never the proof. The pipeline consumes the row atomically before any expensive step (`UPDATE … SET state='consumed', consumed_ms=?, payload_json=NULL … WHERE … AND state='queued'`); `changes === 0` acks without running, which turns at-least-once queue delivery into at-most-once execution. A send failure on a healthy delivery deletes the row so GitHub's retry can claim again — the abandoned replacement is the exception: its failed send leaves the requeued row in place (the row is both the tombstone and the payload's only copy), so the cron sweep/orphan recovery re-sends it and a redelivery reuses the same replacement id; a crash between insert and send is recovered by the cron sweep, which re-sends `queued` rows older than the retry window (bounded batch; the attempt cap flips a row to `expired`, clearing its payload too; the retry window, attempt cap and batch size are global runtime-config settings — `review.comment_claim.*`, absent-row defaults 300000 ms / 3 / 20 — written only through the operator `/runtime` surface, never source constants). A `consumed` row is never re-executed, even when the run failed: a comment-triggered review is re-run by posting a new comment (a new id). A terminal row is a permanent tombstone — payload cleared, scope keys + `state` + timestamps retained, never deleted, because deleting it would let a late redelivery of the same comment re-insert and execute. A payload whose `comment.id` is absent omits `ReviewJobPayload.comment_id` and enqueues unclaimed (fail-safe: a duplicate costs a review, never a lost one); a present-but-invalid id fails the existing malformed-payload gate with 400. The enqueued payload's `triggered_by` is `"issue_comment"`: the `ReviewJobPayload.triggered_by` wire union is `"pull_request" | "issue_comment"` and the `"review_command"` member is removed together with the command; the pipeline-side `review_failures` event label retires `"review_command"` with it.
 - **Retirement:** the `/review` prefix constant, its grammar, its tests, and any documentation of it are removed. No compatibility alias, no deprecation window (development-stage clean new-App contract).
@@ -142,18 +165,20 @@ they remain retryable, and so does every other classification.
 ## Invariants
 
 - `/review` has no alias or compatibility window; mention presence is the entire grammar.
-- Bot-authored and authorless PRs never trigger; malformed-payload rejection precedes policy gates after action whitelisting.
+- Bot-authored PRs not admitted by the workspace Bot-PR policy, this App's own bot-authored PRs (under all modes), bot comment senders, and authorless PRs never trigger; malformed-payload rejection precedes policy gates after action whitelisting.
 - The target's business pause, the bot's operational pause and the platform review flag gate enqueue. Terminal comment claims retain permanent tombstones.
 
 ## Where it lives
 
-- `src/worker/webhooks.ts`: `classifyWebhook`, `classifyEvent`, `classifyPullRequest`, `classifyIssueComment`, `checkRunSchema`, `classifyCheckRun`.
-- `src/worker/index.ts`: streamed-body cap, target resolution by repository, pause gates and durable comment claim/enqueue; `check_rerun` → `review_checks` resolution via `findCheckAttemptByRunId` and the job merge (`resolveCheckRerunOutcome` maps the unresolved arm to `ignored`; the delivery's own owner/repo win over the row's historical names).
+- `src/store/workspace-bot-pr-policy.ts`: `readWorkspaceBotPrPolicy`, `setWorkspaceBotPrPolicy`, `parseBotPrPolicyInput`, `parseStoredBotPrPolicy`, `isBotLoginAllowed`, `normalizeBotLogin`, `isValidBotAllowlistEntry`, `BOT_PR_ALLOWLIST_MAX_ENTRIES`, `BOT_PR_ALLOWLIST_MAX_ENTRY_LENGTH`.
+- `src/worker/webhooks.ts`: `classifyWebhook`, `classifyEvent`, `classifyPullRequest`, `classifyIssueComment`, `checkRunSchema`, `classifyCheckRun`, `SELF_APP_BOT_PR_REASON`.
+- `src/worker/index.ts`: streamed-body cap, target resolution by repository, direct `readWorkspaceBotPrPolicy` read per delivery, pause gates and durable comment claim/enqueue; `check_rerun` → `review_checks` resolution via `findCheckAttemptByRunId` and the job merge (`resolveCheckRerunOutcome` maps the unresolved arm to `ignored`; the delivery's own owner/repo win over the row's historical names).
 - `src/store/review-checks.ts`: `findCheckAttemptByRunId` — the `(github_app_id, check_run_id)` attempt lookup.
 - `src/contracts/review-job.ts`: `ReviewJobPayload`.
 - `src/contracts/idem.ts`: `rerunIdemKey`, `kvClaimKey` — the rerun's KV claim dimension (`reviews.id`/`parseIdemKey` keep the strict five-part key).
-- `src/dashboard/index.ts`: the target and defaults settings routes, OAuth bootstrap and removal; `src/dashboard/targets-store.ts`: `readEffectiveTargetSettings`.
-- `migrations/0022_app_trigger_mode.sql`, `migrations/0023_removed_logins.sql`, `migrations/0048_comment_trigger_claims.sql`, `migrations/0067_repo_target_identity.sql` (target columns and workspace defaults), `migrations/0109_check_run_id_index.sql` (`idx_review_checks_app_run`, the rerequested lookup), `migrations/0110_review_checks_open_head_index.sql` (`idx_review_checks_open_head`, the supersede probe's nonterminal head): storage contracts.
+- `src/dashboard/index.ts`: the target, defaults, and `/:workspaceRef/api/settings/bot-pr-policy` (`GET`/`PUT`) routes, OAuth bootstrap and removal; `src/dashboard/targets-store.ts`: `readEffectiveTargetSettings`.
+- `src/spa/pages/WorkspaceSettingsPage.tsx`: `WorkspaceBotPrPolicyRow` under `?tab=configuration`.
+- `migrations/0022_app_trigger_mode.sql`, `migrations/0023_removed_logins.sql`, `migrations/0048_comment_trigger_claims.sql`, `migrations/0067_repo_target_identity.sql` (target columns and workspace defaults), `migrations/0109_check_run_id_index.sql` (`idx_review_checks_app_run`, the rerequested lookup), `migrations/0110_review_checks_open_head_index.sql` (`idx_review_checks_open_head`, the supersede probe's nonterminal head), `migrations/0178_workspace_bot_pr_policy.sql` (`workspaces.review_bot_prs`, `workspaces.review_bot_allowlist_json`): storage contracts.
 - `src/admin/index.ts`: operator runtime settings for `review.comment_claim.*`.
 
 ## Change obligations

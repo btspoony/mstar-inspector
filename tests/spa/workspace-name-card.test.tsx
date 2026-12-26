@@ -51,6 +51,9 @@ function stubFetch(
     const handled = await handler?.(call);
     if (handled !== undefined) return handled;
     if (call.url.endsWith("/api/settings/review-usage")) return json(USAGE);
+    if (call.url.endsWith("/api/settings/bot-pr-policy") && call.method === "GET") {
+      return json({ mode: "ignore", allowlist: [] });
+    }
     if (call.method === "PUT") return json({ name: "Acme Labs" });
     return json({ grants: [] });
   }) as unknown as typeof fetch;
@@ -205,6 +208,7 @@ describe("workspace configuration", () => {
           .map((call) => `${call.method} ${call.url}`),
       ).toEqual([
         "GET /dashboard/ws_acme/api/settings/review-usage",
+        "GET /dashboard/ws_acme/api/settings/bot-pr-policy",
         "PUT /dashboard/ws_acme/api/settings/name",
       ]);
     } finally {
