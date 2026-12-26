@@ -80,8 +80,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const DEPLOY_EVIDENCE_ARTIFACT = "deploy-evidence";
-export const DEFAULT_WAIT_MINUTES = 15;
-export const DEFAULT_INTERVAL_SECONDS = 30;
+const DEFAULT_WAIT_MINUTES = 15;
+const DEFAULT_INTERVAL_SECONDS = 30;
 /** Deploy workflow the collector reads when `--workflow` is not given (staging). */
 export const DEFAULT_DEPLOY_WORKFLOW = "deploy.yml";
 
@@ -117,7 +117,7 @@ export type CollectOptions = {
   artifactDir?: string;
 };
 
-export type CollectKind = "success" | "deploy-failed" | "pending" | "no-run" | "degraded";
+type CollectKind = "success" | "deploy-failed" | "pending" | "no-run" | "degraded";
 
 export type CollectResult = {
   kind: CollectKind;
@@ -127,7 +127,7 @@ export type CollectResult = {
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 
 /** Upper bound for artifact-derived values interpolated into the public release body. */
-export const EVIDENCE_VALUE_MAX_LENGTH = 256;
+const EVIDENCE_VALUE_MAX_LENGTH = 256;
 
 /**
  * Shape gate for artifact-derived strings (`version_id.txt` /
@@ -136,7 +136,7 @@ export const EVIDENCE_VALUE_MAX_LENGTH = 256;
  * length. Throws naming the file and violation; `concludeRun` catches and
  * degrades — raw content is never interpolated.
  */
-export function validateEvidenceShape(value: string, file: string): string {
+function validateEvidenceShape(value: string, file: string): string {
   if (/[\r\n]/.test(value)) {
     throw new Error(`${file} value is not a single line`);
   }
@@ -229,7 +229,7 @@ export function parseArgs(argv: string[]): {
 }
 
 /** Run link: `$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/<id>`, bare id without the env pair. */
-export function runLink(runId: number, env: Record<string, string | undefined>): string {
+function runLink(runId: number, env: Record<string, string | undefined>): string {
   const server = env["GITHUB_SERVER_URL"];
   const repo = env["GITHUB_REPOSITORY"];
   if (server && repo) return `${server}/${repo}/actions/runs/${runId}`;
