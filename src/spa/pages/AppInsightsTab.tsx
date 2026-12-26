@@ -41,7 +41,7 @@ import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
 import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import type { ChartSlot } from "@/components/charts/chartSlots";
-import type { FindingSeverity } from "../../contracts/finding-severity";
+import { MUST_FIX_SEVERITY, type FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
 
 /**
@@ -551,7 +551,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
     [distribution],
   );
   const findingsTotal = data.findings_by_severity.reduce((sum, row) => sum + row.count, 0);
-  const mustFixCount = data.findings_by_severity.find((row) => row.severity === "must-fix")?.count ?? 0;
+  const mustFixCount = data.findings_by_severity.find((row) => row.severity === MUST_FIX_SEVERITY)?.count ?? 0;
   const kpis = [
     { label: t(locale, "insights.seriesReviews"), value: data.reviews_total, danger: false },
     { label: t(locale, "insights.seriesFindings"), value: findingsTotal, danger: false },
