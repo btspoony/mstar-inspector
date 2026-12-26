@@ -384,7 +384,7 @@ const TIMELINE_DOT: Record<ActivityTone, string> = {
   neutral: "bg-(--border-strong)",
 };
 const ROUND_CHIP =
-  "rounded-(--radius-pill) bg-(--surface-inset) px-1.5 py-0.5 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)";
+  "font-mono text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tabular-nums text-(--text-muted)";
 /**
  * The detail face — pure `t()` + data rendering, no window/router access.
  *
@@ -563,7 +563,7 @@ export function PullRequestDetailView({
   );
   return (
     <div className="flex flex-col">
-      <header className="flex flex-col gap-2.5">
+      <header className="flex flex-col gap-3 border-b border-(--border-subtle) pb-4">
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <a
             href={githubPullRequestUrl(pr.owner, pr.repo, pr.number)}
@@ -574,7 +574,7 @@ export function PullRequestDetailView({
               repo: pr.repo,
               number: pr.number,
             })}
-            className="inline-flex items-center gap-1 text-(--text-secondary) tabular-nums underline-offset-2 hover:underline"
+            className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline"
           >
             {t(locale, "pullRequests.prNumber", { owner: pr.owner, repo: pr.repo, number: pr.number })}
             <ExternalLink aria-hidden="true" className="size-3" />
@@ -584,14 +584,14 @@ export function PullRequestDetailView({
           {pr.head_sha === "" ? null : (
             <span
               data-slot="head-sha"
-              className="rounded-(--radius-control) border border-(--border-default) px-1.5 py-0.5 font-mono text-xs text-(--text-muted)"
+              className="font-mono text-xs text-(--text-muted)"
               title={t(locale, "pullRequests.headSha")}
             >
               {pr.head_sha.slice(0, 7)}
             </span>
           )}
         </div>
-        <h2 className="text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking) font-(weight:--typo-heading-20-weight) text-(--text-primary)">
+        <h2 className="text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) text-(--text-primary)">
           {pr.title}
         </h2>
         {latestAttribution === "" ? null : (
@@ -601,7 +601,7 @@ export function PullRequestDetailView({
           >
             <span>
               {t(locale, "pullRequests.latestReview")}{" "}
-              <span className="text-(--text-muted)">{latestAttribution}</span>
+              <span className="font-mono text-(--text-muted)">{latestAttribution}</span>
             </span>
           </div>
         )}
@@ -722,7 +722,7 @@ export function PullRequestDetailView({
                         </span>
                         <span aria-hidden="true" className="h-px flex-1 self-center bg-(--border-subtle)" />
                       </h3>
-                      <ul className="flex flex-col gap-2">
+                      <ul className="flex flex-col border-t border-(--border-subtle)">
                         {group.items.map(({ finding, index }, position) => {
                           const findingKey = `${finding.finding_id || "finding"}-${index}`;
                           const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
@@ -736,15 +736,15 @@ export function PullRequestDetailView({
                               key={findingKey}
                               data-slot="finding"
                               className={cn(
-                                "flex flex-col gap-1.5 rounded-(--radius-container) border border-(--border-default) border-l-2 bg-(--surface-card) px-3.5 py-3",
+                                "flex flex-col gap-1.5 border-b border-l-2 border-(--border-subtle) bg-transparent py-3 pr-2 pl-3 transition-colors hover:bg-(--surface-inset)",
                                 SEVERITY_RULE[group.tone],
                               )}
                             >
                               <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-                                <span className="min-w-0 flex-1 text-sm font-medium">{finding.title}</span>
+                                <span className="min-w-0 flex-1 text-sm font-medium text-(--text-primary)">{finding.title}</span>
                                 {location === "" ? null : (
                                   <span
-                                    className="max-w-56 overflow-hidden text-ellipsis whitespace-nowrap rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) px-1.5 py-0.5 font-mono text-xs text-(--text-muted)"
+                                    className="max-w-56 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs text-(--text-muted)"
                                     title={location}
                                   >
                                     {location}
@@ -826,7 +826,7 @@ export function PullRequestDetailView({
                 }
                 getItemKey={() => "reviews-page"}
                 renderItem={(reviewPage) => (
-                  <ul className="flex flex-col gap-2">
+                  <ul className="flex flex-col border-y border-(--border-subtle)">
                     {reviewPage.items.map((review, index) => {
                       const attribution = reviewAttribution(locale, review);
                       const durationLabel = t(locale, "pullRequests.reviewDurationLabel");
@@ -847,17 +847,14 @@ export function PullRequestDetailView({
                             className="text-(--text-muted)"
                           >
                             {group.label}{" "}
-                            <span className="tabular-nums">{group.count}</span>
+                            <span className="font-mono tabular-nums text-(--text-secondary)">{group.count}</span>
                           </span>,
                         );
                       }
                       return (
                         <li
                           key={`${review.reviewed_at}-${review.head_sha}-${index}`}
-                          className={cn(
-                            "flex items-center gap-(--spacing-4) rounded-(--radius-container) border border-(--border-default) bg-(--surface-card) px-4 py-3.5",
-                            index === 0 ? "border-(--border-strong)" : "",
-                          )}
+                          className="flex items-center gap-(--spacing-4) border-b border-(--border-subtle) py-3 last:border-b-0"
                         >
                           <div className="flex min-w-0 flex-1 flex-col gap-1">
                             <div
@@ -878,7 +875,7 @@ export function PullRequestDetailView({
                                   aria-label={t(locale, "pullRequests.openCommitOnGithub", {
                                     sha: review.head_sha.slice(0, 7),
                                   })}
-                                  className="inline-flex items-center gap-1 rounded-(--radius-control) border border-(--border-default) px-1.5 py-0.5 font-mono text-(--text-muted) underline-offset-2 hover:underline"
+                                  className="inline-flex items-center gap-1 font-mono text-(--text-muted) underline-offset-2 hover:underline"
                                 >
                                   {review.head_sha.slice(0, 7)}
                                   <ExternalLink aria-hidden="true" className="size-3" />
@@ -1135,7 +1132,7 @@ export function PullRequestDetailView({
                 }
                 getItemKey={() => "failures-page"}
                 renderItem={(failurePage) => (
-                  <ul className="flex flex-col gap-2">
+                  <ul className="flex flex-col border-t border-(--border-subtle)">
                     {failurePage.items.map((failure, index) => {
                       const lines = failure.error.replace(/(\r?\n)+$/, "").split(/\r?\n/);
                       const summary = failure.message ?? lines[0] ?? "";
@@ -1157,13 +1154,13 @@ export function PullRequestDetailView({
                         <li
                           key={failureKey}
                           data-tone="danger"
-                          className="flex flex-col gap-2 rounded-(--radius-container) border border-(--tone-danger-border) bg-(--tone-danger-bg) px-3.5 py-3"
+                          className="flex flex-col gap-2 border-b border-l-2 border-(--border-subtle) border-l-(--tone-danger-fg) py-3 pr-2 pl-3"
                         >
                           <div className="flex flex-wrap items-center gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)">
                             {failure.stage === "" ? null : (
                               <span
                                 data-slot="failure-stage"
-                                className="rounded-(--radius-control) border border-(--tone-danger-border) px-1.5 py-0.5 font-mono text-(--tone-danger-fg)"
+                                className="font-mono text-(--tone-danger-fg)"
                               >
                                 {failure.stage}
                               </span>
@@ -1171,12 +1168,12 @@ export function PullRequestDetailView({
                             {preempted ? (
                               <span
                                 data-slot="failure-outcome"
-                                className="rounded-(--radius-control) border border-(--tone-danger-border) px-1.5 py-0.5 text-(--tone-danger-fg)"
+                                className="text-(--tone-warn-fg)"
                               >
                                 {t(locale, "pullRequests.failurePreempted")}
                               </span>
                             ) : null}
-                            <span className="ml-auto tabular-nums text-(--text-faint)" title={failure.created_at}>
+                            <span className="ml-auto font-mono text-(--text-faint) tabular-nums" title={failure.created_at}>
                               {formatRelativeTime(failure.created_at, locale)}
                             </span>
                           </div>
@@ -1202,7 +1199,7 @@ export function PullRequestDetailView({
                               <summary className="cursor-pointer text-(length:--typo-label-12-size) text-(--text-secondary)">
                                 {t(locale, "pullRequests.failureRemainingOutput")}
                               </summary>
-                              <pre className="mt-2 max-h-64 overflow-auto whitespace-pre rounded-(--radius-control) border border-(--tone-danger-border) bg-(--surface-page) p-2.5 font-mono text-(length:--typo-label-12-size) leading-relaxed text-(--text-secondary)">
+                              <pre className="mt-2 max-h-64 overflow-auto whitespace-pre rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-2.5 font-mono text-(length:--typo-label-12-size) leading-relaxed text-(--text-secondary)">
                                 {failure.message === null ? lines.slice(1).join("\n") : failure.error}
                               </pre>
                             </details>
@@ -1250,7 +1247,7 @@ export function PullRequestDetailView({
                           rescuePlanId !== "unlimited" ? (
                             <div
                               data-slot="quota-rescue-card"
-                              className="flex flex-wrap items-center justify-between gap-(--spacing-3) rounded-(--radius-control) border border-(--tone-danger-border) bg-(--surface-card) p-(--spacing-3)"
+                              className="flex flex-wrap items-center justify-between gap-(--spacing-3) rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card) p-(--spacing-3)"
                             >
                               <div className="flex min-w-0 flex-1 basis-64 flex-col gap-1">
                                 <p className="m-0 text-sm font-medium text-(--text-primary)">
@@ -1318,7 +1315,7 @@ export function PullRequestDetailView({
             aria-label={t(locale, "pullRequests.asideFacts")}
             className="flex w-full flex-col gap-(--spacing-4) xl:w-64"
           >
-            <section className="flex flex-col gap-2.5 rounded-(--radius-container) border border-(--border-default) bg-(--surface-card) px-4 py-3.5">
+            <section className="flex flex-col gap-2.5 border-t border-(--border-subtle) pt-3">
               <h2 className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
                 {t(locale, "pullRequests.asideFacts")}
               </h2>
@@ -1331,7 +1328,7 @@ export function PullRequestDetailView({
                 ))}
               </dl>
             </section>
-            <section className="flex flex-col gap-2.5 rounded-(--radius-container) border border-(--border-default) bg-(--surface-card) px-4 py-3.5">
+            <section className="flex flex-col gap-2.5 border-t border-(--border-subtle) pt-3">
               <h2 className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)">
                 {t(locale, "pullRequests.asideActivity")}
               </h2>

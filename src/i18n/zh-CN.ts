@@ -108,6 +108,12 @@ export const zhCN: WorkspaceDictionary = {
     signIn: "使用 GitHub 登录",
     openAccess: "任意 GitHub 账号均可登录 —— 创建工作区，或接受邀请。",
   },
+  home: {
+    documentTitle: "首页",
+    artworkAlt: "深海军蓝与金色等轴测光学审查舱插画",
+    subtitle: "在隔离沙箱中运行多席位代码审查，每次推送持续复验，审查结果可直接交给 Agent 修复。",
+    enterDashboard: "进入 Dashboard →",
+  },
   notice: {
     success: {
       invited: "已邀请 {login} — 对方现在可以在本工作区接受邀请。",
@@ -193,6 +199,7 @@ export const zhCN: WorkspaceDictionary = {
       overview: "概览",
       config: "配置",
     },
+    editDefaultChain: "编辑默认链",
     identity: {
       title: "基本信息",
       name: "名称",
@@ -740,6 +747,7 @@ export const zhCN: WorkspaceDictionary = {
     filterRepoAll: "全部",
     seriesReviews: "审查",
     seriesFindings: "发现",
+    severityMustFix: "必须修复",
     trendSummary: "窗口内共 {reviews} · {findings}",
     emptyTitle: "还没有审查",
     tokenUsage: {
@@ -1360,6 +1368,8 @@ export const zhCN: WorkspaceDictionary = {
       summary: "{total} 个密钥 · {ok} 已验证 · {reachable} 端点可达 · {failed} 验证失败 · {unverified} 未验证",
       summaryOne: "{total} 个密钥 · {ok} 已验证 · {reachable} 端点可达 · {failed} 验证失败 · {unverified} 未验证",
       verifiedAt: "{time} 验证通过",
+      manageKeys: "管理密钥",
+      hideKeys: "收起密钥",
       modelCount: "{count} 个模型",
       modelCountOne: "{count} 个模型",
       catalogVocabulary: "目录词表",

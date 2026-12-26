@@ -132,6 +132,13 @@ export const en = {
     signIn: "Sign in with GitHub",
     openAccess: "Any GitHub account can sign in — create a workspace, or accept an invitation.",
   },
+  home: {
+    documentTitle: "Home",
+    artworkAlt: "Isometric optical review chamber illustration in deep navy and gold",
+    subtitle:
+      "Multi-seat code review in isolated sandboxes, re-verified on every push — with findings ready to hand to your agent.",
+    enterDashboard: "Enter Dashboard →",
+  },
   notice: {
     success: {
       invited: "Invited {login} — they can accept from this workspace now.",
@@ -219,6 +226,7 @@ export const en = {
       overview: "Overview",
       config: "Config",
     },
+    editDefaultChain: "Edit default chain",
     identity: {
       title: "Basic info",
       name: "Name",
@@ -800,6 +808,7 @@ export const en = {
     filterRepoAll: "All",
     seriesReviews: "Reviews",
     seriesFindings: "Findings",
+    severityMustFix: "Must fix",
     trendSummary: "In this window: {reviews} · {findings}",
     emptyTitle: "No reviews yet",
     tokenUsage: {
@@ -1471,6 +1480,8 @@ export const en = {
       summaryOne:
         "{total} key · {ok} verified · {reachable} endpoint reachable · {failed} failed · {unverified} unverified",
       verifiedAt: "verified {time}",
+      manageKeys: "Manage keys",
+      hideKeys: "Hide keys",
       modelCount: "{count} models",
       modelCountOne: "{count} model",
       catalogVocabulary: "catalog vocabulary",

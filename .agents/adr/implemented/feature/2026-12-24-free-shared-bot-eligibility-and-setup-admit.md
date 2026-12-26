@@ -159,8 +159,8 @@ truncated repository list) (`src/dashboard/index.ts:6441`,
 `src/dashboard/index.ts:8281`) and redirects `302` to
 `/dashboard/<workspaceRef>/onboarding?app=<githubAppId>&installation=<installationId>`.
 `onboarding` joins the SPA pages and the Worker route-family gate
-(`src/spa/routes.ts:13`, `src/spa/routes.ts:63`, `src/spa/routes.ts:102`,
-`src/spa/routes.ts:193`). `GET /api/setup/admit-state`
+(`src/spa/routes.ts:13`, `src/spa/routes.ts:65`, `src/spa/routes.ts:104`,
+`src/spa/routes.ts:196`). `GET /api/setup/admit-state`
 (`src/dashboard/index.ts:6862`) reports `ready` / `expired` /
 `fallback_required` and counts from the verified cookie alone plus the
 claimable App lookup; `POST /api/setup/complete` (`src/dashboard/index.ts:6905`)

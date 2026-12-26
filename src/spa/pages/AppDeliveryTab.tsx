@@ -249,21 +249,25 @@ export function DeliveryStatusView({
     {
       header: t(locale, "appDetail.delivery.columnRepo"),
       cell: (row) =>
-        row.repository_full_name ?? (
-          <span className="text-muted-foreground">{t(locale, "appDetail.delivery.unknownRepo")}</span>
+        row.repository_full_name !== null ? (
+          <span className="font-mono text-xs text-(--text-primary)">{row.repository_full_name}</span>
+        ) : (
+          <span className="text-(--text-muted)">{t(locale, "appDetail.delivery.unknownRepo")}</span>
         ),
     },
     {
       header: t(locale, "appDetail.delivery.columnType"),
       cell: (row) =>
-        row.event_name ?? (
-          <span className="text-muted-foreground">{t(locale, "appDetail.delivery.unknownType")}</span>
+        row.event_name !== null ? (
+          <span className="font-mono text-xs text-(--text-secondary)">{row.event_name}</span>
+        ) : (
+          <span className="text-(--text-muted)">{t(locale, "appDetail.delivery.unknownType")}</span>
         ),
     },
     {
       header: t(locale, "appDetail.delivery.columnTime"),
       cell: (row) => (
-        <span className="text-muted-foreground tabular-nums" title={row.created_at}>
+        <span className="font-mono text-xs text-(--text-muted) tabular-nums" title={row.created_at}>
           {formatRelativeTime(row.created_at, locale)}
         </span>
       ),
@@ -272,6 +276,7 @@ export function DeliveryStatusView({
       header: t(locale, "appDetail.delivery.columnOutcome"),
       cell: (row) => (
         <StatusBadge
+          strength="quiet"
           tone={row.outcome === "rejected" ? "danger" : row.outcome === "ok" ? "success" : "neutral"}
         >
           {deliveryOutcomeLabel(row.outcome, locale)}
@@ -281,7 +286,7 @@ export function DeliveryStatusView({
     {
       header: t(locale, "appDetail.delivery.columnReason"),
       cell: (row) =>
-        row.reason === null ? null : <span className="text-muted-foreground">{row.reason}</span>,
+        row.reason === null ? null : <span className="text-xs text-(--text-muted)">{row.reason}</span>,
     },
   ];
 
@@ -296,14 +301,14 @@ export function DeliveryStatusView({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col gap-1">
-        <p className="text-sm text-muted-foreground">{t(locale, "appDetail.delivery.copy")}</p>
-        <p className="text-sm text-muted-foreground">
+        <p className="text-sm text-(--text-muted)">{t(locale, "appDetail.delivery.copy")}</p>
+        <p className="text-sm text-(--text-muted) tabular-nums">
           {t(locale, "settings.lastWebhook", {
             time: formatRelativeTime(summary.last_webhook_at, locale),
           })}
         </p>
       </div>
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3 border-b border-(--border-subtle) pb-3">
         <Select
           value={filters.repo === "" ? ALL : filters.repo}
           onValueChange={(next) => onFilter({ repo: next === ALL ? "" : next })}
@@ -377,7 +382,7 @@ export function DeliveryStatusView({
           </Button>
         ) : null}
         {loading && !resolved ? (
-          <span role="status" className="text-sm text-muted-foreground">
+          <span role="status" className="text-sm text-(--text-muted)">
             {t(locale, "common.loading")}
           </span>
         ) : null}

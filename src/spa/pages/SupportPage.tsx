@@ -52,11 +52,17 @@ export function SupportPage({ boot }: { boot: SpaBoot }) {
   const columns: DataTableColumn<SupportWorkspaceView["members"][number]>[] = [
     {
       header: t(locale, "support.tableLogin"),
-      cell: (member) => <span className="font-medium">{member.github_login}</span>,
+      cell: (member) => (
+        <span className="font-mono text-xs font-medium text-(--text-primary)">{member.github_login}</span>
+      ),
     },
     {
       header: t(locale, "support.tableRole"),
-      cell: (member) => t(locale, `members.role.${member.role}`),
+      cell: (member) => (
+        <span className="text-xs text-(--text-secondary)">
+          {t(locale, `members.role.${member.role}`)}
+        </span>
+      ),
     },
   ];
 
@@ -69,36 +75,44 @@ export function SupportPage({ boot }: { boot: SpaBoot }) {
         <>
           <div className="flex flex-col">
             <FlowSection title={view.workspace.name} subtitle={view.workspace.slug}>
-              <div className="flex flex-col gap-1 text-sm">
-                <span className="text-muted-foreground">
-                  {t(locale, "support.workspaceId")}: <span className="text-foreground">{view.workspace.id}</span>
-                </span>
-                <span className="text-muted-foreground">
-                  {t(locale, "support.createdAt")}:{" "}
-                  <span className="text-foreground tabular-nums">{view.workspace.created_at}</span>
-                </span>
-              </div>
+              <dl className="grid gap-4 sm:grid-cols-2">
+                <div className="flex flex-col gap-1">
+                  <dt className="text-xs text-(--text-muted)">{t(locale, "support.workspaceId")}</dt>
+                  <dd className="font-mono text-xs text-(--text-primary)">{view.workspace.id}</dd>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <dt className="text-xs text-(--text-muted)">{t(locale, "support.createdAt")}</dt>
+                  <dd className="font-mono text-xs tabular-nums text-(--text-primary)">
+                    {view.workspace.created_at}
+                  </dd>
+                </div>
+              </dl>
             </FlowSection>
             {view.grants.length > 0 ? (
               <FlowSection title={t(locale, "support.grantsHeading")}>
-                <div className="flex flex-col gap-2 text-sm">
+                <ul className="flex flex-col divide-y divide-(--border-subtle)">
                   {view.grants.map((grant: SupportGrantRow) => (
-                    <span key={`${grant.operator_login}:${grant.expires_at}`} className="text-muted-foreground">
+                    <li
+                      key={`${grant.operator_login}:${grant.expires_at}`}
+                      className="py-2 font-mono text-xs leading-relaxed text-(--text-secondary) first:pt-0 last:pb-0"
+                    >
                       {t(locale, "support.grantLine", {
                         login: grant.operator_login,
                         reason: grant.reason,
                         expires: grant.expires_at,
                       })}
-                    </span>
+                    </li>
                   ))}
-                </div>
+                </ul>
               </FlowSection>
             ) : null}
           </div>
           <DataTable columns={columns} rows={view.members} rowKey={(member) => member.github_login} />
           <div>
             <Button asChild variant="ghost" size="sm">
-              <a href="/dashboard/logout">{t(locale, "nav.logout")}</a>
+              <a href="/dashboard/logout" className="text-(--tone-accent-fg)">
+                {t(locale, "nav.logout")}
+              </a>
             </Button>
           </div>
         </>

@@ -9,6 +9,7 @@ import { workspaceRefOf } from "../routes";
 import { effectiveMembership } from "../workspace-memberships";
 import { BotCompareCards, ExistingByokRow } from "../components/onboarding/BotCompareCards";
 import { QuickSetupPanel } from "../components/onboarding/QuickSetupPanel";
+import { PageHeader } from "../components/PageHeader";
 import { ErrorState } from "../components/state/ErrorState";
 import { appInstallHref } from "../components/AppInstallIdentity";
 import { PageNotice } from "./PageNotice";
@@ -137,10 +138,14 @@ export function OnboardingPage({ boot }: { boot: SpaBoot }) {
         <div
           data-slot="onboarding-invalid-params"
           role="alert"
-          className="flex flex-col gap-2 rounded-xl border border-(--tone-danger-border) bg-(--tone-danger-bg) p-4 text-(--tone-danger-fg)"
+          className="flex flex-col gap-2 border border-(--border-subtle) border-l-2 border-l-(--tone-danger-fg) bg-(--surface-inset) px-4 py-4"
         >
-          <h1 className="text-base font-semibold">{t(boot.locale, "onboarding.page.invalidParamsTitle")}</h1>
-          <p className="text-sm">{t(boot.locale, "onboarding.page.invalidParamsBody")}</p>
+          <h1 className="text-base font-semibold text-(--text-primary)">
+            {t(boot.locale, "onboarding.page.invalidParamsTitle")}
+          </h1>
+          <p className="text-sm text-(--text-secondary)">
+            {t(boot.locale, "onboarding.page.invalidParamsBody")}
+          </p>
         </div>
         {backLink}
       </div>
@@ -150,7 +155,7 @@ export function OnboardingPage({ boot }: { boot: SpaBoot }) {
   if (load.kind === "loading") {
     return (
       <div className="flex flex-col gap-4">
-        <p role="status" className="text-sm text-muted-foreground">
+        <p role="status" className="text-sm text-(--text-muted)">
           {t(boot.locale, "common.loading")}
         </p>
       </div>
@@ -389,18 +394,22 @@ function OnboardingView({
   };
 
   return (
-    <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge tone="accent">{setup.app.name}</StatusBadge>
-            <StatusBadge tone="success">{t(locale, "onboarding.page.authorized")}</StatusBadge>
-          </div>
-          <h1 className="text-lg font-semibold text-foreground">{t(locale, "onboarding.page.title")}</h1>
-          <p className="text-sm text-muted-foreground">{t(locale, "onboarding.page.subtitle")}</p>
-        </div>
-        {backLink}
-      </div>
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        backLink={backLink}
+        title={t(locale, "onboarding.page.title")}
+        description={
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>{t(locale, "onboarding.page.subtitle")}</span>
+            <span className="font-mono text-xs text-(--text-secondary)">{setup.app.name}</span>
+          </span>
+        }
+        actions={
+          <StatusBadge tone="success" strength="quiet">
+            {t(locale, "onboarding.page.authorized")}
+          </StatusBadge>
+        }
+      />
 
       {!canManage ? (
         <div data-slot="onboarding-readonly">
@@ -410,8 +419,11 @@ function OnboardingView({
 
       {notice !== null ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
 
-      <section aria-label={t(locale, isSelfHosted ? "onboarding.page.sectionBotOwn" : "onboarding.page.sectionBot")} className="flex flex-col gap-4">
-        <h2 className="text-base font-semibold text-foreground">
+      <section
+        aria-label={t(locale, isSelfHosted ? "onboarding.page.sectionBotOwn" : "onboarding.page.sectionBot")}
+        className="flex flex-col gap-4 border-b border-(--border-subtle) pb-6"
+      >
+        <h2 className="text-base font-semibold text-(--text-primary)">
           {t(locale, isSelfHosted ? "onboarding.page.sectionBotOwn" : "onboarding.page.sectionBot")}
         </h2>
 
@@ -485,12 +497,14 @@ function OnboardingView({
       <section
         data-slot="onboarding-repos"
         aria-label={t(locale, "onboarding.page.sectionRepos")}
-        className="flex flex-col gap-3 rounded-xl border border-(--border-subtle) bg-card p-4 text-card-foreground"
+        className="flex flex-col gap-4 border-b border-(--border-subtle) pb-6"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-base font-semibold">{t(locale, "onboarding.page.sectionRepos")}</h2>
+          <h2 className="text-base font-semibold text-(--text-primary)">
+            {t(locale, "onboarding.page.sectionRepos")}
+          </h2>
           {admit?.status === "ready" ? (
-            <span className="text-xs text-muted-foreground">
+            <span className="font-mono text-xs text-(--text-muted) tabular-nums">
               {t(locale, "onboarding.page.selectedCount", {
                 selected: repoIds.length,
                 total: repos.length,
@@ -500,17 +514,19 @@ function OnboardingView({
         </div>
 
         {admit === null ? (
-          <p data-slot="onboarding-repos-readonly" className="text-sm text-muted-foreground">
+          <p data-slot="onboarding-repos-readonly" className="text-sm text-(--text-muted)">
             {t(locale, "onboarding.page.reposHiddenReadOnly")}
           </p>
         ) : admit.status === "expired" ? (
           <div
             data-slot="onboarding-expired"
             role="alert"
-            className="flex flex-col items-start gap-3 rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) p-4 text-(--tone-warn-fg)"
+            className="flex flex-col items-start gap-3 border-l-2 border-l-(--tone-warn-fg) py-2 pl-4"
           >
-            <strong className="text-sm font-semibold">{t(locale, "onboarding.page.expiredTitle")}</strong>
-            <p className="text-sm">{t(locale, "onboarding.page.expiredBody")}</p>
+            <strong className="text-sm font-semibold text-(--text-primary)">
+              {t(locale, "onboarding.page.expiredTitle")}
+            </strong>
+            <p className="text-sm text-(--text-secondary)">{t(locale, "onboarding.page.expiredBody")}</p>
             <Button
               type="button"
               size="sm"
@@ -527,14 +543,16 @@ function OnboardingView({
           <div
             data-slot="onboarding-fallback"
             role="alert"
-            className="flex flex-col items-start gap-3 rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) p-4 text-(--tone-warn-fg)"
+            className="flex flex-col items-start gap-3 border-l-2 border-l-(--tone-warn-fg) py-2 pl-4"
           >
-            <strong className="text-sm font-semibold">{t(locale, "onboarding.page.fallbackTitle")}</strong>
-            <p className="text-sm">{t(locale, "onboarding.page.fallbackBody")}</p>
+            <strong className="text-sm font-semibold text-(--text-primary)">
+              {t(locale, "onboarding.page.fallbackTitle")}
+            </strong>
+            <p className="text-sm text-(--text-secondary)">{t(locale, "onboarding.page.fallbackBody")}</p>
             <a
               href={`${base}/apps?install=${app}`}
               data-slot="onboarding-fallback-link"
-              className="text-sm font-medium underline underline-offset-4"
+              className="text-sm font-medium text-(--tone-accent-fg) underline underline-offset-4"
             >
               {t(locale, "onboarding.page.fallbackAction")}
             </a>
@@ -542,7 +560,7 @@ function OnboardingView({
         ) : (
           <>
             {isLargeList ? (
-              <p className="rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) p-3 text-xs text-(--tone-accent-fg)">
+              <p className="border-l-2 border-l-(--tone-accent-fg) py-1 pl-3 text-xs text-(--tone-accent-fg)">
                 {t(locale, "onboarding.page.largeReposNotice", { count: repos.length })}
               </p>
             ) : null}
@@ -588,16 +606,21 @@ function OnboardingView({
               </div>
             ) : null}
 
-            <ul aria-label={t(locale, "onboarding.page.reposGroupLabel")} className="flex flex-col gap-2">
+            <ul
+              aria-label={t(locale, "onboarding.page.reposGroupLabel")}
+              className="flex flex-col divide-y divide-(--border-subtle) border-y border-(--border-subtle)"
+            >
               {filteredRepos.length === 0 ? (
-                <li className="py-3 text-sm text-muted-foreground">{t(locale, "onboarding.page.noMatchingRepos")}</li>
+                <li className="py-3 text-sm text-(--text-muted)">
+                  {t(locale, "onboarding.page.noMatchingRepos")}
+                </li>
               ) : (
                 filteredRepos.map((repo) => (
                   <li
                     key={repo.repo_id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) px-3 py-2 text-sm"
+                    className="flex flex-wrap items-center justify-between gap-2 px-2 py-2.5 text-sm transition-colors hover:bg-(--surface-inset)"
                   >
-                    <label className="flex min-w-0 items-center gap-2">
+                    <label className="flex min-w-0 items-center gap-2.5">
                       <input
                         type="checkbox"
                         checked={selectedRepoIds.has(repo.repo_id)}
@@ -615,17 +638,21 @@ function OnboardingView({
                         data-repo-id={repo.repo_id}
                         className="size-4 shrink-0 accent-(--tone-accent-solid)"
                       />
-                      <span className="truncate font-medium">{repoFullName(repo)}</span>
+                      <span className="truncate font-medium text-(--text-primary)">
+                        {repoFullName(repo)}
+                      </span>
                     </label>
                     {repo.alreadyAdded ? (
-                      <StatusBadge tone="neutral">{t(locale, "onboarding.readyLabel")}</StatusBadge>
+                      <StatusBadge tone="neutral" strength="quiet">
+                        {t(locale, "onboarding.readyLabel")}
+                      </StatusBadge>
                     ) : null}
                   </li>
                 ))
               )}
             </ul>
 
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs text-(--text-muted) tabular-nums">
               {t(locale, "onboarding.page.excludedSummary", {
                 nonAdmin: admit.excludedNonAdminCount,
                 otherWorkspace: admit.excludedOtherWorkspaceCount,
@@ -635,17 +662,17 @@ function OnboardingView({
         )}
       </section>
 
-      <div className="flex flex-wrap items-center justify-end gap-3 border-t border-(--border-subtle) pt-4">
+      <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
         {!canManage ? (
-          <p data-slot="onboarding-readonly-hint" className="text-xs text-muted-foreground">
+          <p data-slot="onboarding-readonly-hint" className="text-xs text-(--text-muted)">
             {t(locale, "onboarding.page.actionBarReadOnlyHint")}
           </p>
         ) : admit?.status === "expired" || admit?.status === "fallback_required" ? (
-          <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
+          <p data-slot="onboarding-submit-hint" className="text-xs text-(--text-muted)">
             {t(locale, "onboarding.page.submitHintTicketExpired")}
           </p>
         ) : !botReady || (admit?.status === "ready" && repoIds.length === 0) ? (
-          <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
+          <p data-slot="onboarding-submit-hint" className="text-xs text-(--text-muted)">
             {botReady
               ? t(locale, "onboarding.page.submitHintNoRepo")
               : t(
@@ -656,7 +683,7 @@ function OnboardingView({
                 )}
           </p>
         ) : admit?.status === "ready" && botReady && repoIds.length > 0 && willBindName ? (
-          <p data-slot="onboarding-submit-hint" className="text-xs text-muted-foreground">
+          <p data-slot="onboarding-submit-hint" className="text-xs text-(--text-muted)">
             {t(locale, "onboarding.page.willBind", { name: willBindName })}
           </p>
         ) : null}

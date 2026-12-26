@@ -13,7 +13,6 @@ import { ArrowLeft, ArrowUpRight, Check, RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import {
   Button,
-  Card,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -260,7 +259,7 @@ export function TargetsView({
         if (row.kind === "all") {
           return (
             <a
-              className="text-sm font-semibold text-foreground no-underline hover:underline"
+              className="font-mono text-sm font-medium text-(--text-primary) no-underline hover:underline"
               href={allHref}
               onClick={(event) => spaClick(allHref, event)}
               onMouseEnter={() => prefetchApiJson(`${base}/api/targets/all`)}
@@ -274,7 +273,7 @@ export function TargetsView({
         const href = `${base}/repos/${row.target.target_id}`;
         return (
           <a
-            className="text-sm font-semibold text-foreground no-underline hover:underline"
+            className="font-mono text-sm font-medium text-(--text-primary) no-underline hover:underline"
             href={href}
             onClick={(event) => spaClick(href, event)}
             onMouseEnter={() =>
@@ -298,7 +297,11 @@ export function TargetsView({
       header: t(locale, "targets.columnState"),
       cell: (row) => {
         if (row.kind === "all") {
-          return <StatusBadge tone="accent">{repositoryCountLabel(locale, all.length)}</StatusBadge>;
+          return (
+            <span className="font-mono text-xs text-(--text-muted) tabular-nums">
+              {repositoryCountLabel(locale, all.length)}
+            </span>
+          );
         }
         const pill = targetStatusPill(locale, row.target);
         return <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>;
@@ -308,20 +311,24 @@ export function TargetsView({
       header: t(locale, "targets.columnReviews"),
       align: "right",
       cell: (row) => (
-        <span className="tabular-nums">{row.kind === "all" ? reviewsTotal : row.target.reviews_total}</span>
+        <span className="font-mono text-(--text-primary) tabular-nums">
+          {row.kind === "all" ? reviewsTotal : row.target.reviews_total}
+        </span>
       ),
     },
     {
       header: t(locale, "targets.columnReviews7d"),
       align: "right",
       cell: (row) => (
-        <span className="tabular-nums">{row.kind === "all" ? reviews7d : row.target.reviews_7d}</span>
+        <span className="font-mono text-(--text-primary) tabular-nums">
+          {row.kind === "all" ? reviews7d : row.target.reviews_7d}
+        </span>
       ),
     },
     {
       header: t(locale, "targets.columnLastReview"),
       cell: (row) => (
-        <span className="text-muted-foreground tabular-nums">
+        <span className="font-mono text-xs text-(--text-muted) tabular-nums">
           {formatRelativeTime(row.kind === "all" ? latestReview : row.target.last_reviewed_at, locale)}
         </span>
       ),
@@ -388,7 +395,10 @@ export function TargetsView({
                   )
                 }
               />
-              <Card data-slot="repos-onboarding-card" className="gap-4 p-6">
+              <section
+                data-slot="repos-onboarding-card"
+                className="flex flex-col gap-4 border-y border-(--border-subtle) py-5"
+              >
                 <div
                   role="group"
                   aria-label={t(locale, "targets.emptyOnboarding.stepGroupLabel")}
@@ -417,7 +427,7 @@ export function TargetsView({
                   ) : null}
                 </div>
                 <div className="flex flex-col gap-1">
-                  <h2 className="text-base font-semibold">
+                  <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
                     {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedTitle" : "targets.emptyOnboarding.title")}
                   </h2>
                   <p className="text-sm text-muted-foreground">
@@ -519,14 +529,13 @@ export function TargetsView({
                     {t(locale, "targets.emptyOnboarding.manage")}
                   </a>
                 </div>
-                {showNotInstalledActions &&
-                onboardingConnectError ? (
+                {showNotInstalledActions && onboardingConnectError ? (
                   <PageNotice
                     kind="error"
                     message={t(locale, "targets.emptyOnboarding.connectFailed")}
                   />
                 ) : null}
-              </Card>
+              </section>
             </>
           ) : null}
           {all.length > 0 && rows.length === 0 ? (
@@ -894,7 +903,7 @@ export function AddRepositoryDialogBody({
               </div>
             ) : visibleApps.length > 0 ? (
               <div
-                className="flex max-h-52 flex-col gap-2 overflow-y-auto pr-0.5"
+                className="flex max-h-52 flex-col divide-y divide-(--border-subtle) overflow-y-auto"
                 role="group"
                 aria-label={t(locale, "targets.addDialog.appLabel")}
               >
@@ -936,9 +945,9 @@ export function AddRepositoryDialogBody({
                               {app.name}
                             </span>
                             {app.is_platform ? (
-                              <StatusBadge tone="accent">
+                              <span className="text-xs text-(--text-muted)">
                                 {t(locale, "apps.cardPlatform")}
-                              </StatusBadge>
+                              </span>
                             ) : null}
                             <StatusBadge tone={stateBadge.tone}>{stateBadge.label}</StatusBadge>
                           </span>
@@ -985,7 +994,7 @@ export function AddRepositoryDialogBody({
                         data-state={app.installation.state}
                         data-selected="false"
                         data-installable="true"
-                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm border border-dashed border-(--border-default) bg-(--surface-inset) px-3 py-2 text-left no-underline transition-colors duration-(--duration-fast) ease-(--ease-out) hover:border-solid hover:border-(--border-strong) hover:bg-(--surface-overlay)"
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 border-l-2 border-l-transparent px-3 py-2.5 text-left no-underline transition-colors duration-(--duration-fast) ease-(--ease-out) hover:bg-(--surface-inset)"
                         onClick={(event) => jumpInApp(installHref, event, onCancel)}
                       >
                         {cardBody}
@@ -1005,11 +1014,11 @@ export function AddRepositoryDialogBody({
                       data-installable="false"
                       aria-pressed={isSelected}
                       className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-sm px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60",
+                        "flex w-full items-center justify-between gap-2 border-l-2 px-3 py-2.5 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60",
                         locked ? "cursor-default" : "cursor-pointer",
                         isSelected
-                          ? "border border-(--tone-accent-border) bg-(--tone-accent-bg)"
-                          : "border border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)",
+                          ? "border-l-(--tone-accent-solid) bg-(--surface-inset)"
+                          : "border-l-transparent hover:bg-(--surface-inset)",
                       )}
                       onClick={() => {
                         if (!locked && !isSelected && !busy) onSelectApp?.(String(app.app_id));
@@ -1952,7 +1961,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       <Tabs value={tab} onValueChange={commitTab} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
-          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
+          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-(--border-subtle) p-0"
         >
           <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
           <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>

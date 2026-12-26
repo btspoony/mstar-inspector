@@ -41,7 +41,7 @@ import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
 import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import type { ChartSlot } from "@/components/charts/chartSlots";
-import type { FindingSeverity } from "../../contracts/finding-severity";
+import { MUST_FIX_SEVERITY, type FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
 
 /**
@@ -128,8 +128,8 @@ export function AppInsightsTab({
   const repoSelectDisabled = state === "ok" && repoChoices.length === 0;
 
   return (
-    <div className="flex flex-col gap-6" aria-busy={state === "loading"}>
-      <div className="flex flex-wrap items-center justify-end gap-3">
+    <div className="flex flex-col gap-4" aria-busy={state === "loading"}>
+      <div className="flex flex-wrap items-center justify-end gap-3 border-b border-(--border-subtle) pb-3">
         <ToggleGroup
           type="single"
           variant="outline"
@@ -177,7 +177,7 @@ export function AppInsightsTab({
         <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
       ) : null}
       {state === "error" && data !== null ? (
-        <p role="alert" className="text-sm text-muted-foreground">
+        <p role="alert" className="text-sm text-(--text-muted)">
           {t(locale, "common.loadFailed")}
         </p>
       ) : null}
@@ -375,8 +375,8 @@ export function TokenUsageCharts({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-2">
-        <p className="text-sm font-medium">{t(locale, "insights.tokenUsage.tokensHeading")}</p>
+      <div className="flex flex-col gap-2 border-b border-(--border-subtle) pb-4">
+        <p className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.tokenUsage.tokensHeading")}</p>
         <StackedBarChart
           ariaLabel={t(locale, "insights.tokenUsage.tokensHeading")}
           buckets={tokenBuckets}
@@ -384,8 +384,8 @@ export function TokenUsageCharts({
           axisWidth={64}
         />
       </div>
-      <div className="flex flex-col gap-2">
-        <p className="text-sm font-medium">{t(locale, "insights.tokenUsage.costHeading")}</p>
+      <div className="flex flex-col gap-2 border-b border-(--border-subtle) pb-4">
+        <p className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.tokenUsage.costHeading")}</p>
         <StackedBarChart
           ariaLabel={t(locale, "insights.tokenUsage.costHeading")}
           buckets={costBuckets}
@@ -394,7 +394,7 @@ export function TokenUsageCharts({
           axisWidth={64}
         />
       </div>
-      <div className="flex flex-col gap-1 text-sm text-muted-foreground tabular-nums">
+      <div className="flex flex-col gap-1 font-mono text-xs text-(--text-muted) tabular-nums">
         <p>
           {t(locale, "insights.tokenUsage.chartSummary", {
             tokens: usage.total.total,
@@ -403,10 +403,10 @@ export function TokenUsageCharts({
           })}
         </p>
         <p>{t(locale, "insights.tokenUsage.perAttempt", { tokens: avgTokens, cost: avgCost.toFixed(4) })}</p>
-        <p className="text-xs">{t(locale, "insights.tokenUsage.estimateNote")}</p>
+        <p className="font-sans">{t(locale, "insights.tokenUsage.estimateNote")}</p>
       </div>
       <details className="text-sm">
-        <summary className="cursor-pointer text-muted-foreground">
+        <summary className="cursor-pointer text-(--text-muted)">
           {t(locale, "insights.tokenUsage.viewData")}
         </summary>
         <div className="pt-2">
@@ -454,11 +454,11 @@ export function TokenUsageTable({
   usage: TokenUsagePayload;
 }) {
   if (usage.buckets.length === 0) {
-    return <p className="text-sm text-muted-foreground">{t(locale, "insights.tokenUsage.empty")}</p>;
+    return <p className="text-sm text-(--text-muted)">{t(locale, "insights.tokenUsage.empty")}</p>;
   }
   const columns: DataTableColumn<TokenUsageBucket>[] = [
-    { header: t(locale, "insights.tokenUsage.provider"), cell: (row) => row.provider },
-    { header: t(locale, "insights.tokenUsage.model"), cell: (row) => row.model },
+    { header: t(locale, "insights.tokenUsage.provider"), cell: (row) => <span className="text-(--text-secondary)">{row.provider}</span> },
+    { header: t(locale, "insights.tokenUsage.model"), cell: (row) => <span className="font-mono text-xs text-(--text-primary)">{row.model}</span> },
     { header: t(locale, "insights.tokenUsage.requests"), cell: (row) => row.requests, align: "right" },
     { header: t(locale, "insights.tokenUsage.input"), cell: (row) => row.input, align: "right" },
     { header: t(locale, "insights.tokenUsage.cacheRead"), cell: (row) => row.cache_read, align: "right" },
@@ -470,7 +470,7 @@ export function TokenUsageTable({
   return (
     <div className="flex flex-col gap-3">
       <DataTable columns={columns} rows={usage.buckets} rowKey={(row) => `${row.provider}/${row.model}`} />
-      <p className="text-sm text-muted-foreground tabular-nums">
+      <p className="font-mono text-xs text-(--text-muted) tabular-nums">
         {t(locale, "insights.tokenUsage.totalSummary", {
           tokens: usage.total.total,
           cost: usage.total.cost_usd.toFixed(4),
@@ -550,6 +550,13 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
     () => seriesWithFindings(SEVERITY_SERIES, distribution),
     [distribution],
   );
+  const findingsTotal = data.findings_by_severity.reduce((sum, row) => sum + row.count, 0);
+  const mustFixCount = data.findings_by_severity.find((row) => row.severity === MUST_FIX_SEVERITY)?.count ?? 0;
+  const kpis = [
+    { label: t(locale, "insights.seriesReviews"), value: data.reviews_total, danger: false },
+    { label: t(locale, "insights.seriesFindings"), value: findingsTotal, danger: false },
+    { label: t(locale, "insights.severityMustFix"), value: mustFixCount, danger: mustFixCount > 0 },
+  ];
   const trendChartPoints = useMemo(
     () =>
       trendPoints.map((row) => ({
@@ -579,14 +586,38 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         title={t(locale, "insights.heading")}
         subtitle={t(locale, "insights.window", { label: `${windowLabel}${repoLabel}` })}
       >
-        <div className="flex flex-col gap-1 text-sm">
-          <p className="tabular-nums">{t(locale, "insights.reviewsTotal", { count: data.reviews_total })}</p>
-          <p className="tabular-nums">{t(locale, "insights.verdicts", { line: verdictLine(data) })}</p>
+        <div
+          data-slot="insights-kpi-strip"
+          className="grid grid-cols-1 border-b border-(--border-subtle) sm:grid-cols-3"
+        >
+          {kpis.map((cell, index) => (
+            <div
+              key={cell.label}
+              data-slot="insights-kpi"
+              className={`flex flex-col gap-1.5 border-t border-(--border-subtle) py-3 sm:border-t-0 ${
+                index === 0 ? "sm:pr-4" : index === 1 ? "sm:border-l sm:pl-4 sm:pr-4" : "sm:border-l sm:pl-4"
+              }`}
+            >
+              <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+                {cell.label}
+              </span>
+              <span
+                className={`font-mono text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) tabular-nums ${
+                  cell.danger ? "text-(--tone-danger-fg)" : "text-(--text-primary)"
+                }`}
+              >
+                {cell.value}
+              </span>
+            </div>
+          ))}
         </div>
+        <p className="font-mono text-xs text-(--text-muted) tabular-nums">
+          {t(locale, "insights.verdicts", { line: verdictLine(data) })}
+        </p>
       </FlowSection>
       <FlowSection title={t(locale, "insights.findingsBySeverity")}>
         {data.findings_by_severity.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{t(locale, "insights.noFindings")}</p>
+          <p className="text-sm text-(--text-muted)">{t(locale, "insights.noFindings")}</p>
         ) : (
           <StackedBarChart
             ariaLabel={t(locale, "insights.findingsBySeverity")}
@@ -597,10 +628,10 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
       </FlowSection>
       <FlowSection title={t(locale, "insights.trend")}>
         {trendPoints.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{t(locale, "insights.noReviews")}</p>
+          <p className="text-sm text-(--text-muted)">{t(locale, "insights.noReviews")}</p>
         ) : (
           <div className="flex flex-col gap-3">
-            <p className="text-sm text-muted-foreground">{trendSummary}</p>
+            <p className="font-mono text-xs text-(--text-muted) tabular-nums">{trendSummary}</p>
             <TrendChart
               ariaLabel={t(locale, "insights.trend")}
               seriesLabels={trendSeriesLabels}

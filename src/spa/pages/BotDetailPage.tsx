@@ -52,6 +52,8 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
   const [tab, setTab] = useState("overview");
   const isActivated = useActivatedTabs(tab);
   const sequenceRef = useRef(0);
+  const chainsEditorRef = useRef<HTMLDivElement>(null);
+  const [chainFocusRequest, setChainFocusRequest] = useState(0);
   const base = apiBase();
   const loadModels = useCallback(async (): Promise<void> => {
     const sequence = sequenceRef.current;
@@ -128,6 +130,10 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     if (!configActivated || !canReadModels) return;
     void loadModels();
   }, [configActivated, canReadModels, loadModels]);
+  useEffect(() => {
+    if (tab !== "config" || chainFocusRequest === 0) return;
+    chainsEditorRef.current?.focus();
+  }, [tab, chainFocusRequest]);
   if (state === "loading") {
     return <PageSkeleton locale={locale} kind="forms" />;
   }
@@ -159,31 +165,57 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
     { key: t(locale, "bots.fieldMounted"), value: String(overview?.mounted_apps.length ?? 0) },
   ];
   const header = (
-    <PageHeader
-      title={app.name ?? appDisplayNameOf(app)}
-      description={
-        <span className="flex flex-col gap-1.5">
-          {app.description ? <span>{app.description}</span> : null}
-          <span className="flex flex-wrap items-center gap-2">
-            {overview ? <span className="text-muted-foreground">{overview.provider_workspace}</span> : null}
-            <span className="font-mono text-muted-foreground">{app.id}</span>
-            {archived ? (
-              <StatusBadge tone="neutral">{t(locale, "bots.list.archived")}</StatusBadge>
-            ) : (
-              <StatusBadge tone={shared ? "accent" : "neutral"}>
-                {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
-              </StatusBadge>
-            )}
+    <>
+      <PageHeader
+        title={app.name ?? appDisplayNameOf(app)}
+        description={
+          <span className="flex flex-col gap-1.5">
+            {app.description ? <span>{app.description}</span> : null}
+            <span className="flex flex-wrap items-center gap-2">
+              {overview ? <span className="text-muted-foreground">{overview.provider_workspace}</span> : null}
+              <span className="font-mono text-muted-foreground">{app.id}</span>
+              {archived ? (
+                <StatusBadge tone="neutral">{t(locale, "bots.list.archived")}</StatusBadge>
+              ) : (
+                <StatusBadge tone={shared ? "accent" : "neutral"}>
+                  {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
+                </StatusBadge>
+              )}
+            </span>
           </span>
-        </span>
-      }
-      metrics={<MetricBand metrics={metrics} />}
-    />
+        }
+        metrics={<MetricBand metrics={metrics} />}
+      />
+      <div
+        data-slot="bot-default-chain"
+        className="flex flex-wrap items-center justify-between gap-3 border-b border-(--border-subtle) pb-4 text-sm"
+      >
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="text-muted-foreground">{t(locale, "settings.defaultChain")}</span>
+          <span data-slot="bot-default-chain-value" className="font-mono">
+            {defaultChain.length === 0 ? t(locale, "bots.capabilityChainUnset") : defaultChain.join(" → ")}
+          </span>
+        </div>
+        {isOwner ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setTab("config");
+              setChainFocusRequest((count) => count + 1);
+            }}
+          >
+            {t(locale, "botDetail.editDefaultChain")}
+          </Button>
+        ) : null}
+      </div>
+    </>
   );
   const readOnlySections = (
     <>
       <BotUsageSection locale={locale} payload={payload} owned={owned} rpPerCredit={rpPerCredit} />
-      <BotCapabilitySection locale={locale} payload={payload} defaultChain={defaultChain} namedChains={namedChains} />
+      <BotCapabilitySection locale={locale} payload={payload} namedChains={namedChains} />
       <BotMountsSection locale={locale} overview={overview} />
     </>
   );
@@ -249,6 +281,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
                   modelsLoading={modelsLoading}
                   notice={null}
                   onReload={reloadSection}
+                  chainsEditorRef={chainsEditorRef}
                 />
               </fieldset>
               {archived ? null : (
@@ -309,22 +342,15 @@ function BotUsageSection({
 function BotCapabilitySection({
   locale,
   payload,
-  defaultChain,
   namedChains,
 }: {
   locale: SpaBoot["locale"];
   payload: BotSettingsPayload;
-  defaultChain: string[];
   namedChains: Array<{ name: string; chain: string[] }>;
 }) {
-  const capabilityDefault =
-    defaultChain.length === 0
-      ? t(locale, "bots.capabilityChainUnset")
-      : t(locale, "bots.capabilityDefaultChain", { models: defaultChain.join(", ") });
   return (
     <FlowSection title={t(locale, "bots.fieldCapability")}>
       <ul className="flex flex-col gap-1 text-sm">
-        <li>{capabilityDefault}</li>
         <li>
           {t(locale, "bots.fieldMultiplier")}: ×
           {effectiveMultiplier(payload.app.scope, payload.app.multiplier ?? 1)}

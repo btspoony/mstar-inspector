@@ -5,12 +5,13 @@ import { t } from "../i18n";
 import styles from "./pages.module.css";
 import { PageSkeleton } from "./components/state/PageSkeleton";
 import { WorkspaceSetupPage } from "./pages/WorkspaceSetupPage";
+import { HomePage } from "./pages/HomePage";
 
 // Every other page is its own chunk: the shell paints first, then the
 // addressed route's code arrives. The dynamic imports are literal so Vite can
-// see them. The setup route is the one static import: a newcomer's
-// `/dashboard` is the root onboarding address, so its creation surface must be
-// in the first paint instead of a skeleton.
+// see them. The setup and home routes are static imports: a newcomer's
+// `/dashboard` creation surface and the bare-root Hero must paint in the first
+// pass instead of behind a skeleton.
 const AppDetailPage = lazy(() =>
   import("./pages/AppDetailPage").then((module) => ({ default: module.AppDetailPage })),
 );
@@ -56,13 +57,15 @@ export function DashboardPage({ route, boot }: { route: ClientRoute; boot: SpaBo
 }
 
 function Page({ route, boot }: { route: ClientRoute; boot: SpaBoot }) {
-  if (boot.needsWorkspace === true && route.page !== "login") {
+  if (boot.needsWorkspace === true && route.page !== "login" && route.page !== "home") {
     return <WorkspaceSetupPage boot={boot} />;
   }
-  if (boot.supportOnly === true && route.page !== "login") {
+  if (boot.supportOnly === true && route.page !== "login" && route.page !== "home") {
     return <SupportPage boot={boot} />;
   }
   switch (route.page) {
+    case "home":
+      return <HomePage boot={boot} />;
     case "repos":
       return route.targetId ? (
         <TargetDetailPage boot={boot} targetId={route.targetId} />
