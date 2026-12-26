@@ -40,17 +40,14 @@
   --card-foreground: var(--text-primary);
   --popover: var(--surface-raised);
   --popover-foreground: var(--text-primary);
-  /* The accent tone: `tone-accent-solid` is the filled action face, and
-     `on-brand` is the label that flips with the theme (dark wears the bright
-     cyan step and takes ink; light takes white). Hover is the component
-     layer's `brand-600` step — the approved r3 hover, one step quieter than
-     the fill in dark and deeper in light.
+  /* The accent tone: `tone-accent-solid` is the gold filled action face and
+     `on-brand` is its navy ink in both themes (dark and light share the gold
+     fill). Hover goes through the component layer's `button-primary-hover-bg`.
      The action pair goes through the component tokens rather than naming the
      accent directly, because that is the layer the D15 ops variant re-maps:
      `Button`'s default variant paints `bg-primary` / `text-primary-foreground`,
-     so pointing these at `tone-accent-solid` / `on-brand` would leave the
-     console's primary action filled with the ops solid and labelled `on-brand`
-     while its hover followed the variant. Off the ops surface both routes
+     so pointing these straight at `tone-accent-solid` / `on-brand` would bypass
+     the ops variant's fill and label overrides. Off the ops surface both routes
      resolve identically. */
   --primary: var(--button-primary-bg);
   --primary-hover: var(--button-primary-hover-bg);
@@ -82,7 +79,7 @@
   --destructive-foreground: var(--on-danger-solid);
   --border: var(--border-default);
   --input: var(--border-default);
-  /* Focus and links stay on the blue duty: the accent cyan never takes
+  /* Focus and links stay on the blue duty: the gold accent never takes
      focus, and alerts keep red/amber/green. */
   --ring: var(--focus-ring);
   --radius: var(--radius-control);
