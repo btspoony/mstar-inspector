@@ -203,7 +203,7 @@ export function Layout({ boot, pathname, flash: bootFlash, children }: LayoutPro
     document.title = pageDocumentTitle(boot.locale, page, documentFaceOf(boot));
     document.getElementById("main")?.focus();
   }, [pathname, boot.locale, page]);
-  if (route?.page === "login") {
+  if (route?.page === "login" || route?.page === "home") {
     return <LoginChrome>{children}</LoginChrome>;
   }
   return (

@@ -18,7 +18,7 @@ function App() {
   const route = matchRoute(pathname);
 
   useEffect(() => {
-    if (!boot.login && route.page !== "login") {
+    if (!boot.login && route.page !== "login" && route.page !== "home") {
       window.location.replace("/dashboard/login");
     }
   }, [boot.login, route.page]);

@@ -25,6 +25,7 @@ export function documentFaceOf(boot: {
 }
 
 const PAGE_LABELS: Record<SpaPageId, DictionaryKey> = {
+  home: "home.documentTitle",
   repos: "nav.targets",
   apps: "nav.apps",
   bots: "nav.bots",

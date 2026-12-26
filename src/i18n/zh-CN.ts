@@ -108,6 +108,12 @@ export const zhCN: WorkspaceDictionary = {
     signIn: "使用 GitHub 登录",
     openAccess: "任意 GitHub 账号均可登录 —— 创建工作区，或接受邀请。",
   },
+  home: {
+    documentTitle: "首页",
+    artworkAlt: "深海军蓝与金色等轴测光学审查舱插画",
+    subtitle: "在隔离沙箱中运行多席位代码审查，每次推送持续复验，审查结果可直接交给 Agent 修复。",
+    enterDashboard: "进入 Dashboard →",
+  },
   notice: {
     success: {
       invited: "已邀请 {login} — 对方现在可以在本工作区接受邀请。",
