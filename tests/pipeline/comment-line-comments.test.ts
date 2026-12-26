@@ -3,8 +3,12 @@ import { describe, expect, mock, test } from "bun:test";
 import { REVIEW_EMOJI } from "@mstar-harness/engine/review-qc";
 import {
   filterLineCommentFindings,
+  isDeterministicReviewValidationRejection,
+  isLineCommentSendRefusal,
   parseDiffHunkRanges,
   postLineCommentsWithOctokit,
+  PreparedSendRejected,
+  PublicationDeadlineSpent,
   recoverLineCommentsWithOctokit,
   renderLineCommentText,
   type PostOctokit,
@@ -163,6 +167,56 @@ describe("parseDiffHunkRanges", () => {
     expect(parseDiffHunkRanges(unquotable).has('"b/h\\303\\251.go"')).toBe(true);
     expect(parseDiffHunkRanges(unquotable).has("h é.go")).toBe(false);
   });
+
+  test("a prefix truncated mid-hunk drops the incomplete trailing hunk while retaining complete earlier hunks", () => {
+    const midSecond = AUTH_DIFF.slice(0, AUTH_DIFF.indexOf("+log2(c);"));
+    expect(parseDiffHunkRanges(midSecond)).toEqual(new Map([["src/auth.ts", [[10, 13]]]]));
+
+    const midFirst = AUTH_DIFF.slice(0, AUTH_DIFF.indexOf("+newTwo();"));
+    expect(parseDiffHunkRanges(midFirst).get("src/auth.ts") ?? []).toEqual([]);
+  });
+});
+
+describe("line-comment send refusal classifiers", () => {
+  const httpError = (status: number) => Object.assign(new Error("Validation Failed"), { status });
+
+  test("deterministic review validation rejection is exactly HTTP 422, including response.status and cause shapes", () => {
+    expect(isDeterministicReviewValidationRejection(httpError(422))).toBe(true);
+    expect(
+      isDeterministicReviewValidationRejection(Object.assign(new Error("Validation Failed"), { response: { status: 422 } })),
+    ).toBe(true);
+    expect(
+      isDeterministicReviewValidationRejection(
+        new Error("Request failed", { cause: Object.assign(new Error("Validation Failed"), { status: 422 }) }),
+      ),
+    ).toBe(true);
+  });
+
+  test("5xx, 429, network, timeout and status-less errors are never deterministic rejections", () => {
+    for (const status of [500, 502, 503, 429, 400, 404]) {
+      expect(isDeterministicReviewValidationRejection(httpError(status))).toBe(false);
+    }
+    expect(isDeterministicReviewValidationRejection(new Error("ECONNRESET"))).toBe(false);
+    expect(
+      isDeterministicReviewValidationRejection(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })),
+    ).toBe(false);
+    expect(
+      isDeterministicReviewValidationRejection(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })),
+    ).toBe(false);
+    expect(isDeterministicReviewValidationRejection(undefined)).toBe(false);
+    expect(isDeterministicReviewValidationRejection("no status")).toBe(false);
+  });
+
+  test("isLineCommentSendRefusal covers typed pre-send refusals and 422 only", () => {
+    expect(isLineCommentSendRefusal(new PreparedSendRejected("target moved"))).toBe(true);
+    expect(isLineCommentSendRefusal(new PublicationDeadlineSpent("deadline passed"))).toBe(true);
+    expect(isLineCommentSendRefusal(httpError(422))).toBe(true);
+    for (const status of [500, 502, 503, 429]) {
+      expect(isLineCommentSendRefusal(httpError(status))).toBe(false);
+    }
+    expect(isLineCommentSendRefusal(new Error("socket hang up"))).toBe(false);
+    expect(isLineCommentSendRefusal(undefined)).toBe(false);
+  });
 });
 
 describe("filterLineCommentFindings", () => {
@@ -262,6 +316,20 @@ describe("filterLineCommentFindings", () => {
       { ...findingAt("assets/logo.png", 2, "binary"), line_start: 1, line_end: 2 },
     ];
     expect(filterLineCommentFindings(findings, MIXED_DIFF)).toEqual([]);
+  });
+
+  test("a truncated prefix excludes findings in the incomplete trailing hunk and keeps complete-hunk findings", () => {
+    const truncated = AUTH_DIFF.slice(0, AUTH_DIFF.indexOf("+log2(c);"));
+    const findings = [
+      findingAt("src/auth.ts", 10, "first-hunk-start"),
+      findingAt("src/auth.ts", 13, "first-hunk-end"),
+      findingAt("src/auth.ts", 33, "incomplete-hunk-start"),
+      findingAt("src/auth.ts", 35, "incomplete-hunk-line"),
+    ];
+    expect(filterLineCommentFindings(findings, truncated).map(({ finding }) => finding.title)).toEqual([
+      "first-hunk-start",
+      "first-hunk-end",
+    ]);
   });
 });
 
@@ -709,6 +777,37 @@ describe("postLineCommentsWithOctokit (intent-prepared request-body pin, §7.7 s
     await postLineCommentsWithOctokit(octokit, { ...input, intents: [{ ...intents[0]!, lineStart: 21, line: 21 }] });
     const [comment] = calls.createReviewParams!.comments as Record<string, unknown>[];
     expect(comment === undefined ? null : "start_line" in comment).toBe(false);
+  });
+
+  test("a mixed truncated batch sends only the finding anchored in a complete hunk", async () => {
+    const truncated = AUTH_DIFF.slice(0, AUTH_DIFF.indexOf("+log2(c);"));
+    const anchors = filterLineCommentFindings(
+      [findingAt("src/auth.ts", 13, "complete"), findingAt("src/auth.ts", 35, "incomplete")],
+      truncated,
+    );
+    expect(anchors.map(({ finding }) => finding.title)).toEqual(["complete"]);
+    const batchIntents = anchors.map(({ finding, lineStart }, index) => ({
+      ...intents[0]!,
+      associationId: `11111111-2222-4333-8444-55555555555${index}`,
+      findingRowId: `22222222-3333-4444-8555-66666666666${index}`,
+      path: finding.file_path!,
+      line: finding.line_end!,
+      ...(lineStart === null ? {} : { lineStart }),
+    }));
+    const { calls, octokit } = mockPullsOctok({ createReviewResponse: echoResponse });
+    await postLineCommentsWithOctokit(octokit, { ...input, intents: batchIntents });
+    const comments = calls.createReviewParams!.comments as Array<Record<string, unknown>>;
+    expect(comments.map(({ path, line }) => ({ path, line }))).toEqual([{ path: "src/auth.ts", line: 13 }]);
+    expect("start_line" in comments[0]!).toBe(false);
+  });
+
+  test("an all-invalid truncated batch produces no intents and makes zero line-comment API calls", async () => {
+    const truncated = AUTH_DIFF.slice(0, AUTH_DIFF.indexOf("+log2(c);"));
+    const anchors = filterLineCommentFindings([findingAt("src/auth.ts", 35, "incomplete-only")], truncated);
+    expect(anchors).toEqual([]);
+    const { calls, octokit } = mockPullsOctok({ createReviewResponse: echoResponse });
+    await postLineCommentsWithOctokit(octokit, { ...input, intents: [] });
+    expect(calls.createReviewParams).toBeUndefined();
   });
 });
 

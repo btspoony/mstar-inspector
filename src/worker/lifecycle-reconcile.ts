@@ -63,7 +63,7 @@ import {
 } from "../store/finding-lifecycle";
 import type { PublicationObservation, PublicationObservationEvidence } from "../pipeline/publication-observation";
 import { createSecretbox } from "../dashboard/secretbox";
-import { createReviewCommenter, dispatchFactOfSendFailure, PreparedSendRejected, PublicationAuthorityUnavailable, PublicationDeadlineSpent, PublicationDispatchDrift, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
+import { createReviewCommenter, dispatchFactOfSendFailure, isDeterministicReviewValidationRejection, isLineCommentSendRefusal, PreparedSendRejected, PublicationAuthorityUnavailable, PublicationDeadlineSpent, PublicationDispatchDrift, type CommenterFetch, type LineDiscoveryFailure, type PostPreparedLineCommentsInput, type PostedLineComments, type ReviewCommenter, type UpsertPlan } from "../pipeline/comment";
 import { sha256Hex } from "../pipeline/review-threads";
 import { settlementStatementIfDischarged } from "../store/review-route-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
@@ -757,6 +757,7 @@ async function reconcileLineBatches(
         continue;
       }
       let outcome: "sent" | "refused" | "unknown" = "unknown";
+      let terminalRefusal = false;
       try {
         const posted = await resolved.reviewer.postLineComments({
           ...input,
@@ -775,14 +776,42 @@ async function reconcileLineBatches(
         outcome = "sent";
         emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "sent");
       } catch (error) {
-        if (error instanceof PreparedSendRejected) outcome = "refused";
+        terminalRefusal = isDeterministicReviewValidationRejection(error);
+        if (isLineCommentSendRefusal(error)) outcome = "refused";
         log.warn(
           { event: "ops_lifecycle_line_send_failed", detail: `publication=${row.id}: ${error instanceof Error ? error.message : String(error)}` },
           "line-comment batch send failed — an unresolved send stays discovery-only",
         );
         emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "send_failed", error instanceof Error ? error.message : String(error));
       } finally {
-        if (outcome !== "unknown") await releaseLineDispatch(db, row.id, lease, now(), outcome === "sent");
+        if (outcome !== "unknown") {
+          try {
+            await releaseLineDispatch(db, row.id, lease, now(), outcome === "sent");
+          } catch (error) {
+            log.warn(
+              { event: "ops_lifecycle_line_release_failed", detail: `publication=${row.id}: ${error instanceof Error ? error.message : String(error)}` },
+              "line-comment dispatch release failed — the recorded intent keeps the batch discovery-only",
+            );
+          }
+        }
+        if (terminalRefusal) {
+          try {
+            const captures = (await readLineBatchState(db, row.id)).captures;
+            const settled = await recordLineDiscoveryFailure(db, row.id, "refused", captures, now(), 1);
+            if (settled !== null && settled.unresolvable) {
+              log.warn(
+                { event: "ops_lifecycle_line_unresolvable", detail: `publication=${row.id} reason=refused attempts=${settled.attempts}` },
+                "line-comment batch left the recovery set — GitHub deterministically rejected its review validation (HTTP 422)",
+              );
+              emitPublicationEvent(queue, db, waitUntil, row.payload, "line", "unresolvable", "refused");
+            }
+          } catch (error) {
+            log.warn(
+              { event: "ops_lifecycle_line_retire_failed", detail: `publication=${row.id}: ${error instanceof Error ? error.message : String(error)}` },
+              "line-comment batch retirement failed after HTTP 422 — the refusal outcome and dispatch release stand",
+            );
+          }
+        }
       }
     }
     if (retired === 0) return;
