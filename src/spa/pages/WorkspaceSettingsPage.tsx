@@ -262,19 +262,19 @@ function WorkspaceBotPrPolicyRow({
     <div
       data-slot="settings-row"
       data-setting="workspace-bot-pr-policy"
-      className="flex flex-col gap-2 border-b border-(--border-subtle) px-4 py-4 last:border-b-0 md:px-6"
+      className="grid gap-4 border-b border-(--border-subtle) py-5 last:border-b-0 md:grid-cols-12 md:items-start md:gap-6"
     >
-      <div className="flex flex-col gap-1">
-        <h3 className="text-sm font-semibold text-(--text-primary)">
+      <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
+        <h3 className="text-sm font-medium text-(--text-primary)">
           {t(locale, "workspace.botPrPolicyHeading")}
         </h3>
-        <p className="text-xs text-(--text-muted)">
+        <p className="text-xs leading-relaxed text-(--text-muted)">
           {t(locale, "workspace.botPrPolicyDescription")}
         </p>
       </div>
       {loadError !== null ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <p role="alert" className="text-xs text-destructive">
+        <div className="flex flex-wrap items-center gap-3 md:col-span-8">
+          <p role="alert" className="text-xs text-(--tone-danger-fg)">
             {loadError}
           </p>
           <Button
@@ -287,9 +287,9 @@ function WorkspaceBotPrPolicyRow({
           </Button>
         </div>
       ) : (
-        <form className="flex flex-col gap-3" onSubmit={(event) => void submit(event)}>
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor={modeSelectId} className="text-sm font-medium text-(--text-primary)">
+        <form className="flex flex-col gap-4 md:col-span-8" onSubmit={(event) => void submit(event)}>
+          <div className="flex max-w-sm flex-col gap-1.5">
+            <label htmlFor={modeSelectId} className="text-xs font-medium text-(--text-secondary)">
               {t(locale, "workspace.botPrPolicyModeLabel")}
             </label>
             <select
@@ -304,7 +304,7 @@ function WorkspaceBotPrPolicyRow({
                   setSavedCopy(null);
                 }
               }}
-              className="h-(--control-h-md) w-full max-w-sm rounded-sm border border-input bg-background px-3 py-1 text-sm text-foreground outline-none focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-50"
+              className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
             >
               <option value="ignore">{t(locale, "workspace.botPrPolicyModeIgnore")}</option>
               <option value="allow_list">{t(locale, "workspace.botPrPolicyModeAllowList")}</option>
@@ -313,7 +313,7 @@ function WorkspaceBotPrPolicyRow({
           </div>
           {mode === "allow_list" ? (
             <div className="flex flex-col gap-1.5">
-              <label htmlFor={allowlistId} className="text-sm font-medium text-(--text-primary)">
+              <label htmlFor={allowlistId} className="text-xs font-medium text-(--text-secondary)">
                 {t(locale, "workspace.botPrPolicyAllowlistLabel")}
               </label>
               <textarea
@@ -328,7 +328,7 @@ function WorkspaceBotPrPolicyRow({
                   setSaveError(null);
                   setSavedCopy(null);
                 }}
-                className="min-h-20 w-full max-w-sm rounded-sm border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
+                className="min-h-24 w-full max-w-md rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
               />
               <p className="text-xs text-(--text-muted)">
                 {t(locale, "workspace.botPrPolicyAllowlistHint", {
@@ -338,12 +338,17 @@ function WorkspaceBotPrPolicyRow({
             </div>
           ) : null}
           {shownError !== null ? (
-            <p id={allowlistErrorId} role="alert" className="text-xs text-destructive">
+            <p id={allowlistErrorId} role="alert" className="text-xs text-(--tone-danger-fg)">
               {shownError}
             </p>
           ) : null}
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="submit" disabled={saveDisabled} status={saving ? "loading" : undefined}>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="submit"
+              size="sm"
+              disabled={saveDisabled}
+              status={saving ? "loading" : undefined}
+            >
               {t(locale, "common.save")}
             </Button>
             {saving ? (
@@ -443,7 +448,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
       <Tabs value={activeTab} onValueChange={selectTab} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
-          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
+          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-(--border-subtle) p-0"
         >
           <TabsTrigger value="plan-usage">
             {t(boot.locale, boot.deploymentMode === "self-hosted" ? "workspace.usageHeading" : "workspace.tabPlanUsage")}
@@ -480,12 +485,16 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
         ) : null}
         <TabsContent value="configuration" forceMount>
           {isActivated("configuration") ? (
-            <div key={ref ?? ""} data-slot="workspace-configuration" className="flex flex-col gap-(--spacing-4)">
+            <div
+              key={ref ?? ""}
+              data-slot="workspace-configuration"
+              className="flex flex-col gap-(--spacing-4)"
+            >
               {canManage ? (
                 <>
                   <section
                     data-slot="workspace-configuration-rows"
-                    className="flex flex-col overflow-hidden rounded-md border border-(--border-default) bg-(--surface-card)"
+                    className="flex flex-col border-b border-(--border-subtle)"
                   >
                     {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
                     <SettingsRow
@@ -510,7 +519,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                     <section
                       data-slot="workspace-danger-zone"
                       aria-label={t(boot.locale, "workspace.deleteHeading")}
-                      className="rounded-md border border-(--tone-danger-border) bg-(--surface-card) px-4 py-4 md:px-6"
+                      className="border-b border-(--border-subtle) pb-4"
                     >
                       <WorkspaceDeleteCard
                         locale={boot.locale}
@@ -519,13 +528,13 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                       />
                     </section>
                   ) : (
-                    <p className="text-sm text-muted-foreground">
+                    <p className="text-sm text-(--text-muted)">
                       {t(boot.locale, "workspace.deleteOwnerOnly")}
                     </p>
                   )}
                 </>
               ) : (
-                <p className="text-sm text-muted-foreground">{t(boot.locale, "workspace.settingsOwnerOnly")}</p>
+                <p className="text-sm text-(--text-muted)">{t(boot.locale, "workspace.settingsOwnerOnly")}</p>
               )}
             </div>
           ) : null}

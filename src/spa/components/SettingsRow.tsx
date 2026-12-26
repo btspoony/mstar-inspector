@@ -149,66 +149,78 @@ export function SettingsRow({
       data-slot="settings-row"
       data-setting={id}
       data-state={editing ? (shownError?.conflict ? "conflict" : "editing") : disabled ? "disabled" : "view"}
-      className="flex flex-col gap-2 border-b border-(--border-subtle) px-4 py-4 last:border-b-0 md:px-6"
+      className="grid gap-4 border-b border-(--border-subtle) py-5 last:border-b-0 md:grid-cols-12 md:items-start md:gap-6"
     >
       {editing ? (
-        <form className="flex flex-col gap-3" onSubmit={(event) => void submit(event)} onKeyDown={handleKeyDown}>
-          <div className="flex flex-col gap-1">
-            <h3 className="text-sm font-semibold text-(--text-primary)">{title}</h3>
-            <p className="text-xs text-(--text-muted)">{description}</p>
+        <>
+          <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
+            <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
+            <p className="text-xs leading-relaxed text-(--text-muted)">{description}</p>
           </div>
-          <div className="flex flex-col gap-1.5">
-            <label className="text-sm font-medium text-(--text-primary)" htmlFor={id}>
-              {inputLabel ?? title}
-            </label>
-            <Input
-              ref={inputRef}
-              id={id}
-              className="w-full max-w-sm"
-              autoComplete="off"
-              maxLength={maxLength}
-              required
-              disabled={busy || disabled}
-              value={draft}
-              aria-invalid={shownError ? true : undefined}
-              aria-describedby={shownError ? errorId : undefined}
-              onChange={(event) => {
-                setDraft(event.target.value);
-                setError(null);
-              }}
-            />
-            {shownError ? (
-              <p id={errorId} role="alert" className="text-xs text-destructive">
-                {shownError.message}
-              </p>
-            ) : null}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy || disabled}
-              onClick={cancelEdit}
-            >
-              {t(locale, "common.cancel")}
-            </Button>
-            <Button type="submit" disabled={saveDisabled} status={busy ? "loading" : undefined}>
-              {t(locale, "common.save")}
-            </Button>
-            {busy ? (
-              <span role="status" className="sr-only">
-                {t(locale, "common.saving")}
-              </span>
-            ) : null}
-          </div>
-        </form>
-      ) : (
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <h3 className="text-sm font-semibold text-(--text-primary)">{title}</h3>
-              <p className="text-xs text-(--text-muted)">{description}</p>
+          <form
+            className="flex flex-col gap-3 md:col-span-8"
+            onSubmit={(event) => void submit(event)}
+            onKeyDown={handleKeyDown}
+          >
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-(--text-secondary)" htmlFor={id}>
+                {inputLabel ?? title}
+              </label>
+              <Input
+                ref={inputRef}
+                id={id}
+                className="w-full max-w-sm"
+                autoComplete="off"
+                maxLength={maxLength}
+                required
+                disabled={busy || disabled}
+                value={draft}
+                aria-invalid={shownError ? true : undefined}
+                aria-describedby={shownError ? errorId : undefined}
+                onChange={(event) => {
+                  setDraft(event.target.value);
+                  setError(null);
+                }}
+              />
+              {shownError ? (
+                <p id={errorId} role="alert" className="text-xs text-(--tone-danger-fg)">
+                  {shownError.message}
+                </p>
+              ) : null}
             </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy || disabled}
+                onClick={cancelEdit}
+              >
+                {t(locale, "common.cancel")}
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={saveDisabled}
+                status={busy ? "loading" : undefined}
+              >
+                {t(locale, "common.save")}
+              </Button>
+              {busy ? (
+                <span role="status" className="sr-only">
+                  {t(locale, "common.saving")}
+                </span>
+              ) : null}
+            </div>
+          </form>
+        </>
+      ) : (
+        <>
+          <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
+            <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
+            <p className="text-xs leading-relaxed text-(--text-muted)">{description}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 md:col-span-8">
             <span data-slot="settings-row-value" className="text-sm font-medium text-(--text-primary)">
               {current}
             </span>
@@ -217,7 +229,7 @@ export function SettingsRow({
               <Button
                 ref={editRef}
                 type="button"
-                variant="ghost"
+                variant="outline"
                 size="sm"
                 disabled={disabled}
                 onClick={startEdit}
@@ -227,11 +239,11 @@ export function SettingsRow({
             ) : null}
           </div>
           {savedCopy !== null ? (
-            <p role="status" className="text-xs text-(--tone-success-fg)">
+            <p role="status" className="text-xs text-(--tone-success-fg) md:col-span-8 md:col-start-5">
               {savedCopy}
             </p>
           ) : null}
-        </div>
+        </>
       )}
     </div>
   );
