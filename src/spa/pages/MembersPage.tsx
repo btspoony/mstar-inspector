@@ -15,6 +15,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  FlowSection,
   Input,
   Select,
   SelectContent,
@@ -155,7 +156,7 @@ export function postMemberWrite(
 }
 
 const SEAT_CHIP =
-  "inline-flex items-center rounded-(--radius-pill) bg-(--tone-neutral-bg) px-(--spacing-3) py-(--spacing-1) text-(length:--typo-label-12-size) leading-(--typo-label-12-line) font-(weight:--typo-label-12-weight) tabular-nums text-(--text-muted) whitespace-nowrap";
+  "inline-flex items-center rounded-(--radius-pill) border border-(--tone-neutral-border) bg-transparent px-2.5 py-0.5 font-mono text-xs tabular-nums text-(--text-secondary) whitespace-nowrap";
 
 /**
  * Compact accepted-member chip beside the page title. The seat ratio renders
@@ -235,9 +236,16 @@ export function MembersList({
                     ) : null}
                   </>
                 }
-                status={<StatusBadge tone="neutral">{t(locale, `members.role.${member.role}`)}</StatusBadge>}
+                status={
+                  <StatusBadge
+                    tone={member.role === "owner" ? "accent" : "neutral"}
+                    strength="quiet"
+                  >
+                    {t(locale, `members.role.${member.role}`)}
+                  </StatusBadge>
+                }
                 meta={
-                  <span className="tabular-nums" title={member.created_at}>
+                  <span className="font-mono text-xs tabular-nums" title={member.created_at}>
                     {`${t(locale, "members.tableJoined")} · ${formatRelativeTime(member.created_at, locale)}`}
                   </span>
                 }
@@ -421,13 +429,20 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
   const inviteColumns: DataTableColumn<InviteRow>[] = [
     {
       header: t(locale, "members.tableLogin"),
-      cell: (invite) => <span className="font-medium">{invite.github_login}</span>,
+      cell: (invite) => (
+        <span className="font-mono text-xs font-medium text-(--text-primary)">{invite.github_login}</span>
+      ),
     },
-    { header: t(locale, "members.roleLabel"), cell: (invite) => roleLabel(invite.role) },
+    {
+      header: t(locale, "members.roleLabel"),
+      cell: (invite) => (
+        <span className="text-xs text-(--text-secondary)">{roleLabel(invite.role)}</span>
+      ),
+    },
     {
       header: t(locale, "members.tableExpires"),
       cell: (invite) => (
-        <span className="text-muted-foreground tabular-nums" title={invite.expires_at}>
+        <span className="font-mono text-xs text-(--text-muted) tabular-nums" title={invite.expires_at}>
           {formatRelativeTime(invite.expires_at, locale)}
         </span>
       ),
@@ -473,14 +488,17 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
       {state === "ok" && members && workspace ? (
         <>
           {canInvite ? (
-            <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onInvite(event)}>
+            <form
+              className="flex flex-wrap items-end gap-3 border-b border-(--border-subtle) pb-5"
+              onSubmit={(event) => void onInvite(event)}
+            >
               <div className="flex flex-col gap-1.5">
-                <label className="text-sm font-medium" htmlFor="member-invite-login">
+                <label className="text-xs font-medium text-(--text-secondary)" htmlFor="member-invite-login">
                   {t(locale, "members.inviteLabel")}
                 </label>
                 <Input
                   id="member-invite-login"
-                  className="w-64"
+                  className="w-64 max-w-full"
                   autoComplete="off"
                   value={inviteLogin}
                   onChange={(event) => setInviteLogin(event.target.value)}
@@ -488,7 +506,7 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
                 />
               </div>
               <div className="flex flex-col gap-1.5">
-                <span className="text-sm font-medium" id="member-invite-role-label">
+                <span className="text-xs font-medium text-(--text-secondary)" id="member-invite-role-label">
                   {t(locale, "members.roleLabel")}
                 </span>
                 <Select
@@ -522,10 +540,9 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
             />
           )}
           {showsPendingInvites(memberRole, invites) ? (
-            <section className="flex flex-col gap-2">
-              <h2 className="font-medium text-base">{t(locale, "members.pendingHeading")}</h2>
+            <FlowSection title={t(locale, "members.pendingHeading")}>
               <DataTable columns={inviteColumns} rows={invites} rowKey={(invite) => invite.id} />
-            </section>
+            </FlowSection>
           ) : null}
         </>
       ) : null}

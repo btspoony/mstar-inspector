@@ -89,7 +89,7 @@ export function BackToApps({ locale }: { locale: SpaBoot["locale"] }) {
   const href = `${apiBase()}/apps`;
   return (
     <a
-      className="inline-flex items-center gap-1.5 text-sm text-muted-foreground no-underline hover:text-foreground hover:underline"
+      className="inline-flex items-center gap-1.5 text-sm text-(--text-muted) no-underline hover:text-(--text-primary) hover:underline"
       href={href}
       onClick={(event) => spaClick(href, event)}
     >
@@ -438,13 +438,13 @@ export function InstalledChainSection({
       <NoticeRegion notice={notice} />
       {visibleChain.length === 0 ? (
         <div>
-          <StatusBadge tone="warn">{t(locale, "apps.chain.empty")}</StatusBadge>
+          <StatusBadge tone="warn" strength="quiet">{t(locale, "apps.chain.empty")}</StatusBadge>
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-md border border-(--border-default)">
+        <div className="overflow-x-auto">
           <div
             data-slot="installed-chain-header"
-            className={`grid ${rowGrid} items-center gap-3 border-b border-(--border-default) bg-(--surface-raised) px-3 py-2 text-xs text-(--text-muted)`}
+            className={`grid ${rowGrid} items-center gap-3 border-y border-(--border-subtle) px-3 py-2 font-mono text-xs text-(--text-muted)`}
           >
             <span>{t(locale, "apps.chain.columnBot")}</span>
             <span>{t(locale, "apps.chain.columnProvider")}</span>
@@ -466,29 +466,29 @@ export function InstalledChainSection({
                 <li key={`${row.position}:${row.bot_id}`} className="min-w-[30rem] border-b border-(--border-subtle) last:border-b-0">
                   <details className="group">
                     <summary
-                      className={`grid ${rowGrid} cursor-pointer list-none items-center gap-3 px-3 py-2 hover:bg-(--surface-overlay) [&::-webkit-details-marker]:hidden`}
+                      className={`grid ${rowGrid} cursor-pointer list-none items-center gap-3 px-3 py-2.5 transition-colors hover:bg-(--surface-inset) [&::-webkit-details-marker]:hidden`}
                     >
                       <span className="flex min-w-0 flex-wrap items-center gap-2">
                         <ChevronRight
                           aria-hidden="true"
-                          className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
+                          className="size-4 shrink-0 text-(--text-faint) transition-transform group-open:rotate-90"
                         />
                         <a
-                          className="font-semibold text-foreground no-underline hover:underline"
+                          className="text-sm font-medium text-(--text-primary) no-underline hover:underline"
                           href={href}
                           onClick={(event) => spaClick(href, event)}
                         >
                           {row.name}
                         </a>
                         {row.archived ? (
-                          <span className="text-(--tone-warn-fg)">{t(locale, "appDetail.installed.archivedSkipped")}</span>
+                          <span className="text-xs text-(--tone-warn-fg)">{t(locale, "appDetail.installed.archivedSkipped")}</span>
                         ) : row.available ? null : (
-                          <span className="text-(--tone-warn-fg)">{t(locale, "apps.chain.rowUnavailable")}</span>
+                          <span className="text-xs text-(--tone-warn-fg)">{t(locale, "apps.chain.rowUnavailable")}</span>
                         )}
                       </span>
-                      <span className="truncate text-muted-foreground">{row.provider_workspace}</span>
+                      <span className="truncate text-xs text-(--text-muted)">{row.provider_workspace}</span>
                       {!isSelfHosted ? (
-                        <span className="text-right tabular-nums">
+                        <span className="text-right font-mono text-xs text-(--text-primary) tabular-nums">
                           {creditAmount(row.month_used_rp, rpPerCredit)}
                           <span className="sr-only"> {t(locale, "credits.unit")}</span>
                         </span>
@@ -533,27 +533,27 @@ export function InstalledChainSection({
                         </span>
                       ) : null}
                     </summary>
-                    <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 px-3 pb-3 pl-9 text-sm">
-                      <dt className="text-muted-foreground">{t(locale, "apps.chain.columnPosition")}</dt>
-                      <dd className="tabular-nums">{row.position}</dd>
-                      <dt className="text-muted-foreground">{t(locale, "apps.chain.detailBotId")}</dt>
-                      <dd className="break-all font-mono text-muted-foreground">{row.bot_id}</dd>
+                    <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 border-t border-(--border-subtle) px-3 pt-2.5 pb-3 pl-9 text-xs">
+                      <dt className="text-(--text-muted)">{t(locale, "apps.chain.columnPosition")}</dt>
+                      <dd className="font-mono tabular-nums">{row.position}</dd>
+                      <dt className="text-(--text-muted)">{t(locale, "apps.chain.detailBotId")}</dt>
+                      <dd className="break-all font-mono text-(--text-muted)">{row.bot_id}</dd>
                       {row.description === null || row.description === "" ? null : (
                         <>
-                          <dt className="text-muted-foreground">{t(locale, "apps.chain.detailDescription")}</dt>
-                          <dd>{row.description}</dd>
+                          <dt className="text-(--text-muted)">{t(locale, "apps.chain.detailDescription")}</dt>
+                          <dd className="text-(--text-secondary)">{row.description}</dd>
                         </>
                       )}
-                      <dt className="text-muted-foreground">{t(locale, "apps.chain.detailOrigin")}</dt>
+                      <dt className="text-(--text-muted)">{t(locale, "apps.chain.detailOrigin")}</dt>
                       <dd>{t(locale, row.owned ? "apps.chain.tagMine" : "apps.chain.tagShared")}</dd>
-                      <dt className="text-muted-foreground">{t(locale, "settings.defaultChain")}</dt>
-                      <dd className="font-mono text-muted-foreground">{row.default_chain ?? "—"}</dd>
-                      <dt className="text-muted-foreground">{t(locale, "apps.chain.columnMultiplier")}</dt>
-                      <dd className="tabular-nums">×{multiplier}</dd>
+                      <dt className="text-(--text-muted)">{t(locale, "settings.defaultChain")}</dt>
+                      <dd className="font-mono text-(--text-muted)">{row.default_chain ?? "—"}</dd>
+                      <dt className="text-(--text-muted)">{t(locale, "apps.chain.columnMultiplier")}</dt>
+                      <dd className="font-mono tabular-nums">×{multiplier}</dd>
                       {!isSelfHosted ? (
                         <>
-                          <dt className="text-muted-foreground">{t(locale, "apps.chain.detailCeiling")}</dt>
-                          <dd className="tabular-nums">{ceiling}</dd>
+                          <dt className="text-(--text-muted)">{t(locale, "apps.chain.detailCeiling")}</dt>
+                          <dd className="font-mono tabular-nums">{ceiling}</dd>
                         </>
                       ) : null}
                     </dl>
@@ -922,12 +922,12 @@ function AddBotDialog({
                         aria-selected={selected}
                         aria-disabled={mounted || busy || undefined}
                         disabled={mounted || busy}
-                        className={`flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60 ${
+                        className={`flex w-full items-center justify-between gap-2 rounded-sm px-3 py-2 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60 ${
                           selected
-                            ? "border-(--tone-accent-border) bg-(--tone-accent-bg)"
+                            ? "border border-(--tone-accent-border) bg-(--tone-accent-bg)"
                             : activeBotId === bot.id
-                              ? "border-(--border-strong) bg-(--surface-inset)"
-                              : "border-(--border-default) bg-(--surface-card) hover:border-(--border-strong) hover:bg-(--surface-inset)"
+                              ? "border border-(--border-strong) bg-(--surface-inset)"
+                              : "border border-transparent bg-transparent hover:bg-(--surface-inset)"
                         }`}
                         onClick={() => {
                           if (mounted || busy) return;
@@ -947,7 +947,7 @@ function AddBotDialog({
                           </span>
                         </span>
                         {mounted ? (
-                          <StatusBadge tone="neutral">{t(locale, "appDetail.installed.mounted")}</StatusBadge>
+                          <StatusBadge tone="neutral" strength="quiet">{t(locale, "appDetail.installed.mounted")}</StatusBadge>
                         ) : (
                           <span
                             aria-hidden="true"
@@ -1084,10 +1084,10 @@ export function InstalledAppFace({
           </>
         }
         actions={
-          <>
-            <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
-            <StatusBadge tone="accent">{t(locale, "apps.origin.installed")}</StatusBadge>
-          </>
+          <span className="flex items-center gap-2">
+            <span className="font-mono text-xs text-(--text-faint)">{t(locale, "apps.origin.installed")}</span>
+            <StatusBadge tone={pill.tone} strength="quiet">{pill.label}</StatusBadge>
+          </span>
         }
         metrics={<MetricBand metrics={metrics} />}
       />
@@ -1129,15 +1129,15 @@ export function InstalledAppFace({
             { count: installations.length },
           )}
         >
-          <ul data-slot="installed-roster" className="flex flex-col gap-1">
+          <ul data-slot="installed-roster" className="flex flex-col border-t border-(--border-subtle)">
             {installations.map((row) => (
               <li
                 key={row.installation_id}
                 data-installation-id={String(row.installation_id)}
-                className="flex flex-wrap items-center justify-between gap-2 text-sm"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-(--border-subtle) px-2 py-2 text-sm transition-colors last:border-b-0 hover:bg-(--surface-inset)"
               >
-                <span>{row.account_login ?? t(locale, "common.time.unknown")}</span>
-                <span className="font-mono text-muted-foreground tabular-nums">
+                <span className="font-medium text-(--text-primary)">{row.account_login ?? t(locale, "common.time.unknown")}</span>
+                <span className="font-mono text-xs text-(--text-muted) tabular-nums">
                   {row.installation_id}
                 </span>
               </li>
@@ -1199,7 +1199,7 @@ export function TargetHeader({
       <PageHeader
         title={appDisplayName(payload.app)}
         description={t(locale, "apps.by", { login: payload.app.created_by ?? "—" })}
-        actions={<StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>}
+        actions={<StatusBadge tone={pill.tone} strength="quiet">{pill.label}</StatusBadge>}
         metrics={<MetricBand metrics={metrics} />}
       />
       {blockedMessage ? <PageNotice kind="warn" message={blockedMessage} /> : null}
@@ -1372,7 +1372,7 @@ export function AppDetailView({
       <Tabs value={search.tab} onValueChange={onTabChange} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
-          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-border p-0"
+          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-(--border-subtle) p-0"
         >
           <TabsTrigger value="settings">{t(locale, "appDetail.tabSettings")}</TabsTrigger>
           <TabsTrigger value="delivery">{t(locale, "appDetail.tabDelivery")}</TabsTrigger>
@@ -1532,10 +1532,10 @@ export function AppShareSection({
       <div className="flex flex-col gap-2" data-slot="app-share">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <StatusBadge tone={sharing ? "accent" : "neutral"}>
+            <StatusBadge tone={sharing ? "accent" : "neutral"} strength="quiet">
               {t(locale, sharing ? "apps.shareAppStateOn" : "apps.shareAppStateOff")}
             </StatusBadge>
-            <span className="text-sm text-muted-foreground">
+            <span className="text-sm text-(--text-muted)">
               {t(locale, sharing ? "apps.shareAppOnBody" : "apps.shareAppOffBody")}
             </span>
           </div>

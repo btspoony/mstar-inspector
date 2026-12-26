@@ -1030,7 +1030,7 @@ describe("a workspace URL never carries a mutable value", () => {
     expect(res.status).toBe(200);
     const boot = bootOf(await res.text());
     expect(boot.workspaceRef).toBe("ws-acme");
-    const hrefs = await renderMembersHrefs(boot, "/index.html");
+    const hrefs = await renderMembersHrefs(boot, "/dashboard");
     expect(hrefs).toContain("/dashboard/ws-acme/apps");
     expect(hrefs).not.toContain("/dashboard/acme/apps");
   });

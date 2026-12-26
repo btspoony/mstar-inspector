@@ -29,17 +29,19 @@ export function LoginPage({ boot }: { boot: SpaBoot }) {
   }, [boot.login]);
 
   return (
-    <div className="flex min-h-svh flex-col items-center justify-center gap-6 p-6">
-      <div className="flex items-center gap-2">
+    <div className="flex min-h-svh flex-col items-center justify-center gap-8 bg-(--surface-page) p-6 text-(--text-primary)">
+      <div className="flex items-center gap-2.5">
         <Logo />
-        <span className="text-sm font-semibold tracking-tight">{t(locale, "nav.brand")}</span>
+        <span className="text-sm font-semibold tracking-tight text-(--text-primary)">{t(locale, "nav.brand")}</span>
       </div>
-      <Card className={`w-full max-w-sm ${styles.loginEnter}`}>
-        <CardHeader>
+      <Card
+        className={`w-full max-w-sm border-(--border-default) bg-(--surface-card) ${styles.loginEnter}`}
+      >
+        <CardHeader className="gap-2 border-b border-(--border-subtle)">
           <CardTitle className="text-(length:--typo-heading-32-size) leading-(--typo-heading-32-line) tracking-(--typo-heading-32-tracking)">
             {t(locale, "login.heading")}
           </CardTitle>
-          <CardDescription>{t(locale, "login.description")}</CardDescription>
+          <CardDescription className="text-(--text-muted)">{t(locale, "login.description")}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           <form method="post" action="/dashboard/login">
@@ -48,7 +50,7 @@ export function LoginPage({ boot }: { boot: SpaBoot }) {
               {t(locale, "login.signIn")}
             </Button>
           </form>
-          <p className="text-sm text-muted-foreground">{t(locale, "login.openAccess")}</p>
+          <p className="text-xs leading-relaxed text-(--text-muted)">{t(locale, "login.openAccess")}</p>
         </CardContent>
       </Card>
     </div>

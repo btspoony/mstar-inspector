@@ -11,6 +11,7 @@
  * not wrangler `not_found_handling`.
  */
 export const SPA_PAGES = [
+  "home",
   "repos",
   "apps",
   "members",
@@ -28,6 +29,7 @@ export type SpaPageId = (typeof SPA_PAGES)[number];
  * therefore no field.
  */
 export type SpaRoute =
+  | { page: "home"; pathname: string }
   | { page: "repos"; pathname: string; workspaceRef: string; targetId?: string }
   | { page: "apps"; pathname: string; workspaceRef: string }
   | { page: "members"; pathname: string; workspaceRef: string }
@@ -182,6 +184,7 @@ export function settingsTabRedirect(pathname: string, _search: string): string |
  * ({@link DASHBOARD_ROOT_PATHS}), never pages.
  */
 export function matchSpaRoute(pathname: string): SpaRoute | null {
+  if (pathname === "/" || pathname === "/index.html") return { page: "home", pathname };
   if (pathname === "/dashboard/login") return { page: "login", pathname };
   const workspaceRef = workspaceRefOf(pathname);
   if (workspaceRef !== null) {

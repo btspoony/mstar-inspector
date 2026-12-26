@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { t } from "../../i18n";
 import {
   Button,
@@ -303,6 +303,7 @@ export function BotSettingsView({
   modelsLoading = false,
   notice,
   onReload,
+  chainsEditorRef,
 }: {
   locale: SpaBoot["locale"];
   base: string;
@@ -311,6 +312,7 @@ export function BotSettingsView({
   modelsLoading?: boolean;
   notice: { kind: NoticeKind; message: string } | null;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
+  chainsEditorRef?: RefObject<HTMLDivElement | null>;
 }) {
   const { app } = payload;
   const botApiPath = `${base}/api/review-bots/${encodeURIComponent(app.id)}`;
@@ -420,22 +422,24 @@ export function BotSettingsView({
           onOutcome={setProvidersNotice}
           onReload={() => onReload({ background: true })}
         />
-        {modelsLoading ? (
-          <FlowSection title={t(locale, "settings.modelChains")} subtitle={t(locale, "settings.modelChainsCopy")}>
-            <LoadingNotice locale={locale} />
-          </FlowSection>
-        ) : (
-          <ChainsSection
-            locale={locale}
-            payload={payload}
-            groups={groups}
-            onSettings={submitSettings}
-            onCreateDraft={createDraftChain}
-            onRemoveChain={(name) => setPending({ kind: "remove-chain", name })}
-            notice={chainsNotice}
-            onOutcome={setChainsNotice}
-          />
-        )}
+        <div ref={chainsEditorRef} tabIndex={-1} data-slot="bot-chains-editor">
+          {modelsLoading ? (
+            <FlowSection title={t(locale, "settings.modelChains")} subtitle={t(locale, "settings.modelChainsCopy")}>
+              <LoadingNotice locale={locale} />
+            </FlowSection>
+          ) : (
+            <ChainsSection
+              locale={locale}
+              payload={payload}
+              groups={groups}
+              onSettings={submitSettings}
+              onCreateDraft={createDraftChain}
+              onRemoveChain={(name) => setPending({ kind: "remove-chain", name })}
+              notice={chainsNotice}
+              onOutcome={setChainsNotice}
+            />
+          )}
+        </div>
         <SeatsSection locale={locale} payload={payload} onSettings={submitSettings} />
       </div>
       <Dialog

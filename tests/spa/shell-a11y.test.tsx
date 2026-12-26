@@ -264,7 +264,7 @@ describe("dashboard shell accessibility", () => {
     const root = createRoot(container as unknown as Element);
     try {
       await act(async () => root.render(shell("/dashboard/acme/apps")));
-      expect(win.document.title).toBe("");
+      expect(win.document.title).toBe(title(t("en", "nav.apps")));
       expect(win.document.activeElement === mainOf(win)).toBe(false);
 
       await act(async () => root.render(shell("/dashboard/acme/members")));
@@ -306,7 +306,7 @@ describe("dashboard shell accessibility", () => {
       await act(async () =>
         root.render(createElement(StrictMode, null, shell("/dashboard/acme/apps"))),
       );
-      expect(win.document.title).toBe("");
+      expect(win.document.title).toBe(title(t("en", "nav.apps")));
       expect(win.document.activeElement === mainOf(win)).toBe(false);
 
       await act(async () =>

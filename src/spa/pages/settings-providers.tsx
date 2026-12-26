@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Plus } from "lucide-react";
 import { t } from "../../i18n";
 import { Button, FlowSection, StatusBadge, type StatusTone } from "@design-system";
@@ -6,7 +6,7 @@ import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCa
 import { ListRow, ListRowGroup } from "../components/ListRow";
 import type { SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
-import { modelsForProtocol, type CatalogProvider, type BotConfigSections, type ProviderManagementPayload } from "./data";
+import { modelsForProtocol, type CatalogProvider, type BotConfigSections, type ProviderKeyRow, type ProviderManagementPayload } from "./data";
 import { LoadingNotice, NoticeRegion, type OpNotice } from "./PageNotice";
 import { ErrorState } from "../components/state/ErrorState";
 import { loadProviderCatalog } from "../provider-catalog";
@@ -25,11 +25,21 @@ const KEY_STATUS = {
   unverified: { tone: "neutral", label: "settings.providers.status.unverified" },
 } as const satisfies Record<string, { tone: StatusTone; label: string }>;
 
-const TIER_FACE = {
-  builtin: { tone: "neutral", label: "settings.providers.tier.builtin" },
-  template: { tone: "warn", label: "settings.providers.tier.template" },
-  custom: { tone: "neutral", label: "settings.providers.tier.custom" },
-} as const satisfies Record<string, { tone: StatusTone; label: string }>;
+type ProviderAggregateStatus = keyof typeof KEY_STATUS;
+
+/**
+ * One status per provider from its keys: failed dominates, then all verified,
+ * then reachable-only. Zero keys or mixed unverified keys read unverified.
+ */
+export function aggregateProviderStatus(
+  keys: readonly Pick<ProviderKeyRow, "verifiedStatus">[],
+): ProviderAggregateStatus {
+  if (keys.some((key) => key.verifiedStatus === "failed")) return "failed";
+  if (keys.length === 0) return "unverified";
+  if (keys.every((key) => key.verifiedStatus === "ok")) return "ok";
+  if (keys.every((key) => key.verifiedStatus === "ok" || key.verifiedStatus === "reachable")) return "reachable";
+  return "unverified";
+}
 
 /**
  * Providers: grouped by provider id (the providers settings area) — one group card per
@@ -237,23 +247,25 @@ function ProviderGroupCard({
   const [modelsOpen, setModelsOpen] = useState(false);
   const [modelsEditOpen, setModelsEditOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [keysOpen, setKeysOpen] = useState(false);
   const [usageFor, setUsageFor] = useState<{ keyId: string; nonce: number } | null>(null);
   const meta = groupMeta(group, catalog);
   const modelsId = `provider-models-${group.providerId}`;
-  const tier = TIER_FACE[group.kind];
+  const keysId = useId();
+  const aggregate = KEY_STATUS[aggregateProviderStatus(group.keys)];
 
   return (
     <GroupCard>
       <GroupCardHeader
         title={group.label}
-        badge={<StatusBadge tone={tier.tone}>{t(locale, tier.label)}</StatusBadge>}
+        badge={<StatusBadge tone={aggregate.tone}>{t(locale, aggregate.label)}</StatusBadge>}
         summary={t(
           locale,
           group.summary.total === 1 ? "settings.providers.summaryOne" : "settings.providers.summary",
           group.summary,
         )}
         actions={
-          <div className="flex items-center gap-(--spacing-2)">
+          <div className="flex flex-wrap items-center gap-(--spacing-2)">
             <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={onAddKey}>
               {t(locale, "settings.addKey")}
             </Button>
@@ -267,96 +279,108 @@ function ProviderGroupCard({
                 {t(locale, "settings.remove")}
               </Button>
             )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-expanded={keysOpen}
+              aria-controls={keysId}
+              onClick={() => setKeysOpen((open) => !open)}
+            >
+              {t(locale, keysOpen ? "settings.providers.hideKeys" : "settings.providers.manageKeys")}
+            </Button>
           </div>
         }
       />
       <GroupCardBody>
         <NoticeRegion notice={removeNotice} />
-        {group.keys.length === 0 ? (
-          <p className="rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-3.5 text-sm text-muted-foreground">
-            {t(locale, "settings.providers.empty")}
-          </p>
-        ) : (
-          <ListRowGroup>
-            {group.keys.map((key) => {
-              const status = KEY_STATUS[key.verifiedStatus ?? "unverified"];
-              const usage = usageFor !== null && usageFor.keyId === key.keyId ? usageFor : null;
-              const usagePanelId = `usage-panel-${key.keyId}`;
-              return (
-                <div key={key.keyId}>
-                  <ListRow
-                    identity={
-                      key.last4
-                        ? t(locale, "settings.keyEnding", { last4: key.last4 })
-                        : t(locale, "settings.keyTooShort")
-                    }
-                    status={<StatusBadge tone={status.tone}>{t(locale, status.label)}</StatusBadge>}
-                    meta={
-                      key.verifiedStatus === "ok" && key.verifiedAt
-                        ? t(locale, "settings.providers.verifiedAt", {
-                            time: formatRelativeTime(key.verifiedAt, locale),
-                          })
-                        : key.updatedAt
-                          ? t(locale, "settings.updated", { time: formatRelativeTime(key.updatedAt, locale) })
-                          : null
-                    }
-                    actions={
-                      <>
-                        {catalog?.usage_probe === true ? (
+        <div id={keysId} hidden={!keysOpen}>
+          {group.keys.length === 0 ? (
+            <p className="rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-3.5 text-sm text-muted-foreground">
+              {t(locale, "settings.providers.empty")}
+            </p>
+          ) : (
+            <ListRowGroup>
+              {group.keys.map((key) => {
+                const status = KEY_STATUS[key.verifiedStatus ?? "unverified"];
+                const usage = usageFor !== null && usageFor.keyId === key.keyId ? usageFor : null;
+                const usagePanelId = `usage-panel-${key.keyId}`;
+                return (
+                  <div key={key.keyId}>
+                    <ListRow
+                      identity={
+                        key.last4
+                          ? t(locale, "settings.keyEnding", { last4: key.last4 })
+                          : t(locale, "settings.keyTooShort")
+                      }
+                      status={<StatusBadge tone={status.tone}>{t(locale, status.label)}</StatusBadge>}
+                      meta={
+                        key.verifiedStatus === "ok" && key.verifiedAt
+                          ? t(locale, "settings.providers.verifiedAt", {
+                              time: formatRelativeTime(key.verifiedAt, locale),
+                            })
+                          : key.updatedAt
+                            ? t(locale, "settings.updated", { time: formatRelativeTime(key.updatedAt, locale) })
+                            : null
+                      }
+                      actions={
+                        <>
+                          {catalog?.usage_probe === true ? (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              aria-expanded={usage !== null}
+                              aria-controls={usage !== null ? usagePanelId : undefined}
+                              onClick={() =>
+                                setUsageFor((current) =>
+                                  current !== null && current.keyId === key.keyId
+                                    ? { keyId: key.keyId, nonce: current.nonce + 1 }
+                                    : { keyId: key.keyId, nonce: 0 },
+                                )
+                              }
+                            >
+                              {t(locale, "settings.providers.usage.action")}
+                            </Button>
+                          ) : null}
                           <Button
                             type="button"
-                            variant="outline"
+                            variant="destructive"
                             size="sm"
-                            aria-expanded={usage !== null}
-                            aria-controls={usage !== null ? usagePanelId : undefined}
                             onClick={() =>
-                              setUsageFor((current) =>
-                                current !== null && current.keyId === key.keyId
-                                  ? { keyId: key.keyId, nonce: current.nonce + 1 }
-                                  : { keyId: key.keyId, nonce: 0 },
-                              )
+                              onPending({
+                                kind: "remove-key",
+                                provider: key.provider,
+                                keyId: key.keyId,
+                                last4: key.last4,
+                              })
                             }
                           >
-                            {t(locale, "settings.providers.usage.action")}
+                            {t(locale, "settings.remove")}
                           </Button>
-                        ) : null}
-                        <Button
-                          type="button"
-                          variant="destructive"
-                          size="sm"
-                          onClick={() =>
-                            onPending({
-                              kind: "remove-key",
-                              provider: key.provider,
-                              keyId: key.keyId,
-                              last4: key.last4,
-                            })
-                          }
-                        >
-                          {t(locale, "settings.remove")}
-                        </Button>
-                      </>
-                    }
-                  />
-                  {usage === null ? null : (
-                    <div id={usagePanelId}>
-                      <UsagePanel
-                        key={`${key.keyId}:${usage.nonce}`}
-                        locale={locale}
-                        base={base}
-                        botId={botId}
-                        provider={group.providerId}
-                        keyId={key.keyId}
-                        open
-                        onClose={() => setUsageFor(null)}
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </ListRowGroup>
-        )}
+                        </>
+                      }
+                    />
+                    {usage === null ? null : (
+                      <div id={usagePanelId}>
+                        <UsagePanel
+                          key={`${key.keyId}:${usage.nonce}`}
+                          locale={locale}
+                          base={base}
+                          botId={botId}
+                          provider={group.providerId}
+                          keyId={key.keyId}
+                          open
+                          onClose={() => setUsageFor(null)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </ListRowGroup>
+          )}
+        </div>
         {meta ? (
           <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-(--border-subtle) pt-3 text-xs text-muted-foreground">
             <span className="font-mono">{meta.api}</span>

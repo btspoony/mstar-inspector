@@ -584,9 +584,9 @@ export function AppsView({
     ) : createBlock === "plan" ? (
       <div
         data-slot="upgrade-notice"
-        className="rounded-md border border-border px-4 py-5 text-center"
+        className="border-y border-(--border-subtle) py-4 text-center"
       >
-        <p className="text-sm text-muted-foreground">{t(locale, "apps.createdUpgradeNotice")}</p>
+        <p className="text-sm text-(--text-muted)">{t(locale, "apps.createdUpgradeNotice")}</p>
       </div>
     ) : (
       <p data-slot="create-unavailable" className="text-sm text-muted-foreground">
@@ -629,7 +629,7 @@ export function AppsView({
                 </p>
               )
             ) : (
-              <ul className="flex flex-col gap-3">
+              <ul className="flex flex-col border-t border-(--border-subtle)">
                 {available.map((app) => (
                   <AvailableAppCardView
                     key={app.id}
@@ -694,28 +694,28 @@ function AvailableAppCardView({
       data-slot="available-app-card"
       data-app-id={app.id}
       data-state={installation.state}
-      className="flex flex-col gap-3 rounded-md border border-border p-3"
+      className="flex flex-col gap-2.5 border-b border-(--border-subtle) px-2 py-3.5 transition-colors last:border-b-0 hover:bg-(--surface-inset)"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
           <span className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-semibold">{app.name}</span>
+            <span className="text-sm font-medium text-(--text-primary)">{app.name}</span>
             {app.is_platform ? (
-              <StatusBadge tone="accent">{t(locale, "apps.cardPlatform")}</StatusBadge>
+              <span className="font-mono text-xs text-(--text-faint)">{t(locale, "apps.cardPlatform")}</span>
             ) : null}
-            <StatusBadge tone={fact.tone}>{fact.label}</StatusBadge>
+            <StatusBadge tone={fact.tone} strength="quiet">{fact.label}</StatusBadge>
           </span>
           {app.description !== null ? (
-            <span className="text-sm text-muted-foreground">{app.description}</span>
+            <span className="text-sm text-(--text-secondary)">{app.description}</span>
           ) : null}
-          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-(--text-muted) tabular-nums">
             <span>{t(locale, "apps.appId", { id: app.github_app_id })}</span>
             {app.owner_workspace_name !== null ? (
               <span>{t(locale, "apps.cardOwner", { workspace: app.owner_workspace_name })}</span>
             ) : null}
           </span>
           {installation.state === "pending" && installation.next_step === "bots" ? (
-            <span className="text-xs text-muted-foreground">{t(locale, "apps.cardNextBots")}</span>
+            <span className="text-xs text-(--text-muted)">{t(locale, "apps.cardNextBots")}</span>
           ) : null}
         </div>
         <span className="flex flex-wrap items-center gap-2">
@@ -730,7 +730,7 @@ function AvailableAppCardView({
               </a>
             </Button>
           ) : !canManage ? (
-            <span className="text-xs text-muted-foreground">{t(locale, "apps.cardManager")}</span>
+            <span className="text-xs text-(--text-muted)">{t(locale, "apps.cardManager")}</span>
           ) : installable ? (
             <Button asChild variant="secondary" size="sm">
               <a
@@ -744,7 +744,7 @@ function AvailableAppCardView({
               </a>
             </Button>
           ) : (
-            <span className="max-w-sm text-xs text-muted-foreground">
+            <span className="max-w-sm text-xs text-(--text-muted)">
               {t(locale, "apps.cardMetadata")}
             </span>
           )}
@@ -783,14 +783,14 @@ export function AppsList({
           />
           <div className="flex flex-col gap-0.5">
             <a
-              className="text-sm font-semibold text-foreground no-underline hover:underline"
+              className="text-sm font-medium text-(--text-primary) no-underline hover:underline"
               href={hrefOf(app.github_app_id)}
               aria-label={t(locale, "apps.openAria", { name: appDisplayName(app) })}
               onClick={(event) => spaClick(hrefOf(app.github_app_id), event)}
             >
               {appDisplayName(app)}
             </a>
-            <span className="text-xs text-muted-foreground tabular-nums">
+            <span className="font-mono text-xs text-(--text-muted) tabular-nums">
               {t(locale, "apps.appId", { id: app.github_app_id })}
             </span>
           </div>
@@ -801,7 +801,7 @@ export function AppsList({
       header: t(locale, "apps.tableStatus"),
       cell: (app) => {
         const pill = appStatusPill(locale, app);
-        return <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>;
+        return <StatusBadge tone={pill.tone} strength="quiet">{pill.label}</StatusBadge>;
       },
     },
     {
@@ -809,7 +809,7 @@ export function AppsList({
       cell: (app) => {
         const latest = app.health.latest;
         return (
-          <span className="text-muted-foreground tabular-nums">
+          <span className="font-mono text-xs text-(--text-muted) tabular-nums">
             {latest
               ? t(locale, "apps.health.delivery", { time: formatRelativeTime(latest.created_at, locale) })
               : t(locale, "apps.health.deliveryNever")}
@@ -820,7 +820,7 @@ export function AppsList({
     },
     {
       header: t(locale, "apps.tableCreator"),
-      cell: (app) => <span className="text-muted-foreground">{app.created_by}</span>,
+      cell: (app) => <span className="font-mono text-xs text-(--text-muted)">{app.created_by}</span>,
     },
   ];
   return (

@@ -13,6 +13,7 @@ import {
   SelectValue,
   Skeleton,
   StatusBadge,
+  cn,
 } from "@design-system";
 import { ApiError } from "../api";
 import { cachedApiJson, normalizeCacheKey } from "../query-cache";
@@ -23,6 +24,7 @@ import { apiBase } from "../workspace-base";
 import { PageNotice } from "./PageNotice";
 import { PullRequestDetail } from "./PullRequestDetail";
 import { ReviewingBadge } from "./ReviewingBadge";
+import { verdictTone } from "./pullRequestDetailModel";
 import {
   INSIGHTS_REPO_ALL,
   insightsRepoFromSelect,
@@ -247,7 +249,7 @@ export function AppPullRequestsTab({
     );
   }
   return (
-    <div className="flex flex-col gap-6" aria-busy={current.kind === "loading" || refreshing}>
+    <div className="flex flex-col gap-4" aria-busy={current.kind === "loading" || refreshing}>
       {notice === null ? null : <PageNotice kind="error" message={notice} />}
       {current.kind === "loading" && current.rows === null ? (
         <div data-slot="pr-list-skeleton" role="status" className="flex flex-col gap-2">
@@ -329,11 +331,11 @@ export function PullRequestsListView({
     {
       header: t(locale, "pullRequests.columnPr"),
       cell: (row) => (
-        <div className="flex max-w-64 items-baseline gap-1.5">
-          <span className="shrink-0 font-medium tabular-nums">#{row.number}</span>
+        <div className="flex max-w-64 items-baseline gap-2">
+          <span className="shrink-0 font-mono text-xs text-(--text-faint) tabular-nums">#{row.number}</span>
           <button
             type="button"
-            className="min-w-0 truncate text-left font-medium hover:underline"
+            className="min-w-0 truncate text-left text-sm font-medium text-(--text-primary) hover:underline"
             onClick={(event) => {
               event.stopPropagation();
               onOpen(row);
@@ -343,7 +345,7 @@ export function PullRequestsListView({
           </button>
         </div>
       ),
-      meta: (row) => `${row.owner}/${row.repo}`,
+      meta: (row) => <span className="font-mono">{row.owner}/{row.repo}</span>,
     },
     {
       header: t(locale, "pullRequests.columnState"),
@@ -359,19 +361,36 @@ export function PullRequestsListView({
     },
     {
       header: t(locale, "pullRequests.columnVerdict"),
-      cell: (row) =>
-        row.latest_review !== null && row.latest_review.verdict !== "" ? (
-          <span className="text-muted-foreground">{row.latest_review.verdict}</span>
-        ) : (
-          <span aria-hidden="true" className="text-muted-foreground">
-            —
+      cell: (row) => {
+        if (row.latest_review === null || row.latest_review.verdict === "") {
+          return (
+            <span aria-hidden="true" className="text-(--text-faint)">
+              —
+            </span>
+          );
+        }
+        const verdict = row.latest_review.verdict;
+        const tone = verdictTone(verdict);
+        return (
+          <span
+            className={cn(
+              "font-mono text-xs",
+              tone === "success"
+                ? "text-(--tone-success-fg)"
+                : tone === "danger"
+                  ? "text-(--tone-danger-fg)"
+                  : "text-(--text-secondary)",
+            )}
+          >
+            {verdict}
           </span>
-        ),
+        );
+      },
     },
     {
       header: t(locale, "pullRequests.columnLastSeen"),
       cell: (row) => (
-        <span className="text-muted-foreground tabular-nums" title={row.last_seen_at}>
+        <span className="font-mono text-xs text-(--text-muted) tabular-nums" title={row.last_seen_at}>
           {formatRelativeTime(row.last_seen_at, locale)}
         </span>
       ),
@@ -379,12 +398,16 @@ export function PullRequestsListView({
     {
       header: t(locale, "pullRequests.columnFailures"),
       align: "right",
-      cell: (row) =>
-        row.failure_count > 0 ? (
-          <span className="text-(--tone-danger-fg) tabular-nums">{row.failure_count}</span>
-        ) : (
-          <span className="tabular-nums">{row.failure_count}</span>
-        ),
+      cell: (row) => (
+        <span
+          className={cn(
+            "font-mono text-xs tabular-nums",
+            row.failure_count > 0 ? "text-(--tone-danger-fg)" : "text-(--text-muted)",
+          )}
+        >
+          {row.failure_count}
+        </span>
+      ),
     },
   ];
   return (

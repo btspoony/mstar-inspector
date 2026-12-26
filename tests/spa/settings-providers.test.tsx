@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t, type Locale } from "../../src/i18n";
 import {
+  aggregateProviderStatus,
   LoadedProvidersSection as ProvidersSection,
   ProvidersSection as CatalogProvidersSection,
 } from "../../src/spa/pages/settings-providers";
@@ -192,8 +193,8 @@ describe("status label and timestamp (AC-10, AC-11)", () => {
   }
 });
 
-describe("tier badge", () => {
-  test("builtin and custom are neutral, template is the warning surface", () => {
+describe("aggregate provider status and tier badge removal", () => {
+  test("template, builtin and custom cards render no tier badge and one aggregate status badge in the header", () => {
     const html = render(
       managePayload({
         provider_catalog: [catalogEntry("anthropic", "builtin"), catalogEntry("workers-ai", "template")],
@@ -201,15 +202,152 @@ describe("tier badge", () => {
         custom_providers: [{ provider_id: "my-gateway", base_url: "https://gw.test/v1", api: "openai-completions", model_ids: [] }],
       }),
     );
-    expect(html.split('data-tone="warn"').length - 1).toBe(1);
-    const badgeIn = (label: string) => groupHeaderOf(html, label).match(/data-tone="([a-z]+)"/g);
-    expect(badgeIn("workers-ai label"), "template tier").toEqual(['data-tone="warn"']);
-    expect(badgeIn("anthropic label"), "builtin tier").toEqual(['data-tone="neutral"']);
-    expect(badgeIn("my-gateway"), "custom tier").toEqual(['data-tone="neutral"']);
+    for (const label of ["workers-ai label", "anthropic label", "my-gateway"]) {
+      const header = groupHeaderOf(html, label);
+      expect(header.split('data-slot="status-badge"').length - 1, label).toBe(1);
+      expect(header).not.toContain(t("en", "settings.providers.tier.template"));
+      expect(header).not.toContain(t("en", "settings.providers.tier.builtin"));
+      expect(header).not.toContain(t("en", "settings.providers.tier.custom"));
+    }
+    expect(groupOf(html, "workers-ai label")).not.toContain(t("en", "settings.providers.tier.template"));
+  });
 
-    expect(groupOf(html, "workers-ai label")).toContain(t("en", "settings.providers.tier.template"));
-    expect(groupOf(html, "anthropic label")).toContain(t("en", "settings.providers.tier.builtin"));
-    expect(groupOf(html, "my-gateway")).toContain(t("en", "settings.providers.tier.custom"));
+  test("aggregate status derives from key verification states on the client", () => {
+    const statusOf = (statuses: Array<"ok" | "reachable" | "failed" | null>) =>
+      aggregateProviderStatus(statuses.map((verifiedStatus) => ({ verifiedStatus })));
+    expect(statusOf([])).toBe("unverified");
+    expect(statusOf(["ok", "ok"])).toBe("ok");
+    expect(statusOf(["ok", "failed", null])).toBe("failed");
+    expect(statusOf(["ok", "reachable"])).toBe("reachable");
+    expect(statusOf(["ok", null])).toBe("unverified");
+    expect(statusOf([null, null])).toBe("unverified");
+
+    const html = render(
+      managePayload({
+        keys: [
+          keyRow("all-ok", "a1", { verifiedStatus: "ok" }),
+          keyRow("all-ok", "a2", { verifiedStatus: "ok" }),
+          keyRow("has-failed", "f1", { verifiedStatus: "failed" }),
+          keyRow("has-failed", "f2", { verifiedStatus: "ok" }),
+          keyRow("mixed", "m1", { verifiedStatus: "ok" }),
+          keyRow("mixed", "m2", { verifiedStatus: "reachable" }),
+        ],
+      }),
+    );
+    for (const [id, status] of [
+      ["all-ok", "ok"],
+      ["has-failed", "failed"],
+      ["mixed", "reachable"],
+    ] as const) {
+      const header = groupHeaderOf(html, id);
+      const label = t("en", `settings.providers.status.${status}`);
+      expect(header.split('data-slot="status-badge"').length - 1).toBe(1);
+      expect(header).toContain(`>${label}</span>`);
+    }
+  });
+});
+
+describe("per-key disclosure", () => {
+  test("keys disclosure is collapsed by default with aria-expanded and aria-controls, and per-key actions leave the header", () => {
+    const html = render(
+      managePayload({
+        provider_catalog: [catalogEntry("workers-ai", "template", { usage_probe: true })],
+        keys: [keyRow("workers-ai", "a", { verifiedStatus: "ok" }), keyRow("workers-ai", "b")],
+      }),
+    );
+    const header = groupHeaderOf(html, "workers-ai label");
+    expect(header).toContain('aria-expanded="false"');
+    expect(header).toContain(`>${t("en", "settings.providers.manageKeys")}</button>`);
+    expect(header).toContain(`>${t("en", "settings.addKey")}</button>`);
+    expect(header).not.toContain(`>${t("en", "settings.remove")}</button>`);
+    expect(header).not.toContain(`>${t("en", "settings.providers.usage.action")}</button>`);
+
+    const keysId = header.match(/aria-controls="([^"]+)"/)?.[1];
+    expect(keysId).toBeDefined();
+    const regionAt = html.indexOf(`id="${keysId}"`);
+    expect(regionAt).toBeGreaterThan(-1);
+    expect(html.slice(regionAt, html.indexOf(">", regionAt))).toContain("hidden");
+  });
+
+  test("expanding the disclosure reveals each key's status, time and Usage/Remove actions; collapsing hides them", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws/settings");
+    try {
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      const pendingActions: string[] = [];
+      await act(async () => {
+        root.render(
+          createElement(ProvidersSection, {
+            locale: "en" as const,
+            base: "/dashboard/acme",
+            payload: managePayload({
+              provider_catalog: [catalogEntry("workers-ai", "template", { usage_probe: true })],
+              keys: [
+                keyRow("workers-ai", "a", { verifiedStatus: "ok", verifiedAt: "2026-10-30T09:00:00.000Z", updatedAt: "2026-10-30T09:00:00.000Z" }),
+                keyRow("workers-ai", "b", { verifiedStatus: "reachable", updatedAt: "2026-10-30T08:00:00.000Z" }),
+              ],
+            }),
+            onVerify: async () => ({ kind: "success" as const, message: "" }),
+            onSettings: async () => ({ kind: "success" as const, message: "" }),
+            onPending: (action) => { pendingActions.push(action.kind); },
+            notice: null,
+            removeOutcome: null,
+            onOutcome: () => {},
+            onReload: async () => {},
+          }),
+        );
+      });
+
+      const toggle = [...container.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "settings.providers.manageKeys"),
+      );
+      if (!(toggle instanceof win.HTMLElement)) throw new Error("manage keys control is missing");
+      const regionId = toggle.getAttribute("aria-controls");
+      expect(regionId).toBeTruthy();
+      const region = regionId === null ? null : (container.querySelector(`#${regionId}`) as HTMLDivElement | null);
+      expect(region).not.toBeNull();
+      expect(region?.hasAttribute("hidden")).toBe(true);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+      await act(async () => {
+        toggle.click();
+      });
+
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(region?.hasAttribute("hidden")).toBe(false);
+      expect(toggle.textContent).toBe(t("en", "settings.providers.hideKeys"));
+      const rows = [...(region?.querySelectorAll('[data-slot="list-row"]') ?? [])];
+      expect(rows).toHaveLength(2);
+      for (const row of rows) {
+        expect(row.querySelector('[data-slot="list-row-status"]')).not.toBeNull();
+        expect(row.querySelector('[data-slot="list-row-meta"]')).not.toBeNull();
+        const labels = [...row.querySelectorAll("button")].map((button) => button.textContent);
+        expect(labels).toEqual([
+          t("en", "settings.providers.usage.action"),
+          t("en", "settings.remove"),
+        ]);
+      }
+      const removeButtons = [...(region?.querySelectorAll("button") ?? [])].filter(
+        (button) => button.textContent === t("en", "settings.remove"),
+      );
+      await act(async () => {
+        removeButtons[1]?.click();
+      });
+      expect(pendingActions).toEqual(["remove-key"]);
+
+      await act(async () => {
+        toggle.click();
+      });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(region?.hasAttribute("hidden")).toBe(true);
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      cleanup();
+    }
   });
 });
 
@@ -265,8 +403,10 @@ describe("endpoint meta-line disclosure (AC-20 / I-000208)", () => {
         custom_providers: [{ provider_id: "my-gateway", base_url: "https://gw.test/v1", api: "openai-completions", model_ids: ["m1", "m2"] }],
       }),
     );
-    expect(html).toContain('aria-expanded="false"');
-    expect(html).not.toContain("aria-controls");
+    const modelsExpandAt = html.indexOf(`>${t("en", "settings.providers.expand")}</button>`);
+    const modelsExpandTag = html.slice(html.lastIndexOf("<button", modelsExpandAt), modelsExpandAt);
+    expect(modelsExpandTag).toContain('aria-expanded="false"');
+    expect(modelsExpandTag).not.toContain("aria-controls");
     expect(html).not.toContain('id="provider-models-my-gateway"');
     expect(html).toContain(`>${t("en", "settings.providers.expand")}</button>`);
   });

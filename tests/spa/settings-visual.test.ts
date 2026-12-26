@@ -269,7 +269,7 @@ describe("configuration sections (providers / chains / seats)", () => {
         }),
       ),
     ).toContain(
-      `data-slot="status-badge" data-tone="neutral" data-strength="soft">${t("en", "settings.providers.tier.builtin")}</span>`,
+      `data-slot="status-badge" data-tone="neutral" data-strength="soft">${t("en", "settings.providers.status.unverified")}</span>`,
     );
   });
 });

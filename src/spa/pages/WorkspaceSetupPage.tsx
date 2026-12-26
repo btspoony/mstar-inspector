@@ -117,7 +117,7 @@ export function WorkspaceSetupPage({ boot }: { boot: SpaBoot }) {
       />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       {boot.emptyInstance === true ? (
-        <p className="text-sm text-muted-foreground">{t(locale, "workspace.emptyInstance")}</p>
+        <p className="text-sm text-(--text-muted)">{t(locale, "workspace.emptyInstance")}</p>
       ) : null}
       <div className="flex flex-col">
         {boot.pendingInvites !== undefined && boot.pendingInvites.length > 0 ? (
@@ -144,14 +144,14 @@ export function WorkspaceSetupPage({ boot }: { boot: SpaBoot }) {
             </ListRowGroup>
           </FlowSection>
         ) : null}
-        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void onCreate(event)}>
+        <form className="flex flex-wrap items-end gap-3 py-2" onSubmit={(event) => void onCreate(event)}>
           <div className="flex flex-col gap-1.5">
-            <label className="text-sm font-medium" htmlFor="workspace-name">
+            <label className="text-xs font-medium text-(--text-secondary)" htmlFor="workspace-name">
               {t(locale, "workspace.nameLabel")}
             </label>
             <Input
               id="workspace-name"
-              className="w-64"
+              className="w-64 max-w-full"
               autoComplete="off"
               value={name}
               onChange={(event) => setName(event.target.value)}

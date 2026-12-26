@@ -454,8 +454,10 @@
         ]
       },
       // Workers Routes, not a Custom Domain: the marketing Worker owns
-      // `inspector.mstar.page/*` (the landing page), and a Custom Domain would
-      // claim that whole hostname so the second Worker could not exist. These
+      // `inspector.mstar.page/*` (including bare `/`, which therefore serves
+      // the marketing page in production while staging/self-hosted `/` serves
+      // the SPA root Hero). A Custom Domain would claim that whole hostname so
+      // the second Worker could not exist. These
       // nine patterns are every path this Worker answers; Cloudflare resolves
       // the longest match, so each one wins over the marketing route. The
       // `mstar.page` zone must be active here, and a proxied DNS record for

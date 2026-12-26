@@ -4,14 +4,21 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HTMLElement as DomHTMLElement } from "happy-dom";
 import { t } from "../../src/i18n";
-import { AppInsightsTab, TokenUsageCharts, TokenUsageSection, TokenUsageTable } from "../../src/spa/pages/AppInsightsTab";
+import {
+  AppInsightsTab,
+  InsightsRecordsView,
+  TokenUsageCharts,
+  TokenUsageSection,
+  TokenUsageTable,
+} from "../../src/spa/pages/AppInsightsTab";
 import {
   scopedTokenUsageUrl,
   type AppDetailSearch,
+  type InsightsSummary,
   type ReadScope,
   type TokenUsagePayload,
 } from "../../src/spa/pages/data";
-import { installDom } from "./dom";
+import { installDom, withMarkup } from "./dom";
 
 const USAGE: TokenUsagePayload = {
   window_days: 30,
@@ -384,6 +391,33 @@ describe("TokenUsageTable locales", () => {
     const html = renderToStaticMarkup(createElement(TokenUsageTable, { locale: "zh_CN", usage: EMPTY }));
     expect(html).toContain(t("zh_CN", "insights.tokenUsage.empty"));
   });
+});
+
+describe("InsightsRecordsView KPI locales", () => {
+  const SUMMARY: InsightsSummary = {
+    window_days: 7,
+    reviews_total: 3,
+    findings_by_severity: [{ severity: "must-fix", count: 2 }],
+    verdict_distribution: [],
+    weekly_trend: [{ week_start: "2026-09-07", reviews: 3, findings: 2 }],
+    daily_trend: [{ day_start: "2026-09-10", reviews: 3, findings: 2 }],
+    findings_distribution: [],
+  };
+
+  for (const locale of ["en", "zh_CN"] as const) {
+    test(`${locale} localizes the must-fix KPI label`, async () => {
+      const html = renderToStaticMarkup(createElement(InsightsRecordsView, { locale, data: SUMMARY }));
+      await withMarkup(html, (container) => {
+        const labels = [...container.querySelectorAll('[data-slot="insights-kpi"]')].map(
+          (cell) => cell.textContent ?? "",
+        );
+        expect(labels.some((label) => label.includes(t(locale, "insights.severityMustFix")))).toBe(true);
+        if (locale === "zh_CN") {
+          expect(labels.some((label) => label.includes("must-fix"))).toBe(false);
+        }
+      });
+    });
+  }
 });
 
 describe("AppInsightsTab repo filter scope (QC1-001)", () => {

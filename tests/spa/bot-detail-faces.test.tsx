@@ -328,6 +328,80 @@ describe("the owner face", () => {
   });
 });
 
+describe("the identity default chain strip", () => {
+  test("states identity and the default chain once at top, with no later default-chain restatement", async () => {
+    const base = botPayload();
+    const chain = "openai/gpt-5, anthropic/claude";
+    const face = await mountBot(
+      {
+        ...base,
+        model_chain: chain,
+        model_chains: [{ name: "deep-review", chain: "anthropic/claude", is_default: false }],
+        overview: { ...(base.overview as Record<string, unknown>), default_chain: chain },
+      },
+      { openConfig: false },
+    );
+    try {
+      const text = face.text();
+      const value = face.container.querySelector('[data-slot="bot-default-chain-value"]');
+      expect(value?.textContent).toBe("openai/gpt-5 → anthropic/claude");
+      expect(text.split("openai/gpt-5").length - 1).toBe(1);
+      expect(text).not.toContain(
+        t("en", "bots.capabilityDefaultChain", { models: "openai/gpt-5, anthropic/claude" }),
+      );
+      // Identity, mounted and sharing facts stay intact.
+      expect(text).toContain("Team bot");
+      expect(text).toContain("The team's review bot.");
+      expect(text).toContain("bot-1");
+      expect(text).toContain(t("en", "bots.fieldMounted"));
+      expect(text).toContain(t("en", "bots.fieldSharing"));
+      expect(multiplierSurfaces(face.container as unknown as Element).capability).toHaveLength(1);
+      expect(text).toContain("deep-review");
+    } finally {
+      await face.close();
+    }
+  });
+
+  test("the keyboard-accessible edit affordance opens the config tab and focuses the chain editor", async () => {
+    const face = await mountBot(botPayload(), { openConfig: false });
+    try {
+      const edit = [...face.container.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "botDetail.editDefaultChain"),
+      ) as HTMLButtonElement | undefined;
+      expect(edit).toBeDefined();
+      edit?.focus();
+      expect(face.win.document.activeElement === (edit as unknown)).toBe(true);
+      await act(async () => {
+        edit?.click();
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const configTab = [...face.container.querySelectorAll('[role="tab"]')].find(
+        (tab) => tab.textContent === t("en", "botDetail.tab.config"),
+      );
+      expect(configTab?.getAttribute("aria-selected")).toBe("true");
+      const editor = face.container.querySelector('[data-slot="bot-chains-editor"]');
+      expect(editor).not.toBeNull();
+      expect(face.win.document.activeElement === (editor as unknown)).toBe(true);
+      expect(editor?.textContent).toContain(t("en", "settings.defaultChain"));
+    } finally {
+      await face.close();
+    }
+  });
+
+  test("the consumer face shows the default chain once without an edit affordance", async () => {
+    const face = await mountBot(CONSUMER);
+    try {
+      const value = face.container.querySelector('[data-slot="bot-default-chain-value"]');
+      expect(value?.textContent).toBe("anthropic/claude");
+      expect(face.text().split("anthropic/claude").length - 1).toBe(1);
+      expect(face.text()).not.toContain(t("en", "botDetail.editDefaultChain"));
+    } finally {
+      await face.close();
+    }
+  });
+});
+
 describe("mounted App links", () => {
   test("a mounted App opens in place instead of reloading the document", async () => {
     const face = await mountBot(botPayload(), { openConfig: false });

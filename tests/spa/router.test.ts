@@ -29,6 +29,14 @@ describe("the dashboard default", () => {
     }
     expect(DASHBOARD_ROOT_PATHS.has("/dashboard/repos")).toBe(false);
   });
+  test("bare / and /index.html match the home hero page, not the dashboard redirect roots", () => {
+    expect(SPA_PAGES).toContain("home");
+    for (const pathname of ["/", "/index.html"]) {
+      expect(matchSpaRoute(pathname)).toEqual({ page: "home", pathname });
+      expect(matchRoute(pathname)).toEqual({ page: "home", pathname });
+      expect(DASHBOARD_ROOT_PATHS.has(pathname)).toBe(false);
+    }
+  });
 
   test("the overview address is the workspace-scoped page the root resolves to", () => {
     expect(reposHomePath("acme")).toBe("/dashboard/acme/repos");
