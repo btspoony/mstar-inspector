@@ -1639,6 +1639,55 @@ describe("the owed Check mark", () => {
     expect((await readPublication(db as never, collected.collected.publicationId))?.proof).not.toBeNull();
   });
 
+  test("a no-settlement publisher releases its own live consumer lease once the create is known", async () => {
+    const { db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const { prepared, row } = await preparedWithIdentity(db, ref);
+    db.raw
+      .prepare(
+        "UPDATE review_checks SET holder = ?, create_state = 'known', check_run_id = 4242, desired = 'in_progress', lease_until_ms = ? WHERE id = ?",
+      )
+      .run(`consumer:attempt:${ATTEMPT_ID}`, Date.now() + 600_000, row.id);
+    const { deps: reviewing } = await makeDeps({ db });
+    await reviewAttempt(reviewing, ref, prepared);
+    const { deps: collecting } = await makeDeps({ db });
+    const collected = await collectAttempt(collecting, ref, prepared);
+    if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
+
+    const publishing = await makeDeps({ db });
+    publishing.deps.checks = { begin: async () => null, terminalize: async () => {} };
+    expect(await publishAttempt(publishing.deps, ref, collected.collected.publicationId)).toMatchObject({
+      outcome: { kind: "ok" },
+    });
+
+    const check = db.raw
+      .prepare(
+        "SELECT holder, lease_until_ms, desired, check_run_id, create_state, terminal_ms FROM review_checks WHERE id = ?",
+      )
+      .get(row.id) as {
+      holder: string | null;
+      lease_until_ms: number | null;
+      desired: string;
+      check_run_id: number | null;
+      create_state: string;
+      terminal_ms: number | null;
+    };
+    expect(check.holder).toBeNull();
+    expect(check.lease_until_ms).toBeNull();
+    expect(check.desired).toBe("in_progress");
+    expect(check.check_run_id).toBe(4242);
+    expect(check.create_state).toBe("known");
+    expect(check.terminal_ms).toBeNull();
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(launch.check_owed_ms).not.toBeNull();
+  });
+
   test("the mark uses the ROW's frozen identity, never a recomputation", async () => {
     const { db } = await makeDeps();
     const payload = makePayload();

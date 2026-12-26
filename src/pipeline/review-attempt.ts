@@ -995,11 +995,12 @@ export async function recordReviewFailure(
  * runs whether or not this call stamped the obligation, so it self-heals a
  * prior torn stamp. Its authority is identity-bound rather than lease-triple
  * fenced: the caller's frozen attempt identity (holder string + check
- * key/generation) is the fence. A caller that still holds its Check handle
- * (e.g. a give-up that did not release) passes `releaseLease: false` to run
- * only the stamp and keep its lease. When released, the recovery lane can
- * select the owed row at `check_owed_ms` instead of waiting out the execution
- * lease.
+ * key/generation) is the fence. The handoff supplies `releaseLease`: `true`
+ * when the invocation holds no settlement (a resumed invocation whose
+ * settlement could not adopt its Check), `false` for a give-up that still
+ * holds a settlement, which runs only the stamp and keeps its lease. When
+ * released, the recovery lane can select the owed row at `check_owed_ms`
+ * instead of waiting out the execution lease.
  */
 export async function noteCheckOwed(
   db: D1Like,

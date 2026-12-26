@@ -3583,6 +3583,7 @@ async function noteOwedCheck(
   ref: AttemptRef,
   headSha: string,
   checkAttemptId?: string,
+  releaseLease?: boolean,
 ): Promise<boolean> {
   const scope = scopeOf(ref.payload);
   if (scope === undefined || deps.checks === undefined) return false;
@@ -3600,7 +3601,7 @@ async function noteOwedCheck(
     checkGeneration: identity.generation,
     dueMs: nowMs + CHECK_BACKOFF_MS[0]!,
     nowMs,
-    releaseLease: checkAttemptId === undefined,
+    releaseLease: releaseLease ?? checkAttemptId === undefined,
   });
   if (!owed) return false;
   deps.log.warn(
@@ -6409,7 +6410,7 @@ async function collectPhase(
     } else {
       await check?.terminalize(degradedOutcome.publicationId, "publication-unknown");
       if (degradedOutcome.phase === "confirmed") {
-        await noteOwedCheck(deps, ref, headSha, degradedCheckAttemptId);
+        await noteOwedCheck(deps, ref, headSha, degradedCheckAttemptId, check === undefined);
         await settleAttemptPublication(deps, attemptId, fields, ["publication"]);
         try {
           await deps.failureStore.reclassify({
@@ -7363,7 +7364,7 @@ async function publishPhase(
   }
 
   await check?.terminalize(stagedId, "publication-unknown");
-  const checkOwed = await noteOwedCheck(deps, ref, headSha, checkAttemptId);
+  const checkOwed = await noteOwedCheck(deps, ref, headSha, checkAttemptId, check === undefined);
   await settleAttemptPublication(deps, attemptId, fields, ["publication"]);
   // The review is published and applied. What is NOT settled is the Check: its
   // own obligation mark is the reconciler's entry, so this conclusion is owed.
