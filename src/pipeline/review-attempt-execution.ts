@@ -7240,7 +7240,13 @@ async function publishPhase(
                 { ...fields, line_comments_fallback: true },
                 "line-comment batch deterministically refused (HTTP 422) — retired with reason=refused; no discovery pass or resend will follow",
               );
-              emitPublicationRecorded(deps, attemptId, "line_comments", "unresolvable", "refused");
+              emitPublicationRecorded(
+                deps,
+                attemptId,
+                "line_comments",
+                "rejected",
+                "refused (HTTP 422 validation rejection); batch terminally retired",
+              );
             }
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);

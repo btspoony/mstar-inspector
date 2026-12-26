@@ -1072,7 +1072,26 @@ describe("line-comment send failure classification — deterministic 422 retires
       status: 422,
     });
     const { deps: publishing } = await makeDeps({ db });
+    const pending: Promise<unknown>[] = [];
+    publishing.background = { waitUntil: (promise) => void pending.push(promise) };
     expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
+    await Promise.allSettled(pending);
+
+    const recorded = db.raw
+      .prepare(
+        "SELECT data_json FROM review_attempt_events WHERE attempt_id = ? AND event = 'workflow_publication_recorded' ORDER BY id",
+      )
+      .all(ATTEMPT_ID) as Array<{ data_json: string }>;
+    const lineEvents = recorded
+      .map((eventRow) => JSON.parse(eventRow.data_json) as Record<string, unknown>)
+      .filter((data) => data.surface === "line_comments");
+    expect(lineEvents).toContainEqual(
+      expect.objectContaining({
+        surface: "line_comments",
+        outcome: "rejected",
+        detail: "refused (HTTP 422 validation rejection); batch terminally retired",
+      }),
+    );
 
     const row = batchRow(db, publicationId);
     expect(row.phase).toBe("applied");
