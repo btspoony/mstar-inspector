@@ -141,8 +141,10 @@ describe("QualityMetricsSection static render", () => {
         expect(kpis[0]?.textContent).toContain("6");
         expect(kpis[0]?.textContent).toContain("10");
         expect(kpis[1]?.textContent).toContain("20.0%");
-        expect(kpis[2]?.textContent).toContain("5");
-        expect(kpis[2]?.textContent).toContain("3");
+        expect(kpis[2]?.textContent).toContain("50.0%");
+        expect(kpis[2]?.textContent).toContain(
+          t(locale, "insights.quality.recheckContext", { verified: 5, nonFix: 2, unverifiable: 3 }),
+        );
         expect(kpis[3]?.textContent).toContain("2.50 Credits");
         expect(kpis[3]?.textContent).toContain("15.00 Credits");
 
@@ -172,11 +174,32 @@ describe("QualityMetricsSection static render", () => {
     });
   }
 
+  test("recheck truthfulness renders verified share rate and — for zero denominator", async () => {
+    const partial = renderToStaticMarkup(
+      createElement(QualityMetricsSection, {
+        locale: "en",
+        metrics: { ...METRICS, verified_fix_count: 3, non_fix_dismissal_count: 1, unverifiable_count: 2 },
+      }),
+    );
+    await withMarkup(partial, (container) => {
+      const kpi = container.querySelectorAll('[data-slot="insights-quality-kpi"]')[2];
+      expect(kpi?.textContent).toContain("50.0%");
+      expect(kpi?.textContent).toContain(
+        t("en", "insights.quality.recheckContext", { verified: 3, nonFix: 1, unverifiable: 2 }),
+      );
+    });
+  });
+
   test("empty arrays and zero findings render short muted empty states and — rates/cost", async () => {
     const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale: "en", metrics: EMPTY_METRICS }));
     await withMarkup(html, (container) => {
       expect(container.querySelectorAll("table")).toHaveLength(0);
-      expect(container.querySelectorAll('[data-slot="insights-quality-kpi"]')).toHaveLength(4);
+      const kpis = container.querySelectorAll('[data-slot="insights-quality-kpi"]');
+      expect(kpis).toHaveLength(4);
+      expect(kpis[2]?.textContent).toContain("—");
+      expect(kpis[2]?.textContent).toContain(
+        t("en", "insights.quality.recheckContext", { verified: 0, nonFix: 0, unverifiable: 0 }),
+      );
       const text = container.textContent ?? "";
       expect(text).toContain(t("en", "insights.quality.emptyCategories"));
       expect(text).toContain(t("en", "insights.quality.emptyHotspots"));

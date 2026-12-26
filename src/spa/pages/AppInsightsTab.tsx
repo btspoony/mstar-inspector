@@ -671,6 +671,8 @@ export function QualityMetricsSection({
   metrics: QualityMetrics;
 }) {
   const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason);
+  const recheckTotal =
+    metrics.verified_fix_count + metrics.non_fix_dismissal_count + metrics.unverifiable_count;
   const kpis: Array<{ label: string; value: string | number; context: string; detail: string | null }> = [
     {
       label: t(locale, "insights.quality.addressedRate"),
@@ -689,7 +691,7 @@ export function QualityMetricsSection({
     },
     {
       label: t(locale, "insights.quality.recheckTruthfulness"),
-      value: metrics.verified_fix_count,
+      value: formatRate(recheckTotal === 0 ? null : metrics.verified_fix_count / recheckTotal),
       context: t(locale, "insights.quality.recheckContext", {
         verified: metrics.verified_fix_count,
         nonFix: metrics.non_fix_dismissal_count,

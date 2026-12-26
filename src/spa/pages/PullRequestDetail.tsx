@@ -348,6 +348,7 @@ export function PullRequestDetail({
           <PullRequestDetailView
             locale={locale}
             detail={current.data}
+            scope={scope}
             records={records}
             onEnsureSection={ensureSection}
             onLoadPage={loadPage}
@@ -399,6 +400,7 @@ const ROUND_CHIP =
 export function PullRequestDetailView({
   locale,
   detail,
+  scope,
   records,
   onEnsureSection,
   onLoadPage,
@@ -409,6 +411,7 @@ export function PullRequestDetailView({
 }: {
   locale: SpaBoot["locale"];
   detail: PullRequestDetail;
+  scope?: ReadScope;
   records: RecordSections;
   onEnsureSection: (section: RecordSection) => void;
   onLoadPage: (section: RecordSection, page: Partial<PageRequest>) => void;
@@ -468,28 +471,52 @@ export function PullRequestDetailView({
     }, COPY_OUTCOME_MS);
   };
   const fixPromptOutcome = copyOutcome["fix-prompt"];
-  const writeFixPrompt = (): void => {
+  const fixPromptInFlight = useRef(false);
+  const writeFixPrompt = async (): Promise<void> => {
+    if (fixPromptInFlight.current) return;
     const clipboard: Clipboard | undefined =
       typeof navigator === "undefined" ? undefined : navigator.clipboard;
-    const prompt = buildPrFixPrompt({
-      pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha },
-      findings: findingsPage?.items ?? [],
-    });
-    if (prompt === null || clipboard === undefined || typeof clipboard.writeText !== "function") {
+    if (clipboard === undefined || typeof clipboard.writeText !== "function") {
       announceCopy("fix-prompt", "failed");
       return;
     }
-    let write: Promise<void>;
+    fixPromptInFlight.current = true;
     try {
-      write = clipboard.writeText(prompt);
+      const ref = { owner: pr.owner, repo: pr.repo, number: pr.number };
+      const findings: Array<RecordPageItems["findings"]> = [];
+      let offset = 0;
+      for (let pagesRead = 0; pagesRead < 40 && findings.length < 2000; pagesRead += 1) {
+        const raw = await fetchJson(
+          scopedPullRequestRecordsUrl(apiBase(), scope ?? { kind: "workspace" }, ref, "findings", {
+            offset,
+            limit: 50,
+          }),
+        );
+        const page = parseRecordPage("findings", raw);
+        if (page === null) {
+          announceCopy("fix-prompt", "failed");
+          return;
+        }
+        findings.push(...page.items);
+        offset += page.items.length;
+        if (page.items.length === 0 || findings.length >= page.total) break;
+      }
+      if (!mounted.current) return;
+      const prompt = buildPrFixPrompt({
+        pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha },
+        findings,
+      });
+      if (prompt === null) {
+        announceCopy("fix-prompt", "failed");
+        return;
+      }
+      await clipboard.writeText(prompt);
+      announceCopy("fix-prompt", "copied");
     } catch {
       announceCopy("fix-prompt", "failed");
-      return;
+    } finally {
+      fixPromptInFlight.current = false;
     }
-    write.then(
-      () => announceCopy("fix-prompt", "copied"),
-      () => announceCopy("fix-prompt", "failed"),
-    );
   };
   const selectFamily = (next: string): void => {
     if (next !== "findings" && next !== "reviews" && next !== "failures") return;
@@ -693,8 +720,7 @@ export function PullRequestDetailView({
           </TabsTrigger>
         </TabsList>
           <div className="flex flex-wrap items-center gap-2">
-          {findingsPage !== null &&
-          findingsPage.items.some((finding) => finding.severity !== "nit") ? (
+          {counts.findings > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 data-slot="copy-fix-prompt"
