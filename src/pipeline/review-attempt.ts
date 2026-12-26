@@ -658,6 +658,7 @@ WHERE attempt_key = ?
   AND terminal_ms IS NULL
   AND holder = 'consumer:attempt:' || ?
   AND desired = 'in_progress'
+  AND create_state = 'known'
 `;
 
 const BUMP_CHECK_OWED_SQL = `
@@ -985,15 +986,20 @@ export async function recordReviewFailure(
  * (see NOTE_CHECK_OWED_SQL). Idempotent; `false` means the row is gone or the
  * obligation was already stamped.
  *
- * In the same batch, release ONLY this attempt's own consumer lease
- * (`consumer:attempt:<attemptId>`) when the row is nonterminal and still wants
- * `in_progress` — never another holder, a delivery lease, a frozen intent or a
- * terminal row. The release runs whether or not this call stamped the
- * obligation, so it self-heals a prior torn stamp. Its authority is
- * identity-bound rather than lease-triple fenced: the caller's frozen attempt
- * identity (holder string + check key/generation) is the fence. The recovery
- * lane can then select the owed row at `check_owed_ms` instead of waiting out
- * the execution lease.
+ * When `releaseLease` is not `false` (the default), the same `db.batch` also
+ * releases ONLY this attempt's own consumer lease (`consumer:attempt:<attemptId>`)
+ * for the same attempt's nonterminal `desired = 'in_progress'` row whose create
+ * is already `known` — never another holder, a delivery lease, a frozen intent,
+ * a terminal row or a row whose create is still in flight/unknown (a detached
+ * begin needs its lease to attach and then release/defer itself). The release
+ * runs whether or not this call stamped the obligation, so it self-heals a
+ * prior torn stamp. Its authority is identity-bound rather than lease-triple
+ * fenced: the caller's frozen attempt identity (holder string + check
+ * key/generation) is the fence. A caller that still holds its Check handle
+ * (e.g. a give-up that did not release) passes `releaseLease: false` to run
+ * only the stamp and keep its lease. When released, the recovery lane can
+ * select the owed row at `check_owed_ms` instead of waiting out the execution
+ * lease.
  */
 export async function noteCheckOwed(
   db: D1Like,
@@ -1003,19 +1009,25 @@ export async function noteCheckOwed(
     checkGeneration: number;
     dueMs: number;
     nowMs?: number;
+    releaseLease?: boolean;
   },
 ): Promise<boolean> {
+  const note = db
+    .prepare(NOTE_CHECK_OWED_SQL)
+    .bind(
+      input.dueMs,
+      input.checkKey,
+      input.checkGeneration,
+      input.attemptId,
+      input.checkKey,
+      input.checkGeneration,
+    );
+  if (input.releaseLease === false) {
+    const written = await note.run();
+    return written.meta.changes === 1;
+  }
   const results = await db.batch([
-    db
-      .prepare(NOTE_CHECK_OWED_SQL)
-      .bind(
-        input.dueMs,
-        input.checkKey,
-        input.checkGeneration,
-        input.attemptId,
-        input.checkKey,
-        input.checkGeneration,
-      ),
+    note,
     db
       .prepare(RELEASE_OWED_CHECK_LEASE_SQL)
       .bind(input.nowMs ?? Date.now(), input.checkKey, input.checkGeneration, input.attemptId),

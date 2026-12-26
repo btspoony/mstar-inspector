@@ -5856,7 +5856,7 @@ describe("owed Check own-lease release (spec §7.11.2)", () => {
 
   async function owedCheck(
     db: TestD1,
-    options: { holder?: string; desired?: "success" | "failure"; terminal?: boolean } = {},
+    options: { holder?: string; desired?: "success" | "failure"; terminal?: boolean; attached?: boolean } = {},
   ): Promise<{
     id: string;
     lease: Lease;
@@ -5866,7 +5866,9 @@ describe("owed Check own-lease release (spec §7.11.2)", () => {
     const { attempt, lease } = await claim(db, { holder, nowMs: T0, executionDeadlineMs: DEADLINE });
     const id = attempt.identity.attemptId;
     await setCheckCreateState(db, id, lease, "sending", undefined, T0);
-    expect(await attachCheckRunId(db, id, lease, 4242, T0)).toBe(true);
+    if (options.attached !== false) {
+      expect(await attachCheckRunId(db, id, lease, 4242, T0)).toBe(true);
+    }
     if (options.desired !== undefined) {
       expect(
         await setCheckDesired(
@@ -5891,13 +5893,14 @@ describe("owed Check own-lease release (spec §7.11.2)", () => {
     return { id, lease, identity };
   }
 
-  function owed(db: TestD1, identity: { attempt_key: string; generation: number }) {
+  function owed(db: TestD1, identity: { attempt_key: string; generation: number }, releaseLease?: boolean) {
     return noteCheckOwed(db, {
       attemptId: REVIEW_ATTEMPT_ID,
       checkKey: identity.attempt_key,
       checkGeneration: identity.generation,
       dueMs: DUE_MS,
       nowMs: RELEASED_AT,
+      releaseLease,
     });
   }
 
@@ -6032,6 +6035,44 @@ describe("owed Check own-lease release (spec §7.11.2)", () => {
       .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
       .get(REVIEW_ATTEMPT_ID) as { check_owed_ms: number | null };
     expect(launch.check_owed_ms).toBeNull();
+  });
+
+  test("a row whose create is still sending keeps its lease for the detached begin", async () => {
+    const db = seededDb();
+    const holder = `consumer:attempt:${REVIEW_ATTEMPT_ID}`;
+    const { id, lease, identity } = await owedCheck(db, { holder, attached: false });
+    const before = await rawRow(db, id);
+    expect(before.create_state).toBe("sending");
+    expect(before.check_run_id).toBeNull();
+
+    expect(await owed(db, identity)).toBe(true);
+
+    const row = await rawRow(db, id);
+    expect(row.holder).toBe(holder);
+    expect(row.lease_until_ms).toBe(lease.untilMs);
+    expect(row.lease_epoch).toBe(lease.epoch);
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(REVIEW_ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(launch.check_owed_ms).toBe(DUE_MS);
+  });
+
+  test("releaseLease false on a known row records the obligation but keeps the held lease", async () => {
+    const db = seededDb();
+    const holder = `consumer:attempt:${REVIEW_ATTEMPT_ID}`;
+    const { id, lease, identity } = await owedCheck(db, { holder });
+    expect((await rawRow(db, id)).create_state).toBe("known");
+
+    expect(await owed(db, identity, false)).toBe(true);
+
+    const row = await rawRow(db, id);
+    expect(row.holder).toBe(holder);
+    expect(row.lease_until_ms).toBe(lease.untilMs);
+    expect(row.lease_epoch).toBe(lease.epoch);
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(REVIEW_ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(launch.check_owed_ms).toBe(DUE_MS);
   });
 });
 
