@@ -693,4 +693,44 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(runnerInput.recheck.evidence).toHaveLength(0);
   });
 
+  test("an empty head-catalog sidecar rejects a forged head-ev-* row on the consumer recheck path", async () => {
+    h.sandbox.diffStdout = VALID_DIFF;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    h.sandbox.recheckHeadCatalogContent = JSON.stringify({
+      schema: "mstar.recheck-head-catalog/v1",
+      headSha: SHA,
+      slices: [],
+    });
+    h.sandbox.recheckFileContent = JSON.stringify({
+      schema: "mstar.recheck/v1",
+      headSha: SHA,
+      results: [
+        {
+          rowId: TARGET_ROW_ID,
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: "head-ev-99",
+            startLine: 1,
+            endLine: 1,
+            quote: "const forged = true;",
+            explanation: "Forged head slice not present in empty catalog.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+      ],
+    });
+    const db = await createSeededTestD1();
+    await seedPriorPublication(db);
+    await seedOpenTarget(db);
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(makePayload()));
+
+    const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
+    expect(prepared.body).not.toContain("addressed");
+    expect(prepared.body).toContain("unverifiable (invalid-output)");
+  });
+
 });

@@ -1260,7 +1260,8 @@ export function writeRecheckStatus(
  * Write the runner-supplemented current-HEAD evidence slices sidecar to `path`
  * (production: RECHECK_HEAD_CATALOG_PATH; `MSTAR_RECHECK_HEAD_CATALOG_PATH`
  * redirects it for tests). Best-effort by contract, matching
- * `writeRecheckStatus`: only written when at least one HEAD slice was added.
+ * `writeRecheckStatus`: written on every recheck round, overwriting any stale
+ * or forged file with the current head's slices (including empty catalogs).
  */
 export function writeRecheckHeadCatalog(
   headSha: string,

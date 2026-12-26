@@ -439,6 +439,9 @@ export type FakeSandboxState = {
   recheckStatusContent: string | null;
   recheckStatusOverflow: string;
   recheckStatusExitCode: number;
+  recheckHeadCatalogContent: string | null;
+  recheckHeadCatalogOverflow: string;
+  recheckHeadCatalogExitCode: number;
   reportFileContent: string;
   reportFileOverflow: string;
   reportFileExitCode: number;
@@ -536,6 +539,9 @@ export function initialFakeSandboxState(): FakeSandboxState {
     recheckStatusContent: null,
     recheckStatusOverflow: "0",
     recheckStatusExitCode: 0,
+    recheckHeadCatalogContent: null,
+    recheckHeadCatalogOverflow: "0",
+    recheckHeadCatalogExitCode: 0,
     reportFileContent: "",
     reportFileOverflow: "0",
     reportFileExitCode: 0,
@@ -630,7 +636,15 @@ function answerCommand(cmd: string, _opts: unknown, state: FakeSandboxState): Ex
     return { stdout: `${state.recheckStatusContent}\n${state.recheckStatusOverflow}\n`, stderr: "", exitCode: 0 };
   }
   if (cmd === RECHECK_HEAD_CATALOG_READ) {
-    return { stdout: "", stderr: "no such file", exitCode: 1 };
+    if (state.recheckHeadCatalogExitCode !== 0) {
+      return { stdout: "", stderr: "read failed", exitCode: state.recheckHeadCatalogExitCode };
+    }
+    if (state.recheckHeadCatalogContent === null) return { stdout: "", stderr: "no such file", exitCode: 1 };
+    return {
+      stdout: `${state.recheckHeadCatalogContent}\n${state.recheckHeadCatalogOverflow}\n`,
+      stderr: "",
+      exitCode: 0,
+    };
   }
   if (cmd.startsWith(COMPARE.head) && cmd.endsWith(COMPARE.tail)) {
     if (state.compareExitCode !== 0) return { stdout: "", stderr: "gh failed", exitCode: state.compareExitCode };
