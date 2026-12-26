@@ -1,0 +1,1089 @@
+import { describe, expect, test } from "bun:test";
+import worker from "../../src/worker/index";
+import {
+  mintWorkspaceMcpToken,
+  revokeWorkspaceMcpToken,
+} from "../../src/store/workspace-mcp-tokens";
+import type { Env } from "../../src/worker/env";
+import { createMigratedTestD1, seedBot, seedTarget, syncSplitPair, type TestD1 } from "../store/helpers";
+import { withSpaAssets } from "../helpers/spa";
+
+const MASTER_KEY = btoa("0123456789abcdef0123456789abcdef");
+const WORKSPACE_A = "ws-a";
+const WORKSPACE_B = "ws-b";
+const TARGET_A_WIDGETS = "target-a-widgets";
+const TARGET_A_PORTAL = "target-a-portal";
+const TARGET_A_DELETED = "target-a-deleted";
+const TARGET_B_LIB = "target-b-lib";
+const NOW_MS = Date.now();
+const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+
+type RpcBody = {
+  jsonrpc?: string;
+  id?: unknown;
+  result?: unknown;
+  error?: { code: number; message: string };
+};
+
+type ToolCallBody = {
+  content: Array<{ type: string; text: string }>;
+  isError?: boolean;
+};
+
+function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
+  return withSpaAssets({
+    REVIEW_QUEUE: { send: async () => {} },
+    IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
+    DEPLOYMENT_MODE: "self-hosted",
+    DASHBOARD_SESSION_SECRET: "test-mcp-endpoint-session-32-bytes!",
+    DASHBOARD_ENCRYPTION_KEY: MASTER_KEY,
+    DB: db,
+    ...overrides,
+  } as unknown as Env);
+}
+
+function seedWorkspace(db: TestD1, id: string): void {
+  db.raw
+    .prepare(
+      "INSERT INTO workspaces (id, slug, name, created_by, created_at, deleted_at) VALUES (?, ?, ?, NULL, '2026-10-01T00:00:00.000Z', NULL)",
+    )
+    .run(id, id, id);
+}
+
+function seedPullRequest(
+  db: TestD1,
+  row: {
+    id: string;
+    appId: string;
+    targetId: string;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    title: string;
+    headSha: string;
+    lastSeenAt: string;
+  },
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO pull_requests
+         (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+    )
+    .run(
+      row.id,
+      row.appId,
+      row.targetId,
+      row.owner,
+      row.repo,
+      row.prNumber,
+      row.title,
+      row.headSha,
+      "2026-12-20T00:00:00.000Z",
+      row.lastSeenAt,
+    );
+}
+
+function seedReview(
+  db: TestD1,
+  row: {
+    id: string;
+    appId: string;
+    targetId: string;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    headSha: string;
+    reviewedAt: string;
+    verdict: string;
+    summaryMd: string;
+  },
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO reviews
+         (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, envelope, app_id, target_id)
+       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)`,
+    )
+    .run(
+      row.id,
+      row.owner,
+      row.repo,
+      row.prNumber,
+      row.headSha,
+      row.reviewedAt,
+      row.verdict,
+      row.summaryMd,
+      row.appId,
+      row.targetId,
+    );
+}
+
+function seedFinding(
+  db: TestD1,
+  row: {
+    id: string;
+    appId: string;
+    targetId: string;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    findingId: string;
+    state: "open" | "addressed" | "dismissed";
+    createdMs: number;
+    original: {
+      title: string;
+      body: string;
+      filePath: string | null;
+      lineStart: number | null;
+      lineEnd: number | null;
+      mergeClass: string;
+      category: string | null;
+      fingerprintHint: string | null;
+    };
+  },
+): void {
+  const publicationId = `pub-${row.id}`;
+  db.raw
+    .prepare(
+      `INSERT INTO review_publications
+         (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase, payload_json, created_ms, updated_ms)
+       VALUES (?, ?, 1, ?, ?, ?, ?, 'review', 'applied', '{}', 1, 1)`,
+    )
+    .run(publicationId, row.appId, row.owner, row.repo, row.prNumber, `sha-${row.id}`);
+  db.raw
+    .prepare(
+      `INSERT INTO review_findings
+         (id, app_id, installation_id, owner, repo, pr_number, finding_id, original_json,
+          first_publication_id, last_publication_id, first_seen_sha, last_seen_sha,
+          first_seen_round, last_seen_round, state, created_ms, updated_ms, target_id)
+       VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'sha', 'sha', 1, 2, ?, ?, ?, ?)`,
+    )
+    .run(
+      row.id,
+      row.appId,
+      row.owner,
+      row.repo,
+      row.prNumber,
+      row.findingId,
+      JSON.stringify(row.original),
+      publicationId,
+      publicationId,
+      row.state,
+      row.createdMs,
+      row.createdMs,
+      row.targetId,
+    );
+}
+
+function fixture(): TestD1 {
+  const db = createMigratedTestD1();
+  seedWorkspace(db, WORKSPACE_A);
+  seedWorkspace(db, WORKSPACE_B);
+  seedBot(db, "bot-a", 8101, { workspaceId: WORKSPACE_A });
+  seedBot(db, "bot-b", 8102, { workspaceId: WORKSPACE_B });
+  syncSplitPair(db);
+
+  seedTarget(db, "bot-a", {
+    id: TARGET_A_WIDGETS,
+    workspaceId: WORKSPACE_A,
+    name: "widgets",
+    repoId: 9101,
+    repoOwner: "acme",
+    repoName: "widgets",
+  });
+  seedTarget(db, "bot-a", {
+    id: TARGET_A_PORTAL,
+    workspaceId: WORKSPACE_A,
+    name: "portal",
+    repoId: 9102,
+    repoOwner: "acme",
+    repoName: "portal",
+  });
+  seedTarget(db, "bot-a", {
+    id: TARGET_A_DELETED,
+    workspaceId: WORKSPACE_A,
+    name: "deleted",
+    repoId: 9103,
+    repoOwner: "acme",
+    repoName: "deleted",
+  });
+  db.raw
+    .prepare("UPDATE review_targets SET deleted_at = '2026-12-01T00:00:00.000Z' WHERE id = ?")
+    .run(TARGET_A_DELETED);
+  seedTarget(db, "bot-b", {
+    id: TARGET_B_LIB,
+    workspaceId: WORKSPACE_B,
+    name: "lib",
+    repoId: 9104,
+    repoOwner: "other",
+    repoName: "lib",
+  });
+
+  seedPullRequest(db, {
+    id: "pr-a-1",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 1,
+    title: "Widgets one",
+    headSha: "sha-w1",
+    lastSeenAt: "2026-12-24T00:00:00.000Z",
+  });
+  seedPullRequest(db, {
+    id: "pr-a-2",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 2,
+    title: "Widgets two",
+    headSha: "sha-w2",
+    lastSeenAt: "2026-12-25T00:00:00.000Z",
+  });
+  seedPullRequest(db, {
+    id: "pr-a-5",
+    appId: "bot-a",
+    targetId: TARGET_A_PORTAL,
+    owner: "acme",
+    repo: "portal",
+    prNumber: 5,
+    title: "Portal five",
+    headSha: "sha-p5",
+    lastSeenAt: "2026-12-23T00:00:00.000Z",
+  });
+  seedPullRequest(db, {
+    id: "pr-a-deleted",
+    appId: "bot-a",
+    targetId: TARGET_A_DELETED,
+    owner: "acme",
+    repo: "deleted",
+    prNumber: 7,
+    title: "Deleted target PR",
+    headSha: "sha-d7",
+    lastSeenAt: "2026-12-26T00:00:00.000Z",
+  });
+  seedPullRequest(db, {
+    id: "pr-b-9",
+    appId: "bot-b",
+    targetId: TARGET_B_LIB,
+    owner: "other",
+    repo: "lib",
+    prNumber: 9,
+    title: "Lib nine",
+    headSha: "sha-l9",
+    lastSeenAt: "2026-12-22T00:00:00.000Z",
+  });
+
+  seedReview(db, {
+    id: "review-w1-r1",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 1,
+    headSha: "sha-w1-r1",
+    reviewedAt: new Date(NOW_MS - 2 * HOUR_MS).toISOString(),
+    verdict: "needs fixes",
+    summaryMd: "first summary",
+  });
+  seedReview(db, {
+    id: "review-w1-r2",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 1,
+    headSha: "sha-w1-r2",
+    reviewedAt: new Date(NOW_MS - HOUR_MS).toISOString(),
+    verdict: "ship it",
+    summaryMd: "second summary",
+  });
+  seedReview(db, {
+    id: "review-b1",
+    appId: "bot-b",
+    targetId: TARGET_B_LIB,
+    owner: "other",
+    repo: "lib",
+    prNumber: 9,
+    headSha: "sha-l9",
+    reviewedAt: new Date(NOW_MS - 30 * MINUTE_MS).toISOString(),
+    verdict: "comment",
+    summaryMd: "lib summary",
+  });
+
+  seedFinding(db, {
+    id: "rf-a1",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 1,
+    findingId: "F-A1",
+    state: "open",
+    createdMs: NOW_MS - 4000,
+    original: {
+      title: "Fix crash",
+      body: "Guard null input",
+      filePath: "src/app.ts",
+      lineStart: 42,
+      lineEnd: 44,
+      mergeClass: "must-fix",
+      category: "bug",
+      fingerprintHint: null,
+    },
+  });
+  seedFinding(db, {
+    id: "rf-a2",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 1,
+    findingId: "F-A2",
+    state: "addressed",
+    createdMs: NOW_MS - 3000,
+    original: {
+      title: "Rename variable",
+      body: "Rename x to count",
+      filePath: "src/rename.ts",
+      lineStart: 7,
+      lineEnd: 7,
+      mergeClass: "should-fix",
+      category: "clarity",
+      fingerprintHint: null,
+    },
+  });
+  seedFinding(db, {
+    id: "rf-a3",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 1,
+    findingId: "F-A3",
+    state: "open",
+    createdMs: NOW_MS - 2000,
+    original: {
+      title: "Style nit",
+      body: "Fix spacing",
+      filePath: "src/style.ts",
+      lineStart: 3,
+      lineEnd: 3,
+      mergeClass: "nit",
+      category: "style",
+      fingerprintHint: null,
+    },
+  });
+  seedFinding(db, {
+    id: "rf-a4",
+    appId: "bot-a",
+    targetId: TARGET_A_PORTAL,
+    owner: "acme",
+    repo: "portal",
+    prNumber: 5,
+    findingId: "F-A4",
+    state: "open",
+    createdMs: NOW_MS - 1000,
+    original: {
+      title: "Portal finding",
+      body: "Handle portal edge",
+      filePath: "src/portal.ts",
+      lineStart: 10,
+      lineEnd: 12,
+      mergeClass: "should-fix",
+      category: "bug",
+      fingerprintHint: null,
+    },
+  });
+  seedFinding(db, {
+    id: "rf-a5",
+    appId: "bot-a",
+    targetId: TARGET_A_DELETED,
+    owner: "acme",
+    repo: "deleted",
+    prNumber: 7,
+    findingId: "F-A5",
+    state: "open",
+    createdMs: NOW_MS - 500,
+    original: {
+      title: "Deleted target finding",
+      body: "Must never surface",
+      filePath: "src/deleted.ts",
+      lineStart: 1,
+      lineEnd: 1,
+      mergeClass: "must-fix",
+      category: "bug",
+      fingerprintHint: null,
+    },
+  });
+  seedFinding(db, {
+    id: "rf-b1",
+    appId: "bot-b",
+    targetId: TARGET_B_LIB,
+    owner: "other",
+    repo: "lib",
+    prNumber: 9,
+    findingId: "F-B1",
+    state: "open",
+    createdMs: NOW_MS - 6000,
+    original: {
+      title: "Lib secret",
+      body: "B only finding",
+      filePath: "lib/b.ts",
+      lineStart: 5,
+      lineEnd: 6,
+      mergeClass: "must-fix",
+      category: "bug",
+      fingerprintHint: null,
+    },
+  });
+  return db;
+}
+
+async function mintToken(db: TestD1, workspaceId: string, label = "test-token"): Promise<{ id: string; secret: string }> {
+  const minted = await mintWorkspaceMcpToken(db, {
+    workspaceId,
+    label,
+    createdBy: "owner",
+    now: new Date().toISOString(),
+    masterKey: MASTER_KEY,
+  });
+  if (minted.kind !== "ok") throw new Error(`mint failed: ${minted.kind}`);
+  return { id: minted.token.id, secret: minted.secret };
+}
+
+async function postMcp(
+  db: TestD1,
+  token: string | null,
+  body: unknown,
+  options: {
+    path?: string;
+    rawBody?: string;
+    headers?: Record<string, string>;
+    env?: Partial<Env>;
+  } = {},
+): Promise<Response> {
+  const headers: Record<string, string> = { "content-type": "application/json", ...(options.headers ?? {}) };
+  if (token !== null) headers.authorization = `Bearer ${token}`;
+  const payload = options.rawBody !== undefined ? options.rawBody : JSON.stringify(body);
+  return worker.fetch(
+    new Request(`https://worker.local${options.path ?? "/mcp"}`, { method: "POST", headers, body: payload }),
+    envFor(db, options.env),
+  );
+}
+
+async function rpc(
+  db: TestD1,
+  token: string,
+  method: string,
+  params?: unknown,
+  id: number | string = 1,
+): Promise<{ res: Response; body: RpcBody }> {
+  const res = await postMcp(db, token, {
+    jsonrpc: "2.0",
+    id,
+    method,
+    ...(params === undefined ? {} : { params }),
+  });
+  return { res, body: (await res.json()) as RpcBody };
+}
+
+async function callTool<T>(
+  db: TestD1,
+  token: string,
+  name: string,
+  args: unknown = {},
+): Promise<{ res: Response; body: RpcBody; result: ToolCallBody; text: string; payload: T }> {
+  const { res, body } = await rpc(db, token, "tools/call", { name, arguments: args });
+  const result = body.result as ToolCallBody;
+  const text = result.content[0]?.text ?? "";
+  return { res, body, result, text, payload: (result.isError === true ? undefined : JSON.parse(text)) as T };
+}
+
+async function sendMethod(db: TestD1, method: string, path: string, headers: Record<string, string> = {}): Promise<Response> {
+  return worker.fetch(new Request(`https://worker.local${path}`, { method, headers }), envFor(db));
+}
+
+function collectKeys(value: unknown, keys: string[] = []): string[] {
+  if (Array.isArray(value)) {
+    for (const item of value) collectKeys(item, keys);
+  } else if (value !== null && typeof value === "object") {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      keys.push(key);
+      collectKeys(child, keys);
+    }
+  }
+  return keys;
+}
+
+describe("/mcp authentication", () => {
+  test("missing, non-Bearer, forged, and revoked tokens all answer 401 JSON with WWW-Authenticate", async () => {
+    const db = fixture();
+    const revoked = await mintToken(db, WORKSPACE_A, "revoked-token");
+    const revokedResult = await revokeWorkspaceMcpToken(db, {
+      workspaceId: WORKSPACE_A,
+      id: revoked.id,
+      revokedBy: "owner",
+      now: new Date().toISOString(),
+    });
+    expect(revokedResult.kind).toBe("ok");
+    const forged = `msm_${"A".repeat(43)}`;
+    const cases: Array<{ label: string; headers: Record<string, string> }> = [
+      { label: "missing", headers: {} },
+      { label: "non-bearer", headers: { authorization: "Basic dXNlcjpwYXNz" } },
+      { label: "forged", headers: { authorization: `Bearer ${forged}` } },
+      { label: "revoked", headers: { authorization: `Bearer ${revoked.secret}` } },
+    ];
+    for (const entry of cases) {
+      const res = await postMcp(db, null, { jsonrpc: "2.0", id: 1, method: "ping" }, { headers: entry.headers });
+      expect(res.status, entry.label).toBe(401);
+      expect(res.headers.get("www-authenticate"), entry.label).toBe("Bearer");
+      expect(res.headers.get("location"), entry.label).toBeNull();
+      expect(res.headers.get("content-type") ?? "", entry.label).toContain("application/json");
+      expect(await res.json(), entry.label).toEqual({ error: "unauthorized" });
+    }
+  });
+
+  test("a missing server master key answers 503 mcp_unconfigured", async () => {
+    const db = fixture();
+    const res = await postMcp(
+      db,
+      "msm_any",
+      { jsonrpc: "2.0", id: 1, method: "ping" },
+      { env: { DASHBOARD_ENCRYPTION_KEY: undefined } },
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "mcp_unconfigured" });
+  });
+
+  test("the /mcp/ boundary path uses the same authentication", async () => {
+    const db = fixture();
+    const missing = await postMcp(db, null, { jsonrpc: "2.0", id: 1, method: "ping" }, { path: "/mcp/" });
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get("www-authenticate")).toBe("Bearer");
+    const token = await mintToken(db, WORKSPACE_A);
+    const ok = await postMcp(db, token.secret, { jsonrpc: "2.0", id: 1, method: "ping" }, { path: "/mcp/" });
+    expect(ok.status).toBe(200);
+  });
+});
+
+describe("/mcp method boundaries", () => {
+  test("GET and DELETE on /mcp and /mcp/ answer 405 with Allow: POST", async () => {
+    const db = fixture();
+    for (const path of ["/mcp", "/mcp/"]) {
+      for (const method of ["GET", "DELETE"]) {
+        const res = await sendMethod(db, method, path);
+        expect(res.status, `${method} ${path}`).toBe(405);
+        expect(res.headers.get("allow"), `${method} ${path}`).toBe("POST");
+        expect(res.headers.get("content-type") ?? "").toContain("application/json");
+        expect(await res.json()).toEqual({ error: "method_not_allowed" });
+      }
+    }
+  });
+
+  test("unknown /mcp/* subpaths answer 404 JSON instead of the SPA shell or login redirect", async () => {
+    const db = fixture();
+    for (const [method, path] of [
+      ["GET", "/mcp/unknown"],
+      ["POST", "/mcp/unknown/nested"],
+    ] as const) {
+      const res = await sendMethod(db, method, path);
+      expect(res.status, `${method} ${path}`).toBe(404);
+      expect(res.headers.get("content-type") ?? "").toContain("application/json");
+      expect(res.headers.get("location")).toBeNull();
+      expect(await res.json()).toEqual({ error: "not_found" });
+    }
+  });
+});
+
+describe("/mcp JSON-RPC protocol", () => {
+  test("initialize returns protocol 2025-03-26, tools capability, and an APP_VERSION-shaped serverInfo", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const res = await postMcp(db, token.secret, {
+      jsonrpc: "2.0",
+      id: "init-1",
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      jsonrpc: string;
+      id: string;
+      result: {
+        protocolVersion: string;
+        capabilities: { tools?: unknown };
+        serverInfo: { name: string; version: string };
+      };
+    };
+    expect(body.jsonrpc).toBe("2.0");
+    expect(body.id).toBe("init-1");
+    expect(body.result.protocolVersion).toBe("2025-03-26");
+    expect(body.result.capabilities.tools).toBeDefined();
+    expect(body.result.serverInfo.name).toBe("mstar-inspector");
+    expect(typeof body.result.serverInfo.version).toBe("string");
+    expect(body.result.serverInfo.version).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  test("notifications/initialized returns no JSON-RPC error body", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const res = await postMcp(db, token.secret, null, {
+      rawBody: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect([202, 204]).toContain(res.status);
+    expect(await res.text()).toBe("");
+  });
+
+  test("ping returns an empty result object", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const { res, body } = await rpc(db, token.secret, "ping");
+    expect(res.status).toBe(200);
+    expect(body.result).toEqual({});
+  });
+
+  test("tools/list exposes exactly the six read-only tools with object input schemas", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const { body } = await rpc(db, token.secret, "tools/list");
+    const result = body.result as {
+      tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+    };
+    expect(result.tools.map((tool) => tool.name)).toEqual([
+      "list_repositories",
+      "list_pull_requests",
+      "get_pr_review",
+      "list_open_findings",
+      "get_fix_prompt",
+      "get_quality_insights",
+    ]);
+    for (const tool of result.tools) {
+      expect(typeof tool.description).toBe("string");
+      expect(tool.description.length).toBeGreaterThan(0);
+      expect(tool.inputSchema.type).toBe("object");
+      expect(typeof tool.inputSchema.properties).toBe("object");
+    }
+  });
+
+  test("malformed JSON returns -32700 without a 500", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const res = await postMcp(db, token.secret, null, { rawBody: "{" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as RpcBody;
+    expect(body.error?.code).toBe(-32700);
+    expect(body.id).toBeNull();
+  });
+
+  test("invalid request shapes return -32600 without a 500", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    for (const rawBody of [
+      JSON.stringify({ id: 1, method: "ping" }),
+      JSON.stringify({ jsonrpc: "1.0", id: 1, method: "ping" }),
+      JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }]),
+      JSON.stringify("not-an-object"),
+    ]) {
+      const res = await postMcp(db, token.secret, null, { rawBody });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as RpcBody;
+      expect(body.error?.code, rawBody).toBe(-32600);
+    }
+  });
+
+  test("unknown methods return -32601", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const { res, body } = await rpc(db, token.secret, "does/not/exist");
+    expect(res.status).toBe(200);
+    expect(body.error?.code).toBe(-32601);
+  });
+
+  test("unknown tools return -32602 and invalid tool arguments return isError without a 500", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const unknown = await rpc(db, token.secret, "tools/call", { name: "drop_everything", arguments: {} });
+    expect(unknown.body.error?.code).toBe(-32602);
+
+    const invalidCalls: Array<{ name: string; args: unknown }> = [
+      { name: "list_repositories", args: { limit: 0 } },
+      { name: "list_pull_requests", args: { owner: 123 } },
+      { name: "get_pr_review", args: { owner: "acme", repo: "widgets" } },
+      { name: "list_open_findings", args: { mergeClass: "blocker" } },
+      { name: "get_fix_prompt", args: { owner: "acme", repo: "widgets", prNumber: 1, maxChars: 0 } },
+      { name: "get_quality_insights", args: { repo: "not-a-repo" } },
+    ];
+    for (const entry of invalidCalls) {
+      const { res, body } = await rpc(db, token.secret, "tools/call", { name: entry.name, arguments: entry.args });
+      expect(res.status, entry.name).toBe(200);
+      const result = body.result as ToolCallBody;
+      expect(result.isError, entry.name).toBe(true);
+      expect(result.content[0]?.type, entry.name).toBe("text");
+    }
+    const nonObject = await rpc(db, token.secret, "tools/call", { name: "list_repositories", arguments: "nope" });
+    expect((nonObject.body.result as ToolCallBody).isError).toBe(true);
+  });
+});
+
+describe("/mcp tools", () => {
+  test("list_repositories projects repo_owner/repo_name and isolates workspaces", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+    const fromA = await callTool<{
+      repositories: Array<{
+        id: string;
+        name: string;
+        owner: string | null;
+        repo: string | null;
+        reviewEnabled: boolean;
+        reviewLevel: string | null;
+        createdAt: string;
+      }>;
+    }>(db, tokenA.secret, "list_repositories");
+    expect(fromA.result.isError).toBeUndefined();
+    expect(fromA.result.content[0]?.type).toBe("text");
+    expect(fromA.payload.repositories.map((repo) => repo.repo).sort()).toEqual(["portal", "widgets"]);
+    const widgets = fromA.payload.repositories.find((repo) => repo.repo === "widgets");
+    expect(widgets).toMatchObject({
+      id: TARGET_A_WIDGETS,
+      name: "widgets",
+      owner: "acme",
+      repo: "widgets",
+      reviewEnabled: true,
+      reviewLevel: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(Object.keys(widgets ?? {})).not.toContain("repo_owner");
+    expect(Object.keys(widgets ?? {})).not.toContain("repo_name");
+    expect(fromA.payload.repositories.some((repo) => repo.repo === "deleted")).toBe(false);
+
+    const fromB = await callTool<{ repositories: Array<{ owner: string | null; repo: string | null }> }>(
+      db,
+      tokenB.secret,
+      "list_repositories",
+    );
+    expect(fromB.payload.repositories.map((repo) => `${repo.owner}/${repo.repo}`)).toEqual(["other/lib"]);
+  });
+
+  test("list_pull_requests applies owner-only, repo-only filters and SQL LIMIT over live workspace targets", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+    type PullRequestPayload = {
+      pull_requests: Array<{
+        owner: string;
+        repo: string;
+        prNumber: number;
+        title: string | null;
+        state: string;
+        headSha: string | null;
+        lastSeenAt: string;
+        latestVerdict: string | null;
+        latestReviewedAt: string | null;
+      }>;
+    };
+
+    const all = await callTool<PullRequestPayload>(db, tokenA.secret, "list_pull_requests");
+    expect(all.payload.pull_requests.map((pr) => `${pr.repo}#${pr.prNumber}`)).toEqual([
+      "widgets#2",
+      "widgets#1",
+      "portal#5",
+    ]);
+    const widgetsOne = all.payload.pull_requests.find((pr) => pr.prNumber === 1);
+    expect(widgetsOne).toMatchObject({
+      owner: "acme",
+      repo: "widgets",
+      title: "Widgets one",
+      state: "open",
+      headSha: "sha-w1",
+      latestVerdict: "ship it",
+      latestReviewedAt: new Date(NOW_MS - HOUR_MS).toISOString(),
+    });
+
+    const ownerOnly = await callTool<PullRequestPayload>(db, tokenA.secret, "list_pull_requests", { owner: "acme" });
+    expect(ownerOnly.payload.pull_requests.map((pr) => pr.prNumber)).toEqual([2, 1, 5]);
+
+    const repoOnly = await callTool<PullRequestPayload>(db, tokenA.secret, "list_pull_requests", { repo: "portal" });
+    expect(repoOnly.payload.pull_requests.map((pr) => `${pr.repo}#${pr.prNumber}`)).toEqual(["portal#5"]);
+
+    const limited = await callTool<PullRequestPayload>(db, tokenA.secret, "list_pull_requests", {
+      repo: "widgets",
+      limit: 1,
+    });
+    expect(limited.payload.pull_requests.map((pr) => pr.prNumber)).toEqual([2]);
+
+    const ownerLimited = await callTool<PullRequestPayload>(db, tokenA.secret, "list_pull_requests", {
+      owner: "acme",
+      limit: 2,
+    });
+    expect(ownerLimited.payload.pull_requests.map((pr) => pr.prNumber)).toEqual([2, 1]);
+
+    const deletedRepo = await callTool<PullRequestPayload>(db, tokenA.secret, "list_pull_requests", { repo: "deleted" });
+    expect(deletedRepo.payload.pull_requests).toEqual([]);
+
+    const fromB = await callTool<PullRequestPayload>(db, tokenB.secret, "list_pull_requests");
+    expect(fromB.payload.pull_requests.map((pr) => `${pr.owner}/${pr.repo}#${pr.prNumber}`)).toEqual(["other/lib#9"]);
+  });
+
+  test("get_pr_review returns latest review, history, and open findings within the workspace only", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+    type ReviewPayload = {
+      found: boolean;
+      owner?: string;
+      repo?: string;
+      prNumber?: number;
+      title?: string | null;
+      headSha?: string | null;
+      latestReview?: { id: string; verdict: string; summaryMd: string | null; round: number; headSha: string } | null;
+      reviews?: Array<{ id: string; round: number }>;
+      findings?: Array<{ findingId: string; mergeClass: string | null; filePath: string | null; lineStart: number | null }>;
+      round?: number | null;
+    };
+    const detail = await callTool<ReviewPayload>(db, tokenA.secret, "get_pr_review", {
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 1,
+    });
+    expect(detail.payload).toMatchObject({
+      found: true,
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 1,
+      title: "Widgets one",
+      headSha: "sha-w1",
+      round: 2,
+      latestReview: {
+        id: "review-w1-r2",
+        verdict: "ship it",
+        summaryMd: "second summary",
+        round: 2,
+        headSha: "sha-w1-r2",
+      },
+    });
+    expect(detail.payload.reviews?.map((review) => review.id)).toEqual(["review-w1-r2", "review-w1-r1"]);
+    expect(detail.payload.findings?.map((finding) => finding.findingId)).toEqual(["F-A3", "F-A1"]);
+    expect(detail.payload.findings?.[0]).toMatchObject({
+      mergeClass: "nit",
+      filePath: "src/style.ts",
+      lineStart: 3,
+    });
+    expect(detail.text).not.toContain("original_json");
+
+    const crossFromA = await callTool<ReviewPayload>(db, tokenA.secret, "get_pr_review", {
+      owner: "other",
+      repo: "lib",
+      prNumber: 9,
+    });
+    expect(crossFromA.payload).toEqual({ found: false });
+
+    const crossFromB = await callTool<ReviewPayload>(db, tokenB.secret, "get_pr_review", {
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 1,
+    });
+    expect(crossFromB.payload).toEqual({ found: false });
+
+    const deleted = await callTool<ReviewPayload>(db, tokenA.secret, "get_pr_review", {
+      owner: "acme",
+      repo: "deleted",
+      prNumber: 7,
+    });
+    expect(deleted.payload).toEqual({ found: false });
+  });
+
+  test("list_open_findings filters open rows by workspace, repo, PR, and merge class", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+    type FindingsPayload = {
+      findings: Array<{
+        id: string;
+        owner: string;
+        repo: string;
+        prNumber: number;
+        findingId: string;
+        mergeClass: string | null;
+        severity: string | null;
+        title: string | null;
+        filePath: string | null;
+        lineStart: number | null;
+        body: string | null;
+        state: string;
+        firstSeenRound: number;
+        lastSeenRound: number;
+        createdAt: string;
+      }>;
+    };
+
+    const all = await callTool<FindingsPayload>(db, tokenA.secret, "list_open_findings");
+    expect(all.payload.findings.map((finding) => finding.findingId)).toEqual(["F-A4", "F-A3", "F-A1"]);
+    expect(all.payload.findings[0]).toMatchObject({
+      id: "rf-a4",
+      owner: "acme",
+      repo: "portal",
+      prNumber: 5,
+      findingId: "F-A4",
+      mergeClass: "should-fix",
+      severity: "should-fix",
+      title: "Portal finding",
+      filePath: "src/portal.ts",
+      lineStart: 10,
+      body: "Handle portal edge",
+      state: "open",
+      firstSeenRound: 1,
+      lastSeenRound: 2,
+    });
+
+    const mustFix = await callTool<FindingsPayload>(db, tokenA.secret, "list_open_findings", {
+      mergeClass: "must-fix",
+    });
+    expect(mustFix.payload.findings.map((finding) => finding.findingId)).toEqual(["F-A1"]);
+
+    const portalOnly = await callTool<FindingsPayload>(db, tokenA.secret, "list_open_findings", { repo: "portal" });
+    expect(portalOnly.payload.findings.map((finding) => finding.findingId)).toEqual(["F-A4"]);
+
+    const ownerOnly = await callTool<FindingsPayload>(db, tokenA.secret, "list_open_findings", { owner: "acme" });
+    expect(ownerOnly.payload.findings.map((finding) => finding.findingId)).toEqual(["F-A4", "F-A3", "F-A1"]);
+
+    const prOnly = await callTool<FindingsPayload>(db, tokenA.secret, "list_open_findings", { prNumber: 1 });
+    expect(prOnly.payload.findings.map((finding) => finding.findingId)).toEqual(["F-A3", "F-A1"]);
+
+    const limited = await callTool<FindingsPayload>(db, tokenA.secret, "list_open_findings", { limit: 1 });
+    expect(limited.payload.findings.map((finding) => finding.findingId)).toEqual(["F-A4"]);
+
+    const fromB = await callTool<FindingsPayload>(db, tokenB.secret, "list_open_findings");
+    expect(fromB.payload.findings.map((finding) => finding.findingId)).toEqual(["F-B1"]);
+  });
+
+  test("get_fix_prompt maps camelCase original_json to ReviewFinding and builds prompts from open findings", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    type FixPromptPayload = {
+      prompt: string | null;
+      pr: { owner: string; repo: string; prNumber: number; headSha: string } | null;
+    };
+
+    const built = await callTool<FixPromptPayload>(db, tokenA.secret, "get_fix_prompt", {
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 1,
+    });
+    expect(built.payload.pr).toEqual({ owner: "acme", repo: "widgets", prNumber: 1, headSha: "sha-w1" });
+    expect(typeof built.payload.prompt).toBe("string");
+    const prompt = built.payload.prompt ?? "";
+    expect(prompt).toContain("src/app.ts:42");
+    expect(prompt).toContain("Fix crash");
+    expect(prompt).toContain("acme/widgets#1");
+    expect(prompt).not.toContain("Style nit");
+    expect(prompt).not.toContain("Rename variable");
+
+    const withNit = await callTool<FixPromptPayload>(db, tokenA.secret, "get_fix_prompt", {
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 1,
+      includeNit: true,
+    });
+    expect(withNit.payload.prompt ?? "").toContain("Style nit");
+    expect(withNit.payload.prompt ?? "").toContain("src/style.ts:3");
+
+    const noFindings = await callTool<FixPromptPayload>(db, tokenA.secret, "get_fix_prompt", {
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 2,
+    });
+    expect(noFindings.payload.prompt).toBeNull();
+    expect(noFindings.payload.pr).toEqual({ owner: "acme", repo: "widgets", prNumber: 2, headSha: "sha-w2" });
+
+    const crossWorkspace = await callTool<FixPromptPayload>(db, tokenA.secret, "get_fix_prompt", {
+      owner: "other",
+      repo: "lib",
+      prNumber: 9,
+    });
+    expect(crossWorkspace.payload).toEqual({ prompt: null, pr: null });
+  });
+
+  test("get_quality_insights reuses workspace insights and includes quality_metrics", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+    type InsightsPayload = {
+      window_days: number;
+      repo?: string;
+      reviews_total: number;
+      findings_by_severity: Array<{ severity: string; count: number }>;
+      verdict_distribution: Array<{ verdict: string; count: number }>;
+      weekly_trend: Array<{ week_start: string; reviews: number; findings: number }>;
+      daily_trend: Array<{ day_start: string; reviews: number; findings: number }>;
+      findings_distribution: Array<{ bucket_start: string; granularity: string; by_severity: Record<string, number> }>;
+      repos: string[];
+      quality_metrics: {
+        total_findings: number;
+        open_count: number;
+        addressed_count: number;
+        dismissed_count: number;
+        by_merge_class: Record<string, { total: number; open: number; addressed: number; dismissed: number }>;
+      };
+    };
+
+    const fromA = await callTool<InsightsPayload>(db, tokenA.secret, "get_quality_insights");
+    expect(fromA.payload.window_days).toBe(30);
+    expect(fromA.payload.reviews_total).toBe(2);
+    expect(fromA.payload.repos).toEqual(["acme/widgets"]);
+    expect(fromA.payload.quality_metrics).toMatchObject({
+      total_findings: 4,
+      open_count: 3,
+      addressed_count: 1,
+      dismissed_count: 0,
+    });
+    expect(fromA.payload.quality_metrics.by_merge_class["must-fix"]).toMatchObject({ total: 1, open: 1 });
+    expect(fromA.payload.quality_metrics.by_merge_class["should-fix"]).toMatchObject({ total: 2, open: 1, addressed: 1 });
+    expect(Array.isArray(fromA.payload.findings_by_severity)).toBe(true);
+    expect(Array.isArray(fromA.payload.weekly_trend)).toBe(true);
+    expect(Array.isArray(fromA.payload.daily_trend)).toBe(true);
+
+    const filtered = await callTool<InsightsPayload>(db, tokenA.secret, "get_quality_insights", {
+      windowDays: 7,
+      repo: "acme/portal",
+    });
+    expect(filtered.payload.window_days).toBe(7);
+    expect(filtered.payload.repo).toBe("acme/portal");
+    expect(filtered.payload.quality_metrics.total_findings).toBe(1);
+    expect(filtered.payload.quality_metrics.open_count).toBe(1);
+
+    const fromB = await callTool<InsightsPayload>(db, tokenB.secret, "get_quality_insights");
+    expect(fromB.payload.reviews_total).toBe(1);
+    expect(fromB.payload.repos).toEqual(["other/lib"]);
+    expect(fromB.payload.quality_metrics.total_findings).toBe(1);
+    expect(fromB.payload.quality_metrics.open_count).toBe(1);
+  });
+
+  test("no tool response contains internal RP keys", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+    const calls: Array<{ token: string; name: string; args: unknown }> = [
+      { token: tokenA.secret, name: "list_repositories", args: {} },
+      { token: tokenA.secret, name: "list_pull_requests", args: {} },
+      { token: tokenA.secret, name: "get_pr_review", args: { owner: "acme", repo: "widgets", prNumber: 1 } },
+      { token: tokenA.secret, name: "list_open_findings", args: {} },
+      { token: tokenA.secret, name: "get_fix_prompt", args: { owner: "acme", repo: "widgets", prNumber: 1 } },
+      { token: tokenA.secret, name: "get_quality_insights", args: {} },
+      { token: tokenB.secret, name: "get_quality_insights", args: {} },
+    ];
+    const forbiddenKey = /(^rp|_rp(?:_|$)|rppercredit|percredit)/i;
+    const forbiddenText = /rpPerCredit|cost_rp|rp_per_credit|"rp_/;
+    for (const entry of calls) {
+      const { text } = await callTool<unknown>(db, entry.token, entry.name, entry.args);
+      expect(text, entry.name).not.toMatch(forbiddenText);
+      const keys = collectKeys(JSON.parse(text));
+      for (const key of keys) expect(key, `${entry.name} key ${key}`).not.toMatch(forbiddenKey);
+    }
+  });
+});
