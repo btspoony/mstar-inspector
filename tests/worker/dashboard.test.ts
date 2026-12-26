@@ -2776,9 +2776,9 @@ describe("SSR views honor the stored theme (F-13)", () => {
     expect(light).toContain("color-scheme: light");
     for (const declaration of [
       "--surface-page: #ffffff",
-      "--surface-raised: #f3f5f8",
-      "--text-primary: #0f141a",
-      "--text-secondary: #2f3742",
+      "--surface-raised: #f6f8fb",
+      "--text-primary: #10243f",
+      "--text-secondary: #43566f",
       "--border-default: #10192824",
       "--tone-danger-fg: #b91c1c",
       "--tone-warn-fg: #b45309",
@@ -2814,7 +2814,7 @@ describe("SSR views honor the stored theme (F-13)", () => {
     expect(dark.trim()).toBe("");
     const root = blockAfter(style, ":root {");
     expect(root).toContain("color-scheme: dark");
-    expect(root).toContain("--surface-page: #0a0c10");
+    expect(root).toContain("--surface-page: #0c1b2e");
   });
 
   test("every SSR face inlines the pre-paint theme bootstrap before STYLE", () => {
