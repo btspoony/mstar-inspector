@@ -104,7 +104,7 @@ export type ProxyBotRecord = {
 };
 
 /** One upstream lane behind a logical alias. */
-export type ProxyAliasLane = { api: string; baseUrl: string };
+type ProxyAliasLane = { api: string; baseUrl: string };
 
 /** One logical provider alias bound to a bot and its provider lanes/models. */
 export type ProxyAliasRecord = {
@@ -196,7 +196,7 @@ export function isCapabilityTokenShape(value: string): boolean {
   return typeof value === "string" && TOKEN_SHAPE_RE.test(value);
 }
 
-export type CapabilityCheckCode =
+type CapabilityCheckCode =
   | "expired"
   | "scope"
   | "endpoint"
@@ -204,14 +204,14 @@ export type CapabilityCheckCode =
   | "max_calls"
   | "not_armed";
 
-export type CapabilityRequest = {
+type CapabilityRequest = {
   method: string;
   providerId: string;
   pathname: string;
   model?: string;
 };
 
-export type CapabilityCheckResult = { ok: true } | { ok: false; code: CapabilityCheckCode };
+type CapabilityCheckResult = { ok: true } | { ok: false; code: CapabilityCheckCode };
 
 /**
  * Pure authorization check for one proxied request, in fixed precedence:

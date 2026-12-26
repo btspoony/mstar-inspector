@@ -7,7 +7,7 @@
  * for one, and `retire` invalidates every issued token so an addressed-workspace
  * change makes all in-flight answers stale.
  */
-export type RequestOwnership = {
+type RequestOwnership = {
   begin: () => number;
   owns: (token: number) => boolean;
   retire: () => void;

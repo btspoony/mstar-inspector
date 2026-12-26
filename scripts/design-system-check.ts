@@ -85,7 +85,7 @@ const FIXTURE_PATH = path.join(ROOT, "src/design-system/fixture.json");
 const DESIGN_PATH = path.join(ROOT, "DESIGN.md");
 export const SPA_ROOT = path.join(ROOT, "src/spa");
 /** Hand-written reference pages under the design system: static, never built. */
-export const PROTOTYPES_ROOT = path.join(ROOT, "src/design-system/prototypes");
+const PROTOTYPES_ROOT = path.join(ROOT, "src/design-system/prototypes");
 const GENERATED_STYLESHEET = "src/spa/styles/tokens.css";
 type ConsumerKind = "style" | "html" | "script";
 function consumerKind(file: string): ConsumerKind | null {
@@ -124,13 +124,13 @@ const CONSUMER_ROOTS = [SPA_ROOT, PROTOTYPES_ROOT] as const;
  * The generated stylesheet is the one exclusion — link 1 already proves it
  * equals the token source.
  */
-export interface ConsumerWalk {
+interface ConsumerWalk {
   readonly files: readonly string[];
   readonly roots: readonly ConsumerRoot[];
   readonly failures: readonly string[];
 }
 
-export interface ConsumerRoot {
+interface ConsumerRoot {
   readonly root: string;
   readonly consumers: number;
   readonly failure: string | null;
@@ -255,7 +255,7 @@ function scriptCommentSpans(text: string): Array<readonly [number, number]> {
   );
 }
 
-export interface DanglingReference {
+interface DanglingReference {
   readonly file: string;
   readonly name: string;
   readonly theme: ThemeName;
@@ -364,7 +364,7 @@ const DOCUMENT_ONLY: Readonly<Record<string, string>> = {
  * colour, so an unrecognised name lands on the colour slot and is reported
  * absent — loud, not invisible.
  */
-export function documentSlot(layer: string, name: string, theme: ThemeName): Slot {
+function documentSlot(layer: string, name: string, theme: ThemeName): Slot {
   if (layer === "component") return { reason: NO_SLOT_COMPONENT };
 
   const typo = /^typo-(.+)-(family|size|weight|line|tracking)$/.exec(name);
@@ -386,7 +386,7 @@ export function documentSlot(layer: string, name: string, theme: ThemeName): Slo
   return { path: `themes.${theme}.colors.${name}` };
 }
 
-export interface Divergence {
+interface Divergence {
   readonly token: string;
   readonly at: string;
   readonly document: string | undefined;
@@ -394,12 +394,12 @@ export interface Divergence {
 }
 
 /** A name DESIGN.md still declares that the source no longer does. */
-export interface StaleName {
+interface StaleName {
   readonly at: string;
   readonly document: string;
 }
 
-export interface SyncReport {
+interface SyncReport {
   readonly ok: boolean;
   readonly compared: number;
   readonly divergences: readonly Divergence[];
@@ -408,7 +408,7 @@ export interface SyncReport {
   readonly unexpressed: Readonly<Record<string, number>>;
 }
 
-export interface Collision {
+interface Collision {
   readonly at: string;
   readonly first: string;
   readonly firstValue: string;
@@ -601,13 +601,13 @@ function readFrontmatter(): Record<string, unknown> {
 export const CHART_CONTRAST_MIN = 3;
 
 /** One chart fill measured on one backdrop, both named by semantic token. */
-export interface ChartPair {
+interface ChartPair {
   readonly theme: ThemeName;
   readonly fill: string;
   readonly backdrop: string;
 }
 
-export interface ContrastMeasurement extends ChartPair {
+interface ContrastMeasurement extends ChartPair {
   readonly ratio: number;
 }
 
@@ -648,7 +648,7 @@ function luminance(hex: string): number {
 }
 
 /** The WCAG contrast ratio of two opaque colours. */
-export function contrastRatio(a: string, b: string): number {
+function contrastRatio(a: string, b: string): number {
   const [lighter, darker] = [luminance(a), luminance(b)].sort((left, right) => right - left) as [number, number];
   return (lighter + 0.05) / (darker + 0.05);
 }

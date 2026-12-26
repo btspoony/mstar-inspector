@@ -15,7 +15,7 @@ export type RuleId =
   | "list-page-metric-band"
   | "stale-tenant-copy";
 
-export type UxFinding = {
+type UxFinding = {
   rule: RuleId;
   file: string;
   line: number;
@@ -23,12 +23,12 @@ export type UxFinding = {
   message: string;
 };
 
-export type UxRuleReport = {
+type UxRuleReport = {
   findings: UxFinding[];
   checkedFiles: number;
 };
 
-export type PageId =
+type PageId =
   | "repositories"
   | "apps"
   | "bots"
@@ -46,7 +46,7 @@ export type UxSourceFile = {
   readonly text: string;
 };
 
-export type UxAllowlistEntry = {
+type UxAllowlistEntry = {
   readonly rule: RuleId;
   readonly file: string;
   readonly key: string;
@@ -60,7 +60,7 @@ export type UxAllowlistEntry = {
  */
 export const UX_ALLOWLIST: readonly UxAllowlistEntry[] = [];
 
-export const RETIRED_PRIMITIVES = ["StatGrid", "StatCard"] as const;
+const RETIRED_PRIMITIVES = ["StatGrid", "StatCard"] as const;
 
 export const LIST_PAGE_ROOTS = [
   "src/spa/pages/BotsPage.tsx",
@@ -88,9 +88,9 @@ export const BANNED_TENANT_COPY_PATTERNS = [
   "your own GitHub App review",
 ] as const;
 
-export type ConfigOwner = "platform" | "workspace" | "app";
+type ConfigOwner = "platform" | "workspace" | "app";
 
-export type UxConfigOwnershipRow = {
+type UxConfigOwnershipRow = {
   readonly key: string;
   readonly owner: ConfigOwner;
   readonly forbiddenFiles: readonly string[];
@@ -169,7 +169,7 @@ export const UX_CONFIG_OWNERSHIP: readonly UxConfigOwnershipRow[] = [
   },
 ];
 
-export type CoreAdminNoisePattern = {
+type CoreAdminNoisePattern = {
   readonly id: string;
   readonly page: PageId;
   readonly file: string;
@@ -183,7 +183,7 @@ const WORKSPACE_BILLING_CARD = "src/spa/pages/WorkspaceBillingCard.tsx";
 const ZH_DICTIONARY = "src/i18n/zh-CN.ts";
 
 /** One stable id per M1–M3, Q1–Q10, C1–C9 baseline artifact (22 maximum). */
-export const CORE_ADMIN_NOISE_PATTERNS: readonly CoreAdminNoisePattern[] = [
+const CORE_ADMIN_NOISE_PATTERNS: readonly CoreAdminNoisePattern[] = [
   { id: "M1", page: "members", file: MEMBERS_PAGE, tokens: ["members.planLabel"] },
   { id: "M2", page: "members", file: MEMBERS_PAGE, tokens: ["members.reviewAttemptsLabel"] },
   { id: "M3", page: "members", file: MEMBERS_PAGE, tokens: ["StatGrid", "StatCard"] },
@@ -228,7 +228,7 @@ export const CORE_ADMIN_NOISE_PATTERNS: readonly CoreAdminNoisePattern[] = [
   { id: "C9", page: "configuration", file: ZH_DICTIONARY, tokens: ["rapidPushDebounceSave"] },
 ];
 
-export type DriftPage = {
+type DriftPage = {
   readonly page: PageId;
   readonly label: string;
   readonly roots: readonly string[];
@@ -763,7 +763,7 @@ export function scanConfigOwnership(files: readonly UxSourceFile[]): UxRuleRepor
   return reportOf(findings, checked.size);
 }
 
-export type CoreAdminNoiseMatch = {
+type CoreAdminNoiseMatch = {
   readonly id: string;
   readonly page: PageId;
   readonly file: string;
@@ -793,7 +793,7 @@ export function matchCoreAdminNoise(files: readonly UxSourceFile[]): CoreAdminNo
   return matches;
 }
 
-export type SoftDriftFinding = {
+type SoftDriftFinding = {
   readonly page: PageId;
   readonly file: string;
   readonly line: number;

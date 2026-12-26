@@ -16,7 +16,7 @@
 import { join } from "node:path";
 import { changelogPathFor } from "./release-surfaces";
 
-export type ExtractOptions = {
+type ExtractOptions = {
   version: string;
   lang: "en" | "cn";
   root?: string;

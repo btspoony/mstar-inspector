@@ -5,7 +5,7 @@
  * import it.
  */
 
-export type PoolManifestEntry = { provider: string; configured: boolean };
+type PoolManifestEntry = { provider: string; configured: boolean };
 
 export type PoolManifest = { providers: readonly PoolManifestEntry[] };
 

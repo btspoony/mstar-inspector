@@ -1,7 +1,7 @@
 import type { DictionaryKey } from "../../i18n/t";
 
 /** A console nav label — one of the `admin.nav.*` keys. */
-export type AdminLabelKey = Extract<DictionaryKey, `admin.nav.${string}`>;
+type AdminLabelKey = Extract<DictionaryKey, `admin.nav.${string}`>;
 
 export const ADMIN_PAGES = [
   { id: "flags", labelKey: "admin.nav.flags" },

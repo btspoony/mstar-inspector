@@ -76,7 +76,7 @@ export const RELEASE_VERSION_RE =
   /^\d+\.\d+\.\d+(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 /** True iff the version carries a prerelease suffix (contains `-`). */
-export function isPrereleaseVersion(v: string): boolean {
+function isPrereleaseVersion(v: string): boolean {
   return v.includes("-");
 }
 
