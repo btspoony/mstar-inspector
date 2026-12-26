@@ -1,0 +1,500 @@
+import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { t, type Locale } from "../../i18n";
+import { Button, StatusBadge } from "@design-system";
+import { ApiError, fetchJson, postJson } from "../api";
+import { apiBase, currentOrigin } from "../workspace-base";
+
+const MAX_LABEL_LENGTH = 64;
+
+type McpToken = {
+  id: string;
+  label: string;
+  fingerprint: string;
+  scopes: string[];
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+};
+
+type CopyOutcome = { target: string; ok: boolean } | null;
+
+function parseJsonText(text: string): unknown {
+  if (text.length === 0) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function readServerError(raw: unknown): string | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const value = (raw as Record<string, unknown>).error;
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function isRedirectApiError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    ((err.status >= 300 && err.status < 400) || (err.cause === "unauthorized" && err.status === 0))
+  );
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function parseScopes(record: Record<string, unknown>): string[] | null {
+  if (isStringArray(record.scopes)) return record.scopes;
+  if (typeof record.scopesJson !== "string") return null;
+  const parsed = parseJsonText(record.scopesJson);
+  return isStringArray(parsed) ? parsed : null;
+}
+
+function parseToken(raw: unknown): McpToken | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const scopes = parseScopes(record);
+  if (
+    typeof record.id !== "string" ||
+    typeof record.label !== "string" ||
+    typeof record.fingerprint !== "string" ||
+    typeof record.createdAt !== "string" ||
+    scopes === null
+  ) {
+    return null;
+  }
+  return {
+    id: record.id,
+    label: record.label,
+    fingerprint: record.fingerprint,
+    scopes,
+    createdAt: record.createdAt,
+    lastUsedAt: typeof record.lastUsedAt === "string" ? record.lastUsedAt : null,
+    revokedAt: typeof record.revokedAt === "string" ? record.revokedAt : null,
+  };
+}
+
+function parseTokenList(raw: unknown): McpToken[] | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const tokens = (raw as Record<string, unknown>).tokens;
+  if (!Array.isArray(tokens)) return null;
+  const parsed: McpToken[] = [];
+  for (const item of tokens) {
+    const token = parseToken(item);
+    if (token === null) return null;
+    parsed.push(token);
+  }
+  return parsed;
+}
+
+function formatTimestamp(value: string): string {
+  return value.length >= 16 ? `${value.slice(0, 10)} ${value.slice(11, 16)} UTC` : value;
+}
+
+async function deleteTokenRequest(url: string): Promise<{ status: number; body: string }> {
+  const res = await fetch(url, {
+    method: "DELETE",
+    credentials: "same-origin",
+    redirect: "manual",
+    headers: { Accept: "application/json" },
+  });
+  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+    window.location.replace(res.headers.get("Location") ?? "/dashboard/login");
+    throw new ApiError(res.status, "", "unauthorized");
+  }
+  return { status: res.status, body: await res.text() };
+}
+
+export function WorkspaceMcpTokensRow({
+  locale,
+}: {
+  locale: Locale;
+  workspaceRef: string | null;
+}) {
+  const [label, setLabel] = useState("");
+  const [minting, setMinting] = useState(false);
+  const [mintError, setMintError] = useState<string | null>(null);
+  const [mintedSecret, setMintedSecret] = useState<string | null>(null);
+  const [tokens, setTokens] = useState<McpToken[] | null>(null);
+  const [listLoading, setListLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [copyOutcome, setCopyOutcome] = useState<CopyOutcome>(null);
+  const aliveRef = useRef(true);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const endpointUrl = `${currentOrigin()}/mcp`;
+  const trimmedLabel = label.trim();
+  const labelInvalid = trimmedLabel.length === 0 || trimmedLabel.length > MAX_LABEL_LENGTH;
+  const mintDisabled = minting || labelInvalid;
+  const endpointId = "workspace-mcp-tokens-endpoint";
+  const labelId = "workspace-mcp-token-label";
+
+  async function loadTokens(): Promise<void> {
+    const seq = ++loadSeqRef.current;
+    setListLoading(true);
+    setLoadFailed(false);
+    try {
+      const raw = await fetchJson(`${apiBase()}/api/settings/mcp-tokens`);
+      if (!aliveRef.current || seq !== loadSeqRef.current) return;
+      const parsed = parseTokenList(raw);
+      if (parsed === null) {
+        setLoadFailed(true);
+        return;
+      }
+      setTokens(parsed);
+    } catch (err) {
+      if (!aliveRef.current || seq !== loadSeqRef.current || isRedirectApiError(err)) return;
+      setLoadFailed(true);
+    } finally {
+      if (aliveRef.current && seq === loadSeqRef.current) setListLoading(false);
+    }
+  }
+
+  async function copyText(target: string, value: string): Promise<void> {
+    const clipboard: Clipboard | undefined =
+      typeof navigator === "undefined" ? undefined : navigator.clipboard;
+    if (clipboard === undefined || typeof clipboard.writeText !== "function") {
+      if (aliveRef.current) setCopyOutcome({ target, ok: false });
+      return;
+    }
+    try {
+      await clipboard.writeText(value);
+      if (aliveRef.current) setCopyOutcome({ target, ok: true });
+    } catch {
+      if (aliveRef.current) setCopyOutcome({ target, ok: false });
+    }
+  }
+
+  async function mint(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (mintDisabled) return;
+    setMinting(true);
+    setMintError(null);
+    try {
+      const { status, body: rawText } = await postJson(`${apiBase()}/api/settings/mcp-tokens`, {
+        label: trimmedLabel,
+      });
+      if (!aliveRef.current) return;
+      const body = parseJsonText(rawText);
+      const errorCode = readServerError(body);
+      const secret =
+        typeof body === "object" && body !== null && "secret" in body && typeof body.secret === "string"
+          ? body.secret
+          : null;
+      if (status < 200 || status >= 300 || secret === null) {
+        setMintError(
+          errorCode === "mcp_token_limit_reached"
+            ? t(locale, "workspace.mcpTokensLimitReached")
+            : t(locale, "workspace.mcpTokensMintFailed"),
+        );
+        return;
+      }
+      setMintedSecret(secret);
+      setLabel("");
+      setCopyOutcome(null);
+      void loadTokens();
+    } catch (err) {
+      if (!aliveRef.current || isRedirectApiError(err)) return;
+      setMintError(t(locale, "workspace.mcpTokensMintFailed"));
+    } finally {
+      if (aliveRef.current) setMinting(false);
+    }
+  }
+
+  async function revoke(token: McpToken): Promise<void> {
+    setRevokingId(token.id);
+    setRevokeError(null);
+    try {
+      const { status, body: rawText } = await deleteTokenRequest(
+        `${apiBase()}/api/settings/mcp-tokens/${encodeURIComponent(token.id)}`,
+      );
+      if (!aliveRef.current) return;
+      if (status < 200 || status >= 300) {
+        setConfirmingId(null);
+        setRevokeError(t(locale, "workspace.mcpTokensRevokeFailed"));
+        return;
+      }
+      const body = parseJsonText(rawText);
+      const updated =
+        typeof body === "object" && body !== null && "token" in body ? parseToken(body.token) : null;
+      const revokedToken =
+        updated ?? { ...token, revokedAt: token.revokedAt ?? new Date().toISOString() };
+      setTokens((previous) =>
+        previous === null
+          ? previous
+          : previous.map((item) => (item.id === token.id ? revokedToken : item)),
+      );
+      setConfirmingId(null);
+    } catch (err) {
+      if (!aliveRef.current || isRedirectApiError(err)) return;
+      setRevokeError(t(locale, "workspace.mcpTokensRevokeFailed"));
+    } finally {
+      if (aliveRef.current) setRevokingId(null);
+    }
+  }
+
+  const copyFailed =
+    copyOutcome !== null && !copyOutcome.ok ? t(locale, "workspace.mcpTokensCopyFailed") : null;
+
+  return (
+    <div
+      data-slot="settings-row"
+      data-setting="workspace-mcp-tokens"
+      className="grid gap-4 border-b border-(--border-subtle) py-5 last:border-b-0 md:grid-cols-12 md:items-start md:gap-6"
+    >
+      <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
+        <h3 className="text-sm font-medium text-(--text-primary)">
+          {t(locale, "workspace.mcpTokensHeading")}
+        </h3>
+        <p className="text-xs leading-relaxed text-(--text-muted)">
+          {t(locale, "workspace.mcpTokensDescription")}
+        </p>
+      </div>
+      <div className="flex flex-col gap-5 md:col-span-8">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-(--text-secondary)">
+            {t(locale, "workspace.mcpTokensEndpointLabel")}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <code
+              id={endpointId}
+              className="min-w-0 rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-1.5 font-mono text-xs break-all text-(--text-primary)"
+            >
+              {endpointUrl}
+            </code>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void copyText("endpoint", endpointUrl)}
+            >
+              {copyOutcome?.target === "endpoint" && copyOutcome.ok
+                ? t(locale, "workspace.mcpTokensCopied")
+                : t(locale, "workspace.mcpTokensCopy")}
+            </Button>
+          </div>
+          <p className="text-xs text-(--text-muted)">
+            {t(locale, "workspace.mcpTokensEndpointHint")}
+          </p>
+        </div>
+
+        <form className="flex flex-col gap-3" onSubmit={(event) => void mint(event)}>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor={labelId} className="text-xs font-medium text-(--text-secondary)">
+              {t(locale, "workspace.mcpTokensLabelField")}
+            </label>
+            <input
+              id={labelId}
+              type="text"
+              maxLength={MAX_LABEL_LENGTH}
+              value={label}
+              disabled={minting}
+              placeholder={t(locale, "workspace.mcpTokensLabelPlaceholder")}
+              onChange={(event) => {
+                setLabel(event.target.value);
+                setMintError(null);
+              }}
+              className="h-(--control-h-md) w-full max-w-sm rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+            />
+          </div>
+          {mintError !== null ? (
+            <p data-slot="mcp-token-mint-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+              {mintError}
+            </p>
+          ) : null}
+          <div>
+            <Button type="submit" size="sm" disabled={mintDisabled} status={minting ? "loading" : undefined}>
+              {minting ? t(locale, "workspace.mcpTokensMinting") : t(locale, "workspace.mcpTokensMintAction")}
+            </Button>
+          </div>
+        </form>
+
+        {mintedSecret !== null ? (
+          <div
+            data-slot="mcp-token-secret"
+            className="flex flex-col gap-2 rounded-sm border border-(--border-default) bg-(--surface-card) p-3"
+          >
+            <p className="text-xs font-medium text-(--text-primary)">
+              {t(locale, "workspace.mcpTokensSecretLabel")}
+            </p>
+            <p className="text-xs leading-relaxed text-(--text-secondary)">
+              {t(locale, "workspace.mcpTokensSecretOnce")}
+            </p>
+            <code className="font-mono text-xs break-all text-(--text-primary)">{mintedSecret}</code>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void copyText("secret", mintedSecret)}
+              >
+                {copyOutcome?.target === "secret" && copyOutcome.ok
+                  ? t(locale, "workspace.mcpTokensCopied")
+                  : t(locale, "workspace.mcpTokensCopy")}
+              </Button>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setMintedSecret(null)}>
+                {t(locale, "workspace.mcpTokensDismissSecret")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {copyFailed !== null ? (
+          <p data-slot="mcp-token-copy-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+            {copyFailed}
+          </p>
+        ) : null}
+
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-sm font-medium text-(--text-primary)">
+              {t(locale, "workspace.mcpTokensListHeading")}
+            </h4>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={listLoading}
+              onClick={() => void loadTokens()}
+            >
+              {tokens !== null
+                ? t(locale, "workspace.mcpTokensRefreshAction")
+                : t(locale, "workspace.mcpTokensLoadAction")}
+            </Button>
+          </div>
+          {listLoading ? (
+            <p role="status" className="text-xs text-(--text-muted)">
+              {t(locale, "workspace.mcpTokensLoading")}
+            </p>
+          ) : null}
+          {loadFailed ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <p data-slot="mcp-token-load-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+                {t(locale, "workspace.mcpTokensLoadFailed")}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={listLoading}
+                onClick={() => void loadTokens()}
+              >
+                {t(locale, "workspace.mcpTokensRetry")}
+              </Button>
+            </div>
+          ) : null}
+          {revokeError !== null ? (
+            <p data-slot="mcp-token-revoke-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+              {revokeError}
+            </p>
+          ) : null}
+          {!loadFailed && tokens !== null ? (
+            tokens.length === 0 ? (
+              <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensEmpty")}</p>
+            ) : (
+              <ul className="flex flex-col">
+                {tokens.map((token) => {
+                  const active = token.revokedAt === null;
+                  const confirming = confirmingId === token.id;
+                  return (
+                    <li
+                      key={token.id}
+                      data-token-id={token.id}
+                      className="flex flex-col gap-2 border-b border-(--border-subtle) py-3 last:border-b-0"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sm font-medium text-(--text-primary)">{token.label}</span>
+                        <StatusBadge tone={active ? "success" : "neutral"}>
+                          {t(
+                            locale,
+                            active ? "workspace.mcpTokensStatusActive" : "workspace.mcpTokensStatusRevoked",
+                          )}
+                        </StatusBadge>
+                      </div>
+                      <dl className="grid gap-1 text-xs text-(--text-muted) sm:grid-cols-2">
+                        <div className="flex gap-1.5">
+                          <dt>{t(locale, "workspace.mcpTokensFingerprintLabel")}:</dt>
+                          <dd className="font-mono text-(--text-primary)">{token.fingerprint}</dd>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <dt>{t(locale, "workspace.mcpTokensScopesLabel")}:</dt>
+                          <dd className="font-mono text-(--text-primary)">{token.scopes.join(", ")}</dd>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <dt>{t(locale, "workspace.mcpTokensCreatedLabel")}:</dt>
+                          <dd className="text-(--text-primary)">{formatTimestamp(token.createdAt)}</dd>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <dt>{t(locale, "workspace.mcpTokensLastUsedLabel")}:</dt>
+                          <dd className="text-(--text-primary)">
+                            {token.lastUsedAt === null
+                              ? t(locale, "workspace.mcpTokensNeverUsed")
+                              : formatTimestamp(token.lastUsedAt)}
+                          </dd>
+                        </div>
+                      </dl>
+                      {active ? (
+                        confirming ? (
+                          <div className="flex flex-col gap-2">
+                            <p className="text-xs text-(--text-muted)">
+                              {t(locale, "workspace.mcpTokensRevokeConfirmHint", { label: token.label })}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                type="button"
+                                variant="destructive-outline"
+                                size="sm"
+                                disabled={revokingId !== null}
+                                onClick={() => void revoke(token)}
+                              >
+                                {t(locale, "workspace.mcpTokensRevokeConfirm")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={revokingId !== null}
+                                onClick={() => setConfirmingId(null)}
+                              >
+                                {t(locale, "workspace.mcpTokensRevokeCancel")}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setConfirmingId(token.id);
+                                setRevokeError(null);
+                              }}
+                            >
+                              {t(locale, "workspace.mcpTokensRevokeAction")}
+                            </Button>
+                          </div>
+                        )
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            )
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

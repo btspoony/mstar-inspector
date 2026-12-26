@@ -1,0 +1,448 @@
+import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { Window } from "happy-dom";
+import { t } from "../../src/i18n";
+import type { SpaBoot } from "../../src/spa/boot";
+import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
+import { clearQueryCache } from "../../src/spa/query-cache";
+import { installDom } from "./dom";
+
+const PATH = "/dashboard/ws_acme/settings?tab=configuration";
+
+const baseBoot: SpaBoot = {
+  locale: "en",
+  login: "dana",
+  name: "Dana",
+  workspaceRef: "ws_acme",
+  deploymentMode: "self-hosted",
+  memberships: [{ id: "ws_acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" }],
+};
+
+const ACTIVE_TOKEN = {
+  id: "11111111-1111-4111-8111-111111111111",
+  label: "Laptop CLI",
+  fingerprint: "sha256:abc123def456",
+  scopesJson: '["read"]',
+  createdBy: "dana",
+  createdAt: "2026-12-20T10:30:00.000Z",
+  lastUsedAt: null,
+  revokedAt: null,
+  revokedBy: null,
+};
+
+const USED_TOKEN = {
+  ...ACTIVE_TOKEN,
+  id: "22222222-2222-4222-8222-222222222222",
+  label: "CI reader",
+  fingerprint: "sha256:999888777666",
+  lastUsedAt: "2026-12-27T08:15:00.000Z",
+};
+
+const REVOKED_TOKEN = {
+  ...ACTIVE_TOKEN,
+  id: "33333333-3333-4333-8333-333333333333",
+  label: "Old token",
+  revokedAt: "2026-12-26T00:00:00.000Z",
+  revokedBy: "dana",
+};
+
+type Call = { url: string; method: string; body: string };
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+
+function stubFetch(handler?: (call: Call) => Response | Promise<Response | undefined> | undefined): {
+  calls: Call[];
+  restore: () => void;
+} {
+  const calls: Call[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const call: Call = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: String(init?.body ?? ""),
+    };
+    calls.push(call);
+    const handled = await handler?.(call);
+    if (handled !== undefined) return handled;
+    if (call.url.endsWith("/api/settings/bot-pr-policy")) {
+      return json({ mode: "ignore", allowlist: [] });
+    }
+    if (call.url.endsWith("/api/settings/mcp-tokens") && call.method === "GET") {
+      return json({ tokens: [] });
+    }
+    return json({ grants: [] });
+  }) as unknown as typeof fetch;
+  return {
+    calls,
+    restore: () => {
+      globalThis.fetch = realFetch;
+    },
+  };
+}
+
+function stubClipboard(win: Window, writeText: ((text: string) => Promise<void>) | undefined): void {
+  Object.defineProperty(win.navigator, "clipboard", {
+    configurable: true,
+    value: writeText === undefined ? undefined : { writeText },
+  });
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) await act(async () => {});
+}
+
+async function click(win: Window, node: Element | null | undefined): Promise<void> {
+  await act(async () => {
+    node?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }) as never);
+  });
+  await flush();
+}
+
+async function submit(win: Window, form: Element | null): Promise<void> {
+  await act(async () => {
+    form?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+  });
+  await flush();
+}
+
+async function typeInput(win: Window, input: HTMLInputElement | null, value: string): Promise<void> {
+  const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setValue?.call(input, value);
+    input?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  await flush();
+}
+
+function findButton(root: Element | null | undefined, text: string): HTMLButtonElement | undefined {
+  return [...(root?.querySelectorAll("button") ?? [])].find(
+    (node) => node.textContent?.trim() === text,
+  ) as HTMLButtonElement | undefined;
+}
+
+async function mountConfig(options: {
+  locale?: SpaBoot["locale"];
+  memberships?: NonNullable<SpaBoot["memberships"]>;
+} = {}) {
+  const { locale = "en", memberships = baseBoot.memberships } = options;
+  clearQueryCache();
+  const activeBoot: SpaBoot = { ...baseBoot, locale, memberships };
+  const { win, cleanup } = installDom(`http://localhost${PATH}`);
+  const raw = win.document.createElement("div");
+  win.document.body.appendChild(raw);
+  const container = raw as unknown as Element;
+  const root = createRoot(raw as unknown as Element);
+  await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot: activeBoot })));
+  await flush();
+  return {
+    win,
+    container,
+    rerender: async (nextLocale: SpaBoot["locale"]) => {
+      await act(async () =>
+        root.render(createElement(WorkspaceSettingsPage, { boot: { ...activeBoot, locale: nextLocale } })),
+      );
+      await flush();
+    },
+    row: () => container.querySelector('[data-setting="workspace-mcp-tokens"]'),
+    labelInput: () => container.querySelector("#workspace-mcp-token-label") as HTMLInputElement | null,
+    async close() {
+      await act(async () => root.unmount());
+      clearQueryCache();
+      cleanup();
+    },
+  };
+}
+
+describe("workspace MCP tokens row", () => {
+  test("renders for owner/admin on the configuration tab and is hidden and unfetched for member", async () => {
+    for (const role of ["owner", "admin"] as const) {
+      const fetchStub = stubFetch();
+      const page = await mountConfig({ memberships: [{ ...baseBoot.memberships![0]!, role }] });
+      try {
+        const row = page.row();
+        expect(row).not.toBeNull();
+        expect(row?.getAttribute("data-slot")).toBe("settings-row");
+        expect(row?.parentElement?.getAttribute("data-slot")).toBe("workspace-configuration-rows");
+        expect(row?.textContent).toContain(t("en", "workspace.mcpTokensHeading"));
+        expect(row?.textContent).toContain("http://localhost/mcp");
+        expect(row?.textContent).toContain(t("en", "workspace.mcpTokensEndpointHint"));
+        expect(page.labelInput()).not.toBeNull();
+        expect(fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens"))).toEqual([]);
+      } finally {
+        await page.close();
+        fetchStub.restore();
+      }
+    }
+
+    const memberFetch = stubFetch();
+    const member = await mountConfig({
+      memberships: [{ ...baseBoot.memberships![0]!, role: "member" }],
+    });
+    try {
+      expect(member.row()).toBeNull();
+      expect(member.labelInput()).toBeNull();
+      expect(memberFetch.calls.some((call) => call.url.includes("mcp-tokens"))).toBe(false);
+    } finally {
+      await member.close();
+      memberFetch.restore();
+    }
+  });
+
+  test("GET list renders label, fingerprint, scopes, created/last-used timestamps and active/revoked status", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.url === "/dashboard/ws_acme/api/settings/mcp-tokens" && call.method === "GET"
+        ? json({ tokens: [ACTIVE_TOKEN, USED_TOKEN, REVOKED_TOKEN] })
+        : undefined,
+    );
+    const page = await mountConfig();
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+
+      expect(fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens"))).toHaveLength(1);
+      const items = [...(page.row()?.querySelectorAll("li[data-token-id]") ?? [])];
+      expect(items).toHaveLength(3);
+
+      expect(items[0]?.textContent).toContain("Laptop CLI");
+      expect(items[0]?.textContent).toContain("sha256:abc123def456");
+      expect(items[0]?.textContent).toContain("read");
+      expect(items[0]?.textContent).toContain("2026-12-20 10:30 UTC");
+      expect(items[0]?.textContent).toContain(t("en", "workspace.mcpTokensNeverUsed"));
+      expect(items[0]?.textContent).toContain(t("en", "workspace.mcpTokensStatusActive"));
+      expect(findButton(items[0], t("en", "workspace.mcpTokensRevokeAction"))).toBeDefined();
+
+      expect(items[1]?.textContent).toContain("2026-12-27 08:15 UTC");
+      expect(items[2]?.textContent).toContain(t("en", "workspace.mcpTokensStatusRevoked"));
+      expect(findButton(items[2], t("en", "workspace.mcpTokensRevokeAction"))).toBeUndefined();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("mint POST reveals one-time plaintext, refreshes list, and copies secret on success", async () => {
+    const writes: string[] = [];
+    const secret = "msm_test_secret_value_once";
+    let listReads = 0;
+    const fetchStub = stubFetch((call) => {
+      if (call.url.endsWith("/api/settings/mcp-tokens") && call.method === "POST") {
+        return json({ token: ACTIVE_TOKEN, secret }, 201);
+      }
+      if (call.url.endsWith("/api/settings/mcp-tokens") && call.method === "GET") {
+        listReads += 1;
+        return json({ tokens: listReads > 1 ? [ACTIVE_TOKEN] : [] });
+      }
+      return undefined;
+    });
+    const page = await mountConfig();
+    stubClipboard(page.win, async (text) => {
+      writes.push(text);
+    });
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      expect(listReads).toBe(1);
+      await typeInput(page.win, page.labelInput(), "  Laptop CLI  ");
+      await submit(page.win, page.labelInput()?.closest("form") ?? null);
+
+      expect(fetchStub.calls.filter((call) => call.method === "POST")).toEqual([
+        {
+          url: "/dashboard/ws_acme/api/settings/mcp-tokens",
+          method: "POST",
+          body: JSON.stringify({ label: "Laptop CLI" }),
+        },
+      ]);
+      const secretBox = page.row()?.querySelector('[data-slot="mcp-token-secret"]');
+      expect(secretBox?.textContent).toContain(secret);
+      expect(secretBox?.textContent).toContain(t("en", "workspace.mcpTokensSecretOnce"));
+      expect(page.labelInput()?.value).toBe("");
+      expect(listReads).toBe(2);
+      expect(page.row()?.textContent).toContain("Laptop CLI");
+
+      await click(page.win, findButton(secretBox, t("en", "workspace.mcpTokensCopy")));
+      expect(writes).toEqual([secret]);
+      expect(findButton(secretBox, t("en", "workspace.mcpTokensCopied"))).toBeDefined();
+
+      await click(page.win, findButton(secretBox, t("en", "workspace.mcpTokensDismissSecret")));
+      expect(page.row()?.querySelector('[data-slot="mcp-token-secret"]')).toBeNull();
+      expect(page.row()?.textContent).not.toContain(secret);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("clipboard rejection or missing capability shows honest error and never Copied", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig();
+    let rejectWrites = true;
+    const writes: string[] = [];
+    stubClipboard(page.win, async (text) => {
+      writes.push(text);
+      if (rejectWrites) throw new Error("clipboard denied");
+    });
+    try {
+      const endpointButton = findButton(page.row(), t("en", "workspace.mcpTokensCopy"));
+      await click(page.win, endpointButton);
+
+      const alert = page.row()?.querySelector('[data-slot="mcp-token-copy-error"]');
+      expect(alert?.textContent).toBe(t("en", "workspace.mcpTokensCopyFailed"));
+      expect(page.row()?.textContent).not.toContain(t("en", "workspace.mcpTokensCopied"));
+
+      // A prior success must also be cleared by a later rejection.
+      rejectWrites = false;
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensCopy")));
+      expect(page.row()?.textContent).toContain(t("en", "workspace.mcpTokensCopied"));
+      expect(page.row()?.querySelector('[data-slot="mcp-token-copy-error"]')).toBeNull();
+
+      rejectWrites = true;
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensCopied")));
+      expect(page.row()?.textContent).not.toContain(t("en", "workspace.mcpTokensCopied"));
+      expect(page.row()?.querySelector('[data-slot="mcp-token-copy-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensCopyFailed"),
+      );
+
+      // Missing clipboard API is handled without throwing and without Copied.
+      stubClipboard(page.win, undefined);
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensCopy")));
+      expect(page.row()?.textContent).not.toContain(t("en", "workspace.mcpTokensCopied"));
+      expect(page.row()?.querySelector('[data-slot="mcp-token-copy-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensCopyFailed"),
+      );
+      expect(writes).toHaveLength(3);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("revoke confirms then DELETEs and updates the row; failed DELETE keeps token active", async () => {
+    let failRevoke = true;
+    const updatedToken = { ...ACTIVE_TOKEN, revokedAt: "2026-12-27T09:00:00.000Z" };
+    const fetchStub = stubFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")) {
+        return json({ tokens: [ACTIVE_TOKEN] });
+      }
+      if (call.method === "DELETE" && call.url.endsWith(`/api/settings/mcp-tokens/${ACTIVE_TOKEN.id}`)) {
+        return failRevoke
+          ? json({ error: "mcp_token_not_found" }, 404)
+          : json({ token: updatedToken });
+      }
+      return undefined;
+    });
+    const page = await mountConfig();
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRevokeAction")));
+      expect(page.row()?.textContent).toContain(
+        t("en", "workspace.mcpTokensRevokeConfirmHint", { label: ACTIVE_TOKEN.label }),
+      );
+      expect(fetchStub.calls.filter((call) => call.method === "DELETE")).toHaveLength(0);
+
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRevokeConfirm")));
+      expect(fetchStub.calls.filter((call) => call.method === "DELETE")).toHaveLength(1);
+      expect(page.row()?.querySelector('[data-slot="mcp-token-revoke-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensRevokeFailed"),
+      );
+      expect(findButton(page.row(), t("en", "workspace.mcpTokensRevokeAction"))).toBeDefined();
+
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRevokeAction")));
+      failRevoke = false;
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRevokeConfirm")));
+
+      const deletes = fetchStub.calls.filter((call) => call.method === "DELETE");
+      expect(deletes.map((call) => call.url)).toEqual([
+        `/dashboard/ws_acme/api/settings/mcp-tokens/${ACTIVE_TOKEN.id}`,
+        `/dashboard/ws_acme/api/settings/mcp-tokens/${ACTIVE_TOKEN.id}`,
+      ]);
+      expect(page.row()?.querySelector('[data-slot="mcp-token-revoke-error"]')).toBeNull();
+      expect(page.row()?.textContent).toContain(t("en", "workspace.mcpTokensStatusRevoked"));
+      expect(page.row()?.textContent).not.toContain(t("en", "workspace.mcpTokensStatusActive"));
+      expect(findButton(page.row(), t("en", "workspace.mcpTokensRevokeAction"))).toBeUndefined();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("load failure shows retryable alert and recovers on retry", async () => {
+    let failLoad = true;
+    const fetchStub = stubFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")) {
+        return failLoad ? json({ error: "boom" }, 500) : json({ tokens: [USED_TOKEN] });
+      }
+      return undefined;
+    });
+    const page = await mountConfig();
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      expect(page.row()?.querySelector('[data-slot="mcp-token-load-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensLoadFailed"),
+      );
+
+      failLoad = false;
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRetry")));
+      expect(page.row()?.querySelector('[data-slot="mcp-token-load-error"]')).toBeNull();
+      expect(page.row()?.textContent).toContain("CI reader");
+      expect(page.row()?.textContent).toContain("2026-12-27 08:15 UTC");
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("mint validation bounds and 409 limit refusal surface honest feedback", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "POST" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ error: "mcp_token_limit_reached" }, 409)
+        : undefined,
+    );
+    const page = await mountConfig();
+    try {
+      expect(findButton(page.row(), t("en", "workspace.mcpTokensMintAction"))?.disabled).toBe(true);
+      await typeInput(page.win, page.labelInput(), "   ");
+      expect(findButton(page.row(), t("en", "workspace.mcpTokensMintAction"))?.disabled).toBe(true);
+      await typeInput(page.win, page.labelInput(), "Valid label");
+      expect(findButton(page.row(), t("en", "workspace.mcpTokensMintAction"))?.disabled).toBe(false);
+      await submit(page.win, page.labelInput()?.closest("form") ?? null);
+      expect(page.row()?.querySelector('[data-slot="mcp-token-mint-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensLimitReached"),
+      );
+      expect(page.row()?.querySelector('[data-slot="mcp-token-secret"]')).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("switches EN and ZH copy without refetching or dropping loaded tokens", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ tokens: [USED_TOKEN] })
+        : undefined,
+    );
+    const page = await mountConfig({ locale: "en" });
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      expect(page.row()?.textContent).toContain(t("en", "workspace.mcpTokensHeading"));
+
+      await page.rerender("zh_CN");
+      expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensHeading"));
+      expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensStatusActive"));
+      expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensLastUsedLabel"));
+      expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensRefreshAction"));
+      expect(page.row()?.textContent).toContain("CI reader");
+      expect(
+        fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens") && call.method === "GET"),
+      ).toHaveLength(1);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+});
