@@ -2,7 +2,7 @@
 import type { MstarReviewV1 } from "@mstar-harness/engine/review-qc";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent";
 import type { ReviewCoverage } from "./coverage-wire";
-import type { RecheckDoc, RecheckInput, RecheckStatus } from "./recheck-wire";
+import type { EvidenceSlice, RecheckDoc, RecheckInput, RecheckStatus } from "./recheck-wire";
 import type { PrContext, ReportDoc } from "./report-wire";
 import type { TokenUsageBucket } from "./token-usage-wire";
 
@@ -138,6 +138,7 @@ export type ReviewRunResult = {
   coverage?: ReviewCoverage;
   recheck: RecheckDoc | null;
   recheckStatus?: RecheckStatus;
+  recheckHeadSlices?: EvidenceSlice[];
   report: ReportDoc | null;
   appliedModel?: string;
   tokenUsage?: TokenUsageBucket[];

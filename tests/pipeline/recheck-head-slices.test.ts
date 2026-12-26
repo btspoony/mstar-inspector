@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   HEAD_SLICE_ID_PREFIX,
+  RECHECK_HEAD_CATALOG_PATH,
   RECHECK_OUTPUT_PATH,
   type EvidenceSlice,
+  type RecheckHeadCatalog,
   type RecheckInput,
 } from "../../packages/shared/src/recheck-wire";
 import { readRecheckDoc } from "../../src/pipeline/review-attempt";
@@ -138,11 +140,26 @@ function makeAbsentSlice(id = `${HEAD_SLICE_ID_PREFIX}2`, path = "src/removed.ts
   };
 }
 
-function makeSandbox(docPayload: unknown, statusPayload: unknown = null) {
+function makeHeadCatalog(slices: EvidenceSlice[], headSha = HEAD): RecheckHeadCatalog {
+  return {
+    schema: "mstar.recheck-head-catalog/v1",
+    headSha,
+    slices,
+  };
+}
+
+function makeSandbox(
+  docPayload: unknown,
+  headCatalogPayload: unknown = null,
+  statusPayload: unknown = null,
+  seenCommands?: string[],
+) {
   return {
     runMarked: async (_marker: string, command: string) => {
+      seenCommands?.push(command);
       const isDoc = command.includes(RECHECK_OUTPUT_PATH);
-      const payload = isDoc ? docPayload : statusPayload;
+      const isHeadCatalog = command.includes(RECHECK_HEAD_CATALOG_PATH);
+      const payload = isDoc ? docPayload : isHeadCatalog ? headCatalogPayload : statusPayload;
       if (payload === null) {
         return { kind: "ran" as const, exitCode: 0, stdout: "\n0\n", stderr: "" };
       }
@@ -191,8 +208,9 @@ describe("readRecheckDoc — closed catalog validation for head slices", () => {
     expect([...result.rejected]).toEqual(["row-head"]);
   });
 
-  test("legacy full-load accepts cataloged head-ev-* slices and rejects wrong kind, path mismatch, and quote mismatch", async () => {
-    const full = makeFullInput([makeHeadWindowSlice(), makeAbsentSlice()]);
+  test("legacy full-load with ONLY diff slices accepts runner-emitted head-ev-* sidecar slices and rejects forged, tampered, wrong-kind, path-mismatch, and quote-mismatch rows", async () => {
+    const full = makeFullInput();
+    const headCatalog = makeHeadCatalog([makeHeadWindowSlice(), makeAbsentSlice()]);
     const validDoc = {
       schema: "mstar.recheck/v1",
       headSha: HEAD,
@@ -242,7 +260,7 @@ describe("readRecheckDoc — closed catalog validation for head slices", () => {
       ],
     };
 
-    const accepted = await readRecheckDoc(makeSandbox(validDoc) as never, "m", {
+    const accepted = await readRecheckDoc(makeSandbox(validDoc, headCatalog) as never, "m", {
       headSha: HEAD,
       rowIds: new Set(full.targets.map((t) => t.rowId)),
       full,
@@ -250,6 +268,35 @@ describe("readRecheckDoc — closed catalog validation for head slices", () => {
     expect(accepted.docFailure).toBeNull();
     expect(accepted.doc?.results.map((r) => r.rowId)).toEqual(["row-head", "row-absent", "row-worker"]);
     expect([...accepted.rejected]).toEqual([]);
+
+    const forgedDoc = {
+      schema: "mstar.recheck/v1",
+      headSha: HEAD,
+      results: [
+        {
+          rowId: "row-head",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}99`,
+            startLine: 10,
+            endLine: 10,
+            quote: "if (!user) return null;",
+            explanation: "Forged slice absent from sidecar.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+      ],
+    };
+    const forged = await readRecheckDoc(makeSandbox(forgedDoc, headCatalog) as never, "m", {
+      headSha: HEAD,
+      rowIds: new Set(full.targets.map((t) => t.rowId)),
+      full,
+    });
+    expect(forged.docFailure).toBeNull();
+    expect(forged.doc?.results).toEqual([]);
+    expect([...forged.rejected]).toEqual(["row-head"]);
 
     const tamperedDoc = {
       schema: "mstar.recheck/v1",
@@ -300,7 +347,7 @@ describe("readRecheckDoc — closed catalog validation for head slices", () => {
       ],
     };
 
-    const rejected = await readRecheckDoc(makeSandbox(tamperedDoc) as never, "m", {
+    const rejected = await readRecheckDoc(makeSandbox(tamperedDoc, headCatalog) as never, "m", {
       headSha: HEAD,
       rowIds: new Set(full.targets.map((t) => t.rowId)),
       full,
@@ -310,7 +357,79 @@ describe("readRecheckDoc — closed catalog validation for head slices", () => {
     expect([...rejected.rejected].sort()).toEqual(["row-absent", "row-head", "row-worker"]);
   });
 
-  test("summary admission (expectation.full === null) still validates structurally and accepts runner-validated head-ev-* rows", async () => {
+  test("legacy full-load rejects head-ev-* rows when the sidecar is missing, corrupt, or from a stale HEAD", async () => {
+    const full = makeFullInput();
+    const doc = {
+      schema: "mstar.recheck/v1",
+      headSha: HEAD,
+      results: [
+        {
+          rowId: "row-head",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}1`,
+            startLine: 10,
+            endLine: 10,
+            quote: "if (!user) return null;",
+            explanation: "Cites head slice.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+        {
+          rowId: "row-absent",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "removed-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}2`,
+            startLine: 0,
+            endLine: 0,
+            quote: "",
+            explanation: "Cites absent slice.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+      ],
+    };
+
+    for (const badCatalog of [
+      null,
+      makeHeadCatalog([makeHeadWindowSlice(), makeAbsentSlice()], BASE),
+    ]) {
+      const result = await readRecheckDoc(makeSandbox(doc, badCatalog) as never, "m", {
+        headSha: HEAD,
+        rowIds: new Set(full.targets.map((t) => t.rowId)),
+        full,
+      });
+      expect(result.docFailure).toBeNull();
+      expect(result.doc?.results).toEqual([]);
+      expect([...result.rejected].sort()).toEqual(["row-absent", "row-head"]);
+    }
+
+    const corruptSandbox = {
+      runMarked: async (_marker: string, command: string) => {
+        if (command.includes(RECHECK_OUTPUT_PATH)) {
+          return { kind: "ran" as const, exitCode: 0, stdout: `${JSON.stringify(doc)}\n0\n`, stderr: "" };
+        }
+        if (command.includes(RECHECK_HEAD_CATALOG_PATH)) {
+          return { kind: "ran" as const, exitCode: 0, stdout: `{not-json\n0\n`, stderr: "" };
+        }
+        return { kind: "ran" as const, exitCode: 0, stdout: "\n0\n", stderr: "" };
+      },
+    };
+    const corrupt = await readRecheckDoc(corruptSandbox as never, "m", {
+      headSha: HEAD,
+      rowIds: new Set(full.targets.map((t) => t.rowId)),
+      full,
+    });
+    expect(corrupt.docFailure).toBeNull();
+    expect(corrupt.doc?.results).toEqual([]);
+    expect([...corrupt.rejected].sort()).toEqual(["row-absent", "row-head"]);
+  });
+
+  test("summary admission (expectation.full === null) skips sidecar read and accepts runner-validated head-ev-* rows", async () => {
     const doc = {
       schema: "mstar.recheck/v1",
       headSha: HEAD,
@@ -339,12 +458,14 @@ describe("readRecheckDoc — closed catalog validation for head slices", () => {
       ],
     };
 
-    const result = await readRecheckDoc(makeSandbox(doc) as never, "m", {
+    const seenCommands: string[] = [];
+    const result = await readRecheckDoc(makeSandbox(doc, null, null, seenCommands) as never, "m", {
       headSha: HEAD,
       rowIds: new Set(["row-head"]),
       full: null,
     });
 
+    expect(seenCommands.some((cmd) => cmd.includes(RECHECK_HEAD_CATALOG_PATH))).toBe(false);
     expect(result.docFailure).toBeNull();
     expect(result.doc?.results).toHaveLength(1);
     expect(result.doc?.results[0]?.rowId).toBe("row-head");

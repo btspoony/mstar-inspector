@@ -39,6 +39,15 @@ export type EvidenceSlice = {
 /** Prefix for runner-supplemented current-HEAD evidence slices. */
 export const HEAD_SLICE_ID_PREFIX = 'head-ev-';
 
+/** Sidecar carrying the exact runner-supplemented current-HEAD slices for legacy full-load validation. */
+export const RECHECK_HEAD_CATALOG_PATH = '/tmp/mstar-recheck-head-slices.json';
+
+export type RecheckHeadCatalog = {
+  schema: 'mstar.recheck-head-catalog/v1';
+  headSha: string;
+  slices: EvidenceSlice[];
+};
+
 /** The model's per-row evidence citation (validated against the catalog). */
 export type Evidence = {
   kind: 'current-code' | 'removed-code' | 'replaced-code';
@@ -789,6 +798,71 @@ export function validateRecheckStructure(
   input: { headSha: string; rowIds: ReadonlySet<string> },
 ): RecheckGateResult {
   return recheckGate(value, { headSha: input.headSha, rowIds: input.rowIds, slices: null, targets: null });
+}
+
+const EVIDENCE_SLICE_KEYS = [
+  'id', 'headSha', 'baseSha', 'path', 'oldPath', 'kind',
+  'oldStart', 'oldLines', 'newStart', 'newLines', 'addedNewLines',
+  'oldBlobOid', 'headBlobOid', 'absentAtHead', 'complete',
+] as const;
+
+const HEAD_SLICE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function isValidHeadSlicePath(path: unknown): path is string {
+  if (typeof path !== 'string' || path.length === 0) return false;
+  if (path.startsWith('/') || path.includes('\\') || HEAD_SLICE_CONTROL_CHAR_RE.test(path)) return false;
+  const segments = path.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return false;
+  if (segments[0]!.toLowerCase() === '.git') return false;
+  return true;
+}
+
+/**
+ * Validate the runner-written current-HEAD evidence sidecar fail-closed.
+ * Returns `[]` on any document-level or slice-level mismatch so a missing,
+ * stale, colliding, or tampered sidecar never expands the Worker's trusted catalog.
+ */
+export function validateRecheckHeadCatalog(
+  value: unknown,
+  expectedHeadSha: string,
+  existingIds: ReadonlySet<string>,
+): EvidenceSlice[] {
+  if (!isNonemptyString(expectedHeadSha)) return [];
+  const doc = exactObject(value, ['schema', 'headSha', 'slices']);
+  if (doc === null) return [];
+  if (doc.schema !== 'mstar.recheck-head-catalog/v1') return [];
+  if (doc.headSha !== expectedHeadSha) return [];
+  if (!Array.isArray(doc.slices)) return [];
+
+  const seenIds = new Set<string>();
+  const validated: EvidenceSlice[] = [];
+  for (const entry of doc.slices) {
+    const slice = exactObject(entry, EVIDENCE_SLICE_KEYS);
+    if (slice === null) return [];
+    if (!isNonemptyString(slice.id) || !slice.id.startsWith(HEAD_SLICE_ID_PREFIX)) return [];
+    if (existingIds.has(slice.id) || seenIds.has(slice.id)) return [];
+    if (slice.headSha !== expectedHeadSha) return [];
+    if (!isNonemptyString(slice.baseSha)) return [];
+    if (slice.kind !== 'current-head-window' && slice.kind !== 'file-absent-at-head') return [];
+    if (!isValidHeadSlicePath(slice.path)) return [];
+    if (slice.oldPath !== null) return [];
+    if (typeof slice.complete !== 'boolean') return [];
+    if (typeof slice.absentAtHead !== 'boolean') return [];
+    if (slice.absentAtHead !== (slice.kind === 'file-absent-at-head')) return [];
+    if (!isInt(slice.oldStart) || slice.oldStart < 0) return [];
+    if (!isInt(slice.newStart) || slice.newStart < 0) return [];
+    if (!isStringArray(slice.oldLines) || !isStringArray(slice.newLines)) return [];
+    if (!Array.isArray(slice.addedNewLines) || slice.addedNewLines.length !== 0) return [];
+    if (slice.oldBlobOid !== null && typeof slice.oldBlobOid !== 'string') return [];
+    if (slice.headBlobOid !== null && typeof slice.headBlobOid !== 'string') return [];
+    seenIds.add(slice.id);
+    validated.push(entry as EvidenceSlice);
+  }
+  return validated;
 }
 
 export function validateRecheckDoc(

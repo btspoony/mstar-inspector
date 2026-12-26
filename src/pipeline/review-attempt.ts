@@ -95,6 +95,7 @@ import {
   RECHECK_OUTPUT_PATH,
   RECHECK_STATUS_ERROR_MAX_CHARS,
   validateRecheckDoc,
+  validateRecheckHeadCatalog,
   validateRecheckStructure,
   type RecheckDoc,
   type RecheckInput,
@@ -114,6 +115,7 @@ import {
   DIFF_PATH,
   gitTransportEnv,
   readRecheckCommand,
+  readRecheckHeadCatalogCommand,
   readRecheckStatusCommand,
   readReportCommand,
   readTokenUsageCommand,
@@ -1584,7 +1586,8 @@ export type RecheckExpectation = {
  * membership and rejects anything foreign or duplicate. On the legacy full-load
  * fallback (`expectation.full !== null`), EVERY row — including any citing a
  * `head-ev-*` slice ID — must pass the full body-aware `validateRecheckDoc`
- * against the Worker's trusted catalog (`expectation.full.evidence`), with no
+ * against the Worker's trusted catalog (`expectation.full.evidence`) union
+ * runner-emitted slices validated from `RECHECK_HEAD_CATALOG_PATH`, with no
  * prefix-based bypass.
  */
 export async function readRecheckDoc(
@@ -1592,9 +1595,12 @@ export async function readRecheckDoc(
   marker: string,
   expectation: RecheckExpectation,
 ): Promise<RecheckRead> {
-  const [docRead, statusRead] = await Promise.all([
+  const [docRead, statusRead, headCatalogRead] = await Promise.all([
     boundedRead(sandbox, marker, readRecheckCommand(RECHECK_OUTPUT_PATH), POST_RUNNER_READ_TIMEOUT_MS),
     boundedRead(sandbox, marker, readRecheckStatusCommand(), POST_RUNNER_READ_TIMEOUT_MS),
+    expectation.full !== null
+      ? boundedRead(sandbox, marker, readRecheckHeadCatalogCommand(), POST_RUNNER_READ_TIMEOUT_MS)
+      : Promise.resolve(null),
   ]);
   let doc: RecheckDoc | null = null;
   const docText = docRead.text !== null && docRead.text.trim() !== "" ? docRead.text : null;
@@ -1605,9 +1611,28 @@ export async function readRecheckDoc(
   if (docText !== null) {
     try {
       const parsedDoc = JSON.parse(docText);
+      let effectiveFull = expectation.full;
+      if (
+        effectiveFull !== null &&
+        headCatalogRead !== null &&
+        headCatalogRead.failure === null &&
+        headCatalogRead.text !== null &&
+        headCatalogRead.text.trim() !== ""
+      ) {
+        try {
+          const parsedCatalog: unknown = JSON.parse(headCatalogRead.text);
+          const existingIds = new Set(effectiveFull.evidence.map((slice) => slice.id));
+          const headSlices = validateRecheckHeadCatalog(parsedCatalog, expectation.headSha, existingIds);
+          if (headSlices.length > 0) {
+            effectiveFull = { ...effectiveFull, evidence: [...effectiveFull.evidence, ...headSlices] };
+          }
+        } catch {
+          // Malformed catalog fails closed: validate against Worker diff slices only.
+        }
+      }
       const gate =
-        expectation.full !== null
-          ? validateRecheckDoc(parsedDoc, expectation.full)
+        effectiveFull !== null
+          ? validateRecheckDoc(parsedDoc, effectiveFull)
           : validateRecheckStructure(parsedDoc, {
               headSha: expectation.headSha,
               rowIds: expectation.rowIds,

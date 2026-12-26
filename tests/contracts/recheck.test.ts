@@ -29,6 +29,7 @@ import {
   MODEL_TOTAL_MAX_CHARS,
   RECHECK_MAX_TARGETS,
   validateRecheckDoc,
+  validateRecheckHeadCatalog,
   type Assessment,
   type EvidenceSlice,
   type RecheckGateResult,
@@ -1239,5 +1240,92 @@ describe("validateRecheckDoc — optional relatedCurrentFindingIndexes & HEAD sl
     );
     expect(absentOutcome.ok).toBe(true);
     if (absentOutcome.ok) expect(absentOutcome.rejected).toEqual([]);
+  });
+});
+
+describe("validateRecheckHeadCatalog", () => {
+  const headWindow: EvidenceSlice = {
+    id: "head-ev-1",
+    headSha: SHA,
+    baseSha: SHA,
+    path: "src/foo.ts",
+    oldPath: null,
+    kind: "current-head-window",
+    oldStart: 8,
+    oldLines: [],
+    newStart: 8,
+    newLines: ["const a = 1;"],
+    addedNewLines: [],
+    oldBlobOid: null,
+    headBlobOid: null,
+    absentAtHead: false,
+    complete: true,
+  };
+  const absentSlice: EvidenceSlice = {
+    id: "head-ev-2",
+    headSha: SHA,
+    baseSha: SHA,
+    path: "src/gone.ts",
+    oldPath: null,
+    kind: "file-absent-at-head",
+    oldStart: 0,
+    oldLines: [],
+    newStart: 0,
+    newLines: [],
+    addedNewLines: [],
+    oldBlobOid: null,
+    headBlobOid: null,
+    absentAtHead: true,
+    complete: true,
+  };
+  const catalog = (slices: unknown, headSha = SHA, schema = "mstar.recheck-head-catalog/v1") => ({
+    schema,
+    headSha,
+    slices,
+  });
+
+  test("accepts valid current-head-window and file-absent-at-head slices", () => {
+    const validated = validateRecheckHeadCatalog(catalog([headWindow, absentSlice]), SHA, new Set(["ev-1"]));
+    expect(validated).toEqual([headWindow, absentSlice]);
+  });
+
+  test("fails closed on document-level mismatches", () => {
+    const existing = new Set(["ev-1"]);
+    expect(validateRecheckHeadCatalog(null, SHA, existing)).toEqual([]);
+    expect(validateRecheckHeadCatalog([], SHA, existing)).toEqual([]);
+    expect(validateRecheckHeadCatalog(catalog([headWindow], "c".repeat(40)), SHA, existing)).toEqual([]);
+    expect(validateRecheckHeadCatalog(catalog([headWindow], SHA, "mstar.recheck-head-catalog/v0"), SHA, existing)).toEqual([]);
+    expect(validateRecheckHeadCatalog({ ...catalog([headWindow]), extra: true }, SHA, existing)).toEqual([]);
+    expect(validateRecheckHeadCatalog(catalog("not-an-array"), SHA, existing)).toEqual([]);
+    expect(validateRecheckHeadCatalog(catalog([headWindow]), "", existing)).toEqual([]);
+  });
+
+  test("fails closed on invalid, colliding, non-head, wrong-kind, or unsafe-path slices", () => {
+    const existing = new Set(["head-ev-existing"]);
+    const badSlices: unknown[] = [
+      { ...headWindow, id: "head-ev-existing" },
+      { ...headWindow, id: "ev-1" },
+      { ...headWindow, headSha: "c".repeat(40) },
+      { ...headWindow, kind: "hunk", addedNewLines: [] },
+      { ...headWindow, kind: "deleted-file", absentAtHead: true },
+      { ...headWindow, path: "/etc/passwd" },
+      { ...headWindow, path: "src/../secret.ts" },
+      { ...headWindow, path: "src\\win.ts" },
+      { ...headWindow, path: ".git/config" },
+      { ...headWindow, path: ".GIT" },
+      { ...headWindow, path: "src/\nfile.ts" },
+      { ...headWindow, path: "./src/foo.ts" },
+      { ...headWindow, oldPath: "src/foo.ts" },
+      { ...headWindow, absentAtHead: true },
+      { ...absentSlice, absentAtHead: false },
+      { ...headWindow, addedNewLines: [8] },
+      { ...headWindow, oldStart: -1 },
+      { ...headWindow, newStart: 1.5 },
+      { ...headWindow, extra: true },
+    ];
+    for (const bad of badSlices) {
+      expect(validateRecheckHeadCatalog(catalog([headWindow, bad]), SHA, existing)).toEqual([]);
+    }
+    expect(validateRecheckHeadCatalog(catalog([headWindow, headWindow]), SHA, existing)).toEqual([]);
   });
 });

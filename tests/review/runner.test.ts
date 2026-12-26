@@ -18,7 +18,10 @@ import {
   validateTokenUsageDoc,
   type TokenUsageBucket,
 } from "../../packages/shared/src/token-usage-wire";
-import { readRecheckStatusCommand } from "../../src/pipeline/gitops";
+import {
+  readRecheckHeadCatalogCommand,
+  readRecheckStatusCommand,
+} from "../../src/pipeline/gitops";
 import {
   chainAttributionBlock,
   createInMemoryAuthStorage,
@@ -29,6 +32,7 @@ import {
   readCredentialStdin,
   setFatalRedactValues,
   startRunnerHeartbeat,
+  writeRecheckHeadCatalog,
   writeRecheckStatus,
 } from "../../packages/runner/src/runner";
 import { sk } from "../helpers/fake-secrets";
@@ -1079,14 +1083,21 @@ describe("runner entry — --report-out channel", () => {
     const reportPath = join(outDir, "report.json");
     const recheckPath = join(outDir, "recheck.json");
     const statusPath = join(outDir, "status.json");
+    const headCatalogPath = join(outDir, "head-slices.json");
     writeFileSync(reportPath, '{"schema":"mstar.report/v1","overview":"stale narrative"}');
     writeFileSync(recheckPath, '{"schema":"mstar.recheck/v1"}');
     writeFileSync(statusPath, '{"schema":"mstar.recheck-status/v1"}');
+    writeFileSync(headCatalogPath, '{"schema":"mstar.recheck-head-catalog/v1"}');
     const inputPath = writeInput({ capabilityHosts: OMP_HOSTS, prContext: PR_CONTEXT });
     let atStart: boolean[] | undefined;
     const runtime: AgentRuntime = {
       runReview: async () => {
-        atStart = [existsSync(reportPath), existsSync(recheckPath), existsSync(statusPath)];
+        atStart = [
+          existsSync(reportPath),
+          existsSync(recheckPath),
+          existsSync(statusPath),
+          existsSync(headCatalogPath),
+        ];
         return { envelope: ENVELOPE as MstarReviewV1, recheck: null, report: null };
       },
     };
@@ -1100,14 +1111,95 @@ describe("runner entry — --report-out channel", () => {
         runtime,
         async () => encodeCredentialPayload({}),
         statusPath,
+        undefined,
+        undefined,
+        undefined,
+        headCatalogPath,
       );
       expect(code).toBe(0);
     } finally {
       console.log = originalLog;
       console.error = originalError;
     }
-    expect(atStart).toEqual([false, false, false]);
-    expect([existsSync(reportPath), existsSync(recheckPath), existsSync(statusPath)]).toEqual([false, false, false]);
+    expect(atStart).toEqual([false, false, false, false]);
+    expect([
+      existsSync(reportPath),
+      existsSync(recheckPath),
+      existsSync(statusPath),
+      existsSync(headCatalogPath),
+    ]).toEqual([false, false, false, false]);
+  });
+
+  test("writeRecheckHeadCatalog round-trips via readRecheckHeadCatalogCommand and skips empty slice lists", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "recheck-head-catalog-"));
+    statusDirs.push(dir);
+    const catalogPath = join(dir, "head-slices.json");
+    writeRecheckHeadCatalog(RECHECK_INPUT_DOC.headSha, [], catalogPath);
+    expect(existsSync(catalogPath)).toBe(false);
+
+    const slice = {
+      id: "head-ev-1",
+      headSha: RECHECK_INPUT_DOC.headSha,
+      baseSha: RECHECK_INPUT_DOC.headSha,
+      path: "src/head.ts",
+      oldPath: null,
+      kind: "current-head-window" as const,
+      oldStart: 1,
+      oldLines: [],
+      newStart: 1,
+      newLines: ["export const ok = true;"],
+      addedNewLines: [],
+      oldBlobOid: null,
+      headBlobOid: null,
+      absentAtHead: false,
+      complete: true,
+    };
+    const runtime: AgentRuntime = {
+      runReview: async () => ({
+        envelope: ENVELOPE as MstarReviewV1,
+        recheck: {
+          schema: "mstar.recheck/v1",
+          headSha: RECHECK_INPUT_DOC.headSha,
+          results: [],
+        },
+        recheckHeadSlices: [slice],
+        report: null,
+      }),
+    };
+    const recheckPath = join(dir, "recheck.json");
+    const statusPath = join(dir, "status.json");
+    const inputPath = writeInput({ capabilityHosts: OMP_HOSTS, recheck: RECHECK_INPUT_DOC });
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = () => {};
+    console.error = () => {};
+    try {
+      const code = await main(
+        ["--level", "quick", "--input", inputPath, "--recheck-out", recheckPath],
+        runtime,
+        async () => encodeCredentialPayload({}),
+        statusPath,
+        undefined,
+        undefined,
+        undefined,
+        catalogPath,
+      );
+      expect(code).toBe(0);
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+
+    const proc = Bun.spawn(["sh", "-c", readRecheckHeadCatalogCommand(catalogPath)]);
+    const stdout = await new Response(proc.stdout).text();
+    expect(await proc.exited).toBe(0);
+    const trimmed = stdout.trimEnd();
+    expect(trimmed.slice(trimmed.lastIndexOf("\n") + 1).trim()).toBe("0");
+    expect(JSON.parse(trimmed.slice(0, trimmed.lastIndexOf("\n")))).toEqual({
+      schema: "mstar.recheck-head-catalog/v1",
+      headSha: RECHECK_INPUT_DOC.headSha,
+      slices: [slice],
+    });
   });
 
   test("a side-channel path that cannot be cleared is a hard exit (exit 1, no run)", async () => {

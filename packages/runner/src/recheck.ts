@@ -655,10 +655,11 @@ function recheckStructuredData(single: Partial<StructuredSubagentResult["result"
   );
 }
 
-/** What the seat always resolves: the document (or null), the attributable status, and each round's settled usage slice. */
+/** What the seat always resolves: the document (or null), the attributable status, any runner-supplemented HEAD slices, and each round's settled usage slice. */
 export type RecheckSeatResult = {
   doc: RecheckDoc | null;
   status: RecheckStatus;
+  headSlices?: EvidenceSlice[];
   usages?: SubagentUsageSource[];
 };
 
@@ -736,6 +737,7 @@ export async function runRecheckSeat(input: {
     input.worktreePath === undefined
       ? input.input
       : supplementHeadEvidence(input.input, input.worktreePath);
+  const headSlices = supplemented.evidence.slice(input.input.evidence.length);
   const ask = fitRecheckInput(supplemented, assignmentMaxBytes);
   if (!ask.ok) {
     const error = redactedStatusError(
@@ -822,6 +824,7 @@ export async function runRecheckSeat(input: {
     return {
       doc: gate.doc,
       status: recheckRoundStatus(gate, ask.input.targets.length, headSha),
+      ...(headSlices.length > 0 ? { headSlices } : {}),
       ...(usage === undefined ? {} : { usages: [usage] }),
     };
   };

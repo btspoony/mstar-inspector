@@ -1663,6 +1663,9 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         envelope,
         recheck: settled?.doc ?? null,
         ...(settled !== null ? { recheckStatus: settled.status } : {}),
+        ...(settled?.headSlices !== undefined && settled.headSlices.length > 0
+          ? { recheckHeadSlices: settled.headSlices }
+          : {}),
         report,
         ...(appliedModel === undefined ? {} : { appliedModel }),
         tokenUsage,
@@ -2081,6 +2084,9 @@ export const ompAgentRuntime: AgentRuntime = {
         ...(coverage === undefined ? {} : { coverage }),
         recheck: settled?.doc ?? null,
         ...(settled !== null ? { recheckStatus: settled.status } : {}),
+        ...(settled?.headSlices !== undefined && settled.headSlices.length > 0
+          ? { recheckHeadSlices: settled.headSlices }
+          : {}),
         report,
         ...(appliedModel === undefined ? {} : { appliedModel }),
         tokenUsage: runTokenUsage(
