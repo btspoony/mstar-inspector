@@ -26,7 +26,7 @@ function seedSubscription(db: TestD1, planId: string): void {
 const SHAPES = [
   { plan: null, planId: "free", includedMembers: 5, sharedBotAllowed: false, appsPerWorkspace: 1 },
   { plan: "free", planId: "free", includedMembers: 5, sharedBotAllowed: false, appsPerWorkspace: 1 },
-  { plan: "pro", planId: "pro", includedMembers: 5, sharedBotAllowed: true, appsPerWorkspace: 10 },
+  { plan: "pro", planId: "pro", includedMembers: null, sharedBotAllowed: true, appsPerWorkspace: 10 },
   {
     plan: "unlimited",
     planId: "unlimited",
@@ -265,6 +265,15 @@ describe("checkEntitlement — member-slot", () => {
     const db = migrated({ ...SHAPES[3]! });
     const verdict = await checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "member-slot", seats: 600 });
     expect(verdict.ok).toBe(true);
+    expect(verdict.plan.includedMembers).toBeNull();
+    db.raw.close();
+  });
+
+  test("pro's null seat limit is no cap: past five seats is allowed with no refusal", async () => {
+    const db = migrated(SHAPES[2]!);
+    const verdict = await checkEntitlement({ db, mode: "saas", workspaceId: WS, kind: "member-slot", seats: 600 });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.plan.id).toBe("pro");
     expect(verdict.plan.includedMembers).toBeNull();
     db.raw.close();
   });

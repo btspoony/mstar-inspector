@@ -135,7 +135,7 @@ describe("resolveWorkspacePlan", () => {
     expect(await resolveWorkspacePlan(db, "default", "saas")).toEqual({
       id: "pro",
       name: "Pro",
-      includedMembers: 5,
+      includedMembers: null,
       sharedBotAllowed: true,
       appsPerWorkspace: 5,
     });
@@ -545,6 +545,30 @@ describe("in-write guards", () => {
     ).toBe(1);
     db.raw.close();
   });
+
+  test("pro's null seat limit admits the invite a five-seat plan refuses", async () => {
+    const db = createMigratedTestD1();
+    for (let i = 0; i < 5; i += 1) {
+      seedUser(db, `u${i}`, `user${i}`);
+      seedMembership(db, "default", `u${i}`);
+    }
+    seedSubscription(db, "default", "pro");
+
+    const created = await createInvite(db, {
+      workspaceId: "default",
+      login: "newcomer",
+      role: "member",
+      invitedBy: "u0",
+      now: TS,
+      expiresAt: "2026-10-24T00:05:00.000Z",
+    }, "saas");
+
+    expect(created.status).toBe("pending");
+    expect(
+      db.raw.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM workspace_invites").get()?.n ?? 0,
+    ).toBe(1);
+    db.raw.close();
+  });
 });
 
 describe("refusals", () => {
@@ -642,14 +666,13 @@ describe("migration 0032 (unlimited plan)", () => {
     const db = createMigratedTestD1();
     const seeded = {
       monthly_price_cents: null,
-      included_members: 5,
       extra_member_price_cents: null,
       created_at: "2026-10-24T00:00:00.000Z",
     };
 
     expect(db.raw.prepare("SELECT * FROM plans WHERE id <> 'unlimited' ORDER BY id").all()).toEqual([
-      { ...seeded, id: "free", name: "Free", monthly_price_cents: 0, apps_per_workspace: 1, shared_bot_allowed: 0 },
-      { ...seeded, id: "pro", name: "Pro", apps_per_workspace: 10, shared_bot_allowed: 1 },
+      { ...seeded, id: "free", name: "Free", monthly_price_cents: 0, included_members: 5, apps_per_workspace: 1, shared_bot_allowed: 0, sellable: 1 },
+      { ...seeded, id: "pro", name: "Pro", included_members: null, apps_per_workspace: 10, shared_bot_allowed: 1, sellable: 1 },
     ]);
 
     expect(

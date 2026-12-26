@@ -7,28 +7,34 @@ Plan catalogue, nullable seat limits, membership-based free slots, and SaaS/self
 ## Current state
 ### 1. Plan catalogue
 
-`plans` has eight columns: `id`, `name`, `monthly_price_cents`,
+`plans` has nine columns: `id`, `name`, `monthly_price_cents`,
 `included_members`, `extra_member_price_cents`, `apps_per_workspace`,
-`created_at` and `shared_bot_allowed`. This is the schema from
+`created_at`, `shared_bot_allowed` and `sellable`. This is the schema from
 `0032_unlimited_plan.sql` after `0061_plan_shared_bot_allowed.sql` adds the
-capability and `0063_quota_profiles.sql` drops the two consumption columns.
+capability, `0063_quota_profiles.sql` drops the two consumption columns and
+`0180_pro_unlimited_members.sql` adds `sellable INTEGER NOT NULL DEFAULT 0
+CHECK (sellable IN (0, 1))` and sets `pro.included_members` to NULL.
 Entitlement decisions read two of those columns directly — `included_members`
 and `shared_bot_allowed`. `apps_per_workspace` is the live App cap for every
 plan except `free` and `pro`, whose cap is resolved elsewhere (below).
+`sellable` is the commercial sale predicate, not an entitlement: `free` and
+`pro` are sellable (`1`), the operator-only `unlimited` tier is not (`0`).
 
-NULL on a nullable limit means unlimited: for example, the `unlimited` row's
-`included_members` and `apps_per_workspace` are NULL. Migration
-`0032_unlimited_plan.sql` makes `included_members` nullable before inserting
-that row. Migration `0063_quota_profiles.sql` drops `platform_key_limit` and
-`reviews_included`; monthly consumption ceilings instead live in
-`quota_profile_plans.monthly_rp`, where a present NULL is unlimited and an
-absent plan row is a configuration error.
+NULL on a nullable limit means unlimited: the `pro` and `unlimited` rows'
+`included_members` and the `unlimited` row's `apps_per_workspace` are NULL.
+Migration `0032_unlimited_plan.sql` makes `included_members` nullable before
+inserting the `unlimited` row; migration `0180_pro_unlimited_members.sql`
+sets `pro.included_members` to NULL (unlimited members) while `free` keeps
+its 5-member cap. Migration `0063_quota_profiles.sql` drops
+`platform_key_limit` and `reviews_included`; monthly consumption ceilings
+instead live in `quota_profile_plans.monthly_rp`, where a present NULL is
+unlimited and an absent plan row is a configuration error.
 
-| id | included_members | apps_per_workspace | shared_bot_allowed | meaning |
-|----|------------------|--------------------|--------------------|---------|
-| `free` | 5 | 1 | 0 | SaaS default for a newly created workspace |
-| `pro` | 5 | 10 | 1 | SaaS sellable tier; seeded limits |
-| `unlimited` | NULL | NULL | 1 | no seat or App cap; assigned to every self-hosted workspace |
+| id | included_members | sellable | apps_per_workspace | shared_bot_allowed | meaning |
+|----|------------------|----------|--------------------|--------------------|---------|
+| `free` | 5 | 1 | 1 | 0 | SaaS default for a newly created workspace; capped at five members |
+| `pro` | NULL | 1 | 10 | 1 | SaaS sellable tier; unlimited members |
+| `unlimited` | NULL | 0 | NULL | 1 | no seat or App cap; non-sellable, assigned to every self-hosted workspace |
 
 `shared_bot_allowed` (migration `0061_plan_shared_bot_allowed.sql`) is a
 capability, not a quota: the column is `NOT NULL DEFAULT 0`, so NULL is never
@@ -73,7 +79,7 @@ edit `plans` rows.
 
 `PlanLimits.includedMembers` is `number | null`:
 
-- `null` → no seat cap. The `member-slot` verdict is always `ok`.
+- `null` → no seat cap (the seeded value for `pro` and `unlimited`). The `member-slot` verdict is always `ok`.
 - `number` → existing rule: members + live pending invites `< limit`.
 
 `PlanLimits.sharedBotAllowed` is the resolved shared-bot capability (a boolean;
@@ -97,8 +103,8 @@ limit therefore short-circuits BEFORE the bind: when
 numeric path's SQL text is unchanged.
 
 The refusal functions in `src/dashboard/entitlement.ts` name
-the plan's actual limit; for an unlimited plan the refusal is unreachable and
-must not be produced.
+the plan's actual limit; for a plan with a null seat limit (`pro`, `unlimited`)
+the refusal is unreachable and must not be produced.
 
 ### 3. Free-workspace slot (unchanged rule)
 

@@ -53,6 +53,7 @@ type PlanRow = {
   included_members: number | null;
   apps_per_workspace: number | null;
   shared_bot_allowed: number;
+  sellable: number;
 };
 
 type CatalogRow = {
@@ -60,7 +61,7 @@ type CatalogRow = {
   plan_id: string;
   effective_from: string;
   price_cents: number | null;
-  included_members: number;
+  included_members: number | null;
   apps_per_workspace: number | null;
   shared_bot_allowed: number;
   included_credit_micros: number | null;
@@ -77,7 +78,7 @@ const CATALOG_COLUMNS = `id, plan_id, effective_from, price_cents, included_memb
 /** The plan-derived terms: frozen once the first snapshot captures them. */
 type PlanTerms = {
   priceCents: number | null;
-  includedMembers: number;
+  includedMembers: number | null;
   appsPerWorkspace: number | null;
   sharedBotAllowed: boolean;
 };
@@ -153,15 +154,16 @@ function includedCreditMicros(
 }
 
 /**
- * The plan-derived terms in force. A NULL seat cap is not a sold term — the
- * non-commercial operator tier has no snapshot — so it refuses here rather than
- * freezing a row nothing can interpret. The commercial `plans` UPDATE/DELETE
- * trigger is what keeps these terms stable after the first snapshot.
+ * The plan-derived terms in force. A non-sellable plan — the non-commercial
+ * operator tier — has no snapshot, so it refuses here rather than freezing a
+ * row nothing can interpret; `included_members = NULL` is a sold unlimited
+ * seat cap. The `plans` UPDATE/DELETE trigger is what keeps these terms stable
+ * after the first snapshot.
  */
 async function derivePlanTerms(db: D1Like, planId: string): Promise<PlanTerms> {
   const plan = await db
     .prepare(
-      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed
+      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed, sellable
          FROM plans WHERE id = ?1`,
     )
     .bind(planId)
@@ -169,9 +171,9 @@ async function derivePlanTerms(db: D1Like, planId: string): Promise<PlanTerms> {
   if (plan === null) {
     throw new Error(`billing catalog has no plan '${planId}'`);
   }
-  if (plan.included_members === null) {
+  if (plan.sellable !== 1) {
     throw new Error(
-      `billing catalog cannot snapshot plan '${planId}': plans.included_members is NULL, and a non-commercial tier publishes no sold seat cap`,
+      `billing catalog cannot snapshot plan '${planId}': plans.sellable is not 1, and a non-commercial tier publishes no sold snapshot`,
     );
   }
   return {
@@ -459,8 +461,8 @@ export async function planCatalogMaterializationForQuota(
   const nowIso = now.toISOString();
   const plans = await db
     .prepare(
-      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed
-         FROM plans WHERE included_members IS NOT NULL ORDER BY id`,
+      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed, sellable
+         FROM plans WHERE sellable = 1 ORDER BY id`,
     )
     .all<PlanRow>();
   const versions: MaterializedCatalogPlan[] = [];
@@ -817,7 +819,7 @@ type BillingCatalogQuote = {
  * here would freeze a plan before publication. The plan row's own
  * `monthly_price_cents` is not the sale predicate: a first inactive snapshot
  * freezes it NULL, and a later active snapshot makes the plan sellable again.
- * The operator-only tier has no sold seat cap and is never a catalog plan.
+ * The operator-only tier is not sellable and is never a catalog plan.
  */
 export async function quoteBillingCatalog(
   db: D1Like,
@@ -830,7 +832,7 @@ export async function quoteBillingCatalog(
   const rows = await db
     .prepare(
       `SELECT id, name FROM plans
-        WHERE included_members IS NOT NULL
+        WHERE sellable = 1
         ORDER BY id`,
     )
     .all<{ id: string; name: string }>();
@@ -862,7 +864,7 @@ export async function quoteBillingPlan(
   const sellable = await db
     .prepare(
       `SELECT 1 AS sellable FROM plans
-        WHERE id = ?1 AND included_members IS NOT NULL`,
+        WHERE id = ?1 AND sellable = 1`,
     )
     .bind(planId)
     .first<{ sellable: number }>();
@@ -1068,7 +1070,7 @@ function sameCatalogTerms(row: CatalogRow, terms: CatalogTerms): boolean {
 async function readPlanRow(db: D1Like, planId: string): Promise<PlanRow | null> {
   return db
     .prepare(
-      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed
+      `SELECT id, monthly_price_cents, included_members, apps_per_workspace, shared_bot_allowed, sellable
          FROM plans WHERE id = ?1`,
     )
     .bind(planId)
@@ -1228,7 +1230,7 @@ export async function applyBillingCatalogSnapshot(
         let unchanged = 0;
         for (const plan of snapshot.plans) {
           const planRow = await readPlanRow(db, plan.planId);
-          if (planRow === null || planRow.included_members === null) {
+          if (planRow === null || planRow.sellable !== 1) {
             ignored.push(plan.planId);
             continue;
           }
@@ -1279,7 +1281,7 @@ export async function applyBillingCatalogSnapshot(
 
     for (const plan of snapshot.plans) {
       const planRow = await readPlanRow(db, plan.planId);
-      if (planRow === null || planRow.included_members === null) {
+      if (planRow === null || planRow.sellable !== 1) {
         ignored.push(plan.planId);
         continue;
       }

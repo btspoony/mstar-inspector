@@ -253,7 +253,7 @@ async function resolveCatalogVersion(
         plan_id: string;
         effective_from: string;
         price_cents: number | null;
-        included_members: number;
+        included_members: number | null;
         apps_per_workspace: number | null;
         shared_bot_allowed: number;
         included_credit_micros: number | null;

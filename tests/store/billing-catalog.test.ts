@@ -138,8 +138,8 @@ describe("the initial snapshot is derived from plans within the clock skew", () 
     database.raw
       .prepare(
         `INSERT INTO plans (id, name, monthly_price_cents, included_members, extra_member_price_cents,
-                            apps_per_workspace, created_at)
-         VALUES ('legacy', 'Legacy', NULL, 5, NULL, NULL, ?1)`,
+                            apps_per_workspace, created_at, sellable)
+         VALUES ('legacy', 'Legacy', NULL, 5, NULL, NULL, ?1, 1)`,
       )
       .run(AT);
     insertProfile(database, {
@@ -180,8 +180,8 @@ describe("the initial snapshot is derived from plans within the clock skew", () 
     database.raw
       .prepare(
         `INSERT INTO plans (id, name, monthly_price_cents, included_members, extra_member_price_cents,
-                            apps_per_workspace, created_at)
-         VALUES ('ghost', 'Ghost', 100, 5, NULL, 1, ?1)`,
+                            apps_per_workspace, created_at, sellable)
+         VALUES ('ghost', 'Ghost', 100, 5, NULL, 1, ?1, 1)`,
       )
       .run(AT);
 
@@ -191,13 +191,13 @@ describe("the initial snapshot is derived from plans within the clock skew", () 
     expect(catalogRows(database)).toHaveLength(0);
   });
 
-  test("an unknown plan and a plan without a sold seat cap are refused", async () => {
+  test("an unknown plan and a plan that is not sellable are refused", async () => {
     const database = db();
     await expect(ensureBillingCatalogSnapshot(database, "nope", AT, NOW)).rejects.toThrow(/no plan 'nope'/);
     // The seeded `unlimited` tier is the operator-only non-commercial state:
-    // NULL seats are not a sold term, so it has no snapshot at all.
+    // `plans.sellable` is 0, so it has no snapshot at all.
     await expect(ensureBillingCatalogSnapshot(database, "unlimited", AT, NOW)).rejects.toThrow(
-      /included_members is NULL/,
+      /plans\.sellable is not 1/,
     );
   });
 
@@ -601,17 +601,18 @@ function insertHistoricalSnapshot(
 ): void {
   database.raw
     .prepare(
-      `INSERT INTO billing_catalog_versions (
+       `INSERT INTO billing_catalog_versions (
          id, plan_id, effective_from, price_cents, included_members,
          apps_per_workspace, shared_bot_allowed, included_credit_micros,
          credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-       ) VALUES (?, ?, ?, ?, 5, ?, 1, ?, 0, 20, 500, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 0, 20, 500, ?)`,
     )
     .run(
       `${planId}:${effectiveFrom}`,
       planId,
       effectiveFrom,
       priceCents,
+      planId === "free" ? 5 : null,
       planId === "free" ? 0 : 10,
       planId === "free" ? 100_000_000 : 1_000_000_000,
       effectiveFrom,
@@ -653,7 +654,7 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       .get(`pro:${AT}`) as Record<string, unknown>;
     expect(pro).toEqual({
       price_cents: 2000,
-      included_members: 5,
+      included_members: null,
       apps_per_workspace: 10,
       shared_bot_allowed: 1,
       included_credit_micros: 1_000_000_000,
@@ -661,6 +662,10 @@ describe("applyBillingCatalogSnapshot merges the signed catalog with Inspector t
       rp_per_credit: 20,
       byok_rate_bps: 500,
       created_at: SYNC_NOW.toISOString(),
+    });
+    expect(await quoteBillingPlan(database, "pro", AT)).toMatchObject({
+      id: `pro:${AT}`,
+      includedMembers: null,
     });
     expect(
       database.raw.query("SELECT monthly_price_cents AS price FROM plans WHERE id = 'pro'").get(),

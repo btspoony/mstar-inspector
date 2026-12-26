@@ -226,7 +226,7 @@ function appliedAt(db: TestD1, periodStart: string): number {
 function enableLatePro(db: TestD1): void {
   db.raw
     .prepare(
-      "INSERT INTO plans (id, name, monthly_price_cents, included_members, created_at) VALUES ('late-pro', 'Late Pro', NULL, 5, ?)",
+      "INSERT INTO plans (id, name, monthly_price_cents, included_members, created_at, sellable) VALUES ('late-pro', 'Late Pro', NULL, 5, ?, 1)",
     )
     .run(new Date().toISOString());
   for (const profileId of ["quota-v1", "quota-v2-large-base"]) {

@@ -381,7 +381,7 @@ describe("invite creation member cap", () => {
     expect(pendingInvites(db)).toBe(1);
   });
 
-  test("a pro workspace is capped at five too", async () => {
+  test("a pro workspace is uncapped: the invite past five is created with no seat refusal", async () => {
     const { db, users } = fixture();
     const ts = new Date().toISOString();
     db.raw
@@ -392,9 +392,8 @@ describe("invite creation member cap", () => {
     use(db);
     await seedLiveInvite(db, users.owner);
     const res = await request(INVITES, "dana", { method: "POST", body: "login=ada" });
-    expect(res.status).toBe(409);
-    expect(await res.text()).toBe(MEMBER_CAP_REFUSAL);
-    expect(pendingInvites(db)).toBe(1);
+    expect(res.status).toBe(200);
+    expect(pendingInvites(db)).toBe(2);
   });
 
   test("an unlimited workspace's invite path writes with no seat refusal", async () => {
@@ -641,6 +640,35 @@ describe("invite accept (AC3)", () => {
     );
     expect(memberRows(db)).toBe(5);
     expect(inviteStatus(db, invite.id)).toBe("pending");
+  });
+
+  test("a pro workspace's pending invite accepts past the free five-member cap", async () => {
+    const { db, users } = fixture();
+    const ts = new Date().toISOString();
+    db.raw
+      .prepare(
+        "INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end) VALUES (?, 'pro', 'active', ?, ?, '2099-01-01T00:00:00.000Z')",
+      )
+      .run(WORKSPACE, ts, ts);
+    const invite = await createInvite(db, {
+      workspaceId: WORKSPACE,
+      login: "hubot",
+      role: "member",
+      invitedBy: users.owner,
+      now: ts,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }, "saas");
+    seedMembership(db, WORKSPACE, seedUser(db, "fifth"), "member");
+    seedMembership(db, WORKSPACE, seedUser(db, "sixth"), "member");
+    seedUser(db, "hubot");
+    use(db);
+
+    const res = await request(`/dashboard/acme/api/members/invites/${invite.id}/accept`, "hubot", {
+      method: "POST",
+    });
+    expect(res.status).toBe(200);
+    expect(memberRows(db)).toBe(7);
+    expect(inviteStatus(db, invite.id)).toBe("accepted");
   });
 });
 
@@ -923,7 +951,7 @@ describe("workspace summary in the member payload", () => {
   type MembersBody = {
     workspace: {
       plan: { id: string; name: string };
-      memberLimit: number;
+      memberLimit: number | null;
       reviewAttemptsThisMonth: number;
       pendingInvites: number;
     };
@@ -966,7 +994,7 @@ describe("workspace summary in the member payload", () => {
     ]);
   });
 
-  test("an active pro subscription changes the reported plan, not the limit", async () => {
+  test("an active pro subscription reports the Pro plan with no member limit", async () => {
     const { db } = fixture();
     use(db);
     const now = new Date().toISOString();
@@ -979,7 +1007,7 @@ describe("workspace summary in the member payload", () => {
     const body = (await (await request(MEMBERS, "dana")).json()) as MembersBody;
     expect(body.workspace).toEqual({
       plan: { id: "pro", name: "Pro" },
-      memberLimit: 5,
+      memberLimit: null,
       reviewAttemptsThisMonth: 0,
       pendingInvites: 0,
     });

@@ -357,13 +357,27 @@ describe("GET /dashboard/<ref>/api/billing/catalog", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       checkoutOpen: boolean;
-      plans: Array<{ id: string; priceCents: number | null; includedCreditMicros: number | null }>;
+      plans: Array<{
+        id: string;
+        priceCents: number | null;
+        includedMembers: number | null;
+        includedCreditMicros: number | null;
+      }>;
     };
 
     expect(body.checkoutOpen).toBe(true);
     expect(body.plans.map((plan) => plan.id)).toEqual(["free", "pro"]);
-    expect(body.plans.find((plan) => plan.id === "pro")).toMatchObject({ priceCents: 2900 });
-    expect(body.plans.find((plan) => plan.id === "free")).toMatchObject({ priceCents: 900 });
+    expect(body.plans.find((plan) => plan.id === "pro")).toMatchObject({
+      priceCents: 2900,
+      includedMembers: null,
+    });
+    expect(body.plans.find((plan) => plan.id === "free")).toMatchObject({
+      priceCents: 900,
+      includedMembers: 5,
+    });
+    expect(
+      db.raw.query("SELECT included_members FROM billing_catalog_versions WHERE plan_id = 'pro'").get(),
+    ).toEqual({ included_members: null });
     for (const plan of body.plans) {
       expect(plan.includedCreditMicros).toBe(plan.id === "pro" ? 1_000_000_000 : 100_000_000);
     }
@@ -877,13 +891,13 @@ describe("POST /dashboard/<ref>/api/billing/subscription/* handoff", () => {
          id, plan_id, effective_from, price_cents, included_members,
          apps_per_workspace, shared_bot_allowed, included_credit_micros,
          credits_unlimited, rp_per_credit, byok_rate_bps, created_at
-       ) VALUES (?, 'pro', ?, 3900, 5, 10, 1, 1000000000, 0, 20, 500, ?)`,
+       ) VALUES (?, 'pro', ?, 3900, NULL, 10, 1, 1000000000, 0, 20, 500, ?)`,
       newerVersionId,
       newerFrom,
       newerFrom,
     );
     const freshQuote = await quoteBillingPlan(db, "pro", newerFrom);
-    expect(freshQuote).toMatchObject({ id: newerVersionId, priceCents: 3900 });
+    expect(freshQuote).toMatchObject({ id: newerVersionId, priceCents: 3900, includedMembers: null });
     expect(freshQuote?.id).not.toBe(first.catalogVersionId);
 
     const retryRes = await post(db, "checkout", { planId: "pro", intentKey: INTENT });

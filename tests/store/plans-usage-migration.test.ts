@@ -25,16 +25,18 @@ describe("migration 0031 (plans + workspace_subscriptions + usage_events)", () =
         apps_per_workspace: 1,
         shared_bot_allowed: 0,
         created_at: "2026-10-24T00:00:00.000Z",
+        sellable: 1,
       },
       {
         id: "pro",
         name: "Pro",
         monthly_price_cents: null,
-        included_members: 5,
+        included_members: null,
         extra_member_price_cents: null,
         apps_per_workspace: 10,
         shared_bot_allowed: 1,
         created_at: "2026-10-24T00:00:00.000Z",
+        sellable: 1,
       },
       {
         id: "unlimited",
@@ -45,6 +47,7 @@ describe("migration 0031 (plans + workspace_subscriptions + usage_events)", () =
         apps_per_workspace: null,
         shared_bot_allowed: 1,
         created_at: "2026-10-25T00:00:00.000Z",
+        sellable: 0,
       },
     ]);
     db.raw.close();
