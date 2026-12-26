@@ -127,6 +127,7 @@ import {
   PUBLICATION_HANDOFF_PHASES,
   markPublicationFailed,
   readLineBatchState,
+  recordLineDiscoveryFailure,
   recordPublicationProof,
   recordLineDispatchIntent,
   rearmPublicationFromTrigger,
@@ -286,6 +287,8 @@ import {
   buildRevalidatedSection,
   filterLineCommentFindings,
   dispatchFactOfSendFailure,
+  isDeterministicReviewValidationRejection,
+  isLineCommentSendRefusal,
   PreparedSendRejected,
   PublicationAuthorityUnavailable,
   PublicationDeadlineSpent,
@@ -7166,6 +7169,7 @@ async function publishPhase(
       }
     } else {
       let outcome: "sent" | "refused" | "unknown" = "unknown";
+      let terminalRefusal = false;
       try {
         const postedLine = await commenter.postLineComments({
           ...lineInput,
@@ -7194,7 +7198,8 @@ async function publishPhase(
           );
         }
       } catch (err) {
-        outcome = err instanceof PreparedSendRejected || err instanceof PublicationDeadlineSpent ? "refused" : "unknown";
+        terminalRefusal = isDeterministicReviewValidationRejection(err);
+        outcome = isLineCommentSendRefusal(err) ? "refused" : "unknown";
         const detail = err instanceof Error ? err.message : String(err);
         deps.log.warn(
           { ...fields, line_comments_fallback: true },
@@ -7223,6 +7228,32 @@ async function publishPhase(
               "line_comments",
               "line_fallback",
               `dispatch release failed: ${detail}`,
+            );
+          }
+        }
+        if (terminalRefusal) {
+          try {
+            const captures = (await readLineBatchState(deps.env.DB, stagedId)).captures;
+            const settled = await recordLineDiscoveryFailure(deps.env.DB, stagedId, "refused", captures, Date.now(), 1);
+            if (settled !== null && settled.unresolvable) {
+              deps.log.warn(
+                { ...fields, line_comments_fallback: true },
+                "line-comment batch deterministically refused (HTTP 422) — retired with reason=refused; no discovery pass or resend will follow",
+              );
+              emitPublicationRecorded(deps, attemptId, "line_comments", "unresolvable", "refused");
+            }
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            deps.log.warn(
+              { ...fields, line_comments_fallback: true },
+              `line-comment batch retirement failed after HTTP 422 (the refusal outcome and dispatch release stand): ${detail}`,
+            );
+            emitPublicationRecorded(
+              deps,
+              attemptId,
+              "line_comments",
+              "line_fallback",
+              `batch retirement failed: ${detail}`,
             );
           }
         }

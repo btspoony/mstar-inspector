@@ -66,7 +66,7 @@ import {
 } from "../../src/pipeline/review-attempt";
 import * as reviewAttemptModule from "../../src/pipeline/review-attempt";
 import { IDEM_SUPERSEDED, kvClaimKey } from "../../src/contracts/idem";
-import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
+import { PUBLICATION_LEASE_MS, applyPublishedLifecycle, claimDegradedTarget, claimPublication, claimPublicationLease, listLineBatchRecovery, readLineBatchState, recordLineDispatchIntent, recordPublicationProof, readPublication } from "../../src/store/finding-lifecycle";
 import {
   claimAdoption,
   advanceAdoption,
@@ -979,6 +979,171 @@ describe("§7.9a condition 2 — the no-Check lane's post-apply line batch", () 
       await recordLineDispatchIntent(db as never, publicationId, "recovery-again", clock.now + PUBLICATION_LEASE_MS * 4),
     ).toBeNull();
   });
+});
+
+describe("line-comment send failure classification — deterministic 422 retires, ambiguous stays discovery-only", () => {
+  type BatchRow = {
+    phase: string;
+    holder: string | null;
+    lease_until_ms: number | null;
+    line_dispatch_ms: number | null;
+    line_discovery_attempts: number;
+    line_unresolvable_ms: number | null;
+    line_unresolvable_reason: string | null;
+  };
+
+  function batchRow(db: TestD1, id: string): BatchRow {
+    return db.raw
+      .prepare(
+        `SELECT phase, holder, lease_until_ms, line_dispatch_ms, line_discovery_attempts,
+                line_unresolvable_ms, line_unresolvable_reason
+           FROM review_publications WHERE id = ?`,
+      )
+      .get(id) as BatchRow;
+  }
+
+  async function collectedLinePublication(): Promise<{ db: TestD1; ref: AttemptRef; publicationId: string }> {
+    const { deps, db } = await makeDeps();
+    const payload = makePayload();
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const ref = makeRef(payload);
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+    const { deps: reviewing } = await makeDeps({ db });
+    await reviewAttempt(reviewing, ref, prepared);
+    const { deps: collecting } = await makeDeps({ db });
+    const collected = await collectAttempt(collecting, ref, prepared);
+    if (collected.kind !== "collected") throw new Error(`collect did not hand off: ${collected.kind}`);
+    return { db, ref, publicationId: collected.collected.publicationId };
+  }
+
+  function countingReviewer() {
+    const seen = { factory: 0, discovered: 0, sent: 0 };
+    const reviewer = async () => {
+      seen.factory += 1;
+      return {
+        kind: "ok" as const,
+        paused: false,
+        botLogin: "acme-inspector[bot]",
+        githubAppId: 424242,
+        reviewer: {
+          planReviewUpsert: async () => {
+            throw new Error("planReviewUpsert not expected");
+          },
+          postPreparedReview: async () => {
+            throw new Error("postPreparedReview not expected");
+          },
+          postPreparedDegraded: async () => {
+            throw new Error("postPreparedDegraded not expected");
+          },
+          postLineComments: async () => {
+            seen.sent += 1;
+            throw new Error("postLineComments must not be sent a second time");
+          },
+          recoverLineComments: async () => {
+            seen.discovered += 1;
+            return { posted: [], ambiguous: [], captured: false, reviewId: null };
+          },
+          listDiscussion: async () => {
+            throw new Error("listDiscussion not expected");
+          },
+          observePublication: async () => {
+            throw new Error("observePublication not expected");
+          },
+          resolveFindingThread: async () => {
+            throw new Error("resolveFindingThread not expected");
+          },
+        },
+      };
+    };
+    return { seen, reviewer };
+  }
+
+  function reconcileEnv(db: TestD1) {
+    return { DB: db as never, DASHBOARD_ENCRYPTION_KEY: TEST_KEY, REVIEW_QUEUE: { send: async () => {} } as never };
+  }
+
+  test("live HTTP 422: refused, intent released, batch terminally retired, later reconcile does nothing", async () => {
+    const { db, ref, publicationId } = await collectedLinePublication();
+    h.commenterState.lineCommentsError = Object.assign(new Error("Validation Failed: line could not be resolved"), {
+      status: 422,
+    });
+    const { deps: publishing } = await makeDeps({ db });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
+
+    const row = batchRow(db, publicationId);
+    expect(row.phase).toBe("applied");
+    expect(row.holder).toBeNull();
+    expect(row.lease_until_ms).toBeNull();
+    expect(row.line_dispatch_ms).toBeNull();
+    expect(row.line_unresolvable_ms).not.toBeNull();
+    expect(row.line_unresolvable_reason).toBe("refused");
+    expect(row.line_discovery_attempts).toBe(1);
+    expect(await listLineBatchRecovery(db as never, Date.now() + 1_000_000, 10)).toEqual([]);
+
+    const { seen, reviewer } = countingReviewer();
+    await reconcileReviewLifecycle(reconcileEnv(db), {
+      log: { warn: () => {}, info: () => {} },
+      now: () => Date.now() + PUBLICATION_LEASE_MS + 1_000,
+      reviewer,
+    });
+    expect(seen).toEqual({ factory: 0, discovered: 0, sent: 0 });
+    expect(h.commenterCalls.filter((call) => call.op === "line-comments")).toHaveLength(1);
+  });
+
+  test("live typed pre-send refusal: refused and intent released without terminal retirement", async () => {
+    const { db, ref, publicationId } = await collectedLinePublication();
+    h.commenterState.lineCommentsError = new PreparedSendRejected(
+      "line-comment batch: the publication lease is no longer held — nothing was sent",
+    );
+    const { deps: publishing } = await makeDeps({ db });
+    expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
+
+    const row = batchRow(db, publicationId);
+    expect(row.holder).toBeNull();
+    expect(row.lease_until_ms).toBeNull();
+    expect(row.line_dispatch_ms).toBeNull();
+    expect(row.line_unresolvable_ms).toBeNull();
+    expect(row.line_unresolvable_reason).toBeNull();
+  });
+
+  for (const [label, error] of [
+    ["HTTP 500", Object.assign(new Error("Server Error"), { status: 500 })],
+    ["network error", new Error("socket hang up")],
+    ["timeout", Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })],
+    ["HTTP 429", Object.assign(new Error("secondary rate limit"), { status: 429 })],
+  ] as const) {
+    test(`live ${label}: stays unknown, intent retained, reconcile only discovers and never re-sends`, async () => {
+      const { db, ref, publicationId } = await collectedLinePublication();
+      h.commenterState.lineCommentsError = error;
+      const { deps: publishing } = await makeDeps({ db });
+      expect(await publishAttempt(publishing, ref, publicationId)).toMatchObject({ outcome: { kind: "ok" } });
+
+      const afterPublish = batchRow(db, publicationId);
+      expect(afterPublish.line_dispatch_ms).not.toBeNull();
+      expect(afterPublish.line_unresolvable_ms).toBeNull();
+      expect(afterPublish.line_unresolvable_reason).toBeNull();
+      expect(h.commenterCalls.filter((call) => call.op === "line-comments")).toHaveLength(1);
+
+      h.commenterState.lineCommentsError = undefined;
+      h.commenterState.lineCommentsResult = { posted: [], ambiguous: [], captured: false, reviewId: null };
+      const { seen, reviewer } = countingReviewer();
+      await reconcileReviewLifecycle(reconcileEnv(db), {
+        log: { warn: () => {}, info: () => {} },
+        now: () => Date.now() + PUBLICATION_LEASE_MS + 1_000,
+        reviewer,
+      });
+      expect(seen.discovered).toBe(1);
+      expect(seen.sent).toBe(0);
+      expect(h.commenterCalls.filter((call) => call.op === "line-comments")).toHaveLength(1);
+      const afterReconcile = batchRow(db, publicationId);
+      expect(afterReconcile.line_dispatch_ms).toBe(afterPublish.line_dispatch_ms);
+      expect(afterReconcile.line_unresolvable_ms).toBeNull();
+    });
+  }
 });
 
 describe("§7.9a condition 1 — only a `prepared` row may be dispatched", () => {

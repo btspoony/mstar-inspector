@@ -1581,6 +1581,105 @@ describe("line-batch discovery bound — an unmatchable batch stops starving new
 
     expect(await listLineBatchRecovery(db, T0 + 3_000, RECONCILE_DEFAULTS.lifecycleSelectLimit)).toHaveLength(1);
   });
+
+  test("a deterministic HTTP 422 send is refused, released and terminally retired — next pass selects nothing", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db, APP);
+    await seedAppliedLineBatch(db, { id: "pub-422", appliedAgeMs: 100_000, dispatched: false });
+
+    const calls = { sent: 0, discovered: 0 };
+    const reviewer = async () =>
+      okResolution({
+        postLineComments: async () => {
+          calls.sent += 1;
+          throw Object.assign(new Error("Validation Failed: line could not be resolved"), { status: 422 });
+        },
+        recoverLineComments: async () => {
+          calls.discovered += 1;
+          return { posted: [], ambiguous: [], captured: false, reviewId: null };
+        },
+      });
+    const { warns, log } = recordingLog();
+    const pending: Promise<unknown>[] = [];
+    await reconcileReviewLifecycle(asEnv(db), {
+      now: () => T0,
+      reviewer,
+      log,
+      waitUntil: (promise) => void pending.push(promise),
+    });
+    await Promise.all(pending);
+
+    expect(calls).toEqual({ sent: 1, discovered: 0 });
+    expect(batchColumns(db, "pub-422")).toEqual({
+      line_dispatch_ms: null,
+      line_discovery_attempts: 1,
+      line_unresolvable_ms: T0,
+      line_unresolvable_reason: "refused",
+    });
+    const lease = db.raw
+      .prepare(`SELECT holder, lease_until_ms FROM review_publications WHERE id = ?`)
+      .get("pub-422") as { holder: string | null; lease_until_ms: number | null };
+    expect(lease).toEqual({ holder: null, lease_until_ms: null });
+    const reported = warns.filter((warn) => warn.event === "ops_lifecycle_line_unresolvable");
+    expect(reported).toHaveLength(1);
+    expect(reported[0]!.detail).toContain("publication=pub-422");
+    expect(reported[0]!.detail).toContain("reason=refused");
+    expect(publicationFactsOf(db)).toContainEqual({
+      attempt_id: DEFAULT_ADMITTED_ATTEMPT,
+      lane: "line",
+      outcome: "unresolvable",
+    });
+    expect(await listLineBatchRecovery(db, T0 + 1, RECONCILE_DEFAULTS.lifecycleSelectLimit)).toEqual([]);
+
+    await reconcileReviewLifecycle(asEnv(db), { now: () => T0 + 1_000, reviewer, log });
+    expect(calls).toEqual({ sent: 1, discovered: 0 });
+    expect(warns.filter((warn) => warn.event === "ops_lifecycle_line_unresolvable")).toHaveLength(1);
+  });
+
+  for (const [label, error] of [
+    ["HTTP 500", Object.assign(new Error("Server Error"), { status: 500 })],
+    ["network error", new Error("socket hang up")],
+    ["timeout", Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })],
+    ["HTTP 429", Object.assign(new Error("secondary rate limit"), { status: 429 })],
+  ] as const) {
+    test(`reconcile ${label}: stays unknown, intent retained, next pass only discovers and never re-sends`, async () => {
+      const db = createMigratedTestD1();
+      seedApp(db, APP);
+      await seedAppliedLineBatch(db, { id: "pub-ambiguous", appliedAgeMs: 100_000, dispatched: false });
+
+      const calls = { sent: 0, discovered: 0 };
+      const reviewer = async () =>
+        okResolution({
+          postLineComments: async () => {
+            calls.sent += 1;
+            throw error;
+          },
+          recoverLineComments: async () => {
+            calls.discovered += 1;
+            return { posted: [], ambiguous: [], captured: false, reviewId: null, failure: "marker-missing" };
+          },
+        });
+      await reconcileReviewLifecycle(asEnv(db), { now: () => T0, reviewer, log: SILENT_LOG });
+      expect(calls).toEqual({ sent: 1, discovered: 0 });
+      expect(batchColumns(db, "pub-ambiguous")).toMatchObject({
+        line_dispatch_ms: T0,
+        line_discovery_attempts: 0,
+        line_unresolvable_ms: null,
+        line_unresolvable_reason: null,
+      });
+
+      await reconcileReviewLifecycle(asEnv(db), {
+        now: () => T0 + PUBLICATION_LEASE_MS + 1_000,
+        reviewer,
+        log: SILENT_LOG,
+      });
+      expect(calls).toEqual({ sent: 1, discovered: 1 });
+      expect(batchColumns(db, "pub-ambiguous")).toMatchObject({
+        line_dispatch_ms: T0,
+        line_unresolvable_ms: null,
+      });
+    });
+  }
 });
 
 describe("thread lane — retry, backoff, give-up (real §7.5 surface)", () => {

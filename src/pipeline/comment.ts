@@ -1187,19 +1187,8 @@ export class PublicationDispatchDrift extends PreparedSendRejected {
   }
 }
 
-/**
- * The dispatch fact one send attempt durably proved (recovery architecture
- * §3.2). Only a response the Worker RECEIVED (any status, a 502 included)
- * proves a completed exchange: quiescent, but still no statement about whether
- * the comment exists. Every other failure is `possibly-sent`. An error NAME is
- * not an explicit per-request termination proof, so no failed send is
- * classified `timeout` (that state is reserved for a future transport-level
- * proof bound to the request); guessing here would re-open blind resends.
- */
-export function dispatchFactOfSendFailure(
-  error: unknown,
-): { state: PublicationDispatchState; evidence: string } {
-  const message = error instanceof Error ? error.message : String(error);
+/** The HTTP status carried by `error`, its `response`, or its `cause` chain. */
+function httpStatusOfError(error: unknown): number | null {
   let status: number | null = null;
   let current: unknown = error;
   for (let depth = 0; depth < 4 && status === null; depth += 1) {
@@ -1214,6 +1203,46 @@ export function dispatchFactOfSendFailure(
     }
     current = "cause" in current ? current.cause : undefined;
   }
+  return status;
+}
+
+/**
+ * A completed HTTP 422 from `pulls.createReview` is GitHub's atomic validation
+ * rejection: no review (and therefore no line comment) was created, so the
+ * whole batch is deterministically refused rather than possibly-sent.
+ */
+export function isDeterministicReviewValidationRejection(error: unknown): boolean {
+  return httpStatusOfError(error) === 422;
+}
+
+/**
+ * Whether a line-comment send failure is a definitive refusal (typed pre-send
+ * stop or deterministic 422) rather than an ambiguous unknown send. Callers
+ * classify `outcome = "refused"` on true; only the deterministic 422 path also
+ * retires the batch terminally.
+ */
+export function isLineCommentSendRefusal(error: unknown): boolean {
+  return (
+    error instanceof PreparedSendRejected ||
+    error instanceof PublicationDeadlineSpent ||
+    isDeterministicReviewValidationRejection(error)
+  );
+}
+
+/**
+ * The dispatch fact one send attempt durably proved (recovery architecture
+ * §3.2). Only a response the Worker RECEIVED (any status, a 502 included)
+ * proves a completed exchange: quiescent, but still no statement about whether
+ * the comment exists. Every other failure is `possibly-sent`. An error NAME is
+ * not an explicit per-request termination proof, so no failed send is
+ * classified `timeout` (that state is reserved for a future transport-level
+ * proof bound to the request); guessing here would re-open blind resends.
+ */
+export function dispatchFactOfSendFailure(
+  error: unknown,
+): { state: PublicationDispatchState; evidence: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  const status = httpStatusOfError(error);
   if (status !== null) return { state: "completed", evidence: `HTTP ${status}: ${message}` };
   return { state: "possibly-sent", evidence: `no completed exchange observed: ${message}` };
 }
@@ -1957,11 +1986,14 @@ function bSidePath(target: string): string | null {
  *
  * Hunk bodies are consumed by COUNT (old-side and new-side line tallies
  * from the header), not by prefix guessing — an added content line starting
- * with `++ ` can otherwise masquerade as a `+++ ` file header.
+ * with `++ ` can otherwise masquerade as a `+++ ` file header. A hunk's range
+ * is recorded ONLY once its body counts reach zero: a bounded overflow prefix
+ * truncated mid-hunk proves nothing about that incomplete trailing hunk.
  */
 export function parseDiffHunkRanges(diff: string): Map<string, Array<[number, number]>> {
   const rangesByPath = new Map<string, Array<[number, number]>>();
   let current: Array<[number, number]> | null = null;
+  let pending: { ranges: Array<[number, number]>; range: [number, number] } | null = null;
   let remainingOld = 0;
   let remainingNew = 0;
   for (const line of diff.split("\n")) {
@@ -1969,6 +2001,10 @@ export function parseDiffHunkRanges(diff: string): Map<string, Array<[number, nu
       const marker = line.charAt(0);
       if (marker === " " || marker === "-") remainingOld -= 1;
       if (marker === " " || marker === "+") remainingNew -= 1;
+      if (remainingOld <= 0 && remainingNew <= 0 && pending !== null) {
+        pending.ranges.push(pending.range);
+        pending = null;
+      }
       continue;
     }
     if (line.startsWith("diff --git ")) {
@@ -1994,9 +2030,14 @@ export function parseDiffHunkRanges(diff: string): Map<string, Array<[number, nu
     if (hunk !== null) {
       const newStart = Number(hunk[3]);
       const newCount = hunk[4] === undefined ? 1 : Number(hunk[4]);
-      current.push([newStart, newStart + newCount - 1]);
       remainingOld = hunk[2] === undefined ? 1 : Number(hunk[2]);
       remainingNew = newCount;
+      const range: [number, number] = [newStart, newStart + newCount - 1];
+      if (remainingOld <= 0 && remainingNew <= 0) {
+        current.push(range);
+      } else {
+        pending = { ranges: current, range };
+      }
     }
   }
   return rangesByPath;
