@@ -167,6 +167,11 @@ import {
   setWorkspaceBotPrPolicy,
 } from "../store/workspace-bot-pr-policy";
 import {
+  listWorkspaceMcpTokens,
+  mintWorkspaceMcpToken,
+  revokeWorkspaceMcpToken,
+} from "../store/workspace-mcp-tokens";
+import {
   ACCEPT_MEMBER_CAP_REFUSAL,
   FREE_SLOT_REFUSAL,
   FreeWorkspaceSlotError,
@@ -2391,6 +2396,77 @@ const botPrPolicyWriteRoute = async (c: DashboardContext) => {
   const updated = await setWorkspaceBotPrPolicy(member.db, member.scope.workspaceId, parsed.policy);
   if (!updated) return await tenantNotFound(c);
   return c.json(parsed.policy);
+};
+
+const MCP_TOKEN_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MCP_TOKEN_LABEL_MAX_LENGTH = 64;
+
+const mcpTokenListRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  const tokens = await listWorkspaceMcpTokens(member.db, member.scope.workspaceId);
+  return c.json({ tokens });
+};
+
+const mcpTokenCreateRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  const label =
+    typeof raw === "object" && raw !== null && "label" in raw && typeof raw.label === "string"
+      ? raw.label.trim()
+      : "";
+  if (label.length === 0 || label.length > MCP_TOKEN_LABEL_MAX_LENGTH) {
+    return c.json({ error: "invalid_label" }, 400);
+  }
+  const outcome = await mintWorkspaceMcpToken(member.db, {
+    workspaceId: member.scope.workspaceId,
+    label,
+    createdBy: member.user.github_login,
+    now: new Date().toISOString(),
+    masterKey: c.env.DASHBOARD_ENCRYPTION_KEY,
+  });
+  if (outcome.kind === "limit_reached") {
+    return c.json({ error: "mcp_token_limit_reached" }, 409);
+  }
+  if (outcome.kind === "unconfigured") {
+    return c.json({ error: "mcp_unconfigured" }, 503);
+  }
+  return c.json({ token: outcome.token, secret: outcome.secret }, 201);
+};
+
+const mcpTokenRevokeRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  const id = c.req.param("id") ?? "";
+  if (!MCP_TOKEN_ID_PATTERN.test(id)) {
+    return c.json({ error: "invalid_token_id" }, 400);
+  }
+  const outcome = await revokeWorkspaceMcpToken(member.db, {
+    workspaceId: member.scope.workspaceId,
+    id,
+    revokedBy: member.user.github_login,
+    now: new Date().toISOString(),
+  });
+  if (outcome.kind === "not_found") {
+    return c.json({ error: "mcp_token_not_found" }, 404);
+  }
+  return c.json({ token: outcome.token });
 };
 
 const reviewUsageReadRoute = async (c: DashboardContext) => {
@@ -10191,6 +10267,18 @@ dashboardApp.put(
 dashboardApp.get(
   "/:workspaceRef/api/settings/review-usage",
   workspaceOnly(reviewUsageReadRoute),
+);
+dashboardApp.get(
+  "/:workspaceRef/api/settings/mcp-tokens",
+  workspaceOnly(mcpTokenListRoute),
+);
+dashboardApp.post(
+  "/:workspaceRef/api/settings/mcp-tokens",
+  workspaceOnly(mcpTokenCreateRoute),
+);
+dashboardApp.delete(
+  "/:workspaceRef/api/settings/mcp-tokens/:id",
+  workspaceOnly(mcpTokenRevokeRoute),
 );
 const DELETED_BOT_CONFIG_PATH =
   /^\/[^/]+\/(?:api\/apps\/[^/]+\/(?:settings|models|keys\/(?:verify|usage)|provider-models\/preview|bot(?:\/scope)?)|apps\/[^/]+\/settings(?:\/key\/delete)?)\/?$/;
