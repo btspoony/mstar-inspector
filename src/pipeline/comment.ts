@@ -9,6 +9,7 @@ import {
   type ReviewOutput,
 } from "../review/schema";
 import { redactSecrets } from "./redact";
+import { buildAgentFixPromptSection, type AgentFixPromptPr } from "./fix-prompt";
 import { isBudgetRefusal } from "../contracts/recovery-budget";
 import type { Assessment, Coverage, Scope, Discussion } from "../../packages/shared/src/recheck-wire";
 import { ASSESSMENT_TARGET_CAP } from "../../packages/shared/src/recheck-wire";
@@ -184,6 +185,7 @@ export function buildReviewBody(
   reportParts?: { report: ReportDoc | null; revalidated: string },
   limit = REVIEW_BODY_LIMIT,
   seatCoverage?: ReviewCoverage | null,
+  fixPrompt?: { pr: AgentFixPromptPr; includeNit?: boolean; secretValues?: readonly string[] },
 ): string {
   let rendered = output;
   if (output.incomplete !== undefined) {
@@ -219,9 +221,19 @@ export function buildReviewBody(
     core = insertReportFields(core, reportParts.report);
   }
   const reserved = closureReserve + seatReserve + footerReserve + (tail === "" ? 0 : tail.length + 2);
-  return [clampKeepingHead(core, limit - reserved), seatLine, closure, footer, tail]
+  const body = [clampKeepingHead(core, limit - reserved), seatLine, closure, footer, tail]
     .filter((part) => part !== "")
     .join("\n\n");
+  if (fixPrompt === undefined) return body;
+  const remaining = limit - body.length - 2;
+  const section = buildAgentFixPromptSection({
+    pr: fixPrompt.pr,
+    findings: rendered.findings,
+    ...(fixPrompt.includeNit === undefined ? {} : { includeNit: fixPrompt.includeNit }),
+    ...(fixPrompt.secretValues === undefined ? {} : { secretValues: fixPrompt.secretValues }),
+    maxChars: remaining,
+  });
+  return section === null ? body : `${body}\n\n${section}`;
 }
 
 
@@ -486,6 +498,8 @@ export function buildPreparedReviewBody(input: {
   sinceSha?: string;
   reportParts?: { report: ReportDoc | null; revalidated: string };
   seatCoverage?: ReviewCoverage | null;
+  pr?: { owner: string; repo: string; prNumber: number };
+  fixPrompt?: { includeNit?: boolean; secretValues?: readonly string[] };
 }): string {
   const roundMarker = `<!-- mstar-inspector:review:v1 round=${input.round} -->`;
   const header =
@@ -493,8 +507,16 @@ export function buildPreparedReviewBody(input: {
     (input.sinceSha === undefined ? "" : ` · since ${input.sinceSha.slice(0, 7)}`);
   const reserve = roundMarker.length + header.length + input.publicationMarker.length + 8;
   const budget = REVIEW_BODY_LIMIT - reserve;
+  const fixPromptContext =
+    input.pr === undefined
+      ? undefined
+      : {
+          pr: { ...input.pr, headSha: input.headSha },
+          ...(input.fixPrompt?.includeNit === undefined ? {} : { includeNit: input.fixPrompt.includeNit }),
+          ...(input.fixPrompt?.secretValues === undefined ? {} : { secretValues: input.fixPrompt.secretValues }),
+        };
   const core = stripInspectorMarkerSyntax(
-    buildReviewBody(input.output, input.omittedFindings, input.reportParts, budget, input.seatCoverage),
+    buildReviewBody(input.output, input.omittedFindings, input.reportParts, budget, input.seatCoverage, fixPromptContext),
   );
   return `${roundMarker}\n\n${clampKeepingHead(core, budget)}\n\n${header}\n${input.publicationMarker}`;
 }
