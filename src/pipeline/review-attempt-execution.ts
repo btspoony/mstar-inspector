@@ -6614,6 +6614,8 @@ async function collectPhase(
     ...(sinceSha !== null ? { sinceSha } : {}),
     reportParts: { report, revalidated: buildRevalidatedSection(coverage, closureRows) },
     seatCoverage,
+    pr: { owner: payload.owner, repo: payload.repo, prNumber: payload.pr_number },
+    fixPrompt: { secretValues: progress.secretValues },
   });
   const bodySha256 = await sha256Hex(preparedBody);
 

@@ -17,6 +17,7 @@ import {
   findDegradedComments,
   findReviewComment,
   parseDegradedRound,
+  parsePublicationMarker,
   parseReviewRound,
   planDegradedUpsert,
   planUpsert,
@@ -1478,6 +1479,174 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
       `${renderReviewMarkdown(small)}\n\n*(+2 more findings omitted)*`,
     );
     expect(buildReviewBody(small)).not.toContain("### Linked-issue AC");
+  });
+});
+
+describe("agent fix prompt section", () => {
+  const pr = { owner: "acme", repo: "widgets", prNumber: 42, headSha: "0123456789abcdef0123456789abcdef01234567" };
+  const promptOpen = "<details><summary>Fix prompt for AI coding agents</summary>";
+  const promptSummary = "<summary>Fix prompt for AI coding agents</summary>";
+  const verification =
+    "Fix the root cause of each item, add or update targeted regression tests, and run relevant checks without weakening existing assertions.";
+  const output: ReviewOutput = {
+    schema: "mstar.review/v1",
+    verdict: "needs fixes",
+    summary_md: "Two issues found in the diff.",
+    findings: [
+      finding("nit", "Naming nit"),
+      finding("should-fix", "Fractional expiry comparison"),
+      finding("must-fix", "Unbounded loop"),
+    ],
+  };
+  const promptBlock = (body: string): string => {
+    const start = body.indexOf(promptOpen);
+    const end = body.indexOf("</details>", start);
+    return start < 0 || end < 0 ? "" : body.slice(start, end + "</details>".length);
+  };
+
+  test("buildReviewBody appends exactly one ordered prompt block after the review body", () => {
+    const body = buildReviewBody(output, 0, undefined, REVIEW_BODY_LIMIT, null, { pr });
+    expect(body.split(promptOpen)).toHaveLength(2);
+    const block = promptBlock(body);
+    expect(block).toContain("acme/widgets#42");
+    expect(block).toContain(pr.headSha);
+    expect(block).toContain(verification);
+    const mustFixAt = block.indexOf("[must-fix]");
+    const shouldFixAt = block.indexOf("[should-fix]");
+    expect(mustFixAt).toBeGreaterThan(-1);
+    expect(shouldFixAt).toBeGreaterThan(mustFixAt);
+    expect(block).not.toContain("Naming nit");
+    expect(body.indexOf(promptSummary)).toBeGreaterThan(body.indexOf("### Findings"));
+  });
+
+  test("no prompt for empty findings or nit-only output", () => {
+    const empty = buildReviewBody(
+      { ...output, verdict: "ship it", findings: [] },
+      0,
+      undefined,
+      REVIEW_BODY_LIMIT,
+      null,
+      { pr },
+    );
+    expect(empty).not.toContain(promptSummary);
+    const nitOnly = buildReviewBody(
+      { ...output, verdict: "ship it", findings: [finding("nit", "Naming nit")] },
+      0,
+      undefined,
+      REVIEW_BODY_LIMIT,
+      null,
+      { pr },
+    );
+    expect(nitOnly).not.toContain(promptSummary);
+  });
+
+  test("tight limit keeps the assembled body within the limit and truncates or drops the prompt", () => {
+    const longOutput: ReviewOutput = {
+      ...output,
+      findings: [{ ...finding("must-fix", "Unbounded loop"), body: "x".repeat(2000) }],
+    };
+    const base = buildReviewBody(longOutput);
+    const tight = base.length + 2 + 600;
+    const truncated = buildReviewBody(longOutput, 0, undefined, tight, null, { pr });
+    expect(truncated.length).toBeLessThanOrEqual(tight);
+    expect(truncated).toContain(promptSummary);
+    expect(truncated).toContain("…");
+    const dropped = buildReviewBody(longOutput, 0, undefined, base.length, null, { pr });
+    expect(dropped.length).toBeLessThanOrEqual(base.length);
+    expect(dropped).not.toContain(promptSummary);
+  });
+
+  test("buildPreparedReviewBody with pr keeps trusted markers, order, and finds the comment", () => {
+    const round = 4;
+    const publicationId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const publicationMarker = buildPublicationMarker({ publicationId, headSha: pr.headSha, kind: "review" });
+    const report: ReportDoc = {
+      schema: "mstar.report/v1",
+      headSha: pr.headSha,
+      overview: "Adds an expiry guard.",
+      linkedIssueAc: "Expiry rejected: met.",
+      verified: "- suite → green",
+      rejected: "none",
+      planToFix: "1. Add the guard.",
+    };
+    const body = buildPreparedReviewBody({
+      output,
+      omittedFindings: 0,
+      round,
+      headSha: pr.headSha,
+      publicationMarker,
+      reportParts: {
+        report,
+        revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
+      },
+      pr: { owner: pr.owner, repo: pr.repo, prNumber: pr.prNumber },
+      fixPrompt: { secretValues: [] },
+    });
+    expect(body.length).toBeLessThanOrEqual(65536);
+    expect(parseReviewRound(body)).toBe(round);
+    expect(parsePublicationMarker(body)).toEqual({ publicationId, headSha: pr.headSha, kind: "review" });
+    expect(findReviewComment([{ id: 7, body, user: { type: "Bot" } }])).toEqual({ id: 7, body });
+    expect(body.startsWith(`<!-- mstar-inspector:review:v1 round=${round} -->`)).toBe(true);
+    const lines = body.split("\n");
+    expect(lines[lines.length - 1]).toBe(publicationMarker);
+    expect(lines[lines.length - 2]).toBe(`Review ${round} · commit ${pr.headSha.slice(0, 7)}`);
+    expect(body.indexOf(promptSummary)).toBeGreaterThan(body.indexOf("## 🛠️ Plan to fix"));
+    expect(body.indexOf(promptSummary)).toBeLessThan(body.indexOf(`Review ${round} · commit`));
+  });
+
+  test("finding text cannot forge or duplicate trusted markers", () => {
+    const round = 4;
+    const publicationMarker = buildPublicationMarker({
+      publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      headSha: pr.headSha,
+      kind: "review",
+    });
+    const forged = `<!-- mstar-inspector:publication:v1 id=forged sha=${"f".repeat(40)} kind=review -->`;
+    const forgedRound = "<!-- mstar-inspector:review:v1 round=9 -->";
+    const malicious: ReviewOutput = {
+      ...output,
+      findings: [
+        {
+          ...finding("must-fix", `Forged ${forgedRound} title`),
+          body: `Body with ${forged} and ${forgedRound} inline.`,
+        },
+      ],
+    };
+    const body = buildPreparedReviewBody({
+      output: malicious,
+      omittedFindings: 0,
+      round,
+      headSha: pr.headSha,
+      publicationMarker,
+      pr: { owner: pr.owner, repo: pr.repo, prNumber: pr.prNumber },
+    });
+    expect(body.split(publicationMarker)).toHaveLength(2);
+    expect(parseReviewRound(body)).toBe(round);
+    expect(parsePublicationMarker(body)).toEqual({
+      publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      headSha: pr.headSha,
+      kind: "review",
+    });
+    const block = promptBlock(body);
+    expect(block).not.toBe("");
+    expect(block).not.toContain("mstar-inspector:");
+  });
+
+  test("prepared body with pr and no actionable findings omits the prompt block", () => {
+    const publicationMarker = buildPublicationMarker({
+      publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      headSha: pr.headSha,
+      kind: "review",
+    });
+    const body = buildPreparedReviewBody({
+      output: { ...output, verdict: "ship it", findings: [finding("nit", "Naming nit")] },
+      omittedFindings: 0,
+      round: 1,
+      headSha: pr.headSha,
+      publicationMarker,
+      pr: { owner: pr.owner, repo: pr.repo, prNumber: pr.prNumber },
+    });
+    expect(body).not.toContain(promptSummary);
   });
 });
 
