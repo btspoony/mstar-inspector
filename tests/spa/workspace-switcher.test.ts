@@ -292,6 +292,15 @@ describe("workspace switcher — rendered surface", () => {
     expect(selfHosted).not.toContain("Free");
   });
 
+  test("plan pills use tone-accent-fg and accent border, never the button-fill text-primary utility", () => {
+    const body = triggerOf(renderSwitcher(boot, "/dashboard/acme/apps")).body;
+    const pill = /<span class="([^"]*)">Free<\/span>/.exec(body);
+    expect(pill).not.toBeNull();
+    expect(pill![1]).toContain("text-(--tone-accent-fg)");
+    expect(pill![1]).toContain("border-(--tone-accent-border)");
+    expect(pill![1]).not.toMatch(/(?<![\w-])text-primary(?!-foreground)/);
+  });
+
   test("a navigator names no workspace on the trigger — the label and no plan chip stand in", () => {
     const html = renderSwitcher(boot, "/dashboard");
     const trigger = triggerOf(html);

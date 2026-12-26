@@ -367,6 +367,16 @@ describe("Appendix A contrast dispositions (D16)", () => {
     }
   });
 
+  test("tone-accent-fg holds the 4.5 text bar on card and page surfaces in both themes", async () => {
+    const fm = await loadFrontmatter();
+    for (const theme of THEMES) {
+      const c = fm.themes[theme].colors;
+      for (const surface of ["surface-card", "surface-page"]) {
+        expect(ratio(c["tone-accent-fg"]!, c[surface]!), `${theme} tone-accent-fg on ${surface}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
   test("tone solid pairs: dark passes on page; light keeps only success/warn exceptions and labels accent with on-brand", async () => {
     const fm = await loadFrontmatter();
     for (const meaning of ["neutral", "accent", "success", "warn", "danger"]) {

@@ -117,7 +117,7 @@ export function WorkspaceSwitcher({
           <Button variant="outline" size="sm" className="max-w-40 min-w-0 shrink overflow-hidden sm:max-w-64">
             <span className="min-w-0 truncate">{current?.name ?? model.label}</span>
             {plan === undefined ? null : (
-              <span className="shrink-0 rounded-full border border-primary/40 px-1.5 text-xs text-primary">
+              <span className="shrink-0 rounded-full border border-(--tone-accent-border) px-1.5 text-xs text-(--tone-accent-fg)">
                 {planPillLabel(locale, currentMembership?.planId ?? "", plan)}
               </span>
             )}
@@ -141,7 +141,7 @@ export function WorkspaceSwitcher({
                   {optionMembership === undefined ? null : (
                     <span
                       data-slot="workspace-plan-pill"
-                      className="ml-auto shrink-0 rounded-full border border-primary/40 px-1.5 text-xs text-primary"
+                      className="ml-auto shrink-0 rounded-full border border-(--tone-accent-border) px-1.5 text-xs text-(--tone-accent-fg)"
                     >
                       {planPillLabel(locale, optionMembership.planId, optionMembership.plan)}
                     </span>

@@ -38,7 +38,7 @@ export function AppInstallIdentity({ locale, name, avatarSrc, appId, href, child
             href={href}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex w-fit items-center gap-1.5 text-sm text-primary hover:underline"
+            className="inline-flex w-fit items-center gap-1.5 text-sm text-(--tone-accent-fg) hover:underline"
             aria-label={t(locale, "settings.installLinkAria", {
               link: t(locale, "settings.installLink"),
               name,

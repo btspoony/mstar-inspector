@@ -466,7 +466,7 @@ export function InstallationFlowView({
               <a
                 data-slot="install-github"
                 href={installHref}
-                className="inline-flex w-fit items-center gap-1.5 text-sm text-primary hover:underline"
+                className="inline-flex w-fit items-center gap-1.5 text-sm text-(--tone-accent-fg) hover:underline"
                 aria-label={t(locale, "settings.installLinkAria", {
                   link: t(locale, "settings.installLink"),
                   name: app.name,
@@ -557,7 +557,7 @@ export function InstallationFlowView({
                 <a
                   href={`${apiBase()}/settings?tab=plan-usage`}
                   onClick={(event) => spaClick(`${apiBase()}/settings?tab=plan-usage`, event)}
-                  className="text-sm font-medium text-primary hover:underline"
+                  className="text-sm font-medium text-(--tone-accent-fg) hover:underline"
                 >
                   {t(locale, "bots.sharedFree.upgradeAction")}
                 </a>
