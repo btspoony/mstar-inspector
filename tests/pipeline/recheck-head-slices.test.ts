@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   HEAD_SLICE_ID_PREFIX,
   RECHECK_OUTPUT_PATH,
+  type EvidenceSlice,
   type RecheckInput,
 } from "../../packages/shared/src/recheck-wire";
 import { readRecheckDoc } from "../../src/pipeline/review-attempt";
@@ -9,7 +10,7 @@ import { readRecheckDoc } from "../../src/pipeline/review-attempt";
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
 
-function makeFullInput(): RecheckInput {
+function makeFullInput(extraEvidence: EvidenceSlice[] = []): RecheckInput {
   return {
     schema: "mstar.recheck-input/v1",
     headSha: HEAD,
@@ -49,17 +50,17 @@ function makeFullInput(): RecheckInput {
         associationIds: [],
       },
       {
-        rowId: "row-foreign",
-        findingId: "finding-foreign",
+        rowId: "row-absent",
+        findingId: "finding-absent",
         original: {
-          title: "Stale check",
-          body: "Old branch check.",
-          filePath: "src/other.ts",
+          title: "Removed helper bug",
+          body: "Old helper leaked state.",
+          filePath: "src/removed.ts",
           lineStart: 5,
           lineEnd: 5,
           mergeClass: "nit",
           category: "style",
-          fingerprintHint: "fp-foreign",
+          fingerprintHint: "fp-absent",
         },
         firstSeenSha: BASE,
         lastAssessment: null,
@@ -84,6 +85,7 @@ function makeFullInput(): RecheckInput {
         absentAtHead: false,
         complete: true,
       },
+      ...extraEvidence,
     ],
     discussion: {
       items: [],
@@ -93,6 +95,46 @@ function makeFullInput(): RecheckInput {
       capturedMs: 1_000,
       threads: [],
     },
+  };
+}
+
+function makeHeadWindowSlice(id = `${HEAD_SLICE_ID_PREFIX}1`, path = "src/head-only.ts"): EvidenceSlice {
+  return {
+    id,
+    headSha: HEAD,
+    baseSha: HEAD,
+    path,
+    oldPath: null,
+    kind: "current-head-window",
+    oldStart: 10,
+    oldLines: [],
+    newStart: 10,
+    newLines: ["if (!user) return null;"],
+    addedNewLines: [],
+    oldBlobOid: null,
+    headBlobOid: null,
+    absentAtHead: false,
+    complete: true,
+  };
+}
+
+function makeAbsentSlice(id = `${HEAD_SLICE_ID_PREFIX}2`, path = "src/removed.ts"): EvidenceSlice {
+  return {
+    id,
+    headSha: HEAD,
+    baseSha: HEAD,
+    path,
+    oldPath: null,
+    kind: "file-absent-at-head",
+    oldStart: 0,
+    oldLines: [],
+    newStart: 0,
+    newLines: [],
+    addedNewLines: [],
+    oldBlobOid: null,
+    headBlobOid: null,
+    absentAtHead: true,
+    complete: true,
   };
 }
 
@@ -114,10 +156,44 @@ function makeSandbox(docPayload: unknown, statusPayload: unknown = null) {
   };
 }
 
-describe("readRecheckDoc — legacy full-load fallback with HEAD_SLICE_ID_PREFIX", () => {
-  test("accepts runner-synthesized head-ev-* row while rejecting tampered and foreign non-head diff slices", async () => {
+describe("readRecheckDoc — closed catalog validation for head slices", () => {
+  test("legacy full-load rejects forged head-ev-* slice IDs absent from the trusted catalog (even for an all-head document)", async () => {
     const full = makeFullInput();
     const doc = {
+      schema: "mstar.recheck/v1",
+      headSha: HEAD,
+      results: [
+        {
+          rowId: "row-head",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}99`,
+            startLine: 10,
+            endLine: 10,
+            quote: "if (!user) return null;",
+            explanation: "Forged uncataloged head slice.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+      ],
+    };
+
+    const result = await readRecheckDoc(makeSandbox(doc) as never, "m", {
+      headSha: HEAD,
+      rowIds: new Set(full.targets.map((t) => t.rowId)),
+      full,
+    });
+
+    expect(result.docFailure).toBeNull();
+    expect(result.doc?.results).toEqual([]);
+    expect([...result.rejected]).toEqual(["row-head"]);
+  });
+
+  test("legacy full-load accepts cataloged head-ev-* slices and rejects wrong kind, path mismatch, and quote mismatch", async () => {
+    const full = makeFullInput([makeHeadWindowSlice(), makeAbsentSlice()]);
+    const validDoc = {
       schema: "mstar.recheck/v1",
       headSha: HEAD,
       results: [
@@ -130,61 +206,13 @@ describe("readRecheckDoc — legacy full-load fallback with HEAD_SLICE_ID_PREFIX
             sliceId: `${HEAD_SLICE_ID_PREFIX}1`,
             startLine: 10,
             endLine: 10,
-            quote: "if (!user) return;",
-            explanation: "Null guard is present at HEAD.",
-          },
-        },
-        {
-          rowId: "row-worker",
-          disposition: "addressed",
-          reason: "verified-fix",
-          evidence: {
-            kind: "current-code",
-            sliceId: "ev-1",
-            startLine: 19,
-            endLine: 19,
-            quote: "const claims = fabricatedLine();",
-            explanation: "Tampered quote does not match ev-1.",
+            quote: "if (!user) return null;",
+            explanation: "Guard is present at HEAD.",
           },
           relatedCurrentFindingIndexes: [],
         },
         {
-          rowId: "row-foreign",
-          disposition: "addressed",
-          reason: "verified-fix",
-          evidence: {
-            kind: "current-code",
-            sliceId: "ev-999",
-            startLine: 5,
-            endLine: 5,
-            quote: "return true;",
-            explanation: "Foreign non-head slice.",
-          },
-          relatedCurrentFindingIndexes: [],
-        },
-      ],
-    };
-
-    const read = await readRecheckDoc(makeSandbox(doc) as never, "m", {
-      headSha: HEAD,
-      rowIds: new Set(full.targets.map((t) => t.rowId)),
-      full,
-    });
-
-    expect(read.docFailure).toBeNull();
-    expect(read.doc?.results.map((r) => r.rowId)).toEqual(["row-head"]);
-    expect(read.doc?.results[0]?.relatedCurrentFindingIndexes).toEqual([]);
-    expect([...read.rejected].sort()).toEqual(["row-foreign", "row-worker"]);
-  });
-
-  test("preserves valid Worker diff-slice rows alongside head-ev-* rows and rejects duplicate rowIds", async () => {
-    const full = makeFullInput();
-    const doc = {
-      schema: "mstar.recheck/v1",
-      headSha: HEAD,
-      results: [
-        {
-          rowId: "row-head",
+          rowId: "row-absent",
           disposition: "addressed",
           reason: "verified-fix",
           evidence: {
@@ -193,7 +221,7 @@ describe("readRecheckDoc — legacy full-load fallback with HEAD_SLICE_ID_PREFIX
             startLine: 0,
             endLine: 0,
             quote: "",
-            explanation: "File is absent at HEAD.",
+            explanation: "File absent at HEAD.",
           },
           relatedCurrentFindingIndexes: [],
         },
@@ -207,29 +235,119 @@ describe("readRecheckDoc — legacy full-load fallback with HEAD_SLICE_ID_PREFIX
             startLine: 19,
             endLine: 19,
             quote: "const claims = verifyAndDecode(token);",
-            explanation: "Token is verified before decode.",
+            explanation: "Token verified before decode.",
           },
-          relatedCurrentFindingIndexes: [0],
+          relatedCurrentFindingIndexes: [],
+        },
+      ],
+    };
+
+    const accepted = await readRecheckDoc(makeSandbox(validDoc) as never, "m", {
+      headSha: HEAD,
+      rowIds: new Set(full.targets.map((t) => t.rowId)),
+      full,
+    });
+    expect(accepted.docFailure).toBeNull();
+    expect(accepted.doc?.results.map((r) => r.rowId)).toEqual(["row-head", "row-absent", "row-worker"]);
+    expect([...accepted.rejected]).toEqual([]);
+
+    const tamperedDoc = {
+      schema: "mstar.recheck/v1",
+      headSha: HEAD,
+      results: [
+        {
+          rowId: "row-head",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}1`,
+            startLine: 10,
+            endLine: 10,
+            quote: "wrong quote",
+            explanation: "Quote mismatch.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+        {
+          rowId: "row-absent",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}2`,
+            startLine: 0,
+            endLine: 0,
+            quote: "",
+            explanation: "Wrong evidence kind for file-absent-at-head.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+        {
+          rowId: "row-worker",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}1`,
+            startLine: 10,
+            endLine: 10,
+            quote: "if (!user) return null;",
+            explanation: "Path mismatch against src/auth.ts.",
+          },
+          relatedCurrentFindingIndexes: [],
+        },
+      ],
+    };
+
+    const rejected = await readRecheckDoc(makeSandbox(tamperedDoc) as never, "m", {
+      headSha: HEAD,
+      rowIds: new Set(full.targets.map((t) => t.rowId)),
+      full,
+    });
+    expect(rejected.docFailure).toBeNull();
+    expect(rejected.doc?.results).toEqual([]);
+    expect([...rejected.rejected].sort()).toEqual(["row-absent", "row-head", "row-worker"]);
+  });
+
+  test("summary admission (expectation.full === null) still validates structurally and accepts runner-validated head-ev-* rows", async () => {
+    const doc = {
+      schema: "mstar.recheck/v1",
+      headSha: HEAD,
+      results: [
+        {
+          rowId: "row-head",
+          disposition: "addressed",
+          reason: "verified-fix",
+          evidence: {
+            kind: "current-code",
+            sliceId: `${HEAD_SLICE_ID_PREFIX}1`,
+            startLine: 10,
+            endLine: 10,
+            quote: "if (!user) return null;",
+            explanation: "Validated by runner against HEAD checkout.",
+          },
+          relatedCurrentFindingIndexes: [],
         },
         {
           rowId: "row-head",
           disposition: "unverifiable",
-          reason: "no-evidence",
+          reason: "omitted",
           evidence: null,
           relatedCurrentFindingIndexes: [],
         },
       ],
     };
 
-    const read = await readRecheckDoc(makeSandbox(doc) as never, "m", {
+    const result = await readRecheckDoc(makeSandbox(doc) as never, "m", {
       headSha: HEAD,
-      rowIds: new Set(full.targets.map((t) => t.rowId)),
-      full,
+      rowIds: new Set(["row-head"]),
+      full: null,
     });
 
-    expect(read.docFailure).toBeNull();
-    expect(read.doc?.results.map((r) => r.rowId)).toEqual(["row-head", "row-worker"]);
-    expect(read.doc?.results[1]?.relatedCurrentFindingIndexes).toEqual([0]);
-    expect([...read.rejected]).toEqual(["row-head"]);
+    expect(result.docFailure).toBeNull();
+    expect(result.doc?.results).toHaveLength(1);
+    expect(result.doc?.results[0]?.rowId).toBe("row-head");
+    expect([...result.rejected]).toEqual(["row-head"]);
   });
 });

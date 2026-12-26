@@ -91,14 +91,12 @@ import {
   type BudgetExhaustedOutcome,
 } from "../review/schema";
 import {
-  HEAD_SLICE_ID_PREFIX,
   isRecheckStatusReason,
   RECHECK_OUTPUT_PATH,
   RECHECK_STATUS_ERROR_MAX_CHARS,
   validateRecheckDoc,
   validateRecheckStructure,
   type RecheckDoc,
-  type RecheckGateResult,
   type RecheckInput,
   type RecheckStatus,
 } from "../../packages/shared/src/recheck-wire";
@@ -1584,8 +1582,10 @@ export type RecheckExpectation = {
  * Structural validation for a summary admission: the Worker no longer holds the
  * target/evidence bodies, so it proves the document's identity, schema and row
  * membership and rejects anything foreign or duplicate. On the legacy full-load
- * fallback, runner-synthesized `HEAD_SLICE_ID_PREFIX` slices pass the
- * structural gate while Worker diff-slice rows keep the full body-aware gate.
+ * fallback (`expectation.full !== null`), EVERY row — including any citing a
+ * `head-ev-*` slice ID — must pass the full body-aware `validateRecheckDoc`
+ * against the Worker's trusted catalog (`expectation.full.evidence`), with no
+ * prefix-based bypass.
  */
 export async function readRecheckDoc(
   sandbox: ReviewSandbox,
@@ -1605,46 +1605,13 @@ export async function readRecheckDoc(
   if (docText !== null) {
     try {
       const parsedDoc = JSON.parse(docText);
-      const structGate = validateRecheckStructure(parsedDoc, {
-        headSha: expectation.headSha,
-        rowIds: expectation.rowIds,
-      });
-      let gate: RecheckGateResult = structGate;
-      if (structGate.ok && expectation.full !== null) {
-        const headSliceRows = structGate.doc.results.filter(
-          (row) => row.evidence !== null && row.evidence.sliceId.startsWith(HEAD_SLICE_ID_PREFIX),
-        );
-        const workerRows = structGate.doc.results.filter(
-          (row) => row.evidence === null || !row.evidence.sliceId.startsWith(HEAD_SLICE_ID_PREFIX),
-        );
-        if (workerRows.length > 0) {
-          const workerGate = validateRecheckDoc(
-            {
-              schema: structGate.doc.schema,
-              headSha: structGate.doc.headSha,
-              results: workerRows,
-            },
-            expectation.full,
-          );
-          if (!workerGate.ok) {
-            gate = workerGate;
-          } else {
-            const acceptedIds = new Set([
-              ...headSliceRows.map((row) => row.rowId),
-              ...workerGate.doc.results.map((row) => row.rowId),
-            ]);
-            gate = {
-              ok: true,
-              doc: {
-                schema: structGate.doc.schema,
-                headSha: structGate.doc.headSha,
-                results: structGate.doc.results.filter((row) => acceptedIds.has(row.rowId)),
-              },
-              rejected: [...structGate.rejected, ...workerGate.rejected],
-            };
-          }
-        }
-      }
+      const gate =
+        expectation.full !== null
+          ? validateRecheckDoc(parsedDoc, expectation.full)
+          : validateRecheckStructure(parsedDoc, {
+              headSha: expectation.headSha,
+              rowIds: expectation.rowIds,
+            });
       if (gate.ok) {
         doc = gate.doc;
         docFailure = null;
