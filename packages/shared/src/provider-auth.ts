@@ -49,9 +49,9 @@ export function fallbackProviderAlias(botIndex: number, providerId: string): str
   return `b${botIndex}-${sanitized}`;
 }
 
-export type UpstreamAuthHeader = { header: string; prefix: string };
+type UpstreamAuthHeader = { header: string; prefix: string };
 
-export type ProviderEndpoint = {
+type ProviderEndpoint = {
   runtimeId: string;
   api: string;
   baseUrl: string;

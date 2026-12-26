@@ -72,7 +72,7 @@ export const LLM_PROXY_POLICY_FIELDS: readonly LlmProxyPolicyField[] = Object.fr
   { key: "cooldownRetentionMs", min: 0, max: 604_800_000 },
 ]);
 
-export type LlmProxyPolicyParse =
+type LlmProxyPolicyParse =
   | { ok: true; policy: LlmProxyPolicy }
   | { ok: false; reason: string };
 

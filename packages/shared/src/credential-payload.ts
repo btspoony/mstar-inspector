@@ -34,7 +34,7 @@ export const CREDENTIAL_PAYLOAD_VERSION = 1;
 export type CredentialPools = Record<string, string[]>;
 
 /** Decoded payload plus whether its entries are proxy capability tokens. */
-export type DecodedCredentialPayload = { pools: CredentialPools; capability: boolean };
+type DecodedCredentialPayload = { pools: CredentialPools; capability: boolean };
 
 /** Serialize one payload for the runner's stdin (consumer side). */
 export function encodeCredentialPayload(pools: CredentialPools): string {
