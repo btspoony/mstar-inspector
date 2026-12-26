@@ -620,18 +620,19 @@ const CHART_FILLS = ["chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "cha
  * (`src/spa/components/charts/charts.css`). Dark declares its two raised
  * planes as well — a chart hosted on a card or inset face must clear the same
  * bar, and dark `chart-5` measured 2.900:1 on `surface-card` and 2.696:1 on
- * `surface-inset` before it was lifted (I-000232); relying on "charts never
- * sit on a card" as the only mechanism is exactly what failed there. Light's
- * `surface-card` is the page white, so the page pairing covers both faces.
- * Light `surface-inset` (`#f3f5f8`) is not a chart backdrop today: light
- * `chart-3` measures 2.917:1 on it, and no fill is hosted there.
+ * `surface-inset` before it was lifted; relying on "charts never
+ * sit on a card" as the only mechanism is exactly what failed there. Both
+ * themes declare their `surface-card` and `surface-inset` backdrops too, so
+ * a chart hosted on a card or inset face clears the bar in light as well.
  */
 export const CHART_PAIRS: readonly ChartPair[] = [
   ...THEMES.flatMap((theme) => CHART_FILLS.map((fill) => ({ theme, fill, backdrop: "surface-page" }))),
-  ...CHART_FILLS.flatMap((fill) => [
-    { theme: "dark" as const, fill, backdrop: "surface-card" },
-    { theme: "dark" as const, fill, backdrop: "surface-inset" },
-  ]),
+  ...THEMES.flatMap((theme) =>
+    CHART_FILLS.flatMap((fill) => [
+      { theme, fill, backdrop: "surface-card" },
+      { theme, fill, backdrop: "surface-inset" },
+    ]),
+  ),
 ];
 
 function luminance(hex: string): number {

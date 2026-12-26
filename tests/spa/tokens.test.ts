@@ -256,6 +256,7 @@ describe("DESIGN.md theme and version contract", () => {
   test("dotted version, matching change-note, dark default, manual toggle", async () => {
     const fm = await loadFrontmatter();
     const version = String(fm.version);
+    expect(version).toBe("0.6");
     expect(version).toMatch(/^\d+\.\d+(?:\.\d+)?$/);
     expect(fm.description).toContain(`v${version}`);
     expect(fm.defaultTheme).toBe("dark");
@@ -342,15 +343,16 @@ describe("Appendix A contrast dispositions (D16)", () => {
     return (hi + 0.05) / (lo + 0.05);
   };
 
-  test("text ladder holds the text bar; text-faint is the documented below-4.5 exception", async () => {
+  test("text ladder including text-faint holds the 4.5 text bar on card and page/inset", async () => {
     const fm = await loadFrontmatter();
     for (const theme of THEMES) {
       const c = fm.themes[theme].colors;
-      for (const token of ["text-primary", "text-secondary", "text-muted"]) {
-        expect(ratio(c[token]!, c["surface-card"]!), `${theme} ${token}`).toBeGreaterThanOrEqual(4.5);
+      for (const token of ["text-primary", "text-secondary", "text-muted", "text-faint"]) {
+        expect(ratio(c[token]!, c["surface-card"]!), `${theme} ${token} on card`).toBeGreaterThanOrEqual(4.5);
       }
-      expect(ratio(c["text-faint"]!, c["surface-card"]!), `${theme} text-faint on card`).toBeLessThan(4.5);
-      expect(ratio(c["text-faint"]!, c["surface-card"]!), `${theme} text-faint on card`).toBeGreaterThanOrEqual(3);
+      for (const backdrop of ["surface-page", "surface-inset"]) {
+        expect(ratio(c["text-faint"]!, c[backdrop]!), `${theme} text-faint on ${backdrop}`).toBeGreaterThanOrEqual(4.5);
+      }
     }
   });
 
@@ -365,16 +367,18 @@ describe("Appendix A contrast dispositions (D16)", () => {
     }
   });
 
-  test("tone solid pairs: dark passes; light carries the recorded below-4.5 exceptions", async () => {
+  test("tone solid pairs: dark passes on page; light keeps only success/warn exceptions and labels accent with on-brand", async () => {
     const fm = await loadFrontmatter();
     for (const meaning of ["neutral", "accent", "success", "warn", "danger"]) {
       const dark = fm.themes.dark.colors;
       expect(ratio(dark["surface-page"]!, dark[`tone-${meaning}-solid`]!), `dark ${meaning} solid`).toBeGreaterThanOrEqual(4.5);
     }
     const light = fm.themes.light.colors;
-    expect(ratio(light["surface-page"]!, light["tone-accent-solid"]!), "light accent solid").toBeGreaterThanOrEqual(4.5);
-    expect(ratio(light["surface-page"]!, light["tone-danger-solid"]!), "light danger solid").toBeGreaterThanOrEqual(4.5);
-    for (const meaning of ["neutral", "success", "warn"]) {
+    for (const meaning of ["neutral", "danger"]) {
+      expect(ratio(light["surface-page"]!, light[`tone-${meaning}-solid`]!), `light ${meaning} solid`).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(ratio(light["on-brand"]!, light["tone-accent-solid"]!), "light on-brand on accent solid").toBeGreaterThanOrEqual(4.5);
+    for (const meaning of ["success", "warn"]) {
       const r = ratio(light["surface-page"]!, light[`tone-${meaning}-solid`]!);
       expect(r, `light ${meaning} solid`).toBeLessThan(4.5);
       expect(r, `light ${meaning} solid`).toBeGreaterThanOrEqual(3);

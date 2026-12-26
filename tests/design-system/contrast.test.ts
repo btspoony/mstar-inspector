@@ -22,13 +22,13 @@ describe("chart fill contrast", () => {
     expect(chartContrastFailures(shipped)).toEqual([]);
   });
 
-  test("dark chart-5 clears 3:1 on page, card and inset — the pairing I-000232 measured below the bar", () => {
+  test("dark chart-5 clears 3:1 on page, card and inset", () => {
     for (const backdrop of ["surface-page", "surface-card", "surface-inset"]) {
       expect(measure("dark", "chart-5", backdrop), `dark chart-5 on ${backdrop}`).toBeGreaterThanOrEqual(
         CHART_CONTRAST_MIN,
       );
     }
-    expect(measure("dark", "chart-5", "surface-inset")).toBeCloseTo(3.02, 2);
+    expect(measure("dark", "chart-5", "surface-inset")).toBeCloseTo(4.202, 2);
   });
 
   test("a muted fill fails the check — the mutated input the gate exits non-zero on", () => {
@@ -50,7 +50,7 @@ describe("chart fill contrast", () => {
   });
 
   test("the thin pairs are measured, so an eroding margin is a visible diff", () => {
-    expect(measure("light", "chart-3", "surface-page")).toBeCloseTo(3.186, 2);
-    expect(measure("dark", "chart-5", "surface-page")).toBeCloseTo(3.58, 2);
+    expect(measure("light", "chart-3", "surface-page")).toBeCloseTo(3.921, 2);
+    expect(measure("dark", "chart-5", "surface-page")).toBeCloseTo(5.092, 2);
   });
 });
