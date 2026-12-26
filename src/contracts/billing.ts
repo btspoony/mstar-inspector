@@ -219,7 +219,8 @@ export type BillingCatalogVersion = {
   effectiveFrom: string;
   /** NULL means pricing is not configured; 0 is a real free price. */
   priceCents: number | null;
-  includedMembers: number;
+  /** NULL means no seat cap (unlimited members), not "not sold". */
+  includedMembers: number | null;
   /** The resolved App capability: Free is 0, NULL is genuinely uncapped. */
   appsPerWorkspace: number | null;
   /** The shared-bot capability frozen with the terms, never a live setting. */

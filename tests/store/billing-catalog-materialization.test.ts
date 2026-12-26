@@ -69,7 +69,7 @@ function insertSnapshot(
     planId: string;
     effectiveFrom: string;
     priceCents: number | null;
-    includedMembers?: number;
+    includedMembers?: number | null;
     appsPerWorkspace?: number | null;
     sharedBotAllowed?: boolean;
     includedCreditMicros: number | null;
@@ -92,7 +92,9 @@ function insertSnapshot(
       input.planId,
       input.effectiveFrom,
       input.priceCents,
-      input.includedMembers ?? 5,
+      input.includedMembers === undefined
+        ? (input.planId === "free" ? 5 : null)
+        : input.includedMembers,
       input.appsPerWorkspace === undefined ? (input.planId === "free" ? 0 : 10) : input.appsPerWorkspace,
       input.sharedBotAllowed === false ? 0 : 1,
       input.includedCreditMicros,
@@ -532,6 +534,45 @@ describe("catalog materialization planning", () => {
         )
         .get(`free:${JANUARY}`),
     ).toEqual({ micros: 1_000_000, rp: 999 });
+  });
+
+  test("a pro snapshot with no seat cap materializes and keeps includedMembers NULL", async () => {
+    const database = db();
+    insertSnapshot(database, {
+      planId: "pro",
+      effectiveFrom: AT,
+      priceCents: 2_000,
+      includedMembers: null,
+      includedCreditMicros: 1_000_000_000,
+      ...V1_TERMS,
+    });
+    insertProfile(database, {
+      id: "quota-test-v2",
+      effectiveFrom: JANUARY,
+      ...V2_TERMS,
+      ceilings: { free: 2_000, pro: 20_000, unlimited: null },
+    });
+
+    const planned = await planCatalogMaterializationForQuota(
+      database,
+      V2_QUOTA,
+      new Date(Date.parse(JANUARY) + 30_000),
+      "profile-boundary",
+    );
+
+    expect(planned.versions).toEqual([
+      { planId: "pro", catalogVersionId: `pro:${JANUARY}`, effectiveFrom: JANUARY },
+    ]);
+    await database.batch(planned.statements);
+    expect(
+      database.raw
+        .query("SELECT included_members FROM billing_catalog_versions WHERE id = ?")
+        .get(`pro:${JANUARY}`),
+    ).toEqual({ included_members: null });
+    expect(
+      (await quoteBillingCatalog(database, JANUARY)).find((quote) => quote.planId === "pro")
+        ?.catalogVersion.includedMembers,
+    ).toBeNull();
   });
 
   test("the wrapper returns only versions whose inserts changed state", async () => {

@@ -1480,3 +1480,278 @@ describe("0177 adds the proxy call ledger and segment hold attribution", () => {
     ).toEqual({ bot_id: "bot-a", segment_id: "attempt-1:bot-a" });
   });
 });
+
+const PRO_UNLIMITED_MIGRATION = "0180_pro_unlimited_members.sql";
+
+function through0179(): TestD1 {
+  const database = new Database(":memory:");
+  applyMigration(
+    database,
+    migrationsAfter(0).filter((name) => migrationNumber(name) < migrationNumber(PRO_UNLIMITED_MIGRATION)),
+  );
+  return wrapDb(database);
+}
+
+function insertCatalogVersion(
+  database: TestD1,
+  input: {
+    id: string;
+    planId: string;
+    effectiveFrom: string;
+    priceCents?: number | null;
+    includedMembers?: number | null;
+    appsPerWorkspace?: number | null;
+    sharedBotAllowed?: number;
+    includedCreditMicros?: number | null;
+    creditsUnlimited?: number;
+    rpPerCredit?: number;
+    byokRateBps?: number;
+  },
+): void {
+  database.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.id,
+      input.planId,
+      input.effectiveFrom,
+      input.priceCents ?? 0,
+      input.includedMembers === undefined ? 5 : input.includedMembers,
+      input.appsPerWorkspace === undefined ? 10 : input.appsPerWorkspace,
+      input.sharedBotAllowed ?? 1,
+      input.includedCreditMicros === undefined ? 1_000_000_000 : input.includedCreditMicros,
+      input.creditsUnlimited ?? 0,
+      input.rpPerCredit ?? 20,
+      input.byokRateBps ?? 500,
+      AT,
+    );
+}
+
+describe("0180 pro unlimited members and catalog sellability", () => {
+  test("applies after 0179 with existing catalog rows, preserving rows and constraints", () => {
+    const database = through0179();
+    insertCatalogVersion(database, {
+      id: `pro:${AT}`,
+      planId: "pro",
+      effectiveFrom: AT,
+      priceCents: 1900,
+      includedMembers: 5,
+      appsPerWorkspace: 10,
+      sharedBotAllowed: 1,
+      includedCreditMicros: 1_000_000_000,
+    });
+    insertCatalogVersion(database, {
+      id: `free:${AT}`,
+      planId: "free",
+      effectiveFrom: AT,
+      priceCents: 0,
+      includedMembers: 5,
+      appsPerWorkspace: 0,
+      sharedBotAllowed: 0,
+      includedCreditMicros: 100_000_000,
+    });
+    const plansBefore = database.raw.query("SELECT * FROM plans ORDER BY id").all() as Array<{
+      id: string;
+    }>;
+    const catalogBefore = database.raw
+      .query("SELECT * FROM billing_catalog_versions ORDER BY id")
+      .all();
+    expect(plansBefore.map((row) => row.id)).toEqual(["free", "pro", "unlimited"]);
+    expect(catalogBefore).toHaveLength(2);
+
+    applyMigration(database.raw, [PRO_UNLIMITED_MIGRATION]);
+
+    expect(columns(database, "plans")).toEqual([
+      "id",
+      "name",
+      "monthly_price_cents",
+      "included_members",
+      "extra_member_price_cents",
+      "apps_per_workspace",
+      "created_at",
+      "shared_bot_allowed",
+      "sellable",
+    ]);
+    expect(database.raw.query("SELECT * FROM plans ORDER BY id").all()).toEqual([
+      {
+        id: "free",
+        name: "Free",
+        monthly_price_cents: 0,
+        included_members: 5,
+        extra_member_price_cents: null,
+        apps_per_workspace: 1,
+        created_at: "2026-10-24T00:00:00.000Z",
+        shared_bot_allowed: 0,
+        sellable: 1,
+      },
+      {
+        id: "pro",
+        name: "Pro",
+        monthly_price_cents: null,
+        included_members: null,
+        extra_member_price_cents: null,
+        apps_per_workspace: 10,
+        created_at: "2026-10-24T00:00:00.000Z",
+        shared_bot_allowed: 1,
+        sellable: 1,
+      },
+      {
+        id: "unlimited",
+        name: "Unlimited",
+        monthly_price_cents: null,
+        included_members: null,
+        extra_member_price_cents: null,
+        apps_per_workspace: null,
+        created_at: "2026-10-25T00:00:00.000Z",
+        shared_bot_allowed: 1,
+        sellable: 0,
+      },
+    ]);
+
+    expect(columns(database, "billing_catalog_versions")).toEqual([
+      "id",
+      "plan_id",
+      "effective_from",
+      "price_cents",
+      "included_members",
+      "apps_per_workspace",
+      "shared_bot_allowed",
+      "included_credit_micros",
+      "credits_unlimited",
+      "rp_per_credit",
+      "byok_rate_bps",
+      "created_at",
+    ]);
+    expect(
+      database.raw.query("SELECT * FROM billing_catalog_versions ORDER BY id").all(),
+    ).toEqual(catalogBefore);
+    expect(triggerNames(database)).toEqual(
+      expect.arrayContaining([
+        "plans_frozen_once_snapshotted",
+        "plans_frozen_once_snapshotted_delete",
+        "billing_catalog_versions_no_update",
+        "billing_catalog_versions_no_delete",
+      ]),
+    );
+    expect(database.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(
+      database.raw.query("PRAGMA foreign_key_list(billing_catalog_versions)").all(),
+    ).toEqual([
+      expect.objectContaining({ table: "plans", from: "plan_id", to: "id" }),
+    ]);
+
+    // A pro snapshot with no seat cap is valid after the rebuild.
+    insertCatalogVersion(database, {
+      id: `pro:${AT}-unlimited`,
+      planId: "pro",
+      effectiveFrom: "2026-12-02T00:00:00.000Z",
+      priceCents: 2000,
+      includedMembers: null,
+      appsPerWorkspace: 10,
+      sharedBotAllowed: 1,
+      includedCreditMicros: 1_000_000_000,
+    });
+    expect(
+      database.raw
+        .query("SELECT included_members FROM billing_catalog_versions WHERE id = ?")
+        .get(`pro:${AT}-unlimited`),
+    ).toEqual({ included_members: null });
+
+    // CHECK included_members IS NULL OR included_members >= 0.
+    expect(() =>
+      insertCatalogVersion(database, {
+        id: "pro:negative-members",
+        planId: "pro",
+        effectiveFrom: "2026-12-03T00:00:00.000Z",
+        includedMembers: -1,
+      }),
+    ).toThrow(/CHECK/);
+
+    // FK plan_id -> plans(id).
+    expect(() =>
+      insertCatalogVersion(database, {
+        id: "ghost:one",
+        planId: "ghost",
+        effectiveFrom: "2026-12-04T00:00:00.000Z",
+      }),
+    ).toThrow(/FOREIGN KEY/);
+
+    // UNIQUE (plan_id, effective_from).
+    expect(() =>
+      insertCatalogVersion(database, {
+        id: "pro:duplicate-key",
+        planId: "pro",
+        effectiveFrom: AT,
+      }),
+    ).toThrow(/UNIQUE/);
+
+    // CHECK credits_unlimited = (included_credit_micros IS NULL).
+    expect(() =>
+      insertCatalogVersion(database, {
+        id: "pro:bad-credits-flag",
+        planId: "pro",
+        effectiveFrom: "2026-12-05T00:00:00.000Z",
+        includedCreditMicros: null,
+        creditsUnlimited: 0,
+      }),
+    ).toThrow(/CHECK/);
+    expect(() =>
+      insertCatalogVersion(database, {
+        id: "pro:bad-credits-flag-2",
+        planId: "pro",
+        effectiveFrom: "2026-12-05T00:00:00.000Z",
+        includedCreditMicros: 1000,
+        creditsUnlimited: 1,
+      }),
+    ).toThrow(/CHECK/);
+
+    // CHECK sellable IN (0, 1).
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET sellable = 2 WHERE id = 'unlimited'").run(),
+    ).toThrow(/CHECK/);
+
+    // Catalog immutability triggers.
+    expect(() =>
+      database.raw.prepare("UPDATE billing_catalog_versions SET price_cents = 1").run(),
+    ).toThrow(/billing_catalog_versions is immutable/);
+    expect(() =>
+      database.raw.prepare("DELETE FROM billing_catalog_versions").run(),
+    ).toThrow(/billing_catalog_versions is immutable/);
+
+    // Plans freeze triggers for snapshotted plans.
+    expect(() =>
+      database.raw.prepare("UPDATE plans SET included_members = 7 WHERE id = 'pro'").run(),
+    ).toThrow(/plans is frozen once a catalog snapshot references it/);
+    expect(() =>
+      database.raw.prepare("DELETE FROM plans WHERE id = 'free'").run(),
+    ).toThrow(/plans is frozen once a catalog snapshot references it/);
+
+    expect(database.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  test("a fresh migration chain ends with the same shape", () => {
+    const database = db();
+    expect(
+      database.raw
+        .query("SELECT id, included_members, sellable FROM plans ORDER BY id")
+        .all(),
+    ).toEqual([
+      { id: "free", included_members: 5, sellable: 1 },
+      { id: "pro", included_members: null, sellable: 1 },
+      { id: "unlimited", included_members: null, sellable: 0 },
+    ]);
+    expect(triggerNames(database)).toEqual(
+      expect.arrayContaining([
+        "plans_frozen_once_snapshotted",
+        "plans_frozen_once_snapshotted_delete",
+        "billing_catalog_versions_no_update",
+        "billing_catalog_versions_no_delete",
+      ]),
+    );
+  });
+});
