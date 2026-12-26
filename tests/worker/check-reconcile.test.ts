@@ -6,7 +6,7 @@ import {
 } from "../../src/contracts/reconcile-settings";
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
-import { bumpCheckOwed, clearConcludedCheckOwed } from "../../src/pipeline/review-attempt";
+import { bumpCheckOwed, clearConcludedCheckOwed, noteCheckOwed } from "../../src/pipeline/review-attempt";
 import {
   attachCheckRunId,
   CHECK_ATTACH_GRACE_MS,
@@ -5844,6 +5844,149 @@ describe("an owed Check settlement has a reader and a clearer", () => {
     expect(launch.check_key).toBeNull();
     expect(launch.check_generation).toBeNull();
     expect(await listCheckReconcileBatch(db, T0 + 60_000, RECONCILE_DEFAULTS.checkMaxAttempts, RECONCILE_DEFAULTS.checkSelectLimit)).toHaveLength(0);
+  });
+});
+
+describe("owed Check own-lease release (spec §7.11.2)", () => {
+  const REVIEW_ATTEMPT_ID = "review-attempt-owed";
+  const OTHER_REVIEW_ATTEMPT_ID = "review-attempt-other";
+  const DEADLINE = T0 + 900_000;
+  const DUE_MS = T0 + 60_000;
+  const RELEASED_AT = T0 + 1_000;
+
+  async function owedCheck(
+    db: TestD1,
+    options: { holder?: string; desired?: "success" | "failure"; terminal?: boolean } = {},
+  ): Promise<{
+    id: string;
+    lease: Lease;
+    identity: { attempt_key: string; generation: number };
+  }> {
+    const holder = options.holder ?? `consumer:attempt:${REVIEW_ATTEMPT_ID}`;
+    const { attempt, lease } = await claim(db, { holder, nowMs: T0, executionDeadlineMs: DEADLINE });
+    const id = attempt.identity.attemptId;
+    await setCheckCreateState(db, id, lease, "sending", undefined, T0);
+    expect(await attachCheckRunId(db, id, lease, 4242, T0)).toBe(true);
+    if (options.desired !== undefined) {
+      expect(
+        await setCheckDesired(
+          db,
+          id,
+          lease,
+          { desired: options.desired, title: CHECK_NAME, summary: `owed ${options.desired}` },
+          null,
+          T0,
+        ),
+      ).toBe(true);
+    }
+    if (options.terminal === true) {
+      db.raw.prepare(`UPDATE review_checks SET terminal_ms = ? WHERE id = ?`).run(T0, id);
+    }
+    const identity = db.raw
+      .prepare("SELECT attempt_key, generation FROM review_checks WHERE id = ?")
+      .get(id) as { attempt_key: string; generation: number };
+    db.raw
+      .prepare(`INSERT INTO review_launches (attempt_id, state, claimed_at_ms) VALUES (?, 'provisioned', ?)`)
+      .run(REVIEW_ATTEMPT_ID, T0);
+    return { id, lease, identity };
+  }
+
+  function owed(db: TestD1, identity: { attempt_key: string; generation: number }) {
+    return noteCheckOwed(db, {
+      attemptId: REVIEW_ATTEMPT_ID,
+      checkKey: identity.attempt_key,
+      checkGeneration: identity.generation,
+      dueMs: DUE_MS,
+      nowMs: RELEASED_AT,
+    });
+  }
+
+  test("the same attempt's lease is released and the owed row is recoverable at check_owed_ms before the deadline", async () => {
+    const db = seededDb();
+    const { id, lease, identity } = await owedCheck(db);
+    expect(
+      await listCheckReconcileBatch(db, DUE_MS, RECONCILE_DEFAULTS.checkMaxAttempts, RECONCILE_DEFAULTS.checkSelectLimit),
+    ).toEqual([]);
+
+    expect(await owed(db, identity)).toBe(true);
+
+    const released = await rawRow(db, id);
+    expect(released.holder).toBeNull();
+    expect(released.lease_until_ms).toBeNull();
+    expect(released.lease_epoch).toBe(lease.epoch);
+    expect(released.desired).toBe("in_progress");
+    expect(released.execution_deadline_ms).toBe(DEADLINE);
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms, check_key, check_generation FROM review_launches WHERE attempt_id = ?")
+      .get(REVIEW_ATTEMPT_ID) as {
+      check_owed_ms: number | null;
+      check_key: string | null;
+      check_generation: number | null;
+    };
+    expect(launch).toEqual({
+      check_owed_ms: DUE_MS,
+      check_key: identity.attempt_key,
+      check_generation: identity.generation,
+    });
+
+    expect(
+      await listCheckReconcileBatch(db, DUE_MS - 1, RECONCILE_DEFAULTS.checkMaxAttempts, RECONCILE_DEFAULTS.checkSelectLimit),
+    ).toEqual([]);
+    expect(
+      (await listCheckReconcileBatch(db, DUE_MS, RECONCILE_DEFAULTS.checkMaxAttempts, RECONCILE_DEFAULTS.checkSelectLimit)).map(
+        (row) => row.identity.attemptId,
+      ),
+    ).toEqual([id]);
+    const recovery = await claimCheckRecovery(db, id, "reconciler", DUE_MS, RECONCILE_DEFAULTS.checkMaxAttempts);
+    expect(recovery).not.toBeNull();
+    expect(DUE_MS).toBeLessThan(DEADLINE);
+  });
+
+  test("a delivery lease is never released by the owed handoff", async () => {
+    const db = seededDb();
+    const { id, lease, identity } = await owedCheck(db, { holder: "delivery:attach-owed" });
+    expect(await owed(db, identity)).toBe(true);
+    const row = await rawRow(db, id);
+    expect(row.holder).toBe("delivery:attach-owed");
+    expect(row.lease_until_ms).toBe(lease.untilMs);
+    expect(row.desired).toBe("in_progress");
+  });
+
+  test("another attempt's consumer lease is never released", async () => {
+    const db = seededDb();
+    const holder = `consumer:attempt:${OTHER_REVIEW_ATTEMPT_ID}`;
+    const { id, lease, identity } = await owedCheck(db, { holder });
+    expect(await owed(db, identity)).toBe(true);
+    const row = await rawRow(db, id);
+    expect(row.holder).toBe(holder);
+    expect(row.lease_until_ms).toBe(lease.untilMs);
+  });
+
+  for (const desired of ["success", "failure"] as const) {
+    test(`a frozen ${desired} intent keeps its lease`, async () => {
+      const db = seededDb();
+      const holder = `consumer:attempt:${REVIEW_ATTEMPT_ID}`;
+      const { id, lease, identity } = await owedCheck(db, { holder, desired });
+      expect(await owed(db, identity)).toBe(true);
+      const row = await rawRow(db, id);
+      expect(row.holder).toBe(holder);
+      expect(row.lease_until_ms).toBe(lease.untilMs);
+      expect(row.desired).toBe(desired);
+    });
+  }
+
+  test("a terminal row keeps its lease", async () => {
+    const db = seededDb();
+    const holder = `consumer:attempt:${REVIEW_ATTEMPT_ID}`;
+    const { id, lease, identity } = await owedCheck(db, { holder, terminal: true });
+    expect(await owed(db, identity)).toBe(false);
+    const row = await rawRow(db, id);
+    expect(row.holder).toBe(holder);
+    expect(row.lease_until_ms).toBe(lease.untilMs);
+    const launch = db.raw
+      .prepare("SELECT check_owed_ms FROM review_launches WHERE attempt_id = ?")
+      .get(REVIEW_ATTEMPT_ID) as { check_owed_ms: number | null };
+    expect(launch.check_owed_ms).toBeNull();
   });
 });
 

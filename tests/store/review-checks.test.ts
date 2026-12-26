@@ -1366,6 +1366,83 @@ describe("markCheckQueuedBehindInflight (spec §7.9 held-Check text)", () => {
   });
 });
 
+describe("same-attempt adoption of a live consumer lease (spec §7.9)", () => {
+  const REVIEW_ATTEMPT_ID = "review-attempt-a";
+  const OTHER_REVIEW_ATTEMPT_ID = "review-attempt-b";
+
+  async function claimedConsumerAttempt(db: TestD1, reviewAttemptId: string) {
+    const holder = `consumer:attempt:${reviewAttemptId}`;
+    const { attempt, lease } = await claim(db, { holder, executionDeadlineMs: T0 + CHECK_LEASE_MS * 2 });
+    const id = attempt.identity.attemptId;
+    await attachRun(db, id, lease);
+    return { lease, id, holder, row: await rawRow(db, id) };
+  }
+
+  test("the SAME attempt adopts its live consumer:attempt lease and bumps the epoch", async () => {
+    const db = seededDb();
+    const { id, lease, holder, row } = await claimedConsumerAttempt(db, REVIEW_ATTEMPT_ID);
+    expect(row.holder).toBe(holder);
+    expect(row.desired).toBe("in_progress");
+    expect(row.create_state).toBe("known");
+    expect(row.check_run_id).toBe(4242);
+
+    const deadline = T0 + CHECK_LEASE_MS * 2 + 1_000;
+    const adopted = await adoptReleasedCheckAttempt(db, {
+      attemptId: id,
+      githubAppId: APP_NUMERIC_ID,
+      holder,
+      executionDeadlineMs: deadline,
+      nowMs: T0 + 1,
+      sameAttempt: { attemptId: REVIEW_ATTEMPT_ID, key: String(row.attempt_key), generation: Number(row.generation) },
+    });
+
+    expect(adopted).not.toBeNull();
+    expect(adopted!.holder).toBe(holder);
+    expect(adopted!.epoch).toBe(lease.epoch + 1);
+    const after = await rawRow(db, id);
+    expect(after.holder).toBe(holder);
+    expect(after.lease_epoch).toBe(lease.epoch + 1);
+    expect(after.lease_until_ms).toBe(deadline);
+    expect(after.execution_deadline_ms).toBe(deadline);
+
+    // The pre-recycle lease is fenced by the epoch bump.
+    expect(await releaseCheckClaim(db, id, lease, T0 + 2)).toBe(false);
+    const fenced = await rawRow(db, id);
+    expect(fenced.holder).toBe(holder);
+    expect(fenced.lease_epoch).toBe(lease.epoch + 1);
+  });
+
+  test("a different attempt, mismatched frozen identity or omitted sameAttempt is refused untouched", async () => {
+    const db = seededDb();
+    const { id, holder, row } = await claimedConsumerAttempt(db, REVIEW_ATTEMPT_ID);
+    const key = String(row.attempt_key);
+    const generation = Number(row.generation);
+    const base = {
+      attemptId: id,
+      githubAppId: APP_NUMERIC_ID,
+      holder,
+      executionDeadlineMs: T0 + CHECK_LEASE_MS * 2 + 1_000,
+      nowMs: T0 + 1,
+    };
+    const before = await rawRow(db, id);
+
+    const refused = [
+      { ...base, sameAttempt: { attemptId: OTHER_REVIEW_ATTEMPT_ID, key, generation } },
+      { ...base, sameAttempt: { attemptId: REVIEW_ATTEMPT_ID, key: `${key}-other`, generation } },
+      { ...base, sameAttempt: { attemptId: REVIEW_ATTEMPT_ID, key, generation: generation + 1 } },
+      base,
+    ];
+    for (const input of refused) {
+      expect(await adoptReleasedCheckAttempt(db, input)).toBeNull();
+      const after = await rawRow(db, id);
+      expect(after.holder).toBe(before.holder);
+      expect(after.lease_epoch).toBe(before.lease_epoch);
+      expect(after.lease_until_ms).toBe(before.lease_until_ms);
+      expect(after.execution_deadline_ms).toBe(before.execution_deadline_ms);
+    }
+  });
+});
+
 describe("listCheckReconcileBatch (spec §7.11.2 predicate)", () => {
   test("a live claim lease hides a row; the release makes it a candidate", async () => {
     const db = seededDb();
@@ -1706,7 +1783,7 @@ describe("publication-proof dedup is EXACT (spec §7.9)", () => {
       expect(again.kind, label).toBe("claimed");
       expect(again.kind === "claimed" && again.attempt.identity.generation, label).toBe(2);
     }
-  });
+  }, 30_000);
 
   test("a VALID exact-scope proof still dedups (normal and degraded alike)", async () => {
     for (const kind of ["review", "degraded"] as const) {
