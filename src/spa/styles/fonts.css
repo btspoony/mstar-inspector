@@ -3,7 +3,8 @@
  * license vendored alongside the binary as ../assets/fonts/OFL.txt.
  * Provenance: unmodified latin variable woff2 binary
  * `outfit-latin-variable.woff2` (32,292 bytes), byte-identical to the
- * mstar-product-site brand font asset (re-verify with `shasum -a 256`):
+ * brand font asset vendored from the product-site fonts directory
+ * (re-verify with `shasum -a 256`):
  *   outfit-latin-variable.woff2  6c18d579fd87c3776be068b762cbc83fde3acb543d49eabd3ade842eb987e887
  * Single variable face covers the full 100–900 range at 32,292 bytes total,
  * well inside the 150KB font budget. JetBrains Mono is the first entry of
