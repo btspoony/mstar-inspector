@@ -69,10 +69,12 @@ import { computeFindingFingerprint } from "../store/fingerprint";
 import {
   CHECK_BACKOFF_MS,
   deferCheckRecovery,
+  readCheckAttemptByPair,
   readCheckIdentity,
   readLatestCheckForKey,
   readOpenCheckIdentityForKey,
   linkCheckPublication,
+  reclaimExpiredCheckForSettlement,
   recordTerminalizeOutcome,
   type LatestCheckForKey,
 } from "../store/review-checks";
@@ -193,6 +195,8 @@ import {
   readReviewLaunch,
   recordReviewFailureStatement,
   abandonReviewLaunch,
+  markAttemptRevoked,
+  clearGateSecretsEnvelope,
   launchVerdict,
   readAttemptIdentity,
   freezeAttemptIdentity,
@@ -3293,6 +3297,33 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
     }
   };
 
+  const reclaimFrozenCheck = async (expect: AttemptIdentity): Promise<CheckHandle | null> => {
+    try {
+      const row = await readCheckAttemptByPair(deps.env.DB, expect.key, expect.generation);
+      if (row === null || row.terminalMs !== null || row.lease === null) return null;
+      const lease = await reclaimExpiredCheckForSettlement(deps.env.DB, {
+        attemptId: row.identity.attemptId,
+        lease: row.lease,
+        holder: `settlement:${crypto.randomUUID()}`,
+        nowMs: Date.now(),
+      });
+      if (lease === null) return null;
+      return {
+        attemptId: row.identity.attemptId,
+        reviewAttemptId: attemptId,
+        scope: row.identity.scope,
+        githubAppId: row.identity.githubAppId,
+        headSha: row.identity.headSha,
+        lease,
+        executorBotId: row.executorBotId,
+      };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(roundLog(), `check settlement reclaim failed (isolated, no Check): ${detail}`);
+      emitCheckUpdate(deps, attemptId, "settle", "failed", detail);
+      return null;
+    }
+  };
   const beginCheck = async (
     scope: Scope,
     githubAppId: number,
@@ -3302,12 +3333,22 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
   ): Promise<CheckHandle | null> => {
     if (deps.checks === undefined) return null;
     settlement.promotionAbandoned = null;
+    // The deadline is admission's frozen instant; a spent one claims nothing
+    // rather than minting a fresh settlement window over it. A resumed
+    // settlement holding the frozen identity may still exchange this attempt's
+    // own expired execution lease for the settlement lease, never a new
+    // generation; every other deadline-boundary begin refuses deterministically.
+    if (deadlineMs <= Date.now()) {
+      if (expect === undefined) return null;
+      const reclaimed = await reclaimFrozenCheck(expect);
+      if (reclaimed === null) return null;
+      settlement.handle = reclaimed;
+      emitCheckUpdate(deps, attemptId, "begin", "ok", `check ${reclaimed.attemptId}`);
+      return reclaimed;
+    }
     const beginLatch = createCheckBeginLatch();
     let handle: CheckHandle | null;
     try {
-      // The deadline is admission's frozen instant; a spent one claims nothing
-      // rather than minting a fresh settlement window over it.
-      if (expect === undefined && deadlineMs <= Date.now()) return null;
       handle = await withHookTimeout(
         deps.checks.begin({
           scope,
@@ -6113,6 +6154,25 @@ async function publicationBelongsToAttempt(
   return row?.owner === attemptId;
 }
 
+/**
+ * A terminal (failed/superseded) foreign journal cannot publish this attempt:
+ * no automatic recovery lane selects it, so the attempt settles terminally
+ * (failure row, Check conclusion, handoff settlement, teardown) instead of
+ * remaining recovery-held with a stranded handoff.
+ */
+function terminalJournalFailure(headSha: string, id: string, phase: string): PhaseFailure {
+  return {
+    class: "failure",
+    phase: "collect",
+    stage: "pipeline",
+    headSha,
+    runnerReturned: true,
+    message: `publication journal conflict (existing row ${id}, phase ${phase}) — the existing journal is terminal, so no publication can be staged for this head; settling the attempt as failed`,
+    sendAttemptPublicationId: null,
+    code: "review.internal.unclassified",
+  };
+}
+
 async function collectPhase(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -6394,6 +6454,13 @@ async function collectPhase(
           publicationId: degradedOutcome.foreignPublicationId,
           nowMs: Date.now(),
         });
+        const foreign = await readPublication(deps.env.DB, degradedOutcome.foreignPublicationId).catch(() => null);
+        if (foreign !== null && (foreign.phase === "failed" || foreign.phase === "superseded")) {
+          return {
+            kind: "failed",
+            failure: terminalJournalFailure(headSha, foreign.id, foreign.phase),
+          };
+        }
         return {
           kind: "settled",
           outcome: { kind: "unknown" },
@@ -6723,6 +6790,16 @@ async function collectPhase(
       };
     }
     await recordForeignPublication(deps.env.DB, { attemptId: ref.attemptId, publicationId: staged.id, nowMs: Date.now() });
+    if (staged.phase === "failed" || staged.phase === "superseded") {
+      deps.log.warn(
+        fields,
+        `publication journal conflict (existing row ${staged.id}, phase ${staged.phase}) is terminal — settling the attempt as failed instead of holding it for recovery`,
+      );
+      return {
+        kind: "failed",
+        failure: terminalJournalFailure(headSha, staged.id, staged.phase),
+      };
+    }
     return {
       kind: "settled",
       outcome: { kind: "unknown" },
@@ -10020,11 +10097,13 @@ export async function cleanupAttempt(
   let discarded: DestroyOutcome | null = null;
   let inflightReleased = false;
   let persistedObservation: SandboxTeardownObservation | null = null;
+  let launchState: ReviewLaunchState | null = null;
   if (claimed) {
     retention = { kind: "no-paid-work" };
     containerMayExist = (await readAttemptActivation(deps.env.DB, attemptId))?.activated === true;
   } else {
-    const verdict = launchVerdict(await readReviewLaunch(deps.env.DB, attemptId));
+    launchState = await readReviewLaunch(deps.env.DB, attemptId);
+    const verdict = launchVerdict(launchState);
     switch (verdict.kind) {
       case "never-claimed":
       case "never-paid":
@@ -10148,6 +10227,30 @@ export async function cleanupAttempt(
         `review admission release failed — the row expires by TTL (${inflight.ttlSeconds}s): ${detail}`,
       );
       emitStoreFault(deps, attemptId, "inflight", "write", detail);
+    }
+  }
+  // A terminal paid launch retires its authority and drops the sealed gate
+  // set here, at teardown time, instead of leaving both to the retention sweep.
+  // An unsettled `launched` row is deliberately untouched: its paid child may
+  // still need the launch's authority.
+  if (launchState?.state === "persisted" || launchState?.state === "failed") {
+    try {
+      await markAttemptRevoked(deps.env.DB, attemptId, Date.now());
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(
+        { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
+        `launch revocation failed after teardown (the retention sweep does not cover revocation): ${detail}`,
+      );
+    }
+    try {
+      await clearGateSecretsEnvelope(deps.env.DB, attemptId);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(
+        { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
+        `gate secrets purge failed after teardown (the retention sweep retries it): ${detail}`,
+      );
     }
   }
   emitExecutionEvent(

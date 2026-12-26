@@ -415,6 +415,34 @@ export async function stagePublication(
       // refused. Anything else is the unreadable-conflict fault it always was.
       throw new Error("finding-lifecycle: staging conflict but the existing row is unreadable");
     }
+    // A historical terminal `failed` row blocks every later attempt for this
+    // scope/head/kind. Move it to the terminal non-blocking `superseded` phase
+    // under a condition that it is still failed with a free lease, preserving
+    // its payload/proof/error audit. `review_publications` is UNIQUE on
+    // (scope, head_sha, kind), so the superseded row still owns the key and no
+    // second row can be staged for this head: the caller sees the terminal
+    // phase and settles its attempt terminally instead of recovery-held.
+    if (
+      existing.id !== input.id &&
+      existing.phase === "failed" &&
+      (existing.lease_until_ms === null || existing.lease_until_ms <= input.nowMs)
+    ) {
+      await db
+        .prepare(
+          `UPDATE review_publications
+              SET phase = 'superseded', recovery_state = 'done',
+                  holder = NULL, lease_until_ms = NULL, updated_ms = ?
+            WHERE id = ? AND phase = 'failed'
+              AND (lease_until_ms IS NULL OR lease_until_ms <= ?)`,
+        )
+        .bind(input.nowMs, existing.id, input.nowMs)
+        .run();
+      const current = await db
+        .prepare(`SELECT * FROM review_publications WHERE id = ?`)
+        .bind(existing.id)
+        .first<ReviewPublicationRow>();
+      return publicationRowOf(current ?? existing);
+    }
     return publicationRowOf(existing);
   }
 
