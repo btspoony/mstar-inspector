@@ -1901,6 +1901,48 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
     expect(rows).toEqual([{ id: "pub-old", phase: "superseded" }]);
   });
 
+  test("an omitted adoptionToken refuses a pre-existing adoption fence before superseding a failed row", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    const attemptId = "attempt-new";
+    await seedOpenHandoff(db, attemptId);
+    db.raw
+      .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+      .run(JSON.stringify({ owner: "host-b", until: 5_000 }), attemptId);
+
+    const staged = await stagePublication(db, {
+      id: "pub-new",
+      payload: payload({ body: "new body", admittedAttemptId: attemptId }),
+      nowMs: 10_000,
+    });
+    expect(staged).toBeNull();
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([{ id: "pub-old", phase: "failed" }]);
+  });
+
+  test("an omitted adoptionToken refuses a fence that appears after the guarded supersede", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    const attemptId = "attempt-new";
+    await seedOpenHandoff(db, attemptId);
+
+    const staged = await stagePublication(
+      takeoverAfterSupersede(db, () => {
+        db.raw
+          .prepare("UPDATE review_attempt_handoffs SET adoption_fence = ? WHERE attempt_id = ?")
+          .run(JSON.stringify({ owner: "host-b", until: 5_000 }), attemptId);
+      }),
+      { id: "pub-new", payload: payload({ body: "new body", admittedAttemptId: attemptId }), nowMs: 10_000 },
+    );
+    expect(staged).toBeNull();
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review' ORDER BY id")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([{ id: "pub-old", phase: "superseded" }]);
+  });
+
   test("a stale failed row whose owner handoff is still open is not superseded", async () => {
     const db = createSeededTestD1();
     await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });

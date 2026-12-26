@@ -383,12 +383,13 @@ export async function stagePublication(
     const ownershipRefuses = async (): Promise<boolean> => {
       if (attemptId === null) return false;
       if (await attemptSettlementOwned(db, attemptId)) return true;
-      if (input.adoptionToken === undefined) return false;
       const fence = await db
         .prepare(`SELECT adoption_fence FROM review_attempt_handoffs WHERE attempt_id = ?`)
         .bind(attemptId)
         .first<{ adoption_fence: string | null }>();
       if (fence?.adoption_fence == null) return false;
+      // Omitted token refuses ANY present fence, matching the INSERT SQL.
+      if (input.adoptionToken === undefined) return true;
       let owner = "";
       let untilMs: number | null = null;
       try {
