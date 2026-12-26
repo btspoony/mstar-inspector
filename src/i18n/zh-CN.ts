@@ -747,6 +747,7 @@ export const zhCN: WorkspaceDictionary = {
     filterRepoAll: "全部",
     seriesReviews: "审查",
     seriesFindings: "发现",
+    severityMustFix: "必须修复",
     trendSummary: "窗口内共 {reviews} · {findings}",
     emptyTitle: "还没有审查",
     tokenUsage: {

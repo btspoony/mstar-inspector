@@ -43,7 +43,11 @@ export function pageDocumentTitle(
   face: DocumentFace | null = null,
 ): string {
   const brand = t(locale, "nav.brand");
-  const label = face !== null ? FACE_LABELS[face] : page === null ? null : PAGE_LABELS[page];
+  // `home` renders the Hero regardless of boot face flags (`pages.tsx`), so
+  // its title follows the page, not the flags.
+  const resolvedFace = page === "home" ? null : face;
+  const label =
+    resolvedFace !== null ? FACE_LABELS[resolvedFace] : page === null ? null : PAGE_LABELS[page];
   if (label === null) return brand;
   return t(locale, "common.pageTitle", { page: t(locale, label), brand });
 }

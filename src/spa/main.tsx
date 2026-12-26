@@ -8,7 +8,7 @@ import { bootstrapSpa } from "./bootstrap";
 import { takeFlash } from "./flash";
 import { Layout } from "./Layout";
 import { DashboardPage } from "./pages";
-import { Router, matchRoute, usePathname } from "./router";
+import { Router, matchRoute, unauthenticatedRedirect, usePathname } from "./router";
 
 const flash = takeFlash();
 
@@ -18,9 +18,8 @@ function App() {
   const route = matchRoute(pathname);
 
   useEffect(() => {
-    if (!boot.login && route.page !== "login" && route.page !== "home") {
-      window.location.replace("/dashboard/login");
-    }
+    const redirect = unauthenticatedRedirect(boot.login, route);
+    if (redirect !== null) window.location.replace(redirect);
   }, [boot.login, route.page]);
 
   return (

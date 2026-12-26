@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -9,9 +7,9 @@ import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
 import { DashboardPage } from "../../src/spa/pages";
 import { HomePage } from "../../src/spa/pages/HomePage";
-import { pageDocumentTitle } from "../../src/spa/document-title";
+import { documentFaceOf, pageDocumentTitle } from "../../src/spa/document-title";
 import { clearQueryCache } from "../../src/spa/query-cache";
-import { matchRoute } from "../../src/spa/router";
+import { matchRoute, unauthenticatedRedirect } from "../../src/spa/router";
 import { DASHBOARD_ROOT_PATHS, SPA_PAGES, matchSpaRoute } from "../../src/spa/routes";
 import { installDom, withMarkup } from "./dom";
 
@@ -47,6 +45,33 @@ describe("home route and document title", () => {
   test("document title uses the localized home label", () => {
     expect(pageDocumentTitle("en", "home")).toBe("Home — Morning Star Inspector");
     expect(pageDocumentTitle("zh_CN", "home")).toBe("首页 — Morning Star Inspector");
+  });
+
+  test("home title ignores boot face flags while non-home faces keep them", () => {
+    expect(pageDocumentTitle("en", "home", "workspace-setup")).toBe("Home — Morning Star Inspector");
+    expect(pageDocumentTitle("en", "home", "support")).toBe("Home — Morning Star Inspector");
+    expect(pageDocumentTitle("zh_CN", "home", "workspace-setup")).toBe("首页 — Morning Star Inspector");
+    expect(pageDocumentTitle("zh_CN", "home", "support")).toBe("首页 — Morning Star Inspector");
+    for (const boot of [{ needsWorkspace: true }, { supportOnly: true }] as const) {
+      expect(pageDocumentTitle("en", "home", documentFaceOf(boot))).toBe(
+        "Home — Morning Star Inspector",
+      );
+      expect(pageDocumentTitle("zh_CN", "home", documentFaceOf(boot))).toBe(
+        "首页 — Morning Star Inspector",
+      );
+    }
+    expect(pageDocumentTitle("en", "repos", documentFaceOf({ needsWorkspace: true }))).toBe(
+      pageDocumentTitle("en", "repos", "workspace-setup"),
+    );
+    expect(pageDocumentTitle("en", "repos", documentFaceOf({ supportOnly: true }))).toBe(
+      pageDocumentTitle("en", "repos", "support"),
+    );
+    expect(pageDocumentTitle("en", "repos", documentFaceOf({ needsWorkspace: true }))).not.toBe(
+      pageDocumentTitle("en", "repos"),
+    );
+    expect(pageDocumentTitle("en", "repos", documentFaceOf({ supportOnly: true }))).not.toBe(
+      pageDocumentTitle("en", "repos"),
+    );
   });
 });
 
@@ -166,12 +191,17 @@ describe("standalone home shell and redirect behavior", () => {
     }
   });
 
-  test("main.tsx exempts home (and login) from the unauthenticated login redirect only", () => {
-    const source = readFileSync(join(import.meta.dir, "../../src/spa/main.tsx"), "utf8");
-    expect(source).toContain('window.location.replace("/dashboard/login")');
-    expect(source).toContain('route.page !== "login" && route.page !== "home"');
+  test("unauthenticated visits stay on home and login, and redirect everything else", () => {
+    expect(unauthenticatedRedirect(null, matchRoute("/"))).toBeNull();
+    expect(unauthenticatedRedirect(null, matchRoute("/index.html"))).toBeNull();
+    expect(unauthenticatedRedirect(null, matchRoute("/dashboard/login"))).toBeNull();
     expect(matchRoute("/dashboard/acme/repos").page).toBe("repos");
     expect(matchRoute("/dashboard").page).toBe("unknown");
+    expect(unauthenticatedRedirect(null, matchRoute("/dashboard/acme/repos"))).toBe(
+      "/dashboard/login",
+    );
+    expect(unauthenticatedRedirect(null, matchRoute("/dashboard"))).toBe("/dashboard/login");
+    expect(unauthenticatedRedirect("octocat", matchRoute("/dashboard/acme/repos"))).toBeNull();
   });
 
   test("theme toggle flips dark/light on documentElement and persists localStorage", async () => {

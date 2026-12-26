@@ -808,6 +808,7 @@ export const en = {
     filterRepoAll: "All",
     seriesReviews: "Reviews",
     seriesFindings: "Findings",
+    severityMustFix: "Must fix",
     trendSummary: "In this window: {reviews} · {findings}",
     emptyTitle: "No reviews yet",
     tokenUsage: {

@@ -555,7 +555,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
   const kpis = [
     { label: t(locale, "insights.seriesReviews"), value: data.reviews_total, danger: false },
     { label: t(locale, "insights.seriesFindings"), value: findingsTotal, danger: false },
-    { label: "must-fix", value: mustFixCount, danger: mustFixCount > 0 },
+    { label: t(locale, "insights.severityMustFix"), value: mustFixCount, danger: mustFixCount > 0 },
   ];
   const trendChartPoints = useMemo(
     () =>
