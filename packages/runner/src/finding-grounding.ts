@@ -669,7 +669,9 @@ export function groundFindings(
 }
 
 
-/** Case-insensitive substring check: true when the summary narrates a dropped finding. */
+const STABLE_FINDING_ID = /\b[A-Za-z][A-Za-z0-9]*-\d+\b/g;
+
+// Omit summaries that narrate a dropped finding so the report seat cannot repeat it.
 function summaryReferencesDropped(
   summary: string,
   dropped: readonly DroppedFinding[],
@@ -677,10 +679,20 @@ function summaryReferencesDropped(
 ): boolean {
   const haystack = summary.toLowerCase();
   for (const { finding, paths } of dropped) {
-    const refs = [finding.title, finding.file_path ?? "", ...paths];
-    if (finding.file_path) {
-      const normalized = normalizeCitation(finding.file_path, worktreePath);
-      if (normalized !== null) refs.push(normalized);
+    const refs: string[] = [finding.title];
+    for (const match of finding.title.matchAll(STABLE_FINDING_ID)) refs.push(match[0]);
+    for (const raw of [finding.file_path ?? "", ...paths]) {
+      const trimmed = raw.trim();
+      if (trimmed === "") continue;
+      refs.push(trimmed);
+      const normalized = normalizeCitation(trimmed, worktreePath);
+      if (normalized === null) continue;
+      refs.push(normalized);
+      const unprefixed =
+        normalized.startsWith("a/") || normalized.startsWith("b/") ? normalized.slice(2) : normalized;
+      refs.push(unprefixed);
+      const base = basenameOf(unprefixed);
+      if (base.includes(".") || base.length > 3) refs.push(base);
     }
     for (const raw of refs) {
       const needle = raw.trim().toLowerCase();

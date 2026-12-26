@@ -702,8 +702,7 @@ describe("applyFindingGrounding", () => {
     });
     const envelope = synthesizeReview({
       findings: [bugOne, bugTwo],
-      summary_md:
-        "## Review\n\nBUG-01: release config is never loaded and BUG-02: tag verification is skipped are blocking.",
+      summary_md: "BUG-01 and BUG-02 are blocking.",
       target: { owner: "btspoony", repo: "mstar-factory", pr: 127 },
     });
     expect(envelope.verdict).toBe("blocked");
@@ -901,6 +900,45 @@ describe("applyFindingGrounding", () => {
       expect(JSON.stringify(result)).not.toContain(droppedBodySentinel);
       expect(validateMstarReviewV1(result).ok).toBe(true);
     }
+  });
+
+
+  test("omits summary_md that references a dropped finding by an a/b path alias or basename", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const aliasGhost = finding({
+      mergeClass: "must-fix",
+      title: "Alias ghost",
+      body: "- **Evidence**: `a/src/ghost.ts:1`.",
+    });
+    const aliasEnvelope = synthesizeReview({
+      findings: [aliasGhost],
+      summary_md: "## Review\n\nSee src/ghost.ts for the blocker.",
+      target: { owner: "acme", repo: "demo", pr: 9 },
+    });
+    const alias = captureErrorEvents(() =>
+      applyFindingGrounding(aliasEnvelope, { worktreePath: root, diffPath: missingDiff() }),
+    );
+    expect(alias.result).not.toHaveProperty("summary_md");
+    expect(alias.result.summary_md).toBeUndefined();
+    expect(alias.result.target).toEqual({ owner: "acme", repo: "demo", pr: 9 });
+    expect(validateMstarReviewV1(alias.result).ok).toBe(true);
+
+    const basenameGhost = finding({
+      mergeClass: "must-fix",
+      file_path: "src/ghost.ts",
+      title: "Basename ghost",
+      body: "- **Evidence**: `src/ghost.ts:1`.",
+    });
+    const basenameEnvelope = synthesizeReview({
+      findings: [basenameGhost],
+      summary_md: "## Review\n\nSee ghost.ts for the blocker.",
+    });
+    const basename = captureErrorEvents(() =>
+      applyFindingGrounding(basenameEnvelope, { worktreePath: root, diffPath: missingDiff() }),
+    );
+    expect(basename.result).not.toHaveProperty("summary_md");
+    expect(basename.result.summary_md).toBeUndefined();
+    expect(validateMstarReviewV1(basename.result).ok).toBe(true);
   });
 
   test("preserves an existing incomplete fact when a blocking finding is dropped", () => {
