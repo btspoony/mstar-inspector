@@ -8,6 +8,19 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-26
+
+### Changed
+
+- **Internal export narrowing:** Narrowed unused and module-internal exports across pipeline, dashboard, shared contracts, store, design system, SPA, and maintenance scripts (#696, #699, #701, #702, #703, #705, #706, #707, #708, #709, #710, #711); no runtime behavior change.
+
+### Fixed
+
+- **Root SPA routing & CSP:** Served `/` through the Worker with per-request nonce CSP, security headers, signed-in redirect to the workspace landing route, and the dashboard maintenance fence, with disjoint `_headers` asset rules (#698).
+- **Proxy alias compatibility:** Propagated non-secret alias `compat` metadata into runner synthesis and injected `x-opencode-session` on proxied requests to prevent redundant thinking-capability 400 probes and improve prompt-cache reuse (#704).
+- **Review finding path grounding:** Validated reported finding paths against repository HEAD and the PR diff before synthesis, dropping provably ungrounded findings and marking reviews incomplete when blocking or all findings are dropped (#713).
+- **Check settlement lease continuity:** Switched live check settlement leases to a deterministic per-attempt holder (`consumer:attempt:<reviewAttemptId>`) with epoch-bumped same-attempt resumption and atomic own-lease release on owed checks so isolate recycles no longer stall checks until deadline (#712).
+
 ## [1.10.1] - 2026-12-25
 
 ### Fixed
