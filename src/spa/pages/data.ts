@@ -3664,7 +3664,7 @@ export type BillingCatalogPlan = {
   id: string;
   name: string;
   priceCents: number;
-  includedMembers: number;
+  includedMembers: number | null;
   includedCreditMicros: number | null;
   creditsUnlimited: boolean;
   appsPerWorkspace: number | null;
@@ -3690,9 +3690,10 @@ export function parseBillingCatalog(data: unknown): BillingCatalogPlan[] | null 
       return null;
     }
     if (
-      typeof includedMembers !== "number" ||
-      !Number.isSafeInteger(includedMembers) ||
-      includedMembers < 0
+      includedMembers !== null &&
+      (typeof includedMembers !== "number" ||
+        !Number.isSafeInteger(includedMembers) ||
+        includedMembers < 0)
     ) {
       return null;
     }

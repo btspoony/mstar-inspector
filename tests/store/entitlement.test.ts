@@ -545,6 +545,30 @@ describe("in-write guards", () => {
     ).toBe(1);
     db.raw.close();
   });
+
+  test("pro's null seat limit admits the invite a five-seat plan refuses", async () => {
+    const db = createMigratedTestD1();
+    for (let i = 0; i < 5; i += 1) {
+      seedUser(db, `u${i}`, `user${i}`);
+      seedMembership(db, "default", `u${i}`);
+    }
+    seedSubscription(db, "default", "pro");
+
+    const created = await createInvite(db, {
+      workspaceId: "default",
+      login: "newcomer",
+      role: "member",
+      invitedBy: "u0",
+      now: TS,
+      expiresAt: "2026-10-24T00:05:00.000Z",
+    }, "saas");
+
+    expect(created.status).toBe("pending");
+    expect(
+      db.raw.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM workspace_invites").get()?.n ?? 0,
+    ).toBe(1);
+    db.raw.close();
+  });
 });
 
 describe("refusals", () => {

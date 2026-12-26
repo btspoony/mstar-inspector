@@ -169,6 +169,20 @@ describe("dynamic Top-Up catalog pack parsing", () => {
     expect(parsed?.[0]?.id).toBe("pack_edge");
   });
 
+  test("plan includedMembers accepts null (unlimited) and still rejects malformed seat caps", () => {
+    const unlimitedPlan = { ...planFixture, includedMembers: null };
+    const plans = parseBillingCatalog({ plans: [planFixture, unlimitedPlan] });
+    expect(plans?.map((plan) => plan.includedMembers)).toEqual([5, null]);
+    expect(parseBillingCatalogSnapshot({ plans: [unlimitedPlan] })?.plans[0]?.includedMembers).toBeNull();
+
+    for (const includedMembers of [-1, 1.5, "5", undefined, true, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(
+        parseBillingCatalog({ plans: [{ ...planFixture, includedMembers }] }),
+        String(includedMembers),
+      ).toBeNull();
+    }
+  });
+
   test("snapshot and pack parsers preserve hasRpKey fail-closed guard on plans or metadata", () => {
     expect(parseBillingCatalog({ ...catalogFixture(), monthlyRp: 100 })).toBeNull();
     expect(parseBillingCatalogPacks(catalogFixture([{ ...packFixture(), rpPerCredit: 20 }]))).toBeNull();

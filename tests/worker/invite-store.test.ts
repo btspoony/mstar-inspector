@@ -393,6 +393,22 @@ describe("seat limit (store level)", () => {
     expect(statuses(db)).toEqual(["pending"]);
   });
 
+  test("a pro workspace has no seat cap: invite and accept land past five", async () => {
+    const db = createFixture("newcomer");
+    seedMembers(db, 6);
+    subscribe(db, "pro");
+
+    const created = await invite(db, "newcomer");
+    expect(created.status).toBe("pending");
+    expect(await acceptInvite(db, created.id, "newcomer", NOW, "saas")).toEqual({
+      kind: "accepted",
+      workspaceId: WORKSPACE,
+      role: "member",
+    });
+    expect(memberCount(db)).toBe(7);
+    expect(rowOf(db, created.id).status).toBe("accepted");
+  });
+
   test("a pending invite at limit minus one converts into the last seat", async () => {
     const db = createFixture("newcomer");
     seedMembers(db, 4);
