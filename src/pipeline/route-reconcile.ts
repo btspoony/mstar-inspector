@@ -775,7 +775,7 @@ async function attemptPublicationPhase(env: ReviewRouteEnv, attemptId: string): 
       `SELECT phase FROM review_publications
         WHERE COALESCE(json_extract(payload_json, '$.admittedAttemptId'),
                        json_extract(payload_json, '$.attemptId')) = ?
-        ORDER BY created_ms DESC LIMIT 1`,
+        ORDER BY created_ms DESC, id DESC LIMIT 1`,
     )
       .bind(attemptId)
       .first<{ phase: string }>();

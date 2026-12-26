@@ -5094,6 +5094,33 @@ describe("design D6 — a terminal outcome crosses the step boundary as data", (
       expect(journals.n).toBe(1);
     });
 
+    test("a retry selects the same-attempt journal deterministically by id on a created_ms tie", async () => {
+      const recorder = checkRecorder();
+      const { db, ref, prepared } = await persistedAttempt(recorder);
+      const { deps: collecting } = await makeDeps({ db });
+      collecting.checks = recorder.checks;
+      const staged = await collectAttempt(collecting, ref, prepared);
+      if (staged.kind !== "collected") throw new Error(`collect did not hand off: ${staged.kind}`);
+      const publicationId = staged.collected.publicationId;
+      // Same-ms superseded history with a larger id sorts ahead of the prepared journal.
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase, payload_json, created_ms, updated_ms)
+           SELECT ?, app_id, installation_id, owner, repo, pr_number, head_sha, kind, 'superseded', payload_json, created_ms, updated_ms
+             FROM review_publications WHERE id = ?`,
+        )
+        .run(`${publicationId}-z`, publicationId);
+
+      const { deps: retrying } = await makeDeps({ db });
+      retrying.checks = recorder.checks;
+      expect(await settleAttemptFailure(retrying, ref, platformFailure(prepared), prepared)).toEqual({ kind: "ok" });
+
+      // The superseded row won the tie-break: nothing is sent and no Check is concluded.
+      expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+      expect(recorder.terminalized).toHaveLength(0);
+    });
+
     test("a retry whose journal is already `sending` sends nothing and mints no failure", async () => {
       const recorder = checkRecorder();
       const { db, ref, prepared } = await persistedAttempt(recorder);
@@ -14006,7 +14033,7 @@ describe("stale failed journal settlement (AC-1, AC-2)", () => {
       .all(ATTEMPT_ID) as Array<{ event: string }>;
   }
 
-  test("a stale failed publication collision supersedes the old row, settles terminally and tears the launch down", async () => {
+  test("a stale failed publication collision is superseded and the attempt publishes a fresh row", async () => {
     const { deps, db } = await makeDeps();
     const pending: Promise<unknown>[] = [];
     deps.background = { waitUntil: (promise) => pending.push(promise) };
@@ -14027,8 +14054,9 @@ describe("stale failed journal settlement (AC-1, AC-2)", () => {
     await Promise.allSettled(pending);
 
     const rows = publicationRows(db);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
+    expect(rows).toHaveLength(2);
+    const historical = rows.find((row) => row.id === STALE_PUBLICATION_ID)!;
+    expect(historical).toMatchObject({
       id: STALE_PUBLICATION_ID,
       phase: "superseded",
       proof_json: null,
@@ -14037,30 +14065,25 @@ describe("stale failed journal settlement (AC-1, AC-2)", () => {
       holder: null,
       lease_until_ms: null,
     });
-    expect(JSON.parse(rows[0]!.payload_json).body).toBe("historical failed body");
-    expect(rows[0]!.last_error).toContain("definitive rejection before send");
-    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+    expect(JSON.parse(historical.payload_json).body).toBe("historical failed body");
+    expect(historical.last_error).toContain("definitive rejection before send");
+    const fresh = rows.find((row) => row.id !== STALE_PUBLICATION_ID)!;
+    expect(fresh).toMatchObject({ phase: "applied", recovery_state: "done", holder: null, lease_until_ms: null });
+    expect(fresh.proof_json).not.toBeNull();
+    expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(1);
 
-    const failures = failureRows(db);
-    expect(failures).toHaveLength(1);
-    expect(failures[0]).toMatchObject({ error_code: "review.internal.unclassified" });
-    expect(String(failures[0]!.error)).toContain("publication journal conflict");
+    expect(failureRows(db)).toHaveLength(0);
 
     const handoff = db.raw
       .prepare("SELECT settled_ms, settled_effects FROM review_attempt_handoffs WHERE attempt_id = ?")
       .get(ATTEMPT_ID) as { settled_ms: number | null; settled_effects: string | null };
     expect(handoff.settled_ms).toEqual(expect.any(Number));
-    expect(handoff.settled_effects).toContain("failure-row");
+    expect(handoff.settled_effects).toContain("publication");
 
     const outbox = db.raw
       .prepare("SELECT event_id, kind, cause, state FROM review_signal_outbox WHERE event_id = ?")
       .get(ATTEMPT_ID) as { event_id: string; kind: string; cause: string | null; state: string } | null;
-    expect(outbox).toEqual({
-      event_id: ATTEMPT_ID,
-      kind: "failure",
-      cause: "review.internal.unclassified",
-      state: "pending",
-    });
+    expect(outbox).toEqual({ event_id: ATTEMPT_ID, kind: "success", cause: null, state: "pending" });
 
     expect(teardownEvents(db)).toHaveLength(1);
     const launch = launchRow(db);

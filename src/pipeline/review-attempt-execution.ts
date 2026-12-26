@@ -7713,7 +7713,7 @@ async function stagedPublicationFor(
         WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
           AND head_sha = ? AND kind = 'review'
           AND json_extract(payload_json, '$.admittedAttemptId') = ?
-        ORDER BY created_ms DESC
+        ORDER BY created_ms DESC, id DESC
         LIMIT 1`,
     )
     .bind(
@@ -7820,7 +7820,7 @@ async function adoptPersistedResult(
           WHERE app_id = ? AND installation_id = ? AND owner = ? AND repo = ? AND pr_number = ?
             AND COALESCE(json_extract(payload_json, '$.admittedAttemptId'),
                          json_extract(payload_json, '$.attemptId')) = ?
-          ORDER BY created_ms DESC LIMIT 1`,
+          ORDER BY created_ms DESC, id DESC LIMIT 1`,
       )
       .bind(
         ref.payload.botRef.appId,
