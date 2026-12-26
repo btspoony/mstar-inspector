@@ -4,8 +4,6 @@ import { resolveReviewInputPassThrough } from "../store/review-input-url";
 /** Hosts the flag-on container may reach through the credential-free pass-through. */
 export const EGRESS_PASS_THROUGH_HOSTS = ["github.com", "api.github.com"] as const;
 
-export type EgressPassThroughHost = (typeof EGRESS_PASS_THROUGH_HOSTS)[number];
-
 export type EgressPassThroughProps = {
   host: string;
   allowedMethods?: readonly string[];

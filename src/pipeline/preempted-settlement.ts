@@ -78,6 +78,6 @@ export async function settlePreemptedAttempt(
     input.attemptId,
   );
   const launchFailed = recordReviewFailureStatement(db, input.attemptId, nowMs);
-  const results = await db.batch(terminalSettlementStatements(db, { failureRow, launchFailed, usage }));
+  await db.batch(terminalSettlementStatements(db, { failureRow, launchFailed, usage }));
   return { kind: "settled", usageRows: usage === null ? 0 : usage.buckets.length };
 }
