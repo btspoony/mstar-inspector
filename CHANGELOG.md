@@ -8,6 +8,18 @@ fragment format and the per-change commit flow.
 
 ## [Unreleased]
 
+## [1.10.3] - 2026-12-26
+
+### Fixed
+
+- **Deterministic line-comment 422 refusals now retire their batch immediately:** when GitHub rejects a line-comment review with HTTP 422, the live publish phase and M8 reconcile classify the send as refused, release the dispatch intent, and terminally mark the batch `refused` so it leaves recovery selection with no further discovery polling or resend. The overall review publication and Check are unaffected.
+- **Ambiguous line-comment failures stay discovery-only:** HTTP 5xx, 429, network errors, timeouts, and status-less errors keep the send `unknown` with its dispatch intent retained, so recovery only runs read-only discovery and never sends a second review. Typed pre-send refusals remain refused without retiring the batch.
+- **Truncated overflow diff prefixes no longer anchor incomplete hunks:** a hunk's right-side range is recorded only after its body is fully consumed, so a trailing hunk cut by the prefix boundary is excluded while complete hunks still anchor; an all-invalid batch makes no line-comment API call.
+- **Stale failed publication journals now settle:** when a new review attempt stages against a historical failed publication journal for the same head, the old journal is moved to `superseded` (only once the previous attempt's settlement handoff is settled) with its audit intact and the attempt settles as a terminal failure instead of staying recovery-held forever. While the old handoff is still open the old journal stays `failed`, and the attempt still settles terminally. Non-terminal journals keep their immutable payload and still never send a second publication.
+- **Failed attempts tear down paid launches:** terminal failures after a paid launch now record `sandbox_teardown`; once the container stop is proven and no consumer still needs the sealed set (settled handoff, no owed Check, no pending refusal or recheck duty), the launch is revoked and the sealed gate credentials are cleared. The attempt handoff settles with a failure row and the failure signal is emitted (deliberate halt codes stay suppressed).
+- **Deadline-boundary Check settlement no longer throws:** a settlement begin at the frozen deadline reclaims its own expired Check attempt without minting a duplicate generation, and past-deadline claim probes refuse deterministically.
+- **Same-head republishing stays blocked after a failed journal:** a new commit/head is required before this head can be reviewed again; a fresh attempt on the same head settles as a terminal failure instead of publishing.
+
 ## [1.10.2] - 2026-12-26
 
 ### Changed

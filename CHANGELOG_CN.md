@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [1.10.3] - 2026-12-26
+
+### Fixed
+
+- **确定性 line-comment 422 拒绝现在会立即退役批次：** 当 GitHub 以 HTTP 422 拒绝 line-comment review 时，live 发布阶段与 M8 reconcile 都会把发送归类为 refused，释放 dispatch intent，并将批次终态标记为 `refused`，使其离开 recovery 选择集，不再产生后续 discovery 轮询或重发。整体 review 发布与 Check 不受影响。
+- **模糊的 line-comment 失败保持只读 discovery：** HTTP 5xx、429、网络错误、超时以及无状态码错误保持发送为 `unknown` 并保留 dispatch intent，recovery 只执行只读 discovery，绝不会再次发送 review。typed pre-send 拒绝仍为 refused，但不会退役批次。
+- **截断的 overflow diff 前缀不再锚定不完整 hunk：** 只有在 hunk body 完整消费后才记录其右侧范围，因此被前缀边界截断的尾部 hunk 会被排除，完整 hunk 仍正常锚定；全部无效的批次不会发起任何 line-comment API 调用。
+- **陈旧的失败发布日志现在可以正常结算：** 新评审尝试为同一 head 暂存发布日志时，若撞到历史 `failed` 发布日志，且旧尝试的结算 handoff 已结算，旧日志会以保留审计信息的方式迁移为 `superseded`，该尝试按终态失败结算，不再永久停留在 recovery-held；若旧 handoff 仍未结算，旧日志保持 `failed`，该尝试同样按终态失败结算。非终态日志仍保持不可变 payload，且绝不会发送第二条发布。
+- **失败尝试会清理已付费启动：** 付费启动后的终态失败现在会记录 `sandbox_teardown`；只有在容器停止被证明、且没有消费者仍需读取封存凭据（handoff 已结算、无欠付 Check、无待处理拒绝或复查义务）时，才会撤销 launch 并清除封存的 gate 凭据。尝试 handoff 以 failure 行结算，并发出失败信号（刻意停机码仍被抑制）。
+- **deadline 边界的 Check 结算不再抛错：** 在冻结 deadline 处的结算 begin 会回收自身已过期的 Check 尝试且不产生重复 generation，越过 deadline 的 claim 探测则以确定性方式拒绝。
+- **失败日志之后同一 head 的重新发布仍被阻止：** 在该 head 上产生新 commit 之前无法重新评审；同一 head 的新尝试会按终态失败结算，而不会发布。
+
 ## [1.10.2] - 2026-12-26
 
 ### Changed
