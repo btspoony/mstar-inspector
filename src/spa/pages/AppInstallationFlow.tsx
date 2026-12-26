@@ -111,10 +111,10 @@ function InstallationStep({
       data-slot="install-step"
       data-step={step}
       data-status={status}
-      className="flex flex-col gap-2 border-t border-border pt-3 first:border-t-0 first:pt-0"
+      className="flex flex-col gap-2.5 border-t border-(--border-subtle) py-3.5 first:border-t-0 first:pt-1 last:pb-1"
     >
-      <span className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium">{title}</span>
+      <span className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-medium text-(--text-primary)">{title}</span>
         <StatusBadge tone={STEP_STATUS_TONES[status]} strength="quiet">
           {t(locale, STEP_STATUS_KEYS[status])}
         </StatusBadge>
@@ -421,22 +421,22 @@ export function InstallationFlowView({
       data-slot="installation-flow"
       data-app-id={app.id}
       data-state={installation.state}
-      className="flex flex-col gap-4 rounded-md border border-border p-3"
+      className="flex flex-col gap-3"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-(--border-subtle) pb-3">
         <span className="flex min-w-0 flex-col gap-1">
           <span className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-semibold">{app.name}</span>
+            <span className="text-sm font-medium text-(--text-primary)">{app.name}</span>
             {app.is_platform ? (
-              <StatusBadge tone="accent">{t(locale, "apps.cardPlatform")}</StatusBadge>
+              <span className="font-mono text-xs text-(--text-faint)">{t(locale, "apps.cardPlatform")}</span>
             ) : null}
             {app.owner_workspace_name !== null ? (
-              <span className="text-xs text-muted-foreground">
+              <span className="text-xs text-(--text-muted)">
                 {t(locale, "apps.cardOwner", { workspace: app.owner_workspace_name })}
               </span>
             ) : null}
           </span>
-          <span className="text-xs text-muted-foreground tabular-nums">
+          <span className="font-mono text-xs text-(--text-muted) tabular-nums">
             {t(locale, "apps.appId", { id: app.github_app_id })}
           </span>
         </span>
@@ -507,7 +507,7 @@ export function InstallationFlowView({
                       aria-label={t(locale, "settings.installationsId")}
                       placeholder={t(locale, "settings.installationsId")}
                       onChange={(event) => setBindInstallationId(event.target.value)}
-                      className="w-40 rounded-sm border border-border bg-(--surface-inset) px-2 py-1 text-sm tabular-nums"
+                      className="w-40 rounded-sm border border-(--field-border) bg-(--field-bg) px-2 py-1 font-mono text-sm text-(--text-primary) tabular-nums"
                     />
                     <Button
                       type="button"
@@ -571,14 +571,14 @@ export function InstallationFlowView({
           {steps.bots === "upcoming" ? (
             <p className="text-sm text-muted-foreground">{t(locale, "apps.installFlow.botsUpcoming")}</p>
           ) : steps.bots === "proven" ? (
-            <div data-slot="install-mounted" className="flex flex-col gap-1">
-              <p className="text-sm text-muted-foreground">
+            <div data-slot="install-mounted" className="flex flex-col gap-1.5">
+              <p className="text-xs text-(--text-muted)">
                 {t(locale, "apps.installFlow.botsInstalled")}
               </p>
-              <ul className="flex flex-wrap gap-2">
+              <ul className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs text-(--text-primary)">
                 {payload.selected_bot_ids.map((id) => (
-                  <li key={id} data-bot-id={id} className="text-sm">
-                    <StatusBadge tone="success">{byId.get(id)?.name ?? id}</StatusBadge>
+                  <li key={id} data-bot-id={id}>
+                    {byId.get(id)?.name ?? id}
                   </li>
                 ))}
               </ul>
@@ -680,9 +680,9 @@ export function InstallationFlowView({
               {streamlined && configPanel === null ? (
                 <details
                   data-slot="install-advanced-config"
-                  className="rounded-md border border-border p-3"
+                  className="border-t border-(--border-subtle) pt-3"
                 >
-                  <summary className="cursor-pointer text-sm font-medium">
+                  <summary className="cursor-pointer text-sm font-medium text-(--text-secondary)">
                     {t(locale, "apps.installFlow.advancedConfig")}
                   </summary>
                   <fieldset
@@ -701,22 +701,22 @@ export function InstallationFlowView({
                 // never detours to the Bots page.
                 <div
                   data-slot="install-create-bot"
-                  className="flex flex-col gap-2 rounded-md border border-border p-3"
+                  className="flex flex-col gap-2 bg-(--surface-inset) px-3 py-3"
                 >
-                  <p className="text-sm font-semibold">
+                  <p className="text-sm font-medium text-(--text-primary)">
                     {t(locale, "apps.installFlow.createBotTitle")}
                   </p>
                   {canManage ? (
-                    <p className="text-sm text-muted-foreground">
+                    <p className="text-xs text-(--text-muted)">
                       {t(locale, "apps.installFlow.createBotBody")}
                     </p>
                   ) : null}
                   {canManage ? createEntry : null}
                   {/* Why each Bot cannot review yet — the reader's next action
                       is decided by the reason, not by the Bot's name. */}
-                  <ul data-slot="install-unready-bots" className="flex flex-col gap-1">
+                  <ul data-slot="install-unready-bots" className="flex flex-col gap-1 border-t border-(--border-subtle) pt-2">
                     {payload.bots.map((bot) => (
-                      <li key={bot.id} className="text-xs text-muted-foreground">
+                      <li key={bot.id} className="text-xs text-(--text-muted)">
                         {bot.name}
                         {bot.readiness.reason === null
                           ? ` · ${t(locale, "apps.installFlow.ready")}`
@@ -727,17 +727,17 @@ export function InstallationFlowView({
                 </div>
               ) : null}
               {canManage || draft.length > 0 ? (
-              <div data-slot="install-draft" className="flex flex-col gap-2">
-                <p className="text-sm font-medium">{t(locale, "apps.installFlow.draftTitle")}</p>
-                <p className="text-xs text-muted-foreground">
+              <div data-slot="install-draft" className="flex flex-col gap-2 border-t border-(--border-subtle) pt-3">
+                <p className="text-sm font-medium text-(--text-primary)">{t(locale, "apps.installFlow.draftTitle")}</p>
+                <p className="text-xs text-(--text-muted)">
                   {t(locale, "apps.installFlow.draftHint")}
                 </p>
                 {draft.length === 0 ? (
-                  <p data-slot="install-draft-empty" className="text-sm text-muted-foreground">
+                  <p data-slot="install-draft-empty" className="text-sm text-(--text-muted)">
                     {t(locale, "apps.installFlow.draftEmpty")}
                   </p>
                 ) : (
-                  <ol className="flex flex-col gap-2">
+                  <ol className="flex flex-col border-t border-(--border-subtle)">
                     {draft.map((id, index) => {
                       const bot = byId.get(id);
                       const reason = bot?.readiness.ready === false ? bot.readiness.reason : null;
@@ -746,18 +746,18 @@ export function InstallationFlowView({
                           key={id}
                           data-slot="install-draft-row"
                           data-bot-id={id}
-                          className="flex flex-wrap items-center gap-2"
+                          className="flex flex-wrap items-center gap-2 border-b border-(--border-subtle) py-2"
                         >
-                          <span className="text-xs text-muted-foreground tabular-nums">
+                          <span className="w-5 font-mono text-xs text-(--text-faint) tabular-nums">
                             {index + 1}
                           </span>
-                          <span className="text-sm font-medium">
+                          <span className="text-sm font-medium text-(--text-primary)">
                             {bot?.name ?? (createdBot?.id === id ? createdBot.name : id)}
                           </span>
                           {reason === null ? (
-                            <StatusBadge tone="success">
+                            <span className="text-xs text-(--tone-success-fg)">
                               {t(locale, "apps.installFlow.ready")}
-                            </StatusBadge>
+                            </span>
                           ) : (
                             <span className="text-xs text-(--tone-warn-fg)">
                               {t(locale, READINESS_KEYS[reason])}
@@ -818,15 +818,15 @@ export function InstallationFlowView({
                   </ol>
                 )}
                 {canManage && addable.length > 0 ? (
-                  <div data-slot="install-add-bots" className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-muted-foreground">
+                  <div data-slot="install-add-bots" className="flex flex-wrap items-center gap-2 pt-1">
+                    <span className="text-xs text-(--text-muted)">
                       {t(locale, "apps.installFlow.addTitle")}
                     </span>
                     {addable.map((bot) => (
                       <Button
                         key={bot.id}
                         type="button"
-                        variant="secondary"
+                        variant="outline"
                         size="sm"
                         disabled={busy}
                         aria-label={t(locale, "apps.chain.addNamed", { bot: bot.name })}
@@ -855,20 +855,20 @@ export function InstallationFlowView({
       ) : null}
       {steps.bots === "current" ? (
         canManage ? (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 border-t border-(--border-subtle) pt-3">
             <Button type="button" disabled={!confirmable} onClick={onConfirm}>
               {busy
                 ? t(locale, "apps.installFlow.confirming")
                 : t(locale, "apps.installFlow.confirm")}
             </Button>
             {confirmable ? null : (
-              <span className="text-xs text-muted-foreground">
+              <span className="text-xs text-(--text-muted)">
                 {t(locale, "apps.installFlow.confirmBlocked")}
               </span>
             )}
           </div>
         ) : (
-          <p data-slot="install-member" className="text-sm text-muted-foreground">
+          <p data-slot="install-member" className="text-sm text-(--text-muted)">
             {t(locale, "apps.installation.managerRequired")}
           </p>
         )
@@ -992,9 +992,9 @@ function FlowBotConfigurator({
         data-slot="install-configure"
         data-bot-id={botId}
         data-phase="loading"
-        className="flex flex-col gap-2 rounded-md border border-border p-3"
+        className="flex flex-col gap-2 border-l-2 border-l-(--tone-accent-solid) bg-(--surface-inset) px-3 py-3"
       >
-        <p className="text-sm text-muted-foreground">{t(locale, "common.loading")}</p>
+        <p className="text-sm text-(--text-muted)">{t(locale, "common.loading")}</p>
         {leave}
       </div>
     );
@@ -1005,7 +1005,7 @@ function FlowBotConfigurator({
         data-slot="install-configure"
         data-bot-id={botId}
         data-phase="failed"
-        className="flex flex-col gap-2 rounded-md border border-border p-3"
+        className="flex flex-col gap-2 border-l-2 border-l-(--tone-accent-solid) bg-(--surface-inset) px-3 py-3"
       >
         <ErrorState
           locale={locale}
@@ -1022,16 +1022,16 @@ function FlowBotConfigurator({
       data-slot="install-configure"
       data-bot-id={botId}
       data-phase="ready"
-      className="flex flex-col gap-3 rounded-md border border-border p-3"
+      className="flex flex-col gap-3 border-l-2 border-l-(--tone-accent-solid) bg-(--surface-inset) px-3 py-3"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-(--border-subtle) pb-2.5">
         <span className="flex flex-col gap-1">
-          <span className="text-sm font-semibold">
+          <span className="text-sm font-medium text-(--text-primary)">
             {t(locale, "apps.installFlow.configTitle", {
               bot: payload.app.name ?? botId,
             })}
           </span>
-          <span className="text-xs text-muted-foreground">
+          <span className="text-xs text-(--text-muted)">
             {t(locale, "apps.installFlow.configHint")}
           </span>
         </span>
