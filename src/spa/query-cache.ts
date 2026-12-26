@@ -14,7 +14,7 @@ export const PREFETCH_MAX_PER_WINDOW = 2;
 export const PREFETCH_MAX_IN_FLIGHT = 2;
 const PREFETCH_WINDOW_MS = 1_000;
 
-export type CachedApiOptions = {
+type CachedApiOptions = {
   maxAgeMs?: number;
   staleWhileRevalidateMs?: number;
   force?: boolean;

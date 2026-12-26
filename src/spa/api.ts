@@ -50,7 +50,7 @@ function invalidateAfterMutation(url: string, status: number): void {
 }
 
 /** The closed family a failed SPA read belongs to; `http` catches any other status. */
-export type ApiErrorCause =
+type ApiErrorCause =
   | "unauthorized"
   | "forbidden"
   | "server"
