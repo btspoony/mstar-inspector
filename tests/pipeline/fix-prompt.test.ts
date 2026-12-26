@@ -315,6 +315,52 @@ describe("buildAgentFixPrompt strict maxChars budget", () => {
   });
 });
 
+describe("buildAgentFixPrompt surrogate-pair safety", () => {
+  const LONE_HIGH = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/;
+  const LONE_LOW = /(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  function assertWellFormedUtf8(text: string): void {
+    expect(LONE_HIGH.test(text)).toBe(false);
+    expect(LONE_LOW.test(text)).toBe(false);
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new TextEncoder().encode(text));
+    expect(decoded).toBe(text);
+  }
+
+  test("does not split an emoji straddling the fixed excerpt boundary", () => {
+    const body = `${"x".repeat(598)}😀${"y".repeat(50)}`;
+    const item = finding("must-fix", "Emoji cut", body);
+
+    const prompt = buildAgentFixPrompt(input([item]));
+    expect(prompt).not.toBeNull();
+    assertWellFormedUtf8(prompt!);
+    expect(prompt!).toContain(`${"x".repeat(598)}…`);
+    expect(prompt!).not.toContain("😀");
+
+    const section = buildAgentFixPromptSection(input([item]));
+    expect(section).not.toBeNull();
+    assertWellFormedUtf8(section!);
+    expect(section!).toContain(`${"x".repeat(598)}…`);
+    expect(section!).not.toContain("😀");
+  });
+
+  test("does not split surrogate pairs across binary-searched budget cuts", () => {
+    const body = "😀".repeat(350);
+    const item = finding("must-fix", "Emoji budget", body);
+    const full = buildAgentFixPrompt(input([item]));
+    expect(full).not.toBeNull();
+    assertWellFormedUtf8(full!);
+
+    for (let maxChars = 200; maxChars <= full!.length; maxChars += 1) {
+      const prompt = buildAgentFixPrompt(input([item], { maxChars }));
+      if (prompt === null) continue;
+      expect(prompt.length).toBeLessThanOrEqual(maxChars);
+      assertWellFormedUtf8(prompt);
+      const lines = parseFence(prompt).content.split("\n");
+      if (lines.length === 6) expect(lines[3]!.endsWith("…")).toBe(true);
+    }
+  });
+});
+
 describe("buildAgentFixPrompt determinism", () => {
   test("identical input produces byte-identical output", () => {
     const findings = [

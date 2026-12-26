@@ -84,6 +84,11 @@ function orderedFindings(findings: readonly ReviewFinding[], includeNit: boolean
   return indexed.map(({ finding }) => finding);
 }
 
+function sliceWithoutSplittingPair(text: string, end: number): string {
+  const lastKept = text.charCodeAt(end - 1);
+  return text.slice(0, lastKept >= 0xd800 && lastKept <= 0xdbff ? end - 1 : end);
+}
+
 function formatItem(item: PreparedFinding, index: number, bodyLimit: number): string {
   let location = "";
   if (item.filePath !== "") {
@@ -99,7 +104,7 @@ function formatItem(item: PreparedFinding, index: number, bodyLimit: number): st
   if (bodyLimit > 0 && item.body !== "") {
     if (item.body.length <= bodyLimit) body = item.body;
     else if (bodyLimit === 1) body = "…";
-    else body = `${item.body.slice(0, bodyLimit - 1).trimEnd()}…`;
+    else body = `${sliceWithoutSplittingPair(item.body, bodyLimit - 1).trimEnd()}…`;
   }
   return body === "" ? heading : `${heading}\n${body}`;
 }
