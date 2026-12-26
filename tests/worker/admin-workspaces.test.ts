@@ -242,7 +242,7 @@ describe("GET /_internal_admin/api/workspaces", () => {
         pendingInviteCount: 1,
         planId: "pro",
         planName: "Pro",
-        includedMembers: 5,
+        includedMembers: null,
         createdAt: "2026-10-01T00:00:00.000Z",
       },
     ]);
@@ -292,7 +292,7 @@ describe("PATCH /_internal_admin/api/workspaces/:id/plan", () => {
     expect(await pro.json()).toEqual({ workspaceId: "ws-alpha", planId: "pro" });
     expect(await resolveWorkspacePlan(db, "ws-alpha", "saas")).toMatchObject({
       id: "pro",
-      includedMembers: 5,
+      includedMembers: null,
     });
 
     const unlimited = await api(db, {

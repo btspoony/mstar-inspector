@@ -159,9 +159,9 @@ export async function seedBillingAuthority(
   for (const seed of SEEDED_PLANS) {
     await db
       .prepare(
-        `INSERT INTO plans (id, name, monthly_price_cents, included_members, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (id) DO UPDATE SET monthly_price_cents = ?3, included_members = ?4`,
+        `INSERT INTO plans (id, name, monthly_price_cents, included_members, created_at, sellable)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT (id) DO UPDATE SET monthly_price_cents = ?3, included_members = ?4, sellable = 1`,
       )
       .bind(seed.planId, seed.name, seed.priceCents, seed.includedMembers, created)
       .run();
