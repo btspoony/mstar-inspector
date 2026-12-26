@@ -1267,7 +1267,6 @@ export function writeRecheckHeadCatalog(
   slices: readonly EvidenceSlice[],
   path: string = process.env.MSTAR_RECHECK_HEAD_CATALOG_PATH?.trim() || RECHECK_HEAD_CATALOG_PATH,
 ): void {
-  if (slices.length === 0) return;
   const doc: RecheckHeadCatalog = {
     schema: "mstar.recheck-head-catalog/v1",
     headSha,
@@ -1650,9 +1649,7 @@ export async function main(
           console.error(`review: cannot write recheck output ${recheckOutPath}: ${(error as Error).message}`);
           return 1;
         }
-        if (recheckHeadSlices !== undefined && recheckHeadSlices.length > 0) {
-          writeRecheckHeadCatalog(recheck.headSha, recheckHeadSlices, headCatalogPath);
-        }
+        writeRecheckHeadCatalog(recheck.headSha, recheckHeadSlices ?? [], headCatalogPath);
       }
       if (reportOutPath !== undefined && report !== null) {
         try {

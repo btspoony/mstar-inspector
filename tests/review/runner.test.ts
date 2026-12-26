@@ -1130,12 +1130,18 @@ describe("runner entry — --report-out channel", () => {
     ]).toEqual([false, false, false, false]);
   });
 
-  test("writeRecheckHeadCatalog round-trips via readRecheckHeadCatalogCommand and skips empty slice lists", async () => {
+  test("writeRecheckHeadCatalog round-trips via readRecheckHeadCatalogCommand and overwrites pre-existing files with empty catalogs", async () => {
     const dir = mkdtempSync(join(tmpdir(), "recheck-head-catalog-"));
     statusDirs.push(dir);
     const catalogPath = join(dir, "head-slices.json");
+    writeFileSync(catalogPath, '{"schema":"mstar.recheck-head-catalog/v1","headSha":"forged","slices":[{"id":"head-ev-99"}]}');
     writeRecheckHeadCatalog(RECHECK_INPUT_DOC.headSha, [], catalogPath);
-    expect(existsSync(catalogPath)).toBe(false);
+    expect(existsSync(catalogPath)).toBe(true);
+    expect(JSON.parse(readFileSync(catalogPath, "utf8"))).toEqual({
+      schema: "mstar.recheck-head-catalog/v1",
+      headSha: RECHECK_INPUT_DOC.headSha,
+      slices: [],
+    });
 
     const slice = {
       id: "head-ev-1",
