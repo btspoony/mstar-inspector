@@ -11215,6 +11215,79 @@ describe("the review-attempt log · branch matrix", () => {
       ]);
     });
 
+    test("a foreign terminal failed degraded journal settles the attempt as failed without superseding it", async () => {
+      const { deps, db } = await makeDeps();
+      const payload = makePayload();
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      h.sandbox.runnerStdout = "not a verdict";
+      const ref = makeRef(payload);
+      const step = await prepareAttempt(deps, ref);
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      const prepared: PreparedAttempt = JSON.parse(JSON.stringify(step.prepared));
+      const { deps: reviewing } = await makeDeps({ db });
+      await reviewAttempt(reviewing, ref, prepared);
+
+      // The foreign degraded journal is terminal and its owner's handoff is
+      // still open: staging must leave it failed instead of superseding it.
+      await reserveAttemptHandoff(db as never, {
+        deliveryKey: "delivery-foreign-degraded",
+        attemptId: "attempt-foreign-degraded",
+        payload,
+        nowMs: 1_000,
+        createdMs: 1_000,
+        enqueuedMs: 0,
+        deadlineMs: 900_000,
+      });
+      db.raw
+        .prepare(
+          `INSERT INTO review_publications
+             (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+              payload_json, proof_json, attempts, recovery_state, last_error, created_ms, updated_ms)
+           VALUES ('pub-foreign-degraded', ?, ?, ?, ?, ?, ?, 'degraded', 'failed', ?, NULL, 1, 'pending', 'definitive rejection before send', 1, 1)`,
+        )
+        .run(
+          SCOPE.appId,
+          SCOPE.installationId,
+          SCOPE.owner,
+          SCOPE.repo,
+          SCOPE.prNumber,
+          SHA,
+          JSON.stringify({
+            version: 1,
+            scope: SCOPE,
+            headSha: SHA,
+            kind: "degraded",
+            round: 1,
+            targetCommentId: null,
+            body: "historical degraded body",
+            bodySha256: "a".repeat(64),
+            artifact: null,
+            lifecycle: null,
+            lineIntents: [],
+            admittedAttemptId: "attempt-foreign-degraded",
+          }),
+        );
+
+      const { deps: collecting } = await makeDeps({ db });
+      const events: Promise<unknown>[] = [];
+      collecting.background = { waitUntil: (promise) => events.push(promise) };
+      const collected = await collectAttempt(collecting, ref, prepared);
+      await Promise.allSettled(events);
+
+      expect(collected).toMatchObject({
+        kind: "failed",
+        failure: { class: "failure", phase: "collect", code: "review.internal.unclassified" },
+      });
+      if (collected.kind !== "failed") throw new Error("unreachable");
+      expect(collected.failure.message).toContain("publication journal conflict");
+      const row = db.raw
+        .prepare("SELECT phase, payload_json FROM review_publications WHERE id = 'pub-foreign-degraded'")
+        .get() as { phase: string; payload_json: string };
+      expect(row.phase).toBe("failed");
+      expect(JSON.parse(row.payload_json).body).toBe("historical degraded body");
+    });
+
     test("a settlement-owned degradation stores settlement-owned", async () => {
       const db = await createSeededTestD1();
       const payload = makePayload();
@@ -13863,8 +13936,9 @@ describe("stale failed journal settlement (AC-1, AC-2)", () => {
 });
 
 describe("cleanupAttempt terminal launch revocation and gate-secret purge (AC-2)", () => {
-  test("a persisted launch is revoked and its sealed gate secrets purged at teardown", async () => {
+  test("a persisted launch is revoked and its sealed gate secrets purged at teardown once its handoff is settled", async () => {
     const { deps, db, ref } = await persistedReviewFixture();
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
     const before = launchRowOf(db);
     expect(before.state).toBe("persisted");
     expect(before.revoked_ms).toBeNull();
@@ -13882,8 +13956,9 @@ describe("cleanupAttempt terminal launch revocation and gate-secret purge (AC-2)
     expect(teardownEventsOf(db)).toHaveLength(1);
   });
 
-  test("a failed launch is revoked and purged at teardown", async () => {
+  test("a failed launch is revoked and purged at teardown once its handoff is settled", async () => {
     const { deps, db, ref } = await persistedReviewFixture();
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
     db.raw
       .prepare(
         `UPDATE review_launches
@@ -13905,6 +13980,95 @@ describe("cleanupAttempt terminal launch revocation and gate-secret purge (AC-2)
     expect(after.state).toBe("failed");
     expect(after.revoked_ms).toEqual(expect.any(Number));
     expect(after.gate_secrets_enc).toBeNull();
+    expect(teardownEventsOf(db)).toHaveLength(1);
+  });
+
+  test("an open settlement handoff keeps the launch unrevoked and its sealed gate secrets retained", async () => {
+    const { deps, db, ref } = await persistedReviewFixture();
+    const before = launchRowOf(db);
+    expect(before.state).toBe("persisted");
+    expect(before.revoked_ms).toBeNull();
+    expect(before.gate_secrets_enc).not.toBeNull();
+    const handoff = db.raw
+      .prepare("SELECT settled_ms, settlement_dead_letter FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { settled_ms: number | null; settlement_dead_letter: string | null };
+    expect(handoff).toEqual({ settled_ms: null, settlement_dead_letter: null });
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+
+    expect(await cleanupAttempt(deps, ref)).toEqual({ retention: "retained", released: true });
+    await Promise.allSettled(pending);
+
+    const after = launchRowOf(db);
+    expect(after.state).toBe("persisted");
+    expect(after.revoked_ms).toBeNull();
+    expect(after.gate_secrets_enc).toBe(before.gate_secrets_enc);
+    expect(teardownEventsOf(db)).toHaveLength(1);
+  });
+
+  test("an owed Check, pending refusal or recheck duty keeps the launch unrevoked and sealed", async () => {
+    const blockers: Array<{ name: string; apply: (db: TestD1) => void }> = [
+      {
+        name: "check_owed_ms",
+        apply: (db) => {
+          db.raw
+            .prepare(
+              "UPDATE review_launches SET check_key = ?, check_generation = 1, check_owed_ms = ? WHERE attempt_id = ?",
+            )
+            .run(`check:${ATTEMPT_ID}`, Date.now(), ATTEMPT_ID);
+        },
+      },
+      {
+        name: "review_refusal_pending",
+        apply: (db) => {
+          db.raw
+            .prepare("INSERT INTO review_refusal_pending (attempt_id, created_ms) VALUES (?, ?)")
+            .run(ATTEMPT_ID, Date.now());
+        },
+      },
+      {
+        name: "review_recheck_duties",
+        apply: (db) => {
+          db.raw
+            .prepare(
+              "INSERT INTO review_recheck_duties (attempt_id, head_sha, failure_error, outcome, created_ms) VALUES (?, ?, NULL, 'ok', ?)",
+            )
+            .run(ATTEMPT_ID, SHA, Date.now());
+        },
+      },
+    ];
+    for (const blocker of blockers) {
+      const { deps, db, ref } = await persistedReviewFixture();
+      db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+      blocker.apply(db);
+      const before = launchRowOf(db);
+      const pending: Promise<unknown>[] = [];
+      deps.background = { waitUntil: (promise) => pending.push(promise) };
+
+      expect(await cleanupAttempt(deps, ref), blocker.name).toEqual({ retention: "retained", released: true });
+      await Promise.allSettled(pending);
+
+      const after = launchRowOf(db);
+      expect(after.revoked_ms, blocker.name).toBeNull();
+      expect(after.gate_secrets_enc, blocker.name).toBe(before.gate_secrets_enc);
+      expect(teardownEventsOf(db), blocker.name).toHaveLength(1);
+    }
+  });
+
+  test("an unproven teardown never writes revoked_ms even with a settled handoff", async () => {
+    const { deps, db, ref } = await persistedReviewFixture();
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = ? WHERE attempt_id = ?").run(Date.now(), ATTEMPT_ID);
+    const before = launchRowOf(db);
+    const pending: Promise<unknown>[] = [];
+    deps.background = { waitUntil: (promise) => pending.push(promise) };
+
+    expect(await cleanupAttempt(deps, ref, { unproven: true })).toEqual({ retention: "retained", released: false });
+    await Promise.allSettled(pending);
+
+    const after = launchRowOf(db);
+    expect(after.state).toBe("persisted");
+    expect(after.revoked_ms).toBeNull();
+    expect(after.gate_secrets_enc).toBe(before.gate_secrets_enc);
     expect(teardownEventsOf(db)).toHaveLength(1);
   });
 
@@ -13935,6 +14099,15 @@ describe("cleanupAttempt terminal launch revocation and gate-secret purge (AC-2)
     h.sandbox.resolvedSha = SHA;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const ref = makeRef(payload);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(payload),
+      attemptId: ATTEMPT_ID,
+      payload,
+      nowMs: Date.now(),
+      createdMs: Date.now(),
+      enqueuedMs: 0,
+      deadlineMs: ref.deadlineMs,
+    });
     const step = await prepareAttempt(deps, ref);
     if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
     const reviewed = await reviewAttempt(deps, ref, JSON.parse(JSON.stringify(step.prepared)));

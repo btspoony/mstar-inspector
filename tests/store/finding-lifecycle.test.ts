@@ -1769,6 +1769,103 @@ describe("terminal failed journal supersede (spec §7.7)", () => {
       expect(count.n, phase).toBe(1);
     }
   });
+
+  async function seedOpenHandoff(db: TestD1, attemptId: string): Promise<void> {
+    const queued: ReviewJobPayload = {
+      installation_id: SCOPE.installationId,
+      owner: SCOPE.owner,
+      repo: SCOPE.repo,
+      pr_number: SCOPE.prNumber,
+      head_sha: SHA,
+      action: "opened",
+      triggered_by: "pull_request",
+      botRef: { appId: SCOPE.appId, botId: SCOPE.appId },
+      targetId: "target-supersede",
+      attachDeliveryId: `delivery-${attemptId}`,
+    };
+    await reserveAttemptHandoff(db, {
+      deliveryKey: deliveryKeyOf(queued),
+      attemptId,
+      payload: queued,
+      nowMs: 1_000,
+      createdMs: 1_000,
+      enqueuedMs: 0,
+      deadlineMs: 900_000,
+    });
+  }
+
+  async function stageFailedOldRow(
+    db: TestD1,
+    owner: { admittedAttemptId?: string; attemptId?: string },
+  ): Promise<void> {
+    await stagePublication(db, {
+      id: "pub-old",
+      payload: payload({ body: "historical failed body", ...owner }),
+      nowMs: 1_000,
+    });
+    const lease = await claimPublication(db, "pub-old", "holder", 2_000, "prepared");
+    if (lease === null) throw new Error("setup: claim failed");
+    expect(await markPublicationFailed(db, "pub-old", lease, "definitive rejection before send", 3_000)).toBe(true);
+  }
+
+  test("a stale failed row whose owner handoff is still open is not superseded", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    await seedOpenHandoff(db, "attempt-old");
+
+    const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(staged).toMatchObject({ id: "pub-old", phase: "failed" });
+    expect(staged?.payload.body).toBe("historical failed body");
+    const rows = db.raw
+      .prepare("SELECT id, phase, holder, lease_until_ms FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+      .all(SHA) as Array<{ id: string; phase: string; holder: string | null; lease_until_ms: number | null }>;
+    expect(rows).toEqual([{ id: "pub-old", phase: "failed", holder: null, lease_until_ms: null }]);
+    const handoff = db.raw
+      .prepare("SELECT settled_ms FROM review_attempt_handoffs WHERE attempt_id = ?")
+      .get("attempt-old") as { settled_ms: number | null };
+    expect(handoff.settled_ms).toBeNull();
+  });
+
+  test("a stale failed row is superseded once its owner handoff is settled or dead-lettered", async () => {
+    for (const resolution of ["settled_ms = 5_000", "settlement_dead_letter = 'claim-stamp-unowned'"]) {
+      const db = createSeededTestD1();
+      await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+      await seedOpenHandoff(db, "attempt-old");
+      db.raw.prepare(`UPDATE review_attempt_handoffs SET ${resolution} WHERE attempt_id = ?`).run("attempt-old");
+
+      const staged = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+      expect(staged, resolution).toMatchObject({ id: "pub-old", phase: "superseded" });
+      expect(staged?.payload.body, resolution).toBe("historical failed body");
+    }
+  });
+
+  test("a legacy payload naming its owner as attemptId is guarded the same way", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { attemptId: "attempt-legacy" });
+    await seedOpenHandoff(db, "attempt-legacy");
+
+    const blocked = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(blocked).toMatchObject({ id: "pub-old", phase: "failed" });
+
+    db.raw.prepare("UPDATE review_attempt_handoffs SET settled_ms = 5_000 WHERE attempt_id = ?").run("attempt-legacy");
+    const superseded = await stagePublication(db, { id: "pub-new-2", payload: payload({ body: "new body" }), nowMs: 11_000 });
+    expect(superseded).toMatchObject({ id: "pub-old", phase: "superseded" });
+  });
+
+  test("a second collision after supersede keeps the row terminal and stages no second publication", async () => {
+    const db = createSeededTestD1();
+    await stageFailedOldRow(db, { admittedAttemptId: "attempt-old" });
+    const first = await stagePublication(db, { id: "pub-new", payload: payload({ body: "new body" }), nowMs: 10_000 });
+    expect(first).toMatchObject({ id: "pub-old", phase: "superseded" });
+
+    const second = await stagePublication(db, { id: "pub-third", payload: payload({ body: "third body" }), nowMs: 11_000 });
+    expect(second).toMatchObject({ id: "pub-old", phase: "superseded" });
+    expect(second?.payload.body).toBe("historical failed body");
+    const rows = db.raw
+      .prepare("SELECT id, phase FROM review_publications WHERE head_sha = ? AND kind = 'review'")
+      .all(SHA) as Array<{ id: string; phase: string }>;
+    expect(rows).toEqual([{ id: "pub-old", phase: "superseded" }]);
+  });
 });
 
 describe("degraded-cleanup journal gate (spec §7.7 step 11, P67-QC-008)", () => {

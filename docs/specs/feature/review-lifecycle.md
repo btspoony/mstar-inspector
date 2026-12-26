@@ -483,7 +483,7 @@ export type PublicationTriggerRearmResult =
 
 `stagePublication` serializes the **entire** validated redacted `ReviewArtifactDoc` (including envelope, key, app/model/provider) and lifecycle/coverage/verified snapshots, final primary body, original concern records and line intents. Size ≤1 MiB UTF-8; reject oversize rather than truncate JSON or emit an unrecoverable publication. Degraded payload has `artifact:null`, `lifecycle:null`, empty line intents and the bounded final degraded body. No result row is written here. IDs for new findings/associations are preallocated in this private payload, reused on replay and become public lifecycle rows only after proof. An insert conflict returns the existing immutable payload; never overwrite a prepared/confirmed publication with a second model result.
 
-**Terminal journal collisions.** A staging collision with a foreign row still in `phase = 'failed'` whose lease is free or expired atomically moves that historical row to the terminal `superseded` phase (`recovery_state = 'done'`, holder and lease cleared) while preserving its payload, proof, attempts and `last_error`; the `review_publications` UNIQUE key on `(app_id, installation_id, owner, repo, pr_number, head_sha, kind)` keeps the superseded row on the key, so no second prepared row is inserted for that head. The conflicting attempt observes the terminal phase and settles terminally — a `review.internal.unclassified` failure in `collect` — instead of remaining recovery-held: `review_failures`, the Check conclusion, handoff settlement with the `failure-row` effect, the `review_signal_outbox` failure signal (respecting `REVIEW_HALT_CODES` suppression) and teardown follow the ordinary terminal-failure path. Every non-terminal journal (`prepared`, `sending`, `unknown`, `confirmed`, `applied`) keeps the immutable-payload fence: the existing row and its payload are never overwritten and no second publication is sent.
+**Terminal journal collisions.** A staging collision with a foreign row still in `phase = 'failed'` whose lease is free or expired AND whose owner attempt (`admittedAttemptId`, or `attemptId` for legacy payloads) has no open settlement handoff — no owner attempt, no handoff row, or a handoff that is settled or dead-lettered — atomically moves that historical row to the terminal `superseded` phase (`recovery_state = 'done'`, holder and lease cleared) while preserving its payload, proof, attempts and `last_error`; the `review_publications` UNIQUE key on `(app_id, installation_id, owner, repo, pr_number, head_sha, kind)` keeps the superseded row on the key, so no second prepared row is inserted for that head. When the owner attempt's handoff is still open, the row keeps its `failed` phase (its own settlement lane still recognises it) and the conflicting attempt still observes a terminal phase. The conflicting attempt settles terminally — a `review.internal.unclassified` failure in `collect` — instead of remaining recovery-held: `review_failures`, the Check conclusion, handoff settlement with the `failure-row` effect, the `review_signal_outbox` failure signal (respecting `REVIEW_HALT_CODES` suppression) and teardown follow the ordinary terminal-failure path. Every non-terminal journal (`prepared`, `sending`, `unknown`, `confirmed`, `applied`) keeps the immutable-payload fence: the existing row and its payload are never overwritten and no second publication is sent.
 
 **Publication identity:** `publicationId` UUID plus scope, SHA and kind uniquely identify a prepared body. Preserve the existing round marker and append `<!-- mstar-inspector:publication:v1 id=<uuid> sha=<sha> kind=<review|degraded> -->`. Calculate round/target from the authenticated App's current single comment before staging; `publishPrepared` never increments a round on retry. Before sending, read the target and require its expected previous version or an already-matching exact marker/body. A newer publication is never overwritten by an older recovery. Same-App existing marker adoption requires full author/provenance validation; foreign marker comments are not update targets.
 
@@ -830,7 +830,7 @@ export function retryLifecycleWork(db: D1Like, input: {
 
 Publication selection: recovery pending, due `(next_attempt_ms IS NULL OR next_attempt_ms<=now)`, lease null/expired, attempts<5; order by next due/created/id, LIMIT 10. Prepared older than 60s can be sent after a conditional lease claim; sending/unknown is discovered read-only and — only under §7.7a's absence certificate and dispatch quiescence — may be republished exactly once under the same publication identity; confirmed/applied-with-pending-line-intents is replayed from its complete payload. Every pass first re-reads the row under the action fence, so the selector's snapshot is a candidate, never send authority, and a certificate older than `PUBLICATION_ABSENCE_MAX_AGE_MS` (60 s) authorizes nothing.
 
-Terminal `failed` and `superseded` rows are never selected: a stale terminal `failed` row is superseded when a later attempt stages for the same scope/head/kind, and that later attempt settles terminally (see §7.7 and Settlement completion).
+Terminal `failed` and `superseded` rows are never selected: a stale terminal `failed` row whose owner attempt has no open settlement handoff is superseded when a later attempt stages for the same scope/head/kind, and that later attempt settles terminally (see §7.7 and Settlement completion).
 
 **Action, trigger and debt.** The recovery lane owns one bounded action per publication (`recovery_action`, `action_generation`) and one terminal success committed with the proof (the candidate/authorization columns of §7.7a, landed as `action_success`). It never stages a second payload, never increments a round, never calls the model and never writes usage. Only the two explicit deliveries of §7.7a — a mention with a comment id, or a Check rerequest with its rerun run id — may re-arm an exhausted/blocked row onto the SAME publication, under `platform.reconcile.lifecycle.trigger_max_attempts` (default 2) and `trigger_cooldown_ms` (default 300 s) — separate from the automatic `attempts` history — and each attempt appends one idempotent `review_publication_trigger_actions` row keyed by the stable trigger identity. The two lanes never borrow each other's counters: the trigger lane settles against `trigger_attempts`/`trigger_max_attempts` and parks a spent trigger at `blocked` (re-armable), while the automatic lane settles against `attempts` and keeps `local-error`. Automatic recovery and operator `retryLifecycleWork` remain distinct audited entry points with the same evidence gate. When a Check cannot be created or owned, the owed-Check row makes the obligation durable and operator-visible rather than silent.
 
@@ -1015,13 +1015,20 @@ recovery-held handoff with its immutable payload.
 
 **Terminal failure teardown, revocation and purge.** A terminal failure or terminal-journal
 settlement after a paid launch executes `cleanupAttempt` (the `settlementOwed` cleanup hold applies
-only to genuinely owed automatic lanes): cleanup records one `sandbox_teardown` event, revokes the
-terminal paid launch (`review_launches.revoked_ms`, state `persisted` or `failed`), and clears the
-sealed gate credential set (`gate_secrets_enc = NULL`). An unsettled `launched` row is untouched:
-its paid child may still need the launch authority. The attempt's handoff settles with
-`settled_ms` and the `failure-row` effect, `review_failures` holds the terminal row, and
-`review_signal_outbox` carries the `kind = 'failure'` signal unless the failure code is one of
-`REVIEW_HALT_CODES` (which stay in `review_failures` but emit no signal).
+only to genuinely owed automatic lanes): cleanup records one `sandbox_teardown` event and, only
+when the teardown PROVED the container stopped, retires a terminal paid launch
+(`review_launches.revoked_ms`, state `persisted` or `failed`) and clears the sealed gate credential
+set (`gate_secrets_enc = NULL`). The same guarded retirement runs for every cleanup teardown of a
+terminal paid launch, a successful publication cleanup included. Revocation and purge happen only
+when no consumer can still read the sealed set: no open settlement handoff, no owed Check
+(`check_owed_ms IS NULL`), no pending refusal (`review_refusal_pending`) and no pending recheck
+duty (`review_recheck_duties`) — the retention sweep's predicate without its 24h window. An
+unproven teardown never writes `revoked_ms` (capacity stays held) and leaves the sealed set for the
+lane that retries it; an unsettled `launched` row is untouched: its paid child may still need the
+launch authority. The attempt's handoff settles with `settled_ms` and the `failure-row` effect,
+`review_failures` holds the terminal row, and `review_signal_outbox` carries the `kind = 'failure'`
+signal unless the failure code is one of `REVIEW_HALT_CODES` (which stay in `review_failures` but
+emit no signal).
 
 **Deadline-boundary Check settlement.** A settlement begin at or after the attempt's frozen
 deadline does not throw the claim-time deadline error: with the frozen identity it reclaims the

@@ -3,6 +3,7 @@ import type { Assessment, Coverage, OriginalFinding, RecheckTarget, ThreadSnapsh
 import { ASSESSMENT_TARGET_CAP } from "../../packages/shared/src/recheck-wire";
 import type { ReviewCoverage } from "../../packages/shared/src/coverage-wire";
 import { createArtifactStore, type ReviewArtifactDoc } from "./artifact-store";
+import { settlementOpenSql } from "./review-route-store";
 import type {
   D1BatchResult,
   D1Like,
@@ -417,11 +418,15 @@ export async function stagePublication(
     }
     // A historical terminal `failed` row blocks every later attempt for this
     // scope/head/kind. Move it to the terminal non-blocking `superseded` phase
-    // under a condition that it is still failed with a free lease, preserving
-    // its payload/proof/error audit. `review_publications` is UNIQUE on
-    // (scope, head_sha, kind), so the superseded row still owns the key and no
-    // second row can be staged for this head: the caller sees the terminal
-    // phase and settles its attempt terminally instead of recovery-held.
+    // under a condition that it is still failed with a free lease AND its owner
+    // attempt has no open settlement handoff (settled, dead-lettered, or no
+    // owner attempt), preserving its payload/proof/error audit. A failed row
+    // whose owner is still being settled keeps its `failed` phase so the
+    // owner's own settlement lane still recognises it; the caller sees the
+    // terminal phase and settles its attempt terminally either way.
+    // `review_publications` is UNIQUE on (scope, head_sha, kind), so the
+    // superseded row still owns the key and no second row can be staged for
+    // this head.
     if (
       existing.id !== input.id &&
       existing.phase === "failed" &&
@@ -433,7 +438,15 @@ export async function stagePublication(
               SET phase = 'superseded', recovery_state = 'done',
                   holder = NULL, lease_until_ms = NULL, updated_ms = ?
             WHERE id = ? AND phase = 'failed'
-              AND (lease_until_ms IS NULL OR lease_until_ms <= ?)`,
+              AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
+              AND NOT EXISTS (
+                SELECT 1 FROM review_attempt_handoffs h
+                 WHERE h.attempt_id = COALESCE(
+                         json_extract(review_publications.payload_json, '$.admittedAttemptId'),
+                         json_extract(review_publications.payload_json, '$.attemptId')
+                       )
+                   AND ${settlementOpenSql("h")}
+              )`,
         )
         .bind(input.nowMs, existing.id, input.nowMs)
         .run();

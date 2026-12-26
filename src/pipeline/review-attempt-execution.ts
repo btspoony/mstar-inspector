@@ -108,6 +108,7 @@ import {
   readAttemptCheckProof,
   recordSuccessorIntent,
   settleAttemptIfDischarged,
+  settlementOpenSql,
   settlementStatementIfDischarged,
   successorIntentOf,
   type SettlementEffect,
@@ -10042,6 +10043,30 @@ export type CleanupInput = {
   settledCleanup?: boolean;
 };
 
+/**
+ * Whether a terminal launch can be retired at teardown: no consumer can still
+ * read its sealed gate set — no owed Check, no open settlement handoff, and no
+ * pending refusal/recheck duty (the sweep's retention predicate without its
+ * 24h window). A missing handoff row is settled/none and does not block.
+ */
+async function launchRetirable(db: D1Database, attemptId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS present FROM review_launches l
+        WHERE l.attempt_id = ?
+          AND l.check_owed_ms IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM review_attempt_handoffs h
+             WHERE h.attempt_id = l.attempt_id AND ${settlementOpenSql("h")}
+          )
+          AND NOT EXISTS (SELECT 1 FROM review_refusal_pending rp WHERE rp.attempt_id = l.attempt_id)
+          AND NOT EXISTS (SELECT 1 FROM review_recheck_duties rd WHERE rd.attempt_id = l.attempt_id)`,
+    )
+    .bind(attemptId)
+    .first<{ present: number }>();
+  return row !== null;
+}
+
 export async function cleanupAttempt(
   deps: ProcessDeps,
   ref: CleanupRef,
@@ -10231,26 +10256,41 @@ export async function cleanupAttempt(
   }
   // A terminal paid launch retires its authority and drops the sealed gate
   // set here, at teardown time, instead of leaving both to the retention sweep.
-  // An unsettled `launched` row is deliberately untouched: its paid child may
-  // still need the launch's authority.
-  if (launchState?.state === "persisted" || launchState?.state === "failed") {
+  // Only a PROVEN stop retires: an unproven teardown must not write
+  // `revoked_ms` (capacity stays held), and only once no consumer can still
+  // read the sealed set (no owed Check, open handoff, or refusal/recheck
+  // duty). An unsettled `launched` row is deliberately untouched: its paid
+  // child may still need the launch's authority.
+  if ((launchState?.state === "persisted" || launchState?.state === "failed") && !containerUnproven) {
+    let retirable = false;
     try {
-      await markAttemptRevoked(deps.env.DB, attemptId, Date.now());
+      retirable = await launchRetirable(deps.env.DB, attemptId);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.log.warn(
         { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
-        `launch revocation failed after teardown (the retention sweep does not cover revocation): ${detail}`,
+        `launch retirement check failed after teardown (the retention sweep retries the purge): ${detail}`,
       );
     }
-    try {
-      await clearGateSecretsEnvelope(deps.env.DB, attemptId);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      deps.log.warn(
-        { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
-        `gate secrets purge failed after teardown (the retention sweep retries it): ${detail}`,
-      );
+    if (retirable) {
+      try {
+        await markAttemptRevoked(deps.env.DB, attemptId, Date.now());
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        deps.log.warn(
+          { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
+          `launch revocation failed after teardown (the retention sweep does not cover revocation): ${detail}`,
+        );
+      }
+      try {
+        await clearGateSecretsEnvelope(deps.env.DB, attemptId);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        deps.log.warn(
+          { ...(fields ?? baseFields ?? payloadIdentityFields(payload)), sandbox_id: sandboxId },
+          `gate secrets purge failed after teardown (the retention sweep retries it): ${detail}`,
+        );
+      }
     }
   }
   emitExecutionEvent(
