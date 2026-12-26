@@ -3,6 +3,12 @@ import { z } from "zod";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { ReviewTriggerMode } from "../dashboard/targets-store";
+import {
+  DEFAULT_BOT_PR_POLICY,
+  isBotLoginAllowed,
+  normalizeBotLogin,
+  type BotPrPolicy,
+} from "../store/workspace-bot-pr-policy";
 import type { HandlerLog } from "./handlers";
 
 /** Review-triggering PR actions; `closed` classifies separately as `pr-closed`. */
@@ -37,6 +43,7 @@ export type ReviewTriggerContext = {
   appSlug: string;
   reviewDrafts?: boolean;
   githubAppId?: number | null;
+  botPrPolicy?: BotPrPolicy;
 };
 
 const DEFAULT_TRIGGER: ReviewTriggerContext = { mode: "every_push", appSlug: "", githubAppId: null };
@@ -159,6 +166,7 @@ function autoTriggerAllows(mode: ReviewTriggerMode, action: string): boolean {
 const BOT_LOGIN = /\[bot\]$/i;
 
 const BOT_PR_REASON = "PR authored by a bot account";
+export const SELF_APP_BOT_PR_REASON = "PR authored by this App's own bot account";
 
 const MISSING_AUTHOR_REASON = "payload carried no PR author login";
 
@@ -171,6 +179,7 @@ const MISSING_AUTHOR_REASON = "payload carried no PR author login";
 export const DRAFT_PULL_REQUEST_REASON = "draft pull request";
 
 const BOT_AUTHOR_LABEL = "bot_author";
+const SELF_APP_BOT_AUTHOR_LABEL = "self_app_bot_author";
 const MISSING_AUTHOR_LABEL = "missing_author";
 
 function ignoredForAuthor(
@@ -178,20 +187,48 @@ function ignoredForAuthor(
   event: "pull_request" | "issue_comment",
   prNumber: number,
   log?: HandlerLog,
+  botPrPolicy?: BotPrPolicy,
+  appSlug?: string,
 ): WebhookOutcome | null {
-  const isBot = login ? BOT_LOGIN.test(login) : false;
-  if (login && !isBot) {
+  if (!login) {
+    log?.info(
+      {
+        event,
+        reason: MISSING_AUTHOR_LABEL,
+        detail: `author=null pr=${prNumber}`,
+      },
+      "review skipped — PR author is not reviewable",
+    );
+    return { kind: "ignore", reason: MISSING_AUTHOR_REASON };
+  }
+  if (!BOT_LOGIN.test(login)) {
+    return null;
+  }
+  if (typeof appSlug === "string" && appSlug.trim().length > 0) {
+    if (normalizeBotLogin(login) === normalizeBotLogin(appSlug)) {
+      log?.info(
+        {
+          event,
+          reason: SELF_APP_BOT_AUTHOR_LABEL,
+          detail: `author=${login} pr=${prNumber}`,
+        },
+        "review skipped — PR author is this App's own bot account",
+      );
+      return { kind: "ignore", reason: SELF_APP_BOT_PR_REASON };
+    }
+  }
+  if (isBotLoginAllowed(login, botPrPolicy ?? DEFAULT_BOT_PR_POLICY, appSlug)) {
     return null;
   }
   log?.info(
     {
       event,
-      reason: isBot ? BOT_AUTHOR_LABEL : MISSING_AUTHOR_LABEL,
-      detail: `author=${login || "null"} pr=${prNumber}`,
+      reason: BOT_AUTHOR_LABEL,
+      detail: `author=${login} pr=${prNumber}`,
     },
     "review skipped — PR author is not reviewable",
   );
-  return { kind: "ignore", reason: isBot ? BOT_PR_REASON : MISSING_AUTHOR_REASON };
+  return { kind: "ignore", reason: BOT_PR_REASON };
 }
 
 /** Webhook body size cap (B6): checked BEFORE the body is buffered (413). */
@@ -504,10 +541,17 @@ function classifyParsed(
     return { kind: "ignore", reason: "missing X-GitHub-Event header" };
   }
   if (eventName === "pull_request") {
-    return classifyPullRequest(parsed, trigger.mode, log, trigger.reviewDrafts);
+    return classifyPullRequest(
+      parsed,
+      trigger.mode,
+      log,
+      trigger.reviewDrafts,
+      trigger.botPrPolicy,
+      trigger.appSlug,
+    );
   }
   if (eventName === "issue_comment") {
-    return classifyIssueComment(parsed, log, trigger.appSlug);
+    return classifyIssueComment(parsed, log, trigger.appSlug, trigger.botPrPolicy);
   }
   if (eventName === "installation") {
     return classifyInstallation(parsed);
@@ -593,6 +637,8 @@ function classifyPullRequest(
   mode: ReviewTriggerMode,
   log?: HandlerLog,
   reviewDrafts?: boolean,
+  botPrPolicy?: BotPrPolicy,
+  appSlug?: string,
 ): WebhookOutcome {
   if (parsed === null) {
     return { kind: "reject", status: 400, reason: "invalid JSON body" };
@@ -620,7 +666,14 @@ function classifyPullRequest(
   if (installationId === undefined || owner === undefined || repo === undefined || prNumber === undefined) {
     return { kind: "reject", status: 400, reason: "pull_request payload missing required fields" };
   }
-  const authorIgnore = ignoredForAuthor(pull_request?.user?.login, "pull_request", prNumber, log);
+  const authorIgnore = ignoredForAuthor(
+    pull_request?.user?.login,
+    "pull_request",
+    prNumber,
+    log,
+    botPrPolicy,
+    appSlug,
+  );
   if (authorIgnore) {
     return authorIgnore;
   }
@@ -648,7 +701,12 @@ function classifyPullRequest(
   };
 }
 
-function classifyIssueComment(parsed: unknown, log: HandlerLog | undefined, appSlug: string): WebhookOutcome {
+function classifyIssueComment(
+  parsed: unknown,
+  log: HandlerLog | undefined,
+  appSlug: string,
+  botPrPolicy?: BotPrPolicy,
+): WebhookOutcome {
   if (parsed === null) {
     return { kind: "reject", status: 400, reason: "invalid JSON body" };
   }
@@ -670,7 +728,14 @@ function classifyIssueComment(parsed: unknown, log: HandlerLog | undefined, appS
   if (issue?.pull_request == null) {
     return { kind: "ignore", reason: "comment is not on a pull request thread" };
   }
-  const authorIgnore = ignoredForAuthor(issue?.user?.login, "issue_comment", prNumber, log);
+  const authorIgnore = ignoredForAuthor(
+    issue?.user?.login,
+    "issue_comment",
+    prNumber,
+    log,
+    botPrPolicy,
+    appSlug,
+  );
   if (authorIgnore) {
     return authorIgnore;
   }

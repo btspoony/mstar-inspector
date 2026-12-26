@@ -56,6 +56,7 @@ import {
   reviewRunState,
 } from "../dashboard/runtime-config-store";
 import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
+import { readWorkspaceBotPrPolicy } from "../store/workspace-bot-pr-policy";
 import { attachCheckAtAcceptance, createCheckLifecycle } from "../pipeline/checks";
 import { createReviewCommenter } from "../pipeline/comment";
 import { createSecretbox } from "../dashboard/secretbox";
@@ -633,12 +634,17 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
         return null;
       }
       delivery.target = bound;
-      delivery.effective = await readEffectiveTargetSettings(db, bound);
+      const [effective, botPrPolicy] = await Promise.all([
+        readEffectiveTargetSettings(db, bound),
+        readWorkspaceBotPrPolicy(db, bound.workspace_id),
+      ]);
+      delivery.effective = effective;
       return {
-        mode: delivery.effective.triggerMode,
+        mode: effective.triggerMode,
         appSlug,
-        reviewDrafts: delivery.effective.reviewDrafts,
+        reviewDrafts: effective.reviewDrafts,
         githubAppId: row.github_app_id,
+        botPrPolicy,
       };
     },
     (parsed) => {
