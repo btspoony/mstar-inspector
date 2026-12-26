@@ -65,6 +65,7 @@ import {
   type RecordFamily,
   type SeverityTone,
 } from "./pullRequestDetailModel";
+import { buildPrFixPrompt } from "./pr-fix-prompt";
 /**
  * One detail read, stamped with the pr it belongs to (S2/N1). A read whose
  * stamp mismatches the ACTIVE pr is a different PR's result — view, error
@@ -466,6 +467,30 @@ export function PullRequestDetailView({
       });
     }, COPY_OUTCOME_MS);
   };
+  const fixPromptOutcome = copyOutcome["fix-prompt"];
+  const writeFixPrompt = (): void => {
+    const clipboard: Clipboard | undefined =
+      typeof navigator === "undefined" ? undefined : navigator.clipboard;
+    const prompt = buildPrFixPrompt({
+      pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha },
+      findings: findingsPage?.items ?? [],
+    });
+    if (prompt === null || clipboard === undefined || typeof clipboard.writeText !== "function") {
+      announceCopy("fix-prompt", "failed");
+      return;
+    }
+    let write: Promise<void>;
+    try {
+      write = clipboard.writeText(prompt);
+    } catch {
+      announceCopy("fix-prompt", "failed");
+      return;
+    }
+    write.then(
+      () => announceCopy("fix-prompt", "copied"),
+      () => announceCopy("fix-prompt", "failed"),
+    );
+  };
   const selectFamily = (next: string): void => {
     if (next !== "findings" && next !== "reviews" && next !== "failures") return;
     setFamily(next);
@@ -667,6 +692,49 @@ export function PullRequestDetailView({
             ) : null}
           </TabsTrigger>
         </TabsList>
+          <div className="flex flex-wrap items-center gap-2">
+          {findingsPage !== null &&
+          findingsPage.items.some((finding) => finding.severity !== "nit") ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                data-slot="copy-fix-prompt"
+                type="button"
+                variant="outline"
+                size="sm"
+                className={cn(
+                  fixPromptOutcome === "failed" && "text-(--tone-danger-fg)",
+                  fixPromptOutcome === "copied" && "text-(--tone-success-fg)",
+                )}
+                aria-label={t(locale, "pullRequests.fixPrompt.label")}
+                onClick={writeFixPrompt}
+              >
+                <Copy aria-hidden="true" />
+                {fixPromptOutcome === "copied"
+                  ? t(locale, "pullRequests.fixPrompt.copied")
+                  : fixPromptOutcome === "failed"
+                    ? t(locale, "pullRequests.fixPrompt.failed")
+                    : t(locale, "pullRequests.fixPrompt.label")}
+              </Button>
+              {fixPromptOutcome === undefined ? null : (
+                <span
+                  data-slot="fix-prompt-feedback"
+                  data-outcome={fixPromptOutcome}
+                  role="status"
+                  aria-live="polite"
+                  className={cn(
+                    "text-(length:--typo-label-12-size) leading-(--typo-label-12-line)",
+                    fixPromptOutcome === "copied"
+                      ? "text-(--tone-success-fg)"
+                      : "text-(--tone-danger-fg)",
+                  )}
+                >
+                  {fixPromptOutcome === "copied"
+                    ? t(locale, "pullRequests.fixPrompt.copied")
+                    : t(locale, "pullRequests.fixPrompt.failed")}
+                </span>
+              )}
+            </div>
+          ) : null}
           {family === "findings" && counts.findings > 0 ? (
             <div data-slot="severity-filter" className="flex items-center gap-2">
               <Select
@@ -694,6 +762,7 @@ export function PullRequestDetailView({
               </Select>
             </div>
           ) : null}
+          </div>
         </div>
           <div data-slot="record-list" className="min-w-0 flex-1">
             <TabsContent value="findings">

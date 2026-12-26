@@ -757,6 +757,11 @@ export const en = {
     copyError: "Copy error",
     copyCopied: "Copied",
     copyFailed: "Copy failed",
+    fixPrompt: {
+      label: "Copy Fix Prompt",
+      copied: "Fix prompt copied",
+      failed: "Could not copy fix prompt",
+    },
     pendingSettlementsTitle: "Pending unknown settlements",
     pendingSettlementsHintHeld:
       "The paid outcome could not be observed, so nothing is concluded yet. This pull request's capacity slot stays held until the row settles.",

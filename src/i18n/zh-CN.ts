@@ -697,6 +697,11 @@ export const zhCN: WorkspaceDictionary = {
     copyError: "复制错误",
     copyCopied: "已复制",
     copyFailed: "复制失败",
+    fixPrompt: {
+      label: "复制 AI 修复提示词",
+      copied: "已复制修复提示词",
+      failed: "未能复制修复提示词，请重试",
+    },
     pendingSettlementsTitle: "待定的未知结算",
     pendingSettlementsHintHeld:
       "付费审查的结果未能被观测到，因此目前还不能下结论。在该行结算之前，此拉取请求的容量槽位保持占用。",
