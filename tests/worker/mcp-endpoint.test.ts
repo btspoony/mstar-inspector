@@ -638,6 +638,33 @@ describe("/mcp JSON-RPC protocol", () => {
     expect(await res.text()).toBe("");
   });
 
+  test("JSON-RPC notifications without an id answer 202 with an empty body", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    const notifications = [
+      {
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 1, reason: "cancelled" },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: { progressToken: "p-1", progress: 1, total: 2 },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "list_repositories", arguments: {} },
+      },
+    ];
+    for (const notification of notifications) {
+      const res = await postMcp(db, token.secret, notification);
+      expect(res.status, notification.method).toBe(202);
+      expect(await res.text(), notification.method).toBe("");
+    }
+  });
+
   test("ping returns an empty result object", async () => {
     const db = fixture();
     const token = await mintToken(db, WORKSPACE_A);
