@@ -517,6 +517,50 @@ describe("the bot page's share switch", () => {
       await view.cleanup();
     }
   });
+  test("the multiplier input carries the 0.01–10 attributes and a visible range hint", async () => {
+    const view = await mount({ app: { ...payload().app, scope: "shared", multiplier: 2 } });
+    try {
+      const input = view.container.querySelector(
+        `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
+      ) as unknown as HTMLInputElement;
+      expect(input.getAttribute("min")).toBe("0.01");
+      expect(input.getAttribute("max")).toBe("10");
+      expect(input.getAttribute("step")).toBe("0.01");
+      expect(input.getAttribute("inputmode")).toBe("decimal");
+      const hint = t(locale, "botDetail.share.multiplierHint");
+      expect(hint).toContain("0.01–10");
+      expect(String(view.container.textContent)).toContain(hint);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("a multiplier outside 0.01–10 is refused before any request, while the bounds save", async () => {
+    const view = await mount({ app: { ...payload().app, scope: "shared", multiplier: 2 } });
+    try {
+      const input = view.container.querySelector(
+        `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
+      ) as unknown as HTMLInputElement;
+      for (const value of ["0.009", "10.01"]) {
+        await typeInto(view.win, input, value);
+        await view.click(view.buttonWith(t(locale, "common.save")));
+        expect(view.sent.filter((row) => row.path.endsWith("/pricing")), value).toEqual([]);
+        expect(String(view.container.textContent)).toContain(t(locale, "botDetail.share.multiplierInvalid"));
+      }
+      for (const value of ["0.01", "10"]) {
+        await typeInto(view.win, input, value);
+        await view.click(view.buttonWith(t(locale, "common.save")));
+      }
+      const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
+      expect(pricing).toEqual([
+        { path: expect.any(String), method: "PATCH", body: { multiplier: 0.01 } },
+        { path: expect.any(String), method: "PATCH", body: { multiplier: 10 } },
+      ]);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
   test("a legacy stored ceiling above the write cap renders its real amount, never a blank", async () => {
     // 1,100,000 Credits = 1,100,000,000 RP at the default rate — past the
     // write cap but storable. The editor reads it on the STORED domain so the

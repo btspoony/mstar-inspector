@@ -378,12 +378,12 @@ describe("the SPA parser applies the same domain", () => {
   });
 
   // A reorder mounts no new id, so the write guard never runs and the factors
-  // arrive in whatever order the operator put them. 103 `1000×` factors ahead of
+  // arrive in whatever order the operator put them. 309 `10×` factors ahead of
   // the sub-1 ones overflow a plain left fold to `Infinity` while the product is
   // still `10` — the list must serve the finite product, not fail on it.
   test("a reorder that would overflow a left fold still serves a finite product that parses", async () => {
     world();
-    const factors = [...Array(103).fill(BOT_MULTIPLIER_MAX), ...Array(154).fill(BOT_MULTIPLIER_MIN)];
+    const factors = [...Array(309).fill(BOT_MULTIPLIER_MAX), ...Array(154).fill(BOT_MULTIPLIER_MIN)];
     // The premise: a plain fold over this order is `Infinity`, not the answer.
     expect(factors.reduce((product, factor) => product * factor, 1)).toBe(Number.POSITIVE_INFINITY);
     db.raw
@@ -414,19 +414,19 @@ describe("the SPA parser applies the same domain", () => {
       apps: Array<{ github_app_id: number; month: { multiplier: number } | null }>;
     };
     const row = body.apps.find((app) => app.github_app_id === GITHUB_APP_ID)!;
-    // 1000^103 × 0.01^154 = 10^(309-308) = 10.
+    // 10^309 × 0.01^154 = 10^(309-308) = 10.
     expect(row.month?.multiplier).toBeCloseTo(10, 6);
     expect(Number.isFinite(row.month?.multiplier)).toBe(true);
     expect(parseApps(body)).not.toBeNull();
   });
 
-  // A finite product whose factors are ordered badly for a fold: 1000^106 ×
+  // A finite product whose factors are ordered badly for a fold: 10^318 ×
   // 0.01^5 = 10^308. Every intermediate of a left fold is `Infinity` here, and
   // the previous mantissa scheme was refused at its FINAL rescale (mantissa
   // 8.29e-9 × 2^1050), so a representable chain failed the whole list.
   test("a chain that overflows every intermediate but whose product fits still serves and parses", async () => {
     world();
-    const factors = [...Array(106).fill(BOT_MULTIPLIER_MAX), ...Array(5).fill(BOT_MULTIPLIER_MIN)];
+    const factors = [...Array(318).fill(BOT_MULTIPLIER_MAX), ...Array(5).fill(BOT_MULTIPLIER_MIN)];
     expect(factors.reduce((product, factor) => product * factor, 1)).toBe(Number.POSITIVE_INFINITY);
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, ?)")
@@ -517,7 +517,7 @@ describe("the SPA parser applies the same domain", () => {
   // produces — rather than failing every App in the workspace with a 500.
   test("a chain whose product no double holds serves a null factor and the list stays readable", async () => {
     world();
-    const factors = Array(103).fill(BOT_MULTIPLIER_MAX);
+    const factors = Array(309).fill(BOT_MULTIPLIER_MAX);
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, ?)")
       .run(BOT_ROW, OFFICIAL, NOW);
@@ -553,7 +553,7 @@ describe("the SPA parser applies the same domain", () => {
     expect(parseApps(body)).not.toBeNull();
   });
 
-  // The same state reached by WRITES the route accepts: mount 103 distinct bots
+  // The same state reached by WRITES the route accepts: mount 309 distinct bots
   // at ×1, then reprice them one at a time to the maximum. Every reprice is a
   // legal single-bot price (the pricing route never rechecks the chain), and the
   // last one pushes the product past the double range. The list must stay
@@ -563,7 +563,7 @@ describe("the SPA parser applies the same domain", () => {
     db.raw
       .prepare("INSERT INTO app_installations (github_app_id, workspace_id, created_at) VALUES (?, ?, ?)")
       .run(BOT_ROW, OFFICIAL, NOW);
-    const ids = Array.from({ length: 103 }, (_, index) => `bot-reprice-${index}`);
+    const ids = Array.from({ length: 309 }, (_, index) => `bot-reprice-${index}`);
     ids.forEach((id, index) => {
       db.raw
         .prepare(
@@ -592,16 +592,16 @@ describe("the SPA parser applies the same domain", () => {
       return { status: res.status, multiplier: body.apps.find((app) => app.github_app_id === GITHUB_APP_ID)?.month?.multiplier };
     };
 
-    // 102 reprices: 1000^102 ≈ 1e306, still a double the list serves.
-    for (const id of ids.slice(0, 102)) {
+    // 308 reprices: 10^308 ≈ 1e308, still a double the list serves.
+    for (const id of ids.slice(0, 308)) {
       expect((await patchPricing({ multiplier: BOT_MULTIPLIER_MAX }, id)).status).toBe(200);
     }
     const nearLimit = await list();
     expect(nearLimit.multiplier).toBeGreaterThan(9e305);
     expect(Number.isFinite(nearLimit.multiplier)).toBe(true);
 
-    // The 103rd legal reprice: 1000^103 is past the double range.
-    expect((await patchPricing({ multiplier: BOT_MULTIPLIER_MAX }, ids[102]!)).status).toBe(200);
+    // The 309th legal reprice: 10^309 is past the double range.
+    expect((await patchPricing({ multiplier: BOT_MULTIPLIER_MAX }, ids[308]!)).status).toBe(200);
     expect((await list()).multiplier).toBeNull();
   });
 
