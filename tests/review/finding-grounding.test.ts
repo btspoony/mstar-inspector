@@ -341,7 +341,9 @@ describe("groundFindings", () => {
       body: "- **Evidence**: `src/a.ts:1` and `src/ghost.ts:9` are both involved.",
     });
     const outcome = groundFindings([mixed], { worktreePath: root, diffPath: missingDiff() });
-    expect(outcome.findings).toEqual([mixed]);
+    expect(outcome.findings).toEqual([
+      { ...mixed, file_path: "src/a.ts", line_start: 1, line_end: 1 },
+    ]);
     expect(outcome.dropped).toEqual([]);
   });
 
@@ -434,7 +436,9 @@ describe("groundFindings", () => {
         body: `- **Evidence**: \`${cited}\` is unbounded.`,
       });
       const outcome = groundFindings([absolute], { worktreePath: root, diffPath: missingDiff() });
-      expect(outcome.findings).toEqual([absolute]);
+      expect(outcome.findings).toEqual([
+        { ...absolute, file_path: "src/a.ts", line_start: 10, line_end: 10 },
+      ]);
       expect(outcome.dropped).toEqual([]);
     }
   });
@@ -542,7 +546,9 @@ describe("groundFindings", () => {
       body: "- **Evidence**: the export at src/handler.ts:10 is unbounded.",
     });
     const kept = groundFindings([grounded], { worktreePath: presentRoot, diffPath: missingDiff() });
-    expect(kept.findings).toEqual([grounded]);
+    expect(kept.findings).toEqual([
+      { ...grounded, file_path: "src/handler.ts", line_start: 10, line_end: 10 },
+    ]);
     expect(kept.dropped).toEqual([]);
   });
 
@@ -560,7 +566,10 @@ describe("groundFindings", () => {
       worktreePath: root,
       diffPath: missingDiff(),
     });
-    expect(outcome.findings).toEqual([basenameShorthand, diffPrefixed]);
+    expect(outcome.findings).toEqual([
+      { ...basenameShorthand, file_path: "src/utils.ts", line_start: 88, line_end: 88 },
+      { ...diffPrefixed, file_path: "src/utils.ts", line_start: 10, line_end: 10 },
+    ]);
     expect(outcome.dropped).toEqual([]);
   });
 
@@ -593,7 +602,11 @@ describe("groundFindings", () => {
       worktreePath: root,
       diffPath: missingDiff(),
     });
-    expect(outcome.findings).toEqual([explicit, mixedEvidence, versionOnly]);
+    expect(outcome.findings).toEqual([
+      explicit,
+      { ...mixedEvidence, file_path: "docs/v1.2/notes.md", line_start: 10, line_end: 10 },
+      versionOnly,
+    ]);
     expect(outcome.dropped).toEqual([]);
   });
 
@@ -670,6 +683,209 @@ describe("groundFindings", () => {
     expect(outcome.status).toBe("unavailable");
     expect(outcome.findings).toEqual(findings);
     expect(outcome.dropped).toEqual([]);
+  });
+
+  test("fills null or blank file_path and line range from grounded Evidence citations", () => {
+    const root = makeWorktree({
+      "src/foo.ts": "export const foo = 1;\n",
+      "src/bar.ts": "export const bar = 2;\n",
+    });
+    const rangeFinding = finding({
+      file_path: null,
+      title: "Range in Evidence",
+      body: "- **Evidence**: `src/foo.ts:12-20` leaks a handle.",
+    });
+    const hashSingleFinding = finding({
+      file_path: null,
+      title: "Hash line in Evidence",
+      body: "- **Evidence**: see `src/bar.ts#L42` for the bug.",
+    });
+    const hashRangeFinding = finding({
+      file_path: "   ",
+      title: "Hash range with L prefix",
+      body: "- **Evidence**: see `src/bar.ts#L10-L15`.",
+    });
+    const hashShortRangeFinding = finding({
+      file_path: undefined,
+      title: "Hash range without second L",
+      body: "- **Evidence**: see `src/bar.ts#L3-7`.",
+    });
+    const colFinding = finding({
+      file_path: "",
+      title: "Line and column citation",
+      body: "- **Evidence**: `src/foo.ts:8:5` throws on empty input.",
+    });
+    const outcome = groundFindings(
+      [rangeFinding, hashSingleFinding, hashRangeFinding, hashShortRangeFinding, colFinding],
+      { worktreePath: root, diffPath: missingDiff() },
+    );
+    expect(outcome.dropped).toEqual([]);
+    expect(outcome.findings).toEqual([
+      { ...rangeFinding, file_path: "src/foo.ts", line_start: 12, line_end: 20 },
+      { ...hashSingleFinding, file_path: "src/bar.ts", line_start: 42, line_end: 42 },
+      { ...hashRangeFinding, file_path: "src/bar.ts", line_start: 10, line_end: 15 },
+      { ...hashShortRangeFinding, file_path: "src/bar.ts", line_start: 3, line_end: 7 },
+      { ...colFinding, file_path: "src/foo.ts", line_start: 8, line_end: 8 },
+    ]);
+    // Input findings are not mutated.
+    expect(rangeFinding.file_path).toBeNull();
+    expect(rangeFinding.line_start).toBeUndefined();
+    expect(hashSingleFinding.file_path).toBeNull();
+  });
+
+  test("ignores invalid or inverted line ranges while still filling grounded file_path", () => {
+    const root = makeWorktree({ "src/foo.ts": "export const foo = 1;\n" });
+    const zeroLine = finding({
+      file_path: null,
+      title: "Zero line",
+      body: "- **Evidence**: `src/foo.ts:0`.",
+    });
+    const invertedRange = finding({
+      file_path: null,
+      title: "Inverted range",
+      body: "- **Evidence**: `src/foo.ts:20-12`.",
+    });
+    const outcome = groundFindings([zeroLine, invertedRange], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.dropped).toEqual([]);
+    expect(outcome.findings).toEqual([
+      { ...zeroLine, file_path: "src/foo.ts" },
+      { ...invertedRange, file_path: "src/foo.ts" },
+    ]);
+    expect(outcome.findings[0]?.line_start).toBeUndefined();
+    expect(outcome.findings[1]?.line_start).toBeUndefined();
+  });
+
+  test("prefers Evidence section over other non-skipped body sections when filling file_path", () => {
+    const root = makeWorktree({
+      "src/caller.ts": "export const caller = 1;\n",
+      "src/target.ts": "export const target = 2;\n",
+    });
+    const prioritized = finding({
+      file_path: null,
+      title: "See src/caller.ts:1 for symptom",
+      body: [
+        "- **Problem**: fails when invoked from `src/caller.ts:5`.",
+        "- **Evidence**: `src/target.ts:18-24` drops the error.",
+        "- **Fix sketch**: update `src/proposed.ts:9`.",
+      ].join("\n"),
+    });
+    const fromOtherSection = finding({
+      file_path: null,
+      title: "Missing guard",
+      body: "- **Problem**: `src/caller.ts:7-9` skips validation.",
+    });
+    const outcome = groundFindings([prioritized, fromOtherSection], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.dropped).toEqual([]);
+    expect(outcome.findings).toEqual([
+      { ...prioritized, file_path: "src/target.ts", line_start: 18, line_end: 24 },
+      { ...fromOtherSection, file_path: "src/caller.ts", line_start: 7, line_end: 9 },
+    ]);
+  });
+
+  test("resolves unique basename in Evidence to canonical path and refuses to guess ambiguous basenames", () => {
+    const root = makeWorktree({
+      "src/unique/only.ts": "export const only = 1;\n",
+      "src/a/shared.ts": "export const a = 1;\n",
+      "src/b/shared.ts": "export const b = 2;\n",
+    });
+    const uniqueBase = finding({
+      file_path: null,
+      title: "Unique basename",
+      body: "- **Evidence**: `only.ts:14` throws.",
+    });
+    const ambiguousBase = finding({
+      file_path: null,
+      title: "Ambiguous basename",
+      body: "- **Evidence**: `shared.ts:14` throws.",
+    });
+    const ambiguousWithQualified = finding({
+      file_path: null,
+      title: "Ambiguous plus qualified",
+      body: "- **Evidence**: `shared.ts:14` (specifically `src/b/shared.ts:22-25`) throws.",
+    });
+    const outcome = groundFindings([uniqueBase, ambiguousBase, ambiguousWithQualified], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.dropped).toEqual([]);
+    expect(outcome.findings).toEqual([
+      { ...uniqueBase, file_path: "src/unique/only.ts", line_start: 14, line_end: 14 },
+      ambiguousBase,
+      { ...ambiguousWithQualified, file_path: "src/b/shared.ts", line_start: 22, line_end: 25 },
+    ]);
+    expect(outcome.findings[1]?.file_path).toBeNull();
+  });
+
+  test("strips a/ and b/ diff prefixes to canonical path and prefers Evidence line range upgrade", () => {
+    const root = makeWorktree({ "src/foo.ts": "export const foo = 1;\n" });
+    const diffPrefixed = finding({
+      file_path: null,
+      title: "Diff prefix",
+      body: "- **Evidence**: `b/src/foo.ts` fails; specifically `b/src/foo.ts:30-35`.",
+    });
+    const outcome = groundFindings([diffPrefixed], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.dropped).toEqual([]);
+    expect(outcome.findings).toEqual([
+      { ...diffPrefixed, file_path: "src/foo.ts", line_start: 30, line_end: 35 },
+    ]);
+  });
+
+  test("still drops null file_path with only ungrounded candidates and keeps pathless architectural findings", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const ungrounded = finding({
+      file_path: null,
+      title: "Hallucinated location",
+      body: "- **Evidence**: `src/nonexistent.ts:12` is broken.",
+    });
+    const architectural = finding({
+      file_path: null,
+      title: "Global timeout policy missing",
+      body: "Retries lack backoff across the whole worker pipeline.",
+    });
+    const outcome = groundFindings([ungrounded, architectural], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.dropped).toEqual([{ finding: ungrounded, paths: ["src/nonexistent.ts"] }]);
+    expect(outcome.findings).toEqual([architectural]);
+  });
+
+  test("never overwrites non-null file_path or existing line_start", () => {
+    const root = makeWorktree({
+      "src/explicit.ts": "export const explicit = 1;\n",
+      "src/other.ts": "export const other = 2;\n",
+    });
+    const explicitFile = finding({
+      file_path: "src/explicit.ts",
+      title: "Explicit path",
+      body: "- **Evidence**: `src/other.ts:12-20`.",
+    });
+    const explicitLine = finding({
+      file_path: null,
+      line_start: 5,
+      line_end: 9,
+      title: "Explicit line",
+      body: "- **Evidence**: `src/other.ts:12-20`.",
+    });
+    const outcome = groundFindings([explicitFile, explicitLine], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.dropped).toEqual([]);
+    expect(outcome.findings).toEqual([
+      explicitFile,
+      { ...explicitLine, file_path: "src/other.ts", line_start: 5, line_end: 9 },
+    ]);
+    expect(outcome.findings[0]).toBe(explicitFile);
   });
 });
 
@@ -756,6 +972,34 @@ describe("applyFindingGrounding", () => {
     );
     expect(result).toBe(envelope);
     expect(lines).toEqual([]);
+  });
+
+  test("propagates enriched fallback file_path into synthesizeReview even when nothing is dropped", () => {
+    const root = makeWorktree({ "src/foo.ts": "export const foo = 1;\n" });
+    const original = finding({
+      file_path: null,
+      title: "Fallback anchor",
+      body: "- **Evidence**: `src/foo.ts:12-20` leaks a handle.",
+    });
+    const envelope = synthesizeReview({
+      findings: [original],
+      summary_md: "Review summary.",
+      target: { owner: "acme", repo: "demo", pr: 11 },
+    });
+    const { result, lines } = captureErrorEvents(() =>
+      applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
+    );
+    expect(result).not.toBe(envelope);
+    expect(result.findings).toEqual([
+      { ...original, file_path: "src/foo.ts", line_start: 12, line_end: 20 },
+    ]);
+    expect(result.summary_md).toBe("Review summary.");
+    expect(result.target).toEqual({ owner: "acme", repo: "demo", pr: 11 });
+    expect(result.incomplete).toBeUndefined();
+    expect(lines).toEqual([]);
+    expect(validateMstarReviewV1(result).ok).toBe(true);
+    // Input envelope is not mutated.
+    expect(envelope.findings[0]?.file_path).toBeNull();
   });
 
   test("returns the original envelope when grounding is unavailable", () => {

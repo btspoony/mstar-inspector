@@ -525,8 +525,8 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
       findingId: "finding-unprovable",
       original: {
         title: "Unprovable concern",
-        filePath: "src/elsewhere.ts",
-        lineStart: 1,
+        filePath: null,
+        lineStart: null,
       },
       nowMs: 2_100,
     });
@@ -1271,7 +1271,7 @@ describe("the recheck ask is FITTED to the operator's assignment budget (§7.3/�
     await seedOpenTarget(catalogDb, {
       rowId: unprovableRowId,
       findingId: "catalog-excluded-finding",
-      original: { filePath: "src/not-in-diff.ts", lineStart: 4, lineEnd: 4, fingerprintHint: "unprovable-fp" },
+      original: { filePath: null, lineStart: null, lineEnd: null, fingerprintHint: "unprovable-fp" },
       nowMs: 1_500,
     });
     const [provableRowId] = await seedRotation(catalogDb, 1, 200);

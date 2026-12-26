@@ -49,22 +49,28 @@
  * anchor per review serves both the recheck budget (outer, hard) and the seat
  * dispatch head (soft).
  */
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent";
 import { runStructuredSubagent, type StructuredSubagentResult } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import { PR_REVIEW_TIER_BUDGETS } from "@mstar-harness/engine/review-qc";
 import {
   fitRecheckInput,
+  HEAD_SLICE_ID_PREFIX,
+  normalizeMatchPath,
   recheckAssignment,
   RECHECK_ASSIGNMENT_MAX_BYTES,
   RECHECK_MAX_RUNTIME_MS,
   RECHECK_MIN_REMAINING_MS,
   RECHECK_STATUS_ERROR_MAX_CHARS,
   validateRecheckDoc,
+  type EvidenceSlice,
   type RecheckDoc,
   type RecheckGateResult,
   type RecheckInput,
   type RecheckStatus,
   type RecheckStatusReason,
+  type RecheckTarget,
 } from "../../shared/src/recheck-wire";
 import { redactSecretShapes } from "../../shared/src/secret-shapes";
 import { RUNNER_MAX_BUDGET_MS, type ReviewLevel } from "../../shared/src/runtime";
@@ -72,6 +78,346 @@ import { logRunnerEvent } from "./logging";
 import type { SubagentUsageSource } from "./token-usage";
 
 export { recheckAssignment, RECHECK_ASSIGNMENT_MAX_BYTES };
+
+/** Dedicated yield-only OMP agent installed for the recheck seat. */
+export const RECHECK_AGENT_NAME = "mstar-recheck-seat";
+
+/** Context lines added above and below a target's range when reading current HEAD. */
+export const HEAD_WINDOW_RADIUS = 30;
+/** Byte cap for one supplemented current-HEAD window slice (JSON-encoded). */
+export const HEAD_WINDOW_MAX_BYTES = 8 * 1024;
+/** Aggregate byte cap across all supplemented current-HEAD slices (JSON-encoded). */
+export const HEAD_CATALOG_MAX_BYTES = 64 * 1024;
+
+const HEAD_FILE_MAX_BYTES = 2 * 1024 * 1024;
+const HEAD_BINARY_SNIFF_BYTES = 8 * 1024;
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function jsonByteLength(value: unknown): number {
+  return UTF8_ENCODER.encode(JSON.stringify(value)).length;
+}
+
+function validateRepoRelativePath(rawPath: string): string | null {
+  if (rawPath.length === 0) return null;
+  if (isAbsolute(rawPath) || rawPath.startsWith("/") || rawPath.includes("\\")) return null;
+  if (CONTROL_CHAR_RE.test(rawPath)) return null;
+  const rawSegments = rawPath.split("/");
+  const segments: string[] = [];
+  for (const segment of rawSegments) {
+    if (segment === "" || segment === "..") return null;
+    if (segment === ".") continue;
+    segments.push(segment);
+  }
+  if (segments.length === 0) return null;
+  if (segments[0]!.toLowerCase() === ".git") return null;
+  return segments.join("/");
+}
+
+function isAllowedResolvedPath(resolved: string, realRoot: string): boolean {
+  const rootPrefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  if (resolved === realRoot) return true;
+  if (!resolved.startsWith(rootPrefix)) return false;
+  return validateRepoRelativePath(relative(realRoot, resolved).split(sep).join("/")) !== null;
+}
+
+function deepestExistingAncestorIsInside(candidate: string, realRoot: string): boolean {
+  let current = candidate;
+  for (;;) {
+    try {
+      const resolved = realpathSync(current);
+      return isAllowedResolvedPath(resolved, realRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      const parent = dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+  }
+}
+
+function isTargetCoveredBySlices(target: RecheckTarget, slices: readonly EvidenceSlice[]): boolean {
+  const filePath = target.original.filePath;
+  if (filePath === null) return true;
+  const targetPath = normalizeMatchPath(filePath);
+  const { lineStart, lineEnd } = target.original;
+  for (const slice of slices) {
+    if (slice.complete !== true) continue;
+    const matchesPath =
+      normalizeMatchPath(slice.path) === targetPath ||
+      (slice.oldPath !== null && normalizeMatchPath(slice.oldPath) === targetPath);
+    if (!matchesPath) continue;
+    if (slice.kind === "file-absent-at-head" && slice.absentAtHead) return true;
+    if (lineStart === null && lineEnd === null) return true;
+    const start = lineStart ?? lineEnd!;
+    const end = lineEnd ?? lineStart!;
+    if (slice.oldLines.length > 0 && slice.oldStart >= 1) {
+      const oldEnd = slice.oldStart + slice.oldLines.length - 1;
+      if (start >= slice.oldStart && end <= oldEnd) return true;
+    }
+    if (slice.newLines.length > 0 && slice.newStart >= 1) {
+      const newEnd = slice.newStart + slice.newLines.length - 1;
+      if (start >= slice.newStart && end <= newEnd) return true;
+    }
+  }
+  return false;
+}
+
+function readUtf8TextFile(path: string): string | null {
+  let bytes: Uint8Array;
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile() || stat.size > HEAD_FILE_MAX_BYTES) return null;
+    bytes = readFileSync(path);
+  } catch {
+    return null;
+  }
+  const sniffLen = Math.min(bytes.length, HEAD_BINARY_SNIFF_BYTES);
+  for (let i = 0; i < sniffLen; i += 1) {
+    if (bytes[i] === 0) return null;
+  }
+  try {
+    return UTF8_FATAL_DECODER.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function splitFileLines(text: string): string[] {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+  return trimmed.split("\n");
+}
+
+/**
+ * Supplement missing evidence slices directly from the trusted current-HEAD
+ * worktree so targets absent from the diff (reverted files, empty diff, or
+ * hunks outside the cited line range) still receive verifiable context.
+ */
+export function supplementHeadEvidence(
+  input: RecheckInput,
+  worktreePath: string | undefined,
+): RecheckInput {
+  if (worktreePath === undefined || worktreePath.length === 0) return input;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(worktreePath);
+  } catch {
+    return input;
+  }
+  const rootPrefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  const existingIds = new Set(input.evidence.map((slice) => slice.id));
+  let nextId = 1;
+  const allocId = (): string => {
+    let id: string;
+    do {
+      id = `${HEAD_SLICE_ID_PREFIX}${nextId++}`;
+    } while (existingIds.has(id));
+    existingIds.add(id);
+    return id;
+  };
+
+  const added: EvidenceSlice[] = [];
+  const allSlices: EvidenceSlice[] = [...input.evidence];
+  let bytesUsed = 0;
+
+  for (const target of input.targets) {
+    if (bytesUsed >= HEAD_CATALOG_MAX_BYTES) break;
+    const rawFilePath = target.original.filePath;
+    if (rawFilePath === null) continue;
+    if (isTargetCoveredBySlices(target, allSlices)) continue;
+
+    const normalizedPath = validateRepoRelativePath(rawFilePath);
+    if (normalizedPath === null) continue;
+    const full = resolve(realRoot, normalizedPath);
+    if (!full.startsWith(rootPrefix)) continue;
+    if (!deepestExistingAncestorIsInside(full, realRoot)) continue;
+
+    let entryStat: ReturnType<typeof lstatSync>;
+    try {
+      entryStat = lstatSync(full);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        const absentSlice: EvidenceSlice = {
+          id: allocId(),
+          headSha: input.headSha,
+          baseSha: input.headSha,
+          path: normalizedPath,
+          oldPath: null,
+          kind: "file-absent-at-head",
+          oldStart: 0,
+          oldLines: [],
+          newStart: 0,
+          newLines: [],
+          addedNewLines: [],
+          oldBlobOid: null,
+          headBlobOid: null,
+          absentAtHead: true,
+          complete: true,
+        };
+        const size = jsonByteLength(absentSlice);
+        if (bytesUsed + size <= HEAD_CATALOG_MAX_BYTES) {
+          added.push(absentSlice);
+          allSlices.push(absentSlice);
+          bytesUsed += size;
+        }
+      }
+      continue;
+    }
+
+    let readPath = full;
+    if (entryStat.isSymbolicLink()) {
+      let resolvedTarget: string;
+      try {
+        resolvedTarget = realpathSync(full);
+      } catch {
+        continue;
+      }
+      if (!resolvedTarget.startsWith(rootPrefix)) continue;
+      if (!isAllowedResolvedPath(resolvedTarget, realRoot)) continue;
+      readPath = resolvedTarget;
+    } else if (!entryStat.isFile()) {
+      continue;
+    }
+
+    const content = readUtf8TextFile(readPath);
+    if (content === null || content.length === 0) continue;
+    const lines = splitFileLines(content);
+    if (lines.length === 0) continue;
+
+    const { lineStart, lineEnd } = target.original;
+    let start: number;
+    let end: number;
+    let winStart: number;
+    let winEnd: number;
+    if (lineStart === null && lineEnd === null) {
+      start = 1;
+      winStart = 1;
+      winEnd = Math.min(lines.length, 1 + HEAD_WINDOW_RADIUS * 2);
+      end = winEnd;
+    } else {
+      start = Math.max(1, lineStart ?? lineEnd!);
+      end = Math.max(start, lineEnd ?? lineStart!);
+      winStart = Math.max(1, start - HEAD_WINDOW_RADIUS);
+      if (winStart > lines.length) continue;
+      winEnd = Math.min(lines.length, end + HEAD_WINDOW_RADIUS);
+    }
+
+    const remaining = HEAD_CATALOG_MAX_BYTES - bytesUsed;
+    const sliceByteCap = Math.min(HEAD_WINDOW_MAX_BYTES, remaining);
+    if (sliceByteCap <= 0) break;
+
+    const id = allocId();
+    const buildSlice = (lo: number, hi: number, complete: boolean): EvidenceSlice => ({
+      id,
+      headSha: input.headSha,
+      baseSha: input.headSha,
+      path: normalizedPath,
+      oldPath: null,
+      kind: "current-head-window",
+      oldStart: lo,
+      oldLines: [],
+      newStart: lo,
+      newLines: lines.slice(lo - 1, hi),
+      addedNewLines: [],
+      oldBlobOid: null,
+      headBlobOid: null,
+      absentAtHead: false,
+      complete,
+    });
+
+    const totalLines = winEnd - winStart + 1;
+    const anchorStart = Math.min(start, winEnd);
+    const anchorEnd = Math.max(anchorStart, Math.min(end, winEnd));
+    const leftCtx = Math.max(0, anchorStart - winStart);
+    const rightCtx = Math.max(0, winEnd - anchorEnd);
+    const rangeForTrim = (trim: number): [number, number] => {
+      if (trim <= leftCtx + rightCtx) {
+        let lo = winStart;
+        let hi = winEnd;
+        const diff = leftCtx - rightCtx;
+        let rem = trim;
+        if (diff > 0) {
+          const take = Math.min(diff, rem);
+          lo += take;
+          rem -= take;
+        } else if (diff < 0) {
+          const take = Math.min(-diff, rem);
+          hi -= take;
+          rem -= take;
+        }
+        const leftExtra = Math.ceil(rem / 2);
+        lo += leftExtra;
+        hi -= rem - leftExtra;
+        return [lo, hi];
+      }
+      return [anchorStart, anchorEnd - (trim - (leftCtx + rightCtx))];
+    };
+
+    const maxPossibleLines = Math.max(1, Math.floor(sliceByteCap / 3) + 1);
+    let finalSlice: EvidenceSlice | null = null;
+    let finalSize = 0;
+
+    if (totalLines <= maxPossibleLines) {
+      const fullCandidate = buildSlice(winStart, winEnd, true);
+      const fullSize = jsonByteLength(fullCandidate);
+      if (fullSize <= sliceByteCap) {
+        finalSlice = fullCandidate;
+        finalSize = fullSize;
+      }
+    }
+
+    if (finalSlice === null) {
+      let lowKeep = 1;
+      let highKeep = Math.min(totalLines - 1, maxPossibleLines);
+      while (lowKeep <= highKeep) {
+        const midKeep = Math.floor((lowKeep + highKeep) / 2);
+        const [lo, hi] = rangeForTrim(totalLines - midKeep);
+        const candidate = buildSlice(lo, hi, false);
+        const size = jsonByteLength(candidate);
+        if (size <= sliceByteCap) {
+          finalSlice = candidate;
+          finalSize = size;
+          lowKeep = midKeep + 1;
+        } else {
+          highKeep = midKeep - 1;
+        }
+      }
+    }
+    if (finalSlice === null) continue;
+    if (bytesUsed + finalSize > HEAD_CATALOG_MAX_BYTES) continue;
+    added.push(finalSlice);
+    allSlices.push(finalSlice);
+    bytesUsed += finalSize;
+  }
+
+  return added.length === 0 ? input : { ...input, evidence: [...input.evidence, ...added] };
+}
+
+function remapShortRowIds(
+  raw: unknown,
+  toRealRowId: ReadonlyMap<string, string>,
+  realRowIds: ReadonlySet<string>,
+): unknown {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  const doc = raw as Record<string, unknown>;
+  if (!Array.isArray(doc.results)) return raw;
+  const remappedResults = doc.results.map((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.rowId !== "string" || obj.rowId.length === 0) return entry;
+    const mapped = toRealRowId.get(obj.rowId);
+    if (mapped !== undefined) return { ...obj, rowId: mapped };
+    if (realRowIds.has(obj.rowId)) {
+      let foreign = `foreign:${obj.rowId}`;
+      while (realRowIds.has(foreign)) foreign = `foreign:${foreign}`;
+      return { ...obj, rowId: foreign };
+    }
+    return entry;
+  });
+  return { ...doc, results: remappedResults };
+}
 
 /**
  * Strict shape schema for the recheck seat's structured yield. The enum
@@ -92,7 +438,7 @@ export const RECHECK_OUTPUT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["rowId", "disposition", "reason", "evidence", "relatedCurrentFindingIndexes"],
+        required: ["rowId", "disposition", "reason", "evidence"],
         properties: {
           rowId: { type: "string" },
           disposition: { enum: ["addressed", "dismissed", "unverifiable"] },
@@ -369,6 +715,7 @@ export async function runRecheckSeat(input: {
   input: RecheckInput;
   model: string[];
   signal: AbortSignal;
+  worktreePath?: string;
   assignmentMaxBytes?: number;
   runSeat?: typeof runStructuredSubagent;
 }): Promise<RecheckSeatResult> {
@@ -385,7 +732,11 @@ export async function runRecheckSeat(input: {
     logRunnerEvent({ event: "recheck_skipped", reason: "budget", cause: "tail", error });
     return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "skipped", reason: "budget", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error } };
   }
-  const ask = fitRecheckInput(input.input, assignmentMaxBytes);
+  const supplemented =
+    input.worktreePath === undefined
+      ? input.input
+      : supplementHeadEvidence(input.input, input.worktreePath);
+  const ask = fitRecheckInput(supplemented, assignmentMaxBytes);
   if (!ask.ok) {
     const error = redactedStatusError(
       `recheck seat skipped (config): assignment exceeds the seat's context budget: targets + discussion need ` +
@@ -397,6 +748,15 @@ export async function runRecheckSeat(input: {
   if (ask.omittedSlices > 0) {
     logRunnerEvent({ event: "recheck_fitted", omitted: ask.omittedSlices, budget: assignmentMaxBytes });
   }
+  const toRealRowId = new Map<string, string>();
+  const realRowIds = new Set<string>();
+  const promptTargets = ask.input.targets.map((target, index) => {
+    const shortKey = `r${index + 1}`;
+    toRealRowId.set(shortKey, target.rowId);
+    realRowIds.add(target.rowId);
+    return { ...target, rowId: shortKey };
+  });
+  const promptInput: RecheckInput = { ...ask.input, targets: promptTargets };
   const runOnce = async (roundMaxRuntimeMs: number): Promise<RecheckSeatResult> => {
     let gate: RecheckGateResult;
     let usage: SubagentUsageSource | undefined;
@@ -404,8 +764,8 @@ export async function runRecheckSeat(input: {
       const result = await runSeat({
         session: input.session,
         invocationKind: "task",
-        assignment: recheckAssignment(ask.input),
-        agent: "mstar-review-seat",
+        assignment: recheckAssignment(promptInput),
+        agent: RECHECK_AGENT_NAME,
         model: input.model,
         outputSchema: RECHECK_OUTPUT_SCHEMA,
         schemaMode: "strict",
@@ -415,7 +775,10 @@ export async function runRecheckSeat(input: {
         signal: input.signal,
       });
       usage = result.result;
-      gate = validateRecheckDoc(recheckStructuredData(result.result), ask.input);
+      gate = validateRecheckDoc(
+        remapShortRowIds(recheckStructuredData(result.result), toRealRowId, realRowIds),
+        ask.input,
+      );
     } catch (error) {
       usage ??= settledChildResult(error);
       if (input.signal.aborted) {
@@ -425,7 +788,7 @@ export async function runRecheckSeat(input: {
       const settled = settledChildResult(error);
       const yielded = usableRecheckData(settled);
       if (yielded !== undefined) {
-        gate = validateRecheckDoc(yielded, ask.input);
+        gate = validateRecheckDoc(remapShortRowIds(yielded, toRealRowId, realRowIds), ask.input);
       } else {
         const message = redactedStatusError(
           (settled === undefined ? "" : recheckFailureEvidence(settled)) ||
@@ -441,9 +804,24 @@ export async function runRecheckSeat(input: {
       logRunnerEvent({ event: "recheck_seat_failed", error: `recheck document failed validation: ${error}` });
       return { doc: null, status: { schema: "mstar.recheck-status/v1", headSha, outcome: "failed", reason: "invalid-document", rejected: 0, rejected_row_ids: [], rejected_unnamed: 0, error }, ...(usage === undefined ? {} : { usages: [usage] }) };
     }
+    if (gate.rejected.length > 0) {
+      logRunnerEvent({
+        event: "recheck_rows_rejected",
+        headSha,
+        rejected: gate.rejected.length,
+        rejected_row_ids: gate.rejected
+          .flatMap((row) => (row.rowId === null ? [] : [row.rowId]))
+          .sort(),
+        errors: gate.rejected.slice(0, 10).map((row) => ({
+          index: row.index,
+          rowId: row.rowId,
+          error: redactedStatusError(row.error),
+        })),
+      });
+    }
     return {
       doc: gate.doc,
-      status: recheckRoundStatus(gate, input.input.targets.length, headSha),
+      status: recheckRoundStatus(gate, ask.input.targets.length, headSha),
       ...(usage === undefined ? {} : { usages: [usage] }),
     };
   };

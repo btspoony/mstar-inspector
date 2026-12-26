@@ -124,7 +124,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
-  test("an empty capture with an empty numstat is a genuinely empty PR: a normal round", async () => {
+  test("an empty capture with an empty numstat is a genuinely empty PR: non-null path target rides with empty evidence", async () => {
     h.sandbox.diffStdout = "";
     h.sandbox.numstatStdout = "";
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
@@ -137,14 +137,17 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     await consumer(h.makeBatch(makePayload()));
 
     expect(h.logLines.some((l) => l.fields.diff_capture !== undefined)).toBe(false);
+    const writtenInput = await resolvedRunnerInput(h, db) as {
+      recheck?: { targets: Array<{ rowId: string }>; evidence: unknown[] };
+    };
+    expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
+    expect(writtenInput.recheck?.evidence).toEqual([]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (no-evidence)");
     expect(prepared.body).not.toContain("context-incomplete");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
     expect(findingRow.last_assessed_ms).toBeNull();
-    expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
   test("an over-bound capture with a valid retained prefix stays context-incomplete, never a fabricated no-evidence per row", async () => {
@@ -200,7 +203,7 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
-  test("a row the trusted catalog cannot prove never rides the wire: no-evidence, never budget, never assessed", async () => {
+  test("a target with a non-null filePath absent from the diff rides the wire with empty evidence; a null filePath stays excluded", async () => {
     h.sandbox.diffStdout = VALID_DIFF;
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const db = await createSeededTestD1();
@@ -215,19 +218,42 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
-    const writtenInput = await resolvedRunnerInput(h, db) as { recheck?: unknown };
-    expect(writtenInput.recheck).toBeUndefined();
+    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(true);
+    const writtenInput = await resolvedRunnerInput(h, db) as {
+      recheck?: { targets: Array<{ rowId: string }>; evidence: unknown[] };
+    };
+    expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
+    expect(writtenInput.recheck?.evidence).toEqual([]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("Reassessed 0/1 prior finding(s)");
-    expect(prepared.body).toContain("unverifiable (no-evidence)");
     expect(prepared.body).not.toContain("unverifiable (budget)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
     expect(findingRow.last_assessed_ms).toBeNull();
-    expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
+
+    // A target with null filePath has no HEAD path to resolve and stays excluded.
+    h = createConsumerHarness();
+    h.sandbox.diffStdout = VALID_DIFF;
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const dbNull = await createSeededTestD1();
+    await seedPriorPublication(dbNull);
+    await seedOpenTarget(dbNull);
+    dbNull.raw.prepare(`UPDATE review_findings SET original_json = ? WHERE id = ?`).run(
+      JSON.stringify({ ...TARGET_ORIGINAL, filePath: null }),
+      TARGET_ROW_ID,
+    );
+    await seedAssociation(dbNull, "PRRT_thread1");
+    const consumerNull = createReviewConsumer(await h.makeEnv({ DB: dbNull as never }), h.testLog, h.overrides);
+
+    await consumerNull(h.makeBatch(makePayload()));
+
+    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
+    const nullInput = await resolvedRunnerInput(h, dbNull) as { recheck?: unknown };
+    expect(nullInput.recheck).toBeUndefined();
+    const nullPrepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
+    expect(nullPrepared.body).toContain("unverifiable (no-evidence)");
+    expect(dbNull.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 
   test("slices belonging to a budget-excluded row do not ride the recheck input, and the budget is measured without them", async () => {
@@ -630,10 +656,13 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
 
     await consumer(h.makeBatch(makePayload()));
 
-    expect(h.sandbox.calls.some((c) => c.cmd.includes("--recheck-out"))).toBe(false);
-    const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("unverifiable (no-evidence)");
-    expect(prepared.body).not.toContain("unverifiable (invalid-output)");
+    const writtenInput = await resolvedRunnerInput(h, db) as {
+      recheck?: { targets: Array<{ rowId: string }>; evidence: unknown[] };
+    };
+    // Oversized diff slice is excluded, while the target rides with empty
+    // evidence so the runner can supplement a bounded current-head-window.
+    expect(writtenInput.recheck?.targets.map((t) => t.rowId)).toEqual([TARGET_ROW_ID]);
+    expect(writtenInput.recheck?.evidence).toEqual([]);
   });
   test("a head that fits with its full body carries no truncation marker", async () => {
     h.sandbox.diffStdout = catalogBudgetDiff(1);

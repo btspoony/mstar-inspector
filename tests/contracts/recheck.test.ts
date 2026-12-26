@@ -404,7 +404,7 @@ describe("validateRecheckDoc — addressed eligibility", () => {
       { schema: "mstar.recheck/v1", headSha: SHA, results: [addressedResult({ evidence: evidence({ startLine: 9, endLine: 8 }) }), SURVIVOR] },
       pairedInput(),
     );
-    expectDroppedRow(result, { index: 0, rowId: "row-1", error: "not ordered" });
+    expectDroppedRow(result, { index: 0, rowId: "row-1", error: "non-negative, ordered interval" });
   });
 
   test("a quote that does not match the cited lines drops that row", () => {
@@ -452,7 +452,7 @@ describe("validateRecheckDoc — addressed eligibility", () => {
       },
       pairedInput({ targets: [{ ...TARGET, original: OLD_CONCERN_IN_OLD_TS }, TARGET_2] }),
     );
-    expectDroppedRow(result, { index: 0, rowId: "row-1", error: "current-code must cite a hunk slice" });
+    expectDroppedRow(result, { index: 0, rowId: "row-1", error: "current-code must cite a hunk or current-head-window slice" });
   });
 
   test("quote bounds (1–4096 chars) drop the offending row", () => {
@@ -908,5 +908,336 @@ describe("validateRecheckDoc — per-row verdicts at the documented input limits
     expect(gate.rejected[0]!.rowId).toBe(bad.rowId);
     expect(gate.rejected[0]!.index).toBe(7);
     expect(gate.rejected[0]!.error).toContain('addressed requires reason "verified-fix"');
+  });
+});
+
+describe("validateRecheckDoc — optional relatedCurrentFindingIndexes & HEAD slices", () => {
+  const HEAD_WINDOW: EvidenceSlice = {
+    id: "head-ev-1",
+    headSha: SHA,
+    baseSha: SHA,
+    path: "src/a.ts",
+    oldPath: null,
+    kind: "current-head-window",
+    oldStart: 8,
+    oldLines: [],
+    newStart: 8,
+    newLines: ["const a = 1;", "const b = null ?? 2;", "const c = 3;"],
+    addedNewLines: [],
+    oldBlobOid: null,
+    headBlobOid: null,
+    absentAtHead: false,
+    complete: true,
+  };
+
+  const ABSENT_SLICE: EvidenceSlice = {
+    id: "head-ev-2",
+    headSha: SHA,
+    baseSha: SHA,
+    path: "src/a.ts",
+    oldPath: null,
+    kind: "file-absent-at-head",
+    oldStart: 0,
+    oldLines: [],
+    newStart: 0,
+    newLines: [],
+    addedNewLines: [],
+    oldBlobOid: null,
+    headBlobOid: null,
+    absentAtHead: true,
+    complete: true,
+  };
+
+  test("omitted relatedCurrentFindingIndexes is accepted and defaulted to []", () => {
+    const outcome = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [{ rowId: "row-1", disposition: "unverifiable", reason: "no-evidence", evidence: null }],
+      },
+      input(),
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.rejected).toEqual([]);
+    expect(outcome.doc.results).toEqual([
+      {
+        rowId: "row-1",
+        disposition: "unverifiable",
+        reason: "no-evidence",
+        evidence: null,
+        relatedCurrentFindingIndexes: [],
+      },
+    ]);
+  });
+
+  test("explicitly invalid relatedCurrentFindingIndexes drops only that row", () => {
+    const outcome = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          { rowId: "row-1", disposition: "unverifiable", reason: "no-evidence", evidence: null, relatedCurrentFindingIndexes: null },
+          SURVIVOR,
+        ],
+      },
+      pairedInput(),
+    );
+    expectDroppedRow(outcome, { index: 0, rowId: "row-1", error: "relatedCurrentFindingIndexes must be an array" });
+  });
+
+  test("current-code citing complete current-head-window with empty addedNewLines proves addressed", () => {
+    const outcome = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          {
+            rowId: "row-1",
+            disposition: "addressed",
+            reason: "verified-fix",
+            evidence: {
+              kind: "current-code",
+              sliceId: "head-ev-1",
+              startLine: 8,
+              endLine: 9,
+              quote: "const a = 1;\nconst b = null ?? 2;",
+              explanation: "Null coalescing is present at HEAD.",
+            },
+          },
+        ],
+      },
+      input({ evidence: [HEAD_WINDOW] }),
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.rejected).toEqual([]);
+    expect(outcome.doc.results[0]!.relatedCurrentFindingIndexes).toEqual([]);
+  });
+
+  test("current-code citing incomplete current-head-window or wrong quote drops the row", () => {
+    const incomplete = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          addressedResult({
+            evidence: evidence({ sliceId: "head-ev-1", startLine: 8, endLine: 8, quote: "const a = 1;" }),
+          }),
+          SURVIVOR,
+        ],
+      },
+      pairedInput({ evidence: [{ ...HEAD_WINDOW, complete: false }] }),
+    );
+    expectDroppedRow(incomplete, { index: 0, rowId: "row-1", error: "incomplete" });
+
+    const badQuote = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          addressedResult({
+            evidence: evidence({ sliceId: "head-ev-1", startLine: 8, endLine: 8, quote: "const a = 2;" }),
+          }),
+          SURVIVOR,
+        ],
+      },
+      pairedInput({ evidence: [HEAD_WINDOW] }),
+    );
+    expectDroppedRow(badQuote, { index: 0, rowId: "row-1", error: "does not match" });
+
+    const wrongPath = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          addressedResult({
+            evidence: evidence({ sliceId: "head-ev-1", startLine: 8, endLine: 8, quote: "const a = 1;" }),
+          }),
+          SURVIVOR,
+        ],
+      },
+      pairedInput({ evidence: [{ ...HEAD_WINDOW, path: "src/other.ts" }] }),
+    );
+    expectDroppedRow(wrongPath, { index: 0, rowId: "row-1", error: "does not match the original concern file" });
+  });
+
+  test("current-code citing a hunk with no addedNewLines intersection still drops the row", () => {
+    const contextOnlyHunk: EvidenceSlice = { ...HUNK, addedNewLines: [] };
+    const outcome = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [addressedResult(), SURVIVOR],
+      },
+      pairedInput({ evidence: [contextOnlyHunk] }),
+    );
+    expectDroppedRow(outcome, { index: 0, rowId: "row-1", error: "unchanged context lines" });
+  });
+
+  test("removed-code citing complete file-absent-at-head accepts 0-0 and empty quote", () => {
+    const outcome = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          {
+            rowId: "row-1",
+            disposition: "addressed",
+            reason: "verified-fix",
+            evidence: {
+              kind: "removed-code",
+              sliceId: "head-ev-2",
+              startLine: 0,
+              endLine: 0,
+              quote: "",
+              explanation: "The file no longer exists at HEAD.",
+            },
+          },
+        ],
+      },
+      input({ evidence: [ABSENT_SLICE] }),
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.rejected).toEqual([]);
+  });
+
+  test("removed-code citing file-absent-at-head with absentAtHead=false, complete=false, or wrong path drops the row", () => {
+    const baseRow = addressedResult({
+      evidence: evidence({ kind: "removed-code", sliceId: "head-ev-2", startLine: 0, endLine: 0, quote: "" }),
+    });
+    expectDroppedRow(
+      validateRecheckDoc(
+        { schema: "mstar.recheck/v1", headSha: SHA, results: [baseRow, SURVIVOR] },
+        pairedInput({ evidence: [{ ...ABSENT_SLICE, absentAtHead: false }] }),
+      ),
+      { index: 0, rowId: "row-1", error: "must prove absence at HEAD" },
+    );
+    expectDroppedRow(
+      validateRecheckDoc(
+        { schema: "mstar.recheck/v1", headSha: SHA, results: [baseRow, SURVIVOR] },
+        pairedInput({ evidence: [{ ...ABSENT_SLICE, complete: false }] }),
+      ),
+      { index: 0, rowId: "row-1", error: "incomplete" },
+    );
+    expectDroppedRow(
+      validateRecheckDoc(
+        { schema: "mstar.recheck/v1", headSha: SHA, results: [baseRow, SURVIVOR] },
+        pairedInput({ evidence: [{ ...ABSENT_SLICE, path: "src/other.ts" }] }),
+      ),
+      { index: 0, rowId: "row-1", error: "does not match the original concern file" },
+    );
+  });
+
+  test("removed-code citing file-absent-at-head rejects negative, inverted, and non-zero line ranges", () => {
+    const cases: Array<{ startLine: number; endLine: number; error: string }> = [
+      { startLine: -1, endLine: -1, error: "non-negative, ordered interval" },
+      { startLine: -1, endLine: 0, error: "non-negative, ordered interval" },
+      { startLine: 2, endLine: 1, error: "non-negative, ordered interval" },
+      { startLine: 0, endLine: 1, error: "range must be 0-0" },
+      { startLine: 1, endLine: 1, error: "range must be 0-0" },
+    ];
+    for (const { startLine, endLine, error } of cases) {
+      const row = addressedResult({
+        evidence: evidence({
+          kind: "removed-code",
+          sliceId: "head-ev-2",
+          startLine,
+          endLine,
+          quote: "",
+        }),
+      });
+      expectDroppedRow(
+        validateRecheckDoc(
+          { schema: "mstar.recheck/v1", headSha: SHA, results: [row, SURVIVOR] },
+          pairedInput({ evidence: [ABSENT_SLICE] }),
+        ),
+        { index: 0, rowId: "row-1", error },
+      );
+    }
+  });
+
+  test("non-addressed rows reject negative and inverted evidence ranges", () => {
+    for (const [disposition, reason] of [
+      ["dismissed", "non-fix-dismissal"],
+      ["unverifiable", "no-evidence"],
+    ] as const) {
+      for (const [startLine, endLine] of [
+        [-1, 0],
+        [5, 4],
+      ] as const) {
+        const result = validateRecheckDoc(
+          {
+            schema: "mstar.recheck/v1",
+            headSha: SHA,
+            results: [
+              {
+                rowId: "row-1",
+                disposition,
+                reason,
+                evidence: evidence({ startLine, endLine, quote: "const b = null ?? 2;" }),
+                relatedCurrentFindingIndexes: [],
+              },
+              SURVIVOR,
+            ],
+          },
+          pairedInput(),
+        );
+        expectDroppedRow(result, { index: 0, rowId: "row-1", error: "non-negative, ordered interval" });
+      }
+    }
+  });
+
+  test("normalizes leading ./ when matching original.filePath against slice.path and slice.oldPath", () => {
+    const fooOriginal = { ...ORIGINAL, filePath: "./src/foo.ts" };
+    const fooWindow: EvidenceSlice = { ...HEAD_WINDOW, path: "src/foo.ts" };
+    const fooAbsent: EvidenceSlice = { ...ABSENT_SLICE, path: "src/foo.ts" };
+    const fooTarget: RecheckTarget = { ...TARGET, original: fooOriginal };
+
+    const windowOutcome = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          addressedResult({
+            evidence: evidence({
+              kind: "current-code",
+              sliceId: "head-ev-1",
+              startLine: 8,
+              endLine: 9,
+              quote: "const a = 1;\nconst b = null ?? 2;",
+            }),
+          }),
+        ],
+      },
+      input({ targets: [fooTarget], evidence: [fooWindow] }),
+    );
+    expect(windowOutcome.ok).toBe(true);
+    if (windowOutcome.ok) expect(windowOutcome.rejected).toEqual([]);
+
+    const absentOutcome = validateRecheckDoc(
+      {
+        schema: "mstar.recheck/v1",
+        headSha: SHA,
+        results: [
+          addressedResult({
+            evidence: evidence({
+              kind: "removed-code",
+              sliceId: "head-ev-2",
+              startLine: 0,
+              endLine: 0,
+              quote: "",
+            }),
+          }),
+        ],
+      },
+      input({
+        targets: [{ ...TARGET, original: { ...ORIGINAL, filePath: "././src/foo.ts" } }],
+        evidence: [fooAbsent],
+      }),
+    );
+    expect(absentOutcome.ok).toBe(true);
+    if (absentOutcome.ok) expect(absentOutcome.rejected).toEqual([]);
   });
 });

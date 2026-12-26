@@ -1681,7 +1681,9 @@ function buildEvidenceCatalog(
   const catalogBudgetExcluded = new Set<string>();
   const sliceIdsByRowId = new Map<string, string[]>();
   if (diffText === "") {
-    for (const target of targets) excludedTargets.add(target.rowId);
+    for (const target of targets) {
+      if (target.original.filePath === null) excludedTargets.add(target.rowId);
+    }
     return { slices, excludedTargets, catalogBudgetExcluded, sliceIdsByRowId };
   }
   const files = parseUnifiedDiffFiles(diffText);
@@ -1773,7 +1775,6 @@ function buildEvidenceCatalog(
     }
     const matching = files.filter((f) => f.path === filePath || f.oldPath === filePath);
     if (matching.length === 0) {
-      excludedTargets.add(target.rowId);
       continue;
     }
     const lineAnchor = target.original.lineStart ?? 0;
@@ -1809,7 +1810,6 @@ function buildEvidenceCatalog(
     }
     if (included === 0) {
       if (catalogDenied) catalogBudgetExcluded.add(target.rowId);
-      else excludedTargets.add(target.rowId);
     } else sliceIdsByRowId.set(target.rowId, referenced);
   }
   return { slices, excludedTargets, catalogBudgetExcluded, sliceIdsByRowId };
@@ -4962,6 +4962,115 @@ async function preparePhase(
     }
   }
 
+  if (deps.checks !== undefined && !check.claimAttempted) {
+    check.claimAttempted = true;
+    await check.begin(lifecycleScope, githubAppId, headSha);
+  }
+
+
+  const admittedKey = ref.checkClaimSha === null ? null : checkKeyOf(payload, ref.checkClaimSha);
+  const liveIdentity =
+    check.handle !== null
+      ? await readCheckIdentity(deps.env.DB, check.handle.attemptId)
+      :
+        admittedKey === null
+        ? null
+        : await readOpenCheckIdentityForKey(deps.env.DB, admittedKey);
+  if (liveIdentity !== null) {
+    const frozenNow = await readAttemptIdentity(deps.env.DB, attemptId);
+    if (frozenNow === null) {
+      if (!(await freezeAttemptIdentity(deps.env.DB, attemptId, liveIdentity))) {
+        const winner = await readAttemptIdentity(deps.env.DB, attemptId);
+        await settleMovedHead(
+          deps,
+          ref,
+          check,
+          headSha,
+          winner?.key ?? "another caller's head",
+          liveIdentity.key,
+        );
+      }
+    } else if (frozenNow.key !== liveIdentity.key || frozenNow.generation !== liveIdentity.generation) {
+      await settleMovedHead(deps, ref, check, headSha, frozenNow.key, liveIdentity.key);
+    }
+  }
+
+  const numstat = await sandbox.runCommand(cmds.numstat, {
+    timeout: boundedStepTimeout(runnerDeadlineMs, EXEC_TIMEOUT_GIT_MS, "numstat", "preparation"),
+  });
+  if (numstat.exitCode !== 0 && diffFileState !== "empty") {
+    throw new Error(`${gitStageFailureDetail("numstat", numstat, progress.secretValues)}; diff file: ${diffFileState}`);
+  }
+  const numstatLines = numstat.stdout
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line !== "");
+
+  const emptyDiffFile =
+    diffFileState === "empty" && numstatLines.length === 0 && (sinceSha !== null || numstat.exitCode !== 0);
+  if (emptyDiffFile) {
+    if (sinceSha !== null) {
+      deps.log.info(
+        { ...fields, event: "review_no_increment", increment_since: sinceSha },
+        `no increment to review — ${sinceSha.slice(0, 7)}..${headSha.slice(0, 7)} is empty and the last reviewed head already covers this content; acking without a new review`,
+      );
+      emitReviewClassified(deps, attemptId, "prepare", {
+        class: "no_increment",
+        assignment_max_bytes: null,
+        required_bytes: null,
+        claimed_head_sha: sinceSha,
+        checked_out_head_sha: headSha,
+      });
+      await check?.terminalize(null, "skipped", sinceSha);
+    } else {
+      deps.log.info(
+        { ...fields, event: "review_no_diff" },
+        `no diff to review — ${headSha.slice(0, 7)} adds no changes; acking without a new review`,
+      );
+      emitReviewClassified(deps, attemptId, "prepare", {
+        class: "no_diff",
+        assignment_max_bytes: null,
+        required_bytes: null,
+        claimed_head_sha: null,
+        checked_out_head_sha: headSha,
+      });
+      await check?.terminalize(null, "skipped");
+    }
+    return { kind: "settled", outcome: { kind: "ok" } };
+  }
+  if (sinceSha !== null && diffFileState === "empty") {
+    const detail = "increment diff capture empty — context-unavailable (no evidence catalog; rows stay context-incomplete)";
+    deps.log.warn({ ...fields, increment_capture: "empty", increment_since: sinceSha }, detail);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "increment_diff",
+      "context_unavailable",
+      null,
+      null,
+      detail,
+    );
+  }
+
+  const diffCaptureFailure =
+    diffRead.failure ?? (diffRead.text === "" && numstatLines.length > 0 ? "empty" : undefined);
+  if (diffCaptureFailure !== undefined) {
+    captureFailed = true;
+    const detail = `diff capture ${diffCaptureFailure} — context-unavailable (no evidence catalog; rows stay context-incomplete)`;
+    deps.log.warn({ ...fields, diff_capture: diffCaptureFailure }, detail);
+    emitInputCapture(
+      deps,
+      attemptId,
+      "prepare",
+      "diff",
+      "context_unavailable",
+      null,
+      null,
+      detail,
+    );
+  }
+
   let recheckInput: RecheckInput | undefined;
   const budgetExcluded = new Set<string>();
   let askedDiscussion = discussion;
@@ -5107,116 +5216,6 @@ async function preparePhase(
         discussion: askedDiscussion,
       };
     }
-  }
-
-
-  if (deps.checks !== undefined && !check.claimAttempted) {
-    check.claimAttempted = true;
-    await check.begin(lifecycleScope, githubAppId, headSha);
-  }
-
-
-  const admittedKey = ref.checkClaimSha === null ? null : checkKeyOf(payload, ref.checkClaimSha);
-  const liveIdentity =
-    check.handle !== null
-      ? await readCheckIdentity(deps.env.DB, check.handle.attemptId)
-      :
-        admittedKey === null
-        ? null
-        : await readOpenCheckIdentityForKey(deps.env.DB, admittedKey);
-  if (liveIdentity !== null) {
-    const frozenNow = await readAttemptIdentity(deps.env.DB, attemptId);
-    if (frozenNow === null) {
-      if (!(await freezeAttemptIdentity(deps.env.DB, attemptId, liveIdentity))) {
-        const winner = await readAttemptIdentity(deps.env.DB, attemptId);
-        await settleMovedHead(
-          deps,
-          ref,
-          check,
-          headSha,
-          winner?.key ?? "another caller's head",
-          liveIdentity.key,
-        );
-      }
-    } else if (frozenNow.key !== liveIdentity.key || frozenNow.generation !== liveIdentity.generation) {
-      await settleMovedHead(deps, ref, check, headSha, frozenNow.key, liveIdentity.key);
-    }
-  }
-
-  const numstat = await sandbox.runCommand(cmds.numstat, {
-    timeout: boundedStepTimeout(runnerDeadlineMs, EXEC_TIMEOUT_GIT_MS, "numstat", "preparation"),
-  });
-  if (numstat.exitCode !== 0 && diffFileState !== "empty") {
-    throw new Error(`${gitStageFailureDetail("numstat", numstat, progress.secretValues)}; diff file: ${diffFileState}`);
-  }
-  const numstatLines = numstat.stdout
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter((line) => line !== "");
-
-  const emptyDiffFile =
-    diffFileState === "empty" && numstatLines.length === 0 && (sinceSha !== null || numstat.exitCode !== 0);
-  if (emptyDiffFile) {
-    if (sinceSha !== null) {
-      deps.log.info(
-        { ...fields, event: "review_no_increment", increment_since: sinceSha },
-        `no increment to review — ${sinceSha.slice(0, 7)}..${headSha.slice(0, 7)} is empty and the last reviewed head already covers this content; acking without a new review`,
-      );
-      emitReviewClassified(deps, attemptId, "prepare", {
-        class: "no_increment",
-        assignment_max_bytes: null,
-        required_bytes: null,
-        claimed_head_sha: sinceSha,
-        checked_out_head_sha: headSha,
-      });
-      await check?.terminalize(null, "skipped", sinceSha);
-    } else {
-      deps.log.info(
-        { ...fields, event: "review_no_diff" },
-        `no diff to review — ${headSha.slice(0, 7)} adds no changes; acking without a new review`,
-      );
-      emitReviewClassified(deps, attemptId, "prepare", {
-        class: "no_diff",
-        assignment_max_bytes: null,
-        required_bytes: null,
-        claimed_head_sha: null,
-        checked_out_head_sha: headSha,
-      });
-      await check?.terminalize(null, "skipped");
-    }
-    return { kind: "settled", outcome: { kind: "ok" } };
-  }
-  if (sinceSha !== null && diffFileState === "empty") {
-    const detail = "increment diff capture empty — context-unavailable (no evidence catalog; rows stay context-incomplete)";
-    deps.log.warn({ ...fields, increment_capture: "empty", increment_since: sinceSha }, detail);
-    emitInputCapture(
-      deps,
-      attemptId,
-      "prepare",
-      "increment_diff",
-      "context_unavailable",
-      null,
-      null,
-      detail,
-    );
-  }
-
-  const diffCaptureFailure =
-    diffRead.failure ?? (diffRead.text === "" && numstatLines.length > 0 ? "empty" : undefined);
-  if (diffCaptureFailure !== undefined) {
-    captureFailed = true;
-    const detail = `diff capture ${diffCaptureFailure} — context-unavailable (no evidence catalog; rows stay context-incomplete)`;
-    deps.log.warn({ ...fields, diff_capture: diffCaptureFailure }, detail);
-    emitInputCapture(
-      deps,
-      attemptId,
-      "prepare",
-      "diff",
-      "context_unavailable",
-      null,
-      null,
-      detail,
-    );
   }
 
   const reconFacts = [
