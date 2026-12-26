@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -114,6 +114,14 @@ describe("buildGroundedFileSet", () => {
     expect([...buildGroundedFileSet(emptyIndex, missingDiff()).files]).toEqual(["src/loose.ts"]);
   });
 
+  test("falls back to the filesystem walk when git fails while .git exists", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    writeFileSync(join(root, ".git"), "gitdir: /definitely/not/a/repository\n");
+    const grounded = buildGroundedFileSet(root, missingDiff());
+    expect(grounded.readable).toBe(true);
+    expect([...grounded.files]).toEqual(["src/a.ts"]);
+  });
+
   test("parses diff headers, deletions, renames, and copies while ignoring /dev/null", () => {
     const diffPath = makeDiff(
       [
@@ -162,6 +170,44 @@ describe("buildGroundedFileSet", () => {
     const missing = buildGroundedFileSet(missingWorktree, missingDiff());
     expect(missing.files.size).toBe(0);
     expect(missing.readable).toBe(false);
+  });
+
+  test("is unavailable when the worktree is empty and the diff yields no paths", () => {
+    const emptyWorktree = makeTempDir("finding-grounding-empty-");
+    const emptyDiff = makeDiff("");
+    const grounded = buildGroundedFileSet(emptyWorktree, emptyDiff);
+    expect(grounded.files.size).toBe(0);
+    expect(grounded.readable).toBe(false);
+
+    const findings = [finding({ file_path: "src/ghost.ts", title: "Ghost", body: "Ghost." })];
+    const outcome = groundFindings(findings, { worktreePath: emptyWorktree, diffPath: emptyDiff });
+    expect(outcome.status).toBe("unavailable");
+    expect(outcome.findings).toEqual(findings);
+    expect(outcome.dropped).toEqual([]);
+  });
+
+  test("is unavailable when the filesystem walk hits an unreadable directory", () => {
+    if (process.getuid?.() === 0) return;
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n", "locked/b.ts": "export const b = 2;\n" });
+    const locked = join(root, "locked");
+    chmodSync(locked, 0o000);
+    try {
+      let enforced = false;
+      try {
+        readdirSync(locked);
+      } catch {
+        enforced = true;
+      }
+      if (!enforced) return;
+      const grounded = buildGroundedFileSet(root, missingDiff());
+      expect(grounded.readable).toBe(false);
+      const findings = [finding({ file_path: "locked/b.ts", title: "Hidden", body: "Hidden." })];
+      const outcome = groundFindings(findings, { worktreePath: root, diffPath: missingDiff() });
+      expect(outcome.status).toBe("unavailable");
+      expect(outcome.findings).toEqual(findings);
+    } finally {
+      chmodSync(locked, 0o755);
+    }
   });
 
   test("uses a readable diff alone when the worktree is missing", () => {
@@ -316,13 +362,115 @@ describe("groundFindings", () => {
       );
       expect(outcome.dropped).toEqual([]);
     }
-    const dropPaths = ["../etc/passwd", "src/../src/a.ts", "https://example.com/a.ts", "src/a.ts extra"];
+    const dropPaths = ["../etc/passwd", "src/../src/a.ts"];
     for (const filePath of dropPaths) {
       const invalid = finding({ file_path: filePath, title: "Invalid", body: "Invalid path." });
       const outcome = groundFindings([invalid], { worktreePath: root, diffPath: missingDiff() });
       expect(outcome.dropped).toEqual([{ finding: invalid, paths: [filePath] }]);
       expect(outcome.findings).toEqual([]);
     }
+  });
+
+  test("treats URL, package, glob, shell, and external absolute file_path forms as absent explicit paths", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const nonRepoPaths = [
+      "https://example.com/a.ts",
+      "@openuidev/lang-core",
+      "zod",
+      "src/**/*.ts",
+      "bun test tests/x.test.ts",
+      "/etc/hosts",
+    ];
+    for (const filePath of nonRepoPaths) {
+      const kept = finding({ file_path: filePath, title: "Non-repo path", body: "No concrete evidence." });
+      const outcome = groundFindings([kept], { worktreePath: root, diffPath: missingDiff() });
+      expect(outcome.findings).toEqual([kept]);
+      expect(outcome.dropped).toEqual([]);
+    }
+    const evidenceMissing = finding({
+      file_path: "https://example.com/a.ts",
+      title: "Falls through to Evidence",
+      body: "- **Evidence**: `src/ghost.ts:4`.",
+    });
+    const dropped = groundFindings([evidenceMissing], { worktreePath: root, diffPath: missingDiff() });
+    expect(dropped.findings).toEqual([]);
+    expect(dropped.dropped).toEqual([{ finding: evidenceMissing, paths: ["src/ghost.ts"] }]);
+  });
+
+  test("normalizes a worktree-absolute file_path to a repo-relative path", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const variants = [join(root, "src/a.ts"), join(realpathSync(root), "src/a.ts")];
+    for (const filePath of variants) {
+      const absolute = finding({ file_path: filePath, title: "Absolute path", body: "Real file." });
+      const outcome = groundFindings([absolute], { worktreePath: root, diffPath: missingDiff() });
+      expect(outcome.findings).toEqual([absolute]);
+      expect(outcome.dropped).toEqual([]);
+    }
+  });
+
+  test("skips bare shell commands in Evidence instead of treating their arguments as citations", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const bareCommand = finding({
+      title: "Test failure",
+      body: "- **Evidence**: bun test tests/a.test.ts fails.",
+    });
+    const promptCommand = finding({
+      title: "Diff mismatch",
+      body: "- **Evidence**: $ git diff src/missing.ts shows nothing.",
+    });
+    const outcome = groundFindings([bareCommand, promptCommand], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.findings).toEqual([bareCommand, promptCommand]);
+    expect(outcome.dropped).toEqual([]);
+  });
+
+  test("matches basename-only and diff-prefixed Evidence citations against grounded files", () => {
+    const root = makeWorktree({ "src/utils.ts": "export const util = 1;\n" });
+    const basenameShorthand = finding({
+      title: "Basename shorthand",
+      body: "- **Evidence**: `utils.ts:88` is unbounded.",
+    });
+    const diffPrefixed = finding({
+      title: "Diff-prefixed",
+      body: "- **Evidence**: `a/src/utils.ts:10` is unbounded.",
+    });
+    const outcome = groundFindings([basenameShorthand, diffPrefixed], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.findings).toEqual([basenameShorthand, diffPrefixed]);
+    expect(outcome.dropped).toEqual([]);
+  });
+
+  test("ignores IP:port and version-like path tokens in Evidence", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const nonPaths = finding({
+      title: "Environment note",
+      body: "- **Evidence**: requests to 127.0.0.1:8080 and tag release/2.0 are involved.",
+    });
+    const outcome = groundFindings([nonPaths], { worktreePath: root, diffPath: missingDiff() });
+    expect(outcome.findings).toEqual([nonPaths]);
+    expect(outcome.dropped).toEqual([]);
+  });
+
+  test("skips Fix and Proposed fix sections when looking for citations", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const fixSection = finding({
+      title: "Missing helper",
+      body: ["- **Problem**: the branch is untested.", "- **Fix**: add `tests/new-helper.test.ts`."].join("\n"),
+    });
+    const proposedSection = finding({
+      title: "Missing guard",
+      body: ["- **Problem**: no guard.", "- **Proposed fix**: create `src/proposed-guard.ts`."].join("\n"),
+    });
+    const outcome = groundFindings([fixSection, proposedSection], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.findings).toEqual([fixSection, proposedSection]);
+    expect(outcome.dropped).toEqual([]);
   });
 
   test("preserves original order of kept findings", () => {
@@ -380,6 +528,7 @@ describe("applyFindingGrounding", () => {
     });
     const envelope = synthesizeReview({
       findings: [bugOne, bugTwo],
+      summary_md: "## Review\n\nBUG-01 and BUG-02 are blocking.",
       target: { owner: "btspoony", repo: "mstar-factory", pr: 127 },
     });
     expect(envelope.verdict).toBe("blocked");
@@ -393,6 +542,8 @@ describe("applyFindingGrounding", () => {
     expect(result.tally?.tally.mustFix).toBe(0);
     expect(result.tally?.tally.shouldFix).toBe(0);
     expect(result.findings).toEqual([]);
+    expect(result).not.toHaveProperty("summary_md");
+    expect(result.summary_md).toBeUndefined();
     expect(validateMstarReviewV1(result).ok).toBe(true);
     expect(result.target).toEqual(envelope.target);
     expect(result.incomplete?.reason.trim()).not.toBe("");
@@ -532,7 +683,7 @@ describe("applyFindingGrounding", () => {
     expect(validateMstarReviewV1(result).ok).toBe(true);
   });
 
-  test("keeps summary_md and target through re-synthesis", () => {
+  test("omits summary_md and keeps target through re-synthesis", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
     const envelope = synthesizeReview({
       findings: [finding({ file_path: "src/ghost.ts", title: "Ghost", body: "- **Evidence**: `src/ghost.ts:1`." })],
@@ -542,9 +693,27 @@ describe("applyFindingGrounding", () => {
     const { result } = captureErrorEvents(() =>
       applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
     );
-    expect(result.summary_md).toBe("Original review narrative.");
+    expect(result.summary_md).toBeUndefined();
+    expect(result).not.toHaveProperty("summary_md");
     expect(result.target).toEqual({ owner: "acme", repo: "demo", pr: 9, head_sha: "abc123" });
     expect(result.verdict).toBe("incomplete");
+    expect(validateMstarReviewV1(result).ok).toBe(true);
+  });
+
+  test("preserves an existing incomplete fact when a blocking finding is dropped", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const valid = finding({ mergeClass: "should-fix", file_path: "src/a.ts", title: "Real", body: "Real." });
+    const ghost = finding({ mergeClass: "must-fix", file_path: "src/ghost.ts", title: "Ghost", body: "Ghost." });
+    const originalIncomplete = { reason: "budget stopped the run", unscanned: ["second half"] };
+    const envelope = synthesizeReview({ findings: [valid, ghost], incomplete: originalIncomplete });
+
+    const { result } = captureErrorEvents(() =>
+      applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
+    );
+    expect(result.verdict).toBe("incomplete");
+    expect(result.incomplete).toEqual(originalIncomplete);
+    expect(result.findings).toEqual([valid]);
+    expect(result.tally?.tally.shouldFix).toBe(1);
     expect(validateMstarReviewV1(result).ok).toBe(true);
   });
 

@@ -1616,6 +1616,11 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
         worktreePath: input.worktreePath,
         diffPath: seatDiffFile(),
       });
+      const groundedGate = validateMstarReviewV1(envelope);
+      if (!groundedGate.ok) {
+        const detail = groundedGate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
+        throw new Error(`grounded review failed mstar.review/v1 validation: ${detail}`);
+      }
       if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
       const settled = recheckWork ? await recheckWork : null;
       const report = await tracedReportSeatFor(

@@ -4138,7 +4138,7 @@ describe("ompAgentRuntime.runReview — finding path grounding before the report
       {
         schema: "mstar.review/v1",
         verdict: "blocked",
-        summary_md: "## Review\n\nOne grounded and one hallucinated finding.",
+        summary_md: "## Review\n\nGrounded finding plus Hallucinated blocker: Cites a file that does not exist.",
         findings: [
           {
             mergeClass: "must-fix",
@@ -4172,7 +4172,10 @@ describe("ompAgentRuntime.runReview — finding path grounding before the report
     expect(result.report).not.toBeNull();
     expect(subagentRequests).toHaveLength(1);
     const assignment = subagentRequests[0]!.assignment as string;
+    expect(result.envelope).not.toHaveProperty("summary_md");
     expect(assignment).toContain(JSON.stringify(result.envelope));
     expect(assignment).not.toContain("Hallucinated blocker");
+    expect(assignment).not.toContain("Cites a file that does not exist.");
+    expect(assignment).not.toContain("Grounded finding plus Hallucinated blocker");
   });
 });

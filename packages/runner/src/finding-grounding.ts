@@ -9,7 +9,7 @@
  * architectural findings never trigger a drop.
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import {
   synthesizeReview,
@@ -34,6 +34,7 @@ const INCOMPLETE_REASON =
 const FALLBACK_UNSCANNED = "ungrounded finding citations";
 const MAX_DROPPED_PATHS = 10;
 const MAX_DROPPED_PATH_CHARS = 200;
+const GIT_LS_FILES_TIMEOUT_MS = 5000;
 
 /** Source-like extensions accepted for bare basename citations in Evidence. */
 const KNOWN_EXTENSIONS: Record<string, true> = {
@@ -110,14 +111,46 @@ const AMBIGUOUS_BASENAMES: Record<string, true> = {
 const LEADING_WRAPPERS = /^[`"'(\s]+/;
 const TRAILING_WRAPPERS = /[`"')\]},.;:\s]+$/;
 const LINE_SUFFIX = /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?(?::\d+)?)$/;
+const IP_WITH_OPTIONAL_PORT = /^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/;
+const VERSION_SEGMENT = /^v?\d+(?:\.\d+)+$/;
+
+function basenameOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash === -1 ? path : path.slice(slash + 1);
+}
+
+/** Strip a worktree-absolute prefix (raw or realpath-normalized) to a relative path. */
+function stripWorktreePrefix(raw: string, worktreePath: string): string | null {
+  if (worktreePath === "") return null;
+  const prefixes = new Set<string>();
+  const add = (candidate: string): void => {
+    const trimmed = candidate.replace(/\/+$/, "");
+    if (trimmed !== "") prefixes.add(trimmed);
+  };
+  add(worktreePath);
+  try {
+    add(realpathSync(worktreePath));
+  } catch {
+    // Missing worktree: only the raw prefix is available.
+  }
+  for (const prefix of prefixes) {
+    if (raw.startsWith(`${prefix}/`)) return raw.slice(prefix.length + 1);
+  }
+  return null;
+}
 
 /** Normalize a cited path to a repo-relative POSIX path, or null if it is not one. */
-function normalizeCitation(raw: string): string | null {
+function normalizeCitation(raw: string, worktreePath?: string): string | null {
   let value = raw.trim();
   for (let i = 0; i < 3; i += 1) {
     const next = value.replace(LEADING_WRAPPERS, "").replace(TRAILING_WRAPPERS, "");
     if (next === value) break;
     value = next;
+  }
+  if (IP_WITH_OPTIONAL_PORT.test(value)) return null;
+  if (worktreePath !== undefined && worktreePath !== "" && value.startsWith("/")) {
+    const stripped = stripWorktreePrefix(value, worktreePath);
+    if (stripped !== null) value = stripped;
   }
   for (let i = 0; i < 2 && LINE_SUFFIX.test(value); i += 1) {
     value = value.replace(LINE_SUFFIX, "").replace(TRAILING_WRAPPERS, "");
@@ -126,9 +159,11 @@ function normalizeCitation(raw: string): string | null {
   if (/[\s\u0000-\u001f\u007f]/.test(value)) return null;
   if (value.includes("://")) return null;
   if (/^[A-Za-z]:/.test(value)) return null;
+  if (IP_WITH_OPTIONAL_PORT.test(value)) return null;
   value = value.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
   const segments = value.split("/").filter((segment) => segment !== "" && segment !== ".");
   if (segments.length === 0 || segments.includes("..")) return null;
+  if (segments.some((segment) => VERSION_SEGMENT.test(segment))) return null;
   return segments.join("/");
 }
 
@@ -143,13 +178,15 @@ function normalizeRepoPath(raw: string): string | null {
   return segments.join("/");
 }
 
-function walkRepoFiles(root: string): Set<string> {
+function walkRepoFiles(root: string): { files: Set<string>; complete: boolean } {
   const files = new Set<string>();
+  let complete = true;
   const visit = (dir: string): void => {
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
+      complete = false;
       return;
     }
     for (const entry of entries) {
@@ -159,6 +196,7 @@ function walkRepoFiles(root: string): Set<string> {
       try {
         stats = lstatSync(full);
       } catch {
+        complete = false;
         continue;
       }
       if (stats.isSymbolicLink()) continue;
@@ -172,7 +210,7 @@ function walkRepoFiles(root: string): Set<string> {
     }
   };
   visit(root);
-  return files;
+  return { files, complete };
 }
 
 function gitTrackedFiles(root: string): Set<string> | null {
@@ -181,6 +219,8 @@ function gitTrackedFiles(root: string): Set<string> | null {
     const proc = Bun.spawnSync(["git", "-C", root, "ls-files", "-z"], {
       stdout: "pipe",
       stderr: "ignore",
+      timeout: GIT_LS_FILES_TIMEOUT_MS,
+      killSignal: "SIGKILL",
     });
     if (proc.exitCode !== 0) return null;
     const files = new Set<string>();
@@ -236,30 +276,46 @@ export function buildGroundedFileSet(
   diffPath?: string,
 ): { files: Set<string>; readable: boolean } {
   const files = new Set<string>();
-  try {
-    if (worktreePath !== "" && statSync(worktreePath).isDirectory()) {
-      const repoFiles = gitTrackedFiles(worktreePath) ?? walkRepoFiles(worktreePath);
-      for (const file of repoFiles) files.add(file);
+  let scanComplete = true;
+  if (worktreePath !== "") {
+    let isDirectory = false;
+    try {
+      isDirectory = statSync(worktreePath).isDirectory();
+    } catch (error) {
+      // A missing worktree may still be grounded by the diff; other stat errors are partial scans.
+      const missing =
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "ENOENT";
+      if (!missing) scanComplete = false;
     }
-  } catch {
-    // Unreadable or missing worktree: the diff alone may still ground findings.
+    if (isDirectory) {
+      const gitFiles = gitTrackedFiles(worktreePath);
+      if (gitFiles !== null) {
+        for (const file of gitFiles) files.add(file);
+      } else {
+        const walked = walkRepoFiles(worktreePath);
+        scanComplete = walked.complete;
+        for (const file of walked.files) files.add(file);
+      }
+    }
   }
-  let diffReadable = false;
   const candidate = diffPath ?? Bun.env.MSTAR_REVIEW_DIFF_PATH ?? PR_DIFF_PATH;
   try {
     const diffText = readFileSync(candidate, "utf8");
-    diffReadable = true;
     for (const path of parseDiffPaths(diffText)) files.add(path);
   } catch {
-    diffReadable = false;
+    // Diff missing or unreadable: repository files alone may still ground findings.
   }
-  return { files, readable: files.size > 0 || diffReadable };
+  return { files, readable: scanComplete && files.size > 0 };
 }
 
 type Section = { label: string | null; lines: string[] };
 
 const BOLD_HEADER = /^\s*(?:[-*]\s+)?\*\*([^*]+?)(:?)\*\*\s*(:?)\s?(.*)$/;
 const PLAIN_SUGGESTED = /^\s*(?:[-*]\s+)?Suggested\s*:\s?(.*)$/i;
+const SKIPPED_SECTION = /^(?:fix\b|suggested\b|proposed[\s-]+fix\b)/i;
 
 function parseSections(body: string): Section[] {
   const sections: Section[] = [];
@@ -288,14 +344,123 @@ function parseSections(body: string): Section[] {
 
 type Token = { token: string; quoted: boolean };
 
+const COMMAND_WORDS: Record<string, true> = {
+  bun: true,
+  npm: true,
+  npx: true,
+  yarn: true,
+  pnpm: true,
+  tsc: true,
+  cargo: true,
+  pytest: true,
+  python: true,
+  python3: true,
+  deno: true,
+  sh: true,
+  bash: true,
+  zsh: true,
+  rg: true,
+  grep: true,
+  sed: true,
+  awk: true,
+  curl: true,
+  wget: true,
+  docker: true,
+  kubectl: true,
+  gh: true,
+  node: true,
+  rm: true,
+  cp: true,
+  mv: true,
+  mkdir: true,
+  touch: true,
+  echo: true,
+  export: true,
+  cat: true,
+  ls: true,
+  find: true,
+};
+
+const SUBCOMMAND_COMMANDS: Record<string, Record<string, true>> = {
+  bun: { run: true, test: true, build: true, install: true, add: true, remove: true, x: true, exec: true, typecheck: true, lint: true, fmt: true, i: true, pm: true },
+  npm: { run: true, test: true, install: true, ci: true, exec: true, publish: true, version: true, pack: true, ls: true, view: true, audit: true, init: true },
+  yarn: { run: true, test: true, install: true, add: true, build: true, exec: true, dlx: true },
+  pnpm: { run: true, test: true, install: true, add: true, build: true, exec: true, dlx: true },
+  git: { diff: true, status: true, log: true, show: true, grep: true, "ls-files": true, "rev-parse": true, branch: true, checkout: true, add: true, commit: true, blame: true, "cat-file": true, describe: true, tag: true, fetch: true, pull: true, push: true, stash: true, rebase: true, merge: true, worktree: true, "show-ref": true, config: true, remote: true },
+  go: { test: true, build: true, run: true, vet: true, env: true, mod: true, get: true, install: true, fmt: true },
+};
+
+function isCommandStart(token: string, next: string | undefined): boolean {
+  if (token === "$") return next !== undefined && next !== "";
+  if (next === undefined || next === "") return false;
+  const lower = token.toLowerCase();
+  const subcommands = SUBCOMMAND_COMMANDS[lower];
+  if (subcommands !== undefined) {
+    return next.startsWith("-") || subcommands[next.toLowerCase()] === true;
+  }
+  return COMMAND_WORDS[lower] === true;
+}
+
+function looksLikeShellCommand(inner: string): boolean {
+  const trimmed = inner.trim();
+  if (!/\s/.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/);
+  const first = (words[0] ?? "").replace(/^[(\[]+/, "");
+  if (first === "$") return true;
+  const lower = first.toLowerCase();
+  const subcommands = SUBCOMMAND_COMMANDS[lower];
+  if (subcommands !== undefined) {
+    const second = (words[1] ?? "").toLowerCase();
+    return second.startsWith("-") || subcommands[second] === true;
+  }
+  return COMMAND_WORDS[lower] === true;
+}
+
+function stripCommandsInClause(clause: string): string {
+  const pieces = clause.split(/(\s+)/);
+  let out = "";
+  let skipping = false;
+  for (let i = 0; i < pieces.length; i += 1) {
+    const piece = pieces[i] ?? "";
+    if (piece.trim() === "") {
+      if (!skipping) out += piece;
+      continue;
+    }
+    if (!skipping) {
+      const bare = piece.replace(/^[(\[]+/, "").replace(/[.,;:)\]]+$/, "");
+      const next = pieces[i + 2];
+      if (isCommandStart(bare, next === undefined ? undefined : next.trim())) {
+        skipping = true;
+        continue;
+      }
+      out += piece;
+      continue;
+    }
+    if (/[.!?][)\]]*$/.test(piece)) skipping = false;
+  }
+  return out;
+}
+
+function stripShellCommandSpans(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .split(";")
+        .map((clause) => stripCommandsInClause(clause))
+        .join(";"),
+    )
+    .join("\n");
+}
+
 function tokensFromText(text: string): Token[] {
   const tokens: Token[] = [];
   const remainder = text.replace(/`([^`\n]+)`/g, (_match, inner: string) => {
     const token = inner.trim();
-    if (token !== "") tokens.push({ token, quoted: true });
+    if (token !== "" && !looksLikeShellCommand(token)) tokens.push({ token, quoted: true });
     return " ";
   });
-  for (const raw of remainder.split(/[\s,;()<>"'|]+/)) {
+  for (const raw of stripShellCommandSpans(remainder).split(/[\s,;()<>"'|]+/)) {
     const token = raw.trim();
     if (token !== "") tokens.push({ token, quoted: false });
   }
@@ -333,6 +498,7 @@ function classifyCitation(raw: string, quoted: boolean, mode: "evidence" | "stri
   if (token.startsWith("@") || token.startsWith("$")) return null;
   if (/[*?{}[\]]/.test(token)) return null;
   if (VERSION_TOKEN.test(token)) return null;
+  if (IP_WITH_OPTIONAL_PORT.test(token)) return null;
   const hasLine = LINE_SUFFIX.test(token);
   const path = normalizeCitation(token);
   if (path === null) return null;
@@ -352,6 +518,35 @@ function classifyCitation(raw: string, quoted: boolean, mode: "evidence" | "stri
   return path;
 }
 
+/** True when a non-empty file_path is not a repository path shape and must fall through to Evidence. */
+function isNonRepoFilePath(raw: string, worktreePath: string): boolean {
+  const value = raw.trim();
+  if (value === "") return false;
+  if (value.includes("://") || /^(?:https?|ftp|mailto|file):/i.test(value)) return true;
+  if (/[*?{}[\]]/.test(value)) return true;
+  if (value.startsWith("@") || value.startsWith("$")) return true;
+  if (/\s/.test(value)) return true;
+  if (/^[A-Za-z]:/.test(value)) return true;
+  if (value.startsWith("/")) return stripWorktreePrefix(value, worktreePath) === null;
+  if (!value.includes("/")) {
+    const withoutLine = value.replace(LINE_SUFFIX, "");
+    const extension = /\.([A-Za-z0-9]+)$/.exec(basenameOf(withoutLine))?.[1]?.toLowerCase();
+    if (extension === undefined) return true;
+  }
+  return false;
+}
+
+function isGroundedPath(
+  path: string,
+  files: ReadonlySet<string>,
+  basenames: ReadonlySet<string>,
+): boolean {
+  if (files.has(path)) return true;
+  if (!path.includes("/") && basenames.has(path)) return true;
+  if ((path.startsWith("a/") || path.startsWith("b/")) && files.has(path.slice(2))) return true;
+  return false;
+}
+
 function extractFindingCitations(finding: MstarReviewFinding): {
   explicit: string | null;
   candidates: string[];
@@ -364,7 +559,7 @@ function extractFindingCitations(finding: MstarReviewFinding): {
     const label = section.label ?? "";
     if (label.toLowerCase() === "evidence") {
       evidenceTokens.push(...tokensFromText(section.lines.join("\n")));
-    } else if (!/^fix[\s-]*sketch\b/i.test(label) && !/^suggested\b/i.test(label)) {
+    } else if (!SKIPPED_SECTION.test(label.trim())) {
       otherTexts.push(section.lines.join("\n"));
     }
   }
@@ -388,20 +583,27 @@ export function groundFindings(
 ): GroundedFindingOutcome {
   const { files, readable } = buildGroundedFileSet(opts.worktreePath, opts.diffPath);
   if (!readable) return { status: "unavailable", findings: [...findings], dropped: [] };
+  const basenames = new Set<string>();
+  for (const file of files) basenames.add(basenameOf(file));
   const kept: MstarReviewFinding[] = [];
   const dropped: DroppedFinding[] = [];
   for (const finding of findings) {
-    const { explicit, candidates } = extractFindingCitations(finding);
+    const { explicit: rawExplicit, candidates } = extractFindingCitations(finding);
+    const explicit =
+      rawExplicit !== null && !isNonRepoFilePath(rawExplicit, opts.worktreePath) ? rawExplicit : null;
     if (explicit !== null) {
-      const normalized = normalizeCitation(explicit);
-      if (normalized === null || !files.has(normalized)) {
+      const normalized = normalizeCitation(explicit, opts.worktreePath);
+      if (normalized === null || !isGroundedPath(normalized, files, basenames)) {
         dropped.push({ finding, paths: [explicit] });
         continue;
       }
       kept.push(finding);
       continue;
     }
-    if (candidates.length > 0 && candidates.every((path) => !files.has(path))) {
+    if (
+      candidates.length > 0 &&
+      candidates.every((path) => !isGroundedPath(path, files, basenames))
+    ) {
       dropped.push({ finding, paths: candidates });
       continue;
     }
@@ -444,16 +646,16 @@ export function applyFindingGrounding(
   });
   const kept = outcome.findings;
   const needsIncomplete = blockingCount > 0 || (envelope.findings.length > 0 && kept.length === 0);
-  const incomplete = needsIncomplete
-    ? {
-        reason: INCOMPLETE_REASON,
-        unscanned: droppedPaths.length > 0 ? droppedPaths : [FALLBACK_UNSCANNED],
-      }
-    : envelope.incomplete;
-  const summary = envelope.summary_md;
+  const incomplete =
+    envelope.incomplete ??
+    (needsIncomplete
+      ? {
+          reason: INCOMPLETE_REASON,
+          unscanned: droppedPaths.length > 0 ? droppedPaths : [FALLBACK_UNSCANNED],
+        }
+      : undefined);
   return synthesizeReview({
     findings: kept,
-    ...(summary !== undefined && summary.trim() !== "" ? { summary_md: summary } : {}),
     ...(envelope.target !== undefined ? { target: envelope.target } : {}),
     ...(incomplete !== undefined ? { incomplete } : {}),
   });
