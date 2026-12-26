@@ -112,7 +112,6 @@ const LEADING_WRAPPERS = /^[`"'(\s]+/;
 const TRAILING_WRAPPERS = /[`"')\]},.;:\s]+$/;
 const LINE_SUFFIX = /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?(?::\d+)?)$/;
 const IP_WITH_OPTIONAL_PORT = /^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/;
-const VERSION_SEGMENT = /^v?\d+(?:\.\d+)+$/;
 
 function basenameOf(path: string): string {
   const slash = path.lastIndexOf("/");
@@ -163,7 +162,6 @@ function normalizeCitation(raw: string, worktreePath?: string): string | null {
   value = value.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
   const segments = value.split("/").filter((segment) => segment !== "" && segment !== ".");
   if (segments.length === 0 || segments.includes("..")) return null;
-  if (segments.some((segment) => VERSION_SEGMENT.test(segment))) return null;
   return segments.join("/");
 }
 
@@ -315,7 +313,7 @@ type Section = { label: string | null; lines: string[] };
 
 const BOLD_HEADER = /^\s*(?:[-*]\s+)?\*\*([^*]+?)(:?)\*\*\s*(:?)\s?(.*)$/;
 const PLAIN_SUGGESTED = /^\s*(?:[-*]\s+)?Suggested\s*:\s?(.*)$/i;
-const SKIPPED_SECTION = /^(?:fix\b|suggested\b|proposed[\s-]+fix\b)/i;
+const SKIPPED_SECTION = /^(?:fix\b|suggested\b|suggestion\b|recommendation\b|remediation\b|proposed[\s-]+fix\b)/i;
 
 function parseSections(body: string): Section[] {
   const sections: Section[] = [];
@@ -344,18 +342,31 @@ function parseSections(body: string): Section[] {
 
 type Token = { token: string; quoted: boolean };
 
+const PACKAGE_RUNNER_COMMANDS: Record<string, true> = { bunx: true, npx: true };
+
 const COMMAND_WORDS: Record<string, true> = {
   bun: true,
+  bunx: true,
   npm: true,
   npx: true,
   yarn: true,
   pnpm: true,
   tsc: true,
+  tsx: true,
+  vitest: true,
+  jest: true,
+  eslint: true,
+  prettier: true,
   cargo: true,
+  rustc: true,
   pytest: true,
   python: true,
   python3: true,
+  pip: true,
+  uv: true,
   deno: true,
+  go: true,
+  make: true,
   sh: true,
   bash: true,
   zsh: true,
@@ -379,6 +390,20 @@ const COMMAND_WORDS: Record<string, true> = {
   cat: true,
   ls: true,
   find: true,
+  jq: true,
+  chmod: true,
+  ln: true,
+  diff: true,
+  sort: true,
+  head: true,
+  tail: true,
+  wc: true,
+  xargs: true,
+  tar: true,
+  zip: true,
+  unzip: true,
+  env: true,
+  printf: true,
 };
 
 const SUBCOMMAND_COMMANDS: Record<string, Record<string, true>> = {
@@ -390,15 +415,32 @@ const SUBCOMMAND_COMMANDS: Record<string, Record<string, true>> = {
   go: { test: true, build: true, run: true, vet: true, env: true, mod: true, get: true, install: true, fmt: true },
 };
 
+/** True when the token after a command word looks like an argument, not prose. */
+function isCommandArgumentLike(token: string): boolean {
+  const bare = token.replace(/^[`"'(\[]+/, "").replace(/[`"')\]},.;:]+$/, "");
+  if (bare === "") return false;
+  if (bare.startsWith("-")) return true;
+  if (bare === "." || bare === ".." || bare.startsWith("/")) return true;
+  if (bare.includes("/")) return true;
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(bare)) return true;
+  return /\.[A-Za-z0-9]+$/.test(bare);
+}
+
 function isCommandStart(token: string, next: string | undefined): boolean {
   if (token === "$") return next !== undefined && next !== "";
   if (next === undefined || next === "") return false;
   const lower = token.toLowerCase();
+  if (PACKAGE_RUNNER_COMMANDS[lower] === true) {
+    if (next.startsWith("-")) return true;
+    const bare = next.replace(/^[`"'(\[]+/, "").replace(/[`"')\]},.;:]+$/, "");
+    return /^@?[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9._-]+)?(?:@[A-Za-z0-9._-]+)?$/.test(bare);
+  }
   const subcommands = SUBCOMMAND_COMMANDS[lower];
   if (subcommands !== undefined) {
     return next.startsWith("-") || subcommands[next.toLowerCase()] === true;
   }
-  return COMMAND_WORDS[lower] === true;
+  if (COMMAND_WORDS[lower] !== true) return false;
+  return isCommandArgumentLike(next);
 }
 
 function looksLikeShellCommand(inner: string): boolean {
@@ -406,14 +448,9 @@ function looksLikeShellCommand(inner: string): boolean {
   if (!/\s/.test(trimmed)) return false;
   const words = trimmed.split(/\s+/);
   const first = (words[0] ?? "").replace(/^[(\[]+/, "");
-  if (first === "$") return true;
-  const lower = first.toLowerCase();
-  const subcommands = SUBCOMMAND_COMMANDS[lower];
-  if (subcommands !== undefined) {
-    const second = (words[1] ?? "").toLowerCase();
-    return second.startsWith("-") || subcommands[second] === true;
-  }
-  return COMMAND_WORDS[lower] === true;
+  const second = words[1];
+  if (second === undefined) return false;
+  return isCommandStart(first, second);
 }
 
 function stripCommandsInClause(clause: string): string {
@@ -436,7 +473,7 @@ function stripCommandsInClause(clause: string): string {
       out += piece;
       continue;
     }
-    if (/[.!?][)\]]*$/.test(piece)) skipping = false;
+    if (/[.!?][)\]`"']*$/.test(piece)) skipping = false;
   }
   return out;
 }
@@ -455,12 +492,13 @@ function stripShellCommandSpans(text: string): string {
 
 function tokensFromText(text: string): Token[] {
   const tokens: Token[] = [];
-  const remainder = text.replace(/`([^`\n]+)`/g, (_match, inner: string) => {
+  // Strip complete command spans (including backticked arguments) before extracting code spans.
+  const remainder = stripShellCommandSpans(text).replace(/`([^`\n]+)`/g, (_match, inner: string) => {
     const token = inner.trim();
     if (token !== "" && !looksLikeShellCommand(token)) tokens.push({ token, quoted: true });
     return " ";
   });
-  for (const raw of stripShellCommandSpans(remainder).split(/[\s,;()<>"'|]+/)) {
+  for (const raw of remainder.split(/[\s,;()<>"'|]+/)) {
     const token = raw.trim();
     if (token !== "") tokens.push({ token, quoted: false });
   }
@@ -490,7 +528,12 @@ const VERSION_TOKEN = /^[~^]?v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?$/;
  * Evidence section); `evidence` also accepts dotted basenames such as
  * `prompts.cjs` and `release-it.conf.cjs:40`.
  */
-function classifyCitation(raw: string, quoted: boolean, mode: "evidence" | "strict"): string | null {
+function classifyCitation(
+  raw: string,
+  quoted: boolean,
+  mode: "evidence" | "strict",
+  worktreePath: string,
+): string | null {
   const token = stripMarkdownEmphasis(raw);
   if (token === "") return null;
   if (/[\u0000-\u001f\u007f\s]/.test(token)) return null;
@@ -500,12 +543,13 @@ function classifyCitation(raw: string, quoted: boolean, mode: "evidence" | "stri
   if (VERSION_TOKEN.test(token)) return null;
   if (IP_WITH_OPTIONAL_PORT.test(token)) return null;
   const hasLine = LINE_SUFFIX.test(token);
-  const path = normalizeCitation(token);
+  const path = normalizeCitation(token, worktreePath);
   if (path === null) return null;
   if (path.includes("://") || path.startsWith("@") || /[*?{}[\]]/.test(path)) return null;
   const slash = path.lastIndexOf("/");
   const basename = slash === -1 ? path : path.slice(slash + 1);
-  const extension = /\.([A-Za-z0-9]+)$/.exec(basename)?.[1]?.toLowerCase();
+  // Non-alphabetic extensions (release/2.0, node/20.11) are version strings, not source files.
+  const extension = /\.([A-Za-z][A-Za-z0-9]*)$/.exec(basename)?.[1]?.toLowerCase();
   if (extension === undefined) return null;
   if (slash === -1) {
     if (AMBIGUOUS_BASENAMES[basename.toLowerCase()] === true) return null;
@@ -547,7 +591,10 @@ function isGroundedPath(
   return false;
 }
 
-function extractFindingCitations(finding: MstarReviewFinding): {
+function extractFindingCitations(
+  finding: MstarReviewFinding,
+  worktreePath: string,
+): {
   explicit: string | null;
   candidates: string[];
 } {
@@ -570,9 +617,11 @@ function extractFindingCitations(finding: MstarReviewFinding): {
     seen.add(path);
     candidates.push(path);
   };
-  for (const { token, quoted } of evidenceTokens) push(classifyCitation(token, quoted, "evidence"));
+  for (const { token, quoted } of evidenceTokens) {
+    push(classifyCitation(token, quoted, "evidence", worktreePath));
+  }
   for (const { token, quoted } of tokensFromText(otherTexts.join("\n"))) {
-    push(classifyCitation(token, quoted, "strict"));
+    push(classifyCitation(token, quoted, "strict", worktreePath));
   }
   return { explicit, candidates };
 }
@@ -584,21 +633,30 @@ export function groundFindings(
   const { files, readable } = buildGroundedFileSet(opts.worktreePath, opts.diffPath);
   if (!readable) return { status: "unavailable", findings: [...findings], dropped: [] };
   const basenames = new Set<string>();
-  for (const file of files) basenames.add(basenameOf(file));
+  const directories = new Set<string>();
+  for (const file of files) {
+    basenames.add(basenameOf(file));
+    for (let slash = file.indexOf("/"); slash !== -1; slash = file.indexOf("/", slash + 1)) {
+      directories.add(file.slice(0, slash));
+    }
+  }
   const kept: MstarReviewFinding[] = [];
   const dropped: DroppedFinding[] = [];
   for (const finding of findings) {
-    const { explicit: rawExplicit, candidates } = extractFindingCitations(finding);
-    const explicit =
-      rawExplicit !== null && !isNonRepoFilePath(rawExplicit, opts.worktreePath) ? rawExplicit : null;
-    if (explicit !== null) {
-      const normalized = normalizeCitation(explicit, opts.worktreePath);
-      if (normalized === null || !isGroundedPath(normalized, files, basenames)) {
-        dropped.push({ finding, paths: [explicit] });
+    const { explicit: rawExplicit, candidates } = extractFindingCitations(finding, opts.worktreePath);
+    if (rawExplicit !== null) {
+      const normalized = normalizeCitation(rawExplicit, opts.worktreePath);
+      const grounded =
+        normalized !== null &&
+        (isGroundedPath(normalized, files, basenames) || directories.has(normalized));
+      if (grounded) {
+        kept.push(finding);
         continue;
       }
-      kept.push(finding);
-      continue;
+      if (!isNonRepoFilePath(rawExplicit, opts.worktreePath)) {
+        dropped.push({ finding, paths: [rawExplicit] });
+        continue;
+      }
     }
     if (
       candidates.length > 0 &&

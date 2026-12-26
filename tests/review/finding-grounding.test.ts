@@ -407,6 +407,33 @@ describe("groundFindings", () => {
       expect(outcome.dropped).toEqual([]);
     }
   });
+  test("keeps Evidence citations written as worktree-absolute paths", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const variants = [join(root, "src/a.ts:10"), join(realpathSync(root), "src/a.ts:10")];
+    for (const cited of variants) {
+      const absolute = finding({
+        title: "Absolute evidence",
+        body: `- **Evidence**: \`${cited}\` is unbounded.`,
+      });
+      const outcome = groundFindings([absolute], { worktreePath: root, diffPath: missingDiff() });
+      expect(outcome.findings).toEqual([absolute]);
+      expect(outcome.dropped).toEqual([]);
+    }
+  });
+
+  test("keeps an explicit file_path that names a grounded directory", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    for (const dirPath of ["src/", "src"]) {
+      const directory = finding({ file_path: dirPath, title: "Directory anchor", body: "Anchored to src." });
+      const outcome = groundFindings([directory], { worktreePath: root, diffPath: missingDiff() });
+      expect(outcome.findings).toEqual([directory]);
+      expect(outcome.dropped).toEqual([]);
+    }
+    const ghostDir = finding({ file_path: "ghost/", title: "Missing directory", body: "No such dir." });
+    const dropped = groundFindings([ghostDir], { worktreePath: root, diffPath: missingDiff() });
+    expect(dropped.findings).toEqual([]);
+    expect(dropped.dropped).toEqual([{ finding: ghostDir, paths: ["ghost/"] }]);
+  });
 
   test("skips bare shell commands in Evidence instead of treating their arguments as citations", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
@@ -424,6 +451,48 @@ describe("groundFindings", () => {
     });
     expect(outcome.findings).toEqual([bareCommand, promptCommand]);
     expect(outcome.dropped).toEqual([]);
+  });
+  test("strips backticked arguments and package runners inside bare shell commands", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const backtickedArg = finding({
+      title: "Backticked command argument",
+      body: "- **Evidence**: bun test `tests/a.test.ts` fails.",
+    });
+    const promptBacktickedArg = finding({
+      title: "Prompt command argument",
+      body: "- **Evidence**: $ git diff `src/missing.ts` shows nothing.",
+    });
+    const packageRunner = finding({
+      title: "Package runner",
+      body: "- **Evidence**: bunx eslint src/missing.ts reports an error.",
+    });
+    const outcome = groundFindings([backtickedArg, promptBacktickedArg, packageRunner], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.findings).toEqual([backtickedArg, promptBacktickedArg, packageRunner]);
+    expect(outcome.dropped).toEqual([]);
+  });
+
+  test("keeps citations in prose after ordinary command-like words", () => {
+    const absentRoot = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    for (const word of ["export", "find", "echo", "touch", "cat", "node"]) {
+      const prose = finding({
+        title: `Prose after ${word}`,
+        body: `- **Evidence**: the ${word} at src/handler.ts:10 is unbounded.`,
+      });
+      const outcome = groundFindings([prose], { worktreePath: absentRoot, diffPath: missingDiff() });
+      expect(outcome.findings).toEqual([]);
+      expect(outcome.dropped).toEqual([{ finding: prose, paths: ["src/handler.ts"] }]);
+    }
+    const presentRoot = makeWorktree({ "src/handler.ts": "export const handler = 1;\n" });
+    const grounded = finding({
+      title: "Prose after export with real file",
+      body: "- **Evidence**: the export at src/handler.ts:10 is unbounded.",
+    });
+    const kept = groundFindings([grounded], { worktreePath: presentRoot, diffPath: missingDiff() });
+    expect(kept.findings).toEqual([grounded]);
+    expect(kept.dropped).toEqual([]);
   });
 
   test("matches basename-only and diff-prefixed Evidence citations against grounded files", () => {
@@ -454,6 +523,28 @@ describe("groundFindings", () => {
     expect(outcome.findings).toEqual([nonPaths]);
     expect(outcome.dropped).toEqual([]);
   });
+  test("keeps tracked files under version-like directories and ignores version strings", () => {
+    const root = makeWorktree({ "docs/v1.2/notes.md": "# notes\n", "src/a.ts": "export const a = 1;\n" });
+    const explicit = finding({
+      file_path: "docs/v1.2/notes.md",
+      title: "Versioned docs",
+      body: "The notes file is real.",
+    });
+    const mixedEvidence = finding({
+      title: "Mixed evidence",
+      body: "- **Evidence**: `docs/v1.2/notes.md:10` and `src/ghost.ts:20` are both involved.",
+    });
+    const versionOnly = finding({
+      title: "Version tag note",
+      body: "- **Evidence**: the tag release/2.0 is referenced.",
+    });
+    const outcome = groundFindings([explicit, mixedEvidence, versionOnly], {
+      worktreePath: root,
+      diffPath: missingDiff(),
+    });
+    expect(outcome.findings).toEqual([explicit, mixedEvidence, versionOnly]);
+    expect(outcome.dropped).toEqual([]);
+  });
 
   test("skips Fix and Proposed fix sections when looking for citations", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
@@ -470,6 +561,31 @@ describe("groundFindings", () => {
       diffPath: missingDiff(),
     });
     expect(outcome.findings).toEqual([fixSection, proposedSection]);
+    expect(outcome.dropped).toEqual([]);
+  });
+  test("skips Suggestion, Recommendation, and Remediation proposal sections", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const findings: MstarReviewFinding[] = [];
+    for (const label of ["Suggestion", "Recommendation", "Remediation"]) {
+      findings.push(
+        finding({
+          title: `${label} bullet`,
+          body: [
+            "- **Problem**: the branch is untested.",
+            `- **${label}**: create \`src/new-${label.toLowerCase()}.ts\` to cover it.`,
+          ].join("\n"),
+        }),
+        finding({
+          title: `${label} bold`,
+          body: [
+            "- **Problem**: no guard.",
+            `**${label}**: add \`tests/new-${label.toLowerCase()}.test.ts\`.`,
+          ].join("\n"),
+        }),
+      );
+    }
+    const outcome = groundFindings(findings, { worktreePath: root, diffPath: missingDiff() });
+    expect(outcome.findings).toEqual(findings);
     expect(outcome.dropped).toEqual([]);
   });
 
