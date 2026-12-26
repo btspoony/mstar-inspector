@@ -185,6 +185,7 @@ describe("workspace MCP tokens row", () => {
       memberships: [{ ...baseBoot.memberships![0]!, role: "member" }],
     });
     try {
+      expect(member.container.textContent).toContain(t("en", "workspace.settingsOwnerOnly"));
       expect(member.row()).toBeNull();
       expect(member.labelInput()).toBeNull();
       expect(memberFetch.calls.some((call) => call.url.includes("mcp-tokens"))).toBe(false);

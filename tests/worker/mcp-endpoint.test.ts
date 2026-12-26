@@ -1091,6 +1091,34 @@ describe("/mcp tools", () => {
     expect(fromB.payload.quality_metrics.open_count).toBe(1);
   });
 
+  test("tool arguments cannot override the token workspace scope", async () => {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+
+    const repos = await callTool<{
+      repositories: Array<{ owner: string | null; repo: string | null }>;
+    }>(db, tokenA.secret, "list_repositories", {
+      workspace_id: WORKSPACE_B,
+      workspaceId: WORKSPACE_B,
+    });
+    if (repos.result.isError !== true) {
+      const names = repos.payload.repositories.map((repo) => `${repo.owner}/${repo.repo}`);
+      expect(names).not.toContain("other/lib");
+      expect(names.sort()).toEqual(["acme/portal", "acme/widgets"]);
+    }
+
+    const findings = await callTool<{
+      findings: Array<{ owner: string; repo: string; findingId: string }>;
+    }>(db, tokenA.secret, "list_open_findings", { workspace_id: WORKSPACE_B });
+    if (findings.result.isError !== true) {
+      expect(
+        findings.payload.findings.some(
+          (finding) => finding.owner === "other" || finding.repo === "lib" || finding.findingId === "F-B1",
+        ),
+      ).toBe(false);
+    }
+  });
+
   test("no tool response contains internal RP keys", async () => {
     const db = fixture();
     const tokenA = await mintToken(db, WORKSPACE_A);
