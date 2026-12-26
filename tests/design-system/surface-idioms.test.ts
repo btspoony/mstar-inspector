@@ -96,6 +96,10 @@ function expectRowHeight(tag: string, token: string, where: string): string {
 
 const CARD_LAYER: ReadonlyArray<readonly [string, string]> = [
   ["Card", renderToStaticMarkup(createElement(Card, null, "content"))],
+  ["EmptyState", renderToStaticMarkup(createElement(EmptyState, { title: "Nothing here" }))],
+];
+
+const EDITORIAL_BANDS: ReadonlyArray<readonly [string, string]> = [
   [
     "SectionCard primary",
     renderToStaticMarkup(createElement(SectionCard, { tier: "primary" }, "content")),
@@ -105,17 +109,33 @@ const CARD_LAYER: ReadonlyArray<readonly [string, string]> = [
     renderToStaticMarkup(createElement(SectionCard, { tier: "secondary" }, "content")),
   ],
   ["GroupCard", renderToStaticMarkup(createElement(GroupCard, null))],
-  ["EmptyState", renderToStaticMarkup(createElement(EmptyState, { title: "Nothing here" }))],
 ];
 
 describe("card surface rule (r3)", () => {
   for (const [name, markup] of CARD_LAYER) {
-    test(`${name} paints its hairline in a token, not currentColor`, () => {
+    test(`${name} paints its four-side hairline in a token, not currentColor`, () => {
       expectTokenHairline(markup);
     });
 
     test(`${name} carries no elevation on the inline plane`, () => {
       expectNoElevation(markup);
+    });
+  }
+
+  for (const [name, markup] of EDITORIAL_BANDS) {
+    test(`${name} is frameless with a single bottom token hairline and no elevation`, () => {
+      const classes = classesOf(markup);
+      expectTokenHairline(markup, { width: false });
+      expectNoElevation(markup);
+      expect(classes).not.toContain("border");
+      expect(classes).toContain("border-0");
+      expect(classes).toContain("border-b");
+      expect(classes).toContain("bg-transparent");
+      expect(classes).not.toContain("bg-card");
+      expect(classes).toContain("rounded-none");
+      expect(classes.filter((item) => item.startsWith("rounded") && item !== "rounded-none")).toEqual(
+        [],
+      );
     });
   }
 

@@ -267,7 +267,7 @@ export function AppInfoSection({
               href={settingsHref ?? app.github_html_url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-(--tone-accent-fg) hover:underline"
             >
               {t(locale, settingsHref ? "settings.appInfoManageOnGithub" : "settings.appInfoViewOnGithub")}
               <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -517,7 +517,7 @@ export function AppInstallSection({
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex w-fit items-center gap-1.5 text-sm text-primary hover:underline"
+          className="inline-flex w-fit items-center gap-1.5 text-sm text-(--tone-accent-fg) hover:underline"
           aria-label={t(locale, "settings.installLinkAria", {
             link: t(locale, "settings.installLink"),
             name,

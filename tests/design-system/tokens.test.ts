@@ -95,6 +95,8 @@ describe("theme parity", () => {
       ...["xs", "sm", "md"].map((n) => `control-h-${n}`),
       ...["compact", "comfort"].map((n) => `row-h-${n}`),
       ...["control", "container", "pill"].map((n) => `radius-${n}`),
+      "brand-mark-navy",
+      "brand-mark-gold",
       "on-brand",
       "focus-ring",
       ...Array.from({ length: 6 }, (_, i) => `chart-${i + 1}`),
@@ -105,12 +107,13 @@ describe("theme parity", () => {
 
   test("surfaces, text and controls differ between themes where they must", () => {
     const varying = new Set(themeVaryingSemantics());
-    for (const name of ["surface-page", "surface-card", "text-primary", "tone-success-bg", "on-brand"]) {
+    for (const name of ["surface-page", "surface-card", "text-primary", "text-secondary", "tone-success-bg"]) {
       expect(varying, `--${name} should differ per theme`).toContain(name);
     }
-    for (const name of ["control-h-md", "radius-control", "typo-copy-14-size", "row-h-comfort"]) {
+    for (const name of ["control-h-md", "radius-control", "typo-copy-14-size", "row-h-comfort", "on-brand"]) {
       expect(varying, `--${name} must be theme-invariant`).not.toContain(name);
     }
+    expect(resolveTheme("dark").semantic["on-brand"]).toBe(resolveTheme("light").semantic["on-brand"]);
   });
 });
 
@@ -173,7 +176,7 @@ describe("resolution", () => {
 });
 
 describe("chart fill/mark split", () => {
-  const LIGHT_SAME_FACE = new Set(["chart-2", "chart-6"]);
+  const LIGHT_SAME_FACE = new Set(["chart-6"]);
 
   test("each slot has both faces, and they are distinct wherever the palette holds two steps", () => {
     for (const theme of THEMES) {
@@ -203,15 +206,15 @@ describe("chart fill/mark split", () => {
     expect([1, 2, 3, 4, 5, 6].map((i) => `chart-${i}`).filter((slot) => dark[slot] === dark[`${slot}-mark`])).toEqual([]);
   });
 
-  test("chart-1 follows the brand, the remaining fills are theme-fixed literals except the lifted chart-5", () => {
+  test("dark chart-1 follows brand-600, light chart-1 is a literal gold, and only chart-4 is theme-fixed", () => {
     const dark = resolveTheme("dark").semantic;
     const light = resolveTheme("light").semantic;
     expect(dark["chart-1"]?.toLowerCase()).toBe(resolveTheme("dark").primitive["brand-600"]?.toLowerCase());
-    expect(light["chart-1"]?.toLowerCase()).toBe(resolveTheme("light").primitive["brand-600"]?.toLowerCase());
-    for (const slot of ["chart-2", "chart-3", "chart-4", "chart-6"] as const) {
-      expect(dark[slot], `${slot} should be theme-fixed`).toBe(light[slot] as string);
-    }
-    expect(dark["chart-5"]).not.toBe(light["chart-5"]);
+    expect(light["chart-1"]?.toLowerCase()).toBe("#a87400");
+    const themeFixed = [1, 2, 3, 4, 5, 6]
+      .map((i) => `chart-${i}`)
+      .filter((slot) => dark[slot] === light[slot]);
+    expect(themeFixed).toEqual(["chart-4"]);
   });
 });
 

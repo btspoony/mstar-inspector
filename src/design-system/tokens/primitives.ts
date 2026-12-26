@@ -22,21 +22,21 @@
 export type ThemeName = "dark" | "light";
 
 const survivorDark = {
-  "background-100": "#0a0c10",
-  "background-200": "#15181f",
-  "background-300": "#212630",
+  "background-100": "#0c1b2e",
+  "background-200": "#11243e",
+  "background-300": "#172f4c",
 
-  "gray-200": "#1b1f27",
-  "gray-600": "#6b7482",
-  "gray-700": "#8b95a3",
-  "gray-900": "#a9b4c2",
-  "gray-1000": "#eef2f7",
+  "gray-200": "#152b47",
+  "gray-600": "#7d95b0",
+  "gray-700": "#8ca2bc",
+  "gray-900": "#c0ccda",
+  "gray-1000": "#f1f5fa",
 
-  "gray-alpha-400": "#ffffff2e",
-  "gray-alpha-500": "#ffffff3d",
+  "gray-alpha-400": "#ffffff24",
+  "gray-alpha-500": "#ffffff36",
 
-  "brand-600": "#06b6d4",
-  "brand-700": "#22d3ee",
+  "brand-600": "#dca73e",
+  "brand-700": "#e6b450",
 
   "blue-700": "#4ea1ff",
 
@@ -63,20 +63,20 @@ type SurvivorColors = Readonly<Record<SurvivorStep, string>>;
 
 const survivorLight: SurvivorColors = {
   "background-100": "#ffffff",
-  "background-200": "#f3f5f8",
-  "background-300": "#e4e9f0",
+  "background-200": "#f6f8fb",
+  "background-300": "#e0e7f0",
 
-  "gray-200": "#f3f5f8",
-  "gray-600": "#6d7889",
-  "gray-700": "#4e5969",
-  "gray-900": "#2f3742",
-  "gray-1000": "#0f141a",
+  "gray-200": "#edf1f6",
+  "gray-600": "#586c84",
+  "gray-700": "#556982",
+  "gray-900": "#43566f",
+  "gray-1000": "#10243f",
 
   "gray-alpha-400": "#10192824",
   "gray-alpha-500": "#10192836",
 
-  "brand-600": "#0891b2",
-  "brand-700": "#0e7490",
+  "brand-600": "#dca73e",
+  "brand-700": "#785000",
 
   "blue-700": "#0066cc",
 
@@ -126,8 +126,8 @@ export const transitionalSteps: TransitionalSteps = [];
 export const survivorSteps: readonly SurvivorStep[] = Object.keys(survivorDark) as SurvivorStep[];
 
 const invariant = {
-  "font-sans": '"Geist Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-  "font-mono": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+  "font-sans": '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+  "font-mono": '"JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
   "breakpoint-sm": "640px",
   "breakpoint-md": "768px",
   "breakpoint-lg": "900px",

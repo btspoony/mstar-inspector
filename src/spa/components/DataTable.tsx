@@ -30,20 +30,15 @@ export function DataTable<T>({
   if (rows.length === 0 && empty !== undefined) return <>{empty}</>;
 
   return (
-    <div
-      className={cn(
-        "rounded-md border border-(--border-default)",
-        scrollable ? "overflow-x-auto" : "overflow-hidden",
-      )}
-    >
+    <div className={cn("w-full", scrollable ? "overflow-x-auto" : "overflow-hidden")}>
       <Table>
-        <TableHeader className="bg-(--surface-raised)">
+        <TableHeader className="[&_tr]:border-(--border-default)">
           <TableRow className="h-(--row-h-compact) hover:bg-inherit">
             {columns.map((column, index) => (
               <TableHead
                 key={index}
                 className={cn(
-                  "h-full text-xs tracking-(--typo-label-12-tracking)",
+                  "h-full text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-muted)",
                   column.align === "right" && "text-right",
                 )}
               >
@@ -61,7 +56,10 @@ export function DataTable<T>({
               <Fragment key={key}>
                 <TableRow {...props} className={cn("h-(--row-h-comfort)", props.className)}>
                   {columns.map((column, index) => (
-                    <TableCell key={index} className={cn(column.align === "right" && "text-right")}>
+                    <TableCell
+                      key={index}
+                      className={cn(column.align === "right" && "text-right tabular-nums")}
+                    >
                       {column.meta === undefined ? (
                         column.cell(row)
                       ) : (

@@ -72,7 +72,7 @@ describe("generated tokens.css", () => {
     const declaredSteps = [
       ...Object.keys(ROOT),
       ...Object.keys(LIGHT),
-    ].filter((name) => /^(?:background|gray|gray-alpha|brand|blue|red|amber|green|teal|purple|pink)-/.test(name));
+    ].filter((name) => /^(?:background|gray|gray-alpha|brand(?!-mark-)|blue|red|amber|green|teal|purple|pink)-/.test(name));
     const unique = [...new Set(declaredSteps)].sort();
     expect(unique).toEqual([...survivorSteps].sort());
     expect(unique).toHaveLength(26);

@@ -48,6 +48,33 @@ async function mountSidebar(sidebar: SidebarModel): Promise<{ container: Element
   };
 }
 
+describe("AppSidebar brand mark and active navigation", () => {
+  test("renders the canonical Navy and Gold 4-point star and the 2px gold active bar on semantic tokens", () => {
+    const html = render({
+      ...model,
+      items: [
+        { href: "/dashboard/acme/apps", label: "Apps", current: true },
+        { href: "/dashboard/acme/bots", label: "Bots", current: false },
+      ],
+    });
+    const svg = html.match(/<svg[^>]*viewBox="0 0 512 512"[^>]*>[\s\S]*?<\/svg>/)?.[0] ?? "";
+    expect(svg).not.toBe("");
+    expect(svg).toContain('aria-hidden="true"');
+    expect(svg).toContain('fill="var(--brand-mark-navy)"');
+    expect(svg).toContain('fill="var(--brand-mark-gold)"');
+    expect(svg).toContain("M256 72l36 140 140 36-140 36-36 156-36-156-140-36 140-36 36-140z");
+    expect(svg).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+
+    const activeLink = html.match(/<a[^>]*data-active="true"[^>]*>/)?.[0] ?? "";
+    expect(activeLink).toContain('aria-current="page"');
+    expect(activeLink).toContain("relative");
+    expect(activeLink).toContain("data-[active=true]:before:w-0.5");
+    expect(activeLink).toContain("data-[active=true]:before:bg-(--tone-accent-solid)");
+    const inactiveLink = html.match(/<a[^>]*href="\/dashboard\/acme\/bots"[^>]*>/)?.[0] ?? "";
+    expect(inactiveLink).toContain('data-active="false"');
+  });
+});
+
 describe("AppSidebar platform-operations entry", () => {
   test("renders the footer link when the model carries one", () => {
     const html = render({

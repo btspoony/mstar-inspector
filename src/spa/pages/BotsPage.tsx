@@ -211,7 +211,7 @@ function BotsSections({
                         <a
                           href={`${base}/settings?tab=plan-usage`}
                           onClick={(event) => spaClick(`${base}/settings?tab=plan-usage`, event)}
-                          className="text-sm font-medium text-primary hover:underline"
+                          className="text-sm font-medium text-(--tone-accent-fg) hover:underline"
                         >
                           {t(locale, "bots.sharedFree.upgradeAction")}
                         </a>

@@ -15,6 +15,9 @@ describe("PageHeader", () => {
     expect(html.match(/<h1 /g)).toHaveLength(1);
     expect(html).toContain('<h1 data-slot="page-header-title"');
     expect(html).toContain(">Apps</h1>");
+    expect(html).toContain("border-b border-(--border-subtle)");
+    expect(html).not.toContain("bg-(--surface-shell)");
+    expect(html).toContain("--typo-heading-24-size");
   });
 
   test("subtitle is optional and follows the title", () => {

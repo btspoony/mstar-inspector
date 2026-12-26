@@ -1080,7 +1080,7 @@ export function AddRepositoryDialogBody({
                 </p>
                 {selectedApp === null ? null : (
                   <a
-                    className="text-sm text-primary underline-offset-4 hover:underline"
+                    className="text-sm text-(--tone-accent-fg) underline-offset-4 hover:underline"
                     href={`${base}/apps/${selectedApp.app_id}?tab=installations`}
                     onClick={(event) =>
                       jumpInApp(`${base}/apps/${selectedApp.app_id}?tab=installations`, event, onCancel)

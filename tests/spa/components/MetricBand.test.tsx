@@ -26,6 +26,10 @@ describe("MetricBand", () => {
     expect(cells.map((cell) => [cell[1], cell[2]])).toEqual(
       four.map((metric) => [String(metric.key), String(metric.value)]),
     );
+    for (const value of slotTags(html, "metric-value")) {
+      expect(value).toContain("font-mono");
+      expect(value).toContain("tabular-nums");
+    }
   });
 
   test("four metrics render four separators, not five", () => {

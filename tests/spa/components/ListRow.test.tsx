@@ -30,9 +30,15 @@ const between = (from: string, to: string) => {
 };
 
 describe("ListRowGroup", () => {
-  test("container is the in-card inset group", () => {
+  test("container divides rows by hairlines without an outer box or radius", () => {
+    const groupTag = html.slice(0, html.indexOf(">"));
+    const groupClasses = groupTag.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
     expect(html).toContain('data-slot="list-row-group"');
-    expect(html).toContain("overflow-hidden");
+    expect(groupClasses).toContain("overflow-hidden");
+    expect(groupClasses).toContain("divide-y");
+    expect(groupClasses).toContain("divide-(--border-subtle)");
+    expect(groupClasses.filter((name) => name.startsWith("border"))).toEqual([]);
+    expect(groupClasses.filter((name) => name.startsWith("rounded"))).toEqual([]);
     expect(html).not.toMatch(PRIMITIVE_STEP);
   });
 
@@ -69,7 +75,11 @@ describe("ListRow", () => {
 
   test("row padding, column gap and trailing action placement", () => {
     const row = between('data-slot="list-row"', 'data-slot="list-row-identity"');
+    const rowClasses = row.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
     expect(row).not.toContain("py-[9px]");
+    expect(rowClasses).not.toContain("bg-(--surface-inset)");
+    expect(rowClasses).toContain("hover:bg-(--surface-inset)");
+    expect(rowClasses).toContain("h-(--row-h-compact)");
     expect(row).toContain("px-3");
     expect(row).toContain("gap-3");
     const actions = between('data-slot="list-row-actions"', "</div>");
