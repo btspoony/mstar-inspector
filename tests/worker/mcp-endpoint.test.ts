@@ -10,6 +10,7 @@ import { createMigratedTestD1, seedBot, seedTarget, syncSplitPair, type TestD1 }
 import { withSpaAssets } from "../helpers/spa";
 
 const MASTER_KEY = btoa("0123456789abcdef0123456789abcdef");
+const EXPECTED_WWW_AUTHENTICATE = 'Bearer resource_metadata="https://worker.local/.well-known/oauth-protected-resource/mcp"';
 const WORKSPACE_A = "ws-a";
 const WORKSPACE_B = "ws-b";
 const TARGET_A_WIDGETS = "target-a-widgets";
@@ -541,11 +542,24 @@ describe("/mcp authentication", () => {
     for (const entry of cases) {
       const res = await postMcp(db, null, { jsonrpc: "2.0", id: 1, method: "ping" }, { headers: entry.headers });
       expect(res.status, entry.label).toBe(401);
-      expect(res.headers.get("www-authenticate"), entry.label).toBe("Bearer");
+      expect(res.headers.get("www-authenticate"), entry.label).toBe(EXPECTED_WWW_AUTHENTICATE);
       expect(res.headers.get("location"), entry.label).toBeNull();
       expect(res.headers.get("content-type") ?? "", entry.label).toContain("application/json");
       expect(await res.json(), entry.label).toEqual({ error: "unauthorized" });
     }
+
+    const otherOrigin = await worker.fetch(
+      new Request("https://mcp.example.test/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      }),
+      envFor(db),
+    );
+    expect(otherOrigin.status).toBe(401);
+    expect(otherOrigin.headers.get("www-authenticate")).toBe(
+      'Bearer resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource/mcp"',
+    );
   });
 
   test("a token whose workspace was deleted answers 401 JSON with WWW-Authenticate", async () => {
@@ -559,7 +573,7 @@ describe("/mcp authentication", () => {
     expect(revoked.revoked_by).toBe("system:workspace-retired");
     const res = await postMcp(db, token.secret, { jsonrpc: "2.0", id: 1, method: "ping" });
     expect(res.status).toBe(401);
-    expect(res.headers.get("www-authenticate")).toBe("Bearer");
+    expect(res.headers.get("www-authenticate")).toBe(EXPECTED_WWW_AUTHENTICATE);
     expect(res.headers.get("content-type") ?? "").toContain("application/json");
     expect(await res.json()).toEqual({ error: "unauthorized" });
   });
@@ -580,7 +594,7 @@ describe("/mcp authentication", () => {
     const db = fixture();
     const missing = await postMcp(db, null, { jsonrpc: "2.0", id: 1, method: "ping" }, { path: "/mcp/" });
     expect(missing.status).toBe(401);
-    expect(missing.headers.get("www-authenticate")).toBe("Bearer");
+    expect(missing.headers.get("www-authenticate")).toBe(EXPECTED_WWW_AUTHENTICATE);
     const token = await mintToken(db, WORKSPACE_A);
     const ok = await postMcp(db, token.secret, { jsonrpc: "2.0", id: 1, method: "ping" }, { path: "/mcp/" });
     expect(ok.status).toBe(200);

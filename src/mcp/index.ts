@@ -7,6 +7,14 @@ import type { WorkspaceStoreD1 } from "../dashboard/workspace-store";
 import { APP_VERSION } from "../version";
 import { deploymentModeOf, type Env } from "../worker/env";
 import { MCP_TOOLS, type McpToolContext } from "./tools";
+import {
+  handleOAuthAuthorizationServerMetadata,
+  handleOAuthAuthorizeGet,
+  handleOAuthAuthorizePost,
+  handleOAuthProtectedResourceMetadata,
+  handleOAuthRegister,
+  handleOAuthToken,
+} from "./oauth";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -19,8 +27,11 @@ function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, 
   return new Response(JSON.stringify(body), { status, headers: { ...JSON_HEADERS, ...extraHeaders } });
 }
 
-function unauthorizedResponse(): Response {
-  return jsonResponse({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });
+function unauthorizedResponse(c: McpContext): Response {
+  const origin = new URL(c.req.url).origin;
+  return jsonResponse({ error: "unauthorized" }, 401, {
+    "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+  });
 }
 
 function methodNotAllowedResponse(): Response {
@@ -62,7 +73,7 @@ function toolErrorMessage(err: unknown): string {
 
 async function handleMcpRequest(c: McpContext): Promise<Response> {
   const token = parseBearerToken(c.req.header("authorization") ?? null);
-  if (token === null) return unauthorizedResponse();
+  if (token === null) return unauthorizedResponse(c);
   const db = c.env.DB;
   if (db === undefined) return jsonResponse({ error: "mcp_unconfigured" }, 503);
   const d1 = db as unknown as D1Like;
@@ -73,7 +84,7 @@ async function handleMcpRequest(c: McpContext): Promise<Response> {
     now,
     touchLastUsed: false,
   });
-  if (auth.kind === "invalid") return unauthorizedResponse();
+  if (auth.kind === "invalid") return unauthorizedResponse(c);
   if (auth.kind === "unconfigured") return jsonResponse({ error: "mcp_unconfigured" }, 503);
 
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
@@ -171,6 +182,14 @@ async function handleMcpBoundary(c: McpContext): Promise<Response> {
 }
 
 export const mcpApp = new Hono<{ Bindings: Env }>();
+
+mcpApp.get("/.well-known/oauth-protected-resource", handleOAuthProtectedResourceMetadata);
+mcpApp.get("/.well-known/oauth-protected-resource/mcp", handleOAuthProtectedResourceMetadata);
+mcpApp.get("/.well-known/oauth-authorization-server", handleOAuthAuthorizationServerMetadata);
+mcpApp.post("/mcp/oauth/register", handleOAuthRegister);
+mcpApp.get("/mcp/oauth/authorize", handleOAuthAuthorizeGet);
+mcpApp.post("/mcp/oauth/authorize", handleOAuthAuthorizePost);
+mcpApp.post("/mcp/oauth/token", handleOAuthToken);
 
 mcpApp.all("/mcp", handleMcpBoundary);
 mcpApp.all("/mcp/", handleMcpBoundary);

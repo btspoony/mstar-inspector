@@ -339,7 +339,9 @@ describe("workspace settings MCP token routes", () => {
 
     const after = await mcpPing(db, secret);
     expect(after.status).toBe(401);
-    expect(after.headers.get("www-authenticate")).toBe("Bearer");
+    expect(after.headers.get("www-authenticate")).toBe(
+      'Bearer resource_metadata="https://worker.local/.well-known/oauth-protected-resource/mcp"',
+    );
 
     const revokeAgain = await revokeToken(db, "acme", "owner-user", token.id);
     expect(revokeAgain.status).toBe(404);

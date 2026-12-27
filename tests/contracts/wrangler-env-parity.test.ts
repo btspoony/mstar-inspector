@@ -144,6 +144,9 @@ const WORKER_ENTRY_PATHS = [
   "/api/ops/commercial/state",
   "/mcp",
   "/mcp/",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
+  "/.well-known/oauth-authorization-server",
   "/index.html",
 ] as const;
 
