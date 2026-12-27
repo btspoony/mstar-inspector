@@ -243,8 +243,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     addressed_findings: number;
     total_credit_micros: number;
   };
-  type FeedbackSignalRow = { signal: string; count: number };
-  type FeedbackCategoryRow = { category: string; count: number };
+  type FeedbackRow = { kind: string; key: string; count: number };
 
   const statements: InsightsStatement[] = [
     db
@@ -418,24 +417,23 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       ),
     db
       .prepare(
-        `SELECT ff.signal AS signal, COUNT(*) AS count
+        `SELECT 'signal' AS kind, ff.signal AS key, COUNT(*) AS count
          FROM finding_feedback ff
          WHERE ${ffWindowWhere}
-         GROUP BY ff.signal`,
+         GROUP BY ff.signal
+         UNION ALL
+         SELECT 'category' AS kind, category AS key, count FROM (
+           SELECT LOWER(TRIM(ff.category)) AS category, COUNT(*) AS count
+             FROM finding_feedback ff
+            WHERE ${ffWindowWhere}
+              AND ff.signal IN ('false_positive','noisy_style')
+              AND ff.category IS NOT NULL AND TRIM(ff.category) <> ''
+            GROUP BY LOWER(TRIM(ff.category))
+            ORDER BY count DESC, category ASC
+            LIMIT 10
+         )`,
       )
-      .bind(...ffWindowBinds),
-    db
-      .prepare(
-        `SELECT LOWER(TRIM(ff.category)) AS category, COUNT(*) AS count
-         FROM finding_feedback ff
-         WHERE ${ffWindowWhere}
-           AND ff.signal IN ('false_positive','noisy_style')
-           AND ff.category IS NOT NULL AND TRIM(ff.category) <> ''
-         GROUP BY LOWER(TRIM(ff.category))
-         ORDER BY count DESC, category ASC
-         LIMIT 10`,
-      )
-      .bind(...ffWindowBinds),
+      .bind(...ffWindowBinds, ...ffWindowBinds),
   );
 
   const batchResults = await runD1Batch(db, statements);
@@ -449,8 +447,11 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   const hotspotRows = batchResults[qualityBase + 3]!.results as HotspotRow[];
   const totalCostRows = batchResults[qualityBase + 4]!.results as TotalCostRow[];
   const botRows = batchResults[qualityBase + 5]!.results as BotRow[];
-  const feedbackSignalRows = batchResults[qualityBase + 6]!.results as FeedbackSignalRow[];
-  const feedbackCategoryRows = batchResults[qualityBase + 7]!.results as FeedbackCategoryRow[];
+  const feedbackRows = batchResults[qualityBase + 6]!.results as FeedbackRow[];
+  const feedbackSignalRows = feedbackRows.filter((row) => row.kind === "signal");
+  const feedbackCategoryRows = feedbackRows
+    .filter((row) => row.kind === "category")
+    .sort((a, b) => Number(b.count) - Number(a.count) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
   const reviewsTotal = verdictRows.reduce((sum, row) => sum + Number(row.count), 0);
 
@@ -566,10 +567,10 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   let noisyStyleCount = 0;
   for (const row of feedbackSignalRows) {
     const count = Number(row.count);
-    if (row.signal === "helpful") helpfulCount += count;
-    else if (row.signal === "false_positive") falsePositiveCount += count;
-    else if (row.signal === "intentional") intentionalCount += count;
-    else if (row.signal === "noisy_style") noisyStyleCount += count;
+    if (row.key === "helpful") helpfulCount += count;
+    else if (row.key === "false_positive") falsePositiveCount += count;
+    else if (row.key === "intentional") intentionalCount += count;
+    else if (row.key === "noisy_style") noisyStyleCount += count;
   }
   const precisionDenominator = helpfulCount + falsePositiveCount + noisyStyleCount;
 
@@ -616,7 +617,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       noisy_style_count: noisyStyleCount,
       precision_rate: precisionDenominator === 0 ? null : helpfulCount / precisionDenominator,
       top_false_positive_categories: feedbackCategoryRows.map((row) => ({
-        category: String(row.category),
+        category: String(row.key),
         count: Number(row.count),
       })),
     },

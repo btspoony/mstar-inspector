@@ -159,14 +159,19 @@ insights summary payload carries `quality_metrics.feedback_summary` verbatim.
 
 - Empty scope returns zero counts, `precision_rate: null`, and an empty
   `top_false_positive_categories`.
-- Both statements are tenant-scoped on `finding_feedback ff` by the live-target
-  predicate for the requested scope plus an explicit `ff.workspace_id = ?`.
-  Workspace-scope reads also apply the live-target `repo` filter (owner and
-  repository name, `COLLATE NOCASE`); target-scope reads ignore it because the
-  target already names one repository.
+- The single `finding_feedback` aggregation statement combines two `UNION ALL`
+  branches discriminated by `kind`: `'signal'` returns per-signal counts
+  (`key`, `count`), and `'category'` returns the top-10 normalized category
+  counts (`key`, `count`). It is tenant-scoped on `finding_feedback ff` by the
+  live-target predicate for the requested scope plus an explicit
+  `ff.workspace_id = ?`. Workspace-scope reads also apply the live-target `repo`
+  filter (owner and repository name, `COLLATE NOCASE`); target-scope reads
+  ignore it because the target already names one repository.
 - The window is clamped to at most 90 days (default 30) and applied to
-  `finding_feedback.created_at` with an ISO-8601 UTC cutoff. Both statements
-  carry a constant bind count and are appended to the existing insights batch.
+  `finding_feedback.created_at` with an ISO-8601 UTC cutoff. Both branches carry
+  the same tenant predicate and constant bind count, and the statement is
+  appended to the existing insights batch; it adds one batch statement (total
+  batch budget 11 with repos / 10 without).
 - `top_false_positive_categories` excludes `NULL` and blank categories and
   groups by `LOWER(TRIM(category))`.
 - The store and wire shape carry no internal `RP` terminology.
@@ -206,8 +211,9 @@ insights summary payload carries `quality_metrics.feedback_summary` verbatim.
 - `packages/shared/src/review-rules.ts`: `CUSTOM_RULES_MAX_CHARS`,
   `PATH_IGNORE_GLOB_MAX_CHARS`, `PATH_IGNORE_GLOBS_MAX`, `normalizeGlobPattern`.
 - `src/dashboard/insights-store.ts`: `FeedbackSummary`,
-  `QualityMetrics.feedback_summary`, and the two `finding_feedback`
-  aggregation statements.
+  `QualityMetrics.feedback_summary`, and the single `finding_feedback`
+  aggregation statement with its two `UNION ALL` branches (signal counts and
+  top-10 category counts).
 - Tests: `tests/store/finding-feedback-migration.test.ts`,
   `tests/store/finding-feedback.test.ts`,
   `tests/dashboard/insights-feedback-summary.test.ts`,

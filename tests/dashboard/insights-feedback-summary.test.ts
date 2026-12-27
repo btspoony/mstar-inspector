@@ -491,7 +491,7 @@ describe("createInsightsStore qualityMetrics.feedback_summary", () => {
     expect(JSON.stringify(summary)).not.toMatch(/"rp|_rp|rp_/i);
   });
 
-  test("both finding_feedback statements carry ff.workspace_id = ? and a constant bind count", async () => {
+  test("the finding_feedback statement carries ff.workspace_id = ? and a constant bind count", async () => {
     const captureFor = async (targets: number): Promise<CapturedStatement[]> => {
       const db = createMigratedTestD1();
       seedWorkspace(db, WORKSPACE);
@@ -513,16 +513,16 @@ describe("createInsightsStore qualityMetrics.feedback_summary", () => {
     const oneTarget = await captureFor(1);
     const twoTargets = await captureFor(2);
 
-    expect(oneTarget).toHaveLength(2);
-    expect(twoTargets).toHaveLength(2);
-    expect(twoTargets.map((stmt) => stmt.binds.length)).toEqual(oneTarget.map((stmt) => stmt.binds.length));
+    expect(oneTarget).toHaveLength(1);
+    expect(twoTargets).toHaveLength(1);
+    expect(twoTargets[0]!.binds.length).toBe(oneTarget[0]!.binds.length);
     for (const stmt of [...oneTarget, ...twoTargets]) {
       expect(stmt.sql).toContain("ff.workspace_id = ?");
       expect(stmt.binds).toContain(WORKSPACE);
     }
   });
 
-  test("EXPLAIN QUERY PLAN uses idx_finding_feedback_ws_signal for both finding_feedback statements", async () => {
+  test("EXPLAIN QUERY PLAN uses idx_finding_feedback_ws_signal for the finding_feedback statement", async () => {
     const db = createMigratedTestD1();
     seedFeedbackFixture(db);
     seedFeedback(db, { id: "fb-h", signal: "helpful" });
@@ -535,18 +535,21 @@ describe("createInsightsStore qualityMetrics.feedback_summary", () => {
       repo: { owner: "Acme", repo: "Widgets" },
     });
     const statements = feedbackStatements(captured);
-    expect(statements).toHaveLength(2);
-
-    for (const stmt of statements) {
-      const plan = (
-        db.raw.query(`EXPLAIN QUERY PLAN ${stmt.sql}`).all(...(stmt.binds as Array<string | number | null>)) as Array<{
-          detail: string;
-        }>
-      )
-        .map((row) => row.detail)
-        .join("\n");
-      expect(plan, stmt.sql).toContain("idx_finding_feedback_ws_signal");
-    }
+    expect(statements).toHaveLength(1);
+    const stmt = statements[0]!;
+    const plan = (
+      db.raw.query(`EXPLAIN QUERY PLAN ${stmt.sql}`).all(...(stmt.binds as Array<string | number | null>)) as Array<{
+        detail: string;
+      }>
+    )
+      .map((row) => row.detail)
+      .join("\n");
+    // Actual plan: both UNION ALL branches SEARCH ff USING INDEX
+    // idx_finding_feedback_ws_signal (signal branch on workspace_id=?; category
+    // branch on workspace_id=? AND signal=? AND created_at>?), plus a co-routine
+    // scan of the limited subquery and no full scan of finding_feedback.
+    expect(plan.match(/USING INDEX idx_finding_feedback_ws_signal/g), stmt.sql).toHaveLength(2);
+    expect(plan, stmt.sql).not.toMatch(/SCAN (?:ff|finding_feedback)\b/);
   });
 
   test("QualityMetrics remains additive: every existing key keeps its shape", async () => {
