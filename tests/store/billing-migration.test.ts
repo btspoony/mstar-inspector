@@ -1600,6 +1600,27 @@ function splitMigrationStatements(script: string): string[] {
   return statements;
 }
 
+function assertLightweightBillingStagingTable(database: TestD1, table: string): void {
+  const info = database.raw.query(`PRAGMA table_info(${table})`).all() as Array<{ pk: number }>;
+  expect(info.length).toBeGreaterThan(0);
+  expect(info.every((column) => column.pk === 0), `${table} pk`).toBe(true);
+  expect(database.raw.query(`PRAGMA foreign_key_list(${table})`).all(), `${table} fk`).toEqual([]);
+  const indexes = database.raw.query(`PRAGMA index_list(${table})`).all() as Array<{
+    unique: number;
+  }>;
+  expect(indexes.filter((index) => index.unique === 1), `${table} unique`).toEqual([]);
+  const sql =
+    (
+      database.raw
+        .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(table) as { sql: string } | null
+    )?.sql ?? "";
+  expect(sql).not.toMatch(/\bPRIMARY\s+KEY\b/i);
+  expect(sql).not.toMatch(/\bREFERENCES\b/i);
+  expect(sql).not.toMatch(/\bUNIQUE\b/i);
+  expect(sql).not.toMatch(/\bCHECK\b/i);
+}
+
 describe("0180 pro unlimited members and catalog sellability", () => {
   test("applies after 0179 with existing catalog rows, preserving rows and constraints", () => {
     const database = through0179();
@@ -1809,11 +1830,48 @@ describe("0180 pro unlimited members and catalog sellability", () => {
       "utf8",
     );
     const statements = splitMigrationStatements(script);
+    const sqlStatements = statements.map((statement) =>
+      statement.replace(/^(?:\s*--[^\n]*(?:\n|$))+/g, "").trimStart(),
+    );
     const dropPatterns: Record<string, RegExp> = {
       plans: /^\s*DROP\s+TABLE\s+(?:"|`|\[)?plans(?:"|`|\[)?\s*$/i,
       billing_catalog_versions:
         /^\s*DROP\s+TABLE\s+(?:"|`|\[)?billing_catalog_versions(?:"|`|\[)?\s*$/i,
     };
+    const stagingCreatePatterns: Record<string, RegExp> = {
+      plans_staging:
+        /^\s*CREATE\s+TABLE\s+(?:"|`|\[)?plans_staging(?:"|`|\[)?\s*\(/i,
+      billing_catalog_versions_staging:
+        /^\s*CREATE\s+TABLE\s+(?:"|`|\[)?billing_catalog_versions_staging(?:"|`|\[)?\s*\(/i,
+    };
+    const copyBackPatterns: Record<string, RegExp> = {
+      plans:
+        /^\s*INSERT\s+INTO\s+(?:"|`|\[)?plans(?:"|`|\[)?\s*\([\s\S]*\bFROM\s+(?:"|`|\[)?plans_staging(?:"|`|\[)?\s*$/i,
+      billing_catalog_versions:
+        /^\s*INSERT\s+INTO\s+(?:"|`|\[)?billing_catalog_versions(?:"|`|\[)?\s*\([\s\S]*\bFROM\s+(?:"|`|\[)?billing_catalog_versions_staging(?:"|`|\[)?\s*$/i,
+    };
+    const stagingDropPatterns: Record<string, RegExp> = {
+      plans_staging:
+        /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?plans_staging(?:"|`|\[)?\s*$/i,
+      billing_catalog_versions_staging:
+        /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?billing_catalog_versions_staging(?:"|`|\[)?\s*$/i,
+    };
+    const tempIndexDropPattern =
+      /^\s*DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?(_mig0180_[A-Za-z0-9_]+)(?:"|`|\[)?/i;
+    const planTempIndexes = [
+      "_mig0180_workspace_subscriptions_plan",
+      "_mig0180_quota_profile_plans_plan",
+      "_mig0180_workspace_billing_projection_plan",
+    ].sort();
+    const catalogTempIndexes = [
+      "_mig0180_billing_credit_entries_catalog",
+      "_mig0180_billing_credit_holds_catalog",
+      "_mig0180_billing_credit_lots_catalog",
+      "_mig0180_billing_deferred_events_catalog",
+      "_mig0180_workspace_billing_projection_catalog",
+      "_mig0180_workspace_subscriptions_catalog",
+    ].sort();
+    const allTempIndexes = [...planTempIndexes, ...catalogTempIndexes].sort();
     const expectedChildren: Record<string, string[]> = {
       plans: [
         "billing_catalog_versions",
@@ -1830,10 +1888,36 @@ describe("0180 pro unlimited members and catalog sellability", () => {
         "workspace_subscriptions",
       ],
     };
+    const tempIndexes = (): string[] =>
+      (
+        database.raw
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig0180_*' ORDER BY name",
+          )
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name);
 
     for (const [table, pattern] of Object.entries(dropPatterns)) {
       expect(
-        statements.filter((statement) => pattern.test(statement)),
+        sqlStatements.filter((sql) => pattern.test(sql)),
+        `DROP TABLE ${table}`,
+      ).toHaveLength(1);
+    }
+    for (const [table, pattern] of Object.entries(stagingCreatePatterns)) {
+      expect(
+        sqlStatements.filter((sql) => pattern.test(sql)),
+        `CREATE TABLE ${table}`,
+      ).toHaveLength(1);
+    }
+    for (const [table, pattern] of Object.entries(copyBackPatterns)) {
+      expect(
+        sqlStatements.filter((sql) => pattern.test(sql)),
+        `copy-back ${table}`,
+      ).toHaveLength(1);
+    }
+    for (const [table, pattern] of Object.entries(stagingDropPatterns)) {
+      expect(
+        sqlStatements.filter((sql) => pattern.test(sql)),
         `DROP TABLE ${table}`,
       ).toHaveLength(1);
     }
@@ -1841,9 +1925,48 @@ describe("0180 pro unlimited members and catalog sellability", () => {
     database.raw.run("PRAGMA foreign_keys = ON");
     database.raw.run("BEGIN");
     const dropsObserved: string[] = [];
-    for (const statement of statements) {
+    const stagingCreatesObserved: string[] = [];
+    const copyBacksObserved: string[] = [];
+    const stagingDropsObserved: string[] = [];
+    const droppedTempIndexes: string[] = [];
+    for (let index = 0; index < statements.length; index += 1) {
+      const statement = statements[index]!;
+      const sql = sqlStatements[index]!;
+      const stagingCreate = Object.entries(stagingCreatePatterns).find(([, pattern]) =>
+        pattern.test(sql),
+      )?.[0];
+      const plansCopyBack = copyBackPatterns.plans!.test(sql);
+      const catalogCopyBack = copyBackPatterns.billing_catalog_versions!.test(sql);
+      const plansStagingDrop = stagingDropPatterns.plans_staging!.test(sql);
+      const catalogStagingDrop = stagingDropPatterns.billing_catalog_versions_staging!.test(sql);
+      const tempDrop = tempIndexDropPattern.exec(sql);
+      if (plansCopyBack) {
+        expect(tempIndexes(), "immediately before plans copy-back").toEqual(planTempIndexes);
+      }
+      if (catalogCopyBack) {
+        expect(tempIndexes(), "immediately before billing_catalog_versions copy-back").toEqual(
+          allTempIndexes,
+        );
+      }
+      if (plansStagingDrop) {
+        expect(tempIndexes(), "immediately before DROP TABLE plans_staging").toEqual(
+          planTempIndexes,
+        );
+      }
+      if (catalogStagingDrop) {
+        expect(
+          tempIndexes(),
+          "immediately before DROP TABLE billing_catalog_versions_staging",
+        ).toEqual(allTempIndexes);
+      }
+      if (tempDrop) {
+        expect(
+          stagingDropsObserved.includes("billing_catalog_versions_staging"),
+          `DROP INDEX ${tempDrop[1]} before DROP TABLE billing_catalog_versions_staging`,
+        ).toBe(true);
+      }
       for (const [table, pattern] of Object.entries(dropPatterns)) {
-        if (!pattern.test(statement)) continue;
+        if (!pattern.test(sql)) continue;
         dropsObserved.push(table);
         const tables = database.raw
           .query(
@@ -1874,9 +1997,43 @@ describe("0180 pro unlimited members and catalog sellability", () => {
         expect([...checkedTables].sort()).toEqual([...expectedChildren[table]!].sort());
       }
       database.raw.run(statement);
+      if (stagingCreate) {
+        stagingCreatesObserved.push(stagingCreate);
+        assertLightweightBillingStagingTable(database, stagingCreate);
+      }
+      if (plansCopyBack) {
+        copyBacksObserved.push("plans");
+        expect(tempIndexes(), "immediately after plans copy-back").toEqual(planTempIndexes);
+      }
+      if (catalogCopyBack) {
+        copyBacksObserved.push("billing_catalog_versions");
+        expect(tempIndexes(), "immediately after billing_catalog_versions copy-back").toEqual(
+          allTempIndexes,
+        );
+      }
+      if (plansStagingDrop) {
+        stagingDropsObserved.push("plans_staging");
+        expect(tempIndexes(), "immediately after DROP TABLE plans_staging").toEqual(
+          planTempIndexes,
+        );
+      }
+      if (catalogStagingDrop) {
+        stagingDropsObserved.push("billing_catalog_versions_staging");
+        expect(
+          tempIndexes(),
+          "immediately after DROP TABLE billing_catalog_versions_staging",
+        ).toEqual(allTempIndexes);
+      }
+      if (tempDrop) {
+        droppedTempIndexes.push(tempDrop[1]!);
+      }
     }
     database.raw.run("COMMIT");
     expect(dropsObserved).toEqual(["plans", "billing_catalog_versions"]);
+    expect(stagingCreatesObserved).toEqual(["plans_staging", "billing_catalog_versions_staging"]);
+    expect(copyBacksObserved).toEqual(["plans", "billing_catalog_versions"]);
+    expect(stagingDropsObserved).toEqual(["plans_staging", "billing_catalog_versions_staging"]);
+    expect(droppedTempIndexes.sort()).toEqual(allTempIndexes);
 
     const leftovers = database.raw
       .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig0180_*'")
