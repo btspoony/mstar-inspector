@@ -374,7 +374,7 @@ Trigger a manual review rerun for the current head of a pull request in the auth
   - `prNumber` (integer, required, >= 1)
   - `targetId` (string, optional, non-empty) — disambiguates a PR tracked by multiple live targets in the workspace.
 - **Billing disclosure (OD-W6):** the tool description states that a fresh model execution is billed normally (same metering as a manual rerun, no billing bypass), and that there is no new model charge when a run is already in progress (`already_running`), when a guard refuses before enqueue, or when the request is handed off to recovery.
-- **Guard order (all failures return a structured `{ "ok": false, "reason": ... }` payload with zero enqueue and no state mutation):**
+- **Guard order (all failures return a structured `{ "ok": false, "reason": ... }` payload, enqueue zero review jobs, and take no manual-rerun claim or state transition; `selectReviewBot` refusals additionally record the standard refusal bookkeeping — a `review_failures` row and diagnostic events — through `handleReviewJob`, matching the dashboard rerun route):**
   1. **Workspace-scoped live PR ledger row:** joins `pull_requests` to `review_targets` on `target_id` with `t.workspace_id = ctx.workspaceId` and `t.deleted_at IS NULL` (plus `p.target_id = targetId` when supplied). No row → `not_found`; multiple rows without `targetId` → `ambiguous`; `head_sha` null or blank → `no_head`.
   2. **Live target:** `createTargetsStore.getInWorkspace(ctx.workspaceId, targetId)`; missing → `not_found`.
   3. **Live app:** `createReviewBotsStore.getAppById(target.app_id)`; missing or `deleted_at !== null` → `no_app`.
@@ -387,7 +387,7 @@ Trigger a manual review rerun for the current head of a pull request in the auth
 - **Outcomes:**
   - `{ "ok": true, "status": "starting", "rerunRequestId": "<uuid>", "headSha": "...", "targetId": "..." }` — job enqueued.
   - `{ "ok": true, "status": "already_running", "headSha": "...", "targetId": "..." }` — an active manual rerun claim exists for the same head; nothing enqueued or claimed.
-  - `{ "ok": false, "reason": "<reason>", "headSha": "...", "targetId": "..." }` — `headSha`/`targetId` are included once the ledger row resolved. `reason` is one of the guard reasons above, `retry` (handler threw or returned a retry outcome; the claim is released), or a delivery refusal string (`deliveryRefusalReason(refusal)` or the skipped outcome reason, e.g. `this app has no review bot available for this repository yet`, the plan/bot quota reasons, `the review target's plan does not include the shared bot`, or `this delivery could not be checked against the workspace's plan`).
+  - `{ "ok": false, "reason": "<reason>", "headSha": "...", "targetId": "..." }` — `targetId` is included once the ledger row resolves; `headSha` is included once a non-blank head is resolved (omitted on `no_head`). `reason` is one of the guard reasons above, `retry` (handler threw or returned a retry outcome; the claim is released), or a delivery refusal string (`deliveryRefusalReason(refusal)` or the skipped outcome reason, e.g. `this app has no review bot available for this repository yet`, the plan/bot quota reasons, `the review target's plan does not include the shared bot`, or `this delivery could not be checked against the workspace's plan`).
 
 ## Workspace settings API (browser session)
 
