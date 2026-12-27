@@ -469,6 +469,7 @@ describe("MCP OAuth authorize GET", () => {
     expect(row!.csrfTokenHash).toBe(await sha256Hex(csrf));
 
     const html = await res.text();
+    expect(html).toContain('lang="en"');
     expect(html).toContain(`name="req" value="${reqId}"`);
     expect(html).toContain(`name="csrf" value="${csrf}"`);
     expect(html).toContain(`value="${PRO_WS}" checked`);
@@ -497,6 +498,72 @@ describe("MCP OAuth authorize GET", () => {
     expect(html).toContain("/dashboard/free-ws/settings?tab=plan-usage");
     expect(html).not.toContain('name="decision" value="approve"');
     expect(html).toContain('name="decision" value="deny"');
+  });
+
+  test("localizes the picker for zh_CN via the mstar_locale cookie", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { reqId } = await startAuthRequest(env, client);
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/mcp/oauth/authorize?req=${encodeURIComponent(reqId)}`, {
+        headers: {
+          Cookie: `${await sessionCookie(OWNER)}; mstar_locale=zh_CN`,
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('lang="zh-CN"');
+    expect(html).toContain("授权远程 MCP 客户端");
+    expect(html).toContain("将 ");
+    expect(html).toContain(" 连接到工作区");
+    expect(html).toContain("批准");
+    expect(html).toContain("拒绝");
+    expect(html).toContain("需要 Pro 方案");
+    expect(html).toContain("升级到 Pro");
+    expect(html).toContain("Pro Workspace");
+    expect(html).toContain("Free Workspace");
+    expect(html).toContain(`value="${PRO_WS}" checked`);
+    expect(html).toContain(`value="${FREE_WS}" disabled`);
+    expect(html).toContain("/dashboard/free-ws/settings?tab=plan-usage");
+    expect(html).not.toContain("Authorization error");
+  });
+
+  test("localizes the error page for zh_CN via Accept-Language", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const res = await worker.fetch(
+      new Request(authorizeUrl(client.clientId, { response_type: "token" }), {
+        headers: {
+          Cookie: await sessionCookie(OWNER),
+          "Accept-Language": "zh-CN,zh;q=0.9",
+        },
+      }),
+      env,
+    );
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain('lang="zh-CN"');
+    expect(html).toContain("授权错误");
+    expect(html).toContain("不支持的 response_type。");
+  });
+
+  test("keeps the English error page without a locale preference", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const res = await worker.fetch(
+      new Request(authorizeUrl(client.clientId, { response_type: "token" }), {
+        headers: { Cookie: await sessionCookie(OWNER) },
+      }),
+      env,
+    );
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain('lang="en"');
+    expect(html).toContain("Authorization error");
+    expect(html).toContain("Unsupported response_type.");
   });
 });
 

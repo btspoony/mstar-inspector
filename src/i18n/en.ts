@@ -1951,6 +1951,37 @@ export const en = {
         "The workspace this App was created in no longer exists, so the App has no workspace page here — delete it on GitHub and start a new app-creation flow from a live workspace.",
     },
   },
+  mcpOAuth: {
+    title: "Authorize remote MCP client",
+    heading: "Connect {client} to a workspace",
+    lede:
+      "Choose a workspace to grant this MCP client access. You can revoke it later in Workspace Settings.",
+    noWorkspaces: "No workspaces where you are an owner or admin.",
+    proRequired: "Pro required",
+    upgradeToPro: "Upgrade to Pro",
+    approve: "Approve",
+    deny: "Deny",
+    error: {
+      title: "Authorization error",
+      storageNotConfigured: "Dashboard storage is not configured.",
+      requestInvalidOrExpired: "This authorization request is invalid or has expired.",
+      unknownClient: "Unknown OAuth client.",
+      unsupportedResponseType: "Unsupported response_type.",
+      missingClientId: "Missing client_id.",
+      invalidRedirectUri: "Invalid redirect_uri.",
+      unsupportedChallengeMethod: "Unsupported code_challenge_method.",
+      invalidCodeChallenge: "Invalid code_challenge.",
+      invalidScope: "Invalid scope.",
+      signInRequired: "Sign in required.",
+      invalidFormSubmission: "Invalid form submission.",
+      csrfFailed: "CSRF validation failed.",
+      missingAuthRequest: "Missing authorization request.",
+      invalidDecision: "Invalid decision.",
+      chooseWorkspace: "Choose a workspace to continue.",
+      workspacePermission: "You do not have permission to manage this workspace.",
+      proRequired: "Remote MCP requires a Pro workspace plan.",
+    },
+  },
 };
 
 /** The workspace-shell dictionary (admin keys live in ./admin/en). */
