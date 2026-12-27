@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import type { ReactElement } from "react";
 import worker from "../../src/worker/index";
-import { requireMember, type DashboardVariables } from "../../src/dashboard/index";
+import { dashboardTenantGate, requireMember, type DashboardVariables } from "../../src/dashboard/index";
 import {
   LAST_WORKSPACE_COOKIE,
   SESSION_COOKIE,
@@ -838,6 +838,49 @@ describe("tenant gate runs before SPA dispatch (ASSETS bound)", () => {
     }
   });
 
+  test("workspace PR queue and insights paths are classified by tenant gate and dispatch the SPA shell", async () => {
+    const probe = new Hono<{ Bindings: Env; Variables: DashboardVariables }>();
+    probe.use("*", dashboardTenantGate);
+    probe.all("*", (c) => Response.json(c.get("tenant") ?? null));
+
+    const { db } = tenancyFixture();
+    const env = withSpaAssets(envFor(db));
+    for (const segment of ["prs", "insights"]) {
+      const path = `/dashboard/acme/${segment}`;
+      const body: unknown = await (await probe.request(`http://localhost${path}`, {}, env)).json();
+      const classifiedRef =
+        body !== null && typeof body === "object" && "ref" in body ? body.ref : null;
+      expect(classifiedRef, path).toBe("acme");
+
+      const allowed = await worker.fetch(
+        await authedRequest(path, "carol", { accept: "text/html" }),
+        env,
+      );
+      expect(allowed.status, path).toBe(200);
+      expect(bootOf(await allowed.text()).workspaceRef, path).toBe("acme");
+      expect(apiBase(path), path).toBe("/dashboard/acme");
+
+      const anonymous = await worker.fetch(
+        new Request(`https://worker.local${path}`, { headers: { Accept: "text/html" } }),
+        env,
+      );
+      expect(anonymous.status, `anonymous ${path}`).toBe(302);
+      expect(anonymous.headers.get("Location"), path).toBe("/dashboard/login");
+
+      const nonSpa = await worker.fetch(
+        await authedRequest(path, "bob", { accept: "application/json" }),
+        env,
+      );
+      expect(nonSpa.status, `non-SPA outsider ${path}`).toBeGreaterThanOrEqual(400);
+      expect(await nonSpa.text()).not.toContain("window.__BOOT__");
+    }
+
+    const reposClassified = (await (
+      await probe.request("http://localhost/dashboard/acme/repos", {}, env)
+    ).json()) as unknown;
+    expect(reposClassified).toBeNull();
+  });
+
   test("the workspace Members shell serves and keeps its nav inside the workspace", async () => {
     const db = createMigratedTestD1();
     seedMembership(db, "default", seedUser(db, "octocat", "admin"), "owner");
@@ -933,7 +976,7 @@ describe("the repository surface is a page family, not a Worker route family", (
   });
 });
 
-describe("the post-authentication landing is the workspace repository overview", () => {
+describe("the post-authentication landing follows the workspace role", () => {
   function soleWorkspaceFixture() {
     const db = createMigratedTestD1();
     const userId = seedUser(db, "octocat", "admin");
@@ -941,7 +984,7 @@ describe("the post-authentication landing is the workspace repository overview",
     return { db };
   }
 
-  test("a signed-in HTML GET /dashboard 302s to the workspace repository overview, not a page", async () => {
+  test("a signed-in HTML GET /dashboard 302s a workspace owner to the PR queue, not a page", async () => {
     const { db } = soleWorkspaceFixture();
     const env = withSpaAssets(envFor(db));
     const res = await worker.fetch(
@@ -949,7 +992,7 @@ describe("the post-authentication landing is the workspace repository overview",
       env,
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/default/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/default/prs");
     expect(await res.text()).not.toContain("window.__BOOT__");
   });
 
@@ -961,7 +1004,7 @@ describe("the post-authentication landing is the workspace repository overview",
         withSpaAssets(envFor(db)),
       );
       expect(res.status, root).toBe(302);
-      expect(res.headers.get("Location"), root).toBe("/dashboard/default/repos");
+      expect(res.headers.get("Location"), root).toBe("/dashboard/default/prs");
     }
   });
 
@@ -975,17 +1018,17 @@ describe("the post-authentication landing is the workspace repository overview",
     expect(res.headers.get("Location")).toBe("/dashboard/login");
   });
 
-  test("an already-signed-in login bounce lands on the same workspace repository overview", async () => {
+  test("an already-signed-in owner login bounce lands on the PR queue", async () => {
     const { db } = soleWorkspaceFixture();
     const res = await worker.fetch(
       await authedRequest("/dashboard/login", "octocat"),
       envFor(db),
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/default/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/default/prs");
   });
 
-  test("several live workspaces → the login's own first membership, never the retired /dashboard/apps", async () => {
+  test("several live workspaces → a plain member's first membership repositories, never the retired /dashboard/apps", async () => {
     const { db } = tenancyFixture();
     const res = await worker.fetch(
       await authedRequest("/dashboard", "octocat", { accept: "text/html" }),
@@ -996,7 +1039,7 @@ describe("the post-authentication landing is the workspace repository overview",
     expect(res.headers.get("Location")).not.toBe("/dashboard/apps");
   });
 
-  test("a login with TWO memberships lands on the first one and keeps the switcher", async () => {
+  test("a login with TWO memberships lands on the first one's PR queue as an owner and keeps the switcher", async () => {
     const { db, users } = tenancyFixture();
     seedMembership(db, "ws-other", users.wsOwner, "admin");
     const res = await worker.fetch(
@@ -1004,7 +1047,7 @@ describe("the post-authentication landing is the workspace repository overview",
       withSpaAssets(envFor(db)),
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/prs");
 
     const shell = await worker.fetch(
       await authedRequest("/dashboard/ws-acme/apps", "dana", { accept: "text/html" }),
@@ -1078,7 +1121,7 @@ describe("a workspace URL never carries a mutable value", () => {
       env,
     );
     expect(landing.status).toBe(302);
-    expect(landing.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expect(landing.headers.get("Location")).toBe("/dashboard/ws-acme/prs");
   });
 });
 
@@ -1808,7 +1851,7 @@ describe("last-workspace preference & anti-cross-workspace isolation", () => {
         env,
       );
       expect(res.status, root).toBe(302);
-      expect(res.headers.get("Location"), root).toBe("/dashboard/ws-other/repos");
+      expect(res.headers.get("Location"), root).toBe("/dashboard/ws-other/prs");
     }
   });
 
@@ -1850,7 +1893,7 @@ describe("last-workspace preference & anti-cross-workspace isolation", () => {
       env,
     );
     expect(afterRevoke.status).toBe(302);
-    expect(afterRevoke.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expect(afterRevoke.headers.get("Location")).toBe("/dashboard/ws-acme/prs");
 
     // Re-add membership and soft-delete ws-other
     seedMembership(db, "ws-other", users.wsOwner, "admin");
@@ -1863,7 +1906,7 @@ describe("last-workspace preference & anti-cross-workspace isolation", () => {
       env,
     );
     expect(afterDelete.status).toBe(302);
-    expect(afterDelete.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expect(afterDelete.headers.get("Location")).toBe("/dashboard/ws-acme/prs");
   });
 
   test("cross-user cookie is ignored on landing and falls back to the caller's own first membership", async () => {
@@ -1880,7 +1923,7 @@ describe("last-workspace preference & anti-cross-workspace isolation", () => {
       env,
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/prs");
   });
 
   test("POST /:workspaceRef/api/workspace-preference persists canonical workspaceId for members and rejects outsiders", async () => {

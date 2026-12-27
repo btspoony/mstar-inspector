@@ -93,6 +93,28 @@ function stubPageFetch(calls?: string[]): typeof fetch {
     if (url.endsWith("/api/settings/bot-pr-policy")) {
       return json({ mode: "ignore", allowlist: [] });
     }
+    if (url.endsWith("/api/members/invites")) {
+      return json({ invites: [] });
+    }
+    if (url.endsWith("/api/members")) {
+      return json({
+        viewer: { role: "owner" },
+        members: [
+          {
+            id: "u-hubot",
+            github_login: "hubot",
+            role: "member",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        workspace: {
+          plan: { id: "pro", name: "Pro" },
+          memberLimit: 5,
+          reviewAttemptsThisMonth: 0,
+          pendingInvites: 0,
+        },
+      });
+    }
     if (url.endsWith("/api/billing/catalog")) {
       return json({ plans: [] });
     }
@@ -201,11 +223,21 @@ const tabLabels = (locale: SpaBoot["locale"]) => ({
   reviewUsage: t(locale, "workspace.usageHeading"),
   billing: t(locale, "workspace.tabBilling"),
   configuration: t(locale, "workspace.tabConfiguration"),
+  members: t(locale, "workspace.tabMembers"),
 });
 
 describe("parseWorkspaceSettingsTab", () => {
-  const commercial: readonly WorkspaceSettingsTab[] = ["plan-usage", "billing", "configuration"];
-  const nonCommercial: readonly WorkspaceSettingsTab[] = ["plan-usage", "configuration"];
+  const commercial: readonly WorkspaceSettingsTab[] = [
+    "plan-usage",
+    "billing",
+    "configuration",
+    "members",
+  ];
+  const nonCommercial: readonly WorkspaceSettingsTab[] = [
+    "plan-usage",
+    "configuration",
+    "members",
+  ];
 
   test("missing or invalid tab values normalize to plan-usage", () => {
     expect(parseWorkspaceSettingsTab("", commercial)).toBe("plan-usage");
@@ -219,6 +251,8 @@ describe("parseWorkspaceSettingsTab", () => {
     expect(parseWorkspaceSettingsTab("?tab=billing", commercial)).toBe("billing");
     expect(parseWorkspaceSettingsTab("?tab=configuration", commercial)).toBe("configuration");
     expect(parseWorkspaceSettingsTab("?tab=plan-usage", commercial)).toBe("plan-usage");
+    expect(parseWorkspaceSettingsTab("?tab=members", commercial)).toBe("members");
+    expect(parseWorkspaceSettingsTab("?tab=members", nonCommercial)).toBe("members");
     expect(parseWorkspaceSettingsTab("?foo=1&tab=configuration&bar=2", nonCommercial)).toBe(
       "configuration",
     );
@@ -236,32 +270,32 @@ describe("workspace settings tabs", () => {
       {
         name: "Free with paid display name",
         boot: { memberships: [membership({ plan: "Pro", planId: "free" })] },
-        expected: [labels.planUsage, labels.billing, labels.configuration],
+        expected: [labels.planUsage, labels.billing, labels.configuration, labels.members],
       },
       {
         name: "Pro",
         boot: { memberships: [membership({ plan: "Pro", planId: "pro" })] },
-        expected: [labels.planUsage, labels.billing, labels.configuration],
+        expected: [labels.planUsage, labels.billing, labels.configuration, labels.members],
       },
       {
         name: "custom metered plan",
         boot: { memberships: [membership({ plan: "Studio", planId: "studio" })] },
-        expected: [labels.planUsage, labels.billing, labels.configuration],
+        expected: [labels.planUsage, labels.billing, labels.configuration, labels.members],
       },
       {
         name: "Unlimited hides Billing",
         boot: { memberships: [membership({ plan: "Free", planId: "unlimited" })] },
-        expected: [labels.planUsage, labels.configuration],
+        expected: [labels.planUsage, labels.configuration, labels.members],
       },
       {
         name: "self-hosted uses Review usage",
         boot: { deploymentMode: "self-hosted" },
-        expected: [labels.reviewUsage, labels.configuration],
+        expected: [labels.reviewUsage, labels.configuration, labels.members],
       },
       {
         name: "missing membership fails closed",
         boot: { memberships: [] },
-        expected: [labels.planUsage, labels.configuration],
+        expected: [labels.planUsage, labels.configuration, labels.members],
       },
     ];
 
@@ -280,6 +314,7 @@ describe("workspace settings tabs", () => {
         localized.planUsage,
         localized.billing,
         localized.configuration,
+        localized.members,
       ]);
       await free.close();
 
@@ -287,8 +322,53 @@ describe("workspace settings tabs", () => {
       expect(pageTabs(sh.container).map((tab) => tab.textContent)).toEqual([
         localized.reviewUsage,
         localized.configuration,
+        localized.members,
       ]);
       await sh.close();
+    }
+  });
+
+  test("members deep link renders embedded MembersPage without billing or usage reads", async () => {
+    const calls: string[] = [];
+    const page = await mountPage("en", { search: "?tab=members", calls });
+    try {
+      const membersTab = pageTabs(page.container).find(
+        (tab) => tab.textContent === t("en", "workspace.tabMembers"),
+      );
+      expect(membersTab?.getAttribute("data-state")).toBe("active");
+      expect(page.win.location.search).toBe("?tab=members");
+      expect(page.container.querySelectorAll('[data-slot="page-header"]')).toHaveLength(1);
+      expect(page.container.textContent).toContain("hubot");
+      expect(calls.some((url) => url.endsWith("/api/members"))).toBe(true);
+      expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
+      expect(calls.filter((url) => url.includes("/api/settings/review-usage"))).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("members tab click activates for a plain member without billing reads", async () => {
+    const calls: string[] = [];
+    const page = await mountPage("en", {
+      boot: {
+        deploymentMode: "self-hosted",
+        memberships: [membership({ role: "member", plan: "Unlimited", planId: "unlimited" })],
+      },
+      calls,
+    });
+    try {
+      const membersTab = pageTabs(page.container).find(
+        (tab) => tab.textContent === t("en", "workspace.tabMembers"),
+      );
+      expect(membersTab).toBeDefined();
+      await click(page.win, membersTab);
+      await flush();
+      expect(membersTab?.getAttribute("data-state")).toBe("active");
+      expect(page.win.location.search).toBe("?tab=members");
+      expect(page.container.querySelectorAll('[data-slot="page-header"]')).toHaveLength(1);
+      expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
+    } finally {
+      await page.close();
     }
   });
 
@@ -486,7 +566,7 @@ describe("workspace settings tabs", () => {
       await flush();
 
       const tabs = pageTabs(page.container);
-      expect(tabs).toHaveLength(2);
+      expect(tabs).toHaveLength(3);
       expect(tabs[0]!.getAttribute("data-state")).toBe("active");
       expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
       expect(page.win.location.pathname).toBe("/dashboard/ws_unlimited/settings");
@@ -658,6 +738,7 @@ describe("workspace settings tabs", () => {
         expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual([
           t("en", "workspace.tabPlanUsage"),
           t("en", "workspace.tabConfiguration"),
+          t("en", "workspace.tabMembers"),
         ]);
         expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
         expect(page.win.location.search).toBe("?tab=plan-usage");

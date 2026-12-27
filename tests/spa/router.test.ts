@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { matchRoute } from "../../src/spa/router";
+import { pageDocumentTitle } from "../../src/spa/document-title";
 import {
   DASHBOARD_ROOT_PATHS,
   RESERVED_WORKSPACE_SLUGS,
@@ -7,6 +8,7 @@ import {
   WORKSPACE_FAMILY_SEGMENTS,
   isSpaAssetPath,
   matchSpaRoute,
+  prsHomePath,
   replaceWorkspaceRef,
   reposHomePath,
   settingsTabRedirect,
@@ -46,6 +48,55 @@ describe("the dashboard default", () => {
       workspaceRef: "acme",
     });
     expect(matchRoute("/dashboard/acme/repos").page).toBe("repos");
+  });
+
+  test("workspace PR queue and insights routes join the family alongside legacy routes", () => {
+    expect(SPA_PAGES).toContain("prs");
+    expect(SPA_PAGES).toContain("insights");
+    expect(WORKSPACE_FAMILY_SEGMENTS).toContain("prs");
+    expect(WORKSPACE_FAMILY_SEGMENTS).toContain("insights");
+    expect(prsHomePath("acme")).toBe("/dashboard/acme/prs");
+    expect(reposHomePath("acme")).toBe("/dashboard/acme/repos");
+
+    for (const [segment, page] of [
+      ["prs", "prs"],
+      ["insights", "insights"],
+    ] as const) {
+      const pathname = `/dashboard/acme/${segment}`;
+      expect(matchSpaRoute(pathname)).toEqual({ page, pathname, workspaceRef: "acme" });
+      expect(matchRoute(pathname)).toEqual({ page, pathname, workspaceRef: "acme" });
+      expect(workspaceRefOf(pathname)).toBe("acme");
+      expect(replaceWorkspaceRef(pathname, "beta")).toBe(`/dashboard/beta/${segment}`);
+      expect(matchSpaRoute(`/dashboard/acme/${segment}/extra`)).toBeNull();
+    }
+
+    expect(pageDocumentTitle("en", "prs")).toContain("PR Queue");
+    expect(pageDocumentTitle("zh_CN", "prs")).toContain("PR 队列");
+    expect(pageDocumentTitle("en", "insights")).toContain("Insights");
+    expect(pageDocumentTitle("zh_CN", "insights")).toContain("质量洞察");
+
+    expect(matchSpaRoute("/dashboard/acme/repos")).toEqual({
+      page: "repos",
+      pathname: "/dashboard/acme/repos",
+      workspaceRef: "acme",
+    });
+    expect(matchSpaRoute("/dashboard/acme/repos/rt-1")).toEqual({
+      page: "repos",
+      pathname: "/dashboard/acme/repos/rt-1",
+      workspaceRef: "acme",
+      targetId: "rt-1",
+    });
+    expect(matchSpaRoute("/dashboard/acme/repos/all")).toEqual({
+      page: "repos",
+      pathname: "/dashboard/acme/repos/all",
+      workspaceRef: "acme",
+      targetId: "all",
+    });
+    expect(matchSpaRoute("/dashboard/acme/members")).toEqual({
+      page: "members",
+      pathname: "/dashboard/acme/members",
+      workspaceRef: "acme",
+    });
   });
 });
 

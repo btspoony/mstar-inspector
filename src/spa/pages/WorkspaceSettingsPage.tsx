@@ -18,8 +18,9 @@ import { WorkspaceNameCard } from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 import { WorkspaceMcpTokensRow } from "./WorkspaceMcpTokensRow";
 import { WorkspaceRerunBadgeRow } from "./WorkspaceRerunBadgeRow";
+import { MembersPage } from "./MembersPage";
 
-export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration";
+export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration" | "members";
 
 // Mirror pure validation bounds/rules from src/store/workspace-bot-pr-policy.ts
 // to avoid importing the store module into tsconfig.spa.json.
@@ -399,8 +400,8 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   const canManage = isOwner || membership?.role === "admin";
   const allowedTabs: readonly WorkspaceSettingsTab[] =
     boot.deploymentMode !== "self-hosted" && membership !== null && membership.planId !== "unlimited"
-      ? ["plan-usage", "billing", "configuration"]
-      : ["plan-usage", "configuration"];
+      ? ["plan-usage", "billing", "configuration", "members"]
+      : ["plan-usage", "configuration", "members"];
   const allowedRef = useRef(allowedTabs);
   allowedRef.current = allowedTabs;
   const [tab, setTab] = useState<WorkspaceSettingsTab>(() =>
@@ -459,6 +460,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
             <TabsTrigger value="billing">{t(boot.locale, "workspace.tabBilling")}</TabsTrigger>
           ) : null}
           <TabsTrigger value="configuration">{t(boot.locale, "workspace.tabConfiguration")}</TabsTrigger>
+          <TabsTrigger value="members">{t(boot.locale, "workspace.tabMembers")}</TabsTrigger>
         </TabsList>
         <TabsContent value="plan-usage" forceMount>
           {isActivated("plan-usage") ? (
@@ -542,6 +544,9 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
               )}
             </div>
           ) : null}
+        </TabsContent>
+        <TabsContent value="members" forceMount>
+          {isActivated("members") ? <MembersPage key={ref ?? ""} boot={boot} embedded /> : null}
         </TabsContent>
       </Tabs>
     </div>

@@ -220,6 +220,21 @@ describe("members page shadcn rebuild", () => {
     expect(markup).toContain(t("en", "common.loading"));
   });
 
+  test("embedded suppresses the page header while default still renders it", () => {
+    const boot = { locale: "en" as const, login: "octocat", name: null };
+    const standalone = withLocation("/dashboard/acme/members", () =>
+      renderToStaticMarkup(createElement(MembersPage, { boot })),
+    );
+    const embedded = withLocation("/dashboard/acme/members", () =>
+      renderToStaticMarkup(createElement(MembersPage, { boot, embedded: true })),
+    );
+    expect(standalone).toContain('data-slot="page-header"');
+    expect(standalone).toContain(t("en", "members.visibleToMembers"));
+    expect(embedded).not.toContain('data-slot="page-header"');
+    expect(embedded).not.toContain(t("en", "members.visibleToMembers"));
+    expect(embedded).toContain('data-slot="page-skeleton"');
+  });
+
   test("the pending table is a manager-only, non-empty affordance", () => {
     expect(showsPendingInvites("owner", [invite()])).toBe(true);
     expect(showsPendingInvites("admin", [invite()])).toBe(true);
