@@ -2,11 +2,11 @@
 
 ## Scope
 
-Workspace-scoped remote Model Context Protocol (MCP) access to review data in `mstar-inspector`. External MCP clients connect over stateless Streamable HTTP to `/mcp` with a workspace bearer token and call ten workspace-scoped tools: eight read-only tools (`list_repositories`, `list_pull_requests`, `get_pr_review`, `list_open_findings`, `get_fix_prompt`, `get_quality_insights`, `get_review_rules`, `list_feedback_candidates`) plus two state-changing tools within workspace scope (`record_finding_feedback`, `trigger_rerun`). Every tool carries MCP `2025-03-26` `annotations`. Workspace owners and admins mint, list, and revoke tokens from Workspace Settings; tokens are stored encrypted at rest with a one-way hash for lookup and revoked immediately.
+Workspace-scoped remote Model Context Protocol (MCP) access to review data in `mstar-inspector`. External MCP clients connect over stateless Streamable HTTP to `/mcp` with a workspace bearer token and call ten workspace-scoped tools: eight read-only tools (`list_repositories`, `list_pull_requests`, `get_pr_review`, `list_open_findings`, `get_fix_prompt`, `get_quality_insights`, `get_review_rules`, `list_feedback_candidates`) plus two state-changing tools within workspace scope (`record_finding_feedback`, `trigger_rerun`). Every tool carries MCP `2025-03-26` `annotations`. Workspace owners and admins mint, list, and revoke tokens from Workspace Settings; tokens are stored encrypted at rest with a one-way hash for lookup and revoked immediately. OAuth-capable MCP clients can also connect through an OAuth 2.1 Authorization Code + PKCE (S256) browser flow (`/.well-known/*` discovery, dynamic client registration, and an SSR Workspace Picker); the flow mints the same `workspace_mcp_tokens` rows labelled `OAuth: <clientName>`, so they appear and revoke in Workspace Settings alongside manually minted tokens.
 
 Non-goals:
 
-- No OAuth 2.1 flow, OAuth client registration, or RFC 9728 `/.well-known/oauth-protected-resource` metadata. Authentication is static bearer tokens only (`WWW-Authenticate: Bearer` carries no resource metadata).
+- No refresh tokens, device authorization flow, client credentials grant, or dynamic client deletion. OAuth scopes are limited to `mcp:read` and `mcp:write`; every minted workspace token carries the existing `read` scope, and `/mcp` accepts manually minted and OAuth-issued bearer tokens identically.
 - No settings writes or repository mutations; the only state-changing tools are workspace-scoped finding feedback (`record_finding_feedback`) and manual review rerun triggering (`trigger_rerun`).
 - No Durable Objects, no MCP session state (`Mcp-Session-Id` is neither issued nor required), and no server-initiated SSE stream (`GET /mcp` returns `405`).
 - No new runtime npm dependency: the endpoint is Hono plus Zod (already a project dependency) speaking JSON-RPC 2.0 directly.
@@ -14,12 +14,12 @@ Non-goals:
 ## Endpoint and Wrangler routing
 
 - **Endpoint URL:** `POST /mcp` (canonical production URL `https://inspector.mstar.page/mcp`). The trailing-slash boundary `POST /mcp/` runs the exact same handler.
-- **Worker mount:** `mcpApp` (`src/mcp/index.ts`) is mounted on the root Worker Hono app (`app.route("/", mcpApp)` in `src/worker/index.ts`) after `opsCommercialApp` and before `trailingSlashRedirect()` and `spaDispatch()`. It is reachable in both SaaS and self-hosted deployments and never falls through to SPA HTML serving or `/dashboard/login`.
+- **Worker mount:** `mcpApp` (`src/mcp/index.ts`) is mounted on the root Worker Hono app (`app.route("/", mcpApp)` in `src/worker/index.ts`) after `opsCommercialApp` and before `trailingSlashRedirect()` and `spaDispatch()`. It is reachable in both SaaS and self-hosted deployments and never falls through to SPA HTML serving or `/dashboard/login`. The OAuth discovery, registration, authorize, and token routes are registered on the same `mcpApp` before the `/mcp/*` catch-all, so `/mcp/oauth/*` is never shadowed by the `/mcp` handler.
 - **Wrangler configuration (`wrangler.jsonc`):**
-  - Both top-level `assets.run_worker_first` and `env.production.assets.run_worker_first` include `"/mcp*"` (placed after `"/api/ops/*"` and before `"/"`). Requests to `/mcp*` therefore invoke the Worker instead of short-circuiting to static assets.
-  - `env.production.routes` includes `{ "pattern": "inspector.mstar.page/mcp*", "zone_name": "mstar.page" }` so the route wins longest-match over the marketing Worker route on `inspector.mstar.page/*`. The route-count comment reflects ten patterns.
+  - Both top-level `assets.run_worker_first` and `env.production.assets.run_worker_first` include `"/mcp*"` followed by `"/.well-known/oauth-protected-resource*"` and `"/.well-known/oauth-authorization-server"` (placed after `"/api/ops/*"` and before `"/"`). Requests to `/mcp*` and the OAuth well-known paths therefore invoke the Worker instead of short-circuiting to static assets.
+  - `env.production.routes` includes `{ "pattern": "inspector.mstar.page/mcp*", "zone_name": "mstar.page" }`, `{ "pattern": "inspector.mstar.page/.well-known/oauth-protected-resource*", "zone_name": "mstar.page" }`, and `{ "pattern": "inspector.mstar.page/.well-known/oauth-authorization-server", "zone_name": "mstar.page" }` so each route wins longest-match over the marketing Worker route on `inspector.mstar.page/*`. The route-count comment reflects twelve patterns.
   - `containers` configuration is unchanged.
-- **No session, CSRF, or cookie coupling on `/mcp`:** `/mcp` does not use dashboard cookies, `sameOriginGuard`, or CSRF checks; it relies solely on `Authorization: Bearer <token>`.
+- **No session, CSRF, or cookie coupling on `/mcp`:** `/mcp` does not use dashboard cookies, `sameOriginGuard`, or CSRF checks; it relies solely on `Authorization: Bearer <token>`. The browser-facing `/mcp/oauth/authorize` endpoints are separate and use the dashboard session cookie plus their own CSRF token and `__Host-mstar-mcp-oauth-csrf` cookie.
 
 ## Authentication and token lifecycle
 
@@ -66,6 +66,135 @@ Index `workspace_mcp_tokens_active` on `(workspace_id, revoked_at, created_at)` 
 - **Immediate revocation:** revocation sets `revoked_at` and `revoked_by` only on an active row matching both `id` and `workspace_id`. Because `/mcp` authenticates on every request and rejects `revoked_at IS NOT NULL`, a revoked token's very next `/mcp` call returns HTTP `401`. Missing, already-revoked, and foreign-workspace token IDs are indistinguishable and return `not_found` (HTTP `404` from the settings API).
 - **Workspace deletion:** deleting a workspace invalidates its MCP tokens immediately. Authentication rejects any token whose workspace has `deleted_at` set, and workspace retirement revokes every active token row (`revoked_at` stamped, `revoked_by = 'system:workspace-retired'`).
 
+## OAuth 2.1 PKCE connect flow
+
+OAuth-capable MCP clients discover the authorization server from `/mcp`, register dynamically, and complete an Authorization Code + PKCE (S256) browser flow against the dashboard session. Approving the flow mints a real `workspace_mcp_tokens` bearer token, so it authenticates `/mcp` exactly like a manually minted token and inherits the runtime Pro gate and Settings revocation unchanged.
+
+### Discovery metadata
+
+| Route | Status | Body | Cache-Control |
+|---|---|---|---|
+| `GET /.well-known/oauth-protected-resource` | `200` | RFC 9728 protected resource metadata | `public, max-age=300` |
+| `GET /.well-known/oauth-protected-resource/mcp` | `200` | Same RFC 9728 document | `public, max-age=300` |
+| `GET /.well-known/oauth-authorization-server` | `200` | RFC 8414 authorization server metadata | `public, max-age=300` |
+
+`origin` is derived from the request URL (`new URL(c.req.url).origin`).
+
+RFC 9728 protected resource metadata body:
+
+```json
+{
+  "resource": "${origin}/mcp",
+  "authorization_servers": ["${origin}"],
+  "bearer_methods_supported": ["header"],
+  "scopes_supported": ["mcp:read", "mcp:write"]
+}
+```
+
+RFC 8414 authorization server metadata body:
+
+```json
+{
+  "issuer": "${origin}",
+  "authorization_endpoint": "${origin}/mcp/oauth/authorize",
+  "token_endpoint": "${origin}/mcp/oauth/token",
+  "registration_endpoint": "${origin}/mcp/oauth/register",
+  "response_types_supported": ["code"],
+  "grant_types_supported": ["authorization_code"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["none"],
+  "scopes_supported": ["mcp:read", "mcp:write"]
+}
+```
+
+`GET /mcp` returns `405`; `POST /mcp` without a valid bearer token returns `401` with `WWW-Authenticate: Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"` (see HTTP behavior below), which is how clients discover the resource metadata.
+
+### Dynamic client registration (RFC 7591)
+
+`POST /mcp/oauth/register` accepts a JSON object `{ "client_name"?: string, "redirect_uris": string[] }` and responds `Cache-Control: no-store`:
+
+| Outcome | Status | Body |
+|---|---|---|
+| Registered | `201` | `{ "client_id": "mco_...", "client_name": string, "redirect_uris": string[], "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"], "response_types": ["code"] }` |
+| Invalid JSON, non-object body, non-string `client_name`, or invalid `redirect_uris` | `400` | `{ "error": "invalid_client_metadata", "error_description": string }` |
+| `env.DB` absent | `503` | `{ "error": "server_error", "error_description": "Dashboard storage is not configured." }` |
+
+`client_id` is opaque `mco_` followed by base64url of 18 random bytes. `client_name` is trimmed and truncated to 120 characters; an omitted or blank name becomes `MCP Client`. `redirect_uris` must be an array of 1–10 unique valid redirect URIs (rules below); an invalid registration writes zero rows.
+
+### Redirect URI rules
+
+Each registered `redirect_uri` must:
+
+- be a non-empty string of at most 2048 characters with no whitespace or control characters;
+- contain no `#` fragment and no `*` wildcard;
+- parse with `new URL(...)`;
+- use `http:` only for loopback hosts (`127.0.0.1`, `localhost`, `[::1]`), or `https:` with any non-empty host;
+- contain no userinfo (`username`/`password`) and no fragment.
+
+Authorization and token exchange require the presented `redirect_uri` to exactly match one of the client's registered URIs (and the URI bound to the authorization request/code).
+
+### Authorization endpoint (`GET /mcp/oauth/authorize`)
+
+Initial mode requires `response_type=code`, a registered `client_id`, a `redirect_uri` exactly matching the client's registered list, `code_challenge_method=S256`, a `code_challenge` matching `^[A-Za-z0-9_-]{43}$` (base64url SHA-256, no padding), and an optional `scope` that defaults to `mcp:read mcp:write` and must be a non-empty space-delimited subset of `mcp:read` and `mcp:write`. Optional `state` is preserved (empty becomes `null`). Every validation failure returns a `400` HTML error page (`taskPage`, `Cache-Control: no-store`, CSP script hash for the theme bootstrap) and never a redirect or `Location` header. A valid initial request persists an authorization request row with a 10-minute TTL (`MCP_OAUTH_AUTH_REQUEST_TTL_MS`) and `csrf_token_hash = NULL`.
+
+Resumed mode (`?req=<id>`) loads an existing authorization request; missing, consumed, expired (`expires_at <= now`), or unknown-client requests return the same `400` HTML error page. This mode is how `/dashboard/login?return_to=...` brings the user back after sign-in.
+
+If the dashboard session cookie is missing or invalid (`DASHBOARD_SESSION_SECRET` unset or signature mismatch), the endpoint responds `302` to `/dashboard/login?return_to=${encodeURIComponent("/mcp/oauth/authorize?req=<id>")}`. `safeReturnPath` accepts the exact pathname `/mcp/oauth/authorize` with optional query while keeping every existing `/setup/` guard (same origin, at most 512 characters, no `//`, no `\`, no `.`/`..` normalization, no userinfo). `env.DB` absent returns `503` HTML.
+
+Authenticated requests render the SSR Workspace Picker with `Cache-Control: private, no-store` and CSP headers carrying the `DASHBOARD_THEME_SCRIPT_SHA256` hash:
+
+- Each render generates a fresh random CSRF token (24 random bytes, base64url), stores `sha256Hex(csrf)` in the authorization request's `csrf_token_hash`, and sets the cookie `__Host-mstar-mcp-oauth-csrf=<csrf>; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600`.
+- The picker lists the signed-in user's live owner/admin memberships (`listWorkspaceMembershipOptions` filtered by `canManageRole`, then `workspaceMembershipsWithPlans`). Each workspace is a radio `name="workspace_id"` inside a form posting to `/mcp/oauth/authorize` with hidden `req` and `csrf` fields.
+- Workspaces where `isMcpAllowedForPlan(planId, mode)` is true are enabled; the first allowed workspace is checked by default. Disallowed SaaS Free workspaces are rendered `disabled` with a `Pro required` pill and an `Upgrade to Pro` link to `/dashboard/<slug>/settings?tab=plan-usage`.
+- When at least one workspace is allowed, an `Approve` submit (`decision=approve`) is rendered; when none is allowed, the `Approve` button is omitted while `Deny` (`decision=deny`) remains. With no manageable workspaces, the page says so.
+
+### Authorization submission (`POST /mcp/oauth/authorize`)
+
+The form is `application/x-www-form-urlencoded` with `req`, `csrf`, `decision` (`approve` or `deny`), and `workspace_id` (required for approve). All error responses are HTML pages with `Cache-Control: no-store` and the dashboard CSP.
+
+1. Missing or invalid dashboard session → `403` HTML.
+2. CSRF: the submitted `csrf` must be non-empty, equal the `__Host-mstar-mcp-oauth-csrf` cookie (constant-time), and `sha256Hex(csrf)` must equal the row's `csrf_token_hash` (constant-time). Missing or mismatched values → `403` HTML with no state change. A missing `req` field, unknown/consumed/expired request → `400` HTML.
+3. `decision` other than `approve`/`deny` → `400` HTML.
+4. `decision=deny`: atomically consumes the authorization request (`UPDATE ... SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND expires_at > ?`; losing a concurrent consume → `400` HTML), then `302` to `redirect_uri` with `error=access_denied` and `state` when present (existing query parameters on the redirect URI are preserved) and an expired CSRF cookie (`Max-Age=0`).
+5. `decision=approve`: requires `workspace_id` in the caller's live manageable memberships (missing/foreign/non-manager → `403` HTML). The live plan is re-resolved (`resolveWorkspacePlan` + `isMcpAllowedForPlan`); a disallowed workspace returns `403` HTML `Remote MCP requires a Pro workspace plan.` with zero codes issued and the authorization request left unconsumed. Otherwise the request is atomically consumed (losing a race → `400` HTML), an authorization code is issued (`moc_` + base64url of 32 random bytes; only `sha256Hex(code)` is stored in `code_hash`; 5-minute TTL `MCP_OAUTH_CODE_TTL_MS`; bound to `client_id`, `workspace_id`, `actor = session.login`, `redirect_uri`, `code_challenge`, and `scope`), the client's `last_used_at` is touched best-effort, and the response is `302` to `redirect_uri` with `code` and `state` (when present), expiring the CSRF cookie.
+
+### Token exchange (`POST /mcp/oauth/token`)
+
+Accepts `application/x-www-form-urlencoded` or a JSON object (string values only) with `grant_type`, `code`, `client_id`, `redirect_uri`, `code_verifier`. Every response — success and error — carries `Cache-Control: no-store`, `Pragma: no-cache`, and `Content-Type: application/json; charset=utf-8`.
+
+| Condition | Status | Body |
+|---|---|---|
+| `env.DB` absent | `503` | `{ "error": "server_error", "error_description": "Dashboard storage is not configured." }` |
+| Unparseable body/unsupported content type | `400` | `{ "error": "invalid_request" }` |
+| `grant_type` missing or empty | `400` | `{ "error": "invalid_request" }` |
+| `grant_type !== "authorization_code"` | `400` | `{ "error": "unsupported_grant_type" }` |
+| `code`, `client_id`, `redirect_uri`, or `code_verifier` missing/empty | `400` | `{ "error": "invalid_request" }` |
+| Code invalid, already used, expired (`expires_at <= now`), wrong `client_id`, wrong `redirect_uri`, verifier not matching RFC 7636 `^[A-Za-z0-9._~-]{43,128}$`, or S256 challenge mismatch | `400` | `{ "error": "invalid_grant" }` |
+| Code consumed, but the workspace is deleted (`deleted_at IS NOT NULL`) or its live plan fails `isMcpAllowedForPlan` (Pro-to-Free downgrade) | `403` | `{ "error": "access_denied", "error_description": "Remote MCP requires a Pro workspace plan." }` — zero tokens minted |
+| Workspace already has 10 active MCP tokens | `400` | `{ "error": "invalid_request", "error_description": "Workspace MCP token limit reached." }` — zero tokens minted |
+| Encryption key missing/invalid | `503` | `{ "error": "server_error", "error_description": "MCP token signing is not configured." }` — zero tokens minted |
+| Success | `200` | `{ "access_token": "msm_...", "token_type": "Bearer", "scope": string, "workspace_id": string }` |
+
+Code consumption is atomic and single-use: `consumeMcpOAuthCode` looks up `sha256Hex(code)`, rejects the invalid conditions above (leaving the row unused for pre-update failures), compares the computed S256 challenge `BASE64URL(SHA-256(ASCII(code_verifier)))` to the stored `code_challenge` with a constant-time comparison, and only then runs `UPDATE mcp_oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?`; a `changes !== 1` result (replay or concurrent exchange) returns `invalid_grant`. The code is consumed before the workspace/plan re-check, so a downgraded exchange returns `403 access_denied` and the code cannot be replayed.
+
+On success the token is minted through `mintWorkspaceMcpToken` with `label` `OAuth: <clientName>` (truncated to 64 characters and trimmed; `MCP Client` fallback if the client row is missing), `createdBy` equal to the approving user's login, `now`, and `masterKey: DASHBOARD_ENCRYPTION_KEY`. The minted row is an ordinary `workspace_mcp_tokens` row with `scopes_json = ["read"]`; the `scope` field echoed in the OAuth response is the granted request scope string.
+
+### OAuth storage schema
+
+Migration `0185_mcp_oauth.sql` creates three new tables and three indexes, with no seed rows and no `ALTER` on existing tables:
+
+| Table | Columns | Notes |
+|---|---|---|
+| `mcp_oauth_clients` | `client_id` PK, `client_name`, `redirect_uris_json`, `created_at`, `last_used_at` | Registered public clients (`token_endpoint_auth_method: none`) |
+| `mcp_oauth_auth_requests` | `id` PK, `client_id`, `redirect_uri`, `code_challenge`, `code_challenge_method`, `state`, `scope`, `csrf_token_hash`, `created_at`, `expires_at`, `consumed_at` | `client_id` FK → `mcp_oauth_clients(client_id) ON DELETE CASCADE`; `CHECK (code_challenge_method = 'S256')`; 10-minute TTL |
+| `mcp_oauth_codes` | `code_hash` PK, `client_id`, `workspace_id`, `actor`, `redirect_uri`, `code_challenge`, `scope`, `created_at`, `expires_at`, `used_at` | `client_id` FK → `mcp_oauth_clients(client_id) ON DELETE CASCADE`; `workspace_id` FK → `workspaces(id) ON DELETE CASCADE`; 5-minute TTL; raw code never stored |
+
+Indexes: `idx_mcp_oauth_auth_requests_expires_at(expires_at)`, `idx_mcp_oauth_codes_workspace_id(workspace_id)`, `idx_mcp_oauth_codes_expires_at(expires_at)`.
+
+### Unified Workspace Settings listing and revocation
+
+OAuth-issued tokens are real `workspace_mcp_tokens` rows, so they appear in `GET /dashboard/:workspaceRef/api/settings/mcp-tokens` and the Settings UI list alongside manually minted tokens (label `OAuth: <clientName>`, `createdBy` = approving user, `scopesJson` `["read"]`). They count toward the same 10-active-token cap and are revoked with the same `DELETE /dashboard/:workspaceRef/api/settings/mcp-tokens/:id`; revocation takes effect on the token's next `/mcp` request (`401` with `resource_metadata`).
+
 ## Plan entitlement
 
 Remote MCP is a Pro feature on SaaS and is always available on self-hosted deployments. One shared predicate, `isMcpAllowedForPlan(planId, mode)` (`src/dashboard/entitlement.ts`), built on `isFreeTierPlan`, is the only plan check used by the runtime endpoint, the settings API, and the Settings UI: `self-hosted` is always allowed; `saas` is allowed iff the resolved plan is not free (`pro` and `unlimited` allowed, `free`, `null`, and `undefined` denied).
@@ -75,6 +204,7 @@ The plan is resolved per request, never stored on the token: `resolveWorkspacePl
 - **Runtime gate (`handleMcpRequest` in `src/mcp/index.ts`):** after bearer-token authentication succeeds (authentication is called with `touchLastUsed: false`) and before the request body is read or parsed as JSON-RPC, the handler resolves the active plan and returns HTTP `403` with `Content-Type: application/json; charset=utf-8` and body `{"error":"mcp_requires_pro"}` when `isMcpAllowedForPlan(plan.id, mode)` is false. A rejected request has no `WWW-Authenticate` header, produces no JSON-RPC response, executes no method or tool, and does not update `last_used_at`. Only when the gate passes does `touchWorkspaceMcpTokenLastUsed` refresh `last_used_at` under the existing best-effort 60-second throttle. All ten tools, including the state-changing `record_finding_feedback` and `trigger_rerun`, remain behind this runtime `403` before JSON-RPC parsing or dispatch.
 - **Settings API:** `GET /dashboard/:workspaceRef/api/settings/mcp-tokens` (`mcpTokenListRoute`) returns `{ "tokens": ..., "mcp_allowed": boolean, "plan_id": string }` where `mcp_allowed` is `isMcpAllowedForPlan(plan.id, mode)` and `plan_id` is the resolved plan id; it remains open on Free so legacy tokens stay visible. `POST /dashboard/:workspaceRef/api/settings/mcp-tokens` (`mcpTokenCreateRoute`) checks the plan after `canManageApp` and before JSON body parsing or minting, returning `403` `{ "error": "mcp_requires_pro" }` on a disallowed plan and writing no token row. `DELETE /dashboard/:workspaceRef/api/settings/mcp-tokens/:id` (`mcpTokenRevokeRoute`) stays open to `canManageApp` on Free so downgraded workspaces can revoke legacy tokens.
 - **Settings UI (`WorkspaceMcpTokensRow`):** reads `mcp_allowed` and `plan_id` from the list response (`mcp_allowed` defaults to allowed when the field is missing or not a boolean, preserving compatibility with older responses). Before the list is loaded, initial entitlement comes from boot (`deploymentMode` and the membership's `planId`); once loaded, the list response wins. When `mcp_allowed === false` (including SaaS Free boot on first render), it renders the Pro lock notice and an upgrade link to the workspace Plan & Usage tab (`${apiBase()}/settings?tab=plan-usage`) instead of the mint form, while still listing legacy tokens and allowing Revoke. A `403 mcp_requires_pro` from minting maps to the Pro-required error copy rather than the generic mint failure.
+- **OAuth flow gates:** the same `isMcpAllowedForPlan` predicate gates the OAuth flow at three points — the SSR Workspace Picker renders disallowed SaaS Free workspaces `disabled` with the upgrade link, `POST /mcp/oauth/authorize` approve re-checks the live plan (`403` HTML, no code, request unconsumed), and `POST /mcp/oauth/token` re-checks the live workspace and plan (Pro-to-Free downgrade or deleted workspace → `403` `access_denied`, zero token minted). Self-hosted deployments remain allowed throughout.
 
 ## HTTP behavior of `/mcp`
 
@@ -83,14 +213,14 @@ Precedence: unknown `/mcp/*` subpaths other than `/mcp/` return `404` first; on 
 | Request | HTTP status | Headers / body |
 |---|---|---|
 | Non-`POST` method (`GET`, `DELETE`, `PUT`, `PATCH`, `OPTIONS`, …) on `/mcp` or `/mcp/` (regardless of token) | `405` | `Allow: POST`, `Content-Type: application/json; charset=utf-8`, body `{"error":"method_not_allowed"}` (never reaches authentication or the JSON-RPC handler) |
-| `POST /mcp` or `POST /mcp/` with missing or malformed `Authorization: Bearer` header | `401` | `WWW-Authenticate: Bearer`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
+| `POST /mcp` or `POST /mcp/` with missing or malformed `Authorization: Bearer` header | `401` | `WWW-Authenticate: Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
 | `POST /mcp` or `POST /mcp/` with a well-formed Bearer header when `env.DB` is absent or `DASHBOARD_ENCRYPTION_KEY` is missing/invalid (regardless of whether the token itself is valid) | `503` | `Content-Type: application/json; charset=utf-8`, body `{"error":"mcp_unconfigured"}` |
-| `POST /mcp` or `POST /mcp/` with a well-formed Bearer header on a configured server when the token is unknown, revoked, fails decrypt/plaintext match, or lacks `read` scope | `401` | `WWW-Authenticate: Bearer`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
+| `POST /mcp` or `POST /mcp/` with a well-formed Bearer header on a configured server when the token is unknown, revoked, fails decrypt/plaintext match, or lacks `read` scope | `401` | `WWW-Authenticate: Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`, `Content-Type: application/json; charset=utf-8`, body `{"error":"unauthorized"}` |
 | `POST /mcp` or `POST /mcp/` with a valid token on a configured SaaS deployment whose workspace plan is Free (`free`, including after a Pro-to-Free downgrade) | `403` | `Content-Type: application/json; charset=utf-8`, body `{"error":"mcp_requires_pro"}` — no `WWW-Authenticate` header; checked after token validity and before JSON-RPC payload parsing/dispatch; no tool executes and `last_used_at` is not updated |
 | `POST /mcp` or `POST /mcp/` with valid token on an allowed plan (`self-hosted`, or SaaS `pro`/`unlimited`) and JSON-RPC payload | `200` (or `202` for any valid notification without `id`) | `200`: `Content-Type: application/json; charset=utf-8`, JSON-RPC 2.0 response object; `202`: empty body |
 | Any method on unknown `/mcp/*` subpath (other than `/mcp/` itself) | `404` | `Content-Type: application/json; charset=utf-8`, body `{"error":"not_found"}` — never `spaDispatch` or login redirect |
 
-`/mcp` never responds `302 /dashboard/login` and never rejects with a CSRF `403`.
+Both `401` rows derive `origin` from the request URL (`new URL(c.req.url).origin`). `/mcp` never responds `302 /dashboard/login` and never rejects with a CSRF `403`.
 
 ## MCP protocol (`2025-03-26`)
 
@@ -406,11 +536,13 @@ Base path: `/dashboard/:workspaceRef/api/settings/mcp-tokens` (metadata type bel
 | `POST /dashboard/:workspaceRef/api/settings/mcp-tokens` | `201` `{ "token": WorkspaceMcpTokenMetadata, "secret": "msm_..." }` — `secret` returned exactly once here | SaaS Free (disallowed plan) → `403` `{ "error": "mcp_requires_pro" }` (checked after `canManageApp` and before JSON body parsing/minting; no token row is written); Malformed JSON body → `400` `{ "error": "invalid_json" }`; `label` not string or trimmed length outside 1–64 → `400` `{ "error": "invalid_label" }`; 10 active tokens → `409` `{ "error": "mcp_token_limit_reached" }`; encryption key unconfigured → `503` `{ "error": "mcp_unconfigured" }`; plus common `302`/`403`/`404` |
 | `DELETE /dashboard/:workspaceRef/api/settings/mcp-tokens/:id` | `200` `{ "token": WorkspaceMcpTokenMetadata }` (returned metadata has `revokedAt` and `revokedBy` set); token immediately rejected at `/mcp`; remains allowed on SaaS Free so legacy tokens can be revoked | `:id` not matching UUID pattern → `400` `{ "error": "invalid_token_id" }`; unknown, already-revoked, or other-workspace `:id` → `404` `{ "error": "mcp_token_not_found" }`; plus common `302`/`403`/`404` |
 
-`WorkspaceMcpTokenMetadata` fields: `id`, `label`, `fingerprint`, `scopesJson` (stringified JSON array such as `"[\"read\"]"`), `createdBy`, `createdAt`, `lastUsedAt` (`string | null`), `revokedAt` (`string | null`), `revokedBy` (`string | null`). `secret_enc`, `token_hash`, and plaintext are never part of this type.
+`WorkspaceMcpTokenMetadata` fields: `id`, `label`, `fingerprint`, `scopesJson` (stringified JSON array such as `"[\"read\"]"`), `createdBy`, `createdAt`, `lastUsedAt` (`string | null`), `revokedAt` (`string | null`), `revokedBy` (`string | null`). `secret_enc`, `token_hash`, and plaintext are never part of this type. Tokens minted by the OAuth 2.1 PKCE flow are ordinary rows in this listing (label `OAuth: <clientName>`, `createdBy` = approving user's login, `scopesJson` `["read"]`) and are revoked through the same `DELETE` route.
 
 ## Workspace Settings UI surface
 
 On the SPA Workspace Settings page (`WorkspaceSettingsPage.tsx`), the `?tab=configuration` tab's `workspace-configuration-rows` section renders `<WorkspaceMcpTokensRow locale={boot.locale} workspaceRef={ref} />` immediately after `WorkspaceBotPrPolicyRow`, inside the existing `canManage` (owner/admin) gate. Plain members never see or fetch the MCP management block (they see the page's existing settings permission notice).
+
+OAuth-issued tokens are ordinary workspace MCP tokens, so they appear in the same list and use the same Revoke flow.
 
 For owner/admin users, the block (`data-slot="settings-row"`, `data-setting="workspace-mcp-tokens"`, Atelier Stream components and tokens) provides:
 
@@ -429,6 +561,8 @@ Prerequisites:
 1. Sign in to the dashboard as a workspace **owner** or **admin**, open **Workspace Settings → Configuration**, find **MCP access tokens**, create a token with a descriptive label (e.g. `Claude Code laptop`), and copy the `msm_...` secret from the one-time reveal.
 2. Use your deployment origin as `<origin>` (SaaS production: `https://inspector.mstar.page`) and append `/mcp`.
 3. Keep the token secret out of committed config files: prefer environment variable references or user-level config where supported. The token is scoped to one workspace: it grants the eight read-only tools plus workspace-scoped `record_finding_feedback` and `trigger_rerun`; mint separate tokens per client/machine so each can be revoked independently.
+
+OAuth-capable MCP clients do not need a pasted token: point them at `<origin>/mcp`, let them follow the `401` `WWW-Authenticate` `resource_metadata` discovery, register dynamically, and complete the browser Workspace Picker flow. The resulting token is labelled `OAuth: <clientName>` and appears in Workspace Settings for revocation.
 
 ### Claude Code
 
@@ -517,6 +651,7 @@ With `export MSTAR_MCP_TOKEN="msm_..."` in the environment before launching `omp
 ## Operational and security notes
 
 - **Transport security:** always use `https://` endpoints outside local development; bearer tokens grant read access to all review data in their workspace and allow recording finding feedback and triggering manual review reruns within that workspace (subject to the Pro entitlement gate and live rerun guards).
-- **Revocation procedure:** revoke from Workspace Settings (`DELETE` under the hood) — no restart or redeploy is needed, and subsequent requests with that token immediately fail with `401` and `WWW-Authenticate: Bearer`.
+- **Revocation procedure:** revoke from Workspace Settings (`DELETE` under the hood) — no restart or redeploy is needed, and subsequent requests with that token (manually minted or OAuth-issued) immediately fail with `401` and `WWW-Authenticate: Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`.
 - **Loss of plaintext:** a lost token cannot be recovered because only ciphertext and SHA-256 hash are stored; mint a replacement token and revoke the old one.
-- **Troubleshooting `401` vs `503`:** on `POST /mcp`, `401` (always with `WWW-Authenticate: Bearer`) means the Bearer header is missing/malformed or — on a configured server — the token is unknown, revoked, or invalid: fix the header or mint/re-copy a token. `503 {"error":"mcp_unconfigured"}` (returned on `POST` with a well-formed Bearer header) means the deployment is missing a valid `DASHBOARD_ENCRYPTION_KEY` or D1 binding and must be fixed by the operator. Non-`POST` methods on `/mcp` return `405` regardless of token or configuration.
+- **OAuth flow security:** authorization requests expire after 10 minutes and codes after 5 minutes; codes are stored only as SHA-256 hashes, are single-use via a conditional update, and require exact `client_id`/`redirect_uri` match plus S256 PKCE verification with a constant-time comparison. The CSRF token is stored hashed on the authorization request row and mirrored in an `HttpOnly; Secure; SameSite=Lax` `__Host-` cookie, and `redirect_uri` validation rejects fragments, userinfo, wildcards, whitespace, non-http(s) schemes, and non-loopback `http`.
+- **Troubleshooting `401` vs `503`:** on `POST /mcp`, `401` (always with `WWW-Authenticate: Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`) means the Bearer header is missing/malformed or — on a configured server — the token is unknown, revoked, or invalid: fix the header or mint/re-copy a token (or re-run the OAuth connect flow). `503 {"error":"mcp_unconfigured"}` (returned on `POST` with a well-formed Bearer header) means the deployment is missing a valid `DASHBOARD_ENCRYPTION_KEY` or D1 binding and must be fixed by the operator. Non-`POST` methods on `/mcp` return `405` regardless of token or configuration.
