@@ -35,13 +35,22 @@
 -- `findings_staging` holds the rows (no FK) across the rebuild and restores
 -- them after the re-created `reviews` carries the same ids; `INSERT OR IGNORE`
 -- keeps the autocommit path (where the cascade did not fire) idempotent.
-
+--
+-- Enforcement stays ON inside D1's transaction, so dropping and re-inserting
+-- `reviews` checks every child foreign-key column atomically. Both staging
+-- tables are throwaway copy targets without PK, FK, or CHECK constraints.
+-- The two secondary `findings` indexes are dropped right before
+-- `DROP TABLE reviews` and recreated after the findings copy-back to keep it
+-- cheap, while `idx_findings_review_id` is never dropped so the cascade scan
+-- on `findings.review_id` stays O(log N). Final constraints and indexes are
+-- preserved verbatim.
+--
 PRAGMA foreign_keys = OFF;
 PRAGMA defer_foreign_keys = true;
 
 DROP TABLE IF EXISTS findings_staging;
 CREATE TABLE findings_staging (
-  id          TEXT PRIMARY KEY,
+  id          TEXT,
   review_id   TEXT NOT NULL,
   severity    TEXT NOT NULL,
   category    TEXT,
@@ -64,7 +73,7 @@ FROM findings;
 
 DROP TABLE IF EXISTS reviews_staging;
 CREATE TABLE reviews_staging (
-  id                TEXT PRIMARY KEY,
+  id                TEXT,
   installation_id   INTEGER NOT NULL,
   owner             TEXT NOT NULL,
   repo              TEXT NOT NULL,
@@ -78,15 +87,14 @@ CREATE TABLE reviews_staging (
   provider          TEXT,
   skill_version     TEXT,
   raw_output        TEXT,
-  envelope          TEXT CHECK (envelope IS NULL OR json_valid(envelope)),
-  app_id            TEXT REFERENCES github_apps(id),
+  envelope          TEXT,
+  app_id            TEXT,
   context_incomplete INTEGER NOT NULL DEFAULT 0,
   duration_ms       INTEGER,
   round             INTEGER,
-  target_id         TEXT REFERENCES review_targets(id),
-  bot_id            TEXT REFERENCES review_bots(id),
-  rerun_request_id  TEXT,
-  CHECK (head_sha <> '')
+  target_id         TEXT,
+  bot_id            TEXT,
+  rerun_request_id  TEXT
 );
 
 INSERT INTO reviews_staging (
@@ -99,6 +107,12 @@ SELECT
   verdict, summary_md, model, provider, skill_version, raw_output, envelope,
   app_id, context_incomplete, duration_ms, round, target_id, bot_id
 FROM reviews;
+
+-- Drop the two secondary findings indexes right before the parent rebuild so
+-- the findings copy-back stays cheap; idx_findings_review_id stays in place
+-- so the ON DELETE CASCADE check on findings.review_id stays O(log N).
+DROP INDEX IF EXISTS idx_findings_fingerprint;
+DROP INDEX IF EXISTS idx_findings_severity;
 
 DROP TABLE reviews;
 
@@ -152,6 +166,10 @@ SELECT
   title, body, fingerprint, status
 FROM findings_staging;
 DROP TABLE findings_staging;
+
+-- Recreate the two deferred findings secondary indexes verbatim from 0001.
+CREATE INDEX idx_findings_fingerprint ON findings (fingerprint);
+CREATE INDEX idx_findings_severity ON findings (severity);
 
 -- The six live indexes audited through 0182, re-created verbatim.
 CREATE INDEX idx_reviews_repo ON reviews (owner, repo);

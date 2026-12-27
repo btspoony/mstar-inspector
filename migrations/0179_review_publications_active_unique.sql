@@ -40,47 +40,60 @@
 -- review_publications (review_checks, review_findings,
 -- review_finding_rounds, review_threads, review_publication_trigger_actions,
 -- check_recovery_owed) keep their foreign keys onto the re-created table.
+--
+-- D1 executes the whole file in one transaction, where `PRAGMA foreign_keys
+-- = OFF` is inert and enforcement stays ON. Dropping or re-inserting the
+-- parent checks every child foreign key, so each child FK column needs a
+-- covering non-partial index or SQLite scans the whole child table per
+-- operation and can blow D1's CPU limit on a populated database. The five
+-- child FK columns below lack such an index (review_threads and
+-- review_publication_trigger_actions are already covered by their own
+-- indexes), so temporary indexes are created for the rebuild and dropped
+-- after the copy-back; the staging table omits PK, FK, and CHECK
+-- constraints because it is only a throwaway copy target.
 
 PRAGMA foreign_keys = OFF;
 PRAGMA defer_foreign_keys = true;
 
+-- Temporary child FK indexes covering the rebuild; dropped after copy-back.
+CREATE INDEX IF NOT EXISTS _mig0179_review_findings_first_pub ON review_findings(first_publication_id);
+CREATE INDEX IF NOT EXISTS _mig0179_review_findings_last_pub ON review_findings(last_publication_id);
+CREATE INDEX IF NOT EXISTS _mig0179_review_finding_rounds_pub ON review_finding_rounds(publication_id);
+CREATE INDEX IF NOT EXISTS _mig0179_review_checks_pub ON review_checks(publication_id);
+CREATE INDEX IF NOT EXISTS _mig0179_check_recovery_owed_pub ON check_recovery_owed(publication_id);
+
 CREATE TABLE review_publications_staging (
-  id TEXT PRIMARY KEY,
-  app_id TEXT NOT NULL REFERENCES github_apps(id),
+  id TEXT,
+  app_id TEXT NOT NULL,
   installation_id INTEGER NOT NULL,
   owner TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
-  head_sha TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('review','degraded')),
-  phase TEXT NOT NULL CHECK(phase IN ('prepared','sending','confirmed','applied','failed','unknown','superseded')),
+  head_sha TEXT NOT NULL, kind TEXT NOT NULL,
+  phase TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   proof_json TEXT,
   holder TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_until_ms INTEGER,
   attempts INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER,
-  recovery_state TEXT NOT NULL DEFAULT 'pending' CHECK(recovery_state IN ('pending','done','local-error','suspended')),
+  recovery_state TEXT NOT NULL DEFAULT 'pending',
   last_error TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
   confirmed_ms INTEGER, applied_ms INTEGER,
   line_dispatch_ms INTEGER,
   line_discovery_attempts INTEGER NOT NULL DEFAULT 0,
   line_unresolvable_ms INTEGER,
   line_unresolvable_reason TEXT,
-  publication_evidence TEXT NULL
-    CHECK (publication_evidence IS NULL OR publication_evidence IN ('published','confirmed-absent','unconfirmable')),
-  recovery_action TEXT NOT NULL DEFAULT 'idle'
-    CHECK (recovery_action IN ('idle','discovering','ready-to-send','sending','applying','adopted','republished','blocked')),
+  publication_evidence TEXT NULL,
+  recovery_action TEXT NOT NULL DEFAULT 'idle',
   action_generation INTEGER NOT NULL DEFAULT 0,
   action_reason TEXT NULL,
   action_ms INTEGER NULL,
   action_evidence_json TEXT NULL,
   action_evidence_digest TEXT NULL,
   action_evidence_ms INTEGER NULL,
-  action_success TEXT NULL
-    CHECK (action_success IS NULL OR action_success IN ('adopted','republished')),
-  dispatch_state TEXT NOT NULL DEFAULT 'unknown'
-    CHECK (dispatch_state IN ('unknown','zero-dispatch','completed','timeout','possibly-sent')),
+  action_success TEXT NULL,
+  dispatch_state TEXT NOT NULL DEFAULT 'unknown',
   dispatch_evidence_json TEXT NULL,
   trigger_attempts INTEGER NOT NULL DEFAULT 0,
   trigger_max_attempts INTEGER NULL,
-  trigger_action_armed INTEGER NOT NULL DEFAULT 0
-    CHECK (trigger_action_armed IN (0,1)),
+  trigger_action_armed INTEGER NOT NULL DEFAULT 0,
   trigger_current_id TEXT NULL,
   trigger_last_started_ms INTEGER NULL,
   trigger_next_ms INTEGER NULL,
@@ -190,6 +203,12 @@ FROM review_publications_staging;
 
 DROP TABLE review_publications_staging;
 
+-- The copy-back is complete; drop the temporary child FK indexes.
+DROP INDEX IF EXISTS _mig0179_review_findings_first_pub;
+DROP INDEX IF EXISTS _mig0179_review_findings_last_pub;
+DROP INDEX IF EXISTS _mig0179_review_finding_rounds_pub;
+DROP INDEX IF EXISTS _mig0179_review_checks_pub;
+DROP INDEX IF EXISTS _mig0179_check_recovery_owed_pub;
 -- The three indexes the dropped table carried, re-created verbatim (0020, 0101).
 CREATE INDEX idx_publication_recovery ON review_publications(recovery_state,next_attempt_ms,lease_until_ms);
 CREATE INDEX idx_publication_scope ON review_publications(app_id,installation_id,owner,repo,pr_number,kind,phase);
