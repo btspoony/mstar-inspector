@@ -585,6 +585,7 @@ describe("createReviewConsumer", () => {
     expect(h.sandbox.calls[5]!.opts).toEqual({
       env: { GH_TOKEN: gh("s", "installation_token") },
       timeout: EXEC_TIMEOUT_GIT_MS,
+      deadlineEpochMs: expect.any(Number),
     });
     expect(h.sandbox.calls[6]!.opts).toEqual({
       path: expect.stringMatching(/^\/workspace\/review-input\.json\.[0-9a-f-]{36}$/),
