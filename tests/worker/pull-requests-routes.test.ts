@@ -649,16 +649,35 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
 describe("GET pull-requests — reviewing projection", () => {
   const LIST_PATH = `/dashboard/acme/api/targets/target-app-acme/pull-requests`;
 
-  function lock(db: TestD1, expiresAt: string, headSha = "sha-live"): string {
+  function lock(db: TestD1, expiresAt: string, headSha = "sha-live", attemptId = "attempt-1"): string {
     const acquiredAt = new Date(Date.now() - 60_000).toISOString();
     db.raw
       .prepare(
         `INSERT INTO review_inflight
            (installation_id, owner, repo, pr_number, workspace_id, attempt_id, head_sha, acquired_at, expires_at)
-         VALUES (77, 'acme', 'widgets', 131, 'ws-acme', 'attempt-1', ?, ?, ?)`,
+         VALUES (77, 'acme', 'widgets', 131, 'ws-acme', ?, ?, ?, ?)`,
       )
-      .run(headSha, acquiredAt, expiresAt);
+      .run(attemptId, headSha, acquiredAt, expiresAt);
     return acquiredAt;
+  }
+
+  function launch(db: TestD1, attemptId: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_launches (attempt_id, state, claimed_at_ms, launched_at_ms)
+         VALUES (?, 'launched', 1000, 1000)`,
+      )
+      .run(attemptId);
+  }
+
+  function handoff(db: TestD1, attemptId: string, settlingMs: number | null, settledMs: number | null = null): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_attempt_handoffs
+           (delivery_key, attempt_id, payload_json, state, created_ms, updated_ms, deadline_ms, settling_ms, settled_ms)
+         VALUES (?, ?, '{}', 'owed', 1000, 1500, 2000, ?, ?)`,
+      )
+      .run(`key-${attemptId}`, attemptId, settlingMs, settledMs);
   }
 
   async function listReviewing(db: TestD1) {
@@ -678,6 +697,27 @@ describe("GET pull-requests — reviewing projection", () => {
     const db = await fixture();
     seedInstallation(db);
     const acquiredAt = lock(db, new Date(Date.now() + 3_600_000).toISOString());
+    const live = { state: "live", head_sha: "sha-live", acquired_at: acquiredAt };
+    expect(await listReviewing(db)).toEqual(live);
+    expect(await headReviewing(db)).toEqual(live);
+  });
+
+  test("a pending unknown settlement holding the slot reads none on both faces", async () => {
+    const db = await fixture();
+    seedInstallation(db);
+    lock(db, new Date(Date.now() + 3_600_000).toISOString(), "sha-live", "attempt-unknown");
+    launch(db, "attempt-unknown");
+    handoff(db, "attempt-unknown", 1_500);
+    expect(await listReviewing(db)).toEqual({ state: "none" });
+    expect(await headReviewing(db)).toEqual({ state: "none" });
+  });
+
+  test("a healthy in-flight attempt that has not started settling still reads live", async () => {
+    const db = await fixture();
+    seedInstallation(db);
+    const acquiredAt = lock(db, new Date(Date.now() + 3_600_000).toISOString(), "sha-live", "attempt-live");
+    launch(db, "attempt-live");
+    handoff(db, "attempt-live", null);
     const live = { state: "live", head_sha: "sha-live", acquired_at: acquiredAt };
     expect(await listReviewing(db)).toEqual(live);
     expect(await headReviewing(db)).toEqual(live);

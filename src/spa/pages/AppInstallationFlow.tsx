@@ -85,6 +85,7 @@ const INSTALLATION_SUMMARY_KEYS = {
 const READINESS_KEYS: Record<NonNullable<BotSetupReadiness["reason"]>, DictionaryKey> = {
   archived: "apps.installFlow.readiness.archived",
   unavailable: "apps.installFlow.readiness.unavailable",
+  shared_unconfigured: "apps.installFlow.readiness.sharedUnconfigured",
   runtime_unavailable: "apps.installFlow.readiness.runtimeUnavailable",
   model_chain_missing: "apps.installFlow.readiness.modelChainMissing",
   provider_configuration_missing: "apps.installFlow.readiness.providerMissing",
@@ -896,6 +897,7 @@ export function InstallationFlowView({
 const OWNER_ONLY_REASONS = new Set<NonNullable<BotSetupReadiness["reason"]>>([
   "archived",
   "unavailable",
+  "shared_unconfigured",
 ]);
 
 /** An owned Bot this workspace may configure here, offered by the empty ready set. */

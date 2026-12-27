@@ -337,7 +337,7 @@ function isAvailableAppCard(value: unknown): value is AvailableAppCard {
 export type BotSetupReadiness = {
   ready: boolean;
   reason: "unavailable" | "archived" | "runtime_unavailable" | "model_chain_missing" |
-    "provider_configuration_missing" | "configuration_invalid" | null;
+    "provider_configuration_missing" | "configuration_invalid" | "shared_unconfigured" | null;
 };
 export type InstallationBotChoice = {
   id: string;
@@ -375,7 +375,7 @@ function isNonblankId(value: unknown): value is string {
 function isBotSetupReadiness(value: unknown): value is BotSetupReadiness {
   return isRecord(value) && ((value.ready === true && value.reason === null) ||
     (value.ready === false && typeof value.reason === "string" && ["unavailable", "archived", "runtime_unavailable", "model_chain_missing",
-      "provider_configuration_missing", "configuration_invalid"].includes(value.reason)));
+      "provider_configuration_missing", "configuration_invalid", "shared_unconfigured"].includes(value.reason)));
 }
 function isInstallationBotChoice(value: unknown): value is InstallationBotChoice {
   return isRecord(value) && isNonblankId(value.id) && typeof value.name === "string" &&
@@ -384,7 +384,8 @@ function isInstallationBotChoice(value: unknown): value is InstallationBotChoice
     (value.eligible === undefined || typeof value.eligible === "boolean") &&
     (value.multiplier === undefined || isStoredBotMultiplier(value.multiplier)) &&
     (!value.can_manage || (value.owned && value.readiness.reason !== "archived" && value.readiness.reason !== "unavailable")) &&
-    (value.owned || value.readiness.ready || value.readiness.reason === "unavailable");
+    (value.owned || value.readiness.ready || value.readiness.reason === "unavailable" ||
+      value.readiness.reason === "shared_unconfigured");
 }
 export function parseAppInstallationSetup(data: unknown): AppInstallationSetupPayload | null {
   if (!isRecord(data) || !isAvailableAppCard(data.app) || typeof data.can_manage !== "boolean" ||
@@ -1664,10 +1665,11 @@ export function scopedTokenUsageUrl(base: string, scope: ReadScope, window: stri
 export type PullRequestState = "open" | "closed" | "merged";
 /**
  * The PR's reviewing-now projection (compass D11/D16), as the server decides
- * it: `live` = that PR's `review_inflight` row is held right now, carrying the
- * holding attempt's head sha (`""` for a comment trigger) and its acquisition
- * instant; `none` = a successful read with no live row, which is also every
- * queued / superseded / released / abandoned / expired attempt; `unknown` = the
+ * it: `live` = that PR's `review_inflight` row is held right now by an active
+ * review, carrying the holding attempt's head sha (`""` for a comment trigger)
+ * and its acquisition instant; `none` = a successful read with no active lock,
+ * which is also every queued / superseded / released / abandoned / expired
+ * attempt and a live row held by a pending unknown settlement; `unknown` = the
  * read failed, and the client renders it as neither reviewing nor idle. The
  * client never infers this field from anything else.
  */
@@ -2692,6 +2694,8 @@ export type TargetListRow = {
   last_reviewed_at: string | null;
   reviews_total: number;
   reviews_7d: number;
+  blocked: boolean;
+  blocked_reason: BlockedReason | null;
 };
 /** The add-repository dialog's application option (derived from `GET /api/apps`). */
 export type RepositoryAppOption = {
@@ -2838,6 +2842,9 @@ function parseTargetListRow(value: unknown): TargetListRow | null {
   if (typeof value.review_enabled !== "number") return null;
   if (typeof value.follow_workspace_defaults !== "number") return null;
   if (typeof value.reviews_total !== "number" || typeof value.reviews_7d !== "number") return null;
+  if (typeof value.blocked !== "boolean") return null;
+  if (value.blocked_reason !== null && !isBlockedReason(value.blocked_reason)) return null;
+  if (value.blocked !== (value.blocked_reason !== null)) return null;
   return {
     target_id,
     repo_id: repoId,
@@ -2850,6 +2857,8 @@ function parseTargetListRow(value: unknown): TargetListRow | null {
     last_reviewed_at: reviewed,
     reviews_total: value.reviews_total,
     reviews_7d: value.reviews_7d,
+    blocked: value.blocked,
+    blocked_reason: value.blocked_reason,
   };
 }
 /**

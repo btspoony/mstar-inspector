@@ -647,6 +647,31 @@ describe("GET /dashboard/:ref/api/apps/:appId/bot (the bot settings read face)",
   });
 });
 
+describe("GET /dashboard/:ref/api/apps — read failure keys", () => {
+  const LIST = "/dashboard/default/api/apps";
+
+  test("an installation projection read failure keeps the installation copy", async () => {
+    const db = await seededWorld();
+    db.raw.run("DROP TABLE app_install_bots");
+    const res = await get(LIST, `${SESSION_COOKIE}=${await sessionCookie("mallory")}`, makeEnv(db));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({
+      key: "apps.installation.readFailed",
+      message: t("en", "apps.installation.readFailed"),
+    });
+  });
+
+  test("an unrelated list read failure uses the generic load failure key", async () => {
+    const db = await seededWorld();
+    db.raw.run("DROP TABLE review_targets");
+    const res = await get(LIST, `${SESSION_COOKIE}=${await sessionCookie("mallory")}`, makeEnv(db));
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { key: string; message: string };
+    expect(body).toMatchObject({ key: "apps.loadFailed", message: t("en", "apps.loadFailed") });
+    expect(body.key).not.toBe("apps.installation.readFailed");
+  });
+});
+
 describe("GET /dashboard/:ref/api/apps — the shared-bot block", () => {
   /** The BOT block: bot rows, unchanged by the chooser's App move. */
   type SharedBotPayload = { id: string; github_slug: string | null; name: string; target_count: number };

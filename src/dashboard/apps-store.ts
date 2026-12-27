@@ -590,8 +590,9 @@ export type UpsertPullRequestInput = {
  * PR's `review_inflight` row is held right now — the pipeline's own
  * `expires_at > now` predicate, evaluated HERE — and carries the holding
  * attempt's head sha (`""` for a comment trigger) and its acquisition
- * instant. `none` is a successful read with no live row: no row, released,
- * expired, queued or superseded before admission, abandoned after release.
+ * instant. `none` is a successful read with no active review: no row, released,
+ * expired, queued or superseded before admission, abandoned after release, or
+ * a live row whose attempt is a pending unknown settlement holding capacity.
  * `unknown` is a failed read, which a client must never render as idle. No
  * stage, attempt id or expiry crosses this boundary.
  */
@@ -1667,7 +1668,11 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         .prepare(
           `SELECT r.owner, r.repo, r.pr_number, r.head_sha, r.acquired_at
            FROM review_inflight r
-           WHERE r.workspace_id = ? AND r.expires_at > ?`,
+           WHERE r.workspace_id = ? AND r.expires_at > ?
+             AND NOT EXISTS (SELECT 1 FROM review_attempt_handoffs h
+                              WHERE h.attempt_id = r.attempt_id
+                                AND h.settling_ms IS NOT NULL AND h.settled_ms IS NULL
+                                AND ${pendingUnknownPredicate("h")})`,
         )
         .bind(workspaceId, new Date().toISOString())
         .all<PullRequestLockRow>();

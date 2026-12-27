@@ -699,6 +699,36 @@ describe("the Bots step", () => {
     }
   });
 
+  test("a shared Bot with unfinished owner configuration names its own reason, while a revoked share stays unavailable", async () => {
+    const sharedFields = { owned: false, can_manage: false };
+    const setup = servedSetup({
+      app: card({
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      }),
+      can_manage: true,
+      selected_bot_ids: ["ready-bot", "shared-new", "shared-gone"],
+      bots: [
+        readyChoice("ready-bot"),
+        { ...unreadyChoice("shared-new", "shared_unconfigured"), ...sharedFields },
+        { ...unreadyChoice("shared-gone", "unavailable"), ...sharedFields },
+      ],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => json(setup),
+    });
+    try {
+      expect(page.text()).toContain(t("en", "apps.installFlow.readiness.sharedUnconfigured"));
+      expect(page.text()).toContain(t("en", "apps.installFlow.readiness.unavailable"));
+      expect(page.text()).not.toContain(t("en", "apps.installFlow.configureNamed", { bot: "shared-new" }));
+      expect(t("zh_CN", "apps.installFlow.readiness.sharedUnconfigured")).not.toBe(
+        t("zh_CN", "apps.installFlow.readiness.unavailable"),
+      );
+    } finally {
+      await page.cleanup();
+    }
+  });
+
   test("a ready Bot can be added and the draft reordered", async () => {
     const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
       list: () => json(listPayload()),

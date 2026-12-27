@@ -1684,6 +1684,31 @@ describe("installation setup and saved chain parsers", () => {
     ]) expect(parseAppInstallationSetup({ ...retained, ...patch })).toBeNull();
   });
 
+  test("setup parser accepts a shared Bot whose owner has not finished configuring it", () => {
+    const shared: InstallationBotChoice = {
+      id: "shared-unconfigured",
+      name: "Shared",
+      description: null,
+      owned: false,
+      can_manage: false,
+      readiness: { ready: false, reason: "shared_unconfigured" },
+    };
+    const payload: AppInstallationSetupPayload = {
+      ...setup,
+      app: {
+        ...setup.app,
+        installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+      },
+      selected_bot_ids: [bot.id, shared.id],
+      bots: [bot, shared],
+    };
+    expect(parseAppInstallationSetup(payload)).toEqual(payload);
+    expect(parseAppInstallationSetup({
+      ...setup,
+      bots: [{ ...shared, readiness: { ready: false, reason: "provider_configuration_missing" } }],
+    })).toBeNull();
+  });
+
   test("setup parser requires a boolean shared_bot_allowed", () => {
     expect(parseAppInstallationSetup(setup)?.shared_bot_allowed).toBe(true);
     expect(parseAppInstallationSetup({ ...setup, shared_bot_allowed: false })?.shared_bot_allowed).toBe(false);

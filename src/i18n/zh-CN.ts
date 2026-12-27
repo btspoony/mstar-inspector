@@ -540,6 +540,7 @@ export const zhCN: WorkspaceDictionary = {
       reviewable: "可审查",
       uninstalled: "待安装",
       paused: "已暂停",
+      blocked: "已阻止",
     },
     add: "添加仓库",
     addDialog: {
@@ -914,6 +915,7 @@ export const zhCN: WorkspaceDictionary = {
       role: "只有工作区所有者或管理员可以在此创建 App。",
       workspace: "请先进入某个工作区 — 此部署有多个工作区，App 需要归属其中一个。",
     },
+    loadFailed: "无法加载应用列表。请重试加载应用。",
     installation: {
       readFailed: "无法读取安装状态。请重试加载应用以查看当前状态。",
       appUnavailable: "此工作区无法访问该应用。请刷新应用列表并选择可用的应用。",
@@ -921,6 +923,8 @@ export const zhCN: WorkspaceDictionary = {
       invalidSelection: "botIds 必须是不重复、非空白的 Bot ID 数组；若提供 confirmInstallation，其值必须为布尔值。确认安装时请至少选择一个已就绪的 Bot。",
       connectionRequired: "此工作区尚未连接有效的 GitHub 安装。请先在本工作区安装该应用，再确认 Bot 选择。",
       botNotReady: "某个已选 Bot 不可用或尚未配置完成。请刷新安装设置，在其中配置自己拥有的 Bot，或选择其他已就绪的 Bot。",
+      botNotConfigured: "所选 Bot 尚未完成审查配置。请先配置该 Bot 或选择已就绪的 Bot，再重新保存。",
+      botUnavailable: "所选 Bot 已无法供此工作区使用——它已被归档、删除，或不再共享给此工作区。请选择其他 Bot 后重新保存。",
       chainTooLarge: "Bot 链的组合倍率超过支持上限。请移除一个 Bot 或选择倍率较低的 Bot，再次保存。",
       sharedBotNotInPlan: "当前工作区的套餐不包含共享机器人。请升级套餐或选择本工作区自有的机器人。",
       saveFailed: "未能完成保存。请先刷新安装设置，核对已保存的选择后再重试。",
@@ -965,6 +969,7 @@ export const zhCN: WorkspaceDictionary = {
       readiness: {
         archived: "已归档——需由所有者恢复",
         unavailable: "已不再共享给此工作区",
+        sharedUnconfigured: "已共享给此工作区，但其所有者尚未完成配置",
         runtimeUnavailable: "此部署无法使用它的运行时",
         modelChainMissing: "尚未配置模型链",
         providerMissing: "缺少供应商配置",

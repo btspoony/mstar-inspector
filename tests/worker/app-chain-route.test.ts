@@ -233,6 +233,21 @@ describe("explicit installation confirmation", () => {
     expect(await response.json()).toMatchObject({ installation: { state: "installed" } });
   });
 
+  test.each([false, undefined] as const)("an ordinary save refusal names the rule instead of installation copy (confirmInstallation %s)", async (confirmInstallation) => {
+    const { db, persisted, confirm } = await confirmationWorld();
+    db.raw.run("UPDATE review_bots SET archived_at = datetime('now') WHERE id = 'ready-one'");
+    const before = persisted();
+    const response = await confirm({
+      botIds: ["ready-one"],
+      ...(confirmInstallation === undefined ? {} : { confirmInstallation }),
+    });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { key: string; message: string };
+    expect(body.key).toBe("apps.installation.botUnavailable");
+    expect(body.message).not.toContain("Refresh installation setup");
+    expect(persisted()).toEqual(before);
+  });
+
   test.each(["unconfigured", "keyless", "archived", "deleted", "access-lost"])("Bot %s is a safe keyed 409", async (kind) => {
     const { db, persisted, confirm } = await confirmationWorld();
     if (kind === "unconfigured") db.raw.run("DELETE FROM bot_model_chains");

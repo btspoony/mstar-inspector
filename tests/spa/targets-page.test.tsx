@@ -24,6 +24,7 @@ import {
   parseRepositoryApps,
   parseTargetCreate,
   parseTargetDetailTab,
+  parseTargets,
   targetCreateRefusal,
   targetDetailTabQuery,
 } from "../../src/spa/pages/data";
@@ -50,6 +51,8 @@ const row = (overrides: Partial<TargetListRow> = {}): TargetListRow => ({
   last_reviewed_at: null,
   reviews_total: 0,
   reviews_7d: 0,
+  blocked: false,
+  blocked_reason: null,
   ...overrides,
 });
 
@@ -205,6 +208,14 @@ describe("repository list (static SSR)", () => {
     expect(markup).toContain(t("en", "targets.status.reviewable"));
     expect(markup).toContain(t("en", "targets.status.paused"));
     expect(markup).toContain("cursor-pointer");
+  });
+
+  test("a blocked target renders the blocked danger pill instead of Reviewable", () => {
+    const blocked = row({ blocked: true, blocked_reason: "bot_not_shared" });
+    const markup = renderView([blocked]);
+    expect(markup).toContain(t("en", "targets.status.blocked"));
+    expect(markup).not.toContain(t("en", "targets.status.reviewable"));
+    expect(markup).toContain('data-tone="danger"');
   });
 
   test("the table speaks the review vocabulary: repository, state, totals, 7 days, last review", () => {
@@ -1502,6 +1513,33 @@ describe("list helpers", () => {
     expect(targetStatusPill("en", row({ repo_id: null })).label).toBe(t("en", "targets.status.uninstalled"));
     expect(targetStatusPill("en", row({ review_enabled: 0 })).label).toBe(t("en", "targets.status.paused"));
     expect(targetStatusPill("en", row()).label).toBe(t("en", "targets.status.reviewable"));
+  });
+
+  test("a blocked target renders the blocked danger pill instead of Reviewable", () => {
+    const blocked = row({ blocked: true, blocked_reason: "bot_not_shared" });
+    expect(targetStatusPill("en", blocked)).toEqual({
+      tone: "danger",
+      label: t("en", "targets.status.blocked"),
+    });
+    expect(targetStatusPill("zh_CN", blocked).label).toBe(t("zh_CN", "targets.status.blocked"));
+    expect(targetStatusPill("en", { ...blocked, review_enabled: 0 }).label).toBe(t("en", "targets.status.paused"));
+    expect(targetStatusPill("en", { ...blocked, repo_id: null }).label).toBe(t("en", "targets.status.uninstalled"));
+  });
+
+  test("the targets parser requires the blocked discriminator and rejects drifted states", () => {
+    const base = row();
+    const blocked = row({ blocked: true, blocked_reason: "bot_not_shared" });
+    expect(parseTargets({ targets: [base] })).toEqual([base]);
+    expect(parseTargets({ targets: [blocked] })).toEqual([blocked]);
+    for (const patch of [
+      { blocked: "true" },
+      { blocked: undefined },
+      { blocked_reason: "other" },
+      { blocked: true, blocked_reason: null },
+      { blocked: false, blocked_reason: "bot_not_shared" },
+    ]) {
+      expect(parseTargets({ targets: [{ ...base, ...patch }] }), JSON.stringify(patch)).toBeNull();
+    }
   });
 });
 

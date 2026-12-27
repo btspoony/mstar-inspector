@@ -805,6 +805,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         last_reviewed_at: null,
         reviews_total: 0,
         reviews_7d: 0,
+        blocked: false,
+        blocked_reason: null,
       })),
     });
   }

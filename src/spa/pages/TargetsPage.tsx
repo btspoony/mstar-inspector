@@ -146,13 +146,14 @@ export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): 
       ? t(locale, "targets.repositoryCount")
       : t(locale, "targets.repositoryCountMany", { count });
 }
-/** A target's status pill: awaiting its first delivery, paused, or reviewable. */
+/** A target's status pill: awaiting its first delivery, paused, blocked, or reviewable. */
 export function targetStatusPill(
   locale: SpaBoot["locale"],
   target: TargetListRow,
-): { tone: "warn" | "neutral" | "success"; label: string } {
+): { tone: "warn" | "neutral" | "success" | "danger"; label: string } {
   if (target.repo_id === null) return { tone: "warn", label: t(locale, "targets.status.uninstalled") };
   if (target.review_enabled === 0) return { tone: "neutral", label: t(locale, "targets.status.paused") };
+  if (target.blocked) return { tone: "danger", label: t(locale, "targets.status.blocked") };
   return { tone: "success", label: t(locale, "targets.status.reviewable") };
 }
 type RepositoryIdentity = { repo_owner: string | null; repo_name: string | null };

@@ -591,6 +591,7 @@ export const en = {
       reviewable: "Reviewable",
       uninstalled: "Awaiting install",
       paused: "Paused",
+      blocked: "Blocked",
     },
     add: "Add repository",
     addDialog: {
@@ -977,6 +978,7 @@ export const en = {
       role: "Only a workspace owner or admin can create an App here.",
       workspace: "Open a workspace first — this deployment has more than one, so an App needs to know which it belongs to.",
     },
+    loadFailed: "Apps could not be loaded. Retry loading Apps.",
     installation: {
       readFailed: "Installation status could not be read. Retry loading Apps to check the current status.",
       appUnavailable: "This App is not available in this workspace. Refresh Apps and choose an available App.",
@@ -984,6 +986,8 @@ export const en = {
       invalidSelection: "Send botIds as distinct, nonblank Bot IDs and confirmInstallation as a boolean when supplied. To confirm installation, select at least one ready Bot.",
       connectionRequired: "No live GitHub installation is connected to this workspace. Install the App in this workspace before confirming Bots.",
       botNotReady: "A selected Bot is unavailable or not configured. Refresh installation setup, configure an owned Bot there, or select another ready Bot.",
+      botNotConfigured: "A selected Bot is not configured for review yet. Configure it or select a ready Bot, then save again.",
+      botUnavailable: "A selected Bot is no longer available to this workspace — it was archived, removed, or is no longer shared. Select another Bot, then save again.",
       chainTooLarge: "The chain's combined multiplier exceeds the supported limit. Remove a Bot or select Bots with lower multipliers, then save again.",
       sharedBotNotInPlan: "This workspace's plan does not include shared bots. Upgrade the plan or select a Bot owned by this workspace.",
       saveFailed: "The save could not be completed. Refresh installation setup to check the saved selection before trying again.",
@@ -1032,6 +1036,7 @@ export const en = {
       readiness: {
         archived: "Archived — the owner must restore it",
         unavailable: "No longer shared with this workspace",
+        sharedUnconfigured: "Shared with this workspace, but its owner has not finished configuring it",
         runtimeUnavailable: "Its runtime is unavailable to this deployment",
         modelChainMissing: "Its model chain is not configured",
         providerMissing: "Its provider configuration is missing",
