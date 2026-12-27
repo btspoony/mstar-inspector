@@ -83,6 +83,7 @@ import {
   mergeBaseCommand,
   numstatCommand,
   pullRequestBaseRefCommand,
+  pullRequestBaseShaCommand,
   readRecheckCommand,
   readRecheckStatusCommand,
   readReportCommand,
@@ -540,6 +541,7 @@ describe("createReviewConsumer", () => {
       expect.stringContaining("gh pr diff '42' --repo 'acme/widgets'"),
       expect.stringContaining("git apply --numstat '/workspace/pr.diff'"),
       expect.stringContaining("gh pr view '42' --repo 'acme/widgets' --json body"),
+      pullRequestBaseShaCommand(TEST_OWNER, TEST_REPO, TEST_PR_NUMBER),
       expect.stringContaining(WRITE_INPUT_FILE),
       expect.stringContaining(
         "bun run '/opt/runner/packages/runner/src/runner.ts' --level 'default' --input '/workspace/review-input.json.",
@@ -581,11 +583,15 @@ describe("createReviewConsumer", () => {
       timeout: PR_CONTEXT_EXEC_TIMEOUT_MS,
     });
     expect(h.sandbox.calls[5]!.opts).toEqual({
+      env: { GH_TOKEN: gh("s", "installation_token") },
+      timeout: EXEC_TIMEOUT_GIT_MS,
+    });
+    expect(h.sandbox.calls[6]!.opts).toEqual({
       path: expect.stringMatching(/^\/workspace\/review-input\.json\.[0-9a-f-]{36}$/),
       bytes: expect.any(Number),
       deadlineEpochMs: expect.any(Number),
     });
-    expect(h.sandbox.calls[6]!.opts).toEqual({
+    expect(h.sandbox.calls[7]!.opts).toEqual({
       cwd: "/workspace/repo",
       env: {
         HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
@@ -596,7 +602,7 @@ describe("createReviewConsumer", () => {
       stdin: encodeCredentialPayload({ "opencode-zen": ["opencode-key"] }),
       deadlineEpochMs: expect.any(Number),
     });
-    const paidRunnerEnv = (h.sandbox.calls[6]!.opts as { env: Record<string, string> }).env;
+    const paidRunnerEnv = (h.sandbox.calls[7]!.opts as { env: Record<string, string> }).env;
     expect(paidRunnerEnv.MSTAR_ATTEMPT_ID).toMatch(/^[0-9a-f-]{36}$/);
     expect(runnerExecDeadline()).toBe(runnerInput.outerDeadlineEpochMs as number);
     expect(h.commenterCalls.filter((c) => c.op === "token")).toHaveLength(1);
@@ -4634,12 +4640,13 @@ describe("createReviewConsumer", () => {
     expect(GUARD_TIMED_SANDBOX_STEPS).toContain("report-document-read");
     // Concurrent groups add commands without windows: the recheck pair bills
     // `recheck-reads` once (+1) and the token-usage read rides
-    // `applied-model-read` (+1), so issued = billed + 2.
+    // `applied-model-read` (+1), plus the base-rules base-SHA lookup (+1), so
+    // issued = billed + 3.
     const inputWrite = h.sandbox.calls.filter((call) => call.cmd.startsWith(WRITE_INPUT_FILE));
     expect(inputWrite).toHaveLength(1);
     expect((inputWrite[0]!.opts as { deadlineEpochMs?: number }).deadlineEpochMs).toBeGreaterThan(Date.now());
     expect(timed.length + inputWrite.length + captured.length + postRunner.length).toBe(
-      GUARD_TIMED_SANDBOX_STEPS.length + 2,
+      GUARD_TIMED_SANDBOX_STEPS.length + 3,
     );
   });
 

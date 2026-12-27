@@ -29,8 +29,11 @@ import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 import { REVIEW_SEATS } from "../../packages/shared/src/runtime";
 import {
+  REPO_BASE_RULES_PATHS,
   buildReviewPolicyInput,
   parseReviewPolicyInput,
+  sanitizeRepoBaseRulesForPrompt,
+  type RepoBaseRulesPath,
   type ReviewPolicyInput,
 } from "../../packages/shared/src/review-rules";
 import { readEffectiveReviewRules } from "../store/review-rules-policy";
@@ -252,6 +255,11 @@ import {
   parseCompareGate,
   prBodyCommand,
   pullRequestBaseRefCommand,
+  pullRequestBaseShaCommand,
+  repoBaseRulesContentCommand,
+  repoBaseRulesSizeCommand,
+  REPO_BASE_RULES_BASE64_MAX_CHARS,
+  REPO_BASE_RULES_MAX_BYTES,
 } from "./gitops";
 import {
   PR_CONTEXT_MAX_CHARS,
@@ -4452,6 +4460,83 @@ export async function prepareAttempt(deps: ProcessDeps, ref: AttemptRef): Promis
   }
 }
 
+export type FetchRepoBaseRulesInput = {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  env: Record<string, string>;
+  secretValues: readonly string[];
+  timeoutMs: (step: string) => number;
+};
+
+export type FetchedRepoBaseRules = {
+  repoBaseRules: string;
+  repoBaseRulesPath: RepoBaseRulesPath;
+};
+
+const REPO_BASE_RULES_BASE64_RE =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Fetch repo-base review rules strictly from the resolved PR base commit SHA
+ * (never the PR head branch or worktree), bounded, secret-scrubbed, and
+ * completely fail-open: any 404/absent, timeout, oversized, invalid, or API
+ * error returns `undefined` and never fails or degrades the review.
+ */
+export async function fetchRepoBaseRules(
+  sandbox: Pick<ReviewSandbox, "runCommand">,
+  input: FetchRepoBaseRulesInput,
+): Promise<FetchedRepoBaseRules | undefined> {
+  try {
+    const run = (command: ShellCommand, step: string) =>
+      sandbox.runCommand(command, { env: input.env, timeout: input.timeoutMs(step) });
+
+    const base = await run(
+      pullRequestBaseShaCommand(input.owner, input.repo, input.prNumber),
+      "repo base sha",
+    );
+    if (base.exitCode !== 0) return undefined;
+    const baseSha = base.stdout.trim();
+    if (!isApiSha(baseSha)) return undefined;
+
+    for (const path of REPO_BASE_RULES_PATHS) {
+      const sizeRun = await run(
+        repoBaseRulesSizeCommand(input.owner, input.repo, path, baseSha),
+        "repo base rules size",
+      );
+      if (sizeRun.exitCode !== 0) continue;
+      const sizeText = sizeRun.stdout.trim();
+      if (!/^\d+$/.test(sizeText)) continue;
+      if (Number(sizeText) > REPO_BASE_RULES_MAX_BYTES) return undefined;
+
+      const contentRun = await run(
+        repoBaseRulesContentCommand(input.owner, input.repo, path, baseSha),
+        "repo base rules content",
+      );
+      if (contentRun.exitCode !== 0) return undefined;
+      const encoded = contentRun.stdout.replace(/\s+/g, "");
+      if (encoded.length === 0 || encoded.length > REPO_BASE_RULES_BASE64_MAX_CHARS) {
+        return undefined;
+      }
+      if (!REPO_BASE_RULES_BASE64_RE.test(encoded)) return undefined;
+      const binary = atob(encoded);
+      if (binary.length > REPO_BASE_RULES_MAX_BYTES) return undefined;
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const trimmed = decoded.trim();
+      if (trimmed.length === 0) continue;
+      const scrubbed = redactExactSecrets(redactSecrets(trimmed), input.secretValues);
+      const sanitized = sanitizeRepoBaseRulesForPrompt(scrubbed);
+      if (sanitized.length === 0) continue;
+      return { repoBaseRules: sanitized, repoBaseRulesPath: path };
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function preparePhase(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -5363,8 +5448,21 @@ async function preparePhase(
     targetRow === null
       ? null
       : await readEffectiveReviewRules(deps.env.DB, targetRow.workspace_id, payload.targetId);
-  const reviewPolicy =
+  const repoBaseRules = await fetchRepoBaseRules(sandbox, {
+    owner: payload.owner,
+    repo: payload.repo,
+    prNumber: payload.pr_number,
+    env: ghEnv,
+    secretValues: [token, ...progress.secretValues],
+    timeoutMs: (step) =>
+      boundedStepTimeout(runnerDeadlineMs, EXEC_TIMEOUT_GIT_MS, step, "preparation"),
+  });
+  const basePolicy =
     effectiveReviewRules === null ? undefined : buildReviewPolicyInput(effectiveReviewRules);
+  const reviewPolicy: ReviewPolicyInput | undefined =
+    basePolicy === undefined && repoBaseRules === undefined
+      ? undefined
+      : { ...(basePolicy ?? {}), ...(repoBaseRules ?? {}) };
   const admittedSnapshot: PreparedAttempt = {
       headSha,
       runnerDeadlineMs: anchor.execDeadlineMs,

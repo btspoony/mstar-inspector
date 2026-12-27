@@ -1,6 +1,11 @@
 
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import {
+  REPO_BASE_RULES_MAX_CHARS,
+  REPO_BASE_RULES_PATHS,
+  type RepoBaseRulesPath,
+} from "../../packages/shared/src/review-rules";
+import {
   RECHECK_FILE_MAX_BYTES,
   RECHECK_HEAD_CATALOG_PATH,
   RECHECK_STATUS_PATH,
@@ -221,6 +226,77 @@ export function pullRequestBaseRefCommand(owner: string, repo: string, prNumber:
   assertOwnerRepo(owner, repo);
   assertPrNumber(prNumber);
   return shellCommand(`gh api 'repos/${owner}/${repo}/pulls/${prNumber}' --jq '.base.ref'`);
+}
+
+/**
+ * The PR's base commit SHA (`base.sha`) — the only ref repo-base review rules
+ * are read from, so a PR head branch or worktree can never author its own
+ * governing rules.
+ */
+export function pullRequestBaseShaCommand(owner: string, repo: string, prNumber: number): ShellCommand {
+  assertOwnerRepo(owner, repo);
+  assertPrNumber(prNumber);
+  return shellCommand(`gh api 'repos/${owner}/${repo}/pulls/${prNumber}' --jq '.base.sha'`);
+}
+
+/**
+ * Raw byte cap for repo-base review rules: four bytes per allowed character
+ * (the UTF-8 worst case for one UTF-16 code unit). The size check and the
+ * content fetch's base64 bound both derive from it.
+ */
+export const REPO_BASE_RULES_MAX_BYTES = REPO_BASE_RULES_MAX_CHARS * 4;
+export const REPO_BASE_RULES_BASE64_MAX_CHARS = Math.ceil(REPO_BASE_RULES_MAX_BYTES / 3) * 4;
+
+const REPO_BASE_RULES_PATH_SET: ReadonlySet<string> = new Set(REPO_BASE_RULES_PATHS);
+
+function assertRepoBaseRulesPath(path: string): void {
+  if (!REPO_BASE_RULES_PATH_SET.has(path)) {
+    throw new Error(`unsafe repo base rules path: ${JSON.stringify(path)}`);
+  }
+}
+
+/**
+ * Byte size of one allowlisted repo-base rules file at the resolved base SHA.
+ * The Contents API `type == "file"` guard makes a directory, symlink, or
+ * submodule answer empty so it fails open as absent.
+ */
+export function repoBaseRulesSizeCommand(
+  owner: string,
+  repo: string,
+  path: RepoBaseRulesPath,
+  sha: string,
+): ShellCommand {
+  assertOwnerRepo(owner, repo);
+  assertRepoBaseRulesPath(path);
+  if (!isApiSha(sha)) {
+    throw new Error(`unsafe base sha for shell interpolation: ${JSON.stringify(sha)}`);
+  }
+  return shellCommand(
+    `gh api 'repos/${owner}/${repo}/contents/${path}?ref=${sha}' --jq 'if type == "object" and .type == "file" then .size else "" end'`,
+  );
+}
+
+/**
+ * Base64 content of one allowlisted repo-base rules file at the resolved base
+ * SHA. The shell strips newlines and caps the stream at the base64 bound plus
+ * one probe byte, so a file that grew after the size check cannot stream
+ * unbounded data into Worker memory; the caller treats any overflow as
+ * oversized and fails open.
+ */
+export function repoBaseRulesContentCommand(
+  owner: string,
+  repo: string,
+  path: RepoBaseRulesPath,
+  sha: string,
+): ShellCommand {
+  assertOwnerRepo(owner, repo);
+  assertRepoBaseRulesPath(path);
+  if (!isApiSha(sha)) {
+    throw new Error(`unsafe base sha for shell interpolation: ${JSON.stringify(sha)}`);
+  }
+  return shellCommand(
+    `gh api 'repos/${owner}/${repo}/contents/${path}?ref=${sha}' --jq '.content' | tr -d '\\n' | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
+  );
 }
 
 /**

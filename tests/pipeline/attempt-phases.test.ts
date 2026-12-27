@@ -52,6 +52,11 @@ import {
   releaseAttemptEventClock,
 } from "../../src/pipeline/sandbox-observer";
 import { withFrozenClock } from "../helpers/clock";
+import {
+  pullRequestBaseShaCommand,
+  repoBaseRulesContentCommand,
+  repoBaseRulesSizeCommand,
+} from "../../src/pipeline/gitops";
 import { createArtifactStore } from "../../src/store/artifact-store";
 import { createFailureStore } from "../../src/store/failure-store";
 import { createTargetsStore } from "../../src/dashboard/targets-store";
@@ -589,6 +594,114 @@ describe("prepareAttempt", () => {
     const step = await prepareAttempt(deps, makeRef(payload));
     if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
     expect(step.prepared.reviewPolicy).toBeUndefined();
+  });
+
+  test("repo-base rules fetched from the PR base SHA merge with the workspace review policy", async () => {
+    const { deps, db } = await makeDeps();
+    const now = "2026-01-01T00:00:00.000Z";
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_review_rules
+           (workspace_id, custom_rules, path_ignore_globs_json, target_branches_json, output_language, updated_by, updated_at)
+         VALUES ('default', ?, ?, '[]', ?, 'tester', ?)`,
+      )
+      .run("workspace rule", '["dist/**"]', "ja", now);
+    seedTarget(db, TEST_APP_ID, {
+      id: "target-base-rules",
+      workspaceId: "default",
+      repoOwner: TEST_OWNER,
+      repoName: TEST_REPO,
+    });
+    const payload = makePayload({ targetId: "target-base-rules" });
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const baseSha = "b".repeat(40);
+    const baseShaCmd = pullRequestBaseShaCommand(TEST_OWNER, TEST_REPO, TEST_PR_NUMBER);
+    const sizeFirst = repoBaseRulesSizeCommand(TEST_OWNER, TEST_REPO, ".mstar-inspector.md", baseSha);
+    const sizeSecond = repoBaseRulesSizeCommand(TEST_OWNER, TEST_REPO, ".github/mstar-inspector.md", baseSha);
+    const contentSecond = repoBaseRulesContentCommand(TEST_OWNER, TEST_REPO, ".github/mstar-inspector.md", baseSha);
+    const originalRun = h.fakeSandbox.runCommand;
+    const issued: string[] = [];
+    h.fakeSandbox.runCommand = async (cmd, opts) => {
+      issued.push(cmd);
+      if (cmd === baseShaCmd) return { stdout: `${baseSha}\n`, stderr: "", exitCode: 0 };
+      if (cmd === sizeFirst) return { stdout: "\n", stderr: "", exitCode: 0 };
+      if (cmd === sizeSecond) return { stdout: "16\n", stderr: "", exitCode: 0 };
+      if (cmd === contentSecond) {
+        return { stdout: Buffer.from("base rules text\n").toString("base64"), stderr: "", exitCode: 0 };
+      }
+      return originalRun(cmd, opts);
+    };
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.prepared.reviewPolicy).toEqual({
+      customRules: "workspace rule",
+      pathIgnoreGlobs: ["dist/**"],
+      outputLanguage: "ja",
+      repoBaseRules: "base rules text",
+      repoBaseRulesPath: ".github/mstar-inspector.md",
+    });
+    expect(issued).toContain(baseShaCmd);
+    expect(issued.some((cmd) => cmd.includes(`ref=${baseSha}`))).toBe(true);
+    expect(issued.some((cmd) => cmd.includes(`ref=${SHA}`))).toBe(false);
+  });
+
+  test("an unknown, non-zero, or timed-out base-SHA stub fails open without altering the review policy", async () => {
+    for (const mode of ["unknown", "nonzero", "timeout"] as const) {
+      h = createConsumerHarness();
+      const { deps, db } = await makeDeps();
+      const now = "2026-01-01T00:00:00.000Z";
+      db.raw
+        .prepare(
+          `INSERT INTO workspace_review_rules
+             (workspace_id, custom_rules, path_ignore_globs_json, target_branches_json, output_language, updated_by, updated_at)
+           VALUES ('default', ?, ?, '[]', ?, 'tester', ?)`,
+        )
+        .run("workspace rule", '["dist/**"]', "en", now);
+      seedTarget(db, TEST_APP_ID, {
+        id: "target-base-rules-stub",
+        workspaceId: "default",
+        repoOwner: TEST_OWNER,
+        repoName: TEST_REPO,
+      });
+      const payload = makePayload({ targetId: "target-base-rules-stub" });
+      registerGitOpsCommands(h.sandbox, payload);
+      h.sandbox.resolvedSha = SHA;
+      const baseShaCmd = pullRequestBaseShaCommand(TEST_OWNER, TEST_REPO, TEST_PR_NUMBER);
+      const originalRun = h.fakeSandbox.runCommand;
+      const issued: string[] = [];
+      if (mode === "nonzero") {
+        h.fakeSandbox.runCommand = async (cmd, opts) => {
+          issued.push(cmd);
+          return cmd === baseShaCmd
+            ? { stdout: "", stderr: "gh: Not Found (HTTP 404)", exitCode: 1 }
+            : originalRun(cmd, opts);
+        };
+      } else if (mode === "timeout") {
+        h.fakeSandbox.runCommand = async (cmd, opts) => {
+          issued.push(cmd);
+          if (cmd === baseShaCmd) throw new Error("command timed out");
+          return originalRun(cmd, opts);
+        };
+      } else {
+        h.fakeSandbox.runCommand = async (cmd, opts) => {
+          issued.push(cmd);
+          return originalRun(cmd, opts);
+        };
+      }
+
+      const step = await prepareAttempt(deps, makeRef(payload));
+      if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+      expect(step.prepared.reviewPolicy).toEqual({
+        customRules: "workspace rule",
+        pathIgnoreGlobs: ["dist/**"],
+        outputLanguage: "en",
+      });
+      expect(step.prepared.reviewPolicy).not.toHaveProperty("repoBaseRules");
+      expect(step.prepared.reviewPolicy).not.toHaveProperty("repoBaseRulesPath");
+      expect(issued).toContain(baseShaCmd);
+    }
   });
 });
 

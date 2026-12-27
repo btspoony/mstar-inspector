@@ -26,10 +26,15 @@ import {
   preemptSignalCommand,
   processEvidenceDir,
   pullRequestBaseRefCommand,
+  pullRequestBaseShaCommand,
   readRecheckCommand,
   readRecheckHeadCatalogCommand,
   readRecheckStatusCommand,
   readReportCommand,
+  repoBaseRulesContentCommand,
+  repoBaseRulesSizeCommand,
+  REPO_BASE_RULES_BASE64_MAX_CHARS,
+  REPO_BASE_RULES_MAX_BYTES,
   runnerCommand,
 } from "../../src/pipeline/gitops";
 import { shellCommand } from "../../src/pipeline/shell-command";
@@ -37,6 +42,69 @@ import { RECHECK_FILE_MAX_BYTES } from "../../packages/shared/src/recheck-wire";
 import { REPORT_FILE_MAX_BYTES } from "../../packages/shared/src/report-wire";
 
 describe("gitops command builders", () => {
+  test("pullRequestBaseShaCommand, repoBaseRulesSizeCommand, and repoBaseRulesContentCommand emit base-SHA Contents API commands", () => {
+    const sha = "a".repeat(40);
+    expect(pullRequestBaseShaCommand("acme", "widgets", 42)).toBe(
+      shellCommand("gh api 'repos/acme/widgets/pulls/42' --jq '.base.sha'"),
+    );
+    expect(repoBaseRulesSizeCommand("acme", "widgets", ".mstar-inspector.md", sha)).toBe(
+      shellCommand(
+        `gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq 'if type == "object" and .type == "file" then .size else "" end'`,
+      ),
+    );
+    expect(repoBaseRulesSizeCommand("acme", "widgets", ".github/mstar-inspector.md", sha)).toBe(
+      shellCommand(
+        `gh api 'repos/acme/widgets/contents/.github/mstar-inspector.md?ref=${sha}' --jq 'if type == "object" and .type == "file" then .size else "" end'`,
+      ),
+    );
+    expect(repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", sha)).toBe(
+      shellCommand(
+        `gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq '.content' | tr -d '\\n' | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
+      ),
+    );
+    expect(REPO_BASE_RULES_MAX_BYTES).toBe(16_000);
+    expect(REPO_BASE_RULES_BASE64_MAX_CHARS).toBe(21_336);
+  });
+
+  test("the base-rules builders reject unsafe owner/repo, prNumber, sha, and non-allowlisted paths", () => {
+    const sha = "a".repeat(40);
+    for (const [owner, repo] of [
+      ["acme; rm -rf /", "widgets"],
+      ["acme", "widgets'"],
+      ["ac me", "widgets"],
+      ["", "widgets"],
+    ] as const) {
+      expect(() => pullRequestBaseShaCommand(owner, repo, 42)).toThrow(/unsafe (owner|repo)/);
+      expect(() => repoBaseRulesSizeCommand(owner, repo, ".mstar-inspector.md", sha)).toThrow(
+        /unsafe (owner|repo)/,
+      );
+      expect(() => repoBaseRulesContentCommand(owner, repo, ".mstar-inspector.md", sha)).toThrow(
+        /unsafe (owner|repo)/,
+      );
+    }
+    for (const prNumber of [0, -1, 1.5, Number.NaN]) {
+      expect(() => pullRequestBaseShaCommand("acme", "widgets", prNumber)).toThrow(/unsafe prNumber/);
+    }
+    for (const badSha of ["", "main", "c".repeat(7), "g".repeat(40), `${sha}\n`, `${sha}'`]) {
+      expect(() => repoBaseRulesSizeCommand("acme", "widgets", ".mstar-inspector.md", badSha)).toThrow();
+      expect(() => repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", badSha)).toThrow();
+    }
+    for (const badPath of [
+      "README.md",
+      "docs/rules.md",
+      ".mstar-inspector.md/../secret",
+      ".github/mstar-inspector.md ",
+      "",
+    ]) {
+      expect(() =>
+        repoBaseRulesSizeCommand("acme", "widgets", badPath as never, sha),
+      ).toThrow(/unsafe repo base rules path/);
+      expect(() =>
+        repoBaseRulesContentCommand("acme", "widgets", badPath as never, sha),
+      ).toThrow(/unsafe repo base rules path/);
+    }
+  });
+
   test("valid inputs produce single-quoted, allowlisted commands", () => {
     expect(cloneCommand("acme", "widgets", 42, "/workspace/repo")).toBe(
       shellCommand(
