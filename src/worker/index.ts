@@ -59,7 +59,7 @@ import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { readWorkspaceBotPrPolicy } from "../store/workspace-bot-pr-policy";
 import { readEffectiveReviewRules } from "../store/review-rules-policy";
 import { attachCheckAtAcceptance, createCheckLifecycle } from "../pipeline/checks";
-import { createReviewCommenter } from "../pipeline/comment";
+import { createReviewCommenter, safeDeploymentMode } from "../pipeline/comment";
 import { addCommentReaction, handleInlineFeedback } from "./inline-feedback";
 import { createSecretbox } from "../dashboard/secretbox";
 import {
@@ -381,7 +381,7 @@ async function attachCheckOnAcceptance(input: {
     );
     const commenter = createReviewCommenter(
       { APP_ID: String(row.github_app_id), PRIVATE_KEY: pem },
-      { db, nowMs: () => Date.now() },
+      { db, nowMs: () => Date.now(), deploymentMode: safeDeploymentMode(env.DEPLOYMENT_MODE) },
     );
     const adapter = commenter.checks;
     if (adapter === undefined) {
