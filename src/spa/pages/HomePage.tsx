@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Moon, Sun } from "lucide-react";
+import { Moon, Sun } from "lucide-react";
 import { Button } from "@design-system";
 import { t } from "../../i18n";
 import type { SpaBoot } from "../boot";
@@ -7,6 +7,8 @@ import { Logo } from "../components/AppSidebar";
 import { otherLocale } from "../shell";
 import { rememberLocaleChoice } from "../locale-sync";
 import { effectiveTheme, persistTheme, type Theme } from "../theme";
+
+const SUMMARY_ITEMS = ["review", "fixPrompt", "insights"] as const;
 
 export function HomePage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
@@ -56,61 +58,32 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
           <Button asChild size="lg">
             <a href="/dashboard">{t(locale, "home.enterDashboard")}</a>
           </Button>
-          <div
-            data-slot="home-hero-preview"
-            aria-hidden="true"
-            className="mt-4 w-full max-w-xl overflow-hidden rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) text-left shadow-(--shadow-card)"
+          <section
+            data-slot="home-summary-card"
+            className="mt-4 w-full max-w-2xl rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-6 text-left shadow-(--shadow-card) sm:p-8"
           >
-            <div className="flex items-center justify-between border-b border-(--border-subtle) bg-(--surface-shell) px-5 py-3">
-              <div className="flex items-center gap-1.5">
-                <span className="size-2 rounded-(--radius-pill) bg-(--border-strong)" />
-                <span className="size-2 rounded-(--radius-pill) bg-(--border-strong)" />
-                <span className="size-2 rounded-(--radius-pill) bg-(--border-strong)" />
-              </div>
-              <span className="font-mono text-xs text-(--text-muted)">PR 418</span>
+            <div className="flex items-center gap-3">
+              <Logo />
+              <h2 className="text-lg font-semibold text-(--text-primary)">
+                {t(locale, "home.summary.title")}
+              </h2>
             </div>
-            <div className="p-6">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-baseline gap-3">
-                  <span
-                    data-slot="home-hero-score"
-                    className="text-5xl font-semibold tracking-tight text-(--text-primary)"
-                  >
-                    94
-                  </span>
-                  <span className="font-mono text-sm text-(--text-muted)">/ 100</span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="inline-flex items-center gap-1.5 rounded-(--radius-pill) border border-(--tone-success-border) bg-(--tone-success-bg) px-3 py-1 text-xs font-medium text-(--tone-success-fg)">
-                    <Check className="size-3.5" />
-                    80
-                  </span>
-                  <span className="flex size-11 items-center justify-center rounded-(--radius-control) border border-(--tone-accent-border) bg-(--tone-accent-bg) text-(--brand-mark-gold)">
-                    <svg viewBox="0 0 24 24" className="size-6" fill="currentColor">
-                      <path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4L12 2z" />
-                    </svg>
-                  </span>
-                </div>
-              </div>
-              <div className="mt-5 h-1.5 w-full overflow-hidden rounded-(--radius-pill) bg-(--surface-inset)">
-                <div className="h-full w-11/12 rounded-(--radius-pill) bg-(--tone-accent-fg)" />
-              </div>
-              <div className="mt-5 flex items-center justify-between gap-4 border-t border-(--border-subtle) pt-4">
-                <div className="flex items-center gap-2">
-                  <span className="size-2 rounded-(--radius-pill) bg-(--tone-success-fg)" />
-                  <span className="h-1.5 w-12 rounded-(--radius-pill) bg-(--border-default)" />
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="size-2 rounded-(--radius-pill) bg-(--tone-accent-fg)" />
-                  <span className="h-1.5 w-10 rounded-(--radius-pill) bg-(--border-default)" />
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="size-2 rounded-(--radius-pill) bg-(--tone-accent-fg)" />
-                  <span className="h-1.5 w-14 rounded-(--radius-pill) bg-(--border-default)" />
-                </div>
-              </div>
-            </div>
-          </div>
+            <p className="mt-3 text-sm text-(--text-secondary)">
+              {t(locale, "home.summary.description")}
+            </p>
+            <ul className="mt-6 flex flex-col gap-5 border-t border-(--border-subtle) pt-6">
+              {SUMMARY_ITEMS.map((item) => (
+                <li key={item}>
+                  <h3 className="text-sm font-semibold text-(--text-primary)">
+                    {t(locale, `home.summary.items.${item}.title`)}
+                  </h3>
+                  <p className="mt-1 text-sm text-(--text-secondary)">
+                    {t(locale, `home.summary.items.${item}.body`)}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          </section>
         </div>
       </main>
     </div>

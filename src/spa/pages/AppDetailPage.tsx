@@ -167,7 +167,11 @@ export function AppDetailPage({ boot, appId }: { boot: SpaBoot; appId: string })
       setSharedBotAllowed(loaded.shared_bot_allowed);
       setUsableBots(
         loaded.bots
-          .filter((bot) => !bot.archived && (deploymentMode !== "self-hosted" || bot.owned))
+          .filter(
+            (bot) =>
+              !bot.archived &&
+              (deploymentMode !== "self-hosted" || (bot.owned && bot.scope !== "shared")),
+          )
           .map((bot) => ({
             id: bot.id,
             name: bot.name,
@@ -383,7 +387,7 @@ export function InstalledChainSection({
   onReordered: () => Promise<unknown>;
 }) {
   const isSelfHosted = deploymentMode === "self-hosted";
-  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned) : chain;
+  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned && row.scope !== "shared") : chain;
   const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, chain, visibleChain, onReordered);
   const [addOpen, setAddOpen] = useState(false);
   const [removalId, setRemovalId] = useState<string | null>(null);
@@ -391,7 +395,7 @@ export function InstalledChainSection({
   const sectionTitleRef = useRef<HTMLHeadingElement>(null);
   const removalTriggerRef = useRef<HTMLButtonElement | null>(null);
   const removalConfirmedRef = useRef(false);
-  const mountedIds = new Set(visibleChain.map((row) => row.bot_id));
+  const mountedIds = new Set(chain.map((row) => row.bot_id));
   const removal = removalId === null ? null : (visibleChain.find((row) => row.bot_id === removalId) ?? null);
   const rowGrid = canEditChain
     ? isSelfHosted
@@ -1049,7 +1053,7 @@ export function InstalledAppFace({
   const pill = appStatusPill(locale, payload.app);
   const chain = payload.chain ?? [];
   const isSelfHosted = deploymentMode === "self-hosted";
-  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned) : chain;
+  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned && row.scope !== "shared") : chain;
   const installations = payload.installations ?? [];
   const monthSpendRp = visibleChain.reduce((sum, row) => sum + row.month_used_rp, 0);
   const monthValue =
@@ -1187,7 +1191,7 @@ export function TargetHeader({
       ? t(locale, BLOCKED_REASON_KEYS[payload.blocked_reason])
       : null;
   const chain = payload.chain ?? [];
-  const visibleChain = deploymentMode === "self-hosted" ? chain.filter((row) => row.owned) : chain;
+  const visibleChain = deploymentMode === "self-hosted" ? chain.filter((row) => row.owned && row.scope !== "shared") : chain;
   const metrics: Metric[] = payload.can_manage && !payload.blocked
     ? [
         { key: t(locale, "settings.installations"), value: payload.installations.length },

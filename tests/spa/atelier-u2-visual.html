@@ -1,0 +1,85 @@
+<!doctype html>
+<!--
+  Deterministic query-driven Dashboard Atelier U2 visual harness.
+  Mounts real product components (PullRequestDetail, PullRequestDetailView,
+  FixPromptDrawer, HomePage, and Ops Admin App) with synthetic in-memory fetch
+  fixtures and [data-overflow-probe] boundaries. No network requests leave the page.
+
+  Query parameters:
+    view=pr-detail | fix-prompt-drawer | home | admin         (default pr-detail)
+    theme=dark | light                                       (default dark)
+    locale=en | zh_CN                                        (default en)
+    viewport=1440x900 | 375x812                              (default 1440x900; sets dataset.viewport + innerWidth/Height)
+
+  Serving without touching repo config (configFile:false so ./fallback is not stubbed and root is worktree):
+    bun -e 'import { createServer } from "vite"; import react from "@vitejs/plugin-react"; import tailwindcss from "@tailwindcss/vite"; import path from "node:path"; const r = process.cwd(); const s = await createServer({ configFile: false, root: r, plugins: [react(), tailwindcss()], resolve: { alias: [{ find: /^@design-system$/, replacement: path.join(r, "src/design-system/index.ts") }, { find: /^@\//, replacement: path.join(r, "src/spa") + "/" }] }, server: { host: "127.0.0.1", port: 0 } }); await s.listen(); console.log(s.resolvedUrls?.local?.[0] + "tests/spa/atelier-u2-visual.html");'
+  Then set headless Chromium viewport to the viewport param, navigate to that URL with the query
+  parameters above, and call window.__ATELIER_U2_HARNESS__.measure():
+    { documentOverflow, containerOverflows: [{ slot, overflow }] }
+  Every overflow value is 0px when there is no horizontal overflow.
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dashboard Atelier U2 — Visual Harness</title>
+    <link rel="stylesheet" href="../../src/spa/styles/fonts.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/tokens.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/shadcn-theme.css" />
+    <style>
+      /* Token-only chrome frame matching src/spa/admin.html so view=admin renders the real Ops layout. */
+      html, body { margin: 0; min-height: 100%; }
+      body {
+        font-family: var(--font-sans);
+      }
+      .admin {
+        max-width: 1100px;
+        margin: 0 auto;
+        padding: var(--spacing-6) var(--spacing-4);
+      }
+      .admin-header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: var(--spacing-4);
+        padding-bottom: var(--spacing-3);
+      }
+      .admin-header h1 {
+        margin: 0;
+        font-size: var(--typo-heading-24-size);
+        font-weight: var(--typo-heading-24-weight);
+        line-height: var(--typo-heading-24-line);
+        letter-spacing: var(--typo-heading-24-tracking);
+      }
+      .admin-nav {
+        display: flex;
+        gap: var(--spacing-1);
+        margin: var(--spacing-4) 0 var(--spacing-6);
+        flex-wrap: wrap;
+      }
+      .admin-nav a {
+        color: var(--text-secondary);
+        text-decoration: none;
+        padding: var(--spacing-2) var(--spacing-3);
+        border-radius: var(--radius-control);
+      }
+      .admin-nav a[aria-current="page"] {
+        background: var(--surface-overlay);
+        color: var(--text-primary);
+      }
+      .admin-main {
+        padding: var(--spacing-6);
+      }
+      .muted {
+        color: var(--text-muted);
+        font-size: var(--typo-copy-14-size);
+        line-height: var(--typo-copy-14-line);
+        margin: var(--spacing-1) 0 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="harness-root"></div>
+    <script type="module" src="./atelier-u2-visual.tsx"></script>
+  </body>
+</html>

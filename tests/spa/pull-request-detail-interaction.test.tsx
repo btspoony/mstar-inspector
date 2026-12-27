@@ -95,6 +95,26 @@ describe("detail fetch stub (pure)", () => {
 });
 
 describe("pull request detail (mounted)", () => {
+  test("line tabs default to Findings, switch to Reviews on click, and sit with rerun + copy in the actionbar", async () => {
+    const { container, win, unmount } = await mountDetailView(scene());
+    try {
+      const bar = container.querySelector('[data-slot="pr-detail-actionbar"]')!;
+      expect(bar.querySelector('[data-slot="pr-rerun-action"]')).not.toBeNull();
+      expect(bar.querySelector('[data-slot="copy-fix-prompt"]')).not.toBeNull();
+
+      const tablist = container.querySelector('[role="tablist"]')!;
+      expect(tablist.getAttribute("data-variant")).toBe("line");
+      const tabs = [...container.querySelectorAll<HTMLElement>('[role="tab"]')];
+      expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
+      expect(container.querySelector('[data-slot="severity-group"]')).not.toBeNull();
+
+      await press(win, tabs[1]);
+      expect(container.querySelectorAll<HTMLElement>('[role="tab"]')[1]!.getAttribute("aria-selected")).toBe("true");
+      expect(tablist.getAttribute("data-variant")).toBe("line");
+    } finally {
+      await unmount();
+    }
+  });
   /**
    * The head answers one microtask turn AFTER a section's completion chain has
    * run (settled marker set, in-flight key cleared) but BEFORE React commits

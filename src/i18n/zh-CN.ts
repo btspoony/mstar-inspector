@@ -122,6 +122,25 @@ export const zhCN: WorkspaceDictionary = {
     documentTitle: "首页",
     subtitle: "在隔离沙箱中运行多席位代码审查，每次推送持续复验，审查结果可直接交给 Agent 修复。",
     enterDashboard: "进入 Dashboard →",
+    summary: {
+      title: "从代码审查到修复闭环",
+      description:
+        "Morning Star Inspector 在隔离沙箱中审查每次推送，将审查发现整理为团队与编码 Agent 可直接执行的下一步。",
+      items: {
+        review: {
+          title: "每次推送都在隔离沙箱中审查",
+          body: "多席位审查在干净沙箱中检查变更，并随新提交持续复验审查发现。",
+        },
+        fixPrompt: {
+          title: "可直接交给 Agent 的修复提示",
+          body: "根据审查发现生成带文件上下文、严重级别与输出格式选项的可复制提示词。",
+        },
+        insights: {
+          title: "集中查看处理结果与 Credits",
+          body: "在 Insights 中跟踪工作区的审查发现处理结果、复验情况与 Credits 用量。",
+        },
+      },
+    },
   },
   notice: {
     success: {
@@ -734,6 +753,14 @@ export const zhCN: WorkspaceDictionary = {
       formatChecklist: "任务清单",
       formatJson: "JSON",
       emptyScope: "所选范围内没有匹配的问题。",
+      drawerTitle: "PR #{number} 修复提示词",
+      drawerDescription: "预览根据该 PR 全部问题生成的修复提示词，然后复制给你的编码助手。",
+      copyAction: "复制提示词",
+      selectAllAction: "全选文本",
+      selectAllHint: "已全选提示词文本，请按 Ctrl/Cmd+C 复制。",
+      selectFallback: "无法访问剪贴板，已为你全选上方提示词文本，请手动复制。",
+      previewLabel: "修复提示词预览",
+      loadFailed: "加载该修复提示词所需的问题列表失败。",
     },
     pendingSettlementsTitle: "待定的未知结算",
     pendingSettlementsHintHeld:

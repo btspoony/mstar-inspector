@@ -21,7 +21,7 @@ import {
   type SettingsPayload,
   type SettingsUntargetedPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailPage, AppDetailView, loadAppDetail, TargetHeader } from "../../src/spa/pages/AppDetailPage";
+import { AppDetailPage, AppDetailView, InstalledAppFace, InstalledChainSection, loadAppDetail, TargetHeader } from "../../src/spa/pages/AppDetailPage";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { apiBase } from "../../src/spa/workspace-base";
 import { APP_VERSION } from "../../src/version";
@@ -202,14 +202,15 @@ function renderDetail(payload: SettingsPayload, tab: AppDetailTab = "settings") 
 
 describe("TargetHeader mounted bots metric on self-hosted", () => {
   const chain = [
-    chainRow({ position: 1, bot_id: "bot-shared-1", name: "Shared", owned: false }),
+    chainRow({ position: 1, bot_id: "bot-shared-1", name: "Platform Shared", owned: false, scope: "shared" }),
     chainRow({ position: 2, bot_id: "bot-own-1", name: "Owned One", owned: true }),
     chainRow({ position: 3, bot_id: "bot-own-2", name: "Owned Two", owned: true }),
+    chainRow({ position: 4, bot_id: "bot-owned-shared", name: "Owned Shared", owned: true, scope: "shared" }),
   ];
   const base = { ...managePayload, chain, installations: [] };
 
-  test("self-hosted counts only owned chain rows; SaaS counts the full chain", async () => {
-    for (const [deploymentMode, expected] of [["self-hosted", "2"], ["saas", "3"]] as const) {
+  test("self-hosted counts only owned non-shared chain rows; SaaS counts the full chain", async () => {
+    for (const [deploymentMode, expected] of [["self-hosted", "2"], ["saas", "4"]] as const) {
       await withMarkup(
         renderToStaticMarkup(
           createElement(TargetHeader, {
@@ -242,6 +243,200 @@ describe("TargetHeader mounted bots metric on self-hosted", () => {
       );
       expect(full).toContain(`data-slot="metric-value"`);
       expect(full).toContain(`>${expected}</span>`);
+
+      await withMarkup(
+        renderToStaticMarkup(
+          createElement(InstalledAppFace, {
+            locale: "en",
+            appId: "app-demo",
+            payload: base,
+            notice: null,
+            deploymentMode,
+            onReload: noReload,
+          }),
+        ),
+        (container) => {
+          const values = [...container.querySelectorAll('[data-slot="metric-value"]')].map((el) => el.textContent);
+          expect(values[0]).toBe(expected);
+          const section = container.querySelector('[data-slot="installed-chain"]');
+          const rows = [...(section?.querySelectorAll("ul > li") ?? [])].map((el) => el.textContent ?? "");
+          expect(rows).toHaveLength(Number(expected));
+          expect(rows.some((text) => text.includes("Owned One"))).toBe(true);
+          expect(rows.some((text) => text.includes("Owned Two"))).toBe(true);
+          expect(rows.some((text) => text.includes("Platform Shared"))).toBe(deploymentMode === "saas");
+          expect(rows.some((text) => text.includes("Owned Shared"))).toBe(deploymentMode === "saas");
+        },
+      );
+    }
+  });
+});
+
+describe("self-hosted Add Bot inventory and mountedIds", () => {
+  function usableBotRow(over: { id: string; name: string; owned: boolean; scope: "owned" | "shared" }) {
+    return {
+      description: null,
+      workspace_id: "ws_0123456789abcdefghijkl",
+      workspace_name: "Acme",
+      can_manage: true,
+      multiplier: 1,
+      month_used_rp: 0,
+      effective_ceiling: null,
+      archived: false,
+      ...over,
+    };
+  }
+
+  const dialogOption = (win: Window, botId: string) =>
+    win.document.querySelector<DomElement>(
+      `[data-slot="bot-option"][data-bot-id="${botId}"]`,
+    );
+  const dialogOptions = (win: Window) => [
+    ...win.document.querySelectorAll<DomElement>('[data-slot="bot-option"]'),
+  ];
+
+  test("fetch-to-dialog excludes owned shared-scope bots on self-hosted and keeps SaaS candidates unchanged", async () => {
+    const chain = [
+      chainRow({ position: 1, bot_id: "bot-own-1", name: "Owned One", owned: true, scope: "owned" }),
+      chainRow({ position: 2, bot_id: "bot-owned-shared", name: "Owned Shared", owned: true, scope: "shared" }),
+    ];
+    const reviewBots = [
+      usableBotRow({ id: "bot-own-1", name: "Owned One", owned: true, scope: "owned" }),
+      usableBotRow({ id: "bot-owned-shared", name: "Owned Shared", owned: true, scope: "shared" }),
+      usableBotRow({ id: "bot-shared-unmounted", name: "Shared Unmounted", owned: true, scope: "shared" }),
+      usableBotRow({ id: "bot-platform-shared", name: "Platform Shared", owned: false, scope: "shared" }),
+    ];
+    const payload = {
+      ...managePayload,
+      can_edit_chain: true,
+      viewer_relation: "installed" as const,
+      chain,
+    };
+
+    for (const deploymentMode of ["self-hosted", "saas"] as const) {
+      const { win, cleanup } = installDom("http://localhost/dashboard/default/apps/1");
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/apps/1")) return Response.json(payload);
+        if (url.endsWith("/api/review-bots")) {
+          return Response.json({
+            workspace_id: payload.workspace_id,
+            plan_monthly_rp: null,
+            shared_bot_allowed: true,
+            bots: reviewBots,
+          });
+        }
+        return Response.json({});
+      }) as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(AppDetailPage, {
+              boot: { ...BOOT, deploymentMode },
+              appId: "1",
+            }),
+          );
+        });
+        for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+        const section = container.querySelector('[data-slot="installed-chain"]');
+        expect(section).not.toBeNull();
+        const addButton = container.querySelector<DomHTMLElement>('[data-slot="app-chain-add"]');
+        expect(addButton).not.toBeNull();
+        await act(async () => {
+          addButton?.click();
+        });
+        await act(async () => {});
+
+        const options = dialogOptions(win);
+        const enabledIds = options
+          .filter((option) => !option.hasAttribute("disabled"))
+          .map((option) => option.getAttribute("data-bot-id"));
+        const rows = [...section!.querySelectorAll("ul > li")].map((row) => row.textContent ?? "");
+
+        if (deploymentMode === "self-hosted") {
+          // Only the owned non-shared inventory row is offered, and it is already mounted.
+          expect(options.map((option) => option.getAttribute("data-bot-id"))).toEqual(["bot-own-1"]);
+          expect(enabledIds).toEqual([]);
+          expect(dialogOption(win, "bot-owned-shared")).toBeNull();
+          expect(dialogOption(win, "bot-shared-unmounted")).toBeNull();
+          expect(win.document.querySelector('[role="listbox"]')?.textContent).toContain(
+            t("en", "appDetail.installed.listCount", { count: 1, mounted: 1 }),
+          );
+          expect(rows).toHaveLength(1);
+          expect(rows[0]).toContain("Owned One");
+        } else {
+          expect(options.map((option) => option.getAttribute("data-bot-id"))).toEqual(
+            reviewBots.map((bot) => bot.id),
+          );
+          expect(enabledIds).toEqual(["bot-shared-unmounted", "bot-platform-shared"]);
+          expect(dialogOption(win, "bot-owned-shared")?.getAttribute("data-mounted")).toBe("true");
+          expect(dialogOption(win, "bot-owned-shared")?.hasAttribute("disabled")).toBe(true);
+          expect(win.document.querySelector('[role="listbox"]')?.textContent).toContain(
+            t("en", "appDetail.installed.listCount", { count: 4, mounted: 2 }),
+          );
+          expect(rows).toHaveLength(2);
+        }
+      } finally {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      }
+    }
+  });
+
+  test("mountedIds comes from full chain so hidden mounted rows stay disabled in the dialog", async () => {
+    const chain = [
+      chainRow({ position: 1, bot_id: "bot-own-1", name: "Owned One", owned: true, scope: "owned" }),
+      chainRow({ position: 2, bot_id: "bot-owned-shared", name: "Owned Shared", owned: true, scope: "shared" }),
+    ];
+    const { win, cleanup } = installDom("http://localhost/dashboard/default/apps/1");
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(InstalledChainSection, {
+            locale: "en",
+            appId: "app-demo",
+            chain,
+            canEditChain: true,
+            usableBots: [
+              { id: "bot-own-1", name: "Owned One", provider: "Acme" },
+              { id: "bot-owned-shared", name: "Owned Shared", provider: "Acme" },
+              { id: "bot-extra", name: "Extra Bot", provider: "Acme" },
+            ],
+            deploymentMode: "self-hosted",
+            onReordered: async () => {},
+          }),
+        );
+      });
+      const addButton = container.querySelector<DomHTMLElement>('[data-slot="app-chain-add"]');
+      await act(async () => {
+        addButton?.click();
+      });
+      await act(async () => {});
+
+      expect(dialogOptions(win)).toHaveLength(3);
+      expect(dialogOption(win, "bot-owned-shared")?.getAttribute("data-mounted")).toBe("true");
+      expect(dialogOption(win, "bot-owned-shared")?.getAttribute("aria-disabled")).toBe("true");
+      expect(dialogOption(win, "bot-owned-shared")?.hasAttribute("disabled")).toBe(true);
+      expect(
+        dialogOptions(win)
+          .filter((option) => !option.hasAttribute("disabled"))
+          .map((option) => option.getAttribute("data-bot-id")),
+      ).toEqual(["bot-extra"]);
+      expect(win.document.querySelector('[role="listbox"]')?.textContent).toContain(
+        t("en", "appDetail.installed.listCount", { count: 3, mounted: 2 }),
+      );
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
     }
   });
 });

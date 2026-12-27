@@ -161,7 +161,7 @@ function BotsSections({
       key: "owned",
       title: t(locale, "bots.list.ownedSection"),
       emptyTitle: t(locale, "apps.bots.emptyMineTitle"),
-      rows: payload.bots.filter((bot) => bot.owned),
+      rows: payload.bots.filter((bot) => bot.owned && (!isSelfHosted || bot.scope !== "shared")),
     },
     ...(!isSelfHosted
       ? [

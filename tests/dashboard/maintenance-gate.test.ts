@@ -123,6 +123,22 @@ describe("the maintenance gate", () => {
     expect((await get(db, "/dashboard/acme/api/members", MEMBER)).status).toBe(200);
   });
 
+  test("/index.html follows the maintenance window like the root shell", async () => {
+    const { db } = await fixture();
+    expect((await get(db, "/index.html", MEMBER, true)).status).toBe(200);
+
+    await close(db);
+    const closed = await get(db, "/index.html", MEMBER, true);
+    expect(closed.status).toBe(503);
+    expect(closed.headers.get("content-type")).toContain("text/html");
+    const html = await closed.text();
+    expect(html).toContain("Under maintenance");
+    expect(html).toContain(REASON);
+
+    await setMaintenanceMode(db, { enabled: false, actor: OPERATOR }, SINCE);
+    expect((await get(db, "/index.html", MEMBER, true)).status).toBe(200);
+  });
+
   test("the window is read once per request despite the two mounts", async () => {
     const { db } = await fixture();
     await close(db);

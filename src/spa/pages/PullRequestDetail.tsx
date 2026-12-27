@@ -24,8 +24,9 @@ import { cachedApiJson, invalidateApiPrefix } from "../query-cache";
 import { readBoot, type SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
+import { FixPromptDrawer } from "../components/FixPromptDrawer";
 import { LongListPagination } from "../components/LongListPagination";
-import { MetricBand, type Metric } from "../components/MetricBand";
+import type { Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
 import { useOptionalWorkspaceBilling } from "../workspace-billing";
 import { PageNotice, type NoticeKind } from "./PageNotice";
@@ -76,7 +77,6 @@ import {
   type RecordFamily,
   type SeverityTone,
 } from "./pullRequestDetailModel";
-import { buildPrFixPrompt, type PrFixPromptFormat, type PrFixPromptScope } from "./pr-fix-prompt";
 /**
  * One detail read, stamped with the pr it belongs to (S2/N1). A read whose
  * stamp mismatches the ACTIVE pr is a different PR's result — view, error
@@ -830,13 +830,7 @@ export function PullRequestDetail({
     }
   };
   const headSha = current !== null && current.kind === "ok" ? current.data.pull_request.head_sha : "";
-  return (
-    <div className="flex flex-col gap-6">
-      {notice === null ? null : <PageNotice kind="error" message={notice} />}
-      <Button type="button" variant="ghost" size="sm" className="self-start" onClick={onBack}>
-        <ArrowLeft aria-hidden="true" />
-        {t(locale, "pullRequests.backToList")}
-      </Button>
+  const rerunPanel = (
       <section
         data-slot="pr-rerun-panel"
         className="flex flex-col gap-3 rounded-md border border-(--border-subtle) bg-(--surface-card) p-4"
@@ -907,6 +901,15 @@ export function PullRequestDetail({
         )}
         {rerunNotice === null ? null : <PageNotice kind={rerunNotice.kind} message={rerunNotice.message} />}
       </section>
+  );
+  return (
+    <div className="flex flex-col gap-6">
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
+      <Button type="button" variant="ghost" size="sm" className="self-start" onClick={onBack}>
+        <ArrowLeft aria-hidden="true" />
+        {t(locale, "pullRequests.backToList")}
+      </Button>
+      {current !== null && current.kind === "ok" ? null : rerunPanel}
       <div aria-busy={current === null || current.kind === "loading"}>
         {current !== null && current.kind === "ok" ? (
           <PullRequestDetailView
@@ -925,6 +928,7 @@ export function PullRequestDetail({
             onToggleFeedback={(reviewFindingId, signal) => void toggleFeedback(reviewFindingId, signal)}
             onPromoteFeedback={promoteFeedback}
             feedbackNotice={feedbackNotice}
+            actionSlot={rerunPanel}
           />
         ) : current !== null && current.kind === "error" ? (
           <ErrorState locale={locale} onRetry={retry} />
@@ -961,8 +965,8 @@ const ROUND_CHIP =
  * The detail face — pure `t()` + data rendering, no window/router access.
  *
  * One bounded first screen instead of one expanding column: the PR's address
- * and aggregates on top, one record family at a time behind the embedded
- * segmented pill, long text folded, and the PR's own facts and activity in the
+ * and aggregates on top, one record family at a time behind the underline
+ * line tabs, long text folded, and the PR's own facts and activity in the
  * aside. Everything shown is a payload field; `severity` is grouped as the free
  * string it is. Review summaries, finding bodies and failure output are
  * model/runtime text and render as TEXT, never as HTML.
@@ -983,6 +987,7 @@ export function PullRequestDetailView({
   onToggleFeedback,
   onPromoteFeedback,
   feedbackNotice,
+  actionSlot,
 }: {
   locale: SpaBoot["locale"];
   detail: PullRequestDetail;
@@ -999,6 +1004,7 @@ export function PullRequestDetailView({
   onToggleFeedback?: FeedbackToggleHandler;
   onPromoteFeedback?: FeedbackPromoteHandler;
   feedbackNotice?: { kind: NoticeKind; message: string } | null;
+  actionSlot?: ReactNode;
 }) {
   const billingContext = useOptionalWorkspaceBilling();
   const rescueDeploymentMode = deploymentMode ?? billingContext?.deploymentMode;
@@ -1050,69 +1056,7 @@ export function PullRequestDetailView({
       });
     }, COPY_OUTCOME_MS);
   };
-  const fixPromptOutcome = copyOutcome["fix-prompt"];
-  const fixPromptInFlight = useRef(false);
-  const [fixScope, setFixScope] = useState<PrFixPromptScope>("all");
-  const [fixFormat, setFixFormat] = useState<PrFixPromptFormat>("markdown");
-  const [fixPromptScopeEmpty, setFixPromptScopeEmpty] = useState(false);
-  const fixScopeKnownEmpty = fixScope === "must-fix" && counts.must_fix === 0;
-  const writeFixPrompt = async (): Promise<void> => {
-    if (fixPromptInFlight.current) return;
-    if (fixScope === "must-fix" && counts.must_fix === 0) {
-      setFixPromptScopeEmpty(true);
-      return;
-    }
-    const clipboard: Clipboard | undefined =
-      typeof navigator === "undefined" ? undefined : navigator.clipboard;
-    if (clipboard === undefined || typeof clipboard.writeText !== "function") {
-      announceCopy("fix-prompt", "failed");
-      return;
-    }
-    fixPromptInFlight.current = true;
-    try {
-      const ref = { owner: pr.owner, repo: pr.repo, number: pr.number };
-      const findings: Array<RecordPageItems["findings"]> = [];
-      let offset = 0;
-      for (let pagesRead = 0; pagesRead < 40 && findings.length < 2000; pagesRead += 1) {
-        const raw = await fetchJson(
-          scopedPullRequestRecordsUrl(apiBase(), scope ?? { kind: "workspace" }, ref, "findings", {
-            offset,
-            limit: 50,
-          }),
-        );
-        const page = parseRecordPage("findings", raw);
-        if (page === null) {
-          announceCopy("fix-prompt", "failed");
-          return;
-        }
-        findings.push(...page.items);
-        offset += page.items.length;
-        if (page.items.length === 0 || findings.length >= page.total) break;
-      }
-      if (!mounted.current) return;
-      const prompt = buildPrFixPrompt({
-        pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha },
-        findings,
-        scope: fixScope,
-        format: fixFormat,
-      });
-      if (prompt === null) {
-        if (fixScope !== "all") {
-          if (mounted.current) setFixPromptScopeEmpty(true);
-        } else {
-          announceCopy("fix-prompt", "failed");
-        }
-        return;
-      }
-      await clipboard.writeText(prompt);
-      setFixPromptScopeEmpty(false);
-      announceCopy("fix-prompt", "copied");
-    } catch {
-      announceCopy("fix-prompt", "failed");
-    } finally {
-      fixPromptInFlight.current = false;
-    }
-  };
+  const [fixDrawerOpen, setFixDrawerOpen] = useState(false);
   const selectFamily = (next: string): void => {
     if (next !== "findings" && next !== "reviews" && next !== "failures") return;
     setFamily(next);
@@ -1144,7 +1088,7 @@ export function PullRequestDetailView({
         <>
           {counts.findings}
           {counts.must_fix > 0 ? (
-            <span className="ml-1 text-(length:--typo-label-12-size) font-normal text-(--text-muted)">
+            <span className="ml-1 whitespace-nowrap text-(length:--typo-label-12-size) font-normal text-(--text-muted)">
               {t(locale, "pullRequests.mustFixNote", { count: counts.must_fix })}
             </span>
           ) : null}
@@ -1212,7 +1156,7 @@ export function PullRequestDetailView({
     <div className="flex flex-col">
       {feedbackNotice == null ? null : <PageNotice kind={feedbackNotice.kind} message={feedbackNotice.message} />}
       <header className="flex flex-col gap-3 border-b border-(--border-subtle) pb-4">
-        <div className="flex flex-wrap items-center gap-2 text-sm">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm">
           <a
             href={githubPullRequestUrl(pr.owner, pr.repo, pr.number)}
             target="_blank"
@@ -1238,24 +1182,69 @@ export function PullRequestDetailView({
               {pr.head_sha.slice(0, 7)}
             </span>
           )}
+          {latestAttribution === "" ? null : (
+            <span
+              data-slot="pr-meta"
+              className="inline-flex flex-wrap items-center gap-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-faint)"
+            >
+              {t(locale, "pullRequests.latestReview")}{" "}
+              <span className="font-mono text-(--text-muted)">{latestAttribution}</span>
+            </span>
+          )}
         </div>
         <h2 className="text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) text-(--text-primary)">
           {pr.title}
         </h2>
-        {latestAttribution === "" ? null : (
-          <div
-            data-slot="pr-meta"
-            className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-faint)"
-          >
-            <span>
-              {t(locale, "pullRequests.latestReview")}{" "}
-              <span className="font-mono text-(--text-muted)">{latestAttribution}</span>
-            </span>
-          </div>
-        )}
       </header>
+      <div
+        data-slot="pr-detail-actionbar"
+        className="mt-(--spacing-2) flex flex-col items-stretch gap-(--spacing-3) border-b border-(--border-subtle) py-(--spacing-3) sm:flex-row sm:items-center sm:justify-between sm:gap-(--spacing-4)"
+      >
+        {actionSlot === undefined ? null : <div className="min-w-0 sm:flex-1">{actionSlot}</div>}
+        {counts.findings > 0 ? (
+          <Button
+            data-slot="copy-fix-prompt"
+            type="button"
+            variant="default"
+            size="sm"
+            className="w-full sm:w-auto"
+            aria-label={t(locale, "pullRequests.fixPrompt.label")}
+            onClick={() => setFixDrawerOpen(true)}
+          >
+            <Copy aria-hidden="true" />
+            {t(locale, "pullRequests.fixPrompt.label")}
+          </Button>
+        ) : null}
+      </div>
       <div className="mt-(--spacing-6)">
-        <MetricBand metrics={metrics} />
+        <div
+          data-slot="metric-band"
+          className="grid grid-cols-2 gap-x-(--spacing-4) gap-y-3 border-t border-(--border-subtle) sm:grid-cols-4"
+        >
+          {metrics.map((metric, index) => (
+            <div
+              key={index}
+              data-slot="metric"
+              className="flex min-w-0 flex-col items-start gap-1 py-(--spacing-3) text-left"
+            >
+              <span
+                data-slot="metric-key"
+                className="whitespace-nowrap text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)"
+              >
+                {metric.key}
+              </span>
+              <span
+                data-slot="metric-value"
+                data-tone={metric.tone}
+                className={`whitespace-nowrap font-mono text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking) font-(weight:--typo-heading-20-weight) tabular-nums${
+                  metric.tone === "danger" ? " text-(--tone-danger-fg)" : ""
+                }`}
+              >
+                {metric.value}
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
       <Tabs value={family} onValueChange={selectFamily} className="mt-(--spacing-6)">
         <div
@@ -1267,7 +1256,7 @@ export function PullRequestDetailView({
           data-slot="record-toolbar"
           className="flex flex-wrap items-center justify-between gap-(--spacing-4)"
         >
-          <TabsList variant="default" aria-label={t(locale, "pullRequests.recordsLabel")} className="min-w-0 max-w-full overflow-x-auto">
+          <TabsList variant="line" aria-label={t(locale, "pullRequests.recordsLabel")} className="min-w-0 max-w-full overflow-x-auto">
           <TabsTrigger
             value="findings"
             aria-label={t(locale, "pullRequests.familyTabName", {
@@ -1316,57 +1305,6 @@ export function PullRequestDetailView({
           </TabsTrigger>
         </TabsList>
           <div className="flex flex-wrap items-center gap-2">
-          {counts.findings > 0 ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                data-slot="copy-fix-prompt"
-                type="button"
-                variant="outline"
-                size="sm"
-                className={cn(
-                  fixPromptOutcome === "failed" && "text-(--tone-danger-fg)",
-                  fixPromptOutcome === "copied" && "text-(--tone-success-fg)",
-                )}
-                aria-label={t(locale, "pullRequests.fixPrompt.label")}
-                disabled={fixScopeKnownEmpty}
-                onClick={writeFixPrompt}
-              >
-                <Copy aria-hidden="true" />
-                {fixPromptOutcome === "copied"
-                  ? t(locale, "pullRequests.fixPrompt.copied")
-                  : fixPromptOutcome === "failed"
-                    ? t(locale, "pullRequests.fixPrompt.failed")
-                    : t(locale, "pullRequests.fixPrompt.label")}
-              </Button>
-              {fixPromptOutcome === undefined ? null : (
-                <span
-                  data-slot="fix-prompt-feedback"
-                  data-outcome={fixPromptOutcome}
-                  role="status"
-                  aria-live="polite"
-                  className={cn(
-                    "text-(length:--typo-label-12-size) leading-(--typo-label-12-line)",
-                    fixPromptOutcome === "copied"
-                      ? "text-(--tone-success-fg)"
-                      : "text-(--tone-danger-fg)",
-                  )}
-                >
-                  {fixPromptOutcome === "copied"
-                    ? t(locale, "pullRequests.fixPrompt.copied")
-                    : t(locale, "pullRequests.fixPrompt.failed")}
-                </span>
-              )}
-              {fixScopeKnownEmpty || fixPromptScopeEmpty ? (
-                <span
-                  data-slot="fix-prompt-scope-hint"
-                  role="status"
-                  className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)"
-                >
-                  {t(locale, "pullRequests.fixPrompt.emptyScope")}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
           {family === "findings" && counts.findings > 0 ? (
             <div data-slot="severity-filter" className="flex items-center gap-2">
               <Select
@@ -1390,50 +1328,6 @@ export function PullRequestDetailView({
                       {t(locale, option.labelKey)}
                     </SelectItem>
                   ))}
-                </SelectContent>
-              </Select>
-            </div>
-          ) : null}
-          {counts.findings > 0 ? (
-            <div data-slot="fix-prompt-options" className="flex flex-wrap items-center gap-2">
-              <Select
-                value={fixScope}
-                onValueChange={(next) => {
-                  setFixScope(next === "must-fix" || next === "should-fix" ? next : "all");
-                  setFixPromptScopeEmpty(false);
-                }}
-              >
-                <SelectTrigger
-                  size="sm"
-                  className="min-w-40 shrink-0"
-                  aria-label={t(locale, "pullRequests.fixPrompt.scopeLabel")}
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">{t(locale, "pullRequests.fixPrompt.scopeAll")}</SelectItem>
-                  <SelectItem value="must-fix">{t(locale, "pullRequests.fixPrompt.scopeMustFix")}</SelectItem>
-                  <SelectItem value="should-fix">{t(locale, "pullRequests.fixPrompt.scopeShouldFix")}</SelectItem>
-                </SelectContent>
-              </Select>
-              <Select
-                value={fixFormat}
-                onValueChange={(next) => {
-                  setFixFormat(next === "checklist" || next === "json" ? next : "markdown");
-                  setFixPromptScopeEmpty(false);
-                }}
-              >
-                <SelectTrigger
-                  size="sm"
-                  className="min-w-40 shrink-0"
-                  aria-label={t(locale, "pullRequests.fixPrompt.formatLabel")}
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="markdown">{t(locale, "pullRequests.fixPrompt.formatMarkdown")}</SelectItem>
-                  <SelectItem value="checklist">{t(locale, "pullRequests.fixPrompt.formatChecklist")}</SelectItem>
-                  <SelectItem value="json">{t(locale, "pullRequests.fixPrompt.formatJson")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -2118,6 +2012,13 @@ export function PullRequestDetailView({
           </aside>
         </div>
       </Tabs>
+      <FixPromptDrawer
+        open={fixDrawerOpen}
+        onOpenChange={setFixDrawerOpen}
+        locale={locale}
+        pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
+        scope={scope}
+      />
     </div>
   );
 }

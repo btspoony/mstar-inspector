@@ -147,6 +147,25 @@ export const en = {
     subtitle:
       "Multi-seat code review in isolated sandboxes, re-verified on every push — with findings ready to hand to your agent.",
     enterDashboard: "Enter Dashboard →",
+    summary: {
+      title: "From review to verified fix",
+      description:
+        "Morning Star Inspector reviews every push in isolated sandboxes and turns findings into clear next steps for your team and coding agents.",
+      items: {
+        review: {
+          title: "Isolated review on every push",
+          body: "Multi-seat review checks each change in a clean sandbox and re-verifies findings as new commits arrive.",
+        },
+        fixPrompt: {
+          title: "Fix prompts ready for agents",
+          body: "Build scoped, copyable prompts from review findings with file context, severity and output format options.",
+        },
+        insights: {
+          title: "Outcomes and credits in one view",
+          body: "Track finding outcomes, recheck results and credit usage across your workspace from Insights.",
+        },
+      },
+    },
   },
   notice: {
     success: {
@@ -794,6 +813,15 @@ export const en = {
       formatChecklist: "Checklist",
       formatJson: "JSON",
       emptyScope: "No findings match the selected scope.",
+      drawerTitle: "Fix Prompt for #{number}",
+      drawerDescription:
+        "Preview the prompt generated from this pull request's findings, then copy it to your coding agent.",
+      copyAction: "Copy Prompt",
+      selectAllAction: "Select all text",
+      selectAllHint: "Prompt text selected — press Ctrl/Cmd+C to copy.",
+      selectFallback: "Clipboard unavailable — the prompt text is selected above, copy it manually.",
+      previewLabel: "Fix prompt preview",
+      loadFailed: "Could not load the findings for this fix prompt.",
     },
     pendingSettlementsTitle: "Pending unknown settlements",
     pendingSettlementsHintHeld:

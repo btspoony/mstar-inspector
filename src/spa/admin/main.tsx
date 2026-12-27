@@ -11,6 +11,7 @@ import {
   type MouseEvent,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { Moon, Sun } from "lucide-react";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 import "../styles/shadcn-theme.css";
@@ -19,6 +20,7 @@ import { otherLocale } from "../shell";
 import { readBoot } from "../boot";
 import { bootstrapSpa } from "../bootstrap";
 import { rememberLocaleChoice } from "../locale-sync";
+import { effectiveTheme, persistTheme, type Theme } from "../theme";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { ADMIN_PAGES, type AdminPageId } from "./pages";
 
@@ -98,6 +100,18 @@ export function App() {
   const boot = readBoot();
   const locale = boot.locale;
   const pathname = useAdminPathname();
+  const [theme, setTheme] = useState<Theme>(() => effectiveTheme());
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  function toggleTheme(): void {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    persistTheme(next);
+  }
+
   const segment = pathname.split("/").filter(Boolean)[1];
   const page =
     ADMIN_PAGES.find((entry) => entry.id === segment) ?? ADMIN_PAGES[0];
@@ -111,23 +125,37 @@ export function App() {
   return (
     <div className="admin">
       <header className="admin-header border-b border-(--border-default)">
-        <div>
-          <h1>{t(locale, "admin.header.title")}</h1>
-          <p className="muted">{boot.login ?? t(locale, "admin.header.signedOut")}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <a href="/dashboard">{t(locale, "admin.header.dashboardLink")}</a>
-          <form
-            className="m-0"
-            method="post"
-            action="/dashboard/locale"
-            onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
-          >
-            <input type="hidden" name="locale" value={otherLocale(locale)} />
-            <button type="submit" className="admin-locale-switch">
-              {t(locale, "nav.language")}
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1>{t(locale, "admin.header.title")}</h1>
+            <p className="muted">{boot.login ?? t(locale, "admin.header.signedOut")}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <a href="/dashboard" className="whitespace-nowrap shrink-0">{t(locale, "admin.header.dashboardLink")}</a>
+            <form
+              className="m-0 shrink-0"
+              method="post"
+              action="/dashboard/locale"
+              onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
+            >
+              <input type="hidden" name="locale" value={otherLocale(locale)} />
+              <button type="submit" className="admin-locale-switch whitespace-nowrap shrink-0">
+                {t(locale, "nav.language")}
+              </button>
+            </form>
+            <button
+              type="button"
+              data-slot="admin-theme-toggle"
+              className="admin-locale-switch shrink-0"
+              onClick={toggleTheme}
+              aria-label={t(locale, "nav.themeToggleAria", {
+                mode: t(locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"),
+                target: t(locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark"),
+              })}
+            >
+              {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
             </button>
-          </form>
+          </div>
         </div>
       </header>
       <nav className="admin-nav">

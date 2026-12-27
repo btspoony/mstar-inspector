@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import type { Window } from "happy-dom";
 import { hasExplicitLocaleCookie } from "../../src/i18n/resolve";
 import {
@@ -122,6 +122,47 @@ describe("locale preference sync", () => {
       expect(calls).toHaveLength(1);
       expect(reloads()).toBe(1);
     } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("a hanging POST aborts after 2000ms, reloads once, and resolves false without throwing", async () => {
+    const { win, cleanup, reloads } = installScopedDom("http://localhost/", []);
+    let observedSignal: AbortSignal | undefined;
+    let aborted = false;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      const { promise, reject } = Promise.withResolvers<Response>();
+      const onAbort = () => {
+        aborted = true;
+        reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+      };
+      if (init?.signal?.aborted) onAbort();
+      else init?.signal?.addEventListener("abort", onAbort, { once: true });
+      return promise;
+    }) as typeof fetch;
+    jest.useFakeTimers();
+    try {
+      win.localStorage.clear();
+      win.sessionStorage.clear();
+      win.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+
+      const pending = syncLocalePreference({ locale: "en" });
+      jest.advanceTimersByTime(1999);
+      expect(aborted).toBe(false);
+      jest.advanceTimersByTime(1);
+
+      expect(observedSignal).toBeDefined();
+      expect(observedSignal?.aborted).toBe(true);
+      expect(aborted).toBe(true);
+      expect(await pending).toBe(false);
+      expect(reloads()).toBe(1);
+
+      jest.advanceTimersByTime(10_000);
+      expect(reloads()).toBe(1);
+    } finally {
+      jest.useRealTimers();
       globalThis.fetch = realFetch;
       cleanup();
     }
