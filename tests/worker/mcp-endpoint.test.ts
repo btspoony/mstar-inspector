@@ -755,7 +755,7 @@ describe("/mcp JSON-RPC protocol", () => {
         "openWorldHint",
         "readOnlyHint",
       ]);
-      expect(tool.annotations, tool.name).toEqual(expectedAnnotations[tool.name]);
+      expect(tool.annotations, tool.name).toEqual(expectedAnnotations[tool.name]!);
     }
   });
 
