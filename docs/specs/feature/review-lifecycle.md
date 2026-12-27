@@ -663,7 +663,7 @@ Runner stdout is the envelope JSON, or — on a wall-clock stop — the single e
 
 ### 7.9 App-owned Check attempt fencing and conclusions
 
-`attempt_key = JSON.stringify([appId,installationId,owner,repo,prNumber,headSha,triggeredBy,action])` with canonical scope strings. `id` is a UUID; `external_id = 'mstar-check:v1:' + id + ':' + generation`. The UUID row binds the entire attempt identity; external IDs never get cleared/reused. GitHub's run name is `mstar-inspector review`; omit details_url entirely.
+`attempt_key = JSON.stringify([appId,installationId,owner,repo,prNumber,headSha,triggeredBy,action])` with canonical scope strings. `id` is a UUID; `external_id = 'mstar-check:v1:' + id + ':' + generation`. The UUID row binds the entire attempt identity; external IDs never get cleared/reused. GitHub's run name is `mstar-inspector review`. The Check Run carries `details_url = ${public_origin}/dashboard/${encodeURIComponent(workspaceRef)}/repos/${encodeURIComponent(targetId)}?tab=pull-requests&pr=${owner}/${repo}/${prNumber}` (no `&rerun=1`, no token, secret or execution state) only when `dashboard.public_origin` is configured, an active `review_targets` row exists for the App and repo (case-insensitive owner/repo, `deleted_at IS NULL`), and either the workspace does not enable `suppress_public_repo_badge` or the PR ledger row proves `repo_private = 1` (fail-closed: a missing, `NULL` or `0` `repo_private` omits the URL). Otherwise the `details_url` property is omitted entirely from the create payload. The resolver is D1-only with zero GitHub API calls and fails open on any lookup fault, so Check creation is never blocked.
 
 ```ts
 export type CheckDesired = 'in_progress' | 'success' | 'neutral' | 'failure';
