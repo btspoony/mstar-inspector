@@ -6,13 +6,15 @@ import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
 import { clearQueryCache } from "../../src/spa/query-cache";
 import { OnboardingPage, onboardingNavigation } from "../../src/spa/pages/OnboardingPage";
-import { TargetsPage } from "../../src/spa/pages/TargetsPage";
+import { TargetDetailPage, TargetsPage } from "../../src/spa/pages/TargetsPage";
 import { WorkspacePlanUsage } from "../../src/spa/pages/WorkspacePlanUsage";
 import { BotsPage } from "../../src/spa/pages/BotsPage";
 import { AppInstallationFlow } from "../../src/spa/pages/AppInstallationFlow";
 import { BotSettingsView } from "../../src/spa/pages/BotSettingsPage";
 import { BotDetailPage } from "../../src/spa/pages/BotDetailPage";
 import { InstalledAppFace } from "../../src/spa/pages/AppDetailPage";
+import { AppsPage } from "../../src/spa/pages/AppsPage";
+import { parseTargetPolicyPayload } from "../../src/spa/pages/TargetSettingsTab";
 import {
   parseBotSettings,
   parseSettings,
@@ -70,7 +72,9 @@ type View =
   | "bot-settings"
   | "bot-detail"
   | "app-detail"
-  | "app-install";
+  | "app-install"
+  | "target-detail"
+  | "apps-list";
 
 type ScenarioId =
   | "free-eligible-3repos"
@@ -108,9 +112,14 @@ const VIEWS: readonly View[] = [
   "bot-detail",
   "app-detail",
   "app-install",
+  "target-detail",
+  "apps-list",
 ];
 
-const view = pick<View>("view", VIEWS, "repos-empty");
+const appCardParam = params.get("appCard");
+const blockedTargets = params.get("targets") === "blocked";
+const sharedUnconfigured = params.get("readiness") === "shared-unconfigured";
+const view = pick<View>("view", VIEWS, appCardParam === "pending-null-slug" ? "apps-list" : "repos-empty");
 const scenario = pick<ScenarioId>("scenario", SCENARIOS, "free-eligible-3repos");
 const theme = pick("theme", ["dark", "light"] as const, "dark");
 const locale = pick("locale", ["en", "zh_CN"] as const, "en") as Locale;
@@ -140,6 +149,7 @@ const APP_ID = 12345;
 const INSTALLATION_ID = 777;
 const BOT_OWNED_ID = "bot-owned-1";
 const BOT_SHARED_ID = "bot-shared";
+const BOT_SHARED_UNCONFIGURED_ID = "bot-shared-unconfigured";
 
 const isMember = scenario === "member-readonly";
 const canManage = !isMember;
@@ -180,6 +190,16 @@ const targetPathAndSearch = ((): string => {
       return `${BASE}/apps/app-row-1?tab=installations&${extra}`;
     case "app-install":
       return `${BASE}/apps?install=${APP_ID}&${extra}`;
+    case "target-detail": {
+      const requestedTab = params.get("tab");
+      const detailTab =
+        requestedTab === "settings" || requestedTab === "insights" || requestedTab === "connection"
+          ? requestedTab
+          : "pull-requests";
+      return `${BASE}/repos/target-1?tab=${detailTab}&${extra}`;
+    }
+    case "apps-list":
+      return `${BASE}/apps?${extra}`;
   }
 })();
 window.history.replaceState(null, "", targetPathAndSearch);
@@ -322,18 +342,30 @@ function ownedChoice(id: string, name: string, ready = true): InstallationBotCho
 
 function setupBots(): InstallationBotChoice[] {
   // B1 listUsableBots serves owned + shared rows with eligible = owned || eligibility.allowed.
-  if (scenario === "self-hosted") {
-    return view === "complete-setup"
-      ? [sharedChoice()]
-      : [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", true), sharedChoice()];
-  }
-  if (scenario === "free-existing-byok") {
-    return [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")];
-  }
-  if (scenario === "pro-topup-240" || scenario === "unlimited") {
-    return [sharedChoice(), ownedChoice(BOT_OWNED_ID, "studio-byok-bot")];
-  }
-  return [sharedChoice()];
+  const base = ((): InstallationBotChoice[] => {
+    if (scenario === "self-hosted") {
+      return view === "complete-setup"
+        ? [sharedChoice()]
+        : [ownedChoice(BOT_OWNED_ID, "studio-byok-bot", true), sharedChoice()];
+    }
+    if (scenario === "free-existing-byok") {
+      return [sharedChoice(), ownedChoice("bot-existing-1", "my-deepseek-bot")];
+    }
+    if (scenario === "pro-topup-240" || scenario === "unlimited") {
+      return [sharedChoice(), ownedChoice(BOT_OWNED_ID, "studio-byok-bot")];
+    }
+    return [sharedChoice()];
+  })();
+  if (!sharedUnconfigured) return base;
+  return [
+    ...base,
+    {
+      ...sharedChoice(),
+      id: BOT_SHARED_UNCONFIGURED_ID,
+      name: "Team Shared Reviewer",
+      readiness: { ready: false, reason: "shared_unconfigured" },
+    },
+  ];
 }
 
 function admitRepositories() {
@@ -394,12 +426,17 @@ function installationStateForSetup(selected: readonly string[]): Record<string, 
     state: "pending",
     next_step: "bots",
     confirmed: false,
-    ready_bot_count: selected.length,
+    ready_bot_count: selected.filter((id) => setupBots().some((bot) => bot.id === id && bot.readiness.ready)).length,
   };
 }
 
 function makeSetupBody(options: { githubAppId?: number; slug?: string; appId?: string } = {}): Record<string, unknown> {
-  const selected = view === "complete-setup" || view === "repos-empty" || view === "app-install" ? [] : selectedSetupBotIds();
+  const selected =
+    sharedUnconfigured && (view === "app-install" || view === "bots-install")
+      ? [...selectedSetupBotIds(), BOT_SHARED_UNCONFIGURED_ID]
+      : view === "complete-setup" || view === "repos-empty" || view === "app-install"
+        ? []
+        : selectedSetupBotIds();
   const body: Record<string, unknown> = {
     app: {
       id: options.appId ?? "app-row-1",
@@ -637,8 +674,16 @@ const availableCard = {
   installation: { state: "not_installed", next_step: "github", confirmed: false, ready_bot_count: 0 },
 };
 
+const pendingAppCard = {
+  ...availableCard,
+  slug: null,
+  installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 0 },
+};
+
 const appsWirePayload = {
-  available_apps: [availableCard],
+  viewer: { login: "synthetic.visual", role },
+  month_plan_rp: null,
+  available_apps: [appCardParam === "pending-null-slug" ? pendingAppCard : availableCard],
   apps: [],
   default_app: {
     bot_id: BOT_SHARED_ID,
@@ -704,6 +749,50 @@ const settingsPayloadForDetail = (() => {
   });
   if (parsed === null) throw new Error("synthetic SettingsPayload fixture failed to parse");
   return parsed;
+})();
+
+const targetPolicyFixture = (() => {
+  const payload = {
+    target: {
+      target_id: "target-1",
+      repo_owner: "acme",
+      repo_name: "repo-1",
+      app_name: "mstar-inspector",
+      app_id: APP_ID,
+      app_avatar_url: null,
+      review_enabled: 1,
+      follow_workspace_defaults: 1,
+      review_drafts: 1,
+    },
+    effective: {
+      trigger_mode: "every_push",
+      review_level: "deep",
+      check_min_score: 45,
+      check_pass_verdicts: ["ship it"],
+      check_pass_verdicts_readable: true,
+      review_drafts: true,
+      review_enabled: true,
+    },
+    defaults: {
+      trigger_mode: "open",
+      review_level: "default",
+      check_min_score: 60,
+      check_pass_verdicts: ["ship it", "blocked"],
+      check_pass_verdicts_readable: true,
+      review_drafts: true,
+      review_enabled: true,
+    },
+    overrides: {
+      trigger_mode: false,
+      review_level: false,
+      check_min_score: false,
+      check_pass_verdicts: false,
+      review_drafts: false,
+      review_enabled: false,
+    },
+  };
+  if (parseTargetPolicyPayload(payload) === null) throw new Error("synthetic target policy fixture failed to parse");
+  return payload;
 })();
 
 let billingRequests = 0;
@@ -790,7 +879,47 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       installation: { state: "installed", next_step: null, confirmed: true, ready_bot_count: botIds.length },
     });
   }
+  if (path.endsWith("/api/targets/target-1/pull-requests")) {
+    return json({ pull_requests: [], repos: ["acme/repo-1"] });
+  }
+  if (path.endsWith("/api/targets/target-1")) return json(targetPolicyFixture);
   if (path.endsWith("/api/targets")) {
+    if (blockedTargets) {
+      return json({
+        targets: [
+          {
+            target_id: "target-1",
+            repo_id: 1,
+            repo_owner: "acme",
+            repo_name: "blocked-repo",
+            bot_id: BOT_SHARED_ID,
+            app_name: "mstar-inspector",
+            review_enabled: 1,
+            follow_workspace_defaults: 1,
+            last_reviewed_at: null,
+            reviews_total: 0,
+            reviews_7d: 0,
+            blocked: true,
+            blocked_reason: "bot_not_shared",
+          },
+          {
+            target_id: "target-2",
+            repo_id: 2,
+            repo_owner: "acme",
+            repo_name: "reviewable-repo",
+            bot_id: BOT_SHARED_ID,
+            app_name: "mstar-inspector",
+            review_enabled: 1,
+            follow_workspace_defaults: 1,
+            last_reviewed_at: null,
+            reviews_total: 0,
+            reviews_7d: 0,
+            blocked: false,
+            blocked_reason: null,
+          },
+        ],
+      });
+    }
     if (setupCompleteRequests === 0) return json({ targets: [] });
     return json({
       targets: admitRepositories().slice(0, 3).map((repo, index) => ({
@@ -915,6 +1044,18 @@ function SurfaceBody({ landed }: { landed: string | null }) {
             onClose={() => {}}
             onInstalled={() => {}}
           />
+        </div>
+      );
+    case "target-detail":
+      return (
+        <div data-overflow-probe="target-detail" className="flex min-w-0 flex-col gap-6">
+          <TargetDetailPage boot={boot} targetId="target-1" />
+        </div>
+      );
+    case "apps-list":
+      return (
+        <div data-overflow-probe="apps-list" className="flex min-w-0 flex-col gap-6">
+          <AppsPage boot={boot} />
         </div>
       );
   }
