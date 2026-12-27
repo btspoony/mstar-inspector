@@ -216,6 +216,79 @@ describe("QualityMetricsSection static render", () => {
       expect(container.textContent).toContain(t("zh_CN", "insights.quality.emptyBots"));
     });
   });
+
+  test("renders Precision KPI and Top False-Positive Categories table when feedback_summary is present", async () => {
+    const metrics: QualityMetrics = {
+      ...METRICS,
+      feedback_summary: {
+        total_feedback: 12,
+        helpful_count: 6,
+        false_positive_count: 4,
+        intentional_count: 1,
+        noisy_style_count: 1,
+        precision_rate: 0.6,
+        top_false_positive_categories: [
+          { category: "correctness", count: 3 },
+          { category: "nit-style", count: 1 },
+        ],
+      },
+    };
+    for (const locale of ["en", "zh_CN"] as const) {
+      const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale, metrics }));
+      await withMarkup(html, (container) => {
+        const kpis = container.querySelectorAll('[data-slot="insights-quality-kpi"]');
+        expect(kpis).toHaveLength(5);
+        expect(kpis[4]?.textContent).toContain(t(locale, "insights.quality.precision"));
+        expect(kpis[4]?.textContent).toContain("60.0%");
+        expect(kpis[4]?.textContent).toContain(
+          t(locale, "insights.quality.precisionContext", { helpful: 6, falsePositive: 4, noisy: 1, intentional: 1 }),
+        );
+        const section = container.querySelector('[data-slot="insights-quality-false-positive-categories"]');
+        expect(section).not.toBeNull();
+        expect(section?.textContent).toContain(t(locale, "insights.quality.falsePositiveHeading"));
+        expect(rowsOf(container, '[data-slot="insights-quality-false-positive-categories"] tbody tr')).toEqual([
+          ["correctness", "3"],
+          ["nit-style", "1"],
+        ]);
+        expect(container.querySelectorAll("table")).toHaveLength(4);
+      });
+    }
+  });
+
+  test("renders — for null precision_rate and the explicit empty state for zero categories", async () => {
+    const metrics: QualityMetrics = {
+      ...METRICS,
+      feedback_summary: {
+        total_feedback: 0,
+        helpful_count: 0,
+        false_positive_count: 0,
+        intentional_count: 0,
+        noisy_style_count: 0,
+        precision_rate: null,
+        top_false_positive_categories: [],
+      },
+    };
+    const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale: "en", metrics }));
+    await withMarkup(html, (container) => {
+      const kpis = container.querySelectorAll('[data-slot="insights-quality-kpi"]');
+      expect(kpis).toHaveLength(5);
+      expect(kpis[4]?.textContent).toContain("—");
+      const section = container.querySelector('[data-slot="insights-quality-false-positive-categories"]');
+      expect(section?.querySelectorAll("table")).toHaveLength(0);
+      expect(section?.textContent).toContain(t("en", "insights.quality.emptyFalsePositiveCategories"));
+    });
+  });
+
+  test("zh-CN quality KPI labels use 已解决率 and 驳回率", async () => {
+    expect(t("zh_CN", "insights.quality.addressedRate")).toBe("已解决率");
+    expect(t("zh_CN", "insights.quality.dismissalRate")).toBe("驳回率");
+    const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale: "zh_CN", metrics: METRICS }));
+    await withMarkup(html, (container) => {
+      const kpis = container.querySelectorAll('[data-slot="insights-quality-kpi"]');
+      expect(kpis[0]?.textContent).toContain("已解决率");
+      expect(kpis[1]?.textContent).toContain("驳回率");
+    });
+  });
 });
 
 describe("AppInsightsTab quality_metrics wiring", () => {

@@ -713,6 +713,20 @@ export function QualityMetricsSection({
       detail: null,
     },
   ];
+  const feedbackSummary = metrics.feedback_summary;
+  if (feedbackSummary !== undefined) {
+    kpis.push({
+      label: t(locale, "insights.quality.precision"),
+      value: formatRate(feedbackSummary.precision_rate),
+      context: t(locale, "insights.quality.precisionContext", {
+        helpful: feedbackSummary.helpful_count,
+        falsePositive: feedbackSummary.false_positive_count,
+        noisy: feedbackSummary.noisy_style_count,
+        intentional: feedbackSummary.intentional_count,
+      }),
+      detail: null,
+    });
+  }
   const categoryColumns: DataTableColumn<QualityMetrics["top_categories"][number]>[] = [
     { header: t(locale, "insights.quality.category"), cell: (row) => row.category },
     { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.count, align: "right" },
@@ -798,6 +812,26 @@ export function QualityMetricsSection({
             empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyBots")}</p>}
           />
         </section>
+        {feedbackSummary === undefined ? null : (
+          <section
+            data-slot="insights-quality-false-positive-categories"
+            className="flex flex-col gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 last:pb-0"
+          >
+            <h3 className="text-sm font-medium text-(--text-primary)">
+              {t(locale, "insights.quality.falsePositiveHeading")}
+            </h3>
+            <DataTable
+              columns={categoryColumns}
+              rows={feedbackSummary.top_false_positive_categories}
+              rowKey={(row) => row.category}
+              empty={
+                <p className="text-sm text-(--text-muted)">
+                  {t(locale, "insights.quality.emptyFalsePositiveCategories")}
+                </p>
+              }
+            />
+          </section>
+        )}
       </FlowSection>
     </div>
   );

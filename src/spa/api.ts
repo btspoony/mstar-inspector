@@ -219,3 +219,16 @@ export async function postJson(url: string, body: unknown): Promise<{ status: nu
   invalidateAfterMutation(url, res.status);
   return { status: res.status, body: text };
 }
+
+export async function deleteJson(url: string): Promise<{ status: number; body: string }> {
+  const res = await fetch(url, {
+    method: "DELETE",
+    credentials: "same-origin",
+    redirect: "manual",
+    headers: { Accept: "application/json" },
+  });
+  handleRedirect(res);
+  const text = await res.text();
+  invalidateAfterMutation(url, res.status);
+  return { status: res.status, body: text };
+}

@@ -6,6 +6,7 @@ import { t } from "../../i18n";
 import {
   Button,
   cn,
+  Input,
   Select,
   SelectContent,
   SelectItem,
@@ -18,7 +19,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@design-system";
-import { ApiError, fetchJson, postJson } from "../api";
+import { ApiError, deleteJson, fetchJson, postJson } from "../api";
 import { cachedApiJson, invalidateApiPrefix } from "../query-cache";
 import { readBoot, type SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
@@ -34,13 +35,23 @@ import {
   githubCommitUrl,
   githubPullRequestUrl,
   githubRepoUrl,
+  parseFindingFeedback,
+  parseFindingFeedbackList,
+  parsePromoteFeedbackResult,
   parsePullRequestDetail,
   parseRecordPage,
   pullRequestStatePill,
   readScopeKey,
+  scopedFeedbackPromoteUrl,
+  scopedFindingFeedbackUrl,
   scopedPullRequestDetailUrl,
+  scopedPullRequestFeedbackUrl,
   scopedPullRequestRecordsUrl,
+  type FindingFeedback,
+  type FindingFeedbackSignal,
   type PendingUnknownSettlement,
+  type PromotionKind,
+  type PromotionScope,
   type PullRequestDetail,
   type PullRequestRef,
   type ReadScope,
@@ -217,6 +228,269 @@ function DroppedNote({
     </span>
   );
 }
+
+type FeedbackToggleHandler = (reviewFindingId: string, signal: FindingFeedbackSignal) => void;
+type FeedbackPromoteInput = {
+  scope: PromotionScope;
+  kind: PromotionKind;
+  value: string;
+  targetId?: string;
+};
+type FeedbackPromoteHandler = (
+  feedback: FindingFeedback,
+  input: FeedbackPromoteInput,
+) => Promise<boolean> | boolean | void;
+
+const FEEDBACK_SIGNAL_OPTIONS = [
+  { signal: "helpful", labelKey: "pullRequests.feedback.helpful" },
+  { signal: "false_positive", labelKey: "pullRequests.feedback.falsePositive" },
+  { signal: "intentional", labelKey: "pullRequests.feedback.intentional" },
+  { signal: "noisy_style", labelKey: "pullRequests.feedback.noisy" },
+] as const;
+
+function promoteDraftValue(kind: PromotionKind, feedback: FindingFeedback, fallbackFilePath: string): string {
+  if (kind === "path_ignore") return feedback.filePath ?? fallbackFilePath;
+  return `Stop flagging "${feedback.category ?? ""}" findings unless they introduce a concrete defect.`;
+}
+
+function FindingFeedbackPromotePanel({
+  locale,
+  feedback,
+  fallbackFilePath,
+  readScope,
+  onPromote,
+  onClose,
+}: {
+  locale: SpaBoot["locale"];
+  feedback: FindingFeedback;
+  fallbackFilePath: string;
+  readScope?: ReadScope;
+  onPromote?: FeedbackPromoteHandler;
+  onClose: () => void;
+}) {
+  const defaultKind: PromotionKind =
+    feedback.category !== null && feedback.category !== "" ? "custom_rule" : "path_ignore";
+  const promoteTargetId =
+    feedback.targetId ?? (readScope?.kind === "target" ? readScope.targetId : undefined);
+  const hasTarget = promoteTargetId !== undefined && promoteTargetId !== "";
+  const [kind, setKind] = useState<PromotionKind>(defaultKind);
+  const [value, setValue] = useState<string>(() =>
+    promoteDraftValue(defaultKind, feedback, fallbackFilePath),
+  );
+  const [promoteScope, setPromoteScope] = useState<PromotionScope>(
+    readScope?.kind === "target" && hasTarget ? "target" : "workspace",
+  );
+  const [submitting, setSubmitting] = useState(false);
+  const canSubmit =
+    !submitting && value.trim() !== "" && (promoteScope !== "target" || hasTarget);
+
+  const submit = async (): Promise<void> => {
+    if (!canSubmit) return;
+    setSubmitting(true);
+    try {
+      const ok = await onPromote?.(feedback, {
+        scope: promoteScope,
+        ...(promoteScope === "target" && hasTarget ? { targetId: promoteTargetId } : {}),
+        kind,
+        value,
+      });
+      if (ok !== false) onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      data-slot="finding-feedback-promote-panel"
+      className="flex flex-col gap-3 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3"
+    >
+      <h4 className="text-xs font-medium text-(--text-primary)">
+        {t(locale, "pullRequests.feedback.promotePanelTitle")}
+      </h4>
+      <div className="flex flex-wrap gap-3">
+        <div className="flex flex-col gap-1 text-xs text-(--text-muted)">
+          <span>{t(locale, "pullRequests.feedback.promoteKind")}</span>
+          <Select
+            value={kind}
+            onValueChange={(next) => {
+              const nextKind = next === "path_ignore" ? "path_ignore" : "custom_rule";
+              setKind(nextKind);
+              setValue(promoteDraftValue(nextKind, feedback, fallbackFilePath));
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              aria-label={t(locale, "pullRequests.feedback.promoteKind")}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="custom_rule">
+                {t(locale, "pullRequests.feedback.promoteKindCustomRule")}
+              </SelectItem>
+              <SelectItem value="path_ignore">
+                {t(locale, "pullRequests.feedback.promoteKindPathIgnore")}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex flex-col gap-1 text-xs text-(--text-muted)">
+          <span>{t(locale, "pullRequests.feedback.promoteScope")}</span>
+          <Select
+            value={promoteScope}
+            onValueChange={(next) => setPromoteScope(next === "target" ? "target" : "workspace")}
+          >
+            <SelectTrigger
+              size="sm"
+              aria-label={t(locale, "pullRequests.feedback.promoteScope")}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="workspace">
+                {t(locale, "pullRequests.feedback.promoteScopeWorkspace")}
+              </SelectItem>
+              {hasTarget ? (
+                <SelectItem value="target">
+                  {t(locale, "pullRequests.feedback.promoteScopeTarget")}
+                </SelectItem>
+              ) : null}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+      <label className="flex flex-col gap-1 text-xs text-(--text-muted)">
+        <span>{t(locale, "pullRequests.feedback.promoteValue")}</span>
+        {kind === "custom_rule" ? (
+          <textarea
+            rows={3}
+            value={value}
+            data-slot="finding-feedback-promote-value"
+            onChange={(event) => setValue(event.target.value)}
+            className="w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--tone-accent-fg)"
+          />
+        ) : (
+          <Input
+            value={value}
+            data-slot="finding-feedback-promote-value"
+            onChange={(event) => setValue(event.target.value)}
+          />
+        )}
+      </label>
+      <div className="flex items-center gap-2">
+        <Button
+          type="button"
+          size="sm"
+          disabled={!canSubmit}
+          status={submitting ? "loading" : undefined}
+          onClick={() => void submit()}
+        >
+          {t(locale, "pullRequests.feedback.promoteSubmit")}
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={submitting}
+          onClick={onClose}
+        >
+          {t(locale, "pullRequests.feedback.promoteCancel")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function FindingFeedbackControls({
+  locale,
+  reviewFindingId,
+  filePath,
+  feedback,
+  busy,
+  canManage,
+  readScope,
+  onToggle,
+  onPromote,
+}: {
+  locale: SpaBoot["locale"];
+  reviewFindingId: string;
+  filePath: string;
+  feedback?: FindingFeedback;
+  busy: boolean;
+  canManage: boolean;
+  readScope?: ReadScope;
+  onToggle?: FeedbackToggleHandler;
+  onPromote?: FeedbackPromoteHandler;
+}) {
+  const [panelOpen, setPanelOpen] = useState(false);
+  const activeSignal = feedback?.signal;
+  const negativeActive =
+    activeSignal === "false_positive" ||
+    activeSignal === "intentional" ||
+    activeSignal === "noisy_style";
+  return (
+    <div data-slot="finding-feedback" className="flex w-full flex-col gap-2 pt-1">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {FEEDBACK_SIGNAL_OPTIONS.map((option) => {
+          const active = activeSignal === option.signal;
+          return (
+            <Button
+              key={option.signal}
+              type="button"
+              variant={active ? "outline" : "ghost"}
+              size="xs"
+              data-slot="finding-feedback-signal"
+              data-signal={option.signal}
+              aria-pressed={active}
+              disabled={busy || !canManage}
+              onClick={() => onToggle?.(reviewFindingId, option.signal)}
+            >
+              {t(locale, option.labelKey)}
+            </Button>
+          );
+        })}
+        {canManage === false ? (
+          <span data-slot="finding-feedback-readonly" className="ml-1 inline-flex">
+            <StatusBadge tone="neutral" strength="quiet">
+              {t(locale, "pullRequests.feedback.readonly")}
+            </StatusBadge>
+          </span>
+        ) : null}
+        {canManage && negativeActive ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className="ml-1"
+            data-slot="finding-feedback-promote"
+            aria-expanded={panelOpen}
+            onClick={() => setPanelOpen((open) => !open)}
+          >
+            {t(locale, "pullRequests.feedback.promote")}
+          </Button>
+        ) : null}
+        {feedback?.promotedAt != null ? (
+          <span data-slot="finding-feedback-promoted" className="ml-1 inline-flex">
+            <StatusBadge tone="accent" strength="quiet">
+              {t(locale, "pullRequests.feedback.promoted")}
+            </StatusBadge>
+          </span>
+        ) : null}
+      </div>
+      {panelOpen && feedback !== undefined ? (
+        <FindingFeedbackPromotePanel
+          locale={locale}
+          feedback={feedback}
+          fallbackFilePath={filePath}
+          readScope={readScope}
+          onPromote={onPromote}
+          onClose={() => setPanelOpen(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
 /**
  * The in-place detail face. Its read state lives HERE rather than in the tab,
  * so unmounting discards it: the tab renders this node only while a pr is
@@ -273,6 +547,13 @@ export function PullRequestDetail({
   const [rerunBusy, setRerunBusy] = useState(false);
   const [rerunNotice, setRerunNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const rerunInFlight = useRef(false);
+  const [feedback, setFeedback] = useState<FindingFeedback[]>([]);
+  const [feedbackBusy, setFeedbackBusy] = useState<Readonly<Record<string, boolean>>>({});
+  const [feedbackNotice, setFeedbackNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
+  const feedbackRef = useRef<FindingFeedback[]>(feedback);
+  feedbackRef.current = feedback;
+  const feedbackInFlight = useRef<Set<string>>(new Set());
+  const promoteInFlight = useRef<Set<string>>(new Set());
   const aliveRef = useRef(true);
   useEffect(() => {
     aliveRef.current = true;
@@ -370,6 +651,124 @@ export function PullRequestDetail({
       cancelled = true;
     };
   }, [scopeKey, prKey, owner, repo, number, nonce, locale]);
+  useEffect(() => {
+    let cancelled = false;
+    setFeedback([]);
+    fetchJson(scopedPullRequestFeedbackUrl(apiBase(), scope, { owner, repo, number }))
+      .then((raw) => {
+        if (cancelled) return;
+        const items = parseFindingFeedbackList(raw);
+        if (items !== null) setFeedback(items);
+      })
+      .catch(() => {
+        // Feedback is additive; a failed read never blocks the PR detail page.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scopeKey, prKey, owner, repo, number]);
+  const toggleFeedback = async (reviewFindingId: string, signal: FindingFeedbackSignal): Promise<void> => {
+    if (feedbackInFlight.current.has(reviewFindingId)) return;
+    const active = feedbackRef.current.some(
+      (item) => item.reviewFindingId === reviewFindingId && item.signal === signal,
+    );
+    feedbackInFlight.current.add(reviewFindingId);
+    setFeedbackBusy((previous) => ({ ...previous, [reviewFindingId]: true }));
+    setFeedbackNotice(null);
+    const url = scopedFindingFeedbackUrl(apiBase(), reviewFindingId);
+    try {
+      if (active) {
+        const { status } = await deleteJson(url);
+        if (status < 200 || status >= 300) throw new Error(`feedback delete failed: ${status}`);
+        if (aliveRef.current) {
+          setFeedback((previous) => previous.filter((item) => item.reviewFindingId !== reviewFindingId));
+        }
+      } else {
+        const { status, body } = await postJson(url, { signal });
+        let parsed: unknown = null;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          parsed = null;
+        }
+        const row =
+          status >= 200 && status < 300 && typeof parsed === "object" && parsed !== null
+            ? parseFindingFeedback((parsed as Record<string, unknown>).feedback)
+            : null;
+        if (row === null) throw new Error(`feedback post failed: ${status}`);
+        if (aliveRef.current) {
+          setFeedback((previous) => [
+            ...previous.filter((item) => item.reviewFindingId !== row.reviewFindingId),
+            row,
+          ]);
+        }
+      }
+    } catch {
+      if (aliveRef.current) {
+        setFeedbackNotice({ kind: "error", message: t(locale, "pullRequests.feedback.recordFailed") });
+      }
+    } finally {
+      feedbackInFlight.current.delete(reviewFindingId);
+      if (aliveRef.current) {
+        setFeedbackBusy((previous) => {
+          const next = { ...previous };
+          delete next[reviewFindingId];
+          return next;
+        });
+      }
+    }
+  };
+  const promoteFeedback = async (
+    row: FindingFeedback,
+    input: FeedbackPromoteInput,
+  ): Promise<boolean> => {
+    if (promoteInFlight.current.has(row.id)) return false;
+    promoteInFlight.current.add(row.id);
+    try {
+      const { status, body } = await postJson(scopedFeedbackPromoteUrl(apiBase()), {
+        scope: input.scope,
+        ...(input.scope === "target" && input.targetId !== undefined ? { target_id: input.targetId } : {}),
+        kind: input.kind,
+        value: input.value,
+        feedback_ids: [row.id],
+      });
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        parsed = null;
+      }
+      const result =
+        status >= 200 && status < 300 ? parsePromoteFeedbackResult(parsed) : null;
+      if (result === null) throw new Error(`feedback promote failed: ${status}`);
+      if (aliveRef.current) {
+        const now = new Date().toISOString();
+        setFeedback((previous) =>
+          previous.map((item) =>
+            item.id === row.id
+              ? {
+                  ...item,
+                  promotedAt: now,
+                  promotedKind: input.kind,
+                  promotedValue: result.value,
+                  promotedScope: input.scope,
+                  updatedAt: now,
+                }
+              : item,
+          ),
+        );
+        setFeedbackNotice({ kind: "success", message: t(locale, "pullRequests.feedback.promoteSuccess") });
+      }
+      return true;
+    } catch {
+      if (aliveRef.current) {
+        setFeedbackNotice({ kind: "error", message: t(locale, "pullRequests.feedback.promoteFailed") });
+      }
+      return false;
+    } finally {
+      promoteInFlight.current.delete(row.id);
+    }
+  };
   const retry = (): void => {
     setRead({ pr: prKey, kind: "loading" });
     setNonce((value) => value + 1);
@@ -521,6 +920,11 @@ export function PullRequestDetail({
             planId={planId}
             canManage={canManage}
             onOpenTopUp={onOpenTopUp}
+            feedback={feedback}
+            feedbackBusy={feedbackBusy}
+            onToggleFeedback={(reviewFindingId, signal) => void toggleFeedback(reviewFindingId, signal)}
+            onPromoteFeedback={promoteFeedback}
+            feedbackNotice={feedbackNotice}
           />
         ) : current !== null && current.kind === "error" ? (
           <ErrorState locale={locale} onRetry={retry} />
@@ -573,6 +977,11 @@ export function PullRequestDetailView({
   planId,
   canManage,
   onOpenTopUp,
+  feedback,
+  feedbackBusy,
+  onToggleFeedback,
+  onPromoteFeedback,
+  feedbackNotice,
 }: {
   locale: SpaBoot["locale"];
   detail: PullRequestDetail;
@@ -584,6 +993,11 @@ export function PullRequestDetailView({
   planId?: string | null;
   canManage?: boolean;
   onOpenTopUp?: (options?: { returnPath?: string }) => void;
+  feedback?: FindingFeedback[];
+  feedbackBusy?: Readonly<Record<string, boolean>>;
+  onToggleFeedback?: FeedbackToggleHandler;
+  onPromoteFeedback?: FeedbackPromoteHandler;
+  feedbackNotice?: { kind: NoticeKind; message: string } | null;
 }) {
   const billingContext = useOptionalWorkspaceBilling();
   const rescueDeploymentMode = deploymentMode ?? billingContext?.deploymentMode;
@@ -780,6 +1194,7 @@ export function PullRequestDetailView({
   );
   return (
     <div className="flex flex-col">
+      {feedbackNotice == null ? null : <PageNotice kind={feedbackNotice.kind} message={feedbackNotice.message} />}
       <header className="flex flex-col gap-3 border-b border-(--border-subtle) pb-4">
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <a
@@ -1018,7 +1433,7 @@ export function PullRequestDetailView({
                               >
                                 {finding.body}
                               </p>
-                              <div data-slot="finding-actions" className="flex items-center gap-2">
+                              <div data-slot="finding-actions" className="flex flex-wrap items-center gap-2">
                                 <Button
                                   type="button"
                                   variant="ghost"
@@ -1041,6 +1456,19 @@ export function PullRequestDetailView({
                                   <span data-slot="finding-round" className={cn(ROUND_CHIP, "ml-auto")}>
                                     {t(locale, "pullRequests.reviewRound", { round: finding.review_round })}
                                   </span>
+                                )}
+                                {finding.review_finding_id === undefined || finding.review_finding_id === "" ? null : (
+                                  <FindingFeedbackControls
+                                    locale={locale}
+                                    reviewFindingId={finding.review_finding_id}
+                                    filePath={finding.file_path}
+                                    feedback={feedback?.find((item) => item.reviewFindingId === finding.review_finding_id)}
+                                    busy={feedbackBusy?.[finding.review_finding_id] === true}
+                                    canManage={rescueCanManage}
+                                    readScope={scope}
+                                    onToggle={onToggleFeedback}
+                                    onPromote={onPromoteFeedback}
+                                  />
                                 )}
                               </div>
                             </li>

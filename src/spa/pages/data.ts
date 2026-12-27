@@ -1765,6 +1765,66 @@ export type PullRequestFinding = {
   line: number | null;
   body: string;
   review_round: number | null;
+  review_finding_id?: string;
+};
+
+export type FindingFeedbackSignal = "helpful" | "false_positive" | "intentional" | "noisy_style";
+export type PromotionKind = "custom_rule" | "path_ignore";
+export type PromotionScope = "workspace" | "target";
+
+export type FindingFeedback = {
+  id: string;
+  workspaceId: string;
+  targetId: string;
+  reviewFindingId: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  findingId: string;
+  signal: FindingFeedbackSignal;
+  note: string | null;
+  category: string | null;
+  filePath: string | null;
+  mergeClass: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
+  updatedAt: string;
+  promotedAt: string | null;
+  promotedKind: PromotionKind | null;
+  promotedValue: string | null;
+  promotedScope: PromotionScope | null;
+};
+
+export type PathIgnoreCandidate = {
+  kind: "path_ignore";
+  key: string;
+  filePath: string;
+  count: number;
+  feedbackIds: string[];
+  signals: FindingFeedbackSignal[];
+};
+
+export type CustomRuleCandidate = {
+  kind: "custom_rule";
+  key: string;
+  category: string;
+  mergeClass: string | null;
+  count: number;
+  feedbackIds: string[];
+  sampleNotes: string[];
+  draftRuleText: string;
+};
+
+export type FeedbackCandidates = {
+  path_ignore: PathIgnoreCandidate[];
+  custom_rule: CustomRuleCandidate[];
+};
+
+export type PromoteFeedbackResult = {
+  value: string;
+  feedback_updated: number;
+  rules: Record<string, unknown>;
 };
 /** The PR detail payload's record totals — one number per record family, plus
  * the PR's own must-fix tally (the family dot's source, page-independent). */
@@ -1934,7 +1994,7 @@ function parsePendingUnknownSettlement(value: unknown): PendingUnknownSettlement
     inflight_expires_at: typeof value.inflight_expires_at === "string" ? value.inflight_expires_at : null,
   };
 }
-function parsePullRequestFinding(value: unknown): PullRequestFinding | null {
+export function parsePullRequestFinding(value: unknown): PullRequestFinding | null {
   if (!isRecord(value)) return null;
   if (typeof value.finding_id !== "string") return null;
   if (typeof value.line !== "number" && value.line !== null) return null;
@@ -1946,7 +2006,134 @@ function parsePullRequestFinding(value: unknown): PullRequestFinding | null {
     line: value.line,
     body: typeof value.body === "string" ? value.body : "",
     review_round: positiveInteger(value.review_round),
+    ...(typeof value.review_finding_id === "string" ? { review_finding_id: value.review_finding_id } : {}),
   };
+}
+
+function isFeedbackSignal(value: unknown): value is FindingFeedbackSignal {
+  return value === "helpful" || value === "false_positive" || value === "intentional" || value === "noisy_style";
+}
+
+function isPromotionKind(value: unknown): value is PromotionKind {
+  return value === "custom_rule" || value === "path_ignore";
+}
+
+function isPromotionScope(value: unknown): value is PromotionScope {
+  return value === "workspace" || value === "target";
+}
+
+function nullableString(value: unknown): string | null | undefined {
+  return value === null ? null : typeof value === "string" ? value : undefined;
+}
+
+function stringList(value: unknown): string[] | null {
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) return null;
+  return value as string[];
+}
+
+export function parseFindingFeedback(value: unknown): FindingFeedback | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.id !== "string" ||
+    typeof value.workspaceId !== "string" ||
+    typeof value.targetId !== "string" ||
+    typeof value.reviewFindingId !== "string" ||
+    typeof value.owner !== "string" ||
+    typeof value.repo !== "string" ||
+    typeof value.prNumber !== "number" ||
+    !Number.isFinite(value.prNumber) ||
+    typeof value.findingId !== "string" ||
+    !isFeedbackSignal(value.signal) ||
+    typeof value.createdBy !== "string" ||
+    typeof value.createdAt !== "string" ||
+    typeof value.updatedBy !== "string" ||
+    typeof value.updatedAt !== "string"
+  ) {
+    return null;
+  }
+  const note = nullableString(value.note);
+  const category = nullableString(value.category);
+  const filePath = nullableString(value.filePath);
+  const mergeClass = nullableString(value.mergeClass);
+  const promotedAt = nullableString(value.promotedAt);
+  const promotedValue = nullableString(value.promotedValue);
+  const promotedKind = value.promotedKind === null ? null : isPromotionKind(value.promotedKind) ? value.promotedKind : undefined;
+  const promotedScope = value.promotedScope === null ? null : isPromotionScope(value.promotedScope) ? value.promotedScope : undefined;
+  if (
+    note === undefined ||
+    category === undefined ||
+    filePath === undefined ||
+    mergeClass === undefined ||
+    promotedAt === undefined ||
+    promotedKind === undefined ||
+    promotedValue === undefined ||
+    promotedScope === undefined
+  ) {
+    return null;
+  }
+  return {
+    id: value.id,
+    workspaceId: value.workspaceId,
+    targetId: value.targetId,
+    reviewFindingId: value.reviewFindingId,
+    owner: value.owner,
+    repo: value.repo,
+    prNumber: value.prNumber,
+    findingId: value.findingId,
+    signal: value.signal,
+    note,
+    category,
+    filePath,
+    mergeClass,
+    createdBy: value.createdBy,
+    createdAt: value.createdAt,
+    updatedBy: value.updatedBy,
+    updatedAt: value.updatedAt,
+    promotedAt,
+    promotedKind,
+    promotedValue,
+    promotedScope,
+  };
+}
+
+export function parseFindingFeedbackList(data: unknown): FindingFeedback[] | null {
+  if (!isRecord(data) || !Array.isArray(data.items)) return null;
+  return data.items.map(parseFindingFeedback).filter(present);
+}
+
+function parsePathIgnoreCandidate(value: unknown): PathIgnoreCandidate | null {
+  if (!isRecord(value) || value.kind !== "path_ignore") return null;
+  if (typeof value.key !== "string" || typeof value.filePath !== "string" || typeof value.count !== "number") return null;
+  const feedbackIds = stringList(value.feedbackIds);
+  if (feedbackIds === null || !Array.isArray(value.signals) || !value.signals.every(isFeedbackSignal)) return null;
+  return { kind: "path_ignore", key: value.key, filePath: value.filePath, count: value.count, feedbackIds, signals: value.signals };
+}
+
+function parseCustomRuleCandidate(value: unknown): CustomRuleCandidate | null {
+  if (!isRecord(value) || value.kind !== "custom_rule") return null;
+  if (typeof value.key !== "string" || typeof value.category !== "string" || typeof value.count !== "number" || typeof value.draftRuleText !== "string") {
+    return null;
+  }
+  const mergeClass = nullableString(value.mergeClass);
+  const feedbackIds = stringList(value.feedbackIds);
+  const sampleNotes = stringList(value.sampleNotes);
+  if (mergeClass === undefined || feedbackIds === null || sampleNotes === null) return null;
+  return { kind: "custom_rule", key: value.key, category: value.category, mergeClass, count: value.count, feedbackIds, sampleNotes, draftRuleText: value.draftRuleText };
+}
+
+export function parseFeedbackCandidates(data: unknown): FeedbackCandidates | null {
+  if (!isRecord(data) || !Array.isArray(data.path_ignore) || !Array.isArray(data.custom_rule)) return null;
+  return {
+    path_ignore: data.path_ignore.map(parsePathIgnoreCandidate).filter(present),
+    custom_rule: data.custom_rule.map(parseCustomRuleCandidate).filter(present),
+  };
+}
+
+export function parsePromoteFeedbackResult(data: unknown): PromoteFeedbackResult | null {
+  if (!isRecord(data) || typeof data.value !== "string" || typeof data.feedback_updated !== "number" || !Number.isFinite(data.feedback_updated) || !isRecord(data.rules)) {
+    return null;
+  }
+  return { value: data.value, feedback_updated: data.feedback_updated, rules: data.rules };
 }
 function present<T>(value: T | null): value is T {
   return value !== null;
@@ -2120,6 +2307,23 @@ export function scopedPullRequestDetailUrl(
   ref: PullRequestRef,
 ): string {
   return `${base}${scopePath(scope)}/pull-requests/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/${ref.number}`;
+}
+export function scopedPullRequestFeedbackUrl(
+  base: string,
+  scope: ReadScope,
+  ref: PullRequestRef,
+): string {
+  return `${scopedPullRequestDetailUrl(base, scope, ref)}/feedback`;
+}
+export function scopedFindingFeedbackUrl(base: string, reviewFindingId: string): string {
+  return `${base}/api/findings/${encodeURIComponent(reviewFindingId)}/feedback`;
+}
+export function scopedFeedbackCandidatesUrl(base: string, scope: ReadScope, limit?: number): string {
+  const path = `${base}${scopePath(scope)}/feedback/candidates`;
+  return limit === undefined ? path : `${path}?limit=${encodeURIComponent(String(limit))}`;
+}
+export function scopedFeedbackPromoteUrl(base: string): string {
+  return `${base}/api/feedback/promote`;
 }
 /**
  * The findings filter's catch-all choice: the rows whose `mergeClass` is

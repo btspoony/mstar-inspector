@@ -365,6 +365,9 @@ export function detailFetch(sceneFor: (targetId: string) => DetailScene): { fetc
         limit: applied,
       });
     }
+    if (/\/api\/(?:targets\/[^/]+\/)?pull-requests\/[^/]+\/[^/]+\/\d+\/feedback$/.test(url.pathname)) {
+      return jsonResponse({ items: [] });
+    }
     if (/\/api\/(?:targets\/[^/]+\/)?pull-requests\/[^/]+\/[^/]+\/\d+$/.test(url.pathname)) {
       return jsonResponse(sceneValue.detail);
     }
@@ -454,7 +457,7 @@ export async function mountTabWithGatedFetch(initialPr: string) {
   const fetches: string[] = [];
   const gatedFetch = (async (input: unknown) => {
     const url = String(input);
-    if (/\/(findings|reviews|failures)\?/.test(url)) {
+    if (/\/(findings|reviews|failures)\?/.test(url) || /\/pull-requests\/[^/]+\/[^/]+\/\d+\/feedback$/.test(url)) {
       return jsonResponse({ items: [], total: 0 });
     }
     fetches.push(url);
