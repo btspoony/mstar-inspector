@@ -717,6 +717,7 @@ describe("pull request detail reads", () => {
     expect(findings!.total).toBe(1);
     expect(findings!.items).toEqual([
       {
+        review_finding_id: "row-1",
         finding_id: "F-1",
         severity: "must-fix",
         title: "Null deref",

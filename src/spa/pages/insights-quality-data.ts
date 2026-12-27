@@ -40,6 +40,17 @@ const qualityMetricsSchema = z.object({
       cost_per_addressed_finding_micros: z.number().nullable(),
     }),
   ),
+  feedback_summary: z
+    .object({
+      total_feedback: z.number(),
+      helpful_count: z.number(),
+      false_positive_count: z.number(),
+      intentional_count: z.number(),
+      noisy_style_count: z.number(),
+      precision_rate: z.number().nullable(),
+      top_false_positive_categories: z.array(z.object({ category: z.string(), count: z.number() })),
+    })
+    .optional(),
 });
 
 /**

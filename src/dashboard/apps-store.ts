@@ -3888,7 +3888,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .bind(...scopeBinds, owner, repo, prNumber, ...filterBinds),
         db
           .prepare(
-            `SELECT rf.finding_id,
+            `SELECT rf.id AS review_finding_id,
+                    rf.finding_id,
                     json_extract(rf.original_json, '$.mergeClass') AS severity,
                     json_extract(rf.original_json, '$.title') AS title,
                     json_extract(rf.original_json, '$.filePath') AS file_path,
@@ -5033,6 +5034,7 @@ type PullRequestBaseRow = {
 };
 
 export type PullRequestFindingRow = {
+  review_finding_id: string;
   finding_id: string;
   severity: string | null;
   title: string | null;
