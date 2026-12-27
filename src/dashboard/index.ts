@@ -176,6 +176,13 @@ import {
   setWorkspaceReviewRules,
 } from "../store/review-rules-policy";
 import {
+  deleteFindingFeedback,
+  listFeedbackPromotionCandidates,
+  listPullRequestFindingFeedback,
+  promoteFindingFeedbackToRule,
+  recordFindingFeedback,
+} from "../store/finding-feedback";
+import {
   listWorkspaceMcpTokens,
   mintWorkspaceMcpToken,
   revokeWorkspaceMcpToken,
@@ -9353,6 +9360,7 @@ const pullRequestRecordsRoute = async (
     if (page === null) return c.json({ error: "unknown pull request" }, 404);
     return c.json({
       items: page.items.map((finding) => ({
+        review_finding_id: finding.review_finding_id,
         finding_id: finding.finding_id,
         severity: finding.severity ?? "",
         title: finding.title ?? "",
@@ -9402,6 +9410,128 @@ const pullRequestRecordsRoute = async (
   );
   if (page === null) return c.json({ error: "unknown pull request" }, 404);
   return c.json({ items: page.items, total: page.total, limit, pending: page.pending ?? [] });
+};
+
+const pullRequestFeedbackRoute = async (c: DashboardContext, gateOf: LedgerGate) => {
+  c.header("Cache-Control", "private, no-store");
+  const gate = await gateOf();
+  if (!gate.ok) return gate.response;
+  const number = pullRequestNumberOf(c);
+  if (number === null) return c.json({ error: "unknown pull request" }, 404);
+  const owner = c.req.param("owner") ?? "";
+  const repo = c.req.param("repo") ?? "";
+  const items = await listPullRequestFindingFeedback(gate.db, {
+    workspaceId: gate.scope.workspaceId,
+    ...(gate.scope.kind === "target" ? { targetId: gate.scope.targetId } : {}),
+    owner,
+    repo,
+    prNumber: number,
+  });
+  return c.json({ items });
+};
+
+const findingFeedbackWriteRoute = async (c: DashboardContext) => {
+  c.header("Cache-Control", "private, no-store");
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return c.json({ error: "invalid body" }, 400);
+  }
+  const body = raw as Record<string, unknown>;
+  const signal = typeof body.signal === "string" ? body.signal : "";
+  const rawNote = body.note;
+  let note: string | null | undefined;
+  if (rawNote === undefined || rawNote === null) note = rawNote;
+  else if (typeof rawNote === "string") note = rawNote;
+  else return c.json({ error: "invalid note" }, 400);
+  const result = await recordFindingFeedback(member.db, {
+    id: crypto.randomUUID(),
+    workspaceId: member.scope.workspaceId,
+    reviewFindingId: c.req.param("reviewFindingId") ?? "",
+    signal,
+    note,
+    actor: member.session.login,
+    now: new Date().toISOString(),
+  });
+  if (result.kind === "invalid") return c.json({ error: result.error }, 400);
+  if (result.kind === "not_found") return c.json({ error: "not found" }, 404);
+  return c.json({ feedback: result.feedback });
+};
+
+const findingFeedbackDeleteRoute = async (c: DashboardContext) => {
+  c.header("Cache-Control", "private, no-store");
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  const result = await deleteFindingFeedback(member.db, {
+    workspaceId: member.scope.workspaceId,
+    reviewFindingId: c.req.param("reviewFindingId") ?? "",
+  });
+  return c.json({ deleted: result.deleted });
+};
+
+const feedbackCandidatesRoute = async (c: DashboardContext, gateOf: LedgerGate) => {
+  c.header("Cache-Control", "private, no-store");
+  const gate = await gateOf();
+  if (!gate.ok) return gate.response;
+  const rawLimit = c.req.query("limit");
+  let limit: number | undefined;
+  if (rawLimit !== undefined) {
+    if (!/^[0-9]+$/.test(rawLimit) || !Number.isSafeInteger(Number(rawLimit))) {
+      return c.json({ error: "invalid limit" }, 400);
+    }
+    limit = Number(rawLimit);
+  }
+  const result = await listFeedbackPromotionCandidates(gate.db, {
+    workspaceId: gate.scope.workspaceId,
+    ...(gate.scope.kind === "target" ? { targetId: gate.scope.targetId } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  });
+  return c.json({ path_ignore: result.pathIgnore, custom_rule: result.customRule });
+};
+
+const feedbackPromoteRoute = async (c: DashboardContext) => {
+  c.header("Cache-Control", "private, no-store");
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) return c.json({ error: "forbidden" }, 403);
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return c.json({ error: "invalid body" }, 400);
+  }
+  const body = raw as Record<string, unknown>;
+  if (!Array.isArray(body.feedback_ids)) {
+    return c.json({ error: "feedback_ids must be an array of strings" }, 400);
+  }
+  const scope = typeof body.scope === "string" ? body.scope : "";
+  const kind = typeof body.kind === "string" ? body.kind : "";
+  const value = typeof body.value === "string" ? body.value : "";
+  const targetId = typeof body.target_id === "string" ? body.target_id : undefined;
+  const result = await promoteFindingFeedbackToRule(member.db, {
+    workspaceId: member.scope.workspaceId,
+    ...(targetId !== undefined ? { targetId } : {}),
+    scope,
+    kind,
+    value,
+    feedbackIds: body.feedback_ids as string[],
+    updatedBy: member.session.login,
+    now: new Date().toISOString(),
+  });
+  if (result.kind === "invalid") return c.json({ error: result.error }, 400);
+  if (result.kind === "not_found") return c.json({ error: "not found" }, 404);
+  return c.json({ value: result.value, feedback_updated: result.feedbackUpdated, rules: result.rules });
 };
 
 
@@ -10613,6 +10743,8 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/targets/:targetId/pull-requests/:owner/:repo/:number/findings", handler: (c) => pullRequestRecordsRoute(c, () => requireTargetManagerJson(c), "findings"), access: "write" },
   { method: "get", path: "/api/targets/:targetId/pull-requests/:owner/:repo/:number/reviews", handler: (c) => pullRequestRecordsRoute(c, () => requireTargetManagerJson(c), "reviews"), access: "write" },
   { method: "get", path: "/api/targets/:targetId/pull-requests/:owner/:repo/:number/failures", handler: (c) => pullRequestRecordsRoute(c, () => requireTargetManagerJson(c), "failures"), access: "write" },
+  { method: "get", path: "/api/targets/:targetId/pull-requests/:owner/:repo/:number/feedback", handler: (c) => pullRequestFeedbackRoute(c, () => requireTargetManagerJson(c)), access: "write" },
+  { method: "get", path: "/api/targets/:targetId/feedback/candidates", handler: (c) => feedbackCandidatesRoute(c, () => requireTargetManagerJson(c)), access: "write" },
   { method: "get", path: "/api/insights/summary", handler: workspaceInsightsRoute, access: "write" },
   { method: "get", path: "/api/insights/token-usage", handler: workspaceTokenUsageRoute, access: "write" },
   { method: "get", path: "/api/pull-requests", handler: workspacePullRequestsRoute, access: "write" },
@@ -10620,6 +10752,10 @@ export const APP_ROUTES: ReadonlyArray<AppRoute> = [
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/findings", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "findings"), access: "write" },
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/reviews", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "reviews"), access: "write" },
   { method: "get", path: "/api/pull-requests/:owner/:repo/:number/failures", handler: (c) => pullRequestRecordsRoute(c, () => requireWorkspaceManagerJson(c), "failures"), access: "write" },
+  { method: "get", path: "/api/pull-requests/:owner/:repo/:number/feedback", handler: (c) => pullRequestFeedbackRoute(c, () => requireWorkspaceManagerJson(c)), access: "write" },
+  { method: "get", path: "/api/feedback/candidates", handler: (c) => feedbackCandidatesRoute(c, () => requireWorkspaceManagerJson(c)), access: "write" },
+  { method: "post", path: "/api/findings/:reviewFindingId/feedback", handler: findingFeedbackWriteRoute, access: "write" },
+  { method: "post", path: "/api/feedback/promote", handler: feedbackPromoteRoute, access: "write" },
   { method: "get", path: "/api/members", handler: memberListRoute, access: "read" },
   { method: "get", path: "/api/billing", handler: billingReadRoute, access: "read" },
   { method: "get", path: "/api/billing/lots", handler: billingLotsReadRoute, access: "read" },
@@ -10715,6 +10851,10 @@ dashboardApp.post(
 dashboardApp.delete(
   "/:workspaceRef/api/settings/mcp-tokens/:id",
   workspaceOnly(mcpTokenRevokeRoute),
+);
+dashboardApp.delete(
+  "/:workspaceRef/api/findings/:reviewFindingId/feedback",
+  workspaceOnly(findingFeedbackDeleteRoute),
 );
 dashboardApp.get(
   "/:workspaceRef/api/settings/rerun-badge",

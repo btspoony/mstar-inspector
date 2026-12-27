@@ -6,7 +6,7 @@ Per-finding feedback and dismissal-to-rule learning for the review backend:
 recording a reviewer signal on a published finding, grouping repeated
 dismissals into promotion candidates, promoting them into workspace or target
 review rules, and surfacing an additive feedback summary in Quality Insights.
-HTTP API routes and UI surfaces are out of scope for this slice.
+HTTP API routes and Atelier Stream UI surfaces are in scope.
 
 ## Current state
 
@@ -176,6 +176,143 @@ insights summary payload carries `quality_metrics.feedback_summary` verbatim.
   groups by `LOWER(TRIM(category))`.
 - The store and wire shape carry no internal `RP` terminology.
 
+## HTTP API routes
+
+All routes live under `/:workspaceRef/api` and set `Cache-Control: private, no-store`
+on every response before any gate runs. Finding feedback and rule promotion are
+core quality features with no Pro/tier entitlement gate.
+
+| Method | Path | Gate | Success body |
+|---|---|---|---|
+| `GET` | `/pull-requests/:owner/:repo/:number/feedback` | `requireWorkspaceManagerJson` | `200 { items }` |
+| `GET` | `/targets/:targetId/pull-requests/:owner/:repo/:number/feedback` | `requireTargetManagerJson` | `200 { items }` |
+| `POST` | `/findings/:reviewFindingId/feedback` | `requireMember` + `canManageApp` | `200 { feedback }` |
+| `DELETE` | `/findings/:reviewFindingId/feedback` | `requireMember` + `canManageApp` | `200 { deleted }` |
+| `GET` | `/feedback/candidates` | `requireWorkspaceManagerJson` | `200 { path_ignore, custom_rule }` |
+| `GET` | `/targets/:targetId/feedback/candidates` | `requireTargetManagerJson` | `200 { path_ignore, custom_rule }` |
+| `POST` | `/feedback/promote` | `requireMember` + `canManageApp` | `200 { value, feedback_updated, rules }` |
+
+- `GET …/feedback` (workspace and target) uses the same manager/scope gate as
+  `pullRequestRecordsRoute`. A non-numeric PR number returns
+  `404 { error: "unknown pull request" }`; otherwise it calls
+  `listPullRequestFindingFeedback` with the gate's workspace (and target for
+  target scope) and the PR coordinates and returns `{ items }`.
+- `POST …/findings/:reviewFindingId/feedback`: a non-manager member gets
+  `403 { error: "forbidden" }`. Malformed JSON returns
+  `400 { error: "invalid JSON body" }`; a non-object body returns
+  `400 { error: "invalid body" }`. `signal` defaults to `""` when not a string;
+  `note` may be omitted, `null`, or a string, and any other type returns
+  `400 { error: "invalid note" }`. Calls `recordFindingFeedback` with a fresh
+  `crypto.randomUUID()` id, the member's workspace, `actor: member.session.login`,
+  and `now`; maps `invalid` → `400 { error }`, `not_found` →
+  `404 { error: "not found" }`, `ok` → `200 { feedback }`.
+- `DELETE …/findings/:reviewFindingId/feedback`: registered on
+  `dashboardApp.delete` via `workspaceOnly`; a non-manager member gets
+  `403 { error: "forbidden" }`. Calls `deleteFindingFeedback` and returns
+  `200 { deleted }`.
+- `GET …/feedback/candidates` (workspace and target): manager/scope gate.
+  Optional `?limit=` must match `/^[0-9]+$/` and be a safe integer, otherwise
+  `400 { error: "invalid limit" }`. Calls `listFeedbackPromotionCandidates` and
+  returns `{ path_ignore, custom_rule }` (camelCase store fields mapped to the
+  snake_case wire keys).
+- `POST …/feedback/promote`: a non-manager member gets `403 { error: "forbidden" }`.
+  Malformed JSON → `400 { error: "invalid JSON body" }`, non-object body →
+  `400 { error: "invalid body" }`, non-array `feedback_ids` →
+  `400 { error: "feedback_ids must be an array of strings" }`. `scope`, `kind`,
+  and `value` default to `""` when not strings; `target_id` is passed only when
+  it is a string. Calls `promoteFindingFeedbackToRule` with
+  `updatedBy: member.session.login`, `now`; maps `invalid` → `400 { error }`,
+  `not_found` → `404 { error: "not found" }`, `ok` →
+  `200 { value, feedback_updated, rules }`.
+- `review_finding_id` projection: `listPullRequestFindings` selects
+  `rf.id AS review_finding_id`, `PullRequestFindingRow` carries
+  `review_finding_id: string`, and `pullRequestRecordsRoute("findings")` emits
+  `review_finding_id` in every item alongside the existing fields (strictly
+  additive).
+- The candidates routes are available to clients; the inline Promote to rule
+  panel currently builds its own draft and posts a single `feedback_ids` row
+  without calling the candidates endpoint.
+
+## Atelier Stream UI
+
+### Pull request detail (`src/spa/pages/PullRequestDetail.tsx`)
+
+- Loads PR feedback alongside the PR detail via
+  `GET …/feedback` for the current read scope. A failed read or parse is ignored
+  so feedback stays additive and never blocks the page.
+- For each finding with a non-empty `review_finding_id`, renders
+  `data-slot="finding-feedback"` with four 1-click signal buttons
+  (`data-slot="finding-feedback-signal"`, `data-signal` = `helpful`,
+  `false_positive`, `intentional`, `noisy_style`) labelled from
+  `pullRequests.feedback.*` and `aria-pressed` set on the active signal.
+  - Clicking the active signal sends `DELETE …/findings/:reviewFindingId/feedback`
+    and removes the row locally.
+  - Clicking another signal sends `POST` with `{ signal }` and replaces the row
+    from the returned `{ feedback }`.
+  - A per-finding in-flight lock disables the buttons until the request settles;
+    failures show an error `PageNotice` (`pullRequests.feedback.recordFailed`).
+  - Non-managers (`canManage === false`, derived from
+    `canManage ?? billingContext?.canManage ?? false`) see a read-only
+    `StatusBadge` (`data-slot="finding-feedback-readonly"`) and disabled
+    signal buttons.
+- Promote to rule: when the active signal is `false_positive`, `intentional`,
+  or `noisy_style` and the user can manage, a `data-slot="finding-feedback-promote"`
+  button (`aria-expanded`) toggles the inline panel
+  `data-slot="finding-feedback-promote-panel"`:
+  - Rule kind select defaults to `custom_rule` when the feedback `category` is
+    non-empty, else `path_ignore`. The editable value
+    (`data-slot="finding-feedback-promote-value"`, textarea for `custom_rule`,
+    input for `path_ignore`) is prefilled with the deterministic draft
+    `Stop flagging "<category>" findings unless they introduce a concrete defect.`
+    for `custom_rule` or `feedback.filePath ?? finding.file_path` for
+    `path_ignore`.
+  - Scope select offers `workspace` and, when a target id is available, `target`.
+    The target id comes from `feedback.targetId` or, failing that, the current
+    target read scope. The default scope is `target` when reading in target
+    scope with a target id, else `workspace`.
+  - Submit is disabled while submitting, while the value is blank, or when
+    scope is `target` without a target id. It posts
+    `{ scope, target_id?, kind, value, feedback_ids: [feedback.id] }` to
+    `/api/feedback/promote`. Success stamps the row promoted locally
+    (`promotedAt`, `promotedKind`, `promotedValue`, `promotedScope`) and shows
+    a success `PageNotice` (`pullRequests.feedback.promoteSuccess`); failure
+    shows an error `PageNotice` (`pullRequests.feedback.promoteFailed`). A
+    per-row in-flight lock prevents duplicate promotion. Promoted rows show a
+    `data-slot="finding-feedback-promoted"` badge.
+
+### Quality Insights (`src/spa/pages/AppInsightsTab.tsx`)
+
+- `QualityMetricsSection` renders the existing four KPI cells and three tables
+  unchanged when `metrics.feedback_summary` is absent.
+- When `feedback_summary` is present:
+  - Appends a **Precision** KPI cell (`insights.quality.precision`) showing
+    `formatRate(precision_rate)` (`—` when `precision_rate` is `null`) with the
+    context counts from `insights.quality.precisionContext`
+    (`helpful`, `falsePositive`, `noisy`, `intentional`).
+  - Renders `data-slot="insights-quality-false-positive-categories"` with
+    heading `insights.quality.falsePositiveHeading`, a `DataTable` of
+    `top_false_positive_categories` (category / count), and empty state
+    `insights.quality.emptyFalsePositiveCategories`.
+
+### SPA data & i18n
+
+- `src/spa/pages/data.ts`: optional `review_finding_id` on `PullRequestFinding`
+  and `parsePullRequestFinding` (legacy payloads without it still parse);
+  `FindingFeedback`, `PathIgnoreCandidate`, `CustomRuleCandidate`,
+  `FeedbackCandidates`, `PromoteFeedbackResult` types and their parsers; scoped
+  URL builders `scopedPullRequestFeedbackUrl`, `scopedFindingFeedbackUrl`,
+  `scopedFeedbackCandidatesUrl`, `scopedFeedbackPromoteUrl`.
+- `src/spa/pages/insights-quality-data.ts`: optional `feedback_summary` in the
+  `quality_metrics` schema (`precision_rate` nullable,
+  `top_false_positive_categories` array of `{ category, count }`); `formatRate`
+  renders `—` for `null`.
+- `src/i18n/en.ts` / `src/i18n/zh-CN.ts`: paired keys under
+  `pullRequests.feedback.*` and
+  `insights.quality.{precision,precisionContext,falsePositiveHeading,emptyFalsePositiveCategories}`.
+  ZH Quality Insights KPI labels are `已解决率` (`addressedRate`) and `驳回率`
+  (`dismissalRate`); ZH signal labels are `有帮助` / `误报` / `有意为之` /
+  `噪音`.
+
 ## Invariants
 
 - One feedback row per `(workspace_id, review_finding_id)`; upserts preserve
@@ -193,6 +330,14 @@ insights summary payload carries `quality_metrics.feedback_summary` verbatim.
 - `precision_rate` excludes `intentional` and is `null` on a zero denominator.
 - `feedback_summary` is additive, tenant-scoped, window-clamped, and uses a
   constant D1 bind count.
+- Every feedback/promote HTTP response carries `Cache-Control: private, no-store`
+  and has no tier/Pro gate.
+- Feedback writes require a member with `canManageApp`; reads and promotion
+  candidate listing require the workspace or target manager gate matching the
+  route scope.
+- The feedback UI and Precision KPI only appear from additive fields
+  (`review_finding_id`, `feedback_summary`); legacy payloads and findings
+  without `review_finding_id` render unchanged.
 
 ## Where it lives
 
@@ -214,15 +359,41 @@ insights summary payload carries `quality_metrics.feedback_summary` verbatim.
   `QualityMetrics.feedback_summary`, and the single `finding_feedback`
   aggregation statement with its two `UNION ALL` branches (signal counts and
   top-10 category counts).
+- `src/dashboard/apps-store.ts`: `rf.id AS review_finding_id` projection in
+  `listPullRequestFindings` and `PullRequestFindingRow.review_finding_id`.
+- `src/dashboard/index.ts`: `pullRequestRecordsRoute("findings")`
+  `review_finding_id` emission, `pullRequestFeedbackRoute`,
+  `findingFeedbackWriteRoute`, `findingFeedbackDeleteRoute`,
+  `feedbackCandidatesRoute`, `feedbackPromoteRoute`, and their route
+  registrations.
+- `src/spa/pages/data.ts`: `PullRequestFinding.review_finding_id`, feedback /
+  candidate / promote types and parsers, and the scoped feedback URL builders.
+- `src/spa/pages/insights-quality-data.ts`: optional `feedback_summary` schema
+  field and `formatRate`.
+- `src/spa/pages/PullRequestDetail.tsx`: feedback loading/state, signal
+  controls, read-only badge, and the Promote to rule panel.
+- `src/spa/pages/AppInsightsTab.tsx`: Precision KPI cell and Top False-Positive
+  Categories table in `QualityMetricsSection`.
+- `src/i18n/en.ts`, `src/i18n/zh-CN.ts`: `pullRequests.feedback.*` and
+  `insights.quality.*` precision keys, plus ZH KPI labels `已解决率` / `驳回率`.
 - Tests: `tests/store/finding-feedback-migration.test.ts`,
   `tests/store/finding-feedback.test.ts`,
   `tests/dashboard/insights-feedback-summary.test.ts`,
-  `tests/integration/finding-feedback-migration-d1.test.ts`.
+  `tests/integration/finding-feedback-migration-d1.test.ts`,
+  `tests/worker/finding-feedback-routes.test.ts`,
+  `tests/worker/pull-requests-store.test.ts`,
+  `tests/spa/finding-feedback-ui.test.tsx`,
+  `tests/spa/insights-quality-data.test.ts`,
+  `tests/spa/insights-quality-ui.test.tsx`,
+  `tests/spa/pull-request-fixtures.ts`, `tests/i18n/i18n.test.ts`.
 
 ## Change obligations
 
 Keep the table columns, constraints, indexes, signal taxonomy, snapshot and
 upsert rules, candidate grouping and ordering, promotion limits and stamping,
-and the `feedback_summary` formula and tenant scoping synchronized with the
-migration, store, insights store, and their tests. Update this spec whenever a
-column, bound, promotion scope, or metrics field changes.
+the `feedback_summary` formula and tenant scoping, and the HTTP routes, SPA
+parsers, UI behavior, and EN/ZH i18n keys synchronized with the migration,
+store, insights store, dashboard routes, SPA pages, and their tests. Update
+this spec whenever a column, bound, promotion scope, metrics field, route
+path/status mapping/cache header, UI slot or signal control, or KPI label
+changes.
