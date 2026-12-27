@@ -60,35 +60,10 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
     });
   });
 
-  test("every mounted scenario renders product DOM and exposes measure() with overflow shape", async () => {
-    const sample = [
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "pr-detail" && entry.locale === "en" && entry.viewport === "1440x900",
-      )!,
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "pr-detail" && entry.locale === "zh_CN" && entry.theme === "light" && entry.viewport === "375x812",
-      )!,
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "fix-prompt-drawer" && entry.locale === "en" && entry.viewport === "375x812",
-      )!,
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "fix-prompt-drawer" && entry.locale === "zh_CN" && entry.theme === "light",
-      )!,
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "home" && entry.locale === "en" && entry.theme === "dark",
-      )!,
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "home" && entry.locale === "zh_CN" && entry.theme === "light" && entry.viewport === "375x812",
-      )!,
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "admin" && entry.locale === "en" && entry.theme === "dark",
-      )!,
-      ATELIER_U2_SCENARIO_TABLE.find(
-        (entry) => entry.view === "admin" && entry.locale === "zh_CN" && entry.theme === "light" && entry.viewport === "375x812",
-      )!,
-    ];
+  test("every mounted scenario in the full matrix renders product DOM and exposes measure() with overflow shape", async () => {
+    let messagesKey = "";
 
-    for (const entry of sample) {
+    for (const entry of ATELIER_U2_SCENARIO_TABLE) {
       const { win, cleanup } = installDom("http://localhost/dashboard/atelier-synth/prs");
       let env: AtelierU2Environment | null = null;
       let root: Root | null = null;
@@ -96,10 +71,14 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
       win.document.body.appendChild(host);
       const doc = win.document as unknown as Document;
       const harnessWindow = win as unknown as {
-        __ATELIER_U2_HARNESS__?: { measure: () => AtelierU2Measure };
+        __ATELIER_U2_HARNESS__?: { config?: unknown; measure: () => AtelierU2Measure };
       };
       try {
-        await initLocaleMessages(entry.locale, entry.view === "admin" ? "admin" : "workspace");
+        const nextMessagesKey = `${entry.locale}:${entry.view}`;
+        if (nextMessagesKey !== messagesKey) {
+          await initLocaleMessages(entry.locale, entry.view === "admin" ? "admin" : "workspace");
+          messagesKey = nextMessagesKey;
+        }
         env = installAtelierU2Environment(entry.search);
         expect(doc.documentElement.dataset.theme).toBe(entry.theme);
         expect(doc.documentElement.dataset.surface).toBe(entry.view === "admin" ? "ops" : "workspace");
@@ -111,8 +90,9 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
         await act(async () => {
           mountedRoot.render(createElement(AtelierU2HarnessApp, { boot: env!.boot, config: env!.config }));
         });
-        for (let i = 0; i < 5; i += 1) await act(async () => {});
+        for (let i = 0; i < 8; i += 1) await act(async () => {});
 
+        expect(harnessWindow.__ATELIER_U2_HARNESS__!.config).toEqual(env!.config);
         if (entry.view === "pr-detail") {
           expect(host.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
           expect(host.querySelector('[data-slot="metric-band"]')).not.toBeNull();
@@ -124,7 +104,11 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
         } else if (entry.view === "admin") {
           const toggle = host.querySelector('[data-slot="admin-theme-toggle"]');
           expect(toggle).not.toBeNull();
+          expect(host.querySelector(".admin")).not.toBeNull();
+          expect(host.querySelector(".admin-header")).not.toBeNull();
           expect(host.querySelector(".admin-nav")).not.toBeNull();
+          expect(host.querySelector(".admin-main")).not.toBeNull();
+          expect(host.querySelector(".muted")).not.toBeNull();
           expect(doc.documentElement.dataset.theme).toBe(entry.theme);
         } else {
           expect(doc.querySelector('[data-slot="fix-prompt-drawer"]')).not.toBeNull();
@@ -158,5 +142,5 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
         cleanup();
       }
     }
-  }, 30_000);
+  }, 60_000);
 });
