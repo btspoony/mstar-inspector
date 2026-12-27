@@ -166,10 +166,57 @@ describe("listPullRequests", () => {
     const { rows } = await createReviewBotsStore(db).listPullRequests(SCOPE);
     expect(rows.length).toBe(2);
     const byNumber = new Map(rows.map((row) => [row.number, row]));
-    expect(byNumber.get(131)!.latest_review).toEqual({ verdict: "approve", reviewed_at: "2026-02-01 00:00:00" });
+    expect(byNumber.get(131)!.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    });
     expect(byNumber.get(131)!.failure_count).toBe(2);
     expect(byNumber.get(132)!.latest_review).toBeNull();
     expect(byNumber.get(132)!.failure_count).toBe(0);
+  });
+
+  test("latest_review carries the round and severity counts as a nested object", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db);
+    const store = createReviewBotsStore(db);
+    await store.upsertPullRequest(PR);
+    await store.upsertPullRequest({ ...PR, prNumber: 133, title: "Legacy round", headSha: "sha-c" });
+    db.raw
+      .prepare("INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at) VALUES ('i1', ?, 77, 'acme', datetime('now'))")
+      .run(APP_ID);
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict, app_id, target_id, reviewed_at, round)
+         VALUES ('r-counts', 77, 'acme', 'widgets', 131, 'sha-1', 'comment', ?, ?, '2026-02-01 00:00:00', 3),
+                ('r-legacy', 77, 'acme', 'widgets', 133, 'sha-c', 'approve', ?, ?, '2026-01-01 00:00:00', NULL)`,
+      )
+      .run(APP_ID, TARGET_ID, APP_ID, TARGET_ID);
+    syncReviewBotColumn(db);
+    db.raw
+      .prepare(
+        `INSERT INTO findings (id, review_id, severity, title)
+         VALUES ('f-1', 'r-counts', 'must-fix', 'a'), ('f-2', 'r-counts', 'must-fix', 'b'),
+                ('f-3', 'r-counts', 'should-fix', 'c'),
+                ('f-4', 'r-counts', 'may-fix', 'd'), ('f-5', 'r-counts', 'may-fix', 'e'), ('f-6', 'r-counts', 'may-fix', 'f')`,
+      )
+      .run();
+
+    const { rows } = await store.listPullRequests(SCOPE);
+    const byNumber = new Map(rows.map((row) => [row.number, row]));
+    expect(byNumber.get(131)!.latest_review).toEqual({
+      verdict: "comment",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: 3,
+      severity_counts: { must_fix: 2, should_fix: 1, may_fix: 3, nit: 0 },
+    });
+    expect(byNumber.get(133)!.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-01-01 00:00:00",
+      round: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    });
   });
 
   for (const [stage, error] of [
@@ -439,7 +486,12 @@ describe("listPullRequests", () => {
     const { rows } = await createReviewBotsStore(db).listPullRequests(SCOPE);
     expect(rows.length).toBe(PULL_REQUEST_LIST_LIMIT);
     expect(rows[0]!.number).toBe(total);
-    expect(rows[0]!.latest_review).toEqual({ verdict: "approve", reviewed_at: expect.any(String) });
+    expect(rows[0]!.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: expect.any(String),
+      round: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    });
     expect(rows[0]!.failure_count).toBe(1);
     expect(rows.some((row) => row.number === 1)).toBe(false);
   });
@@ -514,7 +566,12 @@ describe("listPullRequests repository filter + option set", () => {
     expect(filtered.rows.map((row) => row.number).sort()).toEqual([9001, 9002]);
     expect(filtered.repos).toEqual(["acme/behind", "acme/widgets"]);
     const newest = filtered.rows.find((row) => row.number === 9002)!;
-    expect(newest.latest_review).toEqual({ verdict: "approve", reviewed_at: "2026-02-01 00:00:00" });
+    expect(newest.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    });
     expect(newest.failure_count).toBe(1);
   });
 
