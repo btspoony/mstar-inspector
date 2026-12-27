@@ -2674,7 +2674,7 @@ describe("createReviewConsumer", () => {
     expect(reviewCount(db)).toBe(2);
   });
 
-  test("App row review_level 'deep' → derived runner exec timeout 646_000 + admission TTL 2458; quick/default are 480_000/600_000 (AC-S10-clock)", async () => {
+  test("App row review_level 'deep' → derived runner exec timeout 646_000 + admission TTL 2578; quick/default are 480_000/600_000 (AC-S10-clock)", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     h.sandbox.numstatStdout = SATURATED_NUMSTAT;
     const db = await createSeededTestD1();
@@ -2692,7 +2692,7 @@ describe("createReviewConsumer", () => {
 
     const deepInput = JSON.parse(h.sandbox.writtenInputJson!) as { outerDeadlineEpochMs?: number };
     expect(runnerExecDeadline()).toBe(deepInput.outerDeadlineEpochMs);
-    expect(admissionTtlMs).toBe(2_458_000);
+    expect(admissionTtlMs).toBe(2_578_000);
     expect(runnerTimeoutMs("quick")).toBe(480_000);
     expect(runnerTimeoutMs("default")).toBe(600_000);
     expect(runnerTimeoutMs("deep")).toBe(646_000);
@@ -4559,9 +4559,9 @@ describe("createReviewConsumer", () => {
     expect(warnLine!.msg).toContain("expires by TTL");
   });
   test("reviewGuardTtlSeconds covers the full step-budget arithmetic per level (qc3 F-301 pin / AC-S10-guard)", () => {
-    expect(reviewGuardTtlSeconds("quick")).toBe(2292);
-    expect(reviewGuardTtlSeconds("default")).toBe(2412);
-    expect(reviewGuardTtlSeconds("deep")).toBe(2458);
+    expect(reviewGuardTtlSeconds("quick")).toBe(2412);
+    expect(reviewGuardTtlSeconds("default")).toBe(2532);
+    expect(reviewGuardTtlSeconds("deep")).toBe(2578);
   });
 
   test("round budget: the reserve covers the live post-runner tail and derives the runner cutoff", () => {
@@ -4640,13 +4640,12 @@ describe("createReviewConsumer", () => {
     expect(GUARD_TIMED_SANDBOX_STEPS).toContain("report-document-read");
     // Concurrent groups add commands without windows: the recheck pair bills
     // `recheck-reads` once (+1) and the token-usage read rides
-    // `applied-model-read` (+1), plus the base-rules base-SHA lookup (+1), so
-    // issued = billed + 3.
+    // `applied-model-read` (+1), so issued = billed + 2.
     const inputWrite = h.sandbox.calls.filter((call) => call.cmd.startsWith(WRITE_INPUT_FILE));
     expect(inputWrite).toHaveLength(1);
     expect((inputWrite[0]!.opts as { deadlineEpochMs?: number }).deadlineEpochMs).toBeGreaterThan(Date.now());
     expect(timed.length + inputWrite.length + captured.length + postRunner.length).toBe(
-      GUARD_TIMED_SANDBOX_STEPS.length + 3,
+      GUARD_TIMED_SANDBOX_STEPS.length + 2,
     );
   });
 

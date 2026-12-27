@@ -5403,6 +5403,18 @@ async function preparePhase(
     caCertPath,
   );
 
+  // Bound the whole base-rules fetch to ONE aggregate window before anchoring
+  // the runner budget, so slow/failed fetches cannot eat anchored runner time.
+  const fetchDeadlineMs = Math.min(Date.now() + EXEC_TIMEOUT_GIT_MS, roundBudget.runnerCutoffMs);
+  const repoBaseRules = await fetchRepoBaseRules(sandbox, {
+    owner: payload.owner,
+    repo: payload.repo,
+    prNumber: payload.pr_number,
+    env: ghEnv,
+    secretValues: [token, ...progress.secretValues],
+    timeoutMs: (step) =>
+      boundedStepTimeout(fetchDeadlineMs, EXEC_TIMEOUT_GIT_MS, step, "preparation"),
+  });
   const diffSize = parseNumstatSize(numstat.stdout, diffFileState === "empty");
   observedChangedLines = diffSize?.changedLines ?? null;
   const sizeRequest = requestRunnerBudget(level, diffSize);
@@ -5448,15 +5460,6 @@ async function preparePhase(
     targetRow === null
       ? null
       : await readEffectiveReviewRules(deps.env.DB, targetRow.workspace_id, payload.targetId);
-  const repoBaseRules = await fetchRepoBaseRules(sandbox, {
-    owner: payload.owner,
-    repo: payload.repo,
-    prNumber: payload.pr_number,
-    env: ghEnv,
-    secretValues: [token, ...progress.secretValues],
-    timeoutMs: (step) =>
-      boundedStepTimeout(runnerDeadlineMs, EXEC_TIMEOUT_GIT_MS, step, "preparation"),
-  });
   const basePolicy =
     effectiveReviewRules === null ? undefined : buildReviewPolicyInput(effectiveReviewRules);
   const reviewPolicy: ReviewPolicyInput | undefined =

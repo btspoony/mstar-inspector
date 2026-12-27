@@ -122,6 +122,7 @@ export const GUARD_TIMED_SANDBOX_STEPS: readonly string[] = [
   "pr-context-issue-1",
   "pr-context-issue-2",
   "pr-context-issue-3",
+  "repo-base-rules",
   "runner-input-write",
   "recheck-reads",
   "report-document-read",
