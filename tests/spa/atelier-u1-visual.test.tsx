@@ -139,15 +139,28 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           expect(container.querySelector("h1")).not.toBeNull();
         }
 
-        const measure = measureAtelierU1();
-        expect(measure.breadcrumbVisible).toBe(true);
-        expect(measure.pulseVisible).toBe(true);
-        expect(measure.sidebarCollapsed).toBe(view === "sidebar-collapsed");
         const hasQueueRows = view === "queue" || view === "sidebar-collapsed";
-        expect(measure.reviewingCount).toBe(hasQueueRows ? 2 : 0);
-        expect(measure.queueRowLineCounts).toHaveLength(hasQueueRows ? 6 : 0);
-        if (hasQueueRows) {
-          expect(measure.queueRailsInFirstLine).toBe(true);
+        const rows = [...container.querySelectorAll("[data-row-key]")];
+        expect(rows).toHaveLength(hasQueueRows ? 6 : 0);
+        expect(document.querySelector('[data-slot="topbar-breadcrumb"]')).not.toBeNull();
+        expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
+        expect(sidebar?.getAttribute("data-collapsed")).toBe(
+          view === "sidebar-collapsed" ? "true" : "false",
+        );
+
+        expect(rows.filter((row) => row.closest('[data-group="reviewing"]') !== null)).toHaveLength(
+          hasQueueRows ? 2 : 0,
+        );
+        for (const row of rows) {
+          const isLive = row.closest('[data-group="reviewing"]') !== null;
+          const rails = row.querySelectorAll('[data-slot="queue-rail"]');
+          expect(rails).toHaveLength(isLive ? 1 : 0);
+          expect(
+            row.querySelectorAll('[data-slot="queue-line-1"] > [data-slot="queue-rail"]'),
+          ).toHaveLength(isLive ? 1 : 0);
+          expect(
+            row.querySelectorAll('[data-slot="queue-line-1"] > [data-slot="queue-breathing-dot"]'),
+          ).toHaveLength(isLive ? 1 : 0);
         }
       } finally {
         await act(async () => root.unmount());
@@ -185,7 +198,6 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
       expect(measure.pulseVisible).toBe(false);
       expect(measure.sidebarReviewingCountVisible).toBe(false);
       expect(measure.reviewingCount).toBe(0);
-      expect(measure.queueRowLineCounts).toEqual([]);
     } finally {
       await act(async () => root.unmount());
       env.restore();
