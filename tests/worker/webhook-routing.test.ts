@@ -28,7 +28,7 @@ import { createSecretbox } from "../../src/dashboard/secretbox";
 import { createReviewBotsStore } from "../../src/dashboard/apps-store";
 import { createUser } from "../../src/dashboard/users";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
-import { seedDefaultMemberships, syncSplitPair, seedBot, createMigratedTestD1, type TestD1 } from "../store/helpers";
+import { seedDefaultMemberships, syncSplitPair, seedBot, seedTarget, createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { testAppPem } from "../helpers/rsa-key";
 import { OAUTH_CLIENT_SECRET } from "../helpers/fake-secrets";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
@@ -4526,4 +4526,363 @@ describe("webhook ingress identity — a redelivery reads its own abandonment (F
     expect(doneRes.status).toBe(200);
     expect(sent).toHaveLength(2);
   });
+});
+
+const INLINE_APP = "app-x";
+const INLINE_SECRET = "secret-x";
+const INLINE_PARENT_ID = 1111;
+const INLINE_REPLY_ID = 2222;
+
+type FetchCall = { url: string; init?: RequestInit };
+
+function seedInlineThread(
+  db: TestD1,
+  appId: string,
+  targetId: string,
+  opts: {
+    commentId?: number;
+    publicationId?: string;
+    findingRowId?: string;
+    findingId?: string;
+    threadId?: string;
+  } = {},
+): void {
+  const commentId = opts.commentId ?? INLINE_PARENT_ID;
+  const publicationId = opts.publicationId ?? "pub-inline-route";
+  const findingRowId = opts.findingRowId ?? "row-inline-route";
+  const findingId = opts.findingId ?? "finding-inline-route";
+  const threadId = opts.threadId ?? "thread-inline-route";
+  db.raw
+    .prepare(
+      `INSERT INTO review_publications
+         (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+          payload_json, created_ms, updated_ms)
+       VALUES (?, ?, 123, ?, ?, 42, ?, 'review', 'confirmed', '{"version":1,"round":1}', 1000, 1000)`,
+    )
+    .run(publicationId, appId, FIXTURE_REPO.owner, FIXTURE_REPO.name, SHA);
+  db.raw
+    .prepare(
+      `INSERT INTO review_findings
+         (id, app_id, installation_id, owner, repo, pr_number, finding_id, original_json,
+          first_publication_id, last_publication_id, first_seen_sha, last_seen_sha,
+          first_seen_round, last_seen_round, state, created_ms, updated_ms, target_id)
+       VALUES (?, ?, 123, ?, ?, 42, ?, '{}', ?, ?, ?, ?, 1, 1, 'open', 1000, 1000, ?)`,
+    )
+    .run(
+      findingRowId,
+      appId,
+      FIXTURE_REPO.owner,
+      FIXTURE_REPO.name,
+      findingId,
+      publicationId,
+      publicationId,
+      SHA,
+      SHA,
+      targetId,
+    );
+  db.raw
+    .prepare(
+      `INSERT INTO review_threads
+         (id, finding_row_id, publication_id, app_id, installation_id, owner, repo, pr_number,
+          original_sha, round, intent_json, comment_id, resolution_state, created_ms, updated_ms)
+       VALUES (?, ?, ?, ?, 123, ?, ?, 42, ?, 1, '{}', ?, 'pending', 1000, 1000)`,
+    )
+    .run(
+      threadId,
+      findingRowId,
+      publicationId,
+      appId,
+      FIXTURE_REPO.owner,
+      FIXTURE_REPO.name,
+      SHA,
+      commentId,
+    );
+}
+
+function inlineCommentBody(
+  overrides: {
+    body?: string;
+    authorAssociation?: string | null;
+    sender?: { type?: string; login?: string };
+    prAuthorLogin?: string | null;
+    ownerLogin?: string;
+    repoName?: string;
+  } = {},
+): string {
+  return JSON.stringify({
+    action: "created",
+    installation: { id: 123 },
+    repository: {
+      name: overrides.repoName ?? FIXTURE_REPO.name,
+      owner: { login: overrides.ownerLogin ?? FIXTURE_REPO.owner },
+    },
+    pull_request: {
+      number: 42,
+      user: overrides.prAuthorLogin === null ? null : { login: overrides.prAuthorLogin ?? "alice" },
+    },
+    comment: {
+      id: INLINE_REPLY_ID,
+      body: overrides.body ?? `@${INLINE_APP} false-positive fix typo`,
+      in_reply_to_id: INLINE_PARENT_ID,
+      author_association:
+        overrides.authorAssociation === undefined ? "MEMBER" : overrides.authorAssociation,
+    },
+    sender: overrides.sender ?? { type: "User", login: "alice" },
+  });
+}
+
+async function setValidPrivateKey(db: TestD1, appId: string): Promise<void> {
+  const box = createSecretbox(TEST_KEY);
+  const pem = await testAppPem();
+  db.raw
+    .prepare("UPDATE github_apps SET private_key_enc = ? WHERE id = ?")
+    .run(await box.encryptSecret(pem, `github_apps.private_key_enc:${appId}`), appId);
+}
+
+function stubInlineGitHubFetch(reactionStatus: number, calls: FetchCall[]): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    calls.push({ url, init });
+    if (url.endsWith("/access_tokens")) {
+      return new Response(
+        JSON.stringify({
+          token: "ghs_inline",
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+          permissions: {
+            contents: "write",
+            metadata: "read",
+            pull_requests: "write",
+            issues: "write",
+            checks: "write",
+          },
+          repository_selection: "selected",
+        }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith(`/pulls/comments/${INLINE_REPLY_ID}/reactions`)) {
+      const payload =
+        reactionStatus >= 200 && reactionStatus < 300
+          ? { content: "+1" }
+          : { message: "reaction failed" };
+      return new Response(JSON.stringify(payload), {
+        status: reactionStatus,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+}
+
+async function withStubbedFetch<T>(fetchImpl: typeof fetch, work: () => Promise<T>): Promise<T> {
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    return await work();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+function inlineFeedbackRows(db: TestD1): Array<Record<string, unknown>> {
+  return db.raw
+    .query(
+      `SELECT workspace_id, target_id, review_finding_id, owner, repo, pr_number, finding_id,
+              signal, note, created_by
+         FROM finding_feedback
+        ORDER BY rowid`,
+    )
+    .all() as Array<Record<string, unknown>>;
+}
+
+function latestInlineDelivery(
+  db: TestD1,
+  appId: string,
+): { event_name: string; outcome: string } | null {
+  return (
+    (db.raw
+      .query("SELECT event_name, outcome FROM webhook_deliveries WHERE app_id = ? ORDER BY rowid DESC LIMIT 1")
+      .get(appId) as { event_name: string; outcome: string } | null) ?? null
+  );
+}
+
+describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inline feedback", () => {
+  test("valid signed reply records feedback, attempts +1 reaction and records delivery ok", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: INLINE_APP, secret: INLINE_SECRET });
+    await setValidPrivateKey(db, appRow.id);
+    seedInlineThread(db, appRow.id, appRow.targetId);
+    const calls: FetchCall[] = [];
+    const body = inlineCommentBody();
+    const headers = await sigHeaders(INLINE_SECRET, body, "pull_request_review_comment");
+
+    const res = await withStubbedFetch(stubInlineGitHubFetch(201, calls), () =>
+      postWebhook(`/webhook/default/${INLINE_APP}`, body, headers, makeEnv(db)),
+    );
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    expect(inlineFeedbackRows(db)).toEqual([
+      {
+        workspace_id: "default",
+        target_id: appRow.targetId,
+        review_finding_id: "row-inline-route",
+        owner: FIXTURE_REPO.owner,
+        repo: FIXTURE_REPO.name,
+        pr_number: 42,
+        finding_id: "finding-inline-route",
+        signal: "false_positive",
+        note: "fix typo",
+        created_by: "github:alice",
+      },
+    ]);
+    expect(latestInlineDelivery(db, appRow.id)).toEqual({
+      event_name: "pull_request_review_comment",
+      outcome: "ok",
+    });
+    expect(calls.some((call) => call.url.endsWith("/access_tokens"))).toBe(true);
+    const reaction = calls.find((call) =>
+      call.url.endsWith(`/pulls/comments/${INLINE_REPLY_ID}/reactions`),
+    );
+    expect(reaction).toBeDefined();
+    expect(reaction!.url).toBe(
+      `https://api.github.com/repos/${FIXTURE_REPO.owner}/${FIXTURE_REPO.name}/pulls/comments/${INLINE_REPLY_ID}/reactions`,
+    );
+    expect(reaction!.init?.method).toBe("POST");
+    const reactionHeaders = new Headers(reaction!.init?.headers);
+    expect(reactionHeaders.get("authorization")).toBe("Bearer ghs_inline");
+    expect(reactionHeaders.get("user-agent")).toBe("mstar-inspector");
+    expect(JSON.parse(String(reaction!.init?.body))).toEqual({ content: "+1" });
+  });
+
+  test("reaction failure still records feedback, answers 200 and delivery ok", async () => {
+    const db = createMigratedTestD1();
+    const appRow = await seedApp(db, { slug: INLINE_APP, secret: INLINE_SECRET });
+    await setValidPrivateKey(db, appRow.id);
+    seedInlineThread(db, appRow.id, appRow.targetId);
+    const calls: FetchCall[] = [];
+    const body = inlineCommentBody();
+    const headers = await sigHeaders(INLINE_SECRET, body, "pull_request_review_comment");
+
+    const res = await withStubbedFetch(stubInlineGitHubFetch(500, calls), () =>
+      postWebhook(`/webhook/default/${INLINE_APP}`, body, headers, makeEnv(db)),
+    );
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("accepted");
+    expect(inlineFeedbackRows(db)).toHaveLength(1);
+    expect(inlineFeedbackRows(db)[0]).toMatchObject({
+      signal: "false_positive",
+      created_by: "github:alice",
+    });
+    expect(latestInlineDelivery(db, appRow.id)).toEqual({
+      event_name: "pull_request_review_comment",
+      outcome: "ok",
+    });
+    expect(
+      calls.some((call) => call.url.endsWith(`/pulls/comments/${INLINE_REPLY_ID}/reactions`)),
+    ).toBe(true);
+  });
+
+  const ignoredCases: Array<{
+    name: string;
+    setup?: (db: TestD1, appRow: { id: string; targetId: string }) => void;
+    body: () => string;
+    responseText: "accepted" | "ignored";
+  }> = [
+    {
+      name: "unauthorized passer-by",
+      setup: (db, appRow) => seedInlineThread(db, appRow.id, appRow.targetId),
+      body: () =>
+        inlineCommentBody({
+          authorAssociation: "NONE",
+          sender: { type: "User", login: "passer-by" },
+        }),
+      responseText: "accepted",
+    },
+    {
+      name: "bot sender",
+      body: () => inlineCommentBody({ sender: { type: "Bot", login: "app-x[bot]" } }),
+      responseText: "ignored",
+    },
+    {
+      name: "non-mention reply",
+      body: () => inlineCommentBody({ body: "thanks for the review" }),
+      responseText: "ignored",
+    },
+    {
+      name: "unknown instruction",
+      body: () => inlineCommentBody({ body: "@app-x please fix this" }),
+      responseText: "ignored",
+    },
+    {
+      name: "foreign-App parent thread",
+      setup: (db, appRow) => {
+        seedBot(db, "app-other", 9602, { workspaceId: "default" });
+        seedInlineThread(db, "app-other", appRow.targetId, {
+          publicationId: "pub-foreign",
+          findingRowId: "row-foreign",
+          findingId: "finding-foreign",
+          threadId: "thread-foreign",
+        });
+      },
+      body: () => inlineCommentBody(),
+      responseText: "accepted",
+    },
+    {
+      name: "thread not found",
+      body: () => inlineCommentBody(),
+      responseText: "accepted",
+    },
+    {
+      name: "target mismatch",
+      setup: (db, appRow) => {
+        seedTarget(db, appRow.id, {
+          id: "target-other",
+          workspaceId: "default",
+          repoOwner: FIXTURE_REPO.owner,
+          repoName: "other-repo",
+        });
+        seedInlineThread(db, appRow.id, "target-other");
+      },
+      body: () => inlineCommentBody(),
+      responseText: "accepted",
+    },
+    {
+      name: "unknown repository",
+      body: () => inlineCommentBody({ repoName: "elsewhere", ownerLogin: "stranger" }),
+      responseText: "ignored",
+    },
+  ];
+
+  for (const ignoredCase of ignoredCases) {
+    test(`${ignoredCase.name} answers 200, writes zero feedback and records delivery ignored`, async () => {
+      const db = createMigratedTestD1();
+      const appRow = await seedApp(db, { slug: INLINE_APP, secret: INLINE_SECRET });
+      ignoredCase.setup?.(db, appRow);
+      const body = ignoredCase.body();
+      const headers = await sigHeaders(INLINE_SECRET, body, "pull_request_review_comment");
+      const calls: FetchCall[] = [];
+
+      const res = await withStubbedFetch(
+        (async (input: string | URL | Request, init?: RequestInit) => {
+          calls.push({
+            url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+            init,
+          });
+          throw new Error("unexpected GitHub fetch for ignored inline feedback");
+        }) as unknown as typeof fetch,
+        () => postWebhook(`/webhook/default/${INLINE_APP}`, body, headers, makeEnv(db)),
+      );
+
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(ignoredCase.responseText);
+      expect(inlineFeedbackRows(db)).toHaveLength(0);
+      expect(latestInlineDelivery(db, appRow.id)).toEqual({
+        event_name: "pull_request_review_comment",
+        outcome: "ignored",
+      });
+      expect(calls).toHaveLength(0);
+    });
+  }
 });
