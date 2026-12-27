@@ -25,6 +25,7 @@ import { createMigratedTestD1, type TestD1 } from "./helpers";
 const NOW = "2026-12-27T10:00:00.000Z";
 const T_PLUS_1M = "2026-12-27T10:01:00.000Z";
 const T_PLUS_5M = "2026-12-27T10:05:00.000Z";
+const T_PLUS_6M = "2026-12-27T10:06:00.000Z";
 const T_PLUS_10M = "2026-12-27T10:10:00.000Z";
 const WORKSPACE_ID = "ws_oauth_test";
 const REDIRECT_URI = "http://127.0.0.1:8080/cb";
@@ -356,6 +357,40 @@ describe("auth requests", () => {
 
     expect(await consumeMcpOAuthAuthRequest(db, { id: "mor_missing", now: NOW })).toBeNull();
   });
+
+  test("prunes expired requests on the next create while keeping unexpired rows", async () => {
+    const { db, client } = await setup();
+    const expired = await createMcpOAuthAuthRequest(db, {
+      clientId: client.clientId,
+      redirectUri: REDIRECT_URI,
+      codeChallenge: CHALLENGE,
+      scope: MCP_OAUTH_DEFAULT_SCOPE,
+      now: NOW,
+    });
+    const live = await createMcpOAuthAuthRequest(db, {
+      clientId: client.clientId,
+      redirectUri: REDIRECT_URI,
+      codeChallenge: CHALLENGE,
+      scope: MCP_OAUTH_DEFAULT_SCOPE,
+      now: T_PLUS_5M,
+    });
+    expect((await consumeMcpOAuthAuthRequest(db, { id: live.id, now: T_PLUS_6M }))?.id).toBe(
+      live.id,
+    );
+
+    const fresh = await createMcpOAuthAuthRequest(db, {
+      clientId: client.clientId,
+      redirectUri: REDIRECT_URI,
+      codeChallenge: CHALLENGE,
+      scope: MCP_OAUTH_DEFAULT_SCOPE,
+      now: T_PLUS_10M,
+    });
+    expect(await getMcpOAuthAuthRequest(db, expired.id)).toBeNull();
+    expect((await getMcpOAuthAuthRequest(db, live.id))?.consumedAt).toBe(T_PLUS_6M);
+    expect((await getMcpOAuthAuthRequest(db, fresh.id))?.id).toBe(fresh.id);
+    const rows = db.raw.query("SELECT id FROM mcp_oauth_auth_requests").all() as Array<{ id: string }>;
+    expect(rows.map((row) => row.id).sort()).toEqual([fresh.id, live.id].sort());
+  });
 });
 
 describe("authorization codes", () => {
@@ -596,5 +631,17 @@ describe("authorization codes", () => {
     expect(outcomes.filter((outcome) => outcome.kind === "ok")).toHaveLength(1);
     expect(outcomes.filter((outcome) => outcome.kind === "invalid_grant")).toHaveLength(1);
     expect(codeRows(db)[0]?.used_at).toBe(T_PLUS_1M);
+  });
+
+  test("prunes expired codes on the next issue while keeping unexpired rows", async () => {
+    const { db, client } = await setup();
+    const expired = await issue(db, client.clientId, NOW);
+    const live = await issue(db, client.clientId, T_PLUS_1M);
+    const fresh = await issue(db, client.clientId, T_PLUS_5M);
+    const hashes = codeRows(db).map((row) => String(row.code_hash));
+    expect(hashes).toHaveLength(2);
+    expect(hashes).not.toContain(await sha256Hex(expired.code));
+    expect(hashes).toContain(await sha256Hex(live.code));
+    expect(hashes).toContain(await sha256Hex(fresh.code));
   });
 });

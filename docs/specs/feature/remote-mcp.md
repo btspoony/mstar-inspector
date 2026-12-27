@@ -116,10 +116,10 @@ RFC 8414 authorization server metadata body:
 | Outcome | Status | Body |
 |---|---|---|
 | Registered | `201` | `{ "client_id": "mco_...", "client_name": string, "redirect_uris": string[], "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"], "response_types": ["code"] }` |
-| Invalid JSON, non-object body, non-string `client_name`, or invalid `redirect_uris` | `400` | `{ "error": "invalid_client_metadata", "error_description": string }` |
+| Invalid JSON, non-object body, non-string non-null `client_name`, or invalid `redirect_uris` | `400` | `{ "error": "invalid_client_metadata", "error_description": string }` |
 | `env.DB` absent | `503` | `{ "error": "server_error", "error_description": "Dashboard storage is not configured." }` |
 
-`client_id` is opaque `mco_` followed by base64url of 18 random bytes. `client_name` is trimmed and truncated to 120 characters; an omitted or blank name becomes `MCP Client`. `redirect_uris` must be an array of 1–10 unique valid redirect URIs (rules below); an invalid registration writes zero rows.
+`client_id` is opaque `mco_` followed by base64url of 18 random bytes. A non-string, non-null `client_name` is invalid (`400 invalid_client_metadata`); an omitted or JSON `null` `client_name` (or a blank name after trimming) falls back to `MCP Client`, and any other string is trimmed and truncated to 120 characters. `redirect_uris` must be an array of 1–10 unique valid redirect URIs (rules below); an invalid registration writes zero rows.
 
 ### Redirect URI rules
 
@@ -153,7 +153,7 @@ Authenticated requests render the SSR Workspace Picker with `Cache-Control: priv
 The form is `application/x-www-form-urlencoded` with `req`, `csrf`, `decision` (`approve` or `deny`), and `workspace_id` (required for approve). All error responses are HTML pages with `Cache-Control: no-store` and the dashboard CSP.
 
 1. Missing or invalid dashboard session → `403` HTML.
-2. CSRF: the submitted `csrf` must be non-empty, equal the `__Host-mstar-mcp-oauth-csrf` cookie (constant-time), and `sha256Hex(csrf)` must equal the row's `csrf_token_hash` (constant-time). Missing or mismatched values → `403` HTML with no state change. A missing `req` field, unknown/consumed/expired request → `400` HTML.
+2. CSRF: both the submitted `csrf` and the `__Host-mstar-mcp-oauth-csrf` cookie must match `^[A-Za-z0-9_-]{32}$` (the shape of `randomToken(24)`), be equal to each other (constant-time), and `sha256Hex(csrf)` must equal the row's `csrf_token_hash` (constant-time). Missing, malformed, wrong-length, or mismatched values → `403` HTML with no state change. A missing `req` field, unknown/consumed/expired request → `400` HTML.
 3. `decision` other than `approve`/`deny` → `400` HTML.
 4. `decision=deny`: atomically consumes the authorization request (`UPDATE ... SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND expires_at > ?`; losing a concurrent consume → `400` HTML), then `302` to `redirect_uri` with `error=access_denied` and `state` when present (existing query parameters on the redirect URI are preserved) and an expired CSRF cookie (`Max-Age=0`).
 5. `decision=approve`: requires `workspace_id` in the caller's live manageable memberships (missing/foreign/non-manager → `403` HTML). The live plan is re-resolved (`resolveWorkspacePlan` + `isMcpAllowedForPlan`); a disallowed workspace returns `403` HTML `Remote MCP requires a Pro workspace plan.` with zero codes issued and the authorization request left unconsumed. Otherwise the request is atomically consumed (losing a race → `400` HTML), an authorization code is issued (`moc_` + base64url of 32 random bytes; only `sha256Hex(code)` is stored in `code_hash`; 5-minute TTL `MCP_OAUTH_CODE_TTL_MS`; bound to `client_id`, `workspace_id`, `actor = session.login`, `redirect_uri`, `code_challenge`, and `scope`), the client's `last_used_at` is touched best-effort, and the response is `302` to `redirect_uri` with `code` and `state` (when present), expiring the CSRF cookie.
@@ -177,7 +177,7 @@ Accepts `application/x-www-form-urlencoded` or a JSON object (string values only
 
 Code consumption is atomic and single-use: `consumeMcpOAuthCode` looks up `sha256Hex(code)`, rejects the invalid conditions above (leaving the row unused for pre-update failures), compares the computed S256 challenge `BASE64URL(SHA-256(ASCII(code_verifier)))` to the stored `code_challenge` with a constant-time comparison, and only then runs `UPDATE mcp_oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?`; a `changes !== 1` result (replay or concurrent exchange) returns `invalid_grant`. The code is consumed before the workspace/plan re-check, so a downgraded exchange returns `403 access_denied` and the code cannot be replayed.
 
-On success the token is minted through `mintWorkspaceMcpToken` with `label` `OAuth: <clientName>` (truncated to 64 characters and trimmed; `MCP Client` fallback if the client row is missing), `createdBy` equal to the approving user's login, `now`, and `masterKey: DASHBOARD_ENCRYPTION_KEY`. The minted row is an ordinary `workspace_mcp_tokens` row with `scopes_json = ["read"]`; the `scope` field echoed in the OAuth response is the granted request scope string.
+On success the token is minted through `mintWorkspaceMcpToken` with `createdBy` equal to the approving user's login, `now`, and `masterKey: DASHBOARD_ENCRYPTION_KEY`. The `label` is `OAuth: <clientName>` when that fits within 64 characters; longer client names keep the `OAuth: ` prefix, truncate the name to fit, and append a `#<last 4 of client_id>` suffix so the total stays at most 64 characters and distinct clients receive distinct labels (`MCP Client` fallback if the client row is missing). The minted row is an ordinary `workspace_mcp_tokens` row with `scopes_json = ["read"]`; the `scope` field echoed in the OAuth response is the granted request scope string.
 
 ### OAuth storage schema
 
@@ -190,6 +190,8 @@ Migration `0185_mcp_oauth.sql` creates three new tables and three indexes, with 
 | `mcp_oauth_codes` | `code_hash` PK, `client_id`, `workspace_id`, `actor`, `redirect_uri`, `code_challenge`, `scope`, `created_at`, `expires_at`, `used_at` | `client_id` FK → `mcp_oauth_clients(client_id) ON DELETE CASCADE`; `workspace_id` FK → `workspaces(id) ON DELETE CASCADE`; 5-minute TTL; raw code never stored |
 
 Indexes: `idx_mcp_oauth_auth_requests_expires_at(expires_at)`, `idx_mcp_oauth_codes_workspace_id(workspace_id)`, `idx_mcp_oauth_codes_expires_at(expires_at)`.
+
+Expired `mcp_oauth_auth_requests` and `mcp_oauth_codes` rows (`expires_at <= now`) are pruned opportunistically inside `createMcpOAuthAuthRequest` and `issueMcpOAuthCode` before each insert, using the `expires_at` indexes; unexpired rows (consumed or not) remain, and there is no scheduled cleanup handler.
 
 ### Unified Workspace Settings listing and revocation
 

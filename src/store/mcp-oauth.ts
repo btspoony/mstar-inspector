@@ -311,6 +311,11 @@ export async function createMcpOAuthAuthRequest(
   const createdAt = resolveNow(input.now);
   const expiresAt = expiresAtFrom(createdAt, MCP_OAUTH_AUTH_REQUEST_TTL_MS);
   const state = input.state ?? null;
+  // Opportunistic retention: expired requests from prior issuance never need to survive.
+  await db
+    .prepare(`DELETE FROM mcp_oauth_auth_requests WHERE expires_at <= ?`)
+    .bind(createdAt)
+    .run();
   await db
     .prepare(
       `INSERT INTO mcp_oauth_auth_requests
@@ -404,6 +409,11 @@ export async function issueMcpOAuthCode(
   const codeHash = await sha256Hex(code);
   const createdAt = resolveNow(input.now);
   const expiresAt = expiresAtFrom(createdAt, MCP_OAUTH_CODE_TTL_MS);
+  // Opportunistic retention: expired codes from prior issuance never need to survive.
+  await db
+    .prepare(`DELETE FROM mcp_oauth_codes WHERE expires_at <= ?`)
+    .bind(createdAt)
+    .run();
   await db
     .prepare(
       `INSERT INTO mcp_oauth_codes

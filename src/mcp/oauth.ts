@@ -44,6 +44,9 @@ const HTML_HEADERS = { "content-type": "text/html; charset=utf-8" } as const;
 const DISCOVERY_CACHE_CONTROL = "public, max-age=300";
 const CSRF_COOKIE = "__Host-mstar-mcp-oauth-csrf";
 const CSRF_COOKIE_MAX_AGE_SEC = 600;
+const CSRF_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32}$/;
+const OAUTH_LABEL_PREFIX = "OAuth: ";
+const MAX_TOKEN_LABEL_LENGTH = 64;
 const PRO_REQUIRED_MESSAGE = "Remote MCP requires a Pro workspace plan.";
 const enc = new TextEncoder();
 
@@ -387,9 +390,9 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
   const csrfCookie = getCookie(c, CSRF_COOKIE);
   if (
     csrf === null ||
-    csrf === "" ||
     csrfCookie === undefined ||
-    csrfCookie === "" ||
+    !CSRF_TOKEN_PATTERN.test(csrf) ||
+    !CSRF_TOKEN_PATTERN.test(csrfCookie) ||
     !timingSafeEqual(enc.encode(csrfCookie), enc.encode(csrf))
   ) {
     return errorHtmlResponse("CSRF validation failed.", 403);
@@ -498,6 +501,15 @@ async function readTokenRequest(c: McpOAuthContext): Promise<Record<string, stri
   return null;
 }
 
+function oauthTokenLabel(clientName: string, clientId: string): string {
+  const full = `${OAUTH_LABEL_PREFIX}${clientName}`;
+  if (full.length <= MAX_TOKEN_LABEL_LENGTH) return full.trim();
+  // Suffix keeps truncated long names distinct per client within the 64-char limit.
+  const suffix = `#${clientId.slice(-4)}`;
+  const maxNameLength = MAX_TOKEN_LABEL_LENGTH - OAUTH_LABEL_PREFIX.length - suffix.length;
+  return `${OAUTH_LABEL_PREFIX}${clientName.slice(0, maxNameLength).trim()}${suffix}`;
+}
+
 export async function handleOAuthToken(c: McpOAuthContext): Promise<Response> {
   const db = oauthDbOf(c);
   if (db === null) {
@@ -557,7 +569,7 @@ export async function handleOAuthToken(c: McpOAuthContext): Promise<Response> {
 
   const client = await getMcpOAuthClient(db, issued.clientId);
   const clientName = client?.clientName ?? "MCP Client";
-  const label = `OAuth: ${clientName}`.slice(0, 64).trim();
+  const label = oauthTokenLabel(clientName, issued.clientId);
   const minted = await mintWorkspaceMcpToken(db, {
     workspaceId: issued.workspaceId,
     label,

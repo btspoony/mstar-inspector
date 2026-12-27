@@ -330,7 +330,12 @@ describe("MCP OAuth dynamic client registration", () => {
     const defaulted = await register(JSON.stringify({ redirect_uris: [REDIRECT_URI] }));
     expect(defaulted.status).toBe(201);
     expect(((await defaulted.json()) as Record<string, unknown>).client_name).toBe("MCP Client");
-    expect(countRows(db, "mcp_oauth_clients")).toBe(2);
+    const nullName = await register(
+      JSON.stringify({ client_name: null, redirect_uris: [REDIRECT_URI] }),
+    );
+    expect(nullName.status).toBe(201);
+    expect(((await nullName.json()) as Record<string, unknown>).client_name).toBe("MCP Client");
+    expect(countRows(db, "mcp_oauth_clients")).toBe(3);
   });
 
   test("rejects invalid client metadata with 400 invalid_client_metadata", async () => {
@@ -542,6 +547,54 @@ describe("MCP OAuth authorize POST", () => {
     }
     expect(countRows(db, "mcp_oauth_codes")).toBe(0);
     expect((await getMcpOAuthAuthRequest(db, reqId))!.consumedAt).toBeNull();
+  });
+
+  test("rejects malformed or short csrf tokens with 403 and no state change", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { reqId } = await startAuthRequest(env, client, { state: "st-csrf-shape" });
+    const picker = await loadPicker(env, db, reqId, OWNER);
+    const session = await sessionCookie(OWNER);
+    const malformed = [
+      "short",
+      "a".repeat(31),
+      "a".repeat(33),
+      `${"a".repeat(31)}!`,
+      `${"a".repeat(31)}.`,
+    ];
+    for (const token of malformed) {
+      db.raw
+        .prepare("UPDATE mcp_oauth_auth_requests SET csrf_token_hash = ? WHERE id = ?")
+        .run(await sha256Hex(token), reqId);
+      const res = await postAuthorize(
+        env,
+        { req: reqId, csrf: token, decision: "approve", workspace_id: PRO_WS },
+        `${session}; ${CSRF_COOKIE}=${token}`,
+      );
+      expect(res.status).toBe(403);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      expect(res.headers.get("location")).toBeNull();
+    }
+    db.raw
+      .prepare("UPDATE mcp_oauth_auth_requests SET csrf_token_hash = ? WHERE id = ?")
+      .run(await sha256Hex(picker.csrf), reqId);
+    for (const badCookie of ["short", "a".repeat(33), `${"a".repeat(31)}!`]) {
+      const res = await postAuthorize(
+        env,
+        { req: reqId, csrf: picker.csrf, decision: "approve", workspace_id: PRO_WS },
+        `${session}; ${CSRF_COOKIE}=${badCookie}`,
+      );
+      expect(res.status).toBe(403);
+    }
+    expect(countRows(db, "mcp_oauth_codes")).toBe(0);
+    expect((await getMcpOAuthAuthRequest(db, reqId))!.consumedAt).toBeNull();
+
+    const ok = await postAuthorize(
+      env,
+      { req: reqId, csrf: picker.csrf, decision: "approve", workspace_id: PRO_WS },
+      `${session}; ${CSRF_COOKIE}=${picker.csrf}`,
+    );
+    expect(ok.status).toBe(302);
   });
 
   test("rejects replayed, expired and unknown requests with 400", async () => {
@@ -1057,5 +1110,33 @@ describe("MCP OAuth token exchange", () => {
     expect(after.headers.get("www-authenticate")).toBe(
       `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
     );
+  });
+
+  test("long distinct client names receive distinct labels within 64 chars", async () => {
+    const { db, env } = fixture();
+    const shared = "M".repeat(52);
+    const first = await registerClient(db, [REDIRECT_URI], `${shared}${"A".repeat(68)}`);
+    const second = await registerClient(db, [REDIRECT_URI], `${shared}${"B".repeat(68)}`);
+    expect(first.clientName).toHaveLength(120);
+    expect(second.clientName).toHaveLength(120);
+    expect(first.clientName).not.toBe(second.clientName);
+
+    for (const client of [first, second]) {
+      const { code } = await issueCode(env, db, client);
+      const res = await postToken(env, tokenFields(code, client.clientId));
+      expect(res.status).toBe(200);
+    }
+
+    const rows = await listWorkspaceMcpTokens(db, PRO_WS);
+    const labels = rows.map((row) => row.label).filter((label) => label.startsWith("OAuth: "));
+    expect(labels).toHaveLength(2);
+    expect(new Set(labels).size).toBe(2);
+    for (const label of labels) {
+      expect(label.length).toBeLessThanOrEqual(64);
+      expect(label.startsWith("OAuth: ")).toBe(true);
+      expect(label).toMatch(/#[A-Za-z0-9_-]{4}$/);
+    }
+    expect(labels).toContain(`OAuth: ${shared}#${first.clientId.slice(-4)}`);
+    expect(labels).toContain(`OAuth: ${shared}#${second.clientId.slice(-4)}`);
   });
 });
