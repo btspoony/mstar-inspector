@@ -23,6 +23,7 @@ import {
   type ReviewLevel,
   type ReviewTriggerMode,
 } from "./data";
+import { ReviewRulesCard } from "./ReviewRulesCard";
 import { reviewDepthOptions } from "./SettingsPage";
 import { settingsOpOutcome } from "./settings-helpers";
 /**
@@ -865,6 +866,13 @@ export function TargetSettingsTab({
         overrides={overrides}
         path={path}
         readOnly={!canManage}
+        onReload={onReload}
+      />
+      <ReviewRulesCard
+        locale={locale}
+        mode="repository"
+        targetId={payload.target.target_id}
+        canManage={canManage}
         onReload={onReload}
       />
     </div>

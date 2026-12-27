@@ -1,6 +1,7 @@
 import type { Locale } from "../../i18n";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
+import { ReviewRulesCard } from "./ReviewRulesCard";
 import { ReviewSettingsCards, type TargetPolicySettings } from "./TargetSettingsTab";
 
 /** `GET /api/targets/all` — the workspace defaults the fixed list row opens. */
@@ -61,6 +62,12 @@ export function WorkspaceDefaultsTab({
         settings={payload.defaults}
         path={`${apiBase()}/api/targets/defaults`}
         readOnly={!canManage}
+        onReload={onReload}
+      />
+      <ReviewRulesCard
+        locale={locale}
+        mode="workspace"
+        canManage={canManage}
         onReload={onReload}
       />
     </div>

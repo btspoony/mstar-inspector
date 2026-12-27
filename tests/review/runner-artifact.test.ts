@@ -20,7 +20,7 @@ type Fixture = {
   chunkUrls: Map<string, string>;
 };
 
-async function fixture(padding = 0): Promise<Fixture> {
+async function fixture(padding = 0, preparedExtra: Record<string, unknown> = {}): Promise<Fixture> {
   const snapshot = {
     version: 1,
     ref: { attemptId: ATTEMPT },
@@ -30,6 +30,7 @@ async function fixture(padding = 0): Promise<Fixture> {
       recheckAssignmentMaxBytes: 65_536,
       prContext: { prBody: "body", issues: [] },
       seatSelection: { seats: 3 },
+      ...preparedExtra,
       ...(padding === 0 ? {} : { padding: "p".repeat(padding) }),
     },
   };
@@ -125,6 +126,37 @@ describe("runner artifact download", () => {
     expect(input.recheckAssignmentMaxBytes).toBe(65_536);
     expect(calls.every((call) => call.redirect === "error")).toBe(true);
     expect(calls.length).toBeGreaterThan(8);
+  });
+
+  test("hydrates prepared.reviewPolicy without changing descriptor identity", async () => {
+    const reviewPolicy = {
+      customRules: "Prefer small helpers.",
+      pathIgnoreGlobs: ["dist/**"],
+      outputLanguage: "zh-CN",
+    };
+    const f = await fixture(0, { reviewPolicy });
+    mockFetch(f);
+    const input = JSON.parse(JSON.stringify(f.descriptor)) as Record<string, unknown>;
+    expect(Object.keys(f.descriptor.artifact as Record<string, unknown>)).not.toContain("reviewPolicy");
+    await hydrateArtifact(input as never);
+    expect(input.reviewPolicy).toEqual(reviewPolicy);
+  });
+
+  test("an old snapshot without reviewPolicy hydrates with the field absent", async () => {
+    const f = await fixture();
+    mockFetch(f);
+    const input = JSON.parse(JSON.stringify(f.descriptor)) as Record<string, unknown>;
+    await hydrateArtifact(input as never);
+    expect("reviewPolicy" in input).toBe(false);
+  });
+
+  test("refuses a malformed prepared.reviewPolicy", async () => {
+    for (const reviewPolicy of [{ outputLanguage: "auto" }, { unknown: true }, "rules"]) {
+      const f = await fixture(0, { reviewPolicy });
+      mockFetch(f);
+      const input = JSON.parse(JSON.stringify(f.descriptor)) as Record<string, unknown>;
+      await expect(hydrateArtifact(input as never)).rejects.toThrow(/malformed review policy/);
+    }
   });
 
   test("refuses status, size, digest, attempt/head and presence mismatches", async () => {

@@ -1780,6 +1780,55 @@ export const en = {
     reviewGateFailClosed:
       "No verdict is selected: no review can ever pass, so every Check fails until you pick one.",
   },
+  reviewRules: {
+    heading: "Review rules and scope",
+    descriptionWorkspace:
+      "Defaults for repositories that do not override these fields. Repository settings inherit them until overridden.",
+    descriptionRepository:
+      "Effective values for this repository. Edit a field to override the workspace default, or restore it to inherit again.",
+    readOnlyNotice:
+      "You can view these review rules. Editing them requires the workspace Owner or Admin role.",
+    loading: "Loading review rules…",
+    loadFailed: "Could not load review rules.",
+    retry: "Try again",
+    customRulesLabel: "Custom review rules",
+    customRulesHint:
+      "Project-specific instructions added to review prompts (up to {max} characters).",
+    customRulesInvalid: "Custom review rules must be at most {max} characters.",
+    customRulesPlaceholder: "e.g. Require tests for any new helper in src/",
+    pathIgnoreGlobsLabel: "Ignored path globs",
+    pathIgnoreGlobsHint:
+      "One glob per line (up to {max} entries, {maxLen} characters each). Matching files are skipped during review.",
+    pathIgnoreGlobsInvalid: "Each ignored path glob must be 1-{maxLen} characters.",
+    pathIgnoreGlobsTooMany: "Ignored path globs must contain at most {max} entries.",
+    pathIgnoreGlobsPlaceholder: "dist/**\nvendor/**",
+    targetBranchesLabel: "Target branches",
+    targetBranchesHint:
+      "One branch or glob pattern per line (up to {max} entries, {maxLen} characters each). Leave empty to review every branch.",
+    targetBranchesInvalid: "Each target branch must be 1-{maxLen} characters.",
+    targetBranchesTooMany: "Target branches must contain at most {max} entries.",
+    targetBranchesPlaceholder: "main\nrelease/**",
+    outputLanguageLabel: "Review output language",
+    outputLanguageHint:
+      "Language for review prose. Verdict, severity, and code identifiers keep their exact values.",
+    inheritedBadge: "Inherited",
+    overriddenBadge: "Overridden",
+    restoreAction: "Restore default",
+    restoreFieldAria: "Restore default: {field}",
+    restoring: "Restoring…",
+    restored: "Restored to the workspace default.",
+    restoreFailed: "Could not restore the workspace default — try again.",
+    saved: "Review rules updated.",
+    saveFailed: "Could not save review rules — try again.",
+    languageAuto: "Auto (no language preference)",
+    languageEn: "English",
+    languageZhCN: "简体中文",
+    languageJa: "日本語",
+    languageKo: "한국어",
+    languageEs: "Español",
+    languageFr: "Français",
+    languageDe: "Deutsch",
+  },
   manifest: {
     title: "Create GitHub App",
     start: {

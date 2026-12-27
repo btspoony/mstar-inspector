@@ -48,6 +48,13 @@ import { RECHECK_MIN_REMAINING_MS, type RecheckDoc } from "../../shared/src/rech
 import { logRunnerEvent, runnerEventLine } from "./logging";
 import { applyFindingGrounding } from "./finding-grounding";
 import { formatPrContextFence } from "./pr-context-fence";
+import { filterUnifiedDiffByGlobs } from "../../shared/src/review-rules";
+import {
+  customRulesBlock,
+  filterIgnoredFindings,
+  outputLanguageBlock,
+  pathIgnoreReconFact,
+} from "./review-policy-prompt";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../shared/src/budget-exhausted-wire";
 import {
   bucketsFromSession,
@@ -792,15 +799,76 @@ export function seatDiffFile(): string | undefined {
   return existsSync(candidate) ? candidate : undefined;
 }
 
-function seatAssignment(input: AgentRuntimeRunInput, pluginRoot: string, plan: SeatPlan): string {
-  const diffFile = seatDiffFile();
+type ReviewPolicyRuntime = {
+  globs: readonly string[];
+  reconFact?: string;
+  filteredDiffPath?: string;
+};
+
+/**
+ * Filter the pinned diff once per run. All-ignored rounds with no recheck
+ * short-circuit before any LLM call; otherwise a per-run filtered diff file is
+ * written for prompts and grounding and removed by the caller's finally block.
+ */
+async function prepareReviewPolicy(input: AgentRuntimeRunInput): Promise<{
+  runtime: ReviewPolicyRuntime;
+  synthetic?: MstarReviewV1;
+  cleanupPath?: string;
+}> {
+  const globs = input.reviewPolicy?.pathIgnoreGlobs ?? [];
+  if (globs.length === 0) return { runtime: { globs } };
+  const originalDiffPath = seatDiffFile();
+  if (originalDiffPath === undefined) return { runtime: { globs } };
+  const diffText = await readFile(originalDiffPath, "utf8");
+  const filtered = filterUnifiedDiffByGlobs(diffText, globs);
+  const reconFact = pathIgnoreReconFact(globs, filtered);
+  if (input.recheck === undefined && filtered.totalFiles > 0 && filtered.keptFiles === 0) {
+    const envelope = synthesizeReview({
+      findings: [],
+      target: parseTarget(input.reconFacts),
+      summary_md: `All ${filtered.totalFiles} changed file(s) matched the configured path ignore globs, so there was nothing to review.`,
+    });
+    const gate = validateMstarReviewV1(envelope);
+    if (!gate.ok) {
+      const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
+      throw new Error(`synthetic review failed mstar.review/v1 validation: ${detail}`);
+    }
+    return { runtime: { globs, reconFact }, synthetic: envelope };
+  }
+  const filteredDiffPath = `${originalDiffPath}.filtered-${crypto.randomUUID()}`;
+  await writeFile(filteredDiffPath, filtered.filteredDiff, "utf8");
+  return {
+    runtime: { globs, reconFact, filteredDiffPath },
+    cleanupPath: filteredDiffPath,
+  };
+}
+
+function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: MstarReviewFinding[]): MstarReviewV1 {
+  return synthesizeReview({
+    findings,
+    ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
+    ...(envelope.target !== undefined ? { target: envelope.target } : {}),
+    ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+  });
+}
+
+function seatAssignment(
+  input: AgentRuntimeRunInput,
+  pluginRoot: string,
+  plan: SeatPlan,
+  policy: ReviewPolicyRuntime,
+): string {
+  const diffFile = policy.filteredDiffPath ?? seatDiffFile();
   const prompt = prReviewSeatPrompt({
     stage: 2,
     domain: plan.domain,
     seat: plan.seat,
     skillRoot: `${pluginRoot}/skills/mstar-audit`,
     worktreePath: input.worktreePath,
-    reconFacts: seatReconFacts(input.reconFacts, plan),
+    reconFacts: [
+      ...seatReconFacts(input.reconFacts, plan),
+      ...(policy.reconFact === undefined ? [] : [policy.reconFact]),
+    ],
     tier: input.level,
     ...(diffFile === undefined ? {} : { diffFile }),
     budgetRemainingMinutes: dispatchBudgetMinutes(input.level),
@@ -808,6 +876,10 @@ function seatAssignment(input: AgentRuntimeRunInput, pluginRoot: string, plan: S
   const prContextFence = formatPrContextFence(input.prContext);
   const parts = [`${prompt}\n\n${QUARANTINE_SEAT_NOTICE}`];
   if (prContextFence !== null) parts.push(prContextFence);
+  const rules = customRulesBlock(input.reviewPolicy?.customRules);
+  if (rules !== null) parts.push(rules);
+  const language = outputLanguageBlock(input.reviewPolicy?.outputLanguage);
+  if (language !== null) parts.push(language);
   return parts.join("\n\n");
 }
 
@@ -1213,11 +1285,17 @@ function deepSessionOptions(opts: {
   };
 }
 
-async function deepAssignment(input: AgentRuntimeRunInput, pluginRoot: string): Promise<string> {
+async function deepAssignment(
+  input: AgentRuntimeRunInput,
+  pluginRoot: string,
+  policy: ReviewPolicyRuntime = { globs: [] },
+): Promise<string> {
   const command = await readFile(join(pluginRoot, "commands", "amazing-pr-review.md"), "utf8");
   const capMinutes = PR_REVIEW_TIER_BUDGETS[input.level].wallClockMinutes;
   const remainingMinutes = dispatchBudgetMinutes(input.level);
   const prContextFence = formatPrContextFence(input.prContext);
+  const rules = customRulesBlock(input.reviewPolicy?.customRules);
+  const language = outputLanguageBlock(input.reviewPolicy?.outputLanguage);
   return [
     "Review budget — the shared soft clock this session must finish inside:",
     `- Tier: \`${input.level}\` — review strength for this session.`,
@@ -1243,6 +1321,15 @@ async function deepAssignment(input: AgentRuntimeRunInput, pluginRoot: string): 
     "",
     "Recon facts:",
     ...input.reconFacts.map((fact) => `- ${fact}`),
+    ...(policy.reconFact === undefined ? [] : [`- ${policy.reconFact}`]),
+    ...(policy.filteredDiffPath === undefined
+      ? []
+      : [
+          "",
+          `Authoritative filtered diff path: \`${policy.filteredDiffPath}\`.`,
+          "The deep parent and every child seat you dispatch MUST read this filtered diff file instead of `/workspace/pr.diff`.",
+          "Do not read `/workspace/pr.diff` and do not reconstruct the unfiltered diff from Git or GitHub; ignored files are out of scope.",
+        ]),
     ...(prContextFence === null ? [] : ["", prContextFence]),
     "",
     `The review worktree is ${input.worktreePath} (read-only clone; your cwd).`,
@@ -1261,6 +1348,8 @@ async function deepAssignment(input: AgentRuntimeRunInput, pluginRoot: string): 
     command,
     "--- end /amazing-pr-review ---",
     "",
+    ...(rules === null ? [] : [rules, ""]),
+    ...(language === null ? [] : [language, ""]),
     "Final answer: call the `yield` tool once with data = the complete",
     "mstar.review/v1 envelope JSON.",
   ].join("\n");
@@ -1329,7 +1418,10 @@ function runTokenUsage(
   return mergeBuckets(bucketsFromSession(entries), bucketsFromSubagents(singles));
 }
 
-async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResult> {
+async function runDeepReview(
+  input: AgentRuntimeRunInput,
+  policy: ReviewPolicyRuntime = { globs: [] },
+): Promise<ReviewRunResult> {
   const pluginRoot = resolveHarnessRoot();
   const skills = await loadHarnessSkills(pluginRoot);
   const cwd = input.worktreePath;
@@ -1503,7 +1595,7 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
           else signal.addEventListener("abort", abortFromSignal, { once: true });
         }
         try {
-          const assignment = await deepAssignment(input, pluginRoot);
+          const assignment = await deepAssignment(input, pluginRoot, policy);
           if (remainingOuterMs(Date.now(), input.level) <= 0) {
             throw new RunnerBudgetExhausted(0, 0);
           }
@@ -1631,10 +1723,18 @@ async function runDeepReview(input: AgentRuntimeRunInput): Promise<ReviewRunResu
       } finally {
         await supervision;
       }
+      const preDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
+      if (preDeepFilter.removed > 0) {
+        envelope = recomputeFilteredEnvelope(envelope, preDeepFilter.findings);
+      }
       envelope = applyFindingGrounding(envelope, {
         worktreePath: input.worktreePath,
-        diffPath: seatDiffFile(),
+        diffPath: policy.filteredDiffPath ?? seatDiffFile(),
       });
+      const postDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
+      if (postDeepFilter.removed > 0) {
+        envelope = recomputeFilteredEnvelope(envelope, postDeepFilter.findings);
+      }
       const groundedGate = validateMstarReviewV1(envelope);
       if (!groundedGate.ok) {
         const detail = groundedGate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
@@ -1749,6 +1849,9 @@ async function runReportSeatFor(
     prContext: eligibility.prContext,
     model: seatModelChain(input),
     level: input.level,
+    ...(input.reviewPolicy?.outputLanguage === undefined
+      ? {}
+      : { outputLanguage: input.reviewPolicy.outputLanguage }),
     signal,
     usage,
     ...(onEmpty === undefined ? {} : { onEmpty }),
@@ -1763,12 +1866,17 @@ async function runReportSeatFor(
  */
 export const ompAgentRuntime: AgentRuntime = {
   async runReview(input: AgentRuntimeRunInput): Promise<ReviewRunResult> {
-    if (input.level === "deep") {
-      return runDeepReview(input);
-    }
-    if (!Object.hasOwn(REVIEW_SEATS, input.level)) {
+    if (input.level !== "deep" && !Object.hasOwn(REVIEW_SEATS, input.level)) {
       throw new Error(`unsupported review level: ${JSON.stringify(String(input.level))}`);
     }
+    const prepared = await prepareReviewPolicy(input);
+    try {
+      if (prepared.synthetic !== undefined) {
+        return { envelope: prepared.synthetic, recheck: null, report: null };
+      }
+      if (input.level === "deep") {
+        return await runDeepReview(input, prepared.runtime);
+      }
 
     const pluginRoot = resolveHarnessRoot();
     const skills = await loadHarnessSkills(pluginRoot);
@@ -1886,7 +1994,7 @@ export const ompAgentRuntime: AgentRuntime = {
               session: toolSession,
               invocationKind: "task",
               identity: { id },
-              assignment: seatAssignment(input, pluginRoot, plan),
+              assignment: seatAssignment(input, pluginRoot, plan, prepared.runtime),
               agent: "mstar-review-seat",
               model: seatModels,
               outputSchema: SEAT_OUTPUT_SCHEMA,
@@ -2051,15 +2159,19 @@ export const ompAgentRuntime: AgentRuntime = {
 
       if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
       const settled = recheckWork ? await recheckWork : null;
-      const findings = mergeSeatOutputs(outputs);
+      const mergedFindings = mergeSeatOutputs(outputs);
+      const preFilter = filterIgnoredFindings(mergedFindings, prepared.runtime.globs);
       const synthesized = synthesizeReview({
-        findings,
+        findings: preFilter.findings,
         target: parseTarget(input.reconFacts),
       });
-      const envelope = applyFindingGrounding(synthesized, {
+      const grounded = applyFindingGrounding(synthesized, {
         worktreePath: input.worktreePath,
-        diffPath: seatDiffFile(),
+        diffPath: prepared.runtime.filteredDiffPath ?? seatDiffFile(),
       });
+      const postFilter = filterIgnoredFindings(grounded.findings, prepared.runtime.globs);
+      const envelope =
+        postFilter.removed > 0 ? recomputeFilteredEnvelope(grounded, postFilter.findings) : grounded;
       const gate = validateMstarReviewV1(envelope);
       if (!gate.ok) {
         const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
@@ -2106,6 +2218,15 @@ export const ompAgentRuntime: AgentRuntime = {
       }
       if (installStarted) await removeInstalledAgents(cwd, installedFiles);
       await quarantine?.restore();
+    }
+    } finally {
+      if (prepared.cleanupPath !== undefined) {
+        try {
+          await rm(prepared.cleanupPath, { force: true });
+        } catch (error) {
+          console.error("omp review runtime filtered diff cleanup failed", error);
+        }
+      }
     }
   },
 };

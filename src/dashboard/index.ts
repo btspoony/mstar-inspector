@@ -167,6 +167,12 @@ import {
   setWorkspaceBotPrPolicy,
 } from "../store/workspace-bot-pr-policy";
 import {
+  readTargetReviewRules,
+  readWorkspaceReviewRules,
+  setTargetReviewRules,
+  setWorkspaceReviewRules,
+} from "../store/review-rules-policy";
+import {
   listWorkspaceMcpTokens,
   mintWorkspaceMcpToken,
   revokeWorkspaceMcpToken,
@@ -2396,6 +2402,76 @@ const botPrPolicyWriteRoute = async (c: DashboardContext) => {
   const updated = await setWorkspaceBotPrPolicy(member.db, member.scope.workspaceId, parsed.policy);
   if (!updated) return await tenantNotFound(c);
   return c.json(parsed.policy);
+};
+
+const reviewRulesReadRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  const rules = await readWorkspaceReviewRules(member.db, member.scope.workspaceId);
+  return c.json(rules);
+};
+
+const reviewRulesWriteRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const result = await setWorkspaceReviewRules(member.db, member.scope.workspaceId, body, {
+    updatedBy: member.session.login,
+    now: new Date().toISOString(),
+  });
+  if (result.kind === "invalid") return c.json({ error: result.error }, 400);
+  if (result.kind === "not_found") return await tenantNotFound(c);
+  return c.json(result.rules);
+};
+
+const targetReviewRulesReadRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  const state = await readTargetReviewRules(
+    member.db,
+    member.scope.workspaceId,
+    c.req.param("targetId") ?? "",
+  );
+  if (state === null) return c.json({ error: "unknown target" }, 404);
+  return c.json(state);
+};
+
+const targetReviewRulesWriteRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const result = await setTargetReviewRules(
+    member.db,
+    member.scope.workspaceId,
+    c.req.param("targetId") ?? "",
+    body,
+    { updatedBy: member.session.login, now: new Date().toISOString() },
+  );
+  if (result.kind === "invalid") return c.json({ error: result.error }, 400);
+  if (result.kind === "not_found") return c.json({ error: "unknown target" }, 404);
+  return c.json(result.state);
 };
 
 const MCP_TOKEN_ID_PATTERN =
@@ -10263,6 +10339,22 @@ dashboardApp.get(
 dashboardApp.put(
   "/:workspaceRef/api/settings/bot-pr-policy",
   workspaceOnly(botPrPolicyWriteRoute),
+);
+dashboardApp.get(
+  "/:workspaceRef/api/settings/review-rules",
+  workspaceOnly(reviewRulesReadRoute),
+);
+dashboardApp.put(
+  "/:workspaceRef/api/settings/review-rules",
+  workspaceOnly(reviewRulesWriteRoute),
+);
+dashboardApp.get(
+  "/:workspaceRef/api/targets/:targetId/review-rules",
+  workspaceOnly(targetReviewRulesReadRoute),
+);
+dashboardApp.put(
+  "/:workspaceRef/api/targets/:targetId/review-rules",
+  workspaceOnly(targetReviewRulesWriteRoute),
 );
 dashboardApp.get(
   "/:workspaceRef/api/settings/review-usage",

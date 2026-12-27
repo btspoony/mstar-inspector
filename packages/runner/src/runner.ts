@@ -149,6 +149,7 @@ import { isReviewCoverage } from "../../shared/src/coverage-wire";
 import { type PrContext } from "../../shared/src/report-wire";
 import { TOKEN_USAGE_PATH, type TokenUsageBucket, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
 import { REDACTED, redactSecretShapes } from "../../shared/src/secret-shapes";
+import { parseReviewPolicyInput, type ReviewPolicyInput } from "../../shared/src/review-rules";
 
 const USAGE =
   `usage: bun run runner.ts --level <${REVIEW_LEVELS.join(", ")}> --input <json-file> ` +
@@ -275,6 +276,7 @@ export type RunnerInputJson = {
   outerDeadlineEpochMs?: number;
   seats?: number;
   prContext?: PrContext;
+  reviewPolicy?: ReviewPolicyInput;
   tokenUsageNonce?: string;
   proxyMode?: ModelsProxyMode;
   poolManifest?: PoolManifest;
@@ -500,6 +502,13 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       return { number: issue.number, title: issue.title, body: issue.body };
     });
     input.prContext = { prBody: prContext.prBody, issues };
+  }
+  if (record.reviewPolicy !== undefined) {
+    const policy = parseReviewPolicyInput(record.reviewPolicy);
+    if (!policy.ok) {
+      throw new Error(`input JSON field \`reviewPolicy\` is malformed: ${policy.error}`);
+    }
+    input.reviewPolicy = policy.value;
   }
   if (record.tokenUsageNonce !== undefined) {
     const nonce = record.tokenUsageNonce;
@@ -985,7 +994,14 @@ async function fetchArtifactBytes(
 type StoredSnapshot = {
   version?: unknown;
   ref?: { attemptId?: unknown };
-  prepared?: { headSha?: unknown; recheckInput?: unknown; recheckAssignmentMaxBytes?: unknown; prContext?: unknown; seatSelection?: { seats?: unknown } };
+  prepared?: {
+    headSha?: unknown;
+    recheckInput?: unknown;
+    recheckAssignmentMaxBytes?: unknown;
+    prContext?: unknown;
+    reviewPolicy?: unknown;
+    seatSelection?: { seats?: unknown };
+  };
 };
 
 /**
@@ -1076,6 +1092,13 @@ export async function hydrateArtifact(input: RunnerInputJson): Promise<void> {
       input.recheckAssignmentMaxBytes = prepared.recheckAssignmentMaxBytes as number;
     }
     if (prepared.prContext !== undefined) input.prContext = prepared.prContext as PrContext;
+    if (prepared.reviewPolicy !== undefined) {
+      const policy = parseReviewPolicyInput(prepared.reviewPolicy);
+      if (!policy.ok) {
+        throw new Error(`the stored review input carries a malformed review policy: ${policy.error}`);
+      }
+      input.reviewPolicy = policy.value;
+    }
     if (prepared.seatSelection?.seats !== undefined) input.seats = prepared.seatSelection.seats as number;
   } catch (error) {
     throw new Error(redactUrls((error as Error).message));
@@ -1600,6 +1623,7 @@ export async function main(
           ? { outerDeadlineEpochMs: json.outerDeadlineEpochMs }
           : {}),
         ...(json.prContext !== undefined ? { prContext: json.prContext } : {}),
+        ...(json.reviewPolicy !== undefined ? { reviewPolicy: json.reviewPolicy } : {}),
         ...(json.seats !== undefined ? { seats: json.seats } : {}),
         ...(signal === undefined ? {} : { signal }),
         agentDir: dir,
