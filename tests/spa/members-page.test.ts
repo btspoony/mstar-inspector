@@ -332,8 +332,9 @@ describe("members list (rendered)", () => {
     const metaTag = html.match(/<span[^>]*data-slot="list-row-meta"[^>]*>/)?.[0] ?? "";
     const rowClasses = rowTag.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
     expect(rowClasses).toContain("flex-wrap");
-    expect(rowClasses).toContain("min-h-(--row-h-compact)");
-    expect(rowClasses).not.toContain("h-(--row-h-compact)");
+    expect(rowClasses).toContain("h-(--row-h-compact)");
+    expect(rowClasses).toContain("max-md:h-auto");
+    expect(rowClasses).not.toContain("min-h-(--row-h-compact)");
     expect(metaTag).toContain("max-md:basis-full");
     expect(metaTag).toContain("truncate");
   });

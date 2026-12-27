@@ -211,6 +211,7 @@ describe("workspace configuration", () => {
           .map((call) => `${call.method} ${call.url}`),
       ).toEqual([
         "GET /dashboard/ws_acme/api/settings/review-usage",
+        "GET /dashboard/ws_acme/api/pull-requests",
         "GET /dashboard/ws_acme/api/settings/bot-pr-policy",
         "GET /dashboard/ws_acme/api/settings/rerun-badge",
         "PUT /dashboard/ws_acme/api/settings/name",
