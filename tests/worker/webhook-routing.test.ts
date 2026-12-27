@@ -4741,7 +4741,22 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
       outcome: "ok",
       reason: null,
     });
-    expect(calls.some((call) => call.url.endsWith("/access_tokens"))).toBe(true);
+    const accessCall = calls.find((call) => call.url.endsWith("/access_tokens"));
+    expect(accessCall).toBeDefined();
+    // Repository-scoped review-write grant: only this repository and the review-write permission set.
+    expect(accessCall!.url).toBe(
+      "https://api.github.com/app/installations/123/access_tokens",
+    );
+    expect(JSON.parse(String(accessCall!.init?.body))).toMatchObject({
+      repositories: [FIXTURE_REPO.name],
+      permissions: {
+        contents: "write",
+        metadata: "read",
+        pull_requests: "write",
+        issues: "write",
+        checks: "write",
+      },
+    });
     const reaction = calls.find((call) =>
       call.url.endsWith(`/pulls/comments/${INLINE_REPLY_ID}/reactions`),
     );
