@@ -738,6 +738,102 @@ describe("the Bots step", () => {
     }
   });
 
+  test("a failed panel refresh says so with a retry and keeps the arranged draft", async () => {
+    let setupReads = 0;
+    let setupFails = false;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return setupFails ? json({ message: "unavailable" }, 503) : json(CONNECTED_READY);
+      },
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+
+      setupFails = true;
+      await page.click(page.button(t("en", "apps.installFlow.refreshRead")));
+      expect(setupReads).toBe(2);
+      expect(page.text()).toContain(t("en", "apps.installation.readFailed"));
+      expect(page.node('[role="alert"]')).not.toBeNull();
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+
+      // The failure notice's own retry re-reads again and clears once it succeeds.
+      setupFails = false;
+      await page.click(page.button(t("en", "common.retry")));
+      expect(setupReads).toBe(3);
+      expect(page.text()).not.toContain(t("en", "apps.installation.readFailed"));
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a failed stale-notice retry surfaces the read failure without resubmitting", async () => {
+    let setupReads = 0;
+    let patchCalls = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return setupReads === 1 ? json(CONNECTED_READY) : json({ message: "unavailable" }, 503);
+      },
+      patch: () => {
+        patchCalls += 1;
+        return json(
+          parseAppChainSave({
+            saved: true,
+            refresh_needed: true,
+            key: "apps.installation.savedRefreshNeeded",
+            message: "Bot selection was saved.",
+          }),
+        );
+      },
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      await page.click(confirmButton(page));
+      expect(page.text()).toContain(t("en", "apps.installation.savedRefreshNeeded"));
+
+      await page.click(page.button(t("en", "common.retry")));
+      expect(setupReads).toBe(2);
+      expect(patchCalls).toBe(1);
+      expect(page.text()).toContain(t("en", "apps.installation.readFailed"));
+      expect(page.node('[role="alert"]')).not.toBeNull();
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("a failed background return re-read stays silent and keeps the draft", async () => {
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload()),
+      setup: () => {
+        setupReads += 1;
+        return setupReads === 1 ? json(CONNECTED_READY) : json({ message: "unavailable" }, 503);
+      },
+    });
+    try {
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: "spare-bot" })));
+      await act(async () => {
+        page.win.dispatchEvent(new page.win.Event("focus"));
+      });
+      await page.settle();
+
+      expect(setupReads).toBe(2);
+      expect(page.text()).not.toContain(t("en", "apps.installation.readFailed"));
+      expect(page.node('[role="alert"]')).toBeNull();
+      expect(page.node('[data-slot="installation-flow"]')).not.toBeNull();
+      expect(selectedDraft(page)).toEqual(["ready-bot", "spare-bot"]);
+    } finally {
+      await page.cleanup();
+    }
+  });
+
   test("a draft containing a retained shared Bot is confirmable and can be kept", async () => {
     const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
       list: () => json(listPayload(CONNECTED_RETAINED.app.installation)),

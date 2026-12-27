@@ -216,7 +216,7 @@ export const en = {
     capabilityDefaultChain: "Default chain: {models}",
     capabilityChainUnset: "Default chain not configured",
     capabilitySandbox: "Runs under the {id} runtime harness.",
-    modelsFailed: "The model options could not be read, so the model-chain editor is unavailable.",
+    modelsFailed: "Only model options are unavailable — existing chain rows remain editable and can be saved.",
     staleAfterSave:
       "The change was saved, but this page could not re-read it — reload to see the stored value.",
   },

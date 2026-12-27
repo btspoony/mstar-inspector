@@ -268,6 +268,22 @@ describe("the honest unavailable faces", () => {
     const html = render(payload([card({ slug: null, name: "Unsynced App" })]));
     expect(html).toContain(t("en", "apps.cardMetadata"));
     expect(html).not.toContain("?install=");
+    expect(html).not.toContain('data-slot="app-card-continue"');
+  });
+
+  test("a pending App offers Continue even when its slug is not synced yet", () => {
+    const html = render(
+      payload([
+        card({
+          slug: null,
+          installation: { state: "pending", next_step: "bots", confirmed: false, ready_bot_count: 1 },
+        }),
+      ]),
+    );
+    expect(html).toContain('data-slot="app-card-continue"');
+    expect(html).toContain(`href="/dashboard/acme/apps?install=101"`);
+    expect(html).toContain(t("en", "apps.cardContinue"));
+    expect(html).not.toContain(t("en", "apps.cardMetadata"));
   });
 
   test("when installable cards exist, a missing platform App does not render a contradictory unavailable banner", () => {

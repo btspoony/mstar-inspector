@@ -268,3 +268,20 @@ describe("add-key refusal: status first, body second", () => {
     }
   });
 });
+
+describe("bots.modelsFailed copy", () => {
+  test("both locales blame only model options and keep chain rows editable and savable", () => {
+    const en = t("en", "bots.modelsFailed");
+    const zh = t("zh_CN", "bots.modelsFailed");
+    expect(en).not.toBe(zh);
+    expect(en).toContain("model options");
+    expect(en).toMatch(/editable/i);
+    expect(en).toMatch(/saved|savable/i);
+    expect(en.toLowerCase()).not.toContain("editor is unavailable");
+    expect(zh).toContain("模型选项");
+    expect(zh).toContain("可编辑");
+    expect(zh).toContain("保存");
+    expect(zh).not.toContain("编辑器暂不可用");
+    expect(zh).not.toContain("编辑器不可用");
+  });
+});

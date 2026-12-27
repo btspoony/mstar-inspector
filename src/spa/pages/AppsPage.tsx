@@ -685,9 +685,10 @@ function AvailableAppCardView({
     installed: { label: t(locale, "apps.cardStateInstalled"), tone: "success" },
   };
   const fact = facts[installation.state];
-  // An unsynced App cannot start an install: say which metadata is missing
-  // instead of offering a link GitHub would reject.
+  // An unsynced App cannot start a GitHub install, but a pending App already
+  // has an installation to continue.
   const installable = app.slug !== null;
+  const canContinue = installation.state === "pending" || installable;
   const continueHref = appsContinueHref(app.github_app_id);
   return (
     <li
@@ -731,7 +732,7 @@ function AvailableAppCardView({
             </Button>
           ) : !canManage ? (
             <span className="text-xs text-(--text-muted)">{t(locale, "apps.cardManager")}</span>
-          ) : installable ? (
+          ) : canContinue ? (
             <Button asChild variant="secondary" size="sm">
               <a
                 data-slot="app-card-continue"

@@ -190,7 +190,7 @@ export const zhCN: WorkspaceDictionary = {
     capabilityDefaultChain: "默认链：{models}",
     capabilityChainUnset: "默认链未配置",
     capabilitySandbox: "在 {id} 运行时下执行。",
-    modelsFailed: "无法读取模型选项，模型链编辑器暂不可用。",
+    modelsFailed: "仅模型选项暂不可用，现有模型链行仍可编辑并保存。",
     staleAfterSave: "更改已保存，但本页无法重新读取 —— 请刷新以查看已保存的值。",
   },
   botDetail: {

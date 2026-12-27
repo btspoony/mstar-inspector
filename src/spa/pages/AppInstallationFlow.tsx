@@ -1167,13 +1167,33 @@ export function AppInstallationFlow({
    * never an auto-confirm: a Bot that is still not ready stays in the draft,
    * blocks the confirm and shows its reason.
    */
-  const refreshReadiness = useCallback(async (): Promise<void> => {
-    const request = readOwnership.begin();
-    const payload = await loadInstallationSetup(base, githubAppId);
-    if (!readOwnership.owns(request) || apiBase() !== base) return;
-    if (payload === null) return;
-    applyReadiness(payload);
-  }, [applyReadiness, base, githubAppId, readOwnership]);
+  const refreshReadiness = useCallback(
+    async (userInitiated = false): Promise<void> => {
+      const request = readOwnership.begin();
+      const payload = await loadInstallationSetup(base, githubAppId);
+      if (!readOwnership.owns(request) || apiBase() !== base) return;
+      if (payload === null) {
+        if (userInitiated) {
+          setNotice({
+            kind: "error",
+            message: t(locale, "apps.installation.readFailed"),
+            retry: true,
+          });
+        }
+        return;
+      }
+      applyReadiness(payload);
+      if (userInitiated) {
+        const failedMessage = t(locale, "apps.installation.readFailed");
+        setNotice((current) =>
+          current?.kind === "error" && current.retry && current.message === failedMessage
+            ? null
+            : current,
+        );
+      }
+    },
+    [applyReadiness, base, githubAppId, locale, readOwnership],
+  );
   /**
    * The return to a parked document — a bfcache restore, a tab switch or a
    * window focus. GitHub's install page and the OAuth hand-off leave this page
@@ -1220,10 +1240,11 @@ export function AppInstallationFlow({
    * One retry for every read-failure control in the panel. A read that last
    * succeeded keeps the draft the reader arranged — `refreshReadiness` is the
    * only re-read that does — while a failed read has no draft to keep and
-   * starts the panel over through `load`.
+   * starts the panel over through `load`. A reader's own retry says so when
+   * the re-read fails; background re-reads stay silent.
    */
   const retryRead = useCallback((): void => {
-    void (read.kind === "ok" ? refreshReadiness() : load());
+    void (read.kind === "ok" ? refreshReadiness(true) : load());
   }, [load, read.kind, refreshReadiness]);
   // A new intent is a new visit: the write in flight, its busy flag, the
   // refusal it was answering and the Bot being configured all belong to the
