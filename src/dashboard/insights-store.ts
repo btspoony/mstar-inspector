@@ -384,16 +384,43 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
              AND ${LEDGER_WINDOW_SQL}
            GROUP BY u.bot_id
          ),
-         addressed_agg AS (
-           SELECT r2.bot_id AS bot_id, COUNT(DISTINCT rf.id) AS addressed_findings
-           FROM review_findings rf
-           JOIN reviews r2 ON r2.target_id = rf.target_id AND r2.owner = rf.owner AND r2.repo = rf.repo AND r2.pr_number = rf.pr_number
-           WHERE rf.state = 'addressed'
-             AND ${rfWhere}
-             AND ${windowMsSql("rf")}
-             AND r2.bot_id IS NOT NULL
-           GROUP BY r2.bot_id
-         )
+        addressed_agg AS (
+          SELECT r2.bot_id AS bot_id, COUNT(DISTINCT rf.id) AS addressed_findings
+          FROM review_findings rf
+          JOIN reviews r2 ON r2.id = (
+            SELECT r3.id FROM reviews r3
+             WHERE r3.target_id = rf.target_id
+               AND r3.owner = rf.owner
+               AND r3.repo = rf.repo
+               AND r3.pr_number = rf.pr_number
+               AND r3.bot_id IS NOT NULL
+               AND (CASE
+                 WHEN r3.round = rf.first_seen_round AND r3.head_sha = rf.first_seen_sha THEN 0
+                 WHEN r3.round = rf.first_seen_round THEN 1
+                 WHEN r3.head_sha = rf.first_seen_sha THEN 2
+                 ELSE 3
+               END) = (
+                 SELECT MIN(CASE
+                   WHEN r3b.round = rf.first_seen_round AND r3b.head_sha = rf.first_seen_sha THEN 0
+                   WHEN r3b.round = rf.first_seen_round THEN 1
+                   WHEN r3b.head_sha = rf.first_seen_sha THEN 2
+                   ELSE 3
+                 END)
+                 FROM reviews r3b
+                  WHERE r3b.target_id = rf.target_id
+                    AND r3b.owner = rf.owner
+                    AND r3b.repo = rf.repo
+                    AND r3b.pr_number = rf.pr_number
+                    AND r3b.bot_id IS NOT NULL
+               )
+             ORDER BY r3.reviewed_at DESC, r3.id DESC
+             LIMIT 1
+          )
+          WHERE rf.state = 'addressed'
+            AND ${rfWhere}
+            AND ${windowMsSql("rf")}
+          GROUP BY r2.bot_id
+        )
          SELECT ua.bot_id AS bot_id,
                 ua.reviews AS reviews,
                 COALESCE(aa.addressed_findings, 0) AS addressed_findings,
