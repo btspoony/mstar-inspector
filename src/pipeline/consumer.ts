@@ -144,6 +144,7 @@ import {
 } from "./review-attempt";
 import {
   createReviewCommenter,
+  safeDeploymentMode,
   type ReviewCommenter,
 } from "./comment";
 import { createReviewBotsStore, type BotScope } from "../dashboard/apps-store";
@@ -1099,7 +1100,13 @@ export function createProcessDeps(
     runnerConfigs: new Map(),
     checkSettlements: new Map(),
     credentials: new Map(),
-    createAppCommenter: overrides.createAppCommenter ?? ((cred) => createReviewCommenter(cred, { db: env.DB })),
+    createAppCommenter:
+      overrides.createAppCommenter ??
+      ((cred) =>
+        createReviewCommenter(cred, {
+          db: env.DB,
+          deploymentMode: safeDeploymentMode(env.DEPLOYMENT_MODE),
+        })),
     getSandbox: overrides.getSandbox ?? ((binding, id) => getSandbox(binding, id)),
     selectPrHead: overrides.selectPrHead ?? appsStore.selectPrHead,
     findIncrementBase: overrides.findIncrementBase ?? findIncrementBase,

@@ -150,6 +150,7 @@ import { type PrContext } from "../../shared/src/report-wire";
 import { TOKEN_USAGE_PATH, type TokenUsageBucket, type TokenUsageDoc } from "../../shared/src/token-usage-wire";
 import { REDACTED, redactSecretShapes } from "../../shared/src/secret-shapes";
 import { parseReviewPolicyInput, type ReviewPolicyInput } from "../../shared/src/review-rules";
+import { validatePriorFindings, type PriorFinding } from "../../shared/src/prior-findings-wire";
 
 const USAGE =
   `usage: bun run runner.ts --level <${REVIEW_LEVELS.join(", ")}> --input <json-file> ` +
@@ -276,6 +277,7 @@ export type RunnerInputJson = {
   outerDeadlineEpochMs?: number;
   seats?: number;
   prContext?: PrContext;
+  priorFindings?: PriorFinding[];
   reviewPolicy?: ReviewPolicyInput;
   tokenUsageNonce?: string;
   proxyMode?: ModelsProxyMode;
@@ -502,6 +504,13 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       return { number: issue.number, title: issue.title, body: issue.body };
     });
     input.prContext = { prBody: prContext.prBody, issues };
+  }
+  if (record.priorFindings !== undefined) {
+    const priorFindings = validatePriorFindings(record.priorFindings);
+    if (!priorFindings.ok) {
+      throw new Error(`input JSON field \`priorFindings\` is malformed: ${priorFindings.error}`);
+    }
+    input.priorFindings = priorFindings.findings;
   }
   if (record.reviewPolicy !== undefined) {
     const policy = parseReviewPolicyInput(record.reviewPolicy);
@@ -999,6 +1008,7 @@ type StoredSnapshot = {
     recheckInput?: unknown;
     recheckAssignmentMaxBytes?: unknown;
     prContext?: unknown;
+    priorFindings?: unknown;
     reviewPolicy?: unknown;
     seatSelection?: { seats?: unknown };
   };
@@ -1092,6 +1102,13 @@ export async function hydrateArtifact(input: RunnerInputJson): Promise<void> {
       input.recheckAssignmentMaxBytes = prepared.recheckAssignmentMaxBytes as number;
     }
     if (prepared.prContext !== undefined) input.prContext = prepared.prContext as PrContext;
+    if (prepared.priorFindings !== undefined) {
+      const priorFindings = validatePriorFindings(prepared.priorFindings);
+      if (!priorFindings.ok) {
+        throw new Error(`the stored review input carries malformed prior findings: ${priorFindings.error}`);
+      }
+      input.priorFindings = priorFindings.findings;
+    }
     if (prepared.reviewPolicy !== undefined) {
       const policy = parseReviewPolicyInput(prepared.reviewPolicy);
       if (!policy.ok) {
@@ -1623,6 +1640,7 @@ export async function main(
           ? { outerDeadlineEpochMs: json.outerDeadlineEpochMs }
           : {}),
         ...(json.prContext !== undefined ? { prContext: json.prContext } : {}),
+        ...(json.priorFindings !== undefined ? { priorFindings: json.priorFindings } : {}),
         ...(json.reviewPolicy !== undefined ? { reviewPolicy: json.reviewPolicy } : {}),
         ...(json.seats !== undefined ? { seats: json.seats } : {}),
         ...(signal === undefined ? {} : { signal }),

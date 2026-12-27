@@ -1491,8 +1491,17 @@ approval, not a merge gate, and never a `REQUEST_CHANGES` equivalent; the app
 requests neither event. Conclusions are decided from persisted publication
 proof and the applied review, not from the code path, and a Check failure never
 blocks or delays the review. The summary names the verdict, score, floor and
-allowed verdicts whenever the gate was the deciding factor, and the run carries
-no `details_url`.
+allowed verdicts whenever the gate was the deciding factor. The Check Run
+carries `details_url` =
+`${public_origin}/dashboard/${encodeURIComponent(workspaceRef)}/repos/${encodeURIComponent(targetId)}?tab=pull-requests&pr=${owner}/${repo}/${prNumber}`
+(no `&rerun=1`, no token, secret or execution state) only when
+`dashboard.public_origin` is configured, an active `review_targets` row exists
+for the App and repo (case-insensitive owner/repo, `deleted_at IS NULL`), and
+either the workspace does not enable `suppress_public_repo_badge` or the PR
+ledger row proves `repo_private = 1` (fail-closed: missing, `NULL` or `0`
+`repo_private` omits it). Otherwise the `details_url` property is omitted
+entirely. The resolver is D1-only with zero GitHub API calls and fails open on
+lookup faults.
 
 **Branch protection is user-controlled.** The app never configures, requires or
 recommends a required status check. Whether any Check gates a merge is entirely

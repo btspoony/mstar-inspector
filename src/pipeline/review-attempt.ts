@@ -49,6 +49,11 @@ import type {
   ModelsProxyAliasProvider,
 } from "../../packages/runner/src/models-synthesis";
 import { validateUpstreamBaseUrl } from "../../packages/shared/src/upstream-url";
+import {
+  PRIOR_FINDING_NOTE_MAX_CHARS,
+  PRIOR_FINDING_TITLE_MAX_CHARS,
+  type PriorFinding,
+} from "../../packages/shared/src/prior-findings-wire";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import { buildPoolManifest } from "../../packages/shared/src/pool-manifest";
 import { getLlmProxyEnabled, getLlmProxyPolicy } from "../dashboard/runtime-config-store";
@@ -152,7 +157,11 @@ import { describeStoredReviewInput } from "../store/review-input-store";
 import { readInputAdmission } from "../store/review-route-store";
 import { redactReviewInputUrls, reviewInputUrlExpirySeconds, reviewInputUrlSigner } from "../store/review-input-url";
 import type { ReviewInputUrlSigner } from "../store/review-input-url";
-import type { ArtifactRef, ReviewExecutionSummary } from "./review-attempt-execution";
+import type {
+  ArtifactRef,
+  PreparedAttempt,
+  ReviewExecutionSummary,
+} from "./review-attempt-execution";
 import type { ReviewPolicyInput } from "../../packages/shared/src/review-rules";
 
 /**
@@ -1299,6 +1308,42 @@ const DOCUMENT_READ_DETAIL_MAX_CHARS = 500;
 /** One bounded, redacted detail: exact secrets first, then the shape pass. */
 function documentReadDetail(text: string, secretValues: readonly string[]): string {
   return redactExactSecrets(redactSecrets(text), secretValues).slice(0, DOCUMENT_READ_DETAIL_MAX_CHARS);
+}
+
+function capUtf16(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let end = max;
+  const prev = text.charCodeAt(end - 1);
+  const next = text.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+  return text.slice(0, end);
+}
+
+/**
+ * The `priorFindings` field a PreparedAttempt carries. Free text is scrubbed
+ * with secret-shape and exact-secret redaction before serialization, and an
+ * empty or absent list omits the field entirely so legacy snapshots stay
+ * byte-identical.
+ */
+export function priorFindingsSnapshotField(
+  findings: readonly PriorFinding[] | undefined,
+  secretValues: readonly string[],
+): Pick<PreparedAttempt, "priorFindings"> | Record<string, never> {
+  if (findings === undefined || findings.length === 0) return {};
+  const scrub = (text: string): string => redactExactSecrets(redactSecrets(text), secretValues);
+  return {
+    priorFindings: findings.map((finding) => ({
+      ...finding,
+      title: capUtf16(scrub(finding.title), PRIOR_FINDING_TITLE_MAX_CHARS),
+      ...(finding.filePath === undefined ? {} : { filePath: scrub(finding.filePath) }),
+      ...(finding.category === undefined ? {} : { category: scrub(finding.category) }),
+      ...(finding.feedbackNote === undefined
+        ? {}
+        : {
+            feedbackNote: capUtf16(scrub(finding.feedbackNote), PRIOR_FINDING_NOTE_MAX_CHARS),
+          }),
+    })),
+  };
 }
 
 function bufferAttemptEvent(
@@ -4059,6 +4104,7 @@ export type RunReviewAttemptInput = {
   recheckInput?: RecheckInput;
   recheckAssignmentMaxBytes?: number;
   prContext?: PrContext;
+  priorFindings?: PriorFinding[];
   observedChangedLines?: number | null;
   seats?: number;
   reviewPolicy?: ReviewPolicyInput;
@@ -4067,6 +4113,7 @@ export type RunReviewAttemptInput = {
     recheckInput: RecheckInput | undefined;
     recheckAssignmentMaxBytes: number | undefined;
     prContext: PrContext | undefined;
+    priorFindings?: PriorFinding[];
     reviewPolicy?: ReviewPolicyInput;
     seats: number | undefined;
   };
@@ -4132,6 +4179,7 @@ function reviewRunLegacyInput(input: RunReviewAttemptInput): RunReviewAttemptInp
           recheckInput: input.recheckInput,
           recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes,
           prContext: input.prContext,
+          priorFindings: input.priorFindings,
           reviewPolicy: input.reviewPolicy,
           seats: input.seats,
         }
@@ -4394,6 +4442,7 @@ export async function launchReviewRunner(
         ? { recheckAssignmentMaxBytes: legacyInput.recheckAssignmentMaxBytes }
         : {}),
       ...(legacyInput?.prContext !== undefined ? { prContext: legacyInput.prContext } : {}),
+      ...priorFindingsSnapshotField(legacyInput?.priorFindings, [token, ...progress.secretValues]),
       ...(legacyInput?.reviewPolicy !== undefined ? { reviewPolicy: legacyInput.reviewPolicy } : {}),
       ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
     };

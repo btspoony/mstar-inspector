@@ -120,6 +120,64 @@ function tableExists(db: TestD1, table: string): boolean {
   );
 }
 
+function assertLightweightRerunStagingTable(db: TestD1, table: string): void {
+  const info = columnsOf(db, table);
+  expect(info.length).toBeGreaterThan(0);
+  expect(info.every((column) => column.pk === 0), `${table} pk`).toBe(true);
+  expect(foreignKeysOf(db, table), `${table} fk`).toEqual([]);
+  expect(indexList(db, table).filter((index) => index.unique === 1), `${table} unique`).toEqual([]);
+  const sql = tableSql(db, table);
+  expect(sql).not.toMatch(/\bPRIMARY\s+KEY\b/i);
+  expect(sql).not.toMatch(/\bREFERENCES\b/i);
+  expect(sql).not.toMatch(/\bUNIQUE\b/i);
+  expect(sql).not.toMatch(/\bCHECK\b/i);
+}
+
+/** Split a migration into statements, skipping comments and quoted semicolons. */
+function splitStatements(script: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let hasCode = false;
+  let quote: string | null = null;
+  for (let index = 0; index < script.length; index += 1) {
+    const char = script[index]!;
+    const next = script[index + 1];
+    if (quote !== null) {
+      current += char;
+      if (char === quote) {
+        if (next === quote) {
+          current += quote;
+          index += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (char === "-" && next === "-") {
+      const end = script.indexOf("\n", index);
+      index = (end === -1 ? script.length : end) - 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      hasCode = true;
+      current += char;
+      continue;
+    }
+    if (char === ";") {
+      if (hasCode) statements.push(current.trim());
+      current = "";
+      hasCode = false;
+      continue;
+    }
+    if (!/\s/.test(char)) hasCode = true;
+    current += char;
+  }
+  if (hasCode) statements.push(current.trim());
+  return statements;
+}
+
 const HEAD_SHA = "a".repeat(40);
 
 function seedReviewRow(db: TestD1, targetId: string): void {
@@ -551,5 +609,193 @@ describe(`migrations/${MIGRATION}`, () => {
     };
     expect(updated.author_login).toBe("octocat");
     expect(updated.repo_private).toBe(1);
+  });
+
+  test("keeps reviews child FKs indexed at DROP TABLE time and restores findings indexes", () => {
+    const db = preMigrationDb();
+    const targetId = seedTarget(db, "app-1", { id: "target-1" });
+    seedReviewRow(db, targetId);
+    db.raw
+      .prepare(
+        `INSERT INTO findings
+           (id, review_id, severity, category, file_path, line_start, line_end, title, body, fingerprint, status)
+         VALUES ('finding-1', 'rev-1', 'must-fix', 'bug', 'src/a.ts', 1, 2, 'title', 'body', 'fp-1', 'open')`,
+      )
+      .run();
+
+    const statements = splitStatements(migrationScript());
+    const dropReviews = /^\s*DROP\s+TABLE\s+(?:"|`|\[)?reviews(?:"|`|\[)?\s*$/i;
+    const stagingCreate =
+      /^\s*CREATE\s+TABLE\s+(?:"|`|\[)?(findings_staging|reviews_staging)(?:"|`|\[)?\s*\(/i;
+    const reviewsCopyBack =
+      /^\s*INSERT\s+INTO\s+(?:"|`|\[)?reviews(?:"|`|\[)?\s*\([\s\S]*\bFROM\s+(?:"|`|\[)?reviews_staging(?:"|`|\[)?\s*$/i;
+    const findingsCopyBack =
+      /^\s*INSERT\s+OR\s+IGNORE\s+INTO\s+(?:"|`|\[)?findings(?:"|`|\[)?\s*\([\s\S]*\bFROM\s+(?:"|`|\[)?findings_staging(?:"|`|\[)?\s*$/i;
+    const findingsStagingDrop =
+      /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?findings_staging(?:"|`|\[)?\s*$/i;
+    const reviewsStagingDrop =
+      /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?reviews_staging(?:"|`|\[)?\s*$/i;
+    const findingsSecondaryCreate =
+      /^\s*CREATE\s+INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"|`|\[)?(idx_findings_fingerprint|idx_findings_severity)(?:"|`|\[)?\s+ON\b/i;
+    const reviewIdIndexDrop =
+      /^\s*DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?idx_findings_review_id(?:"|`|\[)?/i;
+    expect(statements.filter((statement) => dropReviews.test(statement))).toHaveLength(1);
+    expect(statements.filter((statement) => stagingCreate.test(statement))).toHaveLength(2);
+    expect(statements.filter((statement) => reviewsCopyBack.test(statement))).toHaveLength(1);
+    expect(statements.filter((statement) => findingsCopyBack.test(statement))).toHaveLength(1);
+    expect(statements.filter((statement) => reviewsStagingDrop.test(statement))).toHaveLength(2);
+    expect(statements.filter((statement) => findingsStagingDrop.test(statement))).toHaveLength(2);
+    expect(statements.some((statement) => reviewIdIndexDrop.test(statement))).toBe(false);
+
+    const reviewIdIndex = () =>
+      db.raw
+        .query(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_findings_review_id'",
+        )
+        .get();
+    const secondaryFindingsIndexes = () =>
+      (
+        db.raw
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_findings_fingerprint', 'idx_findings_severity') ORDER BY name",
+          )
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name);
+    expect(reviewIdIndex()).toEqual({ name: "idx_findings_review_id" });
+
+    db.raw.run("PRAGMA foreign_keys = ON");
+    db.raw.run("BEGIN");
+    const dropsObserved: string[] = [];
+    const stagingCreatesObserved: string[] = [];
+    const secondaryCreatedAfterStagingDrop: string[] = [];
+    let reviewsCopyBackSeen = 0;
+    let findingsCopyBackSeen = 0;
+    let reviewsStagingDropSeen = 0;
+    let findingsStagingDropSeen = 0;
+    let finalFindingsStagingDropped = false;
+    for (const statement of statements) {
+      const stagingTable = stagingCreate.exec(statement)?.[1];
+      const isReviewsCopyBack = reviewsCopyBack.test(statement);
+      const isFindingsCopyBack = findingsCopyBack.test(statement);
+      const isReviewsStagingDrop = reviewsStagingDrop.test(statement);
+      const isFindingsStagingDrop = findingsStagingDrop.test(statement);
+      const secondaryCreate = findingsSecondaryCreate.exec(statement)?.[1];
+
+      expect(
+        reviewIdIndex(),
+        "idx_findings_review_id exists immediately before each statement",
+      ).toEqual({ name: "idx_findings_review_id" });
+      if (isReviewsCopyBack) {
+        expect(
+          secondaryFindingsIndexes(),
+          "secondary findings indexes absent before reviews copy-back",
+        ).toEqual([]);
+      }
+      if (isFindingsCopyBack) {
+        expect(
+          secondaryFindingsIndexes(),
+          "secondary findings indexes absent before findings copy-back",
+        ).toEqual([]);
+      }
+      if (secondaryCreate) {
+        expect(
+          finalFindingsStagingDropped,
+          `${secondaryCreate} recreated before DROP TABLE findings_staging`,
+        ).toBe(true);
+      }
+      if (dropReviews.test(statement)) {
+        dropsObserved.push("reviews");
+        expect(reviewIdIndex()).toEqual({ name: "idx_findings_review_id" });
+        expect(explicitIndexes(db, "findings")).toEqual(["idx_findings_review_id"]);
+
+        const tables = db.raw
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+          .all() as Array<{ name: string }>;
+        const checkedTables = new Set<string>();
+        for (const { name } of tables) {
+          const foreignKeys = db.raw
+            .query(`PRAGMA foreign_key_list(${name})`)
+            .all() as Array<{ table: string; from: string }>;
+          for (const fk of foreignKeys) {
+            if (fk.table !== "reviews") continue;
+            checkedTables.add(name);
+            const indexes = db.raw
+              .query(`PRAGMA index_list(${name})`)
+              .all() as Array<{ name: string; partial: number }>;
+            const covered = indexes.some((index) => {
+              if (index.partial !== 0) return false;
+              const columns = db.raw
+                .query(`PRAGMA index_info(${index.name})`)
+                .all() as Array<{ seqno: number; name: string | null }>;
+              return columns.some((column) => column.seqno === 0 && column.name === fk.from);
+            });
+            expect(covered, `${name}.${fk.from} at DROP TABLE reviews`).toBe(true);
+          }
+        }
+        expect([...checkedTables]).toEqual(["findings"]);
+      }
+      db.raw.run(statement);
+      expect(
+        reviewIdIndex(),
+        "idx_findings_review_id exists immediately after each statement",
+      ).toEqual({ name: "idx_findings_review_id" });
+      if (stagingTable) {
+        stagingCreatesObserved.push(stagingTable);
+        assertLightweightRerunStagingTable(db, stagingTable);
+      }
+      if (isReviewsCopyBack) {
+        reviewsCopyBackSeen += 1;
+        expect(
+          secondaryFindingsIndexes(),
+          "secondary findings indexes absent after reviews copy-back",
+        ).toEqual([]);
+      }
+      if (isReviewsStagingDrop) {
+        reviewsStagingDropSeen += 1;
+      }
+      if (isFindingsCopyBack) {
+        findingsCopyBackSeen += 1;
+        expect(
+          secondaryFindingsIndexes(),
+          "secondary findings indexes absent after findings copy-back",
+        ).toEqual([]);
+      }
+      if (isFindingsStagingDrop) {
+        findingsStagingDropSeen += 1;
+        if (findingsCopyBackSeen > 0) {
+          finalFindingsStagingDropped = true;
+          expect(
+            secondaryFindingsIndexes(),
+            "secondary findings indexes absent after DROP TABLE findings_staging",
+          ).toEqual([]);
+        }
+      }
+      if (secondaryCreate) {
+        expect(secondaryFindingsIndexes()).toContain(secondaryCreate);
+        secondaryCreatedAfterStagingDrop.push(secondaryCreate);
+      }
+    }
+    db.raw.run("COMMIT");
+    expect(dropsObserved).toEqual(["reviews"]);
+    expect(stagingCreatesObserved).toEqual(["findings_staging", "reviews_staging"]);
+    expect(reviewsCopyBackSeen).toBe(1);
+    expect(findingsCopyBackSeen).toBe(1);
+    expect(reviewsStagingDropSeen).toBe(2);
+    expect(findingsStagingDropSeen).toBe(2);
+    expect(finalFindingsStagingDropped).toBe(true);
+    expect(secondaryCreatedAfterStagingDrop).toEqual([
+      "idx_findings_fingerprint",
+      "idx_findings_severity",
+    ]);
+
+    expect(
+      db.raw.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig*'").all(),
+    ).toEqual([]);
+    expect(explicitIndexes(db, "findings")).toEqual([
+      "idx_findings_fingerprint",
+      "idx_findings_review_id",
+      "idx_findings_severity",
+    ]);
+    expect(db.raw.query("SELECT id FROM findings").all()).toEqual([{ id: "finding-1" }]);
   });
 });

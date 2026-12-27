@@ -6,6 +6,7 @@ import type { EvidenceSlice, RecheckDoc, RecheckInput, RecheckStatus } from "./r
 import type { PrContext, ReportDoc } from "./report-wire";
 import type { TokenUsageBucket } from "./token-usage-wire";
 import type { ReviewPolicyInput } from "./review-rules";
+import type { PriorFinding } from "./prior-findings-wire";
 
 /**
  * Full review-tier universe. `deep` is a first-class tier
@@ -128,6 +129,7 @@ export type AgentRuntimeRunInput = {
   recheckAssignmentMaxBytes?: number;
   seats?: number;
   prContext?: PrContext;
+  priorFindings?: PriorFinding[];
   reviewPolicy?: ReviewPolicyInput;
   signal?: AbortSignal;
   /** Called after every completed turn with the running per-(provider, model) total; the runner flushes it to TOKEN_USAGE_PATH. Never called after runReview settles. */

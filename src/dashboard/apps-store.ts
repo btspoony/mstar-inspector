@@ -614,8 +614,13 @@ export type PullRequestRow = {
   latest_review: {
     verdict: string;
     reviewed_at: string;
-    round?: number;
-    severity_counts?: Record<string, number>;
+    round: number | null;
+    severity_counts: {
+      must_fix: number;
+      should_fix: number;
+      may_fix: number;
+      nit: number;
+    } | null;
   } | null;
   failure_count: number;
   reviewing: PullRequestReviewing;
@@ -3673,20 +3678,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                )
                SELECT w.owner, w.repo, w.pr_number, w.title, w.state, w.head_sha, w.first_seen_at, w.last_seen_at,
                       (SELECT json_object(
-                                 'verdict', r.verdict,
-                                 'reviewed_at', r.reviewed_at,
-                                 'round', COALESCE(
-                                   r.round,
-                                   ROW_NUMBER() OVER (ORDER BY r.reviewed_at ASC, r.rowid ASC)
-                                 ),
-                                 'severity_counts', (
-                                   SELECT json_group_object(f.severity, f.n)
-                                   FROM (
-                                     SELECT severity, COUNT(*) AS n FROM findings
-                                     WHERE review_id = r.id GROUP BY severity
-                                   ) f
-                                 )
-                               )
+                         'verdict', r.verdict,
+                         'reviewed_at', r.reviewed_at,
+                         'round', r.round,
+                         'severity_counts',
+                         (SELECT json_object(
+                            'must_fix', COALESCE(SUM(CASE WHEN fd.severity = 'must-fix' THEN 1 ELSE 0 END), 0),
+                            'should_fix', COALESCE(SUM(CASE WHEN fd.severity = 'should-fix' THEN 1 ELSE 0 END), 0),
+                            'may_fix', COALESCE(SUM(CASE WHEN fd.severity = 'may-fix' THEN 1 ELSE 0 END), 0),
+                            'nit', COALESCE(SUM(CASE WHEN fd.severity = 'nit' THEN 1 ELSE 0 END), 0)
+                         ) FROM findings fd WHERE fd.review_id = r.id)
+                       )
                        FROM reviews r
                        WHERE ${ledgerScopeSql("r", scope)}
                          AND r.owner = w.owner AND r.repo = w.repo AND r.pr_number = w.pr_number
@@ -3721,10 +3723,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         head_sha: row.head_sha,
         first_seen_at: row.first_seen_at,
         last_seen_at: row.last_seen_at,
-        latest_review:
-          row.latest_review_json === null
-            ? null
-            : (JSON.parse(row.latest_review_json) as NonNullable<PullRequestRow["latest_review"]>),
+        latest_review: parseLatestReview(row.latest_review_json),
         failure_count: Number(row.failure_count ?? 0),
         reviewing: reviewingOf(locks, row.owner, row.repo, row.pr_number),
       }));
@@ -5137,6 +5136,26 @@ export type PullRequestHeadRow = PullRequestBaseRow & {
   latest_review: Omit<PullRequestReviewDetailRow, "round" | "duration_ms" | "severity_counts"> | null;
   reviewing: PullRequestReviewing;
 };
+
+export function parseLatestReview(raw: string | null): PullRequestRow["latest_review"] {
+  if (raw === null) return null;
+  const parsed = JSON.parse(raw) as NonNullable<PullRequestRow["latest_review"]> & {
+    severity_counts?: unknown;
+  };
+  // Some SQLite builds embed a nested json_object() result as JSON text rather
+  // than a typed object; normalize both shapes to one object or null.
+  const rawCounts = parsed.severity_counts;
+  const severity_counts =
+    typeof rawCounts === "string"
+      ? (JSON.parse(rawCounts) as NonNullable<NonNullable<PullRequestRow["latest_review"]>["severity_counts"]>)
+      : ((rawCounts as NonNullable<PullRequestRow["latest_review"]>["severity_counts"]) ?? null);
+  return {
+    verdict: parsed.verdict,
+    reviewed_at: parsed.reviewed_at,
+    round: parsed.round ?? null,
+    severity_counts,
+  };
+}
 
 type PullRequestLockRow = {
   owner: string;

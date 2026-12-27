@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "./helpers";
 import {
   attemptFailureStoryExists,
+  containerLossRetryAttachIdOf,
+  containerLossRetryIntentOf,
   deadLetterSettlement,
   deliveryKeyOf,
+  successorIntentOf,
   hasSettlementAbandonment,
   listIncompleteSettlements,
   markAttemptSettled,
@@ -1205,5 +1208,125 @@ describe("Check proof", () => {
       settling_ms: 2_000,
       settlement_dead_letter: null,
     });
+  });
+});
+
+describe("pre-paid container-loss replacement delivery identity", () => {
+  const HEAD = "d".repeat(40);
+
+  function basePayload(overrides: Partial<ReviewJobPayload> = {}): ReviewJobPayload {
+    return { ...payloadFor(), ...overrides };
+  }
+
+  test("deliveryKeyOf is byte-identical for existing payloads and tags a replacement delivery", () => {
+    const plain = basePayload();
+    expect(deliveryKeyOf(plain)).toBe(
+      JSON.stringify([123, "acme", "widgets", 7, null, null, null, null, null, BOT_ID, TARGET_ID, "created", "issue_comment"]),
+    );
+
+    const manual = basePayload({ rerun_request_id: "req-1" });
+    expect(deliveryKeyOf(manual)).toBe(
+      JSON.stringify([123, "acme", "widgets", 7, null, null, null, null, null, BOT_ID, TARGET_ID, "created", "issue_comment", "req-1"]),
+    );
+
+    const replacement = basePayload({ container_loss_retry_of: "attempt-lost-1" });
+    expect(deliveryKeyOf(replacement)).toBe(
+      JSON.stringify([
+        123,
+        "acme",
+        "widgets",
+        7,
+        null,
+        null,
+        null,
+        null,
+        null,
+        BOT_ID,
+        TARGET_ID,
+        "created",
+        "issue_comment",
+        ["container_loss_retry_of", "attempt-lost-1"],
+      ]),
+    );
+    expect(deliveryKeyOf({ ...replacement, rerun_request_id: "req-1" })).toBe(
+      JSON.stringify([
+        123,
+        "acme",
+        "widgets",
+        7,
+        null,
+        null,
+        null,
+        null,
+        null,
+        BOT_ID,
+        TARGET_ID,
+        "created",
+        "issue_comment",
+        "req-1",
+        ["container_loss_retry_of", "attempt-lost-1"],
+      ]),
+    );
+  });
+
+  test("containerLossRetryIntentOf enforces the one-retry cap and requires a head SHA", () => {
+    const attempt = "attempt-lost-1";
+    expect(containerLossRetryIntentOf(basePayload({ container_loss_retry_of: "prior-attempt" }), attempt, HEAD)).toBeNull();
+    expect(containerLossRetryIntentOf(basePayload({ head_sha: null }), attempt, null)).toBeNull();
+    expect(containerLossRetryIntentOf(basePayload({ head_sha: null }), attempt, HEAD)).not.toBeNull();
+  });
+
+  test("containerLossRetryIntentOf builds a deterministic key and fresh delivery identity, preserving fields", () => {
+    const attempt = "attempt-lost-1";
+    const original = basePayload({
+      head_sha: null,
+      action: "synchronize",
+      rerun_check_run_id: 88,
+      rerun_request_id: "req-1",
+      attachDeliveryId: "original-attach",
+    });
+    const intent = containerLossRetryIntentOf(original, attempt, HEAD)!;
+    const again = containerLossRetryIntentOf({ ...original }, attempt, HEAD)!;
+
+    expect(intent.dedupeKey).toBe(again.dedupeKey);
+    expect(JSON.parse(intent.dedupeKey)).toEqual([
+      "container-loss-retry",
+      BOT_ID,
+      TARGET_ID,
+      123,
+      "acme",
+      "widgets",
+      7,
+      HEAD,
+      attempt,
+    ]);
+    expect(intent.dedupeKey).not.toBe(successorIntentOf(original, HEAD)!.dedupeKey);
+    expect(containerLossRetryIntentOf(original, "attempt-lost-2", HEAD)!.dedupeKey).not.toBe(intent.dedupeKey);
+
+    expect(intent.payload).toMatchObject({
+      installation_id: 123,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 7,
+      action: "synchronize",
+      triggered_by: "issue_comment",
+      rerun_check_run_id: 88,
+      rerun_request_id: "req-1",
+      botRef: original.botRef,
+      targetId: TARGET_ID,
+      head_sha: HEAD,
+      container_loss_retry_of: attempt,
+    });
+    expect(intent.payload.head_at).toBeUndefined();
+    expect(intent.payload.attachDeliveryId).toBe(containerLossRetryAttachIdOf(intent.dedupeKey));
+    expect(intent.payload.attachDeliveryId).not.toBe("original-attach");
+    expect(deliveryKeyOf(intent.payload)).not.toBe(deliveryKeyOf(original));
+  });
+
+  test("containerLossRetryIntentOf keeps head_at when the observed head matches the payload head", () => {
+    const attempt = "attempt-lost-1";
+    const same = basePayload({ head_sha: HEAD, head_at: "2000-01-01T00:00:00.000Z" });
+    expect(containerLossRetryIntentOf(same, attempt, HEAD)!.payload.head_at).toBe("2000-01-01T00:00:00.000Z");
+    expect(containerLossRetryIntentOf(same, attempt, "e".repeat(40))!.payload.head_at).toBeUndefined();
   });
 });

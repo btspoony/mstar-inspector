@@ -27,6 +27,7 @@ import {
   CHECK_TERMINALIZE_DEFAULT,
   CHECK_UPDATE_DEFAULT,
   LLM_PROXY_ENABLED_KEY,
+  PUBLIC_ORIGIN_KEY,
   REVIEW_ATTEMPT_CAP_DEFAULT_MS,
   REVIEW_LEVEL_KEY,
   SYSTEM_CONCURRENCY_DEFAULT,
@@ -144,6 +145,7 @@ import {
   makePayload,
 } from "../helpers/consumer-harness";
 import { withFrozenClock } from "../helpers/clock";
+import { testAppPem } from "../helpers/rsa-key";
 import { resolvedRunnerInput } from "../helpers/review-input-bucket";
 import { ContainerUnavailableError, LLM_PROXY_CA_CERT_PATH } from "../../src/pipeline/review-attempt";
 import { findIncrementBase } from "../../src/pipeline/review-attempt-execution";
@@ -171,6 +173,7 @@ const {
   PR_CONTEXT_EXEC_TIMEOUT_MS,
   bindUnboundThreads,
   capRetryDelaysSeconds,
+  createProcessDeps,
   createReviewConsumer,
   QUEUE_MAX_ATTEMPTS,
 } = await loadConsumer();
@@ -6801,6 +6804,82 @@ function beginInput(sha: string, executionDeadlineMs: number) {
 }
 
 describe("check lifecycle (consumer binding, spec §7.10/§7.9)", () => {
+  test("check lifecycle: the default commenter wiring sends details_url when public_origin is configured", async () => {
+    const db = await createSeededTestD1();
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES (?, 'https://reviews.example.com', '2026-12-27T00:00:00.000Z', 'operator')`,
+      )
+      .run(PUBLIC_ORIGIN_KEY);
+    const env = await h.makeEnv({ DB: db as never });
+    const deps = createProcessDeps(env, h.testLog, {});
+    const commenter = deps.createAppCommenter({
+      APP_ID: String(TEST_GITHUB_APP_ID),
+      PRIVATE_KEY: await testAppPem(),
+    });
+    const nowMs = Date.now();
+    const claimed = await claimAttempt(db, {
+      scope: CHECK_SCOPE,
+      githubAppId: TEST_GITHUB_APP_ID,
+      headSha: SHA,
+      triggeredBy: "pull_request",
+      action: "opened",
+      holder: "run-a",
+      nowMs,
+      executionDeadlineMs: nowMs + CHECK_LEASE_MS,
+    });
+    if (claimed.kind !== "claimed") throw new Error(`fixture: expected claimed, got ${claimed.kind}`);
+
+    const originalFetch = globalThis.fetch;
+    const checkBodies: Record<string, unknown>[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/access_tokens")) {
+        return new Response(
+          JSON.stringify({
+            token: "ghs_test",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+            permissions: { contents: "write", metadata: "read", pull_requests: "write", issues: "write", checks: "write" },
+            repository_selection: "selected",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/check-runs")) {
+        const params = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        checkBodies.push(params);
+        return new Response(
+          JSON.stringify({
+            id: 9100,
+            name: CHECK_NAME,
+            head_sha: params.head_sha,
+            external_id: params.external_id,
+            status: "queued",
+            conclusion: null,
+            app: { id: TEST_GITHUB_APP_ID },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected request ${url}`);
+    }) as typeof fetch;
+    const begun = await commenter
+      .checks!.beginCheck({ identity: claimed.attempt.identity, lease: claimed.lease })
+      .finally(() => {
+        globalThis.fetch = originalFetch;
+      });
+
+    if (begun.kind !== "ready") throw new Error(`beginCheck unavailable: ${begun.reason}`);
+    expect(checkBodies).toHaveLength(1);
+    const detailsUrl = checkBodies[0]!.details_url;
+    expect(detailsUrl).toBe(
+      `https://reviews.example.com/dashboard/default/repos/target-${TEST_APP_ID}` +
+        `?tab=pull-requests&pr=${TEST_OWNER}/${TEST_REPO}/${TEST_PR_NUMBER}`,
+    );
+    expect(String(detailsUrl)).not.toContain("rerun=1");
+  });
+
   test("check lifecycle: a published review creates one queued run, promotes it in-progress, and terminalizes success when the review meets the App gate", async () => {
     h.sandbox.runnerStdout = JSON.stringify(GATED_OUTPUT);
     const db = await createSeededTestD1();

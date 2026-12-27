@@ -59,7 +59,8 @@ import { QUEUE_MAX_ATTEMPTS } from "../store/failure-store";
 import { readWorkspaceBotPrPolicy } from "../store/workspace-bot-pr-policy";
 import { readEffectiveReviewRules } from "../store/review-rules-policy";
 import { attachCheckAtAcceptance, createCheckLifecycle } from "../pipeline/checks";
-import { createReviewCommenter } from "../pipeline/comment";
+import { createReviewCommenter, safeDeploymentMode } from "../pipeline/comment";
+import { addCommentReaction, handleInlineFeedback } from "./inline-feedback";
 import { createSecretbox } from "../dashboard/secretbox";
 import {
   dashboardApp,
@@ -155,6 +156,7 @@ export function deliveryOutcomeFromWebhook(
   if (outcome.kind === "reject") return "rejected";
   if (outcome.kind === "ignore") return "ignored";
   if (outcome.kind === "installation" || outcome.kind === "installation_removed" || outcome.kind === "pr-closed") return "ignored";
+  if (outcome.kind === "inline_feedback") return "ignored";
   if (reviewEnabled === 0 || !reviewGlobal) return "paused";
   if (routeRefused) return "refused";
   return sharedBotRefused ? "skipped" : "ok";
@@ -379,7 +381,7 @@ async function attachCheckOnAcceptance(input: {
     );
     const commenter = createReviewCommenter(
       { APP_ID: String(row.github_app_id), PRIVATE_KEY: pem },
-      { db, nowMs: () => Date.now() },
+      { db, nowMs: () => Date.now(), deploymentMode: safeDeploymentMode(env.DEPLOYMENT_MODE) },
     );
     const adapter = commenter.checks;
     if (adapter === undefined) {
@@ -818,6 +820,112 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
       () => appsStore.recordDelivery(deliveryRecord),
     );
     return c.text(settled.reason, settled.status);
+  }
+
+  if (settled.kind === "inline_feedback") {
+    const feedback = settled;
+    let recorded = false;
+    let reason = "error";
+    if (target === null) {
+      reason = "target_missing";
+      webhookWarn(
+        "inline_feedback_target_missing",
+        `${webhookRef} row_id=${row.id} comment_id=${feedback.commentId}`,
+        "inline feedback had no resolved review target — answering 200 with ignored delivery",
+      );
+    } else {
+      try {
+        const pem = await createSecretbox(c.env.DASHBOARD_ENCRYPTION_KEY).decryptSecret(
+          row.private_key_enc,
+          `github_apps.private_key_enc:${row.id}`,
+        );
+        const commenter = createReviewCommenter(
+          { APP_ID: String(row.github_app_id), PRIVATE_KEY: pem },
+          { db, nowMs: () => Date.now() },
+        );
+        const result = await handleInlineFeedback({
+          db,
+          appId: row.id,
+          installationId: feedback.installationId,
+          owner: feedback.owner,
+          repo: feedback.repo,
+          prNumber: feedback.prNumber,
+          commentId: feedback.commentId,
+          inReplyToId: feedback.inReplyToId,
+          senderLogin: feedback.senderLogin,
+          authorAssociation: feedback.authorAssociation,
+          prAuthorLogin: feedback.prAuthorLogin,
+          repoOwnerLogin: feedback.repoOwnerLogin,
+          target: { id: target.id, workspaceId: target.workspace_id },
+          signal: feedback.signal,
+          note: feedback.note,
+          addReaction: async () => {
+            const grant = await commenter.getInstallationToken({
+              scope: {
+                appId: row.id,
+                installationId: feedback.installationId,
+                owner: feedback.owner,
+                repo: feedback.repo,
+                prNumber: feedback.prNumber,
+              },
+              purpose: "review-write",
+            });
+            return await addCommentReaction({
+              token: grant.token,
+              owner: feedback.owner,
+              repo: feedback.repo,
+              commentId: feedback.commentId,
+            });
+          },
+        });
+        recorded = result.recorded;
+        reason = result.recorded ? "recorded" : result.reason;
+        if (!recorded) {
+          webhookWarn(
+            "inline_feedback_ignored",
+            `${webhookRef} row_id=${row.id} comment_id=${feedback.commentId} reason=${result.reason}`,
+            "inline feedback not recorded — delivery recorded as ignored",
+          );
+        } else if (result.reaction === "failed") {
+          webhookWarn(
+            "inline_feedback_reaction_failed",
+            `${webhookRef} row_id=${row.id} comment_id=${feedback.commentId}`,
+            "inline feedback reaction failed — feedback preserved, webhook response unaffected",
+          );
+        }
+      } catch (err) {
+        reason = "error";
+        const detail = redactSecrets(err instanceof Error ? err.message : String(err));
+        webhookWarn(
+          "inline_feedback_failed",
+          `${webhookRef} row_id=${row.id} comment_id=${feedback.commentId} detail=${detail}`,
+          "inline feedback failed — answering 200 (best-effort)",
+        );
+      }
+    }
+    await bestEffortBookkeeping(
+      "delivery_record_failed",
+      "webhook delivery record failed — webhook response unaffected",
+      () =>
+        appsStore.recordWebhookBookkeeping({
+          delivery: {
+            appId: row.id,
+            eventName,
+            outcome: recorded ? "ok" : "ignored",
+            statusCode: null,
+            repositoryFullName: webhookRepositoryFullName(classified),
+            reason: recorded ? null : `inline feedback ${reason}`,
+          },
+          pullRequest: null,
+          installation: {
+            appId: row.id,
+            installationId: feedback.installationId,
+            accountLogin: feedback.installationAccount,
+            authoritative: feedback.accountAuthoritative,
+          },
+        }),
+    );
+    return c.text("accepted", 200);
   }
 
   // The bookkeeping writes are ONE grouped database operation (QC wave: a

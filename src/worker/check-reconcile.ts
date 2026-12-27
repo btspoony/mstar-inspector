@@ -90,7 +90,7 @@ import {
   type ReviewGate,
 } from "../pipeline/checks";
 import type { ReviewCommenter } from "../pipeline/comment";
-import { createReviewCommenter } from "../pipeline/comment";
+import { createReviewCommenter, safeDeploymentMode } from "../pipeline/comment";
 import {
   checkGateOf,
   readEffectiveTargetSettings,
@@ -388,7 +388,13 @@ export const productionCheckCredentials: CheckCredentialFactory = async ({ db, e
     );
     const commenter: ReviewCommenter = createReviewCommenter(
       { APP_ID: String(row.github_app_id), PRIVATE_KEY: pem },
-      { db, nowMs: now, fetchImpl: transport.fetchImpl, checksUpdateBudgetMs: updateBudgetMs },
+      {
+        db,
+        nowMs: now,
+        fetchImpl: transport.fetchImpl,
+        checksUpdateBudgetMs: updateBudgetMs,
+        deploymentMode: safeDeploymentMode(env.DEPLOYMENT_MODE),
+      },
     );
     const identity = (await commenter.getAppIdentity?.()) ?? null;
     if (identity === null || identity.githubAppId !== row.github_app_id) {
