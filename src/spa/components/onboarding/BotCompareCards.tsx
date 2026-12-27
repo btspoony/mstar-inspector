@@ -114,7 +114,7 @@ function CardEstimateBox({
     <div
       data-slot="review-estimate-strip"
       data-variant="card"
-      className="flex flex-col gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-sm"
+      className="flex flex-col gap-2 border-t border-(--border-subtle) pt-3 text-sm"
     >
       <strong className="text-lg font-semibold text-foreground">
         {t(locale, "onboarding.standardReviewsSummary", { count: standard.reviews })}
