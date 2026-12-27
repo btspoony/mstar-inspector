@@ -19,7 +19,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@design-system";
-import { ApiError, fetchJson, postJson } from "../api";
+import { ApiError, deleteJson, fetchJson, postJson } from "../api";
 import { cachedApiJson, invalidateApiPrefix } from "../query-cache";
 import { readBoot, type SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
@@ -678,13 +678,8 @@ export function PullRequestDetail({
     const url = scopedFindingFeedbackUrl(apiBase(), reviewFindingId);
     try {
       if (active) {
-        const response = await fetch(url, {
-          method: "DELETE",
-          credentials: "same-origin",
-          redirect: "manual",
-          headers: { Accept: "application/json" },
-        });
-        if (!response.ok) throw new Error(`feedback delete failed: ${response.status}`);
+        const { status } = await deleteJson(url);
+        if (status < 200 || status >= 300) throw new Error(`feedback delete failed: ${status}`);
         if (aliveRef.current) {
           setFeedback((previous) => previous.filter((item) => item.reviewFindingId !== reviewFindingId));
         }

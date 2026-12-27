@@ -436,6 +436,34 @@ describe("PullRequestDetail feedback wiring (mounted)", () => {
     }
   });
 
+  test("DELETE session redirect navigates to login", async () => {
+    const view = await mountContainer({
+      initialFeedback: [feedbackRow({ signal: "false_positive" })],
+      onFeedbackRequest: (call) => {
+        if (call.method === "DELETE") {
+          const response = Response.error();
+          Object.defineProperty(response, "type", { value: "opaqueredirect" });
+          return response;
+        }
+        return undefined;
+      },
+    });
+    const realReplace = view.win.location.replace.bind(view.win.location);
+    const replaced: string[] = [];
+    view.win.location.replace = (url: string | URL) => {
+      replaced.push(String(url));
+    };
+    try {
+      await press(view.win, signalButton(view.container, "false_positive"));
+      await flush();
+      expect(replaced).toEqual(["/dashboard/login"]);
+      expect(signalButton(view.container, "false_positive")?.getAttribute("aria-pressed")).toBe("true");
+    } finally {
+      view.win.location.replace = realReplace;
+      await view.unmount();
+    }
+  });
+
   test("DELETE failure shows error notice and keeps active signal", async () => {
     const view = await mountContainer({
       initialFeedback: [feedbackRow({ signal: "false_positive" })],
