@@ -195,7 +195,7 @@ Expired `mcp_oauth_auth_requests` and `mcp_oauth_codes` rows (`expires_at <= now
 
 ### Unified Workspace Settings listing and revocation
 
-OAuth-issued tokens are real `workspace_mcp_tokens` rows, so they appear in `GET /dashboard/:workspaceRef/api/settings/mcp-tokens` and the Settings UI list alongside manually minted tokens (label `OAuth: <clientName>`, `createdBy` = approving user, `scopesJson` `["read"]`). They count toward the same 10-active-token cap and are revoked with the same `DELETE /dashboard/:workspaceRef/api/settings/mcp-tokens/:id`; revocation takes effect on the token's next `/mcp` request (`401` with `resource_metadata`).
+OAuth-issued tokens are real `workspace_mcp_tokens` rows, so they appear in `GET /dashboard/:workspaceRef/api/settings/mcp-tokens` and the Settings UI list alongside manually minted tokens (label matches the token-exchange rule: `OAuth: <clientName>` when that fits within 64 characters, otherwise the truncated name plus `#<last 4 of client_id>` so the total stays at most 64 characters, `createdBy` = approving user, `scopesJson` `["read"]`). They count toward the same 10-active-token cap and are revoked with the same `DELETE /dashboard/:workspaceRef/api/settings/mcp-tokens/:id`; revocation takes effect on the token's next `/mcp` request (`401` with `resource_metadata`).
 
 ## Plan entitlement
 
