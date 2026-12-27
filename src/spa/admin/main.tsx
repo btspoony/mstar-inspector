@@ -124,36 +124,38 @@ export function App() {
 
   return (
     <div className="admin">
-      <header className="admin-header flex-wrap items-center justify-between gap-2 border-b border-(--border-default)">
-        <div>
-          <h1>{t(locale, "admin.header.title")}</h1>
-          <p className="muted">{boot.login ?? t(locale, "admin.header.signedOut")}</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <a href="/dashboard" className="whitespace-nowrap shrink-0">{t(locale, "admin.header.dashboardLink")}</a>
-          <form
-            className="m-0 shrink-0"
-            method="post"
-            action="/dashboard/locale"
-            onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
-          >
-            <input type="hidden" name="locale" value={otherLocale(locale)} />
-            <button type="submit" className="admin-locale-switch whitespace-nowrap shrink-0">
-              {t(locale, "nav.language")}
+      <header className="admin-header border-b border-(--border-default)">
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1>{t(locale, "admin.header.title")}</h1>
+            <p className="muted">{boot.login ?? t(locale, "admin.header.signedOut")}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <a href="/dashboard" className="whitespace-nowrap shrink-0">{t(locale, "admin.header.dashboardLink")}</a>
+            <form
+              className="m-0 shrink-0"
+              method="post"
+              action="/dashboard/locale"
+              onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
+            >
+              <input type="hidden" name="locale" value={otherLocale(locale)} />
+              <button type="submit" className="admin-locale-switch whitespace-nowrap shrink-0">
+                {t(locale, "nav.language")}
+              </button>
+            </form>
+            <button
+              type="button"
+              data-slot="admin-theme-toggle"
+              className="admin-locale-switch shrink-0"
+              onClick={toggleTheme}
+              aria-label={t(locale, "nav.themeToggleAria", {
+                mode: t(locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"),
+                target: t(locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark"),
+              })}
+            >
+              {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
             </button>
-          </form>
-          <button
-            type="button"
-            data-slot="admin-theme-toggle"
-            className="admin-locale-switch shrink-0"
-            onClick={toggleTheme}
-            aria-label={t(locale, "nav.themeToggleAria", {
-              mode: t(locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"),
-              target: t(locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark"),
-            })}
-          >
-            {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
-          </button>
+          </div>
         </div>
       </header>
       <nav className="admin-nav">

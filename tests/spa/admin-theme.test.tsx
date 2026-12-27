@@ -78,7 +78,11 @@ describe("admin App theme toggle", () => {
       expect(button.type).toBe("button");
       expect(button.getAttribute("aria-label")).toBe(expectedAria("en", "dark"));
       const header = container.querySelector("header.admin-header")!;
-      expect(header.className).toContain("flex-wrap");
+      expect(header.className).not.toContain("flex-wrap");
+      const layoutWrapper = Array.from(header.children).find(
+        (el) => el.tagName === "DIV" && el.className.includes("flex w-full flex-wrap items-center justify-between gap-2"),
+      );
+      expect(layoutWrapper).toBeDefined();
       const dashboardLink = header.querySelector<HTMLAnchorElement>('a[href="/dashboard"]')!;
       expect(dashboardLink.className).toContain("whitespace-nowrap shrink-0");
       const localeForm = header.querySelector<HTMLFormElement>('form[action="/dashboard/locale"]')!;
