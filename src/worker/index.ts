@@ -405,6 +405,7 @@ async function attachCheckOnAcceptance(input: {
         triggeredBy: payload.triggered_by,
         action: payload.action,
         rerunCheckRunId: payload.rerun_check_run_id,
+        rerunRequestId: payload.rerun_request_id,
         deliveryId,
       },
     );
@@ -1104,6 +1105,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
                   triggeredBy: payload.triggered_by,
                   action: payload.action,
                   rerunCheckRunId: payload.rerun_check_run_id,
+                  rerunRequestId: payload.rerun_request_id,
                   attachDeliveryId,
                   reason: deliveryRefusalReason(refusal),
                 }),

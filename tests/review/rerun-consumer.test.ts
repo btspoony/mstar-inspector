@@ -12,7 +12,17 @@ import {
   type PublicationPayload,
   type PublicationProof,
 } from "../../src/store/finding-lifecycle";
-import { attemptKey } from "../../src/store/review-checks";
+import {
+  attachCheckRunId,
+  attemptKey,
+  CHECK_ATTACH_WINDOW_MS,
+  CHECK_LEASE_MS,
+  CHECK_NAME,
+  claimAttachedCheckForSettlement,
+  claimAttempt,
+  markCheckQueuedBehindInflight,
+  setCheckCreateState,
+} from "../../src/store/review-checks";
 import {
   claimManualRerun,
   findReviewRerunClaim,
@@ -408,6 +418,122 @@ describe("journalHandoffRow stays active-only", () => {
     expect(row).not.toBeNull();
     expect(row?.id).toBe("prepared-row");
     expect(PUBLICATION_HANDOFF_PHASES).toEqual(["prepared", "sending", "unknown", "confirmed"]);
+  });
+});
+
+describe("manual rerun check attempt keys", () => {
+  const T0 = 1_700_000_000_000;
+  const checkScope = SCOPE;
+  const checkBase = {
+    appId: TEST_APP_ID,
+    installationId: TEST_INSTALLATION_ID,
+    owner: TEST_OWNER,
+    repo: TEST_REPO,
+    prNumber: TEST_PR_NUMBER,
+    headSha: SHA,
+    triggeredBy: "manual_rerun",
+    action: "created",
+  };
+
+  function attemptKeyOf(db: TestD1, id: string): string {
+    return (db.raw.query("SELECT attempt_key FROM review_checks WHERE id = ?").get(id) as { attempt_key: string })
+      .attempt_key;
+  }
+
+  test("claimAttempt keys manual reruns with #manual:<id>, distinct per request id and from the ordinary head key", async () => {
+    const db = await seededPublicationDb();
+    const deadline = T0 + CHECK_LEASE_MS;
+    const claim = (holder: string, rerunRequestId?: string) =>
+      claimAttempt(db, {
+        scope: checkScope,
+        githubAppId: 1001,
+        headSha: SHA,
+        triggeredBy: "manual_rerun",
+        action: "created",
+        ...(rerunRequestId === undefined ? {} : { rerunRequestId }),
+        holder,
+        nowMs: T0,
+        executionDeadlineMs: deadline,
+      });
+
+    const first = await claim("run-1", "req-1");
+    const second = await claim("run-2", "req-2");
+    const ordinary = await claim("run-3");
+    if (first.kind !== "claimed" || second.kind !== "claimed" || ordinary.kind !== "claimed") {
+      throw new Error("fixture: expected every claim to be minted");
+    }
+
+    const firstKey = attemptKeyOf(db, first.attempt.identity.attemptId);
+    const secondKey = attemptKeyOf(db, second.attempt.identity.attemptId);
+    const ordinaryKey = attemptKeyOf(db, ordinary.attempt.identity.attemptId);
+    expect(firstKey).toBe(attemptKey({ ...checkBase, rerunRequestId: "req-1" }));
+    expect(firstKey).toBe(checkKeyOf(manualPayload("req-1"), SHA)!);
+    expect(firstKey.endsWith("#manual:req-1")).toBe(true);
+    expect(secondKey.endsWith("#manual:req-2")).toBe(true);
+    expect(ordinaryKey).toBe(attemptKey(checkBase));
+    expect(ordinaryKey).not.toContain("#manual:");
+    expect(new Set([firstKey, secondKey, ordinaryKey]).size).toBe(3);
+  });
+
+  test("settlement claim and queued relabel resolve the manual attempt key and refuse a mismatched request id", async () => {
+    const db = await seededPublicationDb();
+    const mint = async (holder: string, attachDeliveryId: string, rerunRequestId: string) => {
+      const result = await claimAttempt(db, {
+        scope: checkScope,
+        githubAppId: 1001,
+        headSha: SHA,
+        triggeredBy: "manual_rerun",
+        action: "created",
+        rerunRequestId,
+        holder,
+        nowMs: T0,
+        executionDeadlineMs: T0 + CHECK_ATTACH_WINDOW_MS,
+        attachDeliveryId,
+      });
+      if (result.kind !== "claimed") throw new Error("fixture: expected a claimed attempt");
+      const id = result.attempt.identity.attemptId;
+      expect(await setCheckCreateState(db, id, result.lease, "sending", undefined, T0)).toBe(true);
+      expect(await attachCheckRunId(db, id, result.lease, 4242, T0)).toBe(true);
+      return id;
+    };
+
+    const settleId = await mint("delivery:settle-1", "settle-1", "req-1");
+    const settle = (rerunRequestId?: string) =>
+      claimAttachedCheckForSettlement(db, {
+        scope: checkScope,
+        headSha: SHA,
+        triggeredBy: "manual_rerun",
+        action: "created",
+        ...(rerunRequestId === undefined ? {} : { rerunRequestId }),
+        attachDeliveryId: "settle-1",
+        holder: "skip:settler",
+        nowMs: T0,
+      });
+
+    expect(await settle()).toBeNull();
+    expect(await settle("req-2")).toBeNull();
+    const taken = await settle("req-1");
+    expect(taken?.attempt.identity.attemptId).toBe(settleId);
+    expect(attemptKeyOf(db, settleId)).toBe(attemptKey({ ...checkBase, rerunRequestId: "req-1" }));
+    expect(taken?.lease.holder).toBe("skip:settler");
+
+    const queueId = await mint("delivery:queue-1", "queue-1", "req-2");
+    const relabel = (rerunRequestId?: string) =>
+      markCheckQueuedBehindInflight(db, {
+        scope: checkScope,
+        headSha: SHA,
+        triggeredBy: "manual_rerun",
+        action: "created",
+        ...(rerunRequestId === undefined ? {} : { rerunRequestId }),
+        attachDeliveryId: "queue-1",
+        title: CHECK_NAME,
+        summary: "Queued behind the review in flight.",
+        nowMs: T0 + 1,
+      });
+
+    expect(await relabel()).toBeNull();
+    expect(await relabel("req-1")).toBeNull();
+    expect(await relabel("req-2")).toEqual({ id: queueId, checkRunId: 4242 });
   });
 });
 

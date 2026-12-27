@@ -547,6 +547,7 @@ export async function claimAttempt(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     holder: string;
     nowMs: number;
     executionDeadlineMs: number;
@@ -578,6 +579,7 @@ export async function claimAttempt(
     triggeredBy: input.triggeredBy,
     action: input.action,
     rerunCheckRunId: input.rerunCheckRunId,
+    rerunRequestId: input.rerunRequestId,
   });
   if (input.expect !== undefined) {
     // The expectation probe is a read-only lookup of an existing generation
@@ -1008,6 +1010,7 @@ export async function claimAttachedCheckForSettlement(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     holder: string;
     nowMs: number;
@@ -1029,6 +1032,7 @@ export async function claimAttachedCheckForSettlement(
     triggeredBy: input.triggeredBy,
     action: input.action,
     rerunCheckRunId: input.rerunCheckRunId,
+    rerunRequestId: input.rerunRequestId,
   });
   const claimable = `terminal_ms IS NULL
           AND create_state = 'known' AND check_run_id IS NOT NULL
@@ -1718,6 +1722,7 @@ export async function markCheckQueuedBehindInflight(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     title: string;
     summary: string;
@@ -1735,6 +1740,7 @@ export async function markCheckQueuedBehindInflight(
     triggeredBy: input.triggeredBy,
     action: input.action,
     rerunCheckRunId: input.rerunCheckRunId,
+    rerunRequestId: input.rerunRequestId,
   });
   const relabelable = `terminal_ms IS NULL
           AND create_state = 'known' AND check_run_id IS NOT NULL

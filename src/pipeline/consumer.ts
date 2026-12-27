@@ -399,6 +399,7 @@ async function markQueuedBehindInflightRow(
         triggeredBy: payload.triggered_by,
         action: payload.action,
         rerunCheckRunId: payload.rerun_check_run_id,
+        rerunRequestId: payload.rerun_request_id,
         attachDeliveryId: payload.attachDeliveryId,
         summary: `Queued — the review in flight for this pull request (head ${heldHeadSha.slice(0, 7)}) holds the slot; this commit starts when it finishes.`,
         updateBudgetMs: budgets.updateMs,

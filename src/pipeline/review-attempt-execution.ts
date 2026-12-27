@@ -670,6 +670,7 @@ export async function settleSkippedRow(
       triggeredBy: payload.triggered_by,
       action: payload.action,
       rerunCheckRunId: payload.rerun_check_run_id,
+      rerunRequestId: payload.rerun_request_id,
       attachDeliveryId: payload.attachDeliveryId,
       reason,
       ...(opts.paused === true ? { paused: true } : {}),
@@ -949,6 +950,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     executionDeadlineMs: number;
     latch?: CheckBeginLatch;
     botId?: string;
@@ -962,6 +964,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     owned?: { attemptId: string; lease: Lease };
     attachDeliveryId?: string;
     botId?: string;
@@ -993,6 +996,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     reason: string;
     warn?: (detail: string) => void;
@@ -1004,6 +1008,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     summary: string;
     updateBudgetMs: number;
@@ -3417,6 +3422,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           triggeredBy: payload.triggered_by,
           action: payload.action,
           rerunCheckRunId: payload.rerun_check_run_id,
+          rerunRequestId: payload.rerun_request_id,
           executionDeadlineMs: deadlineMs,
           latch: beginLatch,
           botId: payload.botRef.botId,
@@ -3470,6 +3476,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           triggeredBy: payload.triggered_by,
           action: payload.action,
           rerunCheckRunId: payload.rerun_check_run_id,
+          rerunRequestId: payload.rerun_request_id,
           ...(owned === null ? {} : { owned: { attemptId: owned.attemptId, lease: owned.lease } }),
           ...(payload.attachDeliveryId === undefined ? {} : { attachDeliveryId: payload.attachDeliveryId }),
           botId: payload.botRef.botId,
