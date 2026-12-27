@@ -717,6 +717,12 @@ export async function deleteWorkspace(
                              WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ?1) AS official`,
           )
           .bind(workspaceId),
+        db
+          .prepare(
+            `UPDATE workspace_mcp_tokens SET revoked_at = ?2, revoked_by = 'system:workspace-retired'
+              WHERE workspace_id = ?1 AND revoked_at IS NULL AND ${retirable}`,
+          )
+          .bind(workspaceId, deletedAt),
       ]);
     } catch (err) {
       if (!isBillingAllocationRace(err)) throw err;

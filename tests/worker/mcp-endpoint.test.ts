@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
+import { deleteWorkspace } from "../../src/dashboard/workspace-store";
 import {
   mintWorkspaceMcpToken,
   revokeWorkspaceMcpToken,
@@ -545,6 +546,17 @@ describe("/mcp authentication", () => {
       expect(res.headers.get("content-type") ?? "", entry.label).toContain("application/json");
       expect(await res.json(), entry.label).toEqual({ error: "unauthorized" });
     }
+  });
+
+  test("a token whose workspace was deleted answers 401 JSON with WWW-Authenticate", async () => {
+    const db = fixture();
+    const token = await mintToken(db, WORKSPACE_A);
+    expect(await deleteWorkspace(db, WORKSPACE_A, new Date().toISOString(), "self-hosted")).toBe("deleted");
+    const res = await postMcp(db, token.secret, { jsonrpc: "2.0", id: 1, method: "ping" });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toBe("Bearer");
+    expect(res.headers.get("content-type") ?? "").toContain("application/json");
+    expect(await res.json()).toEqual({ error: "unauthorized" });
   });
 
   test("a missing server master key answers 503 mcp_unconfigured", async () => {
@@ -1101,22 +1113,20 @@ describe("/mcp tools", () => {
       workspace_id: WORKSPACE_B,
       workspaceId: WORKSPACE_B,
     });
-    if (repos.result.isError !== true) {
-      const names = repos.payload.repositories.map((repo) => `${repo.owner}/${repo.repo}`);
-      expect(names).not.toContain("other/lib");
-      expect(names.sort()).toEqual(["acme/portal", "acme/widgets"]);
-    }
+    expect(repos.result.isError).toBeUndefined();
+    const names = repos.payload.repositories.map((repo) => `${repo.owner}/${repo.repo}`);
+    expect(names).not.toContain("other/lib");
+    expect(names.sort()).toEqual(["acme/portal", "acme/widgets"]);
 
     const findings = await callTool<{
       findings: Array<{ owner: string; repo: string; findingId: string }>;
     }>(db, tokenA.secret, "list_open_findings", { workspace_id: WORKSPACE_B });
-    if (findings.result.isError !== true) {
-      expect(
-        findings.payload.findings.some(
-          (finding) => finding.owner === "other" || finding.repo === "lib" || finding.findingId === "F-B1",
-        ),
-      ).toBe(false);
-    }
+    expect(findings.result.isError).toBeUndefined();
+    expect(
+      findings.payload.findings.some(
+        (finding) => finding.owner === "other" || finding.repo === "lib" || finding.findingId === "F-B1",
+      ),
+    ).toBe(false);
   });
 
   test("no tool response contains internal RP keys", async () => {

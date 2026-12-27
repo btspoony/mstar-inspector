@@ -655,6 +655,20 @@ describe("workspace MCP token authentication", () => {
     ).toEqual({ kind: "invalid" });
   });
 
+  test("rejects tokens whose workspace is soft-deleted", async () => {
+    const db = createMigratedTestD1();
+    const minted = await mint(db, "default", "primary", NOW);
+    if (minted.kind !== "ok") throw new Error("expected ok");
+    db.raw.prepare("UPDATE workspaces SET deleted_at = ? WHERE id = ?").run(LATER, "default");
+    expect(
+      await authenticateWorkspaceMcpToken(db, {
+        token: minted.secret,
+        masterKey: MASTER_KEY,
+        now: LATER,
+      }),
+    ).toEqual({ kind: "invalid" });
+  });
+
   test("updates last_used_at on first auth and throttles rewrites within 60 seconds", async () => {
     const db = createMigratedTestD1();
     const minted = await mint(db, "default", "primary", NOW);

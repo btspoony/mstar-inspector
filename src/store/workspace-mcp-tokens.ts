@@ -32,11 +32,12 @@ const REVOKE_UPDATE_SQL = `
      SET revoked_at = ?1, revoked_by = ?2
    WHERE id = ?3 AND workspace_id = ?4 AND revoked_at IS NULL`;
 const LOOKUP_SQL = `
-  SELECT id, workspace_id AS workspaceId, secret_enc AS secretEnc,
-         scopes_json AS scopesJson, revoked_at AS revokedAt,
-         last_used_at AS lastUsedAt
-    FROM workspace_mcp_tokens
-   WHERE token_hash = ?1`;
+  SELECT t.id, t.workspace_id AS workspaceId, t.secret_enc AS secretEnc,
+         t.scopes_json AS scopesJson, t.revoked_at AS revokedAt,
+         t.last_used_at AS lastUsedAt, w.deleted_at AS workspaceDeletedAt
+    FROM workspace_mcp_tokens t
+    JOIN workspaces w ON w.id = t.workspace_id
+   WHERE t.token_hash = ?1`;
 const TOUCH_LAST_USED_SQL = `
   UPDATE workspace_mcp_tokens
      SET last_used_at = ?1
@@ -93,6 +94,7 @@ type TokenLookupRow = {
   scopesJson: string;
   revokedAt: string | null;
   lastUsedAt: string | null;
+  workspaceDeletedAt: string | null;
 };
 
 async function hashToken(token: string): Promise<string> {
@@ -258,7 +260,9 @@ export async function authenticateWorkspaceMcpToken(
   }
   const tokenHash = await hashToken(input.token);
   const row = await db.prepare(LOOKUP_SQL).bind(tokenHash).first<TokenLookupRow>();
-  if (row === null || row.revokedAt !== null) return { kind: "invalid" };
+  if (row === null || row.revokedAt !== null || row.workspaceDeletedAt !== null) {
+    return { kind: "invalid" };
+  }
   let decrypted: string;
   try {
     decrypted = await createSecretbox(input.masterKey).decryptSecret(

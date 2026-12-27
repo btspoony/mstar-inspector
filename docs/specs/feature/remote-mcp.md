@@ -32,7 +32,7 @@ Every `POST /mcp` request with a well-formed Bearer header re-authenticates from
 1. `Authorization` header missing or malformed → HTTP `401` `{ "error": "unauthorized" }` (checked before `env.DB` and encryption-key checks).
 2. `env.DB` is absent, or `DASHBOARD_ENCRYPTION_KEY` (the secretbox master key) is missing/invalid → server configuration error, HTTP `503` with `{ "error": "mcp_unconfigured" }` (not `401`).
 3. Compute the SHA-256 hex digest of the presented token and look up `workspace_mcp_tokens` by unique `token_hash` (indexed O(1) lookup).
-4. Require a row to exist and `revoked_at` to be `NULL`; otherwise reject.
+4. Require a row to exist, `revoked_at` to be `NULL`, and the owning workspace's `deleted_at` to be `NULL`; otherwise reject.
 5. Decrypt `secret_enc` with `createSecretbox(DASHBOARD_ENCRYPTION_KEY)` under the row-bound additional authenticated data (AAD) `workspace_mcp_tokens.secret_enc:<id>`. Any decryption failure or mismatch between decrypted plaintext and presented token (checked with a constant-time byte comparison) → reject. Moving ciphertext to another row fails AAD verification.
 6. Require the token's `scopes_json` array to include `"read"`; otherwise reject.
 7. Best-effort update `last_used_at` when it is unset or at least 60 seconds old (`LAST_USED_THROTTLE_MS = 60_000`); a failed touch write never fails authentication.
@@ -64,6 +64,7 @@ Index `workspace_mcp_tokens_active` on `(workspace_id, revoked_at, created_at)` 
 - **Plaintext shown once:** the plaintext secret is returned only in the successful mint response and the one-time UI reveal. It is never written to logs or stored unencrypted, and subsequent list/read responses never include `secret`, `secret_enc`, or `token_hash`.
 - **Metadata listing:** up to 100 rows (`WORKSPACE_MCP_TOKEN_LIST_LIMIT`), active rows first then newest first (`(revoked_at IS NOT NULL) ASC, created_at DESC, rowid DESC`). Each row has only `id`, `label`, `fingerprint`, `scopesJson` (JSON string, e.g. `"[\"read\"]"`), `createdBy`, `createdAt`, `lastUsedAt`, `revokedAt`, `revokedBy`.
 - **Immediate revocation:** revocation sets `revoked_at` and `revoked_by` only on an active row matching both `id` and `workspace_id`. Because `/mcp` authenticates on every request and rejects `revoked_at IS NOT NULL`, a revoked token's very next `/mcp` call returns HTTP `401`. Missing, already-revoked, and foreign-workspace token IDs are indistinguishable and return `not_found` (HTTP `404` from the settings API).
+- **Workspace deletion:** deleting a workspace invalidates its MCP tokens immediately. Authentication rejects any token whose workspace has `deleted_at` set, and workspace retirement revokes every active token row (`revoked_at` stamped, `revoked_by = 'system:workspace-retired'`).
 
 ## HTTP behavior of `/mcp`
 
@@ -111,7 +112,7 @@ Error handling rules:
 
 - **Token-bound `workspace_id` only:** `McpToolContext` is constructed as `{ db, workspaceId: auth.workspaceId }` from the authenticated token row. Tool schemas expose no `workspaceId`, `workspace`, `tenant`, or similar parameter; a caller cannot select or override a workspace through tool arguments.
 - **SQL-level scoping on every tool:** every query filters `review_targets` (`t`) on `t.workspace_id = ?1 AND t.deleted_at IS NULL` and joins child tables (`pull_requests p`, `reviews r`, `review_findings rf`) through `target_id`. Soft-deleted (`deleted_at` set) targets and other workspaces' targets are excluded everywhere. `pull_requests`, `reviews`, and `review_findings` have no `workspace_id` column of their own, so isolation is enforced exclusively through this live-target join.
-- **No cross-workspace existence disclosure:** `get_pr_review` and `get_fix_prompt` return not-found payloads (`{ "found": false }` and `{ "prompt": null, "pr": null }`) for foreign-workspace or deleted-target PRs, identical to nonexistent PRs. Token revocation in the settings API is likewise scoped by `workspace_id` and returns `404` for foreign IDs.
+- **No cross-workspace existence disclosure:** `get_pr_review` and `get_fix_prompt` return not-found payloads (`{ "found": false }` and `{ "prompt": null, "pr": null }`) for foreign-workspace or deleted-target PRs, identical to nonexistent PRs. Token revocation in the settings API is likewise scoped by `workspace_id` and returns `404` for foreign IDs. Tokens belonging to a deleted workspace are rejected at authentication (`401`), and deleting a workspace revokes its active tokens.
 - **Zero internal RP fields:** no MCP tool response or settings response exposes internal billing/accounting fields such as `rp_per_credit`, `rpPerCredit`, `cost_rp`, or any `rp_*` key. Raw internal blobs (`original_json`) and storage secrets (`secret_enc`, `token_hash`) are never returned. `get_quality_insights` exposes cost figures only as `*_credit_micros` fields from `quality_metrics`.
 
 ## Read-only tools reference
