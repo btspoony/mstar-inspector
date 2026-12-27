@@ -44,7 +44,7 @@ colors:
   surface-card: "#17263b"
   surface-inset: "#1e2e45"
   surface-overlay: "#20324b"
-  surface-scrim: "#081322ad"
+  surface-scrim: "#0b1524ad"
   border-subtle: "#f5f1e814"
   border-default: "#f5f1e824"
   border-strong: "#f5f1e836"
@@ -133,7 +133,7 @@ themes:
       surface-card: "#17263b"
       surface-inset: "#1e2e45"
       surface-overlay: "#20324b"
-      surface-scrim: "#081322ad"
+      surface-scrim: "#0b1524ad"
       border-subtle: "#f5f1e814"
       border-default: "#f5f1e824"
       border-strong: "#f5f1e836"
@@ -214,7 +214,7 @@ themes:
       surface-card: "#fffdf8"
       surface-inset: "#e3ddd0"
       surface-overlay: "#f2ede3"
-      surface-scrim: "#10243f52"
+      surface-scrim: "#13233a52"
       border-subtle: "#13233a0f"
       border-default: "#13233a24"
       border-strong: "#13233a36"
@@ -779,8 +779,8 @@ light steps them with warm alabaster (`#f6f3ec` → `#ece7dc` → `#fffdf8` →
 `#f2ede3` → `#e3ddd0`), where the raised plane is brighter than the page — a
 card reads by its hairline, radius and brighter fill, not by elevation.
 
-`surface-scrim` is not a plane but the veil under an overlay: a deep navy veil
-(`#081322ad`) in dark and a navy-tinted veil (`#10243f52`) in light. It is one
+`surface-scrim` is not a plane but the veil under an overlay: a midnight navy veil
+(`#0b1524ad`) in dark and a midnight-navy-tinted veil (`#13233a52`) in light. It is one
 of the few tokens that darkens in both themes, because a scrim must darken what
 sits behind it — a light veil would erase light's hairline-drawn cards and give
 the raised card above it no separation. One name, two values; overlays read it,

@@ -77,15 +77,18 @@ describe("home route and document title", () => {
 
 describe("HomePage markup", () => {
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`renders artwork, wordmark, subtitle and ${locale} CTA`, async () => {
+    test(`renders Dawn Brass hero preview, wordmark, subtitle and ${locale} CTA`, async () => {
       const markup = renderToStaticMarkup(<HomePage boot={{ ...GUEST_BOOT, locale }} />);
       await withMarkup(markup, (container) => {
         const hero = container.querySelector('[data-slot="home-hero"]');
         expect(hero).not.toBeNull();
-        const img = hero!.querySelector("img");
-        expect(img?.getAttribute("src")).toContain("hero-navy-gold");
-        expect(img?.getAttribute("src")?.endsWith(".webp")).toBe(true);
-        expect(img?.getAttribute("alt")).toBe(t(locale, "home.artworkAlt"));
+        const preview = hero!.querySelector('[data-slot="home-hero-preview"]');
+        expect(preview).not.toBeNull();
+        expect(hero!.querySelector("img")).toBeNull();
+        expect(preview?.getAttribute("aria-hidden")).toBe("true");
+        expect(preview?.className).toContain("bg-(--surface-card)");
+        expect(preview?.className).toContain("border-(--border-subtle)");
+        expect(preview?.querySelector('[data-slot="home-hero-score"]')?.textContent).toBe("94");
         expect(hero!.textContent).toContain(t(locale, "nav.brand"));
         expect(hero!.textContent).toContain(t(locale, "home.subtitle"));
         const cta = hero!.querySelector('a[href="/dashboard"]');
