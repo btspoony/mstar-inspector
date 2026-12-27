@@ -92,7 +92,7 @@ import { CHECK_NAME, attachCheckRunId, attemptKey, claimAttempt, claimCheckRecov
 import { acquireInflight } from "../../src/store/inflight-store";
 import type { WorkflowStep } from "cloudflare:workers";
 import type { ReviewSandbox } from "../../src/pipeline/sandbox";
-import type { TestD1 } from "../store/helpers";
+import { seedTarget, type TestD1 } from "../store/helpers";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
 import type { Scope } from "../../packages/shared/src/recheck-wire";
@@ -537,6 +537,58 @@ describe("prepareAttempt", () => {
     expect(handoff).not.toHaveProperty("sandbox");
     expect(handoff).not.toHaveProperty("token");
     expect(Array.isArray(handoff.catalogExcluded)).toBe(true);
+  });
+
+  test("reviewPolicy resolves from the reviewed target's workspace, not usageWorkspaceId", async () => {
+    const { deps, db } = await makeDeps();
+    const now = "2026-01-01T00:00:00.000Z";
+    db.raw
+      .prepare("INSERT INTO workspaces (id, slug, name, created_at) VALUES ('ws-other', 'ws-other', 'Other', ?)")
+      .run(now);
+    const insertRules = db.raw.prepare(
+      `INSERT INTO workspace_review_rules
+         (workspace_id, custom_rules, path_ignore_globs_json, target_branches_json, output_language, updated_by, updated_at)
+       VALUES (?, ?, ?, '[]', ?, 'tester', ?)`,
+    );
+    insertRules.run("default", "default workspace rule", '["default/**"]', "en", now);
+    insertRules.run("ws-other", "target workspace rule", '["ignored/**"]', "ja", now);
+    seedTarget(db, TEST_APP_ID, {
+      id: "target-other-workspace",
+      workspaceId: "ws-other",
+      repoOwner: TEST_OWNER,
+      repoName: TEST_REPO,
+    });
+    const payload = makePayload({ targetId: "target-other-workspace" });
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+    const ref = makeRef(payload);
+    expect(ref.usageWorkspaceId).toBe("default");
+
+    const step = await prepareAttempt(deps, ref);
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.prepared.reviewPolicy).toEqual({
+      customRules: "target workspace rule",
+      pathIgnoreGlobs: ["ignored/**"],
+      outputLanguage: "ja",
+    });
+  });
+
+  test("reviewPolicy is omitted when the target row is absent, without falling back to another tenant", async () => {
+    const { deps, db } = await makeDeps();
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_review_rules
+           (workspace_id, custom_rules, path_ignore_globs_json, target_branches_json, output_language, updated_by, updated_at)
+         VALUES ('default', 'default workspace rule', '["default/**"]', '[]', 'en', 'tester', ?)`,
+      )
+      .run("2026-01-01T00:00:00.000Z");
+    const payload = makePayload({ targetId: "missing-target" });
+    registerGitOpsCommands(h.sandbox, payload);
+    h.sandbox.resolvedSha = SHA;
+
+    const step = await prepareAttempt(deps, makeRef(payload));
+    if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
+    expect(step.prepared.reviewPolicy).toBeUndefined();
   });
 });
 

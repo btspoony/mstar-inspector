@@ -5291,12 +5291,14 @@ async function preparePhase(
   // The runner configuration the document will carry beside the artifact: read
   // once here, measured into the admission below.
   const runnerConfig = requireRunnerConfig(deps, payload);
-  const effectiveReviewRules = await readEffectiveReviewRules(
-    deps.env.DB,
-    usageWorkspaceId,
-    payload.targetId,
-  );
-  const reviewPolicy = buildReviewPolicyInput(effectiveReviewRules);
+  // Policy comes from the reviewed target's own workspace, never the usage tenant.
+  const targetRow = await deps.targets.getForExecution(payload.targetId);
+  const effectiveReviewRules =
+    targetRow === null
+      ? null
+      : await readEffectiveReviewRules(deps.env.DB, targetRow.workspace_id, payload.targetId);
+  const reviewPolicy =
+    effectiveReviewRules === null ? undefined : buildReviewPolicyInput(effectiveReviewRules);
   const admittedSnapshot: PreparedAttempt = {
       headSha,
       runnerDeadlineMs: anchor.execDeadlineMs,

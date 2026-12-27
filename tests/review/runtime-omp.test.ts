@@ -4649,6 +4649,17 @@ describe("ompAgentRuntime.runReview — reviewPolicy enforcement", () => {
     expect(assignment).toContain("code identifiers, file paths, and symbol names exactly");
     expect(assignment).toContain("Path ignore globs (1): ignored/**");
     expect(assignment).toContain("1 of 2 changed files ignored");
+    const filteredPath = assignment.match(/Authoritative filtered diff path: `([^`]+)`/)?.[1];
+    expect(filteredPath).toBeDefined();
+    expect(filteredPath).not.toBe(pinned);
+    expect(filteredPath).toContain(".filtered-");
+    expect(assignment).toContain(
+      "The deep parent and every child seat you dispatch MUST read this filtered diff file instead of `/workspace/pr.diff`.",
+    );
+    expect(assignment).toContain(
+      "Do not read `/workspace/pr.diff` and do not reconstruct the unfiltered diff from Git or GitHub; ignored files are out of scope.",
+    );
+    expect(existsSync(filteredPath!)).toBe(false);
     expect(filteredLeftovers(pinned)).toEqual([]);
 
     promptTexts.length = 0;
@@ -4656,6 +4667,69 @@ describe("ompAgentRuntime.runReview — reviewPolicy enforcement", () => {
     await ompAgentRuntime.runReview(DEEP_INPUT);
     expect(promptTexts[0]).not.toContain("<workspace_review_rules>");
     expect(promptTexts[0]).not.toContain("Write all human-readable prose");
+    expect(promptTexts[0]).not.toContain("Authoritative filtered diff path:");
+    expect(promptTexts[0]).not.toContain("MUST read this filtered diff file");
+  });
+
+  test("all-ignored short-circuit applies to Git-quoted non-ASCII paths", async () => {
+    const pinned = pinDiff(
+      [
+        'diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"',
+        "new file mode 100644",
+        "--- /dev/null",
+        '+++ "b/docs/caf\\303\\251.md"',
+        "@@ -0,0 +1 @@",
+        "+café",
+        "",
+      ].join("\n"),
+    );
+    seatResults = [];
+    const result = await ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      level: "quick",
+      reviewPolicy: { pathIgnoreGlobs: ["docs/**"] },
+    });
+
+    expect(createdOptions).toHaveLength(0);
+    expect(subagentRequests).toHaveLength(0);
+    expect(result.envelope.verdict).toBe("ship it");
+    expect(result.envelope.findings).toEqual([]);
+    expect(result.envelope.summary_md).toContain("path ignore globs");
+    expect(validateMstarReviewV1(result.envelope).ok).toBe(true);
+    expect(filteredLeftovers(pinned)).toEqual([]);
+  });
+
+  test("QC1 F-001 regression: filtered deep envelope with incomplete and a removed finding stays valid", async () => {
+    pinDiff(COMBINED_DIFF);
+    const incomplete = { reason: "partial coverage", unscanned: ["some scope"] };
+    parentYields = [
+      {
+        schema: "mstar.review/v1",
+        verdict: "incomplete",
+        summary_md: "deep summary",
+        findings: [
+          {
+            mergeClass: "must-fix",
+            title: "Ignored deep finding",
+            body: "Points at an ignored file.",
+            file_path: "ignored/secret.ts",
+            line_start: 1,
+          },
+        ],
+        target: { owner: "acme", repo: "widgets", pr: 7, head_sha: HEAD_SHA },
+        incomplete,
+      },
+    ];
+    const { envelope } = await ompAgentRuntime.runReview({
+      ...DEEP_INPUT,
+      reviewPolicy: { pathIgnoreGlobs: ["ignored/**"] },
+    });
+
+    expect(envelope.findings).toEqual([]);
+    expect(envelope.verdict).toBe("incomplete");
+    expect(envelope.incomplete).toEqual(incomplete);
+    expect(envelope.tally?.tally).toMatchObject({ mustFix: 0, shouldFix: 0 });
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
   });
 
   test("deep: findings on ignored paths are dropped before grounding while incomplete/summary/target are preserved", async () => {

@@ -1322,6 +1322,14 @@ async function deepAssignment(
     "Recon facts:",
     ...input.reconFacts.map((fact) => `- ${fact}`),
     ...(policy.reconFact === undefined ? [] : [`- ${policy.reconFact}`]),
+    ...(policy.filteredDiffPath === undefined
+      ? []
+      : [
+          "",
+          `Authoritative filtered diff path: \`${policy.filteredDiffPath}\`.`,
+          "The deep parent and every child seat you dispatch MUST read this filtered diff file instead of `/workspace/pr.diff`.",
+          "Do not read `/workspace/pr.diff` and do not reconstruct the unfiltered diff from Git or GitHub; ignored files are out of scope.",
+        ]),
     ...(prContextFence === null ? [] : ["", prContextFence]),
     "",
     `The review worktree is ${input.worktreePath} (read-only clone; your cwd).`,

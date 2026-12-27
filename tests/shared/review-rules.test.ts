@@ -433,6 +433,62 @@ describe("filterUnifiedDiffByGlobs", () => {
     expect(filterUnifiedDiffByGlobs(quoted, ["docs/**"]).keptFiles).toBe(0);
   });
 
+  test("decodes Git C-style quoted non-ASCII and escaped paths before glob matching", () => {
+    const quotedNonAscii = [
+      'diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"',
+      "new file mode 100644",
+      "--- /dev/null",
+      '+++ "b/docs/caf\\303\\251.md"',
+      "@@ -0,0 +1 @@",
+      "+café",
+      "",
+    ].join("\n");
+    expect(filterUnifiedDiffByGlobs(quotedNonAscii, ["docs/café.md"])).toEqual({
+      filteredDiff: "",
+      totalFiles: 1,
+      keptFiles: 0,
+      ignoredFiles: 1,
+    });
+    expect(filterUnifiedDiffByGlobs(quotedNonAscii, ["docs/**"]).ignoredFiles).toBe(1);
+    expect(filterUnifiedDiffByGlobs(quotedNonAscii, ["docs/other.md"])).toEqual({
+      filteredDiff: quotedNonAscii,
+      totalFiles: 1,
+      keptFiles: 1,
+      ignoredFiles: 0,
+    });
+
+    const escapedDeleted = [
+      'diff --git "a/docs/a\\"b\\tc.md" "b/docs/a\\"b\\tc.md"',
+      "deleted file mode 100644",
+      '--- "a/docs/a\\"b\\tc.md"',
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-gone",
+      "",
+    ].join("\n");
+    expect(filterUnifiedDiffByGlobs(escapedDeleted, ['docs/a"b\tc.md']).ignoredFiles).toBe(1);
+    expect(filterUnifiedDiffByGlobs(escapedDeleted, ["docs/**"]).ignoredFiles).toBe(1);
+
+    const headerOnly = [
+      'diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"',
+      "similarity index 100%",
+      "rename from docs/café.md",
+      "rename to docs/café.md",
+      "",
+    ].join("\n");
+    expect(filterUnifiedDiffByGlobs(headerOnly, ["docs/**"]).ignoredFiles).toBe(1);
+
+    const hexEscaped = [
+      'diff --git "a/docs/\\x41.md" "b/docs/\\x41.md"',
+      "--- /dev/null",
+      '+++ "b/docs/\\x41.md"',
+      "@@ -0,0 +1 @@",
+      "+A",
+      "",
+    ].join("\n");
+    expect(filterUnifiedDiffByGlobs(hexEscaped, ["docs/A.md"]).ignoredFiles).toBe(1);
+  });
+
   test("prefers the b/ path for renames and ignores marker-looking lines inside hunks", () => {
     const rename = [
       "diff --git a/old/name.ts b/new/name.ts",

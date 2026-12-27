@@ -227,12 +227,81 @@ export type FilteredUnifiedDiff = {
 
 const DIFF_HEADER = "diff --git ";
 
+const GIT_SIMPLE_ESCAPES: Record<string, number> = {
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+  '"': 0x22,
+  "\\": 0x5c,
+};
+
+function isHexDigit(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+/**
+ * Decode Git's C-style quoted path escapes (octal byte sequences, `\xNN`,
+ * `\"`, `\\`, `\t`, `\n`, `\r`, `\b`, `\f`, `\v`, `\a`) into UTF-8 text.
+ */
+function decodeGitQuotedPath(inner: string): string {
+  const encoder = new TextEncoder();
+  const bytes: number[] = [];
+  let plainStart = 0;
+  const flushPlain = (end: number): void => {
+    if (end <= plainStart) return;
+    for (const byte of encoder.encode(inner.slice(plainStart, end))) bytes.push(byte);
+  };
+  let i = 0;
+  while (i < inner.length) {
+    if (inner[i] !== "\\") {
+      i += 1;
+      continue;
+    }
+    flushPlain(i);
+    const next = inner[i + 1];
+    if (next === undefined) {
+      bytes.push(0x5c);
+      i += 1;
+    } else if (next >= "0" && next <= "7") {
+      let end = i + 1;
+      while (end < inner.length && end < i + 4 && inner[end]! >= "0" && inner[end]! <= "7") {
+        end += 1;
+      }
+      bytes.push(parseInt(inner.slice(i + 1, end), 8) & 0xff);
+      i = end;
+    } else if (next === "x" && isHexDigit(inner[i + 2]) && isHexDigit(inner[i + 3])) {
+      bytes.push(parseInt(inner.slice(i + 2, i + 4), 16));
+      i += 4;
+    } else if (Object.hasOwn(GIT_SIMPLE_ESCAPES, next)) {
+      bytes.push(GIT_SIMPLE_ESCAPES[next]!);
+      i += 2;
+    } else {
+      bytes.push(0x5c);
+      i += 1;
+    }
+    plainStart = i;
+  }
+  flushPlain(inner.length);
+  return new TextDecoder("utf-8").decode(Uint8Array.from(bytes));
+}
+
 function cleanDiffPath(raw: string): string | null {
   let value = raw;
   if (value.endsWith("\r")) value = value.slice(0, -1);
-  if (value.startsWith('"')) {
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = decodeGitQuotedPath(value.slice(1, -1));
+  } else if (value.startsWith('"')) {
     value = value.slice(1);
-    if (value.endsWith('"')) value = value.slice(0, -1);
   }
   if (value.length === 0 || value === "/dev/null") return null;
   return value;

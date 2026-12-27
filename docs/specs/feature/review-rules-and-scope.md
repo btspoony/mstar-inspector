@@ -106,11 +106,15 @@ without review rules.
 
 ### 5. Custom rules trust and fence boundary (normative)
 
-- `sanitizeCustomRulesForPrompt` strips C0 control characters except `\n` and
-  `\t`, truncates to `CUSTOM_RULES_MAX_CHARS`, and neutralizes any
-  case-insensitive `<workspace_review_rules` or `</workspace_review_rules`
-  occurrence (with optional spaces before the tag name) so custom rules cannot
-  close or nest the prompt fence.
+- `sanitizeCustomRulesForPrompt` strips C0 control characters (`U+0000`–`U+001F`)
+  except tab (`\t`, `U+0009`) and newline (`\n`, `U+000A`) — so other control
+  whitespace such as carriage return is removed, while `U+007F` is not stripped —
+  then neutralizes any case-insensitive `<workspace_review_rules` or
+  `</workspace_review_rules` occurrence, where zero or more ASCII space (` `),
+  tab (`\t`), or newline (`\n`) characters may appear between `<` (or `</`) and
+  the tag name, by replacing that `<` with `[`, and truncates the result to
+  `CUSTOM_RULES_MAX_CHARS`. This keeps custom rules from closing or nesting the
+  prompt fence.
 - `customRulesBlock` returns `null` when the rules are absent or blank; otherwise
   it emits the sanitized rules inside a bounded fence:
 
