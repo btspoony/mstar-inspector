@@ -351,6 +351,47 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     }
   });
 
+  test("row DOM ids stay distinct for punctuation-colliding keys and keyboard triage resolves the focused row", async () => {
+    const dotRepo = row({ number: 1, owner: "acme", repo: "web.app", title: "Dot repo PR" });
+    const dashRepo = row({ number: 1, owner: "acme", repo: "web-app", title: "Dash repo PR" });
+    const opened: PullRequestRow[] = [];
+    const { container, win, unmount } = await mountView(
+      createElement(
+        PrQueueStream,
+        renderStreamProps({
+          rows: [dotRepo, dashRepo],
+          repos: ["acme/web.app", "acme/web-app"],
+          onOpen: (r: PullRequestRow) => opened.push(r),
+        }),
+      ),
+    );
+    try {
+      const dotEl = container.querySelector(`[data-row-key="${rowKey(dotRepo)}"]`) as HTMLElement;
+      const dashEl = container.querySelector(`[data-row-key="${rowKey(dashRepo)}"]`) as HTMLElement;
+      expect(dotEl).not.toBeNull();
+      expect(dashEl).not.toBeNull();
+      expect(dotEl.id).toBeTruthy();
+      expect(dotEl.id).not.toBe(dashEl.id);
+      expect(win.document.getElementById(dotEl.id) === (dotEl as unknown)).toBe(true);
+      expect(win.document.getElementById(dashEl.id) === (dashEl as unknown)).toBe(true);
+
+      await keydown(win, win, "j");
+      expect(win.document.activeElement === (dashEl as unknown)).toBe(true);
+      expect(dashEl.getAttribute("data-active")).toBe("true");
+      expect(dotEl.getAttribute("data-active")).toBe("false");
+
+      await keydown(win, dashEl, "Enter");
+      expect(opened).toEqual([dashRepo]);
+
+      await keydown(win, win, "k");
+      expect(win.document.activeElement === (dotEl as unknown)).toBe(true);
+      await keydown(win, dotEl, "Enter");
+      expect(opened).toEqual([dashRepo, dotRepo]);
+    } finally {
+      await unmount();
+    }
+  });
+
   test("keyboard triage ignores input/select/textarea/contenteditable focus and open dialogs", async () => {
     const opened: PullRequestRow[] = [];
     const { container, win, unmount } = await mountView(

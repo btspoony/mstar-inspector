@@ -140,34 +140,15 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
         }
 
         const measure = measureAtelierU1();
-        expect(typeof measure.documentOverflow).toBe("number");
-        expect(measure.documentOverflow).toBeGreaterThanOrEqual(0);
-        expect(Array.isArray(measure.containerOverflows)).toBe(true);
-        for (const entry of measure.containerOverflows) {
-          expect(typeof entry.slot).toBe("string");
-          expect(typeof entry.overflow).toBe("number");
-          expect(entry.overflow).toBeGreaterThanOrEqual(0);
+        expect(measure.breadcrumbVisible).toBe(true);
+        expect(measure.pulseVisible).toBe(true);
+        expect(measure.sidebarCollapsed).toBe(view === "sidebar-collapsed");
+        const hasQueueRows = view === "queue" || view === "sidebar-collapsed";
+        expect(measure.reviewingCount).toBe(hasQueueRows ? 2 : 0);
+        expect(measure.queueRowLineCounts).toHaveLength(hasQueueRows ? 6 : 0);
+        if (hasQueueRows) {
+          expect(measure.queueRailsInFirstLine).toBe(true);
         }
-        expect(typeof measure.reviewingCount).toBe("number");
-        expect(measure.reviewingCount).toBeGreaterThanOrEqual(0);
-        expect(Array.isArray(measure.queueRowLineCounts)).toBe(true);
-        for (const lines of measure.queueRowLineCounts) {
-          expect(typeof lines).toBe("number");
-          expect(lines).toBeGreaterThanOrEqual(0);
-        }
-        expect(typeof measure.queueRailsInFirstLine).toBe("boolean");
-        expect(typeof measure.memberMetaOverlapCount).toBe("number");
-        expect(measure.memberMetaOverlapCount).toBeGreaterThanOrEqual(0);
-        expect(typeof measure.sidebarWidth).toBe("number");
-        expect(measure.sidebarWidth).toBeGreaterThanOrEqual(0);
-        expect(typeof measure.sidebarCollapsed).toBe("boolean");
-        expect(typeof measure.sidebarReviewingCountVisible).toBe("boolean");
-        expect(typeof measure.searchPlaceholderTruncated).toBe("boolean");
-        expect(typeof measure.topbarHeight).toBe("number");
-        expect(measure.topbarHeight).toBeGreaterThanOrEqual(0);
-        expect(typeof measure.breadcrumbVisible).toBe("boolean");
-        expect(typeof measure.pulseVisible).toBe("boolean");
-        expect(typeof measure.activeTabVisible).toBe("boolean");
       } finally {
         await act(async () => root.unmount());
         env.restore();
@@ -199,6 +180,12 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
       expect(document.querySelectorAll("[data-row-key]").length).toBe(0);
       expect(container.textContent).toContain(t("en", "pullRequests.forbiddenTitle"));
       expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();
+      const measure = measureAtelierU1();
+      expect(measure.breadcrumbVisible).toBe(true);
+      expect(measure.pulseVisible).toBe(false);
+      expect(measure.sidebarReviewingCountVisible).toBe(false);
+      expect(measure.reviewingCount).toBe(0);
+      expect(measure.queueRowLineCounts).toEqual([]);
     } finally {
       await act(async () => root.unmount());
       env.restore();

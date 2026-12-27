@@ -375,7 +375,7 @@ export function PrQueueStream({
                   return (
                     <div
                       key={key}
-                      id={`pr-queue-row-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
+                      id={`pr-queue-row-${encodeURIComponent(key)}`}
                       ref={(node) => {
                         if (node === null) rowElements.current.delete(key);
                         else rowElements.current.set(key, node);
