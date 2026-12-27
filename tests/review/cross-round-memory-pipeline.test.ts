@@ -139,6 +139,34 @@ describe("priorFindings snapshot field — redaction and empty omission", () => 
     expect(finding.feedbackNote!.length).toBeLessThanOrEqual(200);
     expect(validatePriorFindings([finding]).ok).toBe(true);
   });
+
+  test("redaction that grows an emoji title and note keeps the UTF-16 wire caps and decodes", () => {
+    const exactSecret = "token123";
+    const mixed = `${"😀".repeat(40)}${exactSecret.repeat(15)}`;
+    expect(mixed.length).toBe(200);
+    const findings: PriorFinding[] = [{ state: "open", title: mixed, feedbackNote: mixed }];
+    const field = priorFindingsSnapshotField(findings, [exactSecret]);
+    expect(validatePriorFindings(field.priorFindings).ok).toBe(true);
+    const finding = field.priorFindings![0]!;
+    expect(finding.title.length).toBeLessThanOrEqual(200);
+    expect(finding.feedbackNote!.length).toBeLessThanOrEqual(200);
+    expect(finding.title).toContain(REDACTED);
+    expect(finding.title).not.toContain(exactSecret);
+    expect(finding.feedbackNote).toContain(REDACTED);
+    expect(finding.feedbackNote).not.toContain(exactSecret);
+    const decoded = decodeWorkflowInput(snapshotJson(field), EXPECT);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.prepared.priorFindings).toEqual(field.priorFindings);
+  });
+
+  test("the UTF-16 title cap drops a high surrogate instead of splitting the pair", () => {
+    const findings: PriorFinding[] = [{ state: "open", title: `a${"😀".repeat(150)}` }];
+    const finding = priorFindingsSnapshotField(findings, []).priorFindings![0]!;
+    expect(finding.title).toBe(`a${"😀".repeat(99)}`);
+    expect(finding.title.length).toBe(199);
+    expect(validatePriorFindings([finding]).ok).toBe(true);
+    expect(decodeWorkflowInput(snapshotJson({ priorFindings: [finding] }), EXPECT)).not.toBeNull();
+  });
 });
 
 describe("decodeWorkflowInput — optional priorFindings compatibility", () => {

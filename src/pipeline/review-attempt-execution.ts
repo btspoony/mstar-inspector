@@ -2994,6 +2994,15 @@ export type PreparedAttempt = {
   budgetExcluded: string[];
 };
 
+function capUtf16(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let end = max;
+  const prev = text.charCodeAt(end - 1);
+  const next = text.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+  return text.slice(0, end);
+}
+
 /**
  * The `priorFindings` field a PreparedAttempt carries. Free text is scrubbed
  * with secret-shape and exact-secret redaction before serialization, and an
@@ -3009,15 +3018,13 @@ export function priorFindingsSnapshotField(
   return {
     priorFindings: findings.map((finding) => ({
       ...finding,
-      title: Array.from(scrub(finding.title)).slice(0, PRIOR_FINDING_TITLE_MAX_CHARS).join(""),
+      title: capUtf16(scrub(finding.title), PRIOR_FINDING_TITLE_MAX_CHARS),
       ...(finding.filePath === undefined ? {} : { filePath: scrub(finding.filePath) }),
       ...(finding.category === undefined ? {} : { category: scrub(finding.category) }),
       ...(finding.feedbackNote === undefined
         ? {}
         : {
-            feedbackNote: Array.from(scrub(finding.feedbackNote))
-              .slice(0, PRIOR_FINDING_NOTE_MAX_CHARS)
-              .join(""),
+            feedbackNote: capUtf16(scrub(finding.feedbackNote), PRIOR_FINDING_NOTE_MAX_CHARS),
           }),
     })),
   };

@@ -241,6 +241,31 @@ function truncateCodePoints(text: string, max: number): string {
   return text.slice(0, end);
 }
 
+/**
+ * Remove any trailing partial `<` / `</` / whitespace-variant tag prefix left by
+ * truncation so it cannot fuse with the trusted closing fence.
+ */
+function trimDanglingFencePrefix(body: string): string {
+  let out = body;
+  while (out.length > 0) {
+    const lt = out.lastIndexOf("<");
+    if (lt === -1) return out;
+    let i = lt + 1;
+    while (i < out.length && isFenceWhitespace(out[i]!)) i += 1;
+    if (out[i] === "/") {
+      i += 1;
+      while (i < out.length && isFenceWhitespace(out[i]!)) i += 1;
+    }
+    const rest = out.slice(i);
+    if (rest.length > FENCE_TAG.length) return out;
+    for (let k = 0; k < rest.length; k += 1) {
+      if (asciiLowerChar(rest[k]!) !== FENCE_TAG[k]) return out;
+    }
+    out = out.slice(0, lt);
+  }
+  return out;
+}
+
 function sanitizeText(text: string): string {
   const stripped = stripControlChars(text);
   const neutralized = neutralizeFenceBreakouts(stripped)
@@ -318,6 +343,7 @@ export function formatPriorFindingsFence(
     const marker = `\n\n${TRUNCATION_MARKER}`;
     if (body.length + marker.length <= bodyBudget) body += marker;
   }
+  body = trimDanglingFencePrefix(neutralizeFenceBreakouts(body));
   if (body === "") return null;
   return `${FENCE_PREFIX}\n${body}\n${FENCE_SUFFIX}`;
 }
