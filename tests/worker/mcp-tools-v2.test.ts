@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import "../helpers/cloudflare-workers-mock";
 import worker from "../../src/worker/index";
+import { NO_REVIEW_BOT_SKIP_REASON } from "../../src/contracts/failure-stages";
+import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import type { TriggerRerunOutcome } from "../../src/mcp/rerun";
 import { mintWorkspaceMcpToken } from "../../src/store/workspace-mcp-tokens";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedBot, seedTarget, syncSplitPair, type TestD1 } from "../store/helpers";
@@ -457,6 +461,7 @@ async function callTool<T>(
   token: string,
   name: string,
   args: unknown = {},
+  overrides: Partial<Env> = {},
 ): Promise<{ res: Response; result: ToolCallBody; text: string; payload: T }> {
   const res = await worker.fetch(
     new Request("https://worker.local/mcp", {
@@ -469,7 +474,7 @@ async function callTool<T>(
         params: { name, arguments: args },
       }),
     }),
-    envFor(db),
+    envFor(db, overrides),
   );
   const body = (await res.json()) as RpcBody;
   const result = body.result as ToolCallBody;
@@ -480,6 +485,117 @@ async function callTool<T>(
 function feedbackCount(db: TestD1): number {
   const row = db.raw.query("SELECT COUNT(*) AS count FROM finding_feedback").get() as { count: number };
   return row.count;
+}
+
+const RERUN_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
+
+function seedRerunPullRequest(
+  db: TestD1,
+  row: {
+    id: string;
+    appId: string;
+    targetId: string;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    headSha: string | null;
+  },
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO pull_requests
+         (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'Rerun PR', 'open', ?, '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z')`,
+    )
+    .run(row.id, row.appId, row.targetId, row.owner, row.repo, row.prNumber, row.headSha);
+}
+
+function seedRerunInstallation(
+  db: TestD1,
+  row: {
+    appId: string;
+    workspaceId: string;
+    installationId: number;
+    accountLogin: string | null;
+    removed?: boolean;
+  },
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO github_app_installations
+         (id, app_id, installation_id, account_login, seen_at, bound_workspace_id, removed_at)
+       VALUES (?, ?, ?, ?, '2026-12-20T00:00:00.000Z', ?, ?)`,
+    )
+    .run(
+      `inst-${row.appId}-${row.installationId}`,
+      row.appId,
+      row.installationId,
+      row.accountLogin,
+      row.workspaceId,
+      row.removed === true ? "2026-12-21T00:00:00.000Z" : null,
+    );
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_installations (app_id, installation_id, workspace_id, installed_at)
+       VALUES (?, ?, ?, '2026-12-20T00:00:00.000Z')`,
+    )
+    .run(row.appId, row.installationId, row.workspaceId);
+}
+
+function rerunFixture(): TestD1 {
+  const db = fixture();
+  seedRerunInstallation(db, {
+    appId: "bot-a",
+    workspaceId: WORKSPACE_A,
+    installationId: 12345,
+    accountLogin: "acme",
+  });
+  seedRerunPullRequest(db, {
+    id: "pr-rerun-1",
+    appId: "bot-a",
+    targetId: TARGET_A_WIDGETS,
+    owner: "acme",
+    repo: "widgets",
+    prNumber: 1,
+    headSha: RERUN_HEAD_SHA,
+  });
+  return db;
+}
+
+async function callRerun(
+  db: TestD1,
+  token: string,
+  args: unknown,
+  options: { sent?: ReviewJobPayload[]; env?: Partial<Env> } = {},
+): Promise<{
+  res: Response;
+  result: ToolCallBody;
+  text: string;
+  payload: TriggerRerunOutcome;
+  sent: ReviewJobPayload[];
+}> {
+  const sent = options.sent ?? [];
+  const queue = {
+    send: async (message: ReviewJobPayload) => {
+      sent.push(message);
+    },
+  } as unknown as Env["REVIEW_QUEUE"];
+  const coordinator = {
+    idFromName: (name: string) => name,
+    get: () => null,
+  } as unknown as Env["PR_COORDINATOR"];
+  const result = await callTool<TriggerRerunOutcome>(db, token, "trigger_rerun", args, {
+    REVIEW_QUEUE: queue,
+    PR_COORDINATOR: coordinator,
+    ...(options.env ?? {}),
+  });
+  return { ...result, sent };
+}
+
+function rerunClaims(db: TestD1): Array<Record<string, unknown>> {
+  return db.raw
+    .query("SELECT * FROM review_rerun_claims ORDER BY created_ms")
+    .all() as Array<Record<string, unknown>>;
 }
 
 describe("get_review_rules", () => {
@@ -822,5 +938,360 @@ describe("list_feedback_candidates", () => {
     });
     expect(foreignForB.result.isError).toBe(true);
     expect(foreignForB.text).toBe("Target not found: acme/widgets");
+  });
+});
+
+describe("trigger_rerun", () => {
+  test("unknown PR and foreign workspace return not_found with zero enqueue", async () => {
+    const db = rerunFixture();
+    seedRerunPullRequest(db, {
+      id: "pr-rerun-b9",
+      appId: "bot-b",
+      targetId: TARGET_B_LIB,
+      owner: "other",
+      repo: "lib",
+      prNumber: 9,
+      headSha: RERUN_HEAD_SHA,
+    });
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+
+    const unknown = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 99 });
+    expect(unknown.result.isError).toBeUndefined();
+    expect(unknown.payload).toEqual({ ok: false, reason: "not_found" });
+    expect(unknown.sent).toHaveLength(0);
+
+    const foreignPr = await callRerun(db, tokenA.secret, { owner: "other", repo: "lib", prNumber: 9 });
+    expect(foreignPr.payload).toEqual({ ok: false, reason: "not_found" });
+    expect(foreignPr.sent).toHaveLength(0);
+
+    const foreignToken = await callRerun(db, tokenB.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(foreignToken.payload).toEqual({ ok: false, reason: "not_found" });
+    expect(foreignToken.sent).toHaveLength(0);
+
+    const foreignTargetId = await callRerun(db, tokenA.secret, {
+      owner: "acme",
+      repo: "widgets",
+      prNumber: 1,
+      targetId: TARGET_B_LIB,
+    });
+    expect(foreignTargetId.payload).toEqual({ ok: false, reason: "not_found" });
+    expect(foreignTargetId.sent).toHaveLength(0);
+    expect(rerunClaims(db)).toHaveLength(0);
+  });
+
+  test("ambiguous PR across two live targets refuses without targetId and proceeds with targetId", async () => {
+    const db = fixture();
+    seedRerunInstallation(db, {
+      appId: "bot-a",
+      workspaceId: WORKSPACE_A,
+      installationId: 12345,
+      accountLogin: "acme",
+    });
+    seedRerunPullRequest(db, {
+      id: "pr-dup-1",
+      appId: "bot-a",
+      targetId: TARGET_A_DUP_1,
+      owner: "acme",
+      repo: "dup",
+      prNumber: 3,
+      headSha: "sha-dup-1",
+    });
+    seedRerunPullRequest(db, {
+      id: "pr-dup-2",
+      appId: "bot-a",
+      targetId: TARGET_A_DUP_2,
+      owner: "acme",
+      repo: "dup",
+      prNumber: 3,
+      headSha: "sha-dup-2",
+    });
+    const tokenA = await mintToken(db, WORKSPACE_A);
+
+    const ambiguous = await callRerun(db, tokenA.secret, { owner: "acme", repo: "dup", prNumber: 3 });
+    expect(ambiguous.payload).toEqual({ ok: false, reason: "ambiguous" });
+    expect(ambiguous.sent).toHaveLength(0);
+    expect(rerunClaims(db)).toHaveLength(0);
+
+    const sent: ReviewJobPayload[] = [];
+    const chosen = await callRerun(
+      db,
+      tokenA.secret,
+      { owner: "acme", repo: "dup", prNumber: 3, targetId: TARGET_A_DUP_1 },
+      { sent },
+    );
+    expect(chosen.payload).toMatchObject({
+      ok: true,
+      status: "starting",
+      headSha: "sha-dup-1",
+      targetId: TARGET_A_DUP_1,
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ targetId: TARGET_A_DUP_1, head_sha: "sha-dup-1" });
+  });
+
+  test("missing or blank head_sha returns no_head with zero enqueue", async () => {
+    const db = rerunFixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    for (const headSha of [null, "", "   "]) {
+      db.raw.prepare("UPDATE pull_requests SET head_sha = ? WHERE id = 'pr-rerun-1'").run(headSha);
+      const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+      expect(result.payload, JSON.stringify(headSha)).toEqual({
+        ok: false,
+        reason: "no_head",
+        targetId: TARGET_A_WIDGETS,
+      });
+      expect(result.sent).toHaveLength(0);
+    }
+    expect(rerunClaims(db)).toHaveLength(0);
+  });
+
+  test("deleted or missing app returns no_app with zero enqueue", async () => {
+    const breakApp: Array<(db: TestD1) => void> = [
+      (db) =>
+        db.raw
+          .prepare("UPDATE github_apps SET deleted_at = '2026-12-21T00:00:00.000Z' WHERE id = 'bot-a'")
+          .run(),
+      (db) => db.raw.prepare("DELETE FROM app_workspaces WHERE app_id = 'bot-a'").run(),
+    ];
+    for (const breakOne of breakApp) {
+      const db = rerunFixture();
+      breakOne(db);
+      const tokenA = await mintToken(db, WORKSPACE_A);
+      const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+      expect(result.payload).toEqual({
+        ok: false,
+        reason: "no_app",
+        headSha: RERUN_HEAD_SHA,
+        targetId: TARGET_A_WIDGETS,
+      });
+      expect(result.sent).toHaveLength(0);
+    }
+  });
+
+  test("missing or removed installation returns no_installation with zero enqueue", async () => {
+    const seedInstallation: Array<(db: TestD1) => void> = [
+      () => {},
+      (db) =>
+        seedRerunInstallation(db, {
+          appId: "bot-a",
+          workspaceId: WORKSPACE_A,
+          installationId: 12345,
+          accountLogin: "acme",
+          removed: true,
+        }),
+    ];
+    for (const seedOne of seedInstallation) {
+      const db = fixture();
+      seedRerunPullRequest(db, {
+        id: "pr-rerun-1",
+        appId: "bot-a",
+        targetId: TARGET_A_WIDGETS,
+        owner: "acme",
+        repo: "widgets",
+        prNumber: 1,
+        headSha: RERUN_HEAD_SHA,
+      });
+      seedOne(db);
+      const tokenA = await mintToken(db, WORKSPACE_A);
+      const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+      expect(result.payload).toEqual({
+        ok: false,
+        reason: "no_installation",
+        headSha: RERUN_HEAD_SHA,
+        targetId: TARGET_A_WIDGETS,
+      });
+      expect(result.sent).toHaveLength(0);
+    }
+  });
+
+  test("operational pause returns operational_paused with zero enqueue", async () => {
+    const db = rerunFixture();
+    db.raw.prepare("UPDATE github_apps SET review_enabled = 0 WHERE id = 'bot-a'").run();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(result.payload).toEqual({
+      ok: false,
+      reason: "operational_paused",
+      headSha: RERUN_HEAD_SHA,
+      targetId: TARGET_A_WIDGETS,
+    });
+    expect(result.sent).toHaveLength(0);
+  });
+
+  test("business pause returns business_paused with zero enqueue", async () => {
+    const db = rerunFixture();
+    db.raw.prepare("UPDATE review_targets SET review_enabled = 0 WHERE id = ?").run(TARGET_A_WIDGETS);
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(result.payload).toEqual({
+      ok: false,
+      reason: "business_paused",
+      headSha: RERUN_HEAD_SHA,
+      targetId: TARGET_A_WIDGETS,
+    });
+    expect(result.sent).toHaveLength(0);
+  });
+
+  test("review_global off returns review_global_off with zero enqueue", async () => {
+    const db = rerunFixture();
+    db.raw
+      .prepare(
+        "INSERT INTO server_flags (key, enabled, updated_at, updated_by) VALUES ('review_global', 0, '2026-12-20T00:00:00.000Z', 'fixture')",
+      )
+      .run();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(result.payload).toEqual({
+      ok: false,
+      reason: "review_global_off",
+      headSha: RERUN_HEAD_SHA,
+      targetId: TARGET_A_WIDGETS,
+    });
+    expect(result.sent).toHaveLength(0);
+  });
+
+  test("missing queue, coordinator, or idempotency bindings return unconfigured with zero enqueue", async () => {
+    const missingBindings: Array<Partial<Env>> = [
+      { REVIEW_QUEUE: undefined },
+      { PR_COORDINATOR: undefined },
+      { IDEMPOTENCY_KV: undefined },
+    ];
+    for (const env of missingBindings) {
+      const db = rerunFixture();
+      const tokenA = await mintToken(db, WORKSPACE_A);
+      const sent: ReviewJobPayload[] = [];
+      const result = await callRerun(
+        db,
+        tokenA.secret,
+        { owner: "acme", repo: "widgets", prNumber: 1 },
+        { sent, env },
+      );
+      expect(result.payload, JSON.stringify(Object.keys(env))).toEqual({
+        ok: false,
+        reason: "unconfigured",
+        headSha: RERUN_HEAD_SHA,
+        targetId: TARGET_A_WIDGETS,
+      });
+      expect(result.sent).toHaveLength(0);
+      expect(rerunClaims(db)).toHaveLength(0);
+    }
+  });
+
+  test("review bot selection refusal returns the structured refusal reason with zero enqueue", async () => {
+    const db = rerunFixture();
+    db.raw
+      .prepare("DELETE FROM app_install_bots WHERE github_app_id = 'bot-a' AND workspace_id = ?")
+      .run(WORKSPACE_A);
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(result.payload).toEqual({
+      ok: false,
+      reason: NO_REVIEW_BOT_SKIP_REASON,
+      headSha: RERUN_HEAD_SHA,
+      targetId: TARGET_A_WIDGETS,
+    });
+    expect(result.sent).toHaveLength(0);
+    expect(rerunClaims(db)).toHaveLength(0);
+  });
+
+  test("successful rerun enqueues one manual_rerun job attributed to the MCP token", async () => {
+    const db = rerunFixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const sent: ReviewJobPayload[] = [];
+    const result = await callRerun(
+      db,
+      tokenA.secret,
+      { owner: "acme", repo: "widgets", prNumber: 1 },
+      { sent },
+    );
+    expect(result.result.isError).toBeUndefined();
+    expect(result.payload).toMatchObject({
+      ok: true,
+      status: "starting",
+      headSha: RERUN_HEAD_SHA,
+      targetId: TARGET_A_WIDGETS,
+    });
+    if (!result.payload.ok || result.payload.status !== "starting") {
+      throw new Error(`unexpected rerun outcome: ${result.text}`);
+    }
+    const rerunRequestId = result.payload.rerunRequestId;
+    expect(rerunRequestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      installation_id: 12345,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 1,
+      head_sha: RERUN_HEAD_SHA,
+      action: "manual_rerun",
+      triggered_by: "manual_rerun",
+      rerun_request_id: rerunRequestId,
+      botRef: { appId: "bot-a", botId: "bot-a" },
+      targetId: TARGET_A_WIDGETS,
+    });
+    const claims = rerunClaims(db);
+    expect(claims).toHaveLength(1);
+    expect(claims[0]).toMatchObject({
+      id: rerunRequestId,
+      app_id: "bot-a",
+      target_id: TARGET_A_WIDGETS,
+      workspace_id: WORKSPACE_A,
+      installation_id: 12345,
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 1,
+      head_sha: RERUN_HEAD_SHA,
+      state: "active",
+      requested_by: `mcp:${tokenA.id}`,
+    });
+  });
+
+  test("a second rerun for the same head returns already_running with zero new enqueue", async () => {
+    const db = rerunFixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const first = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(first.payload).toMatchObject({ ok: true, status: "starting" });
+    expect(first.sent).toHaveLength(1);
+
+    const second = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(second.payload).toEqual({
+      ok: true,
+      status: "already_running",
+      headSha: RERUN_HEAD_SHA,
+      targetId: TARGET_A_WIDGETS,
+    });
+    expect(second.sent).toHaveLength(0);
+    expect(rerunClaims(db)).toHaveLength(1);
+  });
+
+  test("queue send failure returns retry and releases the claim", async () => {
+    const db = rerunFixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const queue = {
+      send: async () => {
+        throw new Error("queue down");
+      },
+    } as unknown as Env["REVIEW_QUEUE"];
+    const coordinator = {
+      idFromName: (name: string) => name,
+      get: () => null,
+    } as unknown as Env["PR_COORDINATOR"];
+    const result = await callTool<TriggerRerunOutcome>(
+      db,
+      tokenA.secret,
+      "trigger_rerun",
+      { owner: "acme", repo: "widgets", prNumber: 1 },
+      { REVIEW_QUEUE: queue, PR_COORDINATOR: coordinator },
+    );
+    expect(result.payload).toEqual({
+      ok: false,
+      reason: "retry",
+      headSha: RERUN_HEAD_SHA,
+      targetId: TARGET_A_WIDGETS,
+    });
+    expect(rerunClaims(db)).toHaveLength(0);
   });
 });

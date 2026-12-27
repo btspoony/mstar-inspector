@@ -690,7 +690,7 @@ describe("/mcp JSON-RPC protocol", () => {
     expect(body.result).toEqual({});
   });
 
-  test("tools/list exposes exactly the nine tools with object input schemas and annotations", async () => {
+  test("tools/list exposes exactly the ten tools with object input schemas and annotations", async () => {
     const db = fixture();
     const token = await mintToken(db, WORKSPACE_A);
     const { body } = await rpc(db, token.secret, "tools/list");
@@ -712,6 +712,7 @@ describe("/mcp JSON-RPC protocol", () => {
       "get_review_rules",
       "record_finding_feedback",
       "list_feedback_candidates",
+      "trigger_rerun",
     ]);
     const readOnlyAnnotations = {
       readOnlyHint: true,
@@ -725,6 +726,12 @@ describe("/mcp JSON-RPC protocol", () => {
       idempotentHint: true,
       openWorldHint: false,
     };
+    const rerunAnnotations = {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    };
     const expectedAnnotations: Record<string, Record<string, boolean>> = {
       list_repositories: readOnlyAnnotations,
       list_pull_requests: readOnlyAnnotations,
@@ -735,6 +742,7 @@ describe("/mcp JSON-RPC protocol", () => {
       get_review_rules: readOnlyAnnotations,
       record_finding_feedback: feedbackAnnotations,
       list_feedback_candidates: readOnlyAnnotations,
+      trigger_rerun: rerunAnnotations,
     };
     for (const tool of result.tools) {
       expect(typeof tool.description).toBe("string");
@@ -1216,6 +1224,11 @@ describe("/mcp SaaS plan gating", () => {
     return typeof row.last_used_at === "string" ? row.last_used_at : null;
   }
 
+  function rowCount(db: TestD1, table: "finding_feedback" | "pull_requests"): number {
+    const row = db.raw.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number };
+    return row.count;
+  }
+
   async function expectRequiresPro(res: Response, label: string): Promise<void> {
     expect(res.status, label).toBe(403);
     expect(res.headers.get("www-authenticate"), label).toBeNull();
@@ -1322,5 +1335,90 @@ describe("/mcp SaaS plan gating", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as RpcBody;
     expect(body.result).toEqual({});
+
+    const rules = await postMcp(db, token.secret, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "get_review_rules", arguments: {} },
+    });
+    expect(rules.status).toBe(200);
+    const rulesBody = (await rules.json()) as RpcBody;
+    expect(rulesBody.error).toBeUndefined();
+    expect((rulesBody.result as ToolCallBody).isError).toBeUndefined();
+
+    const rerun = await postMcp(db, token.secret, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "trigger_rerun", arguments: { owner: "acme", repo: "widgets", prNumber: 1 } },
+    });
+    expect(rerun.status).toBe(200);
+    const rerunBody = (await rerun.json()) as RpcBody;
+    expect(rerunBody.error).toBeUndefined();
+    const rerunResult = rerunBody.result as ToolCallBody;
+    expect(rerunResult.isError).toBeUndefined();
+    expect(JSON.parse(rerunResult.content[0]?.text ?? "{}")).toEqual({
+      ok: false,
+      reason: "no_installation",
+      headSha: "sha-w1",
+      targetId: TARGET_A_WIDGETS,
+    });
+  });
+
+  test("saas free workspace refuses new write tools with zero D1 mutations and zero enqueues", async () => {
+    const db = fixture();
+    seedSubscription(db, WORKSPACE_B, "free");
+    const token = await mintToken(db, WORKSPACE_B);
+    const staleAt = "2026-12-22T10:00:00.000Z";
+    db.raw
+      .prepare("UPDATE workspace_mcp_tokens SET last_used_at = ? WHERE id = ?")
+      .run(staleAt, token.id);
+    const feedbackBefore = rowCount(db, "finding_feedback");
+    const pullRequestsBefore = rowCount(db, "pull_requests");
+    const sends: unknown[] = [];
+    const spyQueue = {
+      send: async (message: unknown) => {
+        sends.push(message);
+      },
+    } as unknown as Env["REVIEW_QUEUE"];
+    const env = { DEPLOYMENT_MODE: "saas", REVIEW_QUEUE: spyQueue };
+
+    const feedback = await postMcp(
+      db,
+      token.secret,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "record_finding_feedback",
+          arguments: { reviewFindingId: "rf-b1", signal: "false_positive" },
+        },
+      },
+      { env },
+    );
+    await expectRequiresPro(feedback, "free record_finding_feedback");
+
+    const rerun = await postMcp(
+      db,
+      token.secret,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "trigger_rerun",
+          arguments: { owner: "other", repo: "lib", prNumber: 9 },
+        },
+      },
+      { env },
+    );
+    await expectRequiresPro(rerun, "free trigger_rerun");
+
+    expect(rowCount(db, "finding_feedback")).toBe(feedbackBefore);
+    expect(rowCount(db, "pull_requests")).toBe(pullRequestsBefore);
+    expect(lastUsedAtOf(db, token.id)).toBe(staleAt);
+    expect(sends).toHaveLength(0);
   });
 });

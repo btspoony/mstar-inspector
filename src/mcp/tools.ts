@@ -11,6 +11,7 @@ import {
 } from "../store/finding-feedback";
 import { readTargetReviewRules, readWorkspaceReviewRules } from "../store/review-rules-policy";
 import type { Env } from "../worker/env";
+import { triggerMcpRerun } from "./rerun";
 
 /** Runtime context every MCP tool receives: the authenticated workspace is fixed. */
 export type McpToolContext = {
@@ -114,6 +115,13 @@ const listFeedbackCandidatesArgs = z
   .refine((args) => (args.owner === undefined) === (args.repo === undefined), {
     message: "owner and repo must be provided together",
   });
+
+const triggerRerunArgs = z.object({
+  owner: z.string().min(1),
+  repo: z.string().min(1),
+  prNumber: z.number().int().positive(),
+  targetId: z.string().min(1).optional(),
+});
 
 type RepositoryRow = {
   id: string;
@@ -762,5 +770,31 @@ export const MCP_TOOLS: readonly McpTool[] = [
     },
     annotations: READ_ONLY_ANNOTATIONS,
     run: listFeedbackCandidates,
+  },
+  {
+    name: "trigger_rerun",
+    description:
+      "Trigger a manual review rerun for the current head of a pull request in the authenticated workspace. Enforces live guards before enqueueing: the pull request must belong to a live target in this workspace, the target's App must be live with a resolved installation, the App and target must not be paused, the global review flag must be on, the workspace must be entitled to a review bot, and queue/coordinator bindings must be configured. Billing: a fresh model execution is billed normally (same metering as a manual rerun, no billing bypass); no new model charge when a run is already in progress (`already_running`), when a guard refuses before enqueue, or when the request is handed off to recovery.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", minLength: 1, description: "Repository owner." },
+        repo: { type: "string", minLength: 1, description: "Repository name." },
+        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        targetId: {
+          type: "string",
+          minLength: 1,
+          description: "Optional target id to disambiguate a repository tracked by multiple live targets.",
+        },
+      },
+      required: ["owner", "repo", "prNumber"],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    run: async (ctx, rawArgs) => triggerMcpRerun(ctx, triggerRerunArgs.parse(rawArgs ?? {})),
   },
 ];
