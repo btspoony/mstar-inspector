@@ -151,6 +151,10 @@ export function deliveryKeyOf(payload: ReviewJobPayload): string {
   ];
   // Appended only for manual reruns so every existing trigger's key stays byte-identical.
   if (payload.rerun_request_id !== undefined) tuple.push(payload.rerun_request_id);
+  // Tagged tuple so a replacement delivery never collides with `rerun_request_id`.
+  if (payload.container_loss_retry_of !== undefined) {
+    tuple.push(["container_loss_retry_of", payload.container_loss_retry_of]);
+  }
   return JSON.stringify(tuple);
 }
 
@@ -220,6 +224,48 @@ export function successorIntentOf(
  */
 export function successorAttachIdOf(dedupeKey: string): string {
   return `successor:${dedupeKey}`;
+}
+
+/**
+ * The single bounded replacement delivery for a confirmed pre-paid container
+ * loss: its outbox identity, its fresh attach identity and the payload carrying
+ * `container_loss_retry_of`. Returns null when this delivery is already a
+ * replacement (hard one-retry cap) or when no head SHA is knowable.
+ */
+export function containerLossRetryIntentOf(
+  payload: ReviewJobPayload,
+  attemptId: string,
+  headSha: string | null,
+): { dedupeKey: string; payload: ReviewJobPayload } | null {
+  if (payload.container_loss_retry_of !== undefined) return null;
+  const effectiveHeadSha = headSha ?? payload.head_sha;
+  if (effectiveHeadSha === null) return null;
+  const dedupeKey = JSON.stringify([
+    "container-loss-retry",
+    payload.botRef.appId,
+    payload.targetId,
+    payload.installation_id,
+    payload.owner.toLowerCase(),
+    payload.repo.toLowerCase(),
+    payload.pr_number,
+    effectiveHeadSha,
+    attemptId,
+  ]);
+  return {
+    dedupeKey,
+    payload: {
+      ...payload,
+      head_sha: effectiveHeadSha,
+      head_at: effectiveHeadSha === payload.head_sha ? payload.head_at : undefined,
+      container_loss_retry_of: attemptId,
+      attachDeliveryId: containerLossRetryAttachIdOf(dedupeKey),
+    },
+  };
+}
+
+/** The replacement delivery's own Check-attach identity; never reuses the lost delivery's attach identity. */
+export function containerLossRetryAttachIdOf(dedupeKey: string): string {
+  return `container-loss-retry:${dedupeKey}`;
 }
 
 type HandoffRow = {
