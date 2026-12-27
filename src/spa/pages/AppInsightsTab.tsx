@@ -12,7 +12,7 @@ import {
   ToggleGroupItem,
 } from "@design-system";
 import { fetchJson } from "../api";
-import type { SpaBoot } from "../boot";
+import { readBoot, type SpaBoot } from "../boot";
 import { apiBase } from "../workspace-base";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
@@ -50,6 +50,13 @@ import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
 import type { ChartSlot } from "@/components/charts/chartSlots";
 import { MUST_FIX_SEVERITY, type FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
+import { FeedbackPromotionCandidatesCard } from "./FeedbackPromotionCandidatesCard";
+
+function canManageFromBoot(boot: SpaBoot): boolean {
+  const ref = boot.workspaceRef;
+  const membership = (boot.memberships ?? []).find((row) => row.id === ref || row.slug === ref);
+  return membership === undefined ? true : membership.role === "owner" || membership.role === "admin";
+}
 
 /**
  * The 洞察 tab of a repository detail page — one target's review health, or
@@ -85,12 +92,15 @@ export function AppInsightsTab({
   scope,
   search,
   onSearch,
+  canManage,
 }: {
   locale: SpaBoot["locale"];
   scope: ReadScope;
   search: AppDetailSearch;
   onSearch: (next: AppDetailSearch) => void;
+  canManage?: boolean;
 }) {
+  const resolvedCanManage = canManage ?? canManageFromBoot(readBoot());
   const [data, setData] = useState<InsightsSummary | null>(null);
   const [quality, setQuality] = useState<QualityMetrics | null>(null);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
@@ -193,7 +203,12 @@ export function AppInsightsTab({
       {data !== null ? (
         <>
           <InsightsRecordsView locale={locale} data={data} />
-          {quality !== null ? <QualityMetricsSection locale={locale} metrics={quality} /> : null}
+          {quality !== null ? (
+            <>
+              <QualityMetricsSection locale={locale} metrics={quality} />
+              <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
+            </>
+          ) : null}
         </>
       ) : null}
       <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
