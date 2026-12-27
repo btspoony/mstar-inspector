@@ -825,7 +825,9 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
   if (settled.kind === "inline_feedback") {
     const feedback = settled;
     let recorded = false;
+    let reason = "error";
     if (target === null) {
+      reason = "target_missing";
       webhookWarn(
         "inline_feedback_target_missing",
         `${webhookRef} row_id=${row.id} comment_id=${feedback.commentId}`,
@@ -877,6 +879,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
           },
         });
         recorded = result.recorded;
+        reason = result.recorded ? "recorded" : result.reason;
         if (!recorded) {
           webhookWarn(
             "inline_feedback_ignored",
@@ -891,6 +894,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
           );
         }
       } catch (err) {
+        reason = "error";
         const detail = redactSecrets(err instanceof Error ? err.message : String(err));
         webhookWarn(
           "inline_feedback_failed",
@@ -910,7 +914,7 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
             outcome: recorded ? "ok" : "ignored",
             statusCode: null,
             repositoryFullName: webhookRepositoryFullName(classified),
-            reason: null,
+            reason: recorded ? null : `inline feedback ${reason}`,
           },
           pullRequest: null,
           installation: null,

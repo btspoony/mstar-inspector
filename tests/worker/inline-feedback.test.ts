@@ -283,16 +283,33 @@ describe("authorizeInlineFeedback", () => {
     ).toBe(true);
   });
 
-  test.each([null, ""])("null or empty sender login (%p) is rejected fail-closed", (senderLogin) => {
-    expect(
-      authorizeInlineFeedback({
-        authorAssociation: "NONE",
-        senderLogin,
-        prAuthorLogin: "alice",
-        repoOwnerLogin: "acme",
-      }),
-    ).toBe(false);
-  });
+  test.each([null, "", "   "])(
+    "null/empty sender login (%p) is rejected fail-closed",
+    (senderLogin) => {
+      expect(
+        authorizeInlineFeedback({
+          authorAssociation: "NONE",
+          senderLogin,
+          prAuthorLogin: "alice",
+          repoOwnerLogin: "acme",
+        }),
+      ).toBe(false);
+    },
+  );
+
+  test.each([null, "", "   "])(
+    "null/empty sender login (%p) is rejected even with OWNER association",
+    (senderLogin) => {
+      expect(
+        authorizeInlineFeedback({
+          authorAssociation: "OWNER",
+          senderLogin,
+          prAuthorLogin: "alice",
+          repoOwnerLogin: "acme",
+        }),
+      ).toBe(false);
+    },
+  );
 });
 
 describe("truncateNoteForFeedback", () => {
@@ -449,6 +466,19 @@ describe("handleInlineFeedback", () => {
     );
 
     expect(result).toEqual({ recorded: false, reason: "unauthorized", reaction: "skipped" });
+    expect(feedbackRows(db)).toHaveLength(0);
+  });
+
+  test("empty sender login with OWNER association is rejected with zero writes", async () => {
+    const { db, targetId } = seedThreadFixture();
+    const addReaction = mock(async () => true);
+
+    const result = await handleInlineFeedback(
+      handlerInput(db, targetId, { authorAssociation: "OWNER", senderLogin: "", addReaction }),
+    );
+
+    expect(result).toEqual({ recorded: false, reason: "unauthorized", reaction: "skipped" });
+    expect(addReaction).not.toHaveBeenCalled();
     expect(feedbackRows(db)).toHaveLength(0);
   });
 

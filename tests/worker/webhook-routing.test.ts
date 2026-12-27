@@ -4698,11 +4698,11 @@ function inlineFeedbackRows(db: TestD1): Array<Record<string, unknown>> {
 function latestInlineDelivery(
   db: TestD1,
   appId: string,
-): { event_name: string; outcome: string } | null {
+): { event_name: string; outcome: string; reason: string | null } | null {
   return (
     (db.raw
-      .query("SELECT event_name, outcome FROM webhook_deliveries WHERE app_id = ? ORDER BY rowid DESC LIMIT 1")
-      .get(appId) as { event_name: string; outcome: string } | null) ?? null
+      .query("SELECT event_name, outcome, reason FROM webhook_deliveries WHERE app_id = ? ORDER BY rowid DESC LIMIT 1")
+      .get(appId) as { event_name: string; outcome: string; reason: string | null } | null) ?? null
   );
 }
 
@@ -4739,6 +4739,7 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
     expect(latestInlineDelivery(db, appRow.id)).toEqual({
       event_name: "pull_request_review_comment",
       outcome: "ok",
+      reason: null,
     });
     expect(calls.some((call) => call.url.endsWith("/access_tokens"))).toBe(true);
     const reaction = calls.find((call) =>
@@ -4778,6 +4779,7 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
     expect(latestInlineDelivery(db, appRow.id)).toEqual({
       event_name: "pull_request_review_comment",
       outcome: "ok",
+      reason: null,
     });
     expect(
       calls.some((call) => call.url.endsWith(`/pulls/comments/${INLINE_REPLY_ID}/reactions`)),
@@ -4786,9 +4788,10 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
 
   const ignoredCases: Array<{
     name: string;
-    setup?: (db: TestD1, appRow: { id: string; targetId: string }) => void;
+    setup?: (db: TestD1, appRow: { id: string; targetId: string }) => void | Promise<void>;
     body: () => string;
     responseText: "accepted" | "ignored";
+    reason: string | null;
   }> = [
     {
       name: "unauthorized passer-by",
@@ -4799,21 +4802,25 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
           sender: { type: "User", login: "passer-by" },
         }),
       responseText: "accepted",
+      reason: "inline feedback unauthorized",
     },
     {
       name: "bot sender",
       body: () => inlineCommentBody({ sender: { type: "Bot", login: "app-x[bot]" } }),
       responseText: "ignored",
+      reason: null,
     },
     {
       name: "non-mention reply",
       body: () => inlineCommentBody({ body: "thanks for the review" }),
       responseText: "ignored",
+      reason: null,
     },
     {
       name: "unknown instruction",
       body: () => inlineCommentBody({ body: "@app-x please fix this" }),
       responseText: "ignored",
+      reason: null,
     },
     {
       name: "foreign-App parent thread",
@@ -4828,11 +4835,13 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
       },
       body: () => inlineCommentBody(),
       responseText: "accepted",
+      reason: "inline feedback thread_not_found",
     },
     {
       name: "thread not found",
       body: () => inlineCommentBody(),
       responseText: "accepted",
+      reason: "inline feedback thread_not_found",
     },
     {
       name: "target mismatch",
@@ -4847,11 +4856,25 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
       },
       body: () => inlineCommentBody(),
       responseText: "accepted",
+      reason: "inline feedback scope_mismatch",
+    },
+    {
+      name: "key decrypt failure",
+      setup: async (db, appRow) => {
+        const box = createSecretbox(TEST_KEY);
+        db.raw
+          .prepare("UPDATE github_apps SET private_key_enc = ? WHERE id = ?")
+          .run(await box.encryptSecret("test-pem", "github_apps.private_key_enc:wrong-row"), appRow.id);
+      },
+      body: () => inlineCommentBody(),
+      responseText: "accepted",
+      reason: "inline feedback error",
     },
     {
       name: "unknown repository",
       body: () => inlineCommentBody({ repoName: "elsewhere", ownerLogin: "stranger" }),
       responseText: "ignored",
+      reason: null,
     },
   ];
 
@@ -4859,7 +4882,7 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
     test(`${ignoredCase.name} answers 200, writes zero feedback and records delivery ignored`, async () => {
       const db = createMigratedTestD1();
       const appRow = await seedApp(db, { slug: INLINE_APP, secret: INLINE_SECRET });
-      ignoredCase.setup?.(db, appRow);
+      await ignoredCase.setup?.(db, appRow);
       const body = ignoredCase.body();
       const headers = await sigHeaders(INLINE_SECRET, body, "pull_request_review_comment");
       const calls: FetchCall[] = [];
@@ -4881,6 +4904,7 @@ describe("POST /webhook/:workspaceId/:appId — pull_request_review_comment inli
       expect(latestInlineDelivery(db, appRow.id)).toEqual({
         event_name: "pull_request_review_comment",
         outcome: "ignored",
+        reason: ignoredCase.reason,
       });
       expect(calls).toHaveLength(0);
     });

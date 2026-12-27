@@ -37,14 +37,14 @@ export function authorizeInlineFeedback(input: {
   prAuthorLogin: string | null;
   repoOwnerLogin: string | null;
 }): boolean {
+  const sender = input.senderLogin;
+  if (typeof sender !== "string" || sender.trim().length === 0) return false;
   const association =
     typeof input.authorAssociation === "string" ? input.authorAssociation.toUpperCase() : "";
   if (association === "OWNER" || association === "MEMBER" || association === "COLLABORATOR") {
     return true;
   }
-  const sender = input.senderLogin;
-  if (typeof sender !== "string" || sender.length === 0) return false;
-  const folded = sender.toLowerCase();
+  const folded = sender.trim().toLowerCase();
   return [input.prAuthorLogin, input.repoOwnerLogin].some(
     (candidate) => typeof candidate === "string" && candidate.length > 0 && candidate.toLowerCase() === folded,
   );
