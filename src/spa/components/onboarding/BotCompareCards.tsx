@@ -148,7 +148,7 @@ function CardEstimateBox({
 
 function cardClass(active: boolean, disabled: boolean): string {
   return cn(
-    "flex flex-col gap-3 rounded-xl p-4 transition-colors outline-none focus-visible:border-(--tone-accent-fg)",
+    "flex flex-col gap-3 rounded-xl p-4 transition-colors outline-none",
     active
       ? "border border-(--tone-accent-fg) bg-(--tone-accent-bg)"
       : "border border-(--border-subtle) bg-card",

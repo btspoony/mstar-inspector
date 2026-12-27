@@ -75,7 +75,7 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
               <div className="flex items-center gap-1.5">
                 <span className="size-2 rounded-(--radius-pill) bg-(--border-strong)" />
                 <span className="size-2 rounded-(--radius-pill) bg-(--border-strong)" />
-                <span className="size-2 rounded-(--radius-pill) bg-(--brand-mark-gold)" />
+                <span className="size-2 rounded-(--radius-pill) bg-(--border-strong)" />
               </div>
               <span className="font-mono text-xs text-(--text-muted)">PR 418</span>
             </div>
@@ -111,7 +111,7 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
                   <span className="h-1.5 w-12 rounded-(--radius-pill) bg-(--border-default)" />
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="size-2 rounded-(--radius-pill) bg-(--brand-mark-gold)" />
+                  <span className="size-2 rounded-(--radius-pill) bg-(--tone-accent-fg)" />
                   <span className="h-1.5 w-10 rounded-(--radius-pill) bg-(--border-default)" />
                 </div>
                 <div className="flex items-center gap-2">
