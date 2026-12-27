@@ -3,6 +3,7 @@ import {
   claimManualRerun,
   deleteUnenqueuedManualRerunClaim,
   findReviewRerunClaim,
+  reconcileOrphanedManualRerunClaims,
   releaseManualRerunClaim,
   type ManualRerunClaimInput,
 } from "../../src/store/review-rerun-claims";
@@ -47,6 +48,93 @@ function seedInflight(
        VALUES (123, 'acme', 'widgets', 42, 'default', ?, ?, '2026-01-01T00:00:00.000Z', ?)`,
     )
     .run(opts.attemptId ?? "attempt-1", opts.headSha ?? HEAD_SHA, opts.expiresAt);
+}
+
+function seedReview(db: TestD1, id: string, rerunRequestId: string): void {
+  db.raw
+    .prepare(
+      `INSERT INTO reviews
+         (id, installation_id, owner, repo, pr_number, head_sha, verdict, rerun_request_id)
+       VALUES (?, 123, 'Acme', 'Widgets', 42, ?, 'ship it', ?)`,
+    )
+    .run(id, HEAD_SHA, rerunRequestId);
+}
+
+function seedCheck(
+  db: TestD1,
+  opts: {
+    id?: string;
+    desired?: string;
+    terminalMs?: number | null;
+    attemptKey?: string;
+    installationId?: number;
+    owner?: string;
+    repo?: string;
+    prNumber?: number;
+    headSha?: string;
+    triggeredBy?: string;
+    recoveryState?: string;
+  } = {},
+): void {
+  const id = opts.id ?? "check-1";
+  const desired = opts.desired ?? "success";
+  db.raw
+    .prepare(
+      `INSERT INTO review_checks
+         (id, app_id, github_app_id, installation_id, owner, repo, pr_number, head_sha,
+          triggered_by, action, attempt_key, generation, external_id, create_state,
+          execution_deadline_ms, desired, observed, recovery_state, terminal_ms,
+          created_ms, updated_ms)
+       VALUES (?, 'app-1', 1001, ?, ?, ?, ?, ?, ?, 'review', ?, 1, ?, 'known',
+              ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      id,
+      opts.installationId ?? 123,
+      opts.owner ?? "Acme",
+      opts.repo ?? "Widgets",
+      opts.prNumber ?? 42,
+      opts.headSha ?? HEAD_SHA,
+      opts.triggeredBy ?? "manual_rerun",
+      opts.attemptKey ?? "attempt-key#manual:claim-1",
+      `external-${id}`,
+      NOW_MS + 60_000,
+      desired,
+      desired,
+      opts.recoveryState ?? "done",
+      opts.terminalMs === undefined ? NOW_MS + 100 : opts.terminalMs,
+      NOW_MS,
+      NOW_MS,
+    );
+}
+
+function seedFailure(
+  db: TestD1,
+  id: string,
+  opts: {
+    targetId: string;
+    createdAt: string;
+    headSha?: string;
+    owner?: string;
+    repo?: string;
+    prNumber?: number;
+  },
+): void {
+  db.raw
+    .prepare(
+      `INSERT INTO review_failures
+         (id, target_id, installation_id, owner, repo, pr_number, head_sha, stage, error, created_at)
+       VALUES (?, ?, 123, ?, ?, ?, ?, 'runner', 'boom', ?)`,
+    )
+    .run(
+      id,
+      opts.targetId,
+      opts.owner ?? "Acme",
+      opts.repo ?? "Widgets",
+      opts.prNumber ?? 42,
+      opts.headSha ?? HEAD_SHA,
+      opts.createdAt,
+    );
 }
 
 describe("store/review-rerun-claims", () => {
@@ -250,5 +338,193 @@ describe("store/review-rerun-claims", () => {
       kind: "claimed",
       id: "claim-2",
     });
+  });
+});
+
+describe("reconcileOrphanedManualRerunClaims", () => {
+  test("supersedes an expired active claim", async () => {
+    const { db, targetId } = seededDb();
+    await claimManualRerun(db, claimInput(targetId));
+
+    const summary = await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 60_000 });
+
+    expect(summary).toEqual({ examined: 1, released: 1 });
+    const row = await findReviewRerunClaim(db, "claim-1");
+    expect(row?.state).toBe("superseded");
+    expect(row?.updatedMs).toBe(NOW_MS + 60_000);
+  });
+
+  test("completes an active claim when a reviews row records its rerun_request_id", async () => {
+    const { db, targetId } = seededDb();
+    await claimManualRerun(db, claimInput(targetId));
+    seedReview(db, "review-1", "claim-1");
+
+    const summary = await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 });
+
+    expect(summary).toEqual({ examined: 1, released: 1 });
+    expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("completed");
+  });
+
+  test("maps a terminal manual review_checks row to its matching claim state", async () => {
+    const cases = [
+      ["success", "completed"],
+      ["failure", "failed"],
+      ["neutral", "superseded"],
+    ] as const;
+    for (const [desired, expected] of cases) {
+      const { db, targetId } = seededDb();
+      await claimManualRerun(db, claimInput(targetId));
+      seedCheck(db, { desired, attemptKey: `manual-key#manual:claim-1` });
+
+      await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 });
+
+      expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe(expected);
+    }
+  });
+
+  test("ignores terminal local-error manual review_checks rows and accepts remote-observed ones", async () => {
+    const localOnly = seededDb();
+    await claimManualRerun(localOnly.db, claimInput(localOnly.targetId));
+    seedCheck(localOnly.db, { desired: "success", recoveryState: "local-error" });
+
+    const summary = await reconcileOrphanedManualRerunClaims(localOnly.db, { nowMs: NOW_MS + 1_000 });
+
+    expect(summary).toEqual({ examined: 1, released: 0 });
+    expect((await findReviewRerunClaim(localOnly.db, "claim-1"))?.state).toBe("active");
+
+    for (const recoveryState of ["done", "remote-unconfirmed"] as const) {
+      const { db, targetId } = seededDb();
+      await claimManualRerun(db, claimInput(targetId));
+      seedCheck(db, { desired: "success", recoveryState });
+
+      const observed = await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 });
+
+      expect(observed).toEqual({ examined: 1, released: 1 });
+      expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("completed");
+    }
+  });
+
+  test("ignores non-terminal, mismatched, non-manual and other-head review_checks rows", async () => {
+    const variants = [
+      { terminalMs: null },
+      { attemptKey: "manual-key#manual:other-claim" },
+      { triggeredBy: "pull_request" },
+      { headSha: "b".repeat(40) },
+      { installationId: 456 },
+      { prNumber: 43 },
+      { repo: "other-repo" },
+    ];
+    for (const [index, variant] of variants.entries()) {
+      const { db, targetId } = seededDb();
+      await claimManualRerun(db, claimInput(targetId));
+      seedCheck(db, { id: `check-${index}`, ...variant });
+
+      const summary = await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 });
+
+      expect(summary).toEqual({ examined: 1, released: 0 });
+      expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("active");
+    }
+  });
+
+  test("fails an active claim from a post-claim review_failures row when no live inflight exists", async () => {
+    const createdAts = [
+      "1970-01-01 00:16:40",
+      new Date(NOW_MS + 500).toISOString(),
+    ];
+    for (const [index, createdAt] of createdAts.entries()) {
+      const { db, targetId } = seededDb();
+      await claimManualRerun(db, claimInput(targetId));
+      seedFailure(db, `failure-${index}`, { targetId, createdAt });
+
+      const summary = await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 });
+
+      expect(summary).toEqual({ examined: 1, released: 1 });
+      expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("failed");
+    }
+  });
+
+  test("fails a claim from a same-second whole-second review_failures timestamp when created_ms has milliseconds", async () => {
+    const { db, targetId } = seededDb();
+    const claimMs = NOW_MS + 500;
+    await claimManualRerun(db, claimInput(targetId, { nowMs: claimMs, expiresMs: claimMs + 60_000 }));
+    seedFailure(db, "failure-1", { targetId, createdAt: "1970-01-01 00:16:40" });
+
+    const summary = await reconcileOrphanedManualRerunClaims(db, { nowMs: claimMs + 1_000 });
+
+    expect(summary).toEqual({ examined: 1, released: 1 });
+    expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("failed");
+  });
+
+  test("ignores review_failures rows recorded before the claim or for another target/head", async () => {
+    const variants = [
+      { createdAt: new Date(NOW_MS - 1).toISOString(), targetId: "target-1" },
+      { createdAt: new Date(NOW_MS + 500).toISOString(), targetId: "target-2" },
+      { createdAt: new Date(NOW_MS + 500).toISOString(), targetId: "target-1", headSha: "b".repeat(40) },
+      { createdAt: "not-a-timestamp", targetId: "target-1" },
+    ];
+    for (const [index, variant] of variants.entries()) {
+      const { db, targetId } = seededDb();
+      seedTarget(db, "app-1", { id: "target-2" });
+      await claimManualRerun(db, claimInput(targetId));
+      seedFailure(db, `failure-${index}`, variant);
+
+      const summary = await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 });
+
+      expect(summary).toEqual({ examined: 1, released: 0 });
+      expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("active");
+    }
+  });
+
+  test("a live review_inflight row blocks the review_failures transition until it expires", async () => {
+    const { db, targetId } = seededDb();
+    await claimManualRerun(db, claimInput(targetId));
+    seedFailure(db, "failure-1", { targetId, createdAt: new Date(NOW_MS + 500).toISOString() });
+    seedInflight(db, { expiresAt: new Date(NOW_MS + 30_000).toISOString() });
+
+    expect(await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 })).toEqual({
+      examined: 1,
+      released: 0,
+    });
+    expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("active");
+
+    expect(await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 30_000 })).toEqual({
+      examined: 1,
+      released: 1,
+    });
+    expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("failed");
+  });
+
+  test("respects the requested limit and defaults to 50 active claims per pass", async () => {
+    const { db, targetId } = seededDb();
+    for (let index = 0; index < 55; index += 1) {
+      const headSha = index.toString(16).padStart(40, "0");
+      expect(
+        await claimManualRerun(db, claimInput(targetId, { id: `claim-${index}`, headSha })),
+      ).toEqual({ kind: "claimed", id: `claim-${index}` });
+    }
+    const activeCount = (): number => {
+      const row = db.raw
+        .query("SELECT COUNT(*) AS n FROM review_rerun_claims WHERE state = 'active'")
+        .get() as { n: number };
+      return row.n;
+    };
+
+    expect(await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 60_000, limit: 3 })).toEqual({
+      examined: 3,
+      released: 3,
+    });
+    expect(activeCount()).toBe(52);
+
+    expect(await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 60_000 })).toEqual({
+      examined: 50,
+      released: 50,
+    });
+    expect(activeCount()).toBe(2);
+
+    expect(await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 60_000 })).toEqual({
+      examined: 2,
+      released: 2,
+    });
+    expect(activeCount()).toBe(0);
   });
 });

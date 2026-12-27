@@ -26,6 +26,7 @@ import {
 import {
   claimManualRerun,
   findReviewRerunClaim,
+  reconcileOrphanedManualRerunClaims,
   type ManualRerunClaimInput,
 } from "../../src/store/review-rerun-claims";
 import { acquireInflight } from "../../src/store/inflight-store";
@@ -722,12 +723,43 @@ describe("manual rerun claim release helper", () => {
     expect(await claimState(db, "req-1")).toBe("active");
   });
 
-  test("a release fault is logged and never thrown", async () => {
+  test("a transient release fault recovers on the immediate retry without a failure warning", async () => {
     const db = await createSeededTestD1();
     const env = await h.makeEnv({ DB: db as never });
+    await seedActiveClaim(db, "req-1");
+    let releaseAttempts = 0;
+    const transientDb = {
+      prepare: (query: string) => {
+        if (query.includes("UPDATE review_rerun_claims")) {
+          releaseAttempts += 1;
+          if (releaseAttempts === 1) throw new Error("D1_ERROR: transient");
+        }
+        return db.prepare(query);
+      },
+      batch: db.batch.bind(db),
+    };
+
+    await releaseManualRerunClaimForPayload(
+      transientDb as unknown as typeof env.DB,
+      manualPayload("req-1"),
+      "failed",
+      h.testLog,
+    );
+
+    expect(releaseAttempts).toBe(2);
+    expect(await claimState(db, "req-1")).toBe("failed");
+    expect(h.logLines.filter((line) => line.level === "warn")).toHaveLength(0);
+  });
+
+  test("a persistent release fault retries once, logs the structured warning, and never throws", async () => {
+    const db = await createSeededTestD1();
+    const env = await h.makeEnv({ DB: db as never });
+    await seedActiveClaim(db, "req-1");
+    let releaseAttempts = 0;
     const failingDb = {
       prepare: (query: string) => {
         if (query.includes("UPDATE review_rerun_claims")) {
+          releaseAttempts += 1;
           throw new Error("claim store down");
         }
         return db.prepare(query);
@@ -740,9 +772,81 @@ describe("manual rerun claim release helper", () => {
       "failed",
       h.testLog,
     );
+    expect(releaseAttempts).toBe(2);
+    expect(await claimState(db, "req-1")).toBe("active");
+    const warning = h.logLines.find(
+      (line) => line.level === "warn" && line.msg.includes("manual rerun claim release failed"),
+    );
+    expect(warning?.fields).toMatchObject({
+      event: "manual_rerun_claim_release_failed",
+      rerun_request_id: "req-1",
+      target_state: "failed",
+    });
+    expect(warning?.msg).toContain("manual rerun claim release failed (failed): claim store down");
+  });
+
+  test("the reconciler heals a stuck claim before TTL expiry and unblocks a new manual rerun on the same head", async () => {
+    const db = await createSeededTestD1();
+    const base = Date.now();
+    const claimTtlMs = 60 * 60 * 1000;
+    const input: ManualRerunClaimInput = {
+      id: "req-stuck",
+      appId: TEST_APP_ID,
+      targetId: TARGET_ID,
+      workspaceId: "default",
+      installationId: TEST_INSTALLATION_ID,
+      owner: TEST_OWNER,
+      repo: TEST_REPO,
+      prNumber: TEST_PR_NUMBER,
+      headSha: SHA,
+      requestedBy: "user-1",
+      nowMs: base,
+      claimTtlMs,
+    };
+    expect(await claimManualRerun(db, input)).toEqual({ kind: "claimed", id: "req-stuck" });
+    const env = await h.makeEnv({ DB: db as never });
+    const failingDb = {
+      prepare: (query: string) => {
+        if (query.includes("UPDATE review_rerun_claims")) throw new Error("claim store down");
+        return db.prepare(query);
+      },
+      batch: db.batch.bind(db),
+    };
+    await releaseManualRerunClaimForPayload(
+      failingDb as unknown as typeof env.DB,
+      manualPayload("req-stuck"),
+      "completed",
+      h.testLog,
+    );
+    expect(await claimState(db, "req-stuck")).toBe("active");
+
+    db.raw
+      .prepare(
+        `INSERT INTO reviews
+           (id, installation_id, owner, repo, pr_number, head_sha, verdict, rerun_request_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'ship it', ?)`,
+      )
+      .run(
+        "review-req-stuck",
+        TEST_INSTALLATION_ID,
+        TEST_OWNER,
+        TEST_REPO,
+        TEST_PR_NUMBER,
+        SHA,
+        "req-stuck",
+      );
+
+    const beforeExpiry = base + 5_000;
+    expect(beforeExpiry).toBeLessThan(base + claimTtlMs);
+    expect(await reconcileOrphanedManualRerunClaims(db, { nowMs: beforeExpiry })).toEqual({
+      examined: 1,
+      released: 1,
+    });
+    expect(await claimState(db, "req-stuck")).toBe("completed");
+
     expect(
-      h.logLines.some((line) => line.level === "warn" && line.msg.includes("manual rerun claim release failed")),
-    ).toBe(true);
+      await claimManualRerun(db, { ...input, id: "req-next", nowMs: beforeExpiry }),
+    ).toEqual({ kind: "claimed", id: "req-next" });
   });
 
   test("settleSkippedRow releases an active manual claim before its early-return guards", async () => {

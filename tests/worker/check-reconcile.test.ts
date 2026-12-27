@@ -38,6 +38,7 @@ import {
   type Lease,
 } from "../../src/store/review-checks";
 import { claimPublication, recordPublicationProof } from "../../src/store/finding-lifecycle";
+import { claimManualRerun, findReviewRerunClaim } from "../../src/store/review-rerun-claims";
 import {
   defaultCheckReconcileLog,
   reconcileReviewChecks,
@@ -6790,6 +6791,8 @@ describe("owed Check reconciliation (§7.2)", () => {
       checkAttemptId?: string | null;
       publicationId?: string | null;
       headSha?: string | null;
+      triggeredBy?: string;
+      action?: string;
     } = {},
   ): void {
     db.raw
@@ -6798,7 +6801,7 @@ describe("owed Check reconciliation (§7.2)", () => {
            (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
             head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
             attempts, next_attempt_ms, created_ms, updated_ms)
-         VALUES (?, ?, ?, ?, 123, 'acme', 'widgets', 42, ?, 'issue_comment', 'opened',
+         VALUES (?, ?, ?, ?, 123, 'acme', 'widgets', 42, ?, ?, ?,
                  ?, ?, ?, 'no Check could be created', 0, ?, ?, ?)`,
       )
       .run(
@@ -6807,6 +6810,8 @@ describe("owed Check reconciliation (§7.2)", () => {
         triggerId,
         APP,
         fields.headSha === undefined ? SHA : fields.headSha,
+        fields.triggeredBy ?? "issue_comment",
+        fields.action ?? "opened",
         fields.cause ?? "no-adapter",
         fields.checkAttemptId === undefined || fields.checkAttemptId === null ? "not-sent" : "known",
         fields.checkAttemptId ?? null,
@@ -8156,6 +8161,48 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(row.holder).toBe("check-reconcile");
     expect(debtRow(db).resolved_ms).not.toBeNull();
   });
+
+  test("a recovered manual-rerun Check keeps its #manual:<rerun_request_id> attempt key", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db, "manual:req-1", {
+      cause: "link-failed",
+      triggeredBy: "manual_rerun",
+      action: "manual_rerun",
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.attempt_key.endsWith("#manual:req-1")).toBe(true);
+    const debt = debtRow(db, "manual:req-1");
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(rows[0]!.id);
+  });
+
+  test("two distinct manual reruns on the same head recover with distinct attempt keys", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db, "manual:req-1", {
+      cause: "link-failed",
+      triggeredBy: "manual_rerun",
+      action: "manual_rerun",
+    });
+    seedDebt(db, "manual:req-2", {
+      cause: "link-failed",
+      triggeredBy: "manual_rerun",
+      action: "manual_rerun",
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(2);
+    const keys = rows.map((row) => row.attempt_key);
+    expect(new Set(keys).size).toBe(2);
+    expect(keys.filter((key) => key.endsWith("#manual:req-1"))).toHaveLength(1);
+    expect(keys.filter((key) => key.endsWith("#manual:req-2"))).toHaveLength(1);
+    expect(debtRow(db, "manual:req-1").resolved_ms).not.toBeNull();
+    expect(debtRow(db, "manual:req-2").resolved_ms).not.toBeNull();
+    expect(debtRow(db, "manual:req-1").check_attempt_id).not.toBe(debtRow(db, "manual:req-2").check_attempt_id);
+  });
 });
 
 describe("the frozen input-refused category survives recovery", () => {
@@ -8455,5 +8502,74 @@ describe("a dead instance's input refusal is concluded from its own durable fact
       checkFactsOf(db).filter((fact) => fact.outcome === "concluded" && fact.failure_status === "input-refused"),
     ).toHaveLength(0);
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_checks").get()).toEqual({ n: 1 });
+  });
+});
+
+describe("orphaned manual rerun claims in the Check reconciler pass", () => {
+  test("a stuck claim with terminal D1 evidence is healed before its TTL expires", async () => {
+    const db = seededDb();
+    expect(
+      await claimManualRerun(db, {
+        id: "stuck-claim",
+        appId: APP,
+        targetId: `target-${APP}`,
+        workspaceId: "default",
+        installationId: SCOPE.installationId,
+        owner: SCOPE.owner,
+        repo: SCOPE.repo,
+        prNumber: SCOPE.prNumber,
+        headSha: SHA,
+        requestedBy: "user-1",
+        nowMs: T0,
+        claimTtlMs: 60 * 60 * 1000,
+      }),
+    ).toEqual({ kind: "claimed", id: "stuck-claim" });
+    db.raw
+      .prepare(
+        `INSERT INTO reviews
+           (id, installation_id, owner, repo, pr_number, head_sha, verdict, rerun_request_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'ship it', ?)`,
+      )
+      .run("review-stuck", SCOPE.installationId, SCOPE.owner, SCOPE.repo, SCOPE.prNumber, SHA, "stuck-claim");
+
+    const summary = await run(db, {
+      now: () => T0 + 60_000,
+      credentials: scriptedCredentials(db),
+    });
+
+    expect(summary.errors).toBe(0);
+    expect((await findReviewRerunClaim(db, "stuck-claim"))?.state).toBe("completed");
+  });
+
+  test("a reconciler fault is non-fatal and logged during the pass", async () => {
+    const db = seededDb();
+    const warnings: Array<{ event: string; detail: string }> = [];
+    const log = {
+      warn: (fields: { event: string; detail: string }) => warnings.push(fields),
+      info: () => {},
+    };
+    const failing = {
+      prepare(sql: string) {
+        if (sql.includes("review_rerun_claims")) throw new Error("claim store down");
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+
+    const summary = await run(failing, {
+      now: () => T0,
+      log,
+      credentials: scriptedCredentials(db),
+    });
+
+    expect(summary.errors).toBe(0);
+    expect(
+      warnings.some(
+        (warning) =>
+          warning.event === "ops_check_manual_rerun_claims_failed" &&
+          warning.detail.includes("claim store down"),
+      ),
+    ).toBe(true);
+    expect(warnings.some((warning) => warning.event === "ops_check_reconcile_failed")).toBe(false);
   });
 });

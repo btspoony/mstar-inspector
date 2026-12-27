@@ -85,26 +85,29 @@ function seedReview(
     prNumber: number;
     daysAgo?: number;
     verdict?: string;
+    headSha?: string;
+    round?: number;
   },
 ): void {
   db.raw
     .prepare(
       `INSERT INTO reviews
          (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict,
-          summary_md, envelope, app_id, target_id, bot_id)
-       VALUES (?, 123, ?, ?, ?, ?, ?, ?, 's', '{}', ?, ?, ?)`,
+          summary_md, envelope, app_id, target_id, bot_id, round)
+       VALUES (?, 123, ?, ?, ?, ?, ?, ?, 's', '{}', ?, ?, ?, ?)`,
     )
     .run(
       opts.id,
       opts.owner,
       opts.repo,
       opts.prNumber,
-      `sha-${opts.id}`,
+      opts.headSha ?? `sha-${opts.id}`,
       reviewedAt(opts.daysAgo ?? 1),
       opts.verdict ?? "ship it",
       opts.botId,
       opts.targetId,
       opts.botId,
+      opts.round ?? null,
     );
 }
 
@@ -136,6 +139,8 @@ function seedFinding(
     state?: "open" | "addressed" | "dismissed";
     daysAgo?: number;
     original: Record<string, unknown>;
+    firstSeenSha?: string;
+    firstSeenRound?: number;
   },
 ): void {
   const createdMs = msAgo(opts.daysAgo ?? 1);
@@ -145,7 +150,7 @@ function seedFinding(
          (id, app_id, installation_id, owner, repo, pr_number, finding_id, original_json,
           first_publication_id, last_publication_id, first_seen_sha, last_seen_sha,
           first_seen_round, last_seen_round, state, created_ms, updated_ms, target_id)
-       VALUES (?, ?, 123, ?, ?, ?, ?, ?, ?, ?, 'sha', 'sha', 1, 1, ?, ?, ?, ?)`,
+       VALUES (?, ?, 123, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       opts.id,
@@ -157,6 +162,10 @@ function seedFinding(
       JSON.stringify(opts.original),
       opts.publicationId,
       opts.publicationId,
+      opts.firstSeenSha ?? "sha",
+      opts.firstSeenSha ?? "sha",
+      opts.firstSeenRound ?? 1,
+      opts.firstSeenRound ?? 1,
       opts.state ?? "open",
       createdMs,
       createdMs,
@@ -1018,6 +1027,107 @@ describe("createInsightsStore qualityMetrics", () => {
         cost_per_addressed_finding_micros: null,
       },
     ]);
+  });
+
+  test("by_bot attributes each addressed finding to one originating bot when two bots review the same PR", async () => {
+    const db = createMigratedTestD1();
+    seedTenant(db, {
+      workspaceId: WORKSPACE,
+      botId: "bot-a",
+      targetId: "target-shared",
+      owner: "acme",
+      repo: "shared",
+      repoId: 6201,
+      githubAppId: 9501,
+    });
+    seedBot(db, "bot-b", 9502, { workspaceId: WORKSPACE });
+
+    const seedSharedReview = (
+      id: string,
+      botId: string,
+      prNumber: number,
+      daysAgo: number,
+      round: number,
+      headSha: string,
+    ): void =>
+      seedReview(db, {
+        id,
+        targetId: "target-shared",
+        botId,
+        owner: "acme",
+        repo: "shared",
+        prNumber,
+        daysAgo,
+        round,
+        headSha,
+      });
+    const seedAddressed = (
+      id: string,
+      botId: string,
+      prNumber: number,
+      firstSeenRound: number,
+      firstSeenSha: string,
+    ): void => {
+      seedPublication(db, { id: `pub-${id}`, botId, owner: "acme", repo: "shared", prNumber });
+      seedFinding(db, {
+        id,
+        botId,
+        targetId: "target-shared",
+        owner: "acme",
+        repo: "shared",
+        prNumber,
+        publicationId: `pub-${id}`,
+        state: "addressed",
+        firstSeenRound,
+        firstSeenSha,
+        original: { mergeClass: "must-fix", category: "logic", filePath: "src/shared.ts" },
+      });
+    };
+
+    // PR 1: round+head match beats the newer review from the other bot.
+    seedSharedReview("r1-origin", "bot-a", 1, 5, 2, "sha-r1-a");
+    seedSharedReview("r1-other", "bot-b", 1, 1, 3, "sha-r1-b");
+    seedAddressed("f1", "bot-a", 1, 2, "sha-r1-a");
+    // PR 2: round match beats head-only match.
+    seedSharedReview("r2-round", "bot-b", 2, 5, 2, "sha-r2-b");
+    seedSharedReview("r2-head", "bot-a", 2, 1, 3, "sha-r2-a");
+    seedAddressed("f2", "bot-b", 2, 2, "sha-r2-a");
+    // PR 3: head match beats a newer review matching neither.
+    seedSharedReview("r3-head", "bot-a", 3, 5, 5, "sha-r3-a");
+    seedSharedReview("r3-none", "bot-b", 3, 1, 6, "sha-r3-b");
+    seedAddressed("f3", "bot-a", 3, 2, "sha-r3-a");
+    // PR 4: neither matches, so the latest reviewed_at wins.
+    seedSharedReview("r4-older", "bot-a", 4, 5, 7, "sha-r4-a");
+    seedSharedReview("r4-newer", "bot-b", 4, 1, 7, "sha-r4-b");
+    seedAddressed("f4", "bot-b", 4, 2, "sha-r4-none");
+    // PR 5: same reviewed_at falls back to id DESC.
+    seedSharedReview("r5-a", "bot-b", 5, 3, 8, "sha-r5-b");
+    seedSharedReview("r5-z", "bot-a", 5, 3, 8, "sha-r5-a");
+    seedAddressed("f5", "bot-a", 5, 2, "sha-r5-none");
+
+    seedUsage(db, { reviewId: "r1-origin", seq: 1, token: "tok-r1-origin", botId: "bot-a" });
+    seedUsage(db, { reviewId: "r1-other", seq: 1, token: "tok-r1-other", botId: "bot-b" });
+
+    const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    const qm = insights.qualityMetrics;
+    expect(qm.addressed_count).toBe(5);
+    expect(qm.by_bot).toEqual([
+      {
+        bot_id: "bot-a",
+        reviews: 1,
+        addressed_findings: 3,
+        total_credit_micros: 0,
+        cost_per_addressed_finding_micros: 0,
+      },
+      {
+        bot_id: "bot-b",
+        reviews: 1,
+        addressed_findings: 2,
+        total_credit_micros: 0,
+        cost_per_addressed_finding_micros: 0,
+      },
+    ]);
+    expect(qm.by_bot.reduce((sum, row) => sum + row.addressed_findings, 0)).toBe(qm.addressed_count);
   });
 
   test("by_bot orders by total_credit_micros DESC then bot_id ASC and limits to 10", async () => {

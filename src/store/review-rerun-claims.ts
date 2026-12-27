@@ -1,3 +1,4 @@
+import { REMOTE_OBSERVED_STATES_SQL } from "./check-pair-sql";
 import type { D1Like } from "./types";
 
 /**
@@ -52,6 +53,16 @@ export type ReviewRerunClaimRow = {
   createdMs: number;
   updatedMs: number;
   expiresMs: number;
+};
+
+export type ReconcileOrphanedManualRerunClaimsInput = {
+  nowMs: number;
+  limit?: number;
+};
+
+export type ReconcileOrphanedManualRerunClaimsSummary = {
+  examined: number;
+  released: number;
 };
 
 const EXPIRE_STALE_SQL = `
@@ -162,4 +173,140 @@ export async function findReviewRerunClaim(
   id: string,
 ): Promise<ReviewRerunClaimRow | null> {
   return db.prepare(FIND_SQL).bind(id).first<ReviewRerunClaimRow>();
+}
+
+const DEFAULT_RECONCILE_LIMIT = 50;
+
+const LIST_ACTIVE_CLAIMS_SQL = `
+SELECT id, app_id AS appId, target_id AS targetId, workspace_id AS workspaceId,
+       installation_id AS installationId, owner, repo, pr_number AS prNumber,
+       head_sha AS headSha, state, requested_by AS requestedBy,
+       created_ms AS createdMs, updated_ms AS updatedMs, expires_ms AS expiresMs
+  FROM review_rerun_claims
+ WHERE state = 'active'
+ ORDER BY created_ms ASC, id ASC
+ LIMIT ?1
+`;
+
+const REVIEW_FOR_RERUN_SQL = `
+SELECT 1 AS present FROM reviews WHERE rerun_request_id = ?1 LIMIT 1
+`;
+
+const TERMINAL_MANUAL_CHECK_SQL = `
+SELECT desired
+  FROM review_checks
+ WHERE app_id = ?1 AND installation_id = ?2
+   AND LOWER(owner) = ?3 AND LOWER(repo) = ?4
+   AND pr_number = ?5 AND head_sha = ?6
+   AND triggered_by = 'manual_rerun'
+   AND terminal_ms IS NOT NULL
+   AND recovery_state IN (${REMOTE_OBSERVED_STATES_SQL})
+   AND desired <> 'in_progress'
+   AND substr(attempt_key, -length(?7)) = ?7
+ ORDER BY terminal_ms DESC, generation DESC, id DESC
+ LIMIT 1
+`;
+
+const FAILURES_FOR_HEAD_SQL = `
+SELECT created_at AS createdAt
+  FROM review_failures
+ WHERE target_id = ?1 AND installation_id = ?2
+   AND LOWER(owner) = ?3 AND LOWER(repo) = ?4
+   AND pr_number = ?5 AND head_sha = ?6
+`;
+
+const LIVE_INFLIGHT_FOR_HEAD_SQL = `
+SELECT 1 AS present
+  FROM review_inflight
+ WHERE installation_id = ?1 AND LOWER(owner) = ?2 AND LOWER(repo) = ?3
+   AND pr_number = ?4 AND head_sha = ?5 AND expires_at > ?6
+ LIMIT 1
+`;
+
+function parseFailureCreatedAtMs(raw: string): number {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return Number.NaN;
+  const iso = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+  const withZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`;
+  return Date.parse(withZone);
+}
+
+function claimStateForCheckDesired(desired: string): "completed" | "failed" | "superseded" | null {
+  switch (desired) {
+    case "success":
+      return "completed";
+    case "failure":
+      return "failed";
+    case "neutral":
+      return "superseded";
+    default:
+      return null;
+  }
+}
+
+async function claimTerminalState(
+  db: D1Like,
+  claim: ReviewRerunClaimRow,
+  nowMs: number,
+  nowIso: string,
+): Promise<"completed" | "failed" | "superseded" | null> {
+  if (claim.expiresMs <= nowMs) return "superseded";
+  const reviewed = await db.prepare(REVIEW_FOR_RERUN_SQL).bind(claim.id).first<{ present: number }>();
+  if (reviewed !== null) return "completed";
+  const check = await db
+    .prepare(TERMINAL_MANUAL_CHECK_SQL)
+    .bind(
+      claim.appId,
+      claim.installationId,
+      claim.owner,
+      claim.repo,
+      claim.prNumber,
+      claim.headSha,
+      `#manual:${claim.id}`,
+    )
+    .first<{ desired: string }>();
+  if (check !== null) {
+    const state = claimStateForCheckDesired(check.desired);
+    if (state !== null) return state;
+  }
+  const { results: failures } = await db
+    .prepare(FAILURES_FOR_HEAD_SQL)
+    .bind(claim.targetId, claim.installationId, claim.owner, claim.repo, claim.prNumber, claim.headSha)
+    .all<{ createdAt: string }>();
+  const claimSecondMs = Math.floor(claim.createdMs / 1000) * 1000;
+  const failedAfterClaim = failures.some((row) => {
+    const at = parseFailureCreatedAtMs(row.createdAt);
+    return Number.isFinite(at) && at >= claimSecondMs;
+  });
+  if (!failedAfterClaim) return null;
+  const inflight = await db
+    .prepare(LIVE_INFLIGHT_FOR_HEAD_SQL)
+    .bind(claim.installationId, claim.owner, claim.repo, claim.prNumber, claim.headSha, nowIso)
+    .first<{ present: number }>();
+  return inflight === null ? "failed" : null;
+}
+
+/**
+ * Deterministically release active manual rerun claims whose terminal outcome
+ * is already recorded in D1 (or whose TTL has passed). Bounded by `limit`
+ * (default 50), ordered by creation time then id.
+ */
+export async function reconcileOrphanedManualRerunClaims(
+  db: D1Like,
+  input: ReconcileOrphanedManualRerunClaimsInput,
+): Promise<ReconcileOrphanedManualRerunClaimsSummary> {
+  const limit = input.limit ?? DEFAULT_RECONCILE_LIMIT;
+  if (!Number.isFinite(limit) || limit <= 0) return { examined: 0, released: 0 };
+  const { results: claims } = await db
+    .prepare(LIST_ACTIVE_CLAIMS_SQL)
+    .bind(Math.floor(limit))
+    .all<ReviewRerunClaimRow>();
+  const nowIso = new Date(input.nowMs).toISOString();
+  let released = 0;
+  for (const claim of claims) {
+    const state = await claimTerminalState(db, claim, input.nowMs, nowIso);
+    if (state === null) continue;
+    if (await releaseManualRerunClaim(db, { id: claim.id, state, nowMs: input.nowMs })) released += 1;
+  }
+  return { examined: claims.length, released };
 }
