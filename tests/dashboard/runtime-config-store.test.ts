@@ -19,6 +19,7 @@ import {
   MAINTENANCE_REASON_KEY,
   MAINTENANCE_SINCE_KEY,
   OFFICIAL_WORKSPACE_KEY,
+  PUBLIC_ORIGIN_KEY,
   RECHECK_ASSIGNMENT_KEY,
   REVIEW_LEVEL_KEY,
   REVIEW_ROUTE_WORKFLOW_KEY,
@@ -624,6 +625,7 @@ describe("key domain registry (contract § 7.2.5)", () => {
     MAINTENANCE_SINCE_KEY,
     BILLING_PAST_DUE_GRACE_KEY,
     GATE_SECRETS_RETENTION_HOURS_KEY,
+    PUBLIC_ORIGIN_KEY,
   ];
 
   test("every registered domain is a prefix of at least one accepted key", () => {
@@ -646,6 +648,7 @@ describe("key domain registry (contract § 7.2.5)", () => {
       MAINTENANCE_SINCE_KEY,
       BILLING_PAST_DUE_GRACE_KEY,
       GATE_SECRETS_RETENTION_HOURS_KEY,
+      PUBLIC_ORIGIN_KEY,
     ]);
     expect(isRuntimeSettingKey(OFFICIAL_WORKSPACE_KEY)).toBe(true);
   });

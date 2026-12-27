@@ -838,6 +838,7 @@ export function pullRequestRecord(parsed: unknown): {
   title: string | null;
   state: string;
   headSha: string | null;
+  authorLogin: string | null;
   updatedAt: string | null;
 } | null {
   if (parsed === null) return null;
@@ -857,6 +858,7 @@ export function pullRequestRecord(parsed: unknown): {
     title: pull_request?.title ?? null,
     state,
     headSha: pull_request?.head?.sha ?? null,
+    authorLogin: pull_request?.user?.login ?? null,
     updatedAt: normalizeRfc3339(pull_request?.updated_at) ?? null,
   };
 }
