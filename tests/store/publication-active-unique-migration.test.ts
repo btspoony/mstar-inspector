@@ -8,6 +8,7 @@ import {
   migrationNumber,
   migrationsAfter,
   seedBot,
+  splitSqlStatements,
   type TestD1,
 } from "./helpers";
 
@@ -504,5 +505,62 @@ describe("0179 publication active-key unique migration", () => {
         table,
       ).toThrow(/FOREIGN KEY constraint failed/);
     }
+  });
+
+  test("index-covers every child FK column onto review_publications at DROP TABLE time", () => {
+    const db = preMigrationDb();
+    insertPublication(db, { id: "pub-parent", headSha: "4".repeat(40), phase: "prepared" });
+    for (const table of CHILD_TABLES) {
+      seedChildRow(db, table, "pub-parent", "ok");
+    }
+
+    const dropPattern =
+      /^\s*DROP\s+TABLE\s+(?:"|`|\[)?review_publications(?:"|`|\[)?\s*$/i;
+    const statements = splitSqlStatements(migrationScript());
+    expect(statements.filter((statement) => dropPattern.test(statement))).toHaveLength(1);
+
+    db.raw.run("PRAGMA foreign_keys = ON");
+    db.raw.run("BEGIN");
+    let dropsObserved = 0;
+    for (const statement of statements) {
+      if (dropPattern.test(statement)) {
+        dropsObserved += 1;
+        const tables = db.raw
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+          )
+          .all() as Array<{ name: string }>;
+        const checkedTables = new Set<string>();
+        for (const { name } of tables) {
+          const foreignKeys = db.raw
+            .query(`PRAGMA foreign_key_list(${name})`)
+            .all() as Array<{ table: string; from: string }>;
+          for (const fk of foreignKeys) {
+            if (fk.table !== "review_publications") continue;
+            checkedTables.add(name);
+            const indexes = db.raw
+              .query(`PRAGMA index_list(${name})`)
+              .all() as Array<{ name: string; partial: number }>;
+            const covered = indexes.some((index) => {
+              if (index.partial !== 0) return false;
+              const columns = db.raw
+                .query(`PRAGMA index_info(${index.name})`)
+                .all() as Array<{ seqno: number; name: string | null }>;
+              return columns.some((column) => column.seqno === 0 && column.name === fk.from);
+            });
+            expect(covered, `${name}.${fk.from} at DROP TABLE review_publications`).toBe(true);
+          }
+        }
+        expect([...checkedTables].sort()).toEqual([...CHILD_TABLES].sort());
+      }
+      db.raw.run(statement);
+    }
+    db.raw.run("COMMIT");
+    expect(dropsObserved).toBe(1);
+
+    const leftovers = db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig0179_*'")
+      .all();
+    expect(leftovers).toEqual([]);
   });
 });
