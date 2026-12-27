@@ -1,0 +1,509 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { initLocaleMessages, type Locale } from "../../src/i18n";
+import type { SpaBoot } from "../../src/spa/boot";
+import { Layout } from "../../src/spa/Layout";
+import { PrQueueStream } from "../../src/spa/components/PrQueueStream";
+import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
+import { MembersPage } from "../../src/spa/pages/MembersPage";
+import { PrQueuePage } from "../../src/spa/pages/PrQueuePage";
+import { clearQueryCache } from "../../src/spa/query-cache";
+import type { PullRequestRow } from "../../src/spa/pages/data";
+
+export const ATELIER_U1_VIEWS = [
+  "queue",
+  "queue-detail",
+  "sidebar-collapsed",
+  "settings-members",
+  "legacy-members",
+] as const;
+export type AtelierU1View = (typeof ATELIER_U1_VIEWS)[number];
+
+export const ATELIER_U1_THEMES = ["dark", "light"] as const;
+export type AtelierU1Theme = (typeof ATELIER_U1_THEMES)[number];
+
+export const ATELIER_U1_LOCALES = ["en", "zh_CN"] as const;
+export type AtelierU1Locale = (typeof ATELIER_U1_LOCALES)[number];
+
+export const ATELIER_U1_VIEWPORTS = ["1440x900", "375x812"] as const;
+export type AtelierU1Viewport = (typeof ATELIER_U1_VIEWPORTS)[number];
+
+export const ATELIER_U1_SCENARIOS = ["default", "fallback-fields", "member-readonly"] as const;
+export type AtelierU1Scenario = (typeof ATELIER_U1_SCENARIOS)[number];
+
+export type AtelierU1Config = {
+  view: AtelierU1View;
+  theme: AtelierU1Theme;
+  locale: AtelierU1Locale;
+  viewport: AtelierU1Viewport;
+  scenario: AtelierU1Scenario;
+};
+
+export type AtelierU1ScenarioEntry = AtelierU1Config & { search: string };
+
+export type AtelierU1Measure = {
+  documentOverflow: number;
+  containerOverflows: Array<{ slot: string; overflow: number }>;
+  reviewingCount: number;
+};
+
+declare global {
+  interface Window {
+    __ATELIER_U1_HARNESS__?: {
+      config: AtelierU1Config;
+      measure: () => AtelierU1Measure;
+    };
+  }
+}
+
+const pick = <T extends string>(raw: string | null, allowed: readonly T[], fallback: T): T =>
+  raw !== null && (allowed as readonly string[]).includes(raw) ? (raw as T) : fallback;
+
+export function parseAtelierU1Config(search: string): AtelierU1Config {
+  const params = new URLSearchParams(search);
+  return {
+    view: pick(params.get("view"), ATELIER_U1_VIEWS, "queue"),
+    theme: pick(params.get("theme"), ATELIER_U1_THEMES, "dark"),
+    locale: pick(params.get("locale"), ATELIER_U1_LOCALES, "en"),
+    viewport: pick(params.get("viewport"), ATELIER_U1_VIEWPORTS, "1440x900"),
+    scenario: pick(params.get("scenario"), ATELIER_U1_SCENARIOS, "default"),
+  };
+}
+
+export function buildAtelierU1ScenarioTable(): AtelierU1ScenarioEntry[] {
+  const entries: AtelierU1ScenarioEntry[] = [];
+  for (const view of ATELIER_U1_VIEWS) {
+    for (const theme of ATELIER_U1_THEMES) {
+      for (const locale of ATELIER_U1_LOCALES) {
+        for (const viewport of ATELIER_U1_VIEWPORTS) {
+          const config: AtelierU1Config = { view, theme, locale, viewport, scenario: "default" };
+          entries.push({ ...config, search: `?${new URLSearchParams({ view, theme, locale, viewport }).toString()}` });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+export const ATELIER_U1_SCENARIO_TABLE: readonly AtelierU1ScenarioEntry[] = buildAtelierU1ScenarioTable();
+
+export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
+  const root = doc.documentElement;
+  const probes = Array.from(doc.querySelectorAll("[data-overflow-probe]"));
+  return {
+    documentOverflow: Math.max(0, root.scrollWidth - root.clientWidth),
+    containerOverflows: probes.map((el, index) => {
+      const explicit = el.getAttribute("data-overflow-probe");
+      const rowKey = el.getAttribute("data-row-key");
+      const slot =
+        (explicit !== null && explicit !== "" ? explicit : null) ??
+        el.getAttribute("data-slot") ??
+        (rowKey !== null ? `row:${rowKey}` : `probe-${index}`);
+      return { slot, overflow: Math.max(0, el.scrollWidth - el.clientWidth) };
+    }),
+    reviewingCount: doc.querySelectorAll('[data-group="reviewing"] [data-row-key]').length,
+  };
+}
+
+const WORKSPACE_REF = "atelier-synth";
+const BASE = `/dashboard/${WORKSPACE_REF}`;
+const REPO_OWNER = "synth-labs";
+const DETAIL_PR_NUMBER = 418;
+const DETAIL_PR_KEY = `${REPO_OWNER}/web/${DETAIL_PR_NUMBER}`;
+
+function buildQueueRows(scenario: AtelierU1Scenario): PullRequestRow[] {
+  const rows: PullRequestRow[] = [
+    {
+      number: DETAIL_PR_NUMBER,
+      owner: REPO_OWNER,
+      repo: "web",
+      title: "Add workspace billing export filter",
+      state: "open",
+      head_sha: `synth-head-${DETAIL_PR_NUMBER}`,
+      first_seen_at: "2026-12-27 10:00:00",
+      last_seen_at: "2026-12-28 09:30:00",
+      reviewing: {
+        state: "live",
+        head_sha: `synth-head-${DETAIL_PR_NUMBER}`,
+        acquired_at: "2026-12-28T08:00:00.000Z",
+      },
+      latest_review: {
+        verdict: "needs fixes",
+        reviewed_at: "2026-12-28 08:50:00",
+        round: 2,
+        severity_counts: { must_fix: 1, should_fix: 2, nit: 1 },
+      },
+      failure_count: 0,
+    },
+    {
+      number: 417,
+      owner: REPO_OWNER,
+      repo: "api",
+      title: "Guard workspace tenant gate on insights routes",
+      state: "open",
+      head_sha: "synth-head-417",
+      first_seen_at: "2026-12-27 11:00:00",
+      last_seen_at: "2026-12-28 09:25:00",
+      reviewing: {
+        state: "live",
+        head_sha: "synth-head-417",
+        acquired_at: "2026-12-28T08:00:00.000Z",
+      },
+      latest_review: null,
+      failure_count: 0,
+    },
+    {
+      number: 416,
+      owner: REPO_OWNER,
+      repo: "web",
+      title: "Refactor settings members tab layout",
+      state: "open",
+      head_sha: "synth-head-416",
+      first_seen_at: "2026-12-26 14:00:00",
+      last_seen_at: "2026-12-28 08:40:00",
+      reviewing: { state: "none" },
+      latest_review: {
+        verdict: "blocked",
+        reviewed_at: "2026-12-28 08:40:00",
+        round: 3,
+        severity_counts: { must_fix: 3, should_fix: 1, nit: 0 },
+      },
+      failure_count: 2,
+    },
+    {
+      number: 415,
+      owner: REPO_OWNER,
+      repo: "mobile",
+      title: "Align collapsible sidebar touch targets",
+      state: "open",
+      head_sha: "synth-head-415",
+      first_seen_at: "2026-12-26 15:00:00",
+      last_seen_at: "2026-12-28 08:10:00",
+      reviewing: { state: "none" },
+      latest_review: { verdict: "needs fixes", reviewed_at: "2026-12-28 08:10:00" },
+      failure_count: 0,
+    },
+    {
+      number: 414,
+      owner: REPO_OWNER,
+      repo: "api",
+      title: "Cache workspace insights summary reads",
+      state: "open",
+      head_sha: "synth-head-414",
+      first_seen_at: "2026-12-25 09:00:00",
+      last_seen_at: "2026-12-28 07:55:00",
+      reviewing: { state: "none" },
+      latest_review: {
+        verdict: "ship it",
+        reviewed_at: "2026-12-28 07:55:00",
+        round: 1,
+        severity_counts: { must_fix: 0, should_fix: 0, nit: 0 },
+      },
+      failure_count: 0,
+    },
+    {
+      number: 413,
+      owner: REPO_OWNER,
+      repo: "web",
+      title: "Tighten PR queue keyboard focus outline",
+      state: "merged",
+      head_sha: "synth-head-413",
+      first_seen_at: "2026-12-24 09:00:00",
+      last_seen_at: "2026-12-27 19:00:00",
+      reviewing: { state: "none" },
+      latest_review: { verdict: "ship it", reviewed_at: "2026-12-27 19:00:00" },
+      failure_count: 0,
+    },
+  ];
+  if (scenario !== "fallback-fields") return rows;
+  return rows.map((row) =>
+    row.latest_review === null
+      ? row
+      : { ...row, latest_review: { verdict: row.latest_review.verdict, reviewed_at: row.latest_review.reviewed_at } },
+  );
+}
+
+const USAGE_BODY = {
+  month: "2026-12",
+  sharedReviews: 12,
+  ownReviews: 0,
+  sharedBot: "available",
+  plan: { id: "pro", name: "Pro" },
+  usageBreakdown: { sharedCreditsMicros: 15_000_000, ownCreditsMicros: 1_500_000 },
+  quota: {
+    usedRp: 750,
+    limitRp: 2000,
+    sharedRp: 620,
+    byokRp: 130,
+    rpPerCredit: 20,
+    profileVersion: 2,
+    profileFrom: "2026-12-01",
+    resetOn: "2027-01-01",
+  },
+};
+
+const BILLING_BODY = {
+  workspaceId: WORKSPACE_REF,
+  plan: { id: "pro", name: "Pro" },
+  billingConfigured: false,
+  subscription: {
+    status: "active",
+    paymentStatus: "current",
+    currentPeriodStart: "2026-12-01T00:00:00.000Z",
+    currentPeriodEnd: "2027-01-01T00:00:00.000Z",
+    cancelAtPeriodEnd: false,
+    graceUntil: null,
+  },
+  credits: { balanceMicros: 83_500_000, reservedMicros: 0, includedRemainingMicros: 83_500_000 },
+  lowBalanceWarningPercent: 20,
+  pendingFreeGrant: null,
+  lots: [],
+  ledger: [],
+};
+
+const MEMBERS_PAYLOAD = (role: "owner" | "member") => ({
+  viewer: { role },
+  workspace: {
+    plan: { id: "pro", name: "Pro" },
+    memberLimit: 10,
+    reviewAttemptsThisMonth: 12,
+    pendingInvites: role === "owner" ? 1 : 0,
+  },
+  members: [
+    { id: "u-synth-dana", github_login: "synth-dana", role: "owner", created_at: "2026-01-01T00:00:00.000Z" },
+    { id: "u-synth-lee", github_login: "synth-lee", role: "admin", created_at: "2026-02-01T00:00:00.000Z" },
+    { id: "u-synth-morgan", github_login: "synth-morgan", role: "member", created_at: "2026-03-01T00:00:00.000Z" },
+    { id: "u-synth-rin", github_login: "synth-rin", role: "member", created_at: "2026-04-01T00:00:00.000Z" },
+  ],
+});
+
+const INVITES_PAYLOAD = {
+  invites: [
+    {
+      id: "inv-synth-1",
+      github_login: "synth-invitee",
+      role: "member",
+      created_at: "2026-12-26T00:00:00.000Z",
+      expires_at: "2027-01-02T00:00:00.000Z",
+    },
+  ],
+};
+
+const DETAIL_BODY = {
+  pull_request: {
+    number: DETAIL_PR_NUMBER,
+    owner: REPO_OWNER,
+    repo: "web",
+    title: "Add workspace billing export filter",
+    state: "open",
+    head_sha: `synth-head-${DETAIL_PR_NUMBER}`,
+    first_seen_at: "2026-12-27 10:00:00",
+    last_seen_at: "2026-12-28 09:30:00",
+    reviewing: {
+      state: "live",
+      head_sha: `synth-head-${DETAIL_PR_NUMBER}`,
+      acquired_at: "2026-12-28T08:00:00.000Z",
+    },
+  },
+  counts: { findings: 0, reviews: 0, failures: 0, must_fix: 0 },
+  latest_review: {
+    verdict: "ship it",
+    model: "synth-model",
+    provider: "synth-provider",
+    reviewed_at: "2026-12-28 09:30:00",
+    head_sha: `synth-head-${DETAIL_PR_NUMBER}`,
+  },
+};
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+function targetUrlForView(config: AtelierU1Config): string {
+  switch (config.view) {
+    case "queue":
+    case "sidebar-collapsed":
+      return `${BASE}/prs`;
+    case "queue-detail":
+      return `${BASE}/prs?pr=${encodeURIComponent(DETAIL_PR_KEY)}`;
+    case "settings-members":
+      return `${BASE}/settings?tab=members`;
+    case "legacy-members":
+      return `${BASE}/members`;
+  }
+}
+
+function buildBoot(config: AtelierU1Config): SpaBoot {
+  const role = config.scenario === "member-readonly" ? "member" : "owner";
+  return {
+    locale: config.locale as Locale,
+    login: "synth-dana",
+    name: "Synth Dana",
+    workspaceRef: WORKSPACE_REF,
+    deploymentMode: "saas",
+    supportGrants: [],
+    memberships: [
+      {
+        id: WORKSPACE_REF,
+        slug: WORKSPACE_REF,
+        name: "Atelier Synth Workspace",
+        role,
+        plan: "Pro",
+        planId: "pro",
+      },
+    ],
+  };
+}
+
+/**
+ * Point the window at the view's real product route, install local-only fetch
+ * answers and register `window.__ATELIER_U1_HARNESS__`. Shared by the browser
+ * entry and the Bun contract test; `restore()` undoes globals for test teardown.
+ */
+export function installAtelierU1Environment(search: string): {
+  config: AtelierU1Config;
+  boot: SpaBoot;
+  restore: () => void;
+} {
+  const config = parseAtelierU1Config(search);
+  const boot = buildBoot(config);
+  const [width, height] = config.viewport.split("x").map(Number);
+
+  window.history.replaceState(null, "", targetUrlForView(config));
+  window.__BOOT__ = boot;
+  clearQueryCache();
+
+  document.documentElement.dataset.theme = config.theme;
+  document.documentElement.dataset.surface = "workspace";
+  document.documentElement.dataset.viewport = config.viewport;
+  document.documentElement.lang = config.locale === "zh_CN" ? "zh-CN" : "en";
+  try {
+    window.localStorage.setItem("mstar-theme", config.theme);
+    window.localStorage.setItem("mstar.dashboard.theme", config.theme);
+  } catch {
+    // Storage unavailable (privacy mode): data-theme already carries the choice.
+  }
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: height });
+
+  const role = boot.memberships?.[0]?.role ?? "owner";
+  const allRows = buildQueueRows(config.scenario);
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const raw = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+    const url = new URL(raw, "http://127.0.0.1");
+    const path = url.pathname;
+    if (path.endsWith("/api/pull-requests")) {
+      const repoParam = url.searchParams.get("repo");
+      const pull_requests = repoParam
+        ? allRows.filter((row) => `${row.owner}/${row.repo}` === repoParam || row.repo === repoParam)
+        : allRows;
+      return json({ pull_requests, repos: Array.from(new Set(allRows.map((row) => `${row.owner}/${row.repo}`))) });
+    }
+    if (path.endsWith("/feedback")) return json({ items: [] });
+    if (path.includes("/pull-requests/")) {
+      if (path.endsWith("/findings") || path.endsWith("/reviews") || path.endsWith("/failures")) {
+        return json({ items: [], total: 0, limit: 10 });
+      }
+      return json(DETAIL_BODY);
+    }
+    if (path.endsWith("/api/members/invites")) return json(role === "member" ? { invites: [] } : INVITES_PAYLOAD);
+    if (path.endsWith("/api/members")) return json(MEMBERS_PAYLOAD(role === "member" ? "member" : "owner"));
+    if (path.endsWith("/api/settings/review-usage")) return json(USAGE_BODY);
+    if (path.endsWith("/api/billing/catalog")) return json({ packs: [] });
+    if (path.endsWith("/api/billing")) return json(BILLING_BODY);
+    return json({});
+  }) as typeof fetch;
+
+  const prevWindowFetch = window.fetch;
+  const prevGlobalFetch = globalThis.fetch;
+  window.fetch = fetchImpl;
+  globalThis.fetch = fetchImpl;
+
+  window.__ATELIER_U1_HARNESS__ = {
+    config,
+    measure: () => measureAtelierU1(),
+  };
+
+  return {
+    config,
+    boot,
+    restore() {
+      window.fetch = prevWindowFetch;
+      globalThis.fetch = prevGlobalFetch;
+      delete window.__ATELIER_U1_HARNESS__;
+    },
+  };
+}
+
+function QueueStreamFixture({ locale, scenario }: { locale: Locale; scenario: AtelierU1Scenario }) {
+  const [repoFilter, setRepoFilter] = useState("");
+  const allRows = buildQueueRows(scenario);
+  const rows = repoFilter === "" ? allRows : allRows.filter((row) => `${row.owner}/${row.repo}` === repoFilter);
+  return (
+    <PrQueueStream
+      locale={locale}
+      rows={rows}
+      repos={Array.from(new Set(allRows.map((row) => `${row.owner}/${row.repo}`)))}
+      repoFilter={repoFilter}
+      onRepoFilterChange={setRepoFilter}
+      onOpen={(row) => {
+        window.history.replaceState(null, "", `${BASE}/prs?pr=${row.owner}/${row.repo}/${row.number}`);
+      }}
+      onRefresh={() => {}}
+      refreshing={false}
+      loading={false}
+    />
+  );
+}
+
+function SidebarCollapseEffect() {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      document.querySelector<HTMLButtonElement>('[data-slot="sidebar-collapse-toggle"]')?.click();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return null;
+}
+
+export function AtelierU1HarnessApp({ boot, config }: { boot: SpaBoot; config: AtelierU1Config }) {
+  const pathname = window.location.pathname;
+  let body: ReactNode;
+  switch (config.view) {
+    case "queue":
+      body = <QueueStreamFixture locale={boot.locale} scenario={config.scenario} />;
+      break;
+    case "queue-detail":
+      body = <PrQueuePage boot={boot} />;
+      break;
+    case "sidebar-collapsed":
+      body = (
+        <>
+          <SidebarCollapseEffect />
+          <QueueStreamFixture locale={boot.locale} scenario={config.scenario} />
+        </>
+      );
+      break;
+    case "settings-members":
+      body = <WorkspaceSettingsPage boot={boot} />;
+      break;
+    case "legacy-members":
+      body = <MembersPage boot={boot} />;
+      break;
+  }
+
+  return (
+    <Layout boot={boot} pathname={pathname} flash={null}>
+      <div data-overflow-probe="page-content" className="flex min-w-0 flex-col">
+        {body}
+      </div>
+    </Layout>
+  );
+}
+
+if (typeof document !== "undefined" && document.getElementById("harness-root") !== null) {
+  const env = installAtelierU1Environment(window.location.search);
+  void initLocaleMessages(env.boot.locale, "workspace").then(() => {
+    const container = document.getElementById("harness-root")!;
+    createRoot(container).render(<AtelierU1HarnessApp boot={env.boot} config={env.config} />);
+  });
+}

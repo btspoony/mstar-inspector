@@ -451,7 +451,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
       <Tabs value={activeTab} onValueChange={selectTab} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
-          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-(--border-subtle) p-0"
+          className="group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
         >
           <TabsTrigger value="plan-usage">
             {t(boot.locale, boot.deploymentMode === "self-hosted" ? "workspace.usageHeading" : "workspace.tabPlanUsage")}
