@@ -1,0 +1,12 @@
+---
+category: Changed
+---
+
+- **Unified same-origin theme storage:** the SPA, both documents' pre-paint scripts, and SSR pages now read the primary `localStorage["mstar-theme"]` key (`"light"` | `"dark"`) first and fall back to the legacy `localStorage["mstar.dashboard.theme"]` key, while every theme toggle mirrors both keys; unset still renders the deterministic dark default with no `prefers-color-scheme` OS fallback, so existing light or dark choices carry over without a first-paint flash.
+- **Same-origin locale sync and localized MCP OAuth pages:** the SPA keeps `localStorage["mstar-locale"]` (`"zh"` | `"en"`) synced with the `mstar_locale` cookie — an explicit cookie wins and mirrors back, a localStorage-only preference triggers one session-guarded `POST /dashboard/locale` plus a single reload, and the locale forms on Dashboard, Home, and Admin write `mstar-locale` on submit — while the `/mcp/oauth/authorize` workspace picker and error pages now resolve their locale (cookie or `Accept-Language`, English fallback) and render localized English and Chinese copy.
+- **L3b brand mark, SSR favicon, and Outfit font:** the favicon, SPA `Logo`, and SSR `AUTH_MARK` now share the sharp faceted-blade L3b mark (brass four-point star, theme-aware lavender facet tokens, zero literal hex in `src/spa/**`), SSR pages link `/app-assets/favicon-l3b.svg` and load Outfit from `/app-assets/outfit-latin-variable.woff2` (Latin `unicode-range` only), and the Vite build copies both assets into `dist/spa/app-assets/` without any CSP relaxation.
+
+<!-- CN -->
+- **同域统一主题存储：** SPA、两份文档的预绘制脚本与 SSR 页现在优先读取主键 `localStorage["mstar-theme"]`（`"light"` | `"dark"`），无效时回退读取旧键 `localStorage["mstar.dashboard.theme"]`，主题切换同时写入双键；未存储仍保持确定性深色默认且不读取 `prefers-color-scheme`，既有浅色或深色选择可无闪烁平滑迁移。
+- **同域语言偏好同步与 MCP OAuth 页面本地化：** SPA 让 `localStorage["mstar-locale"]`（`"zh"` | `"en"`）与 `mstar_locale` cookie 保持一致——显式 cookie 优先并镜像写回，仅 localStorage 存在偏好时触发一次受 `sessionStorage` 保护的 `POST /dashboard/locale` 并仅刷新一次，Dashboard、Home 与 Admin 的语言表单提交时同步写入 `mstar-locale`；`/mcp/oauth/authorize` 工作区选择页与错误页也改为按 `resolveLocale`（cookie 或 `Accept-Language`，回退英文）渲染完整的中英文文案。
+- **L3b 品牌标识、SSR favicon 与 Outfit 字体：** favicon、SPA `Logo` 与 SSR `AUTH_MARK` 统一为锐利切角棱刃 L3b 标识（黄铜四角星、随主题变化的淡紫切面语义 token，`src/spa/**` 零十六进制字面量）；SSR 页面链接 `/app-assets/favicon-l3b.svg` 并从 `/app-assets/outfit-latin-variable.woff2` 加载 Outfit 字体（仅 Latin `unicode-range`），Vite 构建将两项资源拷贝至 `dist/spa/app-assets/`，不放宽任何 CSP。
