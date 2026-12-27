@@ -126,6 +126,10 @@ function findButton(root: Element | null | undefined, text: string): HTMLButtonE
   ) as HTMLButtonElement | undefined;
 }
 
+function snippetBox(root: Element | null | undefined, id: string): Element | null {
+  return root?.querySelector(`[data-snippet="${id}"]`) ?? null;
+}
+
 async function mountConfig(options: {
   locale?: SpaBoot["locale"];
   deploymentMode?: SpaBoot["deploymentMode"];
@@ -604,6 +608,183 @@ describe("workspace MCP tokens row", () => {
       expect(
         fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens") && call.method === "GET"),
       ).toHaveLength(1);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("connect guide shows for self-hosted and allowed SaaS and hides for locked or unknown entitlement", async () => {
+    const fetchStub = stubFetch();
+    try {
+      const selfHosted = await mountConfig();
+      try {
+        expect(selfHosted.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
+      } finally {
+        await selfHosted.close();
+      }
+
+      const saasPro = await mountConfig({
+        deploymentMode: "saas",
+        memberships: [{ ...baseBoot.memberships![0]!, planId: "pro", plan: "Pro" }],
+      });
+      try {
+        expect(saasPro.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
+      } finally {
+        await saasPro.close();
+      }
+
+      const saasFree = await mountConfig({
+        deploymentMode: "saas",
+        memberships: [{ ...baseBoot.memberships![0]!, planId: "free", plan: "Free" }],
+      });
+      try {
+        expect(saasFree.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).toBeNull();
+        expect(saasFree.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).not.toBeNull();
+      } finally {
+        await saasFree.close();
+      }
+
+      const unknown = await mountConfig({
+        deploymentMode: "unknown" as SpaBoot["deploymentMode"],
+      });
+      try {
+        expect(unknown.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).toBeNull();
+        expect(unknown.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
+      } finally {
+        await unknown.close();
+      }
+
+      const apiDriven = await mountConfig();
+      try {
+        await click(apiDriven.win, findButton(apiDriven.row(), t("en", "workspace.mcpTokensLoadAction")));
+        expect(apiDriven.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
+      } finally {
+        await apiDriven.close();
+      }
+    } finally {
+      fetchStub.restore();
+    }
+  });
+
+  test("connect guide explains OAuth 2.1 flow and renders live endpointUrl in every client snippet", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.url.endsWith("/api/settings/mcp-tokens") && call.method === "GET"
+        ? json({ tokens: [], mcp_allowed: false, plan_id: "free" })
+        : undefined,
+    );
+    const page = await mountConfig();
+    try {
+      const guide = () => page.row()?.querySelector('[data-slot="mcp-token-connect-guide"]');
+      const explanation = guide()?.textContent ?? "";
+      expect(explanation).toContain("OAuth 2.1");
+      expect(explanation).toContain("http://localhost/mcp");
+      expect(explanation).toContain("OAuth: <client>");
+      expect(explanation).toContain("revoked at any time");
+
+      const snippetText = (id: string): string =>
+        snippetBox(page.row(), id)?.querySelector("pre")?.textContent ?? "";
+
+      expect(snippetText("claude-code")).toBe(
+        "claude mcp add --transport http mstar-inspector http://localhost/mcp",
+      );
+      const cursorConfig = JSON.parse(snippetText("cursor")) as {
+        mcpServers: Record<string, { url: string }>;
+      };
+      expect(cursorConfig.mcpServers["mstar-inspector"]?.url).toBe("http://localhost/mcp");
+      expect(snippetText("codex")).toContain("http://localhost/mcp");
+      expect(snippetText("codex")).toContain("Authorization: Bearer <token>");
+
+      for (const id of ["claude-code", "cursor", "codex"]) {
+        const button = snippetBox(page.row(), id)?.querySelector("button");
+        expect(button?.getAttribute("aria-label")).toBeTruthy();
+      }
+
+      // mcp_allowed=false from the API hides the guide again.
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      expect(guide()).toBeNull();
+      expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).not.toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("each connect snippet copies its own text and surfaces copied or failed feedback", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig();
+    const writes: string[] = [];
+    let rejectCopy = false;
+    stubClipboard(page.win, async (text) => {
+      if (rejectCopy) throw new Error("clipboard denied");
+      writes.push(text);
+    });
+    try {
+      const expectedById = {
+        "claude-code": "claude mcp add --transport http mstar-inspector http://localhost/mcp",
+        cursor: snippetBox(page.row(), "cursor")?.querySelector("pre")?.textContent ?? "",
+        codex: "URL: http://localhost/mcp\nAuthorization: Bearer <token>",
+      } as const;
+      for (const id of ["claude-code", "cursor", "codex"] as const) {
+        await click(page.win, snippetBox(page.row(), id)?.querySelector("button"));
+        expect(writes.at(-1)).toBe(expectedById[id]);
+        const box = snippetBox(page.row(), id);
+        expect(findButton(box, t("en", "workspace.mcpTokensCopied"))).toBeDefined();
+        expect(box?.querySelector('[role="alert"]')).toBeNull();
+      }
+      expect(writes).toEqual([
+        expectedById["claude-code"],
+        expectedById.cursor,
+        expectedById.codex,
+      ]);
+
+      rejectCopy = true;
+      const codexBox = snippetBox(page.row(), "codex");
+      await click(page.win, codexBox?.querySelector("button"));
+      expect(codexBox?.textContent).not.toContain(t("en", "workspace.mcpTokensCopyFailed"));
+      expect(codexBox?.querySelector('[role="alert"]')).toBeNull();
+      expect(codexBox?.textContent).not.toContain(t("en", "workspace.mcpTokensCopied"));
+      expect(page.row()?.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      expect(page.row()?.querySelector('[data-slot="mcp-token-copy-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensCopyFailed"),
+      );
+
+      stubClipboard(page.win, undefined);
+      await click(page.win, snippetBox(page.row(), "claude-code")?.querySelector("button"));
+      expect(snippetBox(page.row(), "claude-code")?.textContent).not.toContain(
+        t("en", "workspace.mcpTokensCopyFailed"),
+      );
+      expect(page.row()?.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      expect(page.row()?.querySelectorAll('[data-slot="mcp-token-copy-error"]')).toHaveLength(1);
+      expect(page.row()?.querySelector('[data-slot="mcp-token-copy-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensCopyFailed"),
+      );
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("connect guide and sample prompt switch EN and ZH_CN", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig({ locale: "en" });
+    try {
+      const guide = () => page.row()?.querySelector('[data-slot="mcp-token-connect-guide"]');
+      const sample = () =>
+        page.row()?.querySelector('[data-slot="mcp-token-connect-sample-prompt"]')?.textContent;
+      expect(guide()?.textContent).toContain(t("en", "workspace.mcpTokensConnectHeading"));
+      expect(sample()).toBe(t("en", "workspace.mcpTokensConnectSamplePrompt"));
+      expect(sample()).not.toBe(t("zh_CN", "workspace.mcpTokensConnectSamplePrompt"));
+
+      await page.rerender("zh_CN");
+      expect(guide()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensConnectHeading"));
+      expect(guide()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensConnectOauthDescription", {
+        endpoint: "http://localhost/mcp",
+      }));
+      expect(sample()).toBe(t("zh_CN", "workspace.mcpTokensConnectSamplePrompt"));
+      expect(
+        fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens")),
+      ).toEqual([]);
     } finally {
       await page.close();
       fetchStub.restore();

@@ -286,7 +286,164 @@ describe("PR detail Copy Fix Prompt action", () => {
       }
     }
   });
+
+  test("scope and format selectors default to all + markdown and keep default output", async () => {
+    const { container, win, unmount } = await mountDetailView(scene());
+    try {
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+      });
+      const scopeTrigger = scopeSelector(container);
+      const formatTrigger = formatSelector(container);
+      expect(scopeTrigger?.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.scopeLabel"));
+      expect(scopeTrigger?.textContent).toContain(t("en", "pullRequests.fixPrompt.scopeAll"));
+      expect(formatTrigger?.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.formatLabel"));
+      expect(formatTrigger?.textContent).toContain(t("en", "pullRequests.fixPrompt.formatMarkdown"));
+
+      await press(win, copyButton(container));
+      await act(async () => {});
+      await act(async () => {});
+      expect(written).toHaveLength(1);
+      expect(written[0]!.startsWith("```")).toBe(true);
+      expect(written[0]).toContain("[must-fix]");
+      expect(written[0]).toContain(FINDINGS[0]!.title);
+      expect(written[0]).not.toContain(FINDINGS[2]!.title);
+      expect(feedbackNode(container)?.getAttribute("data-outcome")).toBe("copied");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("choosing scope and format changes clipboard output and still fetches unfiltered pages", async () => {
+    const items = [
+      ...FINDINGS,
+      findingRow({ finding_id: "m-extra", severity: "must-fix", title: "Extra must fix" }),
+    ];
+    const s = scene({ findings: page(items, items.length) });
+    const { container, win, unmount } = await mountViewWithFetch(s, (url) => {
+      expect(url.searchParams.has("severity")).toBe(false);
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      return jsonResponse({ items: items.slice(offset, offset + 50), total: items.length, limit: 50 });
+    });
+    try {
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+      });
+
+      await chooseOption(win, container, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeMustFix"));
+      await chooseOption(win, container, t("en", "pullRequests.fixPrompt.formatLabel"), t("en", "pullRequests.fixPrompt.formatJson"));
+      await press(win, copyButton(container));
+      await act(async () => {});
+      await act(async () => {});
+
+      expect(written).toHaveLength(1);
+      const parsed = JSON.parse(written[0]!) as { pr: number; head_sha: string; findings: Array<Record<string, unknown>> };
+      expect(Object.keys(parsed).sort()).toEqual(["findings", "head_sha", "pr"]);
+      expect(parsed.pr).toBe(133);
+      expect(parsed.head_sha).toBe(s.detail.pull_request.head_sha);
+      expect(parsed.findings.map((item) => item.title)).toEqual(["Use a parameterized query", "Extra must fix"]);
+      expect(parsed.findings[0]).not.toHaveProperty("finding_id");
+      expect(parsed.findings[0]).not.toHaveProperty("review_round");
+      expect(feedbackNode(container)?.getAttribute("data-outcome")).toBe("copied");
+
+      await chooseOption(win, container, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeShouldFix"));
+      await chooseOption(win, container, t("en", "pullRequests.fixPrompt.formatLabel"), t("en", "pullRequests.fixPrompt.formatChecklist"));
+      await press(win, copyButton(container));
+      await act(async () => {});
+      await act(async () => {});
+
+      expect(written).toHaveLength(2);
+      const lines = written[1]!.split("\n");
+      expect(lines).toHaveLength(3);
+      expect(lines.every((line) => line.startsWith("- [ ] "))).toBe(true);
+      expect(lines[0]).toContain(FINDINGS[0]!.title);
+      expect(lines[2]).toContain(FINDINGS[1]!.title);
+      expect(written[1]).not.toContain(FINDINGS[2]!.title);
+      expect(written[1]).not.toContain("String interpolation reaches the SQL engine.");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("must-fix scope with zero must-fix findings disables copy and shows the empty hint", async () => {
+    const items = [
+      findingRow({ finding_id: "s-only", severity: "should-fix", title: "Only should fix" }),
+      findingRow({ finding_id: "n-only", severity: "nit", title: "Only nit" }),
+    ];
+    const { container, win, fetches, unmount } = await mountDetailView(scene({ findings: page(items) }));
+    try {
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+      });
+      await chooseOption(win, container, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeMustFix"));
+
+      expect(copyButton(container)?.disabled).toBe(true);
+      const hint = container.querySelector<HTMLElement>('[data-slot="fix-prompt-scope-hint"]');
+      expect(hint?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
+
+      const readsBeforeCopy = fetches.filter((url) => url.includes("/findings?")).length;
+      await press(win, copyButton(container));
+      await act(async () => {});
+      expect(written).toHaveLength(0);
+      expect(fetches.filter((url) => url.includes("/findings?"))).toHaveLength(readsBeforeCopy);
+      expect(feedbackNode(container)?.getAttribute("data-outcome")).not.toBe("copied");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("should-fix scope with no matches after full fetch shows the empty hint and never copies", async () => {
+    const nitOnly = [findingRow({ finding_id: "only-nit", severity: "nit", title: "Lonely nit" })];
+    const { container, win, unmount } = await mountDetailView(scene({ findings: page(nitOnly) }));
+    try {
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+      });
+      await chooseOption(win, container, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeShouldFix"));
+      expect(copyButton(container)?.disabled).toBe(false);
+      expect(container.querySelector('[data-slot="fix-prompt-scope-hint"]')).toBeNull();
+
+      await press(win, copyButton(container));
+      await act(async () => {});
+      await act(async () => {});
+
+      expect(written).toHaveLength(0);
+      const hint = container.querySelector<HTMLElement>('[data-slot="fix-prompt-scope-hint"]');
+      expect(hint?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
+      expect(feedbackNode(container)?.getAttribute("data-outcome")).not.toBe("copied");
+      expect(container.textContent ?? "").not.toContain(t("en", "pullRequests.fixPrompt.copied"));
+    } finally {
+      await unmount();
+    }
+  });
 });
+
+const scopeSelector = (container: HTMLElement) =>
+  container.querySelector<HTMLButtonElement>(`[role="combobox"][aria-label="${t("en", "pullRequests.fixPrompt.scopeLabel")}"]`);
+const formatSelector = (container: HTMLElement) =>
+  container.querySelector<HTMLButtonElement>(`[role="combobox"][aria-label="${t("en", "pullRequests.fixPrompt.formatLabel")}"]`);
+
+async function chooseOption(
+  win: Parameters<typeof press>[0],
+  container: HTMLElement,
+  label: string,
+  optionText: string,
+): Promise<void> {
+  await press(win, container.querySelector(`[role="combobox"][aria-label="${label}"]`));
+  const option = [...win.document.querySelectorAll('[role="option"]')].find(
+    (row) => row.textContent === optionText,
+  );
+  expect(option).toBeDefined();
+  await press(win, option as unknown as Element);
+}
 
 async function mountViewWithFetch(
   s: DetailScene,
