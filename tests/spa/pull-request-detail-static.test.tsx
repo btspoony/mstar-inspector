@@ -32,6 +32,7 @@ import {
   RECORDS,
   REVIEWS,
   ROW_HEAD,
+  mountDetailView,
   page,
   recordsOf,
   scene,
@@ -319,13 +320,59 @@ describe("pull request detail face (static SSR)", () => {
       name: tab.getAttribute("aria-label") ?? tab.textContent ?? "",
     }));
 
-  test("family tab strip stays horizontally scrollable on narrow screens", async () => {
+  test("family tab strip stays horizontally scrollable on narrow screens with underline line styling", async () => {
     await withMarkup(face(), (container) => {
       const list = container.querySelector('[data-slot="record-toolbar"] [role="tablist"]')!;
       expect(list).not.toBeNull();
       expect(list.className).toContain("min-w-0");
+      expect(list.className).toContain("max-w-full");
       expect(list.className).toContain("overflow-x-auto");
+      expect(list.getAttribute("data-variant")).toBe("line");
+      expect(container.querySelector('[data-slot="record-toolbar"] [data-slot="copy-fix-prompt"]')).toBeNull();
+      expect(container.querySelector('[data-slot="fix-prompt-options"]')).toBeNull();
     });
+  });
+
+  test("lightweight header carries meta row, pr-meta attribution and head-sha above actionbar and MetricBand", async () => {
+    await withMarkup(face(), (container) => {
+      const header = container.querySelector("header")!;
+      expect(header).not.toBeNull();
+      const shaChip = header.querySelector('[data-slot="head-sha"]')!;
+      const metaRow = shaChip.parentElement!;
+      expect(metaRow.querySelector("a")?.textContent).toContain("acme/web #133");
+      expect(metaRow.textContent).toContain(t("en", "pullRequests.state.merged"));
+      expect(metaRow.querySelector('[data-slot="pr-meta"]')?.textContent).toContain(
+        t("en", "pullRequests.latestReview"),
+      );
+      expect(header.querySelector("h2")?.textContent).toBe("Fix the login flow");
+
+      const actionbar = header.nextElementSibling!;
+      expect(actionbar.getAttribute("data-slot")).toBe("pr-detail-actionbar");
+      const copyAction = actionbar.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
+      expect(copyAction).not.toBeNull();
+      expect(copyAction.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.label"));
+      expect(actionbar.nextElementSibling?.querySelector('[data-slot="metric-band"]')).not.toBeNull();
+      expect(actionbar.previousElementSibling).toBe(header);
+    });
+    await withMarkup(face({ findings: page([]) }), (container) => {
+      expect(container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="copy-fix-prompt"]')).toBeNull();
+    });
+  });
+
+  test("host actionbar combines the rerun panel and Copy Fix Prompt trigger in one bar", async () => {
+    const { container, unmount } = await mountDetailView(scene());
+    try {
+      const bars = container.querySelectorAll('[data-slot="pr-detail-actionbar"]');
+      expect(bars).toHaveLength(1);
+      const bar = bars[0]!;
+      expect(bar.querySelector('[data-slot="pr-rerun-panel"]')).not.toBeNull();
+      expect(bar.querySelector('[data-slot="pr-rerun-action"] button')).not.toBeNull();
+      expect(bar.querySelector('[data-slot="copy-fix-prompt"]')).not.toBeNull();
+      expect(container.querySelectorAll('[data-slot="pr-rerun-panel"]')).toHaveLength(1);
+    } finally {
+      await unmount();
+    }
   });
 
   const severityGroups = (container: HTMLElement) =>

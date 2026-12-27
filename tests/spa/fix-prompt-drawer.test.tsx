@@ -1,0 +1,438 @@
+import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import type { Window } from "happy-dom";
+import { t } from "../../src/i18n";
+import { FixPromptDrawer } from "../../src/spa/components/FixPromptDrawer";
+import type { PullRequestFinding } from "../../src/spa/pages/data";
+import { buildPrFixPrompt } from "../../src/spa/pages/pr-fix-prompt";
+import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
+import {
+  jsonResponse,
+  mountView,
+  press,
+  recordsOf,
+  scene,
+} from "./pull-request-fixtures";
+
+const PR = { owner: "acme", repo: "web", number: 133, headSha: "abc1234567890" };
+
+const docOf = (win: Window): Document => win.document as unknown as Document;
+
+function findingRow(
+  over: Partial<PullRequestFinding> & Pick<PullRequestFinding, "finding_id" | "severity">,
+): PullRequestFinding {
+  return {
+    title: `Finding ${over.finding_id}`,
+    file_path: "src/a.ts",
+    line: 12,
+    body: "Actionable body detail.",
+    review_round: 1,
+    ...over,
+  };
+}
+
+const MIXED: PullRequestFinding[] = [
+  findingRow({ finding_id: "f-m1", severity: "must-fix", title: "Must fix query" }),
+  findingRow({ finding_id: "f-s1", severity: "should-fix", title: "Should fix cookie" }),
+  findingRow({ finding_id: "f-may", severity: "may-fix", title: "May fix naming" }),
+  findingRow({ finding_id: "f-n1", severity: "nit", title: "Nit wording" }),
+];
+
+const drawerOf = (win: Window) =>
+  docOf(win).querySelector<HTMLElement>('[data-slot="fix-prompt-drawer"]');
+const textareaOf = (win: Window) =>
+  docOf(win).querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
+const feedbackOf = (win: Window) =>
+  docOf(win).querySelector<HTMLElement>('[data-slot="fix-prompt-feedback"]');
+const emptyOf = (win: Window) =>
+  docOf(win).querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]');
+
+function buttonByText(scope: ParentNode, text: string): HTMLButtonElement | undefined {
+  return [...scope.querySelectorAll<HTMLButtonElement>("button")].find(
+    (button) => button.textContent?.trim() === text,
+  );
+}
+
+const copyPromptButton = (win: Window) =>
+  buttonByText(drawerOf(win) ?? docOf(win), t("en", "pullRequests.fixPrompt.copyAction"));
+const selectAllButton = (win: Window) =>
+  buttonByText(drawerOf(win) ?? docOf(win), t("en", "pullRequests.fixPrompt.selectAllAction"));
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 4; i += 1) await act(async () => {});
+}
+
+function findingsFetch(
+  items: PullRequestFinding[],
+  urls: URL[],
+  total = items.length,
+): typeof fetch {
+  return (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    urls.push(url);
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    const limit = Number(url.searchParams.get("limit") ?? "50");
+    return jsonResponse({
+      items: items.slice(offset, offset + limit),
+      total,
+      limit,
+    });
+  }) as typeof fetch;
+}
+
+async function chooseOption(win: Window, label: string, optionText: string): Promise<void> {
+  await press(win, docOf(win).querySelector(`[role="combobox"][aria-label="${label}"]`));
+  const option = [...docOf(win).querySelectorAll('[role="option"]')].find(
+    (row) => row.textContent === optionText,
+  );
+  expect(option, `option ${optionText} rendered`).toBeDefined();
+  await press(win, option);
+  await flush();
+}
+
+function mountDrawer(
+  handler: (input: RequestInfo | URL) => Promise<Response>,
+  scopeValue = { kind: "target" as const, targetId: "1" },
+) {
+  return mountView(
+    createElement(FixPromptDrawer, {
+      open: true,
+      onOpenChange: () => {},
+      locale: "en",
+      pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+      scope: scopeValue,
+      counts: { findings: MIXED.length, must_fix: 1 },
+    }),
+    { fetch: handler as typeof fetch },
+  );
+}
+
+describe("FixPromptDrawer contract", () => {
+  test("clicking copy-fix-prompt opens the drawer with zero clipboard writes and previews all-scope markdown", async () => {
+    const written: string[] = [];
+    const urls: URL[] = [];
+    const s = scene();
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/findings")) return findingsFetch(MIXED, urls)(input);
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    const mounted = await mountView(
+      createElement(PullRequestDetailView, {
+        locale: "en",
+        detail: s.detail,
+        scope: { kind: "target", targetId: "1" },
+        records: recordsOf(s.pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+      }),
+      { fetch: fetchImpl },
+    );
+    try {
+      Object.defineProperty(mounted.win.navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: (text: string) => (written.push(text), Promise.resolve()),
+        },
+      });
+      expect(drawerOf(mounted.win)).toBeNull();
+      const trigger = mounted.container.querySelector('[data-slot="copy-fix-prompt"]');
+      expect(trigger).not.toBeNull();
+      await press(mounted.win, trigger);
+      await flush();
+
+      expect(drawerOf(mounted.win)).not.toBeNull();
+      expect(written).toHaveLength(0);
+      const textarea = textareaOf(mounted.win);
+      expect(textarea).not.toBeNull();
+      expect(textarea?.readOnly).toBe(true);
+      const expected = buildPrFixPrompt({
+        pr: {
+          owner: s.detail.pull_request.owner,
+          repo: s.detail.pull_request.repo,
+          number: s.detail.pull_request.number,
+          headSha: s.detail.pull_request.head_sha,
+        },
+        findings: MIXED,
+        scope: "all",
+        format: "markdown",
+      });
+      expect(textarea?.value).toBe(expected ?? "");
+      expect(textarea?.value).toContain("Must fix query");
+      expect(textarea?.value).not.toContain("Nit wording");
+      for (const url of urls) {
+        expect(url.searchParams.get("limit")).toBe("50");
+        expect(url.searchParams.has("severity")).toBe(false);
+      }
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  test("paginates unfiltered findings with offset 0/50 and limit=50 across pages", async () => {
+    const items = Array.from({ length: 60 }, (_, i) =>
+      findingRow({
+        finding_id: `f-${i}`,
+        severity: i < 10 ? "must-fix" : "should-fix",
+        title: `Paged finding ${i}`,
+      }),
+    );
+    const urls: URL[] = [];
+    const { win, unmount } = await mountDrawer(async (input) =>
+      findingsFetch(items, urls)(input),
+    );
+    try {
+      await flush();
+      expect(urls.map((url) => url.searchParams.get("offset"))).toEqual(["0", "50"]);
+      for (const url of urls) {
+        expect(url.searchParams.get("limit")).toBe("50");
+        expect(url.searchParams.has("severity")).toBe(false);
+      }
+      const expected = buildPrFixPrompt({
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        findings: items,
+        scope: "all",
+        format: "markdown",
+      });
+      expect(textareaOf(win)?.value).toBe(expected ?? "");
+      expect(textareaOf(win)?.value).toContain("Paged finding 55");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("scope and format selectors rebuild the read-only preview", async () => {
+    const urls: URL[] = [];
+    const { win, unmount } = await mountDrawer(async (input) =>
+      findingsFetch(MIXED, urls)(input),
+    );
+    try {
+      const scopeLabel = t("en", "pullRequests.fixPrompt.scopeLabel");
+      const formatLabel = t("en", "pullRequests.fixPrompt.formatLabel");
+      await chooseOption(
+        win,
+        scopeLabel,
+        t("en", "pullRequests.fixPrompt.scopeMustFix"),
+      );
+      await chooseOption(
+        win,
+        formatLabel,
+        t("en", "pullRequests.fixPrompt.formatJson"),
+      );
+
+      const expectedJson = buildPrFixPrompt({
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        findings: MIXED,
+        scope: "must-fix",
+        format: "json",
+      });
+      expect(textareaOf(win)?.value).toBe(expectedJson ?? "");
+      const parsed = JSON.parse(textareaOf(win)?.value ?? "{}") as {
+        findings: Array<{ title: string }>;
+      };
+      expect(parsed.findings.map((row) => row.title)).toEqual(["Must fix query"]);
+
+      await chooseOption(
+        win,
+        scopeLabel,
+        t("en", "pullRequests.fixPrompt.scopeShouldFix"),
+      );
+      await chooseOption(
+        win,
+        formatLabel,
+        t("en", "pullRequests.fixPrompt.formatChecklist"),
+      );
+      const expectedChecklist = buildPrFixPrompt({
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        findings: MIXED,
+        scope: "should-fix",
+        format: "checklist",
+      });
+      expect(textareaOf(win)?.value).toBe(expectedChecklist ?? "");
+      expect(textareaOf(win)?.value).toContain("Should fix cookie");
+      expect(textareaOf(win)?.value).not.toContain("May fix naming");
+      // Findings were loaded once on open, not re-fetched per selector change.
+      expect(urls).toHaveLength(1);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("select-all focuses and selects the textarea and shows selected feedback", async () => {
+    const urls: URL[] = [];
+    const { win, unmount } = await mountDrawer(async (input) =>
+      findingsFetch(MIXED, urls)(input),
+    );
+    try {
+      await press(win, selectAllButton(win));
+      const textarea = textareaOf(win);
+      expect(textarea).toBeDefined();
+      expect(textarea?.selectionStart).toBe(0);
+      expect(textarea?.selectionEnd).toBe(textarea?.value.length ?? 0);
+      expect(textarea?.selectionEnd ?? 0).toBeGreaterThan(0);
+      expect((win.document.activeElement as unknown) === textarea).toBe(true);
+      const feedback = feedbackOf(win);
+      expect(feedback?.getAttribute("role")).toBe("status");
+      expect(feedback?.getAttribute("aria-live")).toBe("polite");
+      expect(feedback?.getAttribute("data-outcome")).toBe("selected");
+      expect(feedback?.textContent).toBe(t("en", "pullRequests.fixPrompt.selectAllHint"));
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("copy success writes the prompt and shows copied feedback", async () => {
+    const urls: URL[] = [];
+    const { win, unmount } = await mountDrawer(async (input) =>
+      findingsFetch(MIXED, urls)(input),
+    );
+    try {
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+      });
+      await press(win, copyPromptButton(win));
+      await flush();
+
+      expect(written).toHaveLength(1);
+      expect(written[0]).toBe(textareaOf(win)?.value ?? "");
+      const feedback = feedbackOf(win);
+      expect(feedback?.getAttribute("data-outcome")).toBe("copied");
+      expect(feedback?.textContent).toBe(t("en", "pullRequests.fixPrompt.copied"));
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("clipboard missing, rejecting, or throwing selects the text and shows failed fallback, never copied", async () => {
+    for (const clipboard of [
+      undefined,
+      { writeText: () => Promise.reject(new Error("denied")) },
+      {
+        writeText: () => {
+          throw new Error("sync failure");
+        },
+      },
+    ]) {
+      const urls: URL[] = [];
+      const { win, unmount } = await mountDrawer(async (input) =>
+        findingsFetch(MIXED, urls)(input),
+      );
+      try {
+        Object.defineProperty(win.navigator, "clipboard", {
+          configurable: true,
+          value: clipboard,
+        });
+        await press(win, copyPromptButton(win));
+        await flush();
+
+        const textarea = textareaOf(win);
+        expect(textarea?.selectionStart).toBe(0);
+        expect(textarea?.selectionEnd).toBe(textarea?.value.length ?? -1);
+        const feedback = feedbackOf(win);
+        expect(feedback?.getAttribute("data-outcome")).toBe("failed");
+        expect(feedback?.textContent).toContain(
+          t("en", "pullRequests.fixPrompt.selectFallback"),
+        );
+        expect(docOf(win).body.textContent ?? "").not.toContain(
+          t("en", "pullRequests.fixPrompt.copied"),
+        );
+      } finally {
+        await unmount();
+      }
+    }
+  });
+
+  test("empty scope renders emptyScope hint and never writes the clipboard", async () => {
+    const urls: URL[] = [];
+    const { win, unmount } = await mountDrawer(async (input) =>
+      findingsFetch(MIXED, urls)(input),
+    );
+    try {
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+      });
+      expect(emptyOf(win)).toBeNull();
+
+      const onlyShould: PullRequestFinding[] = [
+        findingRow({ finding_id: "only-s", severity: "should-fix", title: "Only should" }),
+      ];
+      const secondUrls: URL[] = [];
+      const onlyShouldMount = await mountDrawer(async (input) =>
+        findingsFetch(onlyShould, secondUrls)(input),
+      );
+      try {
+        Object.defineProperty(onlyShouldMount.win.navigator, "clipboard", {
+          configurable: true,
+          value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+        });
+        await chooseOption(
+          onlyShouldMount.win,
+          t("en", "pullRequests.fixPrompt.scopeLabel"),
+          t("en", "pullRequests.fixPrompt.scopeMustFix"),
+        );
+        const empty = emptyOf(onlyShouldMount.win);
+        expect(empty?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
+        const copyBtn = copyPromptButton(onlyShouldMount.win);
+        if (copyBtn !== undefined && !copyBtn.disabled) await press(onlyShouldMount.win, copyBtn);
+        await flush();
+        expect(written).toHaveLength(0);
+        expect(feedbackOf(onlyShouldMount.win)?.getAttribute("data-outcome")).not.toBe("copied");
+        expect(docOf(onlyShouldMount.win).body.textContent ?? "").not.toContain(
+          t("en", "pullRequests.fixPrompt.copied"),
+        );
+      } finally {
+        await onlyShouldMount.unmount();
+      }
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("load failure shows loadFailed with retry and writes nothing until retry succeeds", async () => {
+    let attempts = 0;
+    const urls: URL[] = [];
+    const { win, unmount } = await mountDrawer(async (input) => {
+      attempts += 1;
+      urls.push(new URL(String(input), "http://localhost"));
+      if (attempts === 1) return jsonResponse({ error: "boom" }, 500);
+      const offset = Number(
+        urls[urls.length - 1]!.searchParams.get("offset") ?? "0",
+      );
+      return jsonResponse({
+        items: MIXED.slice(offset, offset + 50),
+        total: MIXED.length,
+        limit: 50,
+      });
+    });
+    try {
+      const written: string[] = [];
+      Object.defineProperty(win.navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
+      });
+      expect(drawerOf(win)?.textContent ?? "").toContain(
+        t("en", "pullRequests.fixPrompt.loadFailed"),
+      );
+      expect(written).toHaveLength(0);
+
+      const retry = buttonByText(drawerOf(win)!, t("en", "common.retry"));
+      expect(retry).toBeDefined();
+      await press(win, retry);
+      await flush();
+
+      expect(attempts).toBeGreaterThanOrEqual(2);
+      expect(drawerOf(win)?.textContent ?? "").not.toContain(
+        t("en", "pullRequests.fixPrompt.loadFailed"),
+      );
+      expect(textareaOf(win)?.value).toContain("Must fix query");
+      expect(written).toHaveLength(0);
+    } finally {
+      await unmount();
+    }
+  });
+});

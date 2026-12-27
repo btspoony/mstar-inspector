@@ -794,6 +794,15 @@ export const en = {
       formatChecklist: "Checklist",
       formatJson: "JSON",
       emptyScope: "No findings match the selected scope.",
+      drawerTitle: "Fix Prompt for #{number}",
+      drawerDescription:
+        "Preview the prompt generated from this pull request's findings, then copy it to your coding agent.",
+      copyAction: "Copy Prompt",
+      selectAllAction: "Select all text",
+      selectAllHint: "Prompt text selected — press Ctrl/Cmd+C to copy.",
+      selectFallback: "Clipboard unavailable — the prompt text is selected above, copy it manually.",
+      previewLabel: "Fix prompt preview",
+      loadFailed: "Could not load the findings for this fix prompt.",
     },
     pendingSettlementsTitle: "Pending unknown settlements",
     pendingSettlementsHintHeld:
