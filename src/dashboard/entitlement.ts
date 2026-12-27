@@ -72,6 +72,17 @@ export function isFreeTierPlan(planId: string | null | undefined): boolean {
   return planId == null || planId === FREE_PLAN_ID;
 }
 
+/**
+ * Whether remote MCP access is available under a resolved plan: self-hosted
+ * deployments are always allowed, and SaaS requires a paid tier.
+ */
+export function isMcpAllowedForPlan(
+  planId: string | null | undefined,
+  mode: DeploymentMode,
+): boolean {
+  return mode === "self-hosted" ? true : !isFreeTierPlan(planId);
+}
+
 const UNLIMITED_LIMITS: PlanLimits = {
   id: UNLIMITED_PLAN_ID,
   name: UNLIMITED_PLAN_NAME,

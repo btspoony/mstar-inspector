@@ -1,9 +1,11 @@
 import { Hono, type Context } from "hono";
 import { ZodError } from "zod";
-import { authenticateWorkspaceMcpToken } from "../store/workspace-mcp-tokens";
+import { authenticateWorkspaceMcpToken, touchWorkspaceMcpTokenLastUsed } from "../store/workspace-mcp-tokens";
 import type { D1Like } from "../store/types";
+import { isMcpAllowedForPlan, resolveWorkspacePlan } from "../dashboard/entitlement";
+import type { WorkspaceStoreD1 } from "../dashboard/workspace-store";
 import { APP_VERSION } from "../version";
-import type { Env } from "../worker/env";
+import { deploymentModeOf, type Env } from "../worker/env";
 import { MCP_TOOLS, type McpToolContext } from "./tools";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -64,13 +66,22 @@ async function handleMcpRequest(c: McpContext): Promise<Response> {
   const db = c.env.DB;
   if (db === undefined) return jsonResponse({ error: "mcp_unconfigured" }, 503);
   const d1 = db as unknown as D1Like;
+  const now = new Date().toISOString();
   const auth = await authenticateWorkspaceMcpToken(d1, {
     token,
     masterKey: c.env.DASHBOARD_ENCRYPTION_KEY,
-    now: new Date().toISOString(),
+    now,
+    touchLastUsed: false,
   });
   if (auth.kind === "invalid") return unauthorizedResponse();
   if (auth.kind === "unconfigured") return jsonResponse({ error: "mcp_unconfigured" }, 503);
+
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const plan = await resolveWorkspacePlan(d1 as unknown as WorkspaceStoreD1, auth.workspaceId, mode, {
+    includeAppCaps: false,
+  });
+  if (!isMcpAllowedForPlan(plan.id, mode)) return jsonResponse({ error: "mcp_requires_pro" }, 403);
+  await touchWorkspaceMcpTokenLastUsed(d1, { tokenId: auth.tokenId, now, lastUsedAt: auth.lastUsedAt });
 
   let rawBody: unknown;
   try {

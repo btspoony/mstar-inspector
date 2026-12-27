@@ -243,14 +243,46 @@ export async function revokeWorkspaceMcpToken(
   };
 }
 
+function shouldTouchLastUsed(lastUsedAt: string | null, now: string): boolean {
+  const nowMs = Date.parse(now);
+  const previousMs = lastUsedAt === null ? Number.NaN : Date.parse(lastUsedAt);
+  return (
+    lastUsedAt === null ||
+    Number.isNaN(previousMs) ||
+    Number.isNaN(nowMs) ||
+    nowMs - previousMs >= LAST_USED_THROTTLE_MS
+  );
+}
+
+async function writeLastUsedBestEffort(db: D1Like, tokenId: string, now: string): Promise<void> {
+  try {
+    await db.prepare(TOUCH_LAST_USED_SQL).bind(now, tokenId).run();
+  } catch {
+    // Best-effort touch: callers keep succeeding if the write fails.
+  }
+}
+
+/**
+ * Refresh one token's `last_used_at` under the same 60-second throttle as
+ * authentication. Never throws on a failing write.
+ */
+export async function touchWorkspaceMcpTokenLastUsed(
+  db: D1Like,
+  input: { tokenId: string; now: string; lastUsedAt: string | null },
+): Promise<void> {
+  if (!shouldTouchLastUsed(input.lastUsedAt, input.now)) return;
+  await writeLastUsedBestEffort(db, input.tokenId, input.now);
+}
+
 /**
  * Authenticate one bearer token: hash lookup, active check, row-bound decrypt,
  * constant-time plaintext compare, and scope check. `last_used_at` is refreshed
- * best-effort at most once per 60 seconds without blocking the read.
+ * best-effort at most once per 60 seconds without blocking the read; pass
+ * `touchLastUsed: false` to defer that refresh to the caller.
  */
 export async function authenticateWorkspaceMcpToken(
   db: D1Like,
-  input: { token: string; masterKey?: string; now: string },
+  input: { token: string; masterKey?: string; now: string; touchLastUsed?: boolean },
 ): Promise<AuthenticateWorkspaceMcpTokenOutcome> {
   try {
     await validateSecretboxKey(input.masterKey);
@@ -277,21 +309,10 @@ export async function authenticateWorkspaceMcpToken(
   const scopes = parseScopes(row.scopesJson);
   if (scopes === null) return { kind: "invalid" };
 
-  const nowMs = Date.parse(input.now);
-  const previousMs = row.lastUsedAt === null ? Number.NaN : Date.parse(row.lastUsedAt);
-  const shouldTouch =
-    row.lastUsedAt === null ||
-    Number.isNaN(previousMs) ||
-    Number.isNaN(nowMs) ||
-    nowMs - previousMs >= LAST_USED_THROTTLE_MS;
   let lastUsedAt = row.lastUsedAt;
-  if (shouldTouch) {
+  if (input.touchLastUsed !== false && shouldTouchLastUsed(row.lastUsedAt, input.now)) {
     lastUsedAt = input.now;
-    try {
-      await db.prepare(TOUCH_LAST_USED_SQL).bind(input.now, row.id).run();
-    } catch {
-      // Best-effort touch: authentication still succeeds if the write fails.
-    }
+    await writeLastUsedBestEffort(db, row.id, input.now);
   }
   return {
     kind: "ok",

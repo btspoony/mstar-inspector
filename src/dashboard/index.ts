@@ -205,6 +205,7 @@ import {
   checkEntitlement,
   decodeWorkspacePlanRows,
   isFreeTierPlan,
+  isMcpAllowedForPlan,
   UNLIMITED_PLAN_ID,
   parseMinGithubAgeDaysRow,
   parseOwnerGithubCreatedAtRow,
@@ -2502,8 +2503,12 @@ const mcpTokenListRoute = async (c: DashboardContext) => {
   if (!canManageApp(member.scope)) {
     return c.json({ error: "forbidden" }, 403);
   }
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const plan = await resolveWorkspacePlan(member.db, member.scope.workspaceId, mode, {
+    includeAppCaps: false,
+  });
   const tokens = await listWorkspaceMcpTokens(member.db, member.scope.workspaceId);
-  return c.json({ tokens });
+  return c.json({ tokens, mcp_allowed: isMcpAllowedForPlan(plan.id, mode), plan_id: plan.id });
 };
 
 const mcpTokenCreateRoute = async (c: DashboardContext) => {
@@ -2511,6 +2516,13 @@ const mcpTokenCreateRoute = async (c: DashboardContext) => {
   if (!member.ok) return member.response;
   if (!canManageApp(member.scope)) {
     return c.json({ error: "forbidden" }, 403);
+  }
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const plan = await resolveWorkspacePlan(member.db, member.scope.workspaceId, mode, {
+    includeAppCaps: false,
+  });
+  if (!isMcpAllowedForPlan(plan.id, mode)) {
+    return c.json({ error: "mcp_requires_pro" }, 403);
   }
   let raw: unknown;
   try {
