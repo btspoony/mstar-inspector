@@ -3,7 +3,8 @@
  * semantic layer names the jobs.
  *
  * The colour palette is compass D14: the 96 steps `tokens.css` declared are
- * reduced to the 26 the semantic bands consume. Bands, not a hand-picked list,
+ * reduced to the 26 the semantic bands consume. Dawn Brass recolors those
+ * steps from the 17-role dual-theme table. Bands, not a hand-picked list,
  * decide them — surfaces from the neutral solids ladder, text from
  * `gray-600/700/900/1000`, hairlines from `gray-alpha-400/500`,
  * tone-backgrounds from each family's 100 step, tone-borders from the 300-400
@@ -22,80 +23,80 @@
 export type ThemeName = "dark" | "light";
 
 const survivorDark = {
-  "background-100": "#0c1b2e",
-  "background-200": "#11243e",
-  "background-300": "#172f4c",
+  "background-100": "#0b1524",
+  "background-200": "#17263b",
+  "background-300": "#20324b",
 
-  "gray-200": "#152b47",
-  "gray-600": "#7d95b0",
-  "gray-700": "#8ca2bc",
-  "gray-900": "#c0ccda",
-  "gray-1000": "#f1f5fa",
+  "gray-200": "#1e2e45",
+  "gray-600": "#a3aec0",
+  "gray-700": "#a3aec0",
+  "gray-900": "#c9ced8",
+  "gray-1000": "#f5f1e8",
 
-  "gray-alpha-400": "#ffffff24",
-  "gray-alpha-500": "#ffffff36",
+  "gray-alpha-400": "#f5f1e824",
+  "gray-alpha-500": "#f5f1e836",
 
-  "brand-600": "#dca73e",
-  "brand-700": "#e6b450",
+  "brand-600": "#c9ced8",
+  "brand-700": "#bdb6ee",
 
-  "blue-700": "#4ea1ff",
+  "blue-700": "#ada3f5",
 
-  "red-100": "#2a1215",
-  "red-400": "#7f1d1d",
-  "red-700": "#f87171",
+  "red-100": "#3a1a21",
+  "red-400": "#7a3a45",
+  "red-700": "#ff8f9c",
 
-  "amber-100": "#27190a",
-  "amber-400": "#78350f",
-  "amber-600": "#d97706",
-  "amber-700": "#fbbf24",
+  "amber-100": "#3a260f",
+  "amber-400": "#7a5320",
+  "amber-600": "#ffb86a",
+  "amber-700": "#ffb86a",
 
-  "green-100": "#052e16",
-  "green-300": "#14532d",
-  "green-400": "#166534",
-  "green-700": "#4ade80",
-  "green-800": "#86efac",
+  "green-100": "#0f332c",
+  "green-300": "#1e6b57",
+  "green-400": "#1e6b57",
+  "green-700": "#6fddb4",
+  "green-800": "#6fddb4",
 
-  "purple-700": "#c084fc",
+  "purple-700": "#c4b5fd",
 } as const;
 
 export type SurvivorStep = keyof typeof survivorDark;
 type SurvivorColors = Readonly<Record<SurvivorStep, string>>;
 
 const survivorLight: SurvivorColors = {
-  "background-100": "#ffffff",
-  "background-200": "#f6f8fb",
-  "background-300": "#e0e7f0",
+  "background-100": "#f6f3ec",
+  "background-200": "#fffdf8",
+  "background-300": "#f2ede3",
 
-  "gray-200": "#edf1f6",
-  "gray-600": "#586c84",
-  "gray-700": "#556982",
-  "gray-900": "#43566f",
-  "gray-1000": "#10243f",
+  "gray-200": "#e3ddd0",
+  "gray-600": "#4a5463",
+  "gray-700": "#4a5463",
+  "gray-900": "#34445a",
+  "gray-1000": "#13233a",
 
-  "gray-alpha-400": "#10192824",
-  "gray-alpha-500": "#10192836",
+  "gray-alpha-400": "#13233a24",
+  "gray-alpha-500": "#13233a36",
 
-  "brand-600": "#dca73e",
-  "brand-700": "#785000",
+  "brand-600": "#34445a",
+  "brand-700": "#474889",
 
-  "blue-700": "#0066cc",
+  "blue-700": "#4f4fa8",
 
-  "red-100": "#fef2f2",
-  "red-400": "#fca5a5",
-  "red-700": "#b91c1c",
+  "red-100": "#fbe7ea",
+  "red-400": "#e3a6b0",
+  "red-700": "#a82239",
 
-  "amber-100": "#fffbeb",
-  "amber-400": "#fcd34d",
-  "amber-600": "#d97706",
-  "amber-700": "#b45309",
+  "amber-100": "#fdf0dc",
+  "amber-400": "#e7c58a",
+  "amber-600": "#764e00",
+  "amber-700": "#764e00",
 
-  "green-100": "#f0fdf4",
-  "green-300": "#bbf7d0",
-  "green-400": "#86efac",
-  "green-700": "#16a34a",
-  "green-800": "#15803d",
+  "green-100": "#e0f5ec",
+  "green-300": "#9adbc4",
+  "green-400": "#9adbc4",
+  "green-700": "#00654a",
+  "green-800": "#00654a",
 
-  "purple-700": "#9333ea",
+  "purple-700": "#6d4fa8",
 };
 
 /**

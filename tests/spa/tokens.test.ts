@@ -256,7 +256,7 @@ describe("DESIGN.md theme and version contract", () => {
   test("dotted version, matching change-note, dark default, manual toggle", async () => {
     const fm = await loadFrontmatter();
     const version = String(fm.version);
-    expect(version).toBe("0.6");
+    expect(version).toBe("0.7");
     expect(version).toMatch(/^\d+\.\d+(?:\.\d+)?$/);
     expect(fm.description).toContain(`v${version}`);
     expect(fm.defaultTheme).toBe("dark");
@@ -377,21 +377,14 @@ describe("Appendix A contrast dispositions (D16)", () => {
     }
   });
 
-  test("tone solid pairs: dark passes on page; light keeps only success/warn exceptions and labels accent with on-brand", async () => {
+  test("tone solid pairs clear the 4.5 text bar on page in both themes, with accent labelled by on-brand", async () => {
     const fm = await loadFrontmatter();
-    for (const meaning of ["neutral", "accent", "success", "warn", "danger"]) {
-      const dark = fm.themes.dark.colors;
-      expect(ratio(dark["surface-page"]!, dark[`tone-${meaning}-solid`]!), `dark ${meaning} solid`).toBeGreaterThanOrEqual(4.5);
-    }
-    const light = fm.themes.light.colors;
-    for (const meaning of ["neutral", "danger"]) {
-      expect(ratio(light["surface-page"]!, light[`tone-${meaning}-solid`]!), `light ${meaning} solid`).toBeGreaterThanOrEqual(4.5);
-    }
-    expect(ratio(light["on-brand"]!, light["tone-accent-solid"]!), "light on-brand on accent solid").toBeGreaterThanOrEqual(4.5);
-    for (const meaning of ["success", "warn"]) {
-      const r = ratio(light["surface-page"]!, light[`tone-${meaning}-solid`]!);
-      expect(r, `light ${meaning} solid`).toBeLessThan(4.5);
-      expect(r, `light ${meaning} solid`).toBeGreaterThanOrEqual(3);
+    for (const theme of THEMES) {
+      const c = fm.themes[theme].colors;
+      for (const meaning of ["neutral", "accent", "success", "warn", "danger"]) {
+        expect(ratio(c["surface-page"]!, c[`tone-${meaning}-solid`]!), `${theme} ${meaning} solid`).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(ratio(c["on-brand"]!, c["tone-accent-solid"]!), `${theme} on-brand on accent solid`).toBeGreaterThanOrEqual(4.5);
     }
   });
 

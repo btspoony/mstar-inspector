@@ -28,7 +28,7 @@ describe("chart fill contrast", () => {
         CHART_CONTRAST_MIN,
       );
     }
-    expect(measure("dark", "chart-5", "surface-inset")).toBeCloseTo(4.202, 2);
+    expect(measure("dark", "chart-5", "surface-inset")).toBeCloseTo(4.028, 2);
   });
 
   test("a muted fill fails the check — the mutated input the gate exits non-zero on", () => {
@@ -50,7 +50,7 @@ describe("chart fill contrast", () => {
   });
 
   test("the thin pairs are measured, so an eroding margin is a visible diff", () => {
-    expect(measure("light", "chart-3", "surface-page")).toBeCloseTo(3.921, 2);
-    expect(measure("dark", "chart-5", "surface-page")).toBeCloseTo(5.092, 2);
+    expect(measure("light", "chart-3", "surface-page")).toBeCloseTo(4.531, 2);
+    expect(measure("dark", "chart-5", "surface-page")).toBeCloseTo(5.380, 2);
   });
 });
