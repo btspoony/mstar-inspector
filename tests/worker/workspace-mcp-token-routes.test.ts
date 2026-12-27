@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import "../helpers/cloudflare-workers-mock";
 import worker from "../../src/worker/index";
 import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import { mintWorkspaceMcpToken } from "../../src/store/workspace-mcp-tokens";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, type TestD1 } from "../store/helpers";
 import { withSpaAssets } from "../helpers/spa";
@@ -143,6 +144,32 @@ async function revokeToken(
   );
 }
 
+function seedSubscription(db: TestD1, workspaceId: string, planId: string): void {
+  seed(
+    db,
+    `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+     VALUES (?, ?, 'active', '2026-10-24T00:00:00.000Z', '2026-10-24T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
+    workspaceId,
+    planId,
+  );
+}
+
+async function seedLegacyToken(
+  db: TestD1,
+  workspaceId: string,
+  label: string,
+): Promise<{ id: string; secret: string }> {
+  const minted = await mintWorkspaceMcpToken(db, {
+    workspaceId,
+    label,
+    createdBy: "owner-user",
+    now: new Date().toISOString(),
+    masterKey: TEST_ENCRYPTION_KEY,
+  });
+  if (minted.kind !== "ok") throw new Error(`mint failed: ${minted.kind}`);
+  return { id: minted.token.id, secret: minted.secret };
+}
+
 async function mcpPing(db: TestD1, secret: string): Promise<Response> {
   return worker.fetch(
     new Request("https://worker.local/mcp", {
@@ -163,7 +190,7 @@ describe("workspace settings MCP token routes", () => {
 
     const initial = await listTokens(db, "acme", "owner-user");
     expect(initial.status).toBe(200);
-    expect(await initial.json()).toEqual({ tokens: [] });
+    expect(await initial.json()).toEqual({ tokens: [], mcp_allowed: true, plan_id: "unlimited" });
 
     const created = await createToken(
       db,
@@ -246,7 +273,7 @@ describe("workspace settings MCP token routes", () => {
     expect((await revokeToken(db, "acme", "owner-user", "not-a-uuid")).status).toBe(400);
 
     const listed = await listTokens(db, "acme", "owner-user");
-    expect(await listed.json()).toEqual({ tokens: [] });
+    expect(await listed.json()).toEqual({ tokens: [], mcp_allowed: true, plan_id: "unlimited" });
   });
 
   test("the 11th active token returns 409 mcp_token_limit_reached", async () => {
@@ -332,6 +359,108 @@ describe("workspace settings MCP token routes", () => {
     expect(await res.json()).toEqual({ error: "mcp_unconfigured" });
 
     const listed = await listTokens(db, "acme", "owner-user", env);
-    expect(await listed.json()).toEqual({ tokens: [] });
+    expect(await listed.json()).toEqual({ tokens: [], mcp_allowed: true, plan_id: "unlimited" });
+  });
+
+  test("saas free GET reports mcp_allowed false and still lists a legacy token", async () => {
+    const { db } = fixture();
+    const saas = envFor(db, { DEPLOYMENT_MODE: "saas" });
+
+    const empty = await listTokens(db, "acme", "owner-user", saas);
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toEqual({ tokens: [], mcp_allowed: false, plan_id: "free" });
+
+    const legacy = await seedLegacyToken(db, "ws-acme", "legacy");
+    const listed = await listTokens(db, "acme", "owner-user", saas);
+    expect(listed.status).toBe(200);
+    const body = (await listed.json()) as {
+      tokens: Array<Record<string, unknown>>;
+      mcp_allowed: boolean;
+      plan_id: string;
+    };
+    expect(body.mcp_allowed).toBe(false);
+    expect(body.plan_id).toBe("free");
+    expect(body.tokens).toHaveLength(1);
+    expect(body.tokens[0]).toMatchObject({ id: legacy.id, label: "legacy", revokedAt: null });
+  });
+
+  test("saas free POST is refused with mcp_requires_pro and mints no row", async () => {
+    const { db } = fixture();
+    const saas = envFor(db, { DEPLOYMENT_MODE: "saas" });
+    const countRows = (): number => {
+      const row = db.raw.prepare("SELECT COUNT(*) AS count FROM workspace_mcp_tokens").get();
+      if (row === null || typeof row !== "object" || !("count" in row) || typeof row.count !== "number") {
+        throw new Error("unexpected count row");
+      }
+      return row.count;
+    };
+
+    expect(countRows()).toBe(0);
+    const res = await createToken(db, "acme", "owner-user", JSON.stringify({ label: "x" }), saas);
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toEqual({ error: "mcp_requires_pro" });
+    expect(body).not.toHaveProperty("secret");
+    expect(countRows()).toBe(0);
+  });
+
+  test("saas free DELETE still revokes a legacy token", async () => {
+    const { db } = fixture();
+    const saas = envFor(db, { DEPLOYMENT_MODE: "saas" });
+    const legacy = await seedLegacyToken(db, "ws-acme", "legacy");
+
+    const res = await revokeToken(db, "acme", "owner-user", legacy.id, saas);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { token: Record<string, unknown> };
+    expect(body.token.id).toBe(legacy.id);
+    expect(typeof body.token.revokedAt).toBe("string");
+    const row = db.raw
+      .query("SELECT revoked_at FROM workspace_mcp_tokens WHERE id = ?")
+      .get(legacy.id);
+    expect(row !== null && typeof row === "object" && "revoked_at" in row ? row.revoked_at : null).not.toBeNull();
+  });
+
+  test("saas pro POST mints a token and GET reports mcp_allowed true", async () => {
+    const { db } = fixture();
+    seedSubscription(db, "ws-acme", "pro");
+    const saas = envFor(db, { DEPLOYMENT_MODE: "saas" });
+
+    const created = await createToken(
+      db,
+      "acme",
+      "owner-user",
+      JSON.stringify({ label: "pro-token" }),
+      saas,
+    );
+    expect(created.status).toBe(201);
+    const createdBody = (await created.json()) as {
+      token: Record<string, unknown>;
+      secret: string;
+    };
+    expect(typeof createdBody.secret).toBe("string");
+    expect(createdBody.secret.length).toBeGreaterThan(0);
+    expect(createdBody.token.label).toBe("pro-token");
+
+    const listed = await listTokens(db, "acme", "owner-user", saas);
+    expect(listed.status).toBe(200);
+    const listedBody = (await listed.json()) as {
+      tokens: Array<Record<string, unknown>>;
+      mcp_allowed: boolean;
+      plan_id: string;
+    };
+    expect(listedBody.mcp_allowed).toBe(true);
+    expect(listedBody.plan_id).toBe("pro");
+    expect(listedBody.tokens).toHaveLength(1);
+    expect(listedBody.tokens[0]?.id).toBe(createdBody.token.id);
+  });
+
+  test("saas unlimited GET reports mcp_allowed true", async () => {
+    const { db } = fixture();
+    seedSubscription(db, "ws-acme", "unlimited");
+    const saas = envFor(db, { DEPLOYMENT_MODE: "saas" });
+
+    const listed = await listTokens(db, "acme", "owner-user", saas);
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({ tokens: [], mcp_allowed: true, plan_id: "unlimited" });
   });
 });

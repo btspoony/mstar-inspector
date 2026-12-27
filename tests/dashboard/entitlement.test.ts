@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   checkEntitlement,
   decodeWorkspacePlanRows,
+  isMcpAllowedForPlan,
   resolveWorkspacePlan,
   resolveWorkspacePlans,
   workspacePlanStatement,
@@ -471,5 +472,21 @@ describe("the shared-bot refusal copy", () => {
       "This target was not created on the shared bot. The shared bot is not included in this workspace's plan (free). Move the workspace to a plan that includes the shared bot and try again.",
     );
     expect(t("zh_CN", "targets.addDialog.sharedBotNotInPlan", { plan: "free" })).toContain("free");
+  });
+});
+
+describe("isMcpAllowedForPlan", () => {
+  test("self-hosted allows every plan id, including free, null and undefined", () => {
+    for (const planId of ["free", null, undefined, "pro", "unlimited"]) {
+      expect(isMcpAllowedForPlan(planId, "self-hosted"), String(planId)).toBe(true);
+    }
+  });
+
+  test("saas allows paid plans and refuses free, null and undefined", () => {
+    expect(isMcpAllowedForPlan("pro", "saas")).toBe(true);
+    expect(isMcpAllowedForPlan("unlimited", "saas")).toBe(true);
+    expect(isMcpAllowedForPlan("free", "saas")).toBe(false);
+    expect(isMcpAllowedForPlan(null, "saas")).toBe(false);
+    expect(isMcpAllowedForPlan(undefined, "saas")).toBe(false);
   });
 });

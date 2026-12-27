@@ -14,6 +14,7 @@ import {
   listWorkspaceMcpTokens,
   mintWorkspaceMcpToken,
   revokeWorkspaceMcpToken,
+  touchWorkspaceMcpTokenLastUsed,
 } from "../../src/store/workspace-mcp-tokens";
 import {
   applyMigration,
@@ -761,6 +762,98 @@ describe("workspace MCP token authentication", () => {
     if (auth.kind !== "ok") throw new Error("expected ok");
     expect(auth.tokenId).toBe(minted.token.id);
     expect(auth.lastUsedAt).toBe(LATER);
+    expect(tokenRows(db)[0]!.last_used_at).toBeNull();
+  });
+});
+
+describe("workspace MCP token last_used_at touching", () => {
+  test("touchLastUsed: false returns the stored lastUsedAt and leaves the row untouched", async () => {
+    const db = createMigratedTestD1();
+    const minted = await mint(db, "default", "primary", NOW);
+    if (minted.kind !== "ok") throw new Error("expected ok");
+
+    const first = await authenticateWorkspaceMcpToken(db, {
+      token: minted.secret,
+      masterKey: MASTER_KEY,
+      now: LATER,
+      touchLastUsed: false,
+    });
+    expect(first.kind).toBe("ok");
+    if (first.kind !== "ok") throw new Error("expected ok");
+    expect(first.lastUsedAt).toBeNull();
+    expect(tokenRows(db)[0]!.last_used_at).toBeNull();
+
+    db.raw
+      .prepare("UPDATE workspace_mcp_tokens SET last_used_at = ? WHERE id = ?")
+      .run(NOW, minted.token.id);
+    const staleAt = "2026-12-22T11:00:00.000Z";
+    const second = await authenticateWorkspaceMcpToken(db, {
+      token: minted.secret,
+      masterKey: MASTER_KEY,
+      now: staleAt,
+      touchLastUsed: false,
+    });
+    expect(second.kind).toBe("ok");
+    if (second.kind !== "ok") throw new Error("expected ok");
+    expect(second.lastUsedAt).toBe(NOW);
+    expect(tokenRows(db)[0]!.last_used_at).toBe(NOW);
+  });
+
+  test("touchWorkspaceMcpTokenLastUsed updates when unset or stale and throttles within 60 seconds", async () => {
+    const db = createMigratedTestD1();
+    const minted = await mint(db, "default", "primary", NOW);
+    if (minted.kind !== "ok") throw new Error("expected ok");
+
+    const firstAt = "2026-12-22T10:00:10.000Z";
+    await touchWorkspaceMcpTokenLastUsed(db, {
+      tokenId: minted.token.id,
+      now: firstAt,
+      lastUsedAt: null,
+    });
+    expect(tokenRows(db)[0]!.last_used_at).toBe(firstAt);
+
+    const withinWindow = "2026-12-22T10:00:40.000Z";
+    await touchWorkspaceMcpTokenLastUsed(db, {
+      tokenId: minted.token.id,
+      now: withinWindow,
+      lastUsedAt: firstAt,
+    });
+    expect(tokenRows(db)[0]!.last_used_at).toBe(firstAt);
+
+    const afterWindow = "2026-12-22T10:01:10.000Z";
+    await touchWorkspaceMcpTokenLastUsed(db, {
+      tokenId: minted.token.id,
+      now: afterWindow,
+      lastUsedAt: firstAt,
+    });
+    expect(tokenRows(db)[0]!.last_used_at).toBe(afterWindow);
+  });
+
+  test("touchWorkspaceMcpTokenLastUsed swallows a failing DB write", async () => {
+    const db = createMigratedTestD1();
+    const minted = await mint(db, "default", "primary", NOW);
+    if (minted.kind !== "ok") throw new Error("expected ok");
+
+    const failingDb: D1Like = {
+      prepare(): D1StatementLike {
+        const failing: D1StatementLike = {
+          bind: () => failing,
+          first: () => Promise.reject(new Error("read unavailable")),
+          all: () => Promise.reject(new Error("read unavailable")),
+          run: () => Promise.reject(new Error("write unavailable")),
+        };
+        return failing;
+      },
+      batch: () => Promise.reject(new Error("batch unavailable")),
+    };
+
+    await expect(
+      touchWorkspaceMcpTokenLastUsed(failingDb, {
+        tokenId: minted.token.id,
+        now: LATER,
+        lastUsedAt: null,
+      }),
+    ).resolves.toBeUndefined();
     expect(tokenRows(db)[0]!.last_used_at).toBeNull();
   });
 });
