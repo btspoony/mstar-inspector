@@ -58,6 +58,10 @@ export type AtelierU1Measure = {
   sidebarCollapsed: boolean;
   sidebarReviewingCountVisible: boolean;
   searchPlaceholderTruncated: boolean;
+  topbarHeight: number;
+  breadcrumbVisible: boolean;
+  pulseVisible: boolean;
+  activeTabVisible: boolean;
 };
 
 declare global {
@@ -134,6 +138,32 @@ export function isSearchPlaceholderTruncated(input: HTMLInputElement | null): bo
   return ctx.measureText(input.placeholder).width > contentWidth + 1;
 }
 
+function isRenderedWithin(
+  el: Element | null,
+  doc: Document,
+  clipTo: Element | null = null,
+): boolean {
+  if (el === null) return false;
+  const win = doc.defaultView;
+  const cs = win?.getComputedStyle(el);
+  if (cs?.display === "none" || cs?.visibility === "hidden") return false;
+  for (let node: Element | null = el; node !== null; node = node.parentElement) {
+    if (node.classList.contains("hidden")) return false;
+  }
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0 && rect.left === 0 && rect.top === 0) return true;
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  const vw = win?.innerWidth ?? Number.POSITIVE_INFINITY;
+  if (rect.left < -0.5 || rect.right > vw + 0.5) return false;
+  if (clipTo !== null) {
+    const clip = clipTo.getBoundingClientRect();
+    if (clip.width > 0 && (rect.left < clip.left - 0.5 || rect.right > clip.right + 0.5)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
   const root = doc.documentElement;
   const win = doc.defaultView ?? null;
@@ -183,6 +213,9 @@ export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
   const countBadge = sidebar?.querySelector('[data-slot="nav-reviewing-count"]');
   const countRect = countBadge?.getBoundingClientRect();
   const searchInput = doc.querySelector<HTMLInputElement>('input[type="search"]');
+  const breadcrumbEl = doc.querySelector('[data-slot="topbar-breadcrumb"]');
+  const topbarEl = breadcrumbEl?.closest("header") ?? doc.querySelector("header");
+  const activeTabEl = doc.querySelector('[role="tab"][aria-selected="true"]');
 
   return {
     documentOverflow: Math.max(0, root.scrollWidth - root.clientWidth),
@@ -209,6 +242,14 @@ export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
       !countBadge.classList.contains("sr-only") &&
       (sidebarRect?.width === 0 || (countRect?.width ?? 0) > 0),
     searchPlaceholderTruncated: isSearchPlaceholderTruncated(searchInput),
+    topbarHeight: topbarEl?.getBoundingClientRect().height ?? 0,
+    breadcrumbVisible: isRenderedWithin(breadcrumbEl, doc, topbarEl),
+    pulseVisible: isRenderedWithin(doc.querySelector('[data-slot="reviewing-pulse"]'), doc),
+    activeTabVisible: isRenderedWithin(
+      activeTabEl,
+      doc,
+      activeTabEl?.closest('[role="tablist"]') ?? null,
+    ),
   };
 }
 
@@ -499,6 +540,7 @@ export function installAtelierU1Environment(search: string): {
     const url = new URL(raw, "http://127.0.0.1");
     const path = url.pathname;
     if (path.endsWith("/api/pull-requests")) {
+      if (config.scenario === "member-readonly") return json({ error: "forbidden" }, 403);
       const repoParam = url.searchParams.get("repo");
       const pull_requests = repoParam
         ? allRows.filter((row) => `${row.owner}/${row.repo}` === repoParam || row.repo === repoParam)
@@ -596,7 +638,7 @@ export function AtelierU1HarnessApp({ boot, config }: { boot: SpaBoot; config: A
   let body: ReactNode;
   switch (config.view) {
     case "queue":
-      body = <QueueStreamFixture locale={boot.locale} scenario={config.scenario} />;
+      body = <PrQueuePage boot={boot} />;
       break;
     case "queue-detail":
       body = <PrQueuePage boot={boot} />;

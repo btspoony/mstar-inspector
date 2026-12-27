@@ -198,6 +198,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(trigger?.textContent).toContain("Acme");
 
     expect(breadcrumbOf(shell)?.textContent).toContain("PR 队列");
+    expect(breadcrumbOf(shell)?.classList.contains("hidden")).toBe(false);
     expect(sidebarOf(shell)?.getAttribute("data-collapsed")).toBe("false");
     const labels = [...shell.container.querySelectorAll('[data-slot="sidebar-group-label"]')].map((n) => n.textContent);
     expect(labels).toEqual(["Review", "Configure"]);
@@ -299,6 +300,7 @@ describe("Atelier topbar and grouped sidebar", () => {
 
     const pulse = shell.container.querySelector('[data-slot="reviewing-pulse"]');
     expect(pulse).not.toBeNull();
+    expect(pulse?.classList.contains("hidden")).toBe(false);
     expect(pulse?.textContent).toContain("1");
     expect(shell.requested.some((url) => url.includes("/dashboard/acme/api/pull-requests"))).toBe(true);
     expect(shell.container.querySelector('[data-slot="nav-reviewing-count"]')?.textContent).toBe("1");

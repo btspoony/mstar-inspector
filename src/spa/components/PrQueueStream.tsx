@@ -93,6 +93,26 @@ function isButtonTarget(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest("button, a") !== null;
 }
 
+const QUEUE_COLUMN_WIDTH = {
+  state: "xl:w-16",
+  reviewing: "xl:w-40",
+  round: "xl:w-12",
+  severity: "xl:w-40",
+  verdict: "xl:w-28",
+  lastSeen: "xl:w-24",
+  failures: "xl:w-12",
+} as const;
+
+const QUEUE_HEADER_COLUMNS = [
+  { key: "state", labelKey: "pullRequests.columnState" },
+  { key: "reviewing", labelKey: "pullRequests.columnReviewing" },
+  { key: "round", labelKey: "pullRequests.columnRound" },
+  { key: "severity", labelKey: "pullRequests.filterSeverity" },
+  { key: "verdict", labelKey: "pullRequests.columnVerdict" },
+  { key: "lastSeen", labelKey: "pullRequests.columnLastSeen" },
+  { key: "failures", labelKey: "pullRequests.columnFailures" },
+] as const;
+
 function verdictClass(verdict: string): string {
   const tone = verdictTone(verdict);
   if (tone === "success") return "text-(--tone-success-fg)";
@@ -272,21 +292,25 @@ export function PrQueueStream({
       {suppressResults ? null : (
         <>
       <div
-        aria-hidden="true"
         data-slot="queue-column-header"
-        className="hidden items-center gap-3 px-2 text-xs whitespace-nowrap text-(--text-faint) xl:flex"
+        className="hidden min-w-0 items-center gap-3 px-2 text-xs whitespace-nowrap text-(--text-faint) xl:flex"
       >
-        <span className="min-w-0 flex-1 truncate">{t(locale, "pullRequests.columnPr")}</span>
+        <span data-column="pr" className="min-w-0 flex-1 truncate">{t(locale, "pullRequests.columnPr")}</span>
         <div className="flex shrink-0 items-center gap-3">
-          <span className="w-16 shrink-0">{t(locale, "pullRequests.columnState")}</span>
-          <span className="w-40 shrink-0"></span>
-          <span className="w-8 shrink-0"></span>
-          <span className="w-40 shrink-0">{t(locale, "pullRequests.filterSeverity")}</span>
-          <span className="w-28 shrink-0">{t(locale, "pullRequests.columnVerdict")}</span>
-          <span className="hidden w-24 shrink-0 text-right xl:block">
-            {t(locale, "pullRequests.columnLastSeen")}
-          </span>
-          <span className="w-12 shrink-0 text-right">{t(locale, "pullRequests.columnFailures")}</span>
+          {QUEUE_HEADER_COLUMNS.map((col) => (
+            <span
+              key={col.key}
+              data-column={col.key}
+              title={t(locale, col.labelKey)}
+              className={cn(
+                "block shrink-0 truncate",
+                QUEUE_COLUMN_WIDTH[col.key],
+                col.key === "failures" ? "text-right" : "text-left",
+              )}
+            >
+              {t(locale, col.labelKey)}
+            </span>
+          ))}
         </div>
       </div>
 
@@ -374,6 +398,7 @@ export function PrQueueStream({
                     >
                       <div
                         data-slot="queue-line-1"
+                        data-column="pr"
                         className="flex min-w-0 flex-nowrap items-center gap-2 xl:flex-1"
                       >
                         <span
@@ -417,7 +442,7 @@ export function PrQueueStream({
                         data-slot="queue-line-2"
                         className="flex min-w-0 flex-nowrap items-center gap-1.5 text-xs xl:ml-auto xl:shrink-0 xl:gap-3"
                       >
-                        <span className="flex shrink-0 items-center whitespace-nowrap xl:w-16">
+                        <span data-column="state" className={cn("flex shrink-0 items-center whitespace-nowrap", QUEUE_COLUMN_WIDTH.state)}>
                           <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
                         </span>
                         {row.reviewing.state === "unknown" ? (
@@ -430,10 +455,10 @@ export function PrQueueStream({
                             <span className="sr-only">{t(locale, "pullRequests.reviewingUnknown")}</span>
                           </span>
                         ) : null}
-                        <span className="hidden shrink-0 items-center overflow-hidden whitespace-nowrap xl:inline-flex xl:w-40">
+                        <span data-column="reviewing" className={cn("hidden shrink-0 items-center overflow-hidden whitespace-nowrap xl:inline-flex", QUEUE_COLUMN_WIDTH.reviewing)}>
                           <ReviewingBadge locale={locale} reviewing={row.reviewing} />
                         </span>
-                        <span className="hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums md:block xl:w-8">
+                        <span data-column="round" className={cn("hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums md:block", QUEUE_COLUMN_WIDTH.round)}>
                           {round !== null ? (
                             <span data-slot="queue-round">{`R${round}`}</span>
                           ) : (
@@ -442,7 +467,7 @@ export function PrQueueStream({
                             </span>
                           )}
                         </span>
-                        <span className="flex shrink-0 items-center whitespace-nowrap xl:w-40">
+                        <span data-column="severity" className={cn("flex shrink-0 items-center whitespace-nowrap", QUEUE_COLUMN_WIDTH.severity)}>
                           {severityParts.length > 0 ? (
                             <span
                               data-slot="queue-severity"
@@ -473,8 +498,10 @@ export function PrQueueStream({
                         </span>
                         <span
                           data-slot="queue-verdict"
+                          data-column="verdict"
                           className={cn(
-                            "shrink-0 truncate font-mono text-xs whitespace-nowrap xl:w-28",
+                            "shrink-0 truncate font-mono text-xs whitespace-nowrap",
+                            QUEUE_COLUMN_WIDTH.verdict,
                             verdictClass(verdict),
                           )}
                         >
@@ -487,16 +514,19 @@ export function PrQueueStream({
                           )}
                         </span>
                         <span
-                          className="hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:block xl:w-24"
+                          data-column="lastSeen"
+                          className={cn("hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:block", QUEUE_COLUMN_WIDTH.lastSeen)}
                           title={row.last_seen_at}
                         >
                           {formatRelativeTime(row.last_seen_at, locale)}
                         </span>
                         <span
                           data-slot="queue-failures"
+                          data-column="failures"
                           title={t(locale, "pullRequests.columnFailures")}
                           className={cn(
-                            "shrink-0 text-right font-mono text-xs whitespace-nowrap tabular-nums xl:w-12",
+                            "shrink-0 text-right font-mono text-xs whitespace-nowrap tabular-nums",
+                            QUEUE_COLUMN_WIDTH.failures,
                             row.failure_count > 0 ? "text-(--tone-danger-fg)" : "text-(--text-muted)",
                           )}
                         >

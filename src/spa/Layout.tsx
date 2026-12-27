@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { Menu, Moon, PanelLeftClose, PanelLeftOpen, Sun } from "lucide-react";
+import { LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Sun } from "lucide-react";
 import { Button, Sheet, SheetTrigger, SidebarInset, SidebarProvider } from "@design-system";
 import { t } from "../i18n";
 import type { SpaBoot } from "./boot";
@@ -213,14 +213,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             tabIndex={-1}
             className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
           >
-            <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-(--border-subtle) bg-(--surface-shell) px-4">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+            <header className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
                 <SheetTrigger asChild>
                   <Button
                     type="button"
                     variant="ghost"
-                    size="icon"
-                    className="md:hidden"
+                    size="icon-sm"
+                    className="shrink-0 md:hidden"
                     aria-label={t(boot.locale, "nav.menuTrigger")}
                   >
                     <Menu aria-hidden="true" />
@@ -239,11 +239,13 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                 >
                   {sidebarCollapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
                 </Button>
-                <WorkspaceSwitcher model={switcher} boot={boot} />
+                <div className="w-20 min-w-0 shrink sm:w-32 md:w-28 lg:w-48 xl:w-64 [&_button]:w-full [&_button]:max-w-full">
+                  <WorkspaceSwitcher model={switcher} boot={boot} />
+                </div>
                 <nav
                   data-slot="topbar-breadcrumb"
                   aria-label={t(boot.locale, "nav.breadcrumbLabel")}
-                  className="hidden min-w-0 items-center gap-1.5 text-xs sm:flex md:text-sm"
+                  className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm"
                 >
                   {breadcrumb.map((segment, index) => (
                     <Fragment key={`${segment.label}-${index}`}>
@@ -256,14 +258,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                         <a
                           href={segment.href}
                           onClick={(event) => spaClick(segment.href ?? "", event)}
-                          className="truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+                          className="min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
                         >
                           {segment.label}
                         </a>
                       ) : (
                         <span
                           aria-current={segment.current ? "page" : undefined}
-                          className="truncate font-medium text-(--text-primary)"
+                          className="min-w-0 truncate font-medium text-(--text-primary)"
                         >
                           {segment.label}
                         </span>
@@ -272,22 +274,26 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   ))}
                 </nav>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
                 {canManage && reviewingCount > 0 ? (
                   <span
                     data-slot="reviewing-pulse"
-                    className="hidden shrink-0 items-center gap-1.5 text-xs text-(--tone-accent-fg) sm:inline-flex"
+                    title={t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
+                    className="inline-flex max-w-24 shrink-0 items-center gap-1 text-xs text-(--tone-accent-fg) sm:max-w-none sm:gap-1.5"
                   >
                     <span
                       aria-hidden="true"
-                      className="size-1.5 animate-pulse rounded-full bg-(--tone-accent-solid) motion-reduce:animate-none"
+                      className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-accent-solid) motion-reduce:animate-none"
                     />
-                    <span className="tabular-nums">
+                    <span className="truncate tabular-nums sm:hidden">
+                      {t(boot.locale, "nav.reviewingShort", { count: reviewingCount })}
+                    </span>
+                    <span className="hidden truncate tabular-nums sm:inline">
                       {t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
                     </span>
                   </span>
                 ) : null}
-                <Button type="button" variant="ghost" size="sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
+                <Button type="button" variant="ghost" size="sm" className="px-1.5 has-[>svg]:px-1.5 sm:px-3 sm:has-[>svg]:px-2.5" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
                 <form
@@ -297,17 +303,18 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
                 >
                   <input type="hidden" name="locale" value={navbar.languageTarget} />
-                  <Button type="submit" variant="ghost" size="sm">
+                  <Button type="submit" variant="ghost" size="sm" className="px-1.5 text-xs sm:px-3 sm:text-sm">
                     {navbar.languageLabel}
                   </Button>
                 </form>
                 {navbar.accountLabel ? (
-                  <span className="hidden max-w-48 truncate text-sm text-muted-foreground sm:inline">{navbar.accountLabel}</span>
+                  <span className="hidden max-w-48 truncate text-sm text-muted-foreground xl:inline">{navbar.accountLabel}</span>
                 ) : null}
                 {boot.login ? (
-                  <Button asChild variant="ghost" size="sm">
-                    <a href="/dashboard/logout" onClick={() => clearQueryCache()}>
-                      {navbar.logoutLabel}
+                  <Button asChild variant="ghost" size="sm" className="px-1.5 has-[>svg]:px-1.5 sm:px-3 sm:has-[>svg]:px-2.5">
+                    <a href="/dashboard/logout" aria-label={navbar.logoutLabel} onClick={() => clearQueryCache()}>
+                      <LogOut aria-hidden="true" className="sm:hidden" />
+                      <span className="hidden sm:inline">{navbar.logoutLabel}</span>
                     </a>
                   </Button>
                 ) : null}

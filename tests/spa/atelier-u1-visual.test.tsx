@@ -22,9 +22,12 @@ const htmlPath = join(import.meta.dir, "atelier-u1-visual.html");
 
 function expectStableMeasureShape(measure: AtelierU1Measure): void {
   expect(Object.keys(measure).sort()).toEqual([
+    "activeTabVisible",
+    "breadcrumbVisible",
     "containerOverflows",
     "documentOverflow",
     "memberMetaOverlapCount",
+    "pulseVisible",
     "queueRailsInFirstLine",
     "queueRowLineCounts",
     "reviewingCount",
@@ -32,7 +35,12 @@ function expectStableMeasureShape(measure: AtelierU1Measure): void {
     "sidebarCollapsed",
     "sidebarReviewingCountVisible",
     "sidebarWidth",
+    "topbarHeight",
   ]);
+  expect(typeof measure.topbarHeight).toBe("number");
+  expect(typeof measure.breadcrumbVisible).toBe("boolean");
+  expect(typeof measure.pulseVisible).toBe("boolean");
+  expect(typeof measure.activeTabVisible).toBe("boolean");
   expect(typeof measure.documentOverflow).toBe("number");
   expect(typeof measure.reviewingCount).toBe("number");
   expect(Array.isArray(measure.queueRowLineCounts)).toBe(true);
@@ -138,6 +146,8 @@ describe("atelier-u1 visual harness contract", () => {
         expect(measure.sidebarWidth).toBe(0);
         expect(measure.queueRowLineCounts.every((count) => Number.isInteger(count) && count >= 1)).toBe(true);
 
+        expect(measure.breadcrumbVisible).toBe(true);
+        expect(measure.pulseVisible).toBe(true);
         if (view === "queue") {
           expect(measure.reviewingCount).toBe(2);
           expect(measure.queueRowLineCounts.length).toBe(6);
@@ -152,6 +162,26 @@ describe("atelier-u1 visual harness contract", () => {
           expect(groups).toEqual(["reviewing", "attention", "ready"]);
           expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
           expect(document.querySelector('[role="navigation"]')).not.toBeNull();
+          expect(document.querySelector('[data-slot="page-header-title"]')?.textContent).toBe(
+            t("en", "pullRequests.queueTitle"),
+          );
+          const subtitle = document.querySelector('[data-slot="page-header-subtitle"]')?.textContent ?? "";
+          expect(subtitle).toContain("Atelier Synth Workspace");
+          expect(subtitle).toContain("6");
+          expect(subtitle).toContain("2");
+          const headerLabels = [
+            ...document.querySelectorAll('[data-slot="queue-column-header"] [data-column]'),
+          ].map((el) => el.textContent?.trim());
+          expect(headerLabels).toEqual([
+            t("en", "pullRequests.columnPr"),
+            t("en", "pullRequests.columnState"),
+            t("en", "pullRequests.columnReviewing"),
+            t("en", "pullRequests.columnRound"),
+            t("en", "pullRequests.filterSeverity"),
+            t("en", "pullRequests.columnVerdict"),
+            t("en", "pullRequests.columnLastSeen"),
+            t("en", "pullRequests.columnFailures"),
+          ]);
         } else if (view === "queue-detail") {
           expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent).toContain("#418");
           expect(container.textContent ?? "").toContain("Add workspace billing export filter");
@@ -165,6 +195,7 @@ describe("atelier-u1 visual harness contract", () => {
             (tab) => tab.getAttribute("aria-selected") === "true",
           );
           expect(selectedTab?.textContent).toBe(t("en", "workspace.tabMembers"));
+          expect(measure.activeTabVisible).toBe(true);
           expect(container.textContent ?? "").toContain("synth-morgan");
           expect(container.querySelectorAll("h1").length).toBe(1);
         } else if (view === "legacy-members") {
@@ -176,6 +207,38 @@ describe("atelier-u1 visual harness contract", () => {
         env.restore();
         cleanup();
       }
+    }
+  }, 30_000);
+
+  test("member-readonly scenario answers 403 and hides pulse, sidebar count, and live rows", async () => {
+    const { win, cleanup } = installDom("http://localhost/tests/spa/atelier-u1-visual.html");
+    const env = installAtelierU1Environment(
+      "?view=queue&theme=light&locale=en&viewport=375x812&scenario=member-readonly",
+    );
+    await initLocaleMessages(env.boot.locale, "workspace");
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(<AtelierU1HarnessApp boot={env.boot} config={env.config} />);
+      });
+      for (let tick = 0; tick < 8; tick += 1) {
+        await act(async () => Bun.sleep(5));
+      }
+      const measure = window.__ATELIER_U1_HARNESS__!.measure();
+      expect(measure.pulseVisible).toBe(false);
+      expect(document.querySelector('[data-slot="reviewing-pulse"]')).toBeNull();
+      expect(document.querySelector('[data-slot="nav-reviewing-count"]')).toBeNull();
+      expect(measure.reviewingCount).toBe(0);
+      expect(document.querySelectorAll("[data-row-key]").length).toBe(0);
+      expect(container.textContent).toContain(t("en", "pullRequests.forbiddenTitle"));
+      expect(measure.breadcrumbVisible).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      env.restore();
+      cleanup();
     }
   }, 30_000);
 });

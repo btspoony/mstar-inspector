@@ -442,14 +442,47 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(headerClasses).toContain("hidden");
       expect(headerClasses).not.toContain("lg:flex");
       expect(headerClasses).not.toContain("md:flex");
-      for (const widthClass of ["w-16", "w-8", "w-40", "w-28", "w-24", "w-12"]) {
-        expect(header?.querySelectorAll(`.${widthClass}`).length).toBeGreaterThan(0);
+      const headerCells = [...(header?.querySelectorAll("[data-column]") ?? [])];
+      expect(headerCells.map((cell) => cell.getAttribute("data-column"))).toEqual([
+        "pr",
+        "state",
+        "reviewing",
+        "round",
+        "severity",
+        "verdict",
+        "lastSeen",
+        "failures",
+      ]);
+      expect(headerCells.map((cell) => cell.textContent?.trim())).toEqual([
+        t("en", "pullRequests.columnPr"),
+        t("en", "pullRequests.columnState"),
+        t("en", "pullRequests.columnReviewing"),
+        t("en", "pullRequests.columnRound"),
+        t("en", "pullRequests.filterSeverity"),
+        t("en", "pullRequests.columnVerdict"),
+        t("en", "pullRequests.columnLastSeen"),
+        t("en", "pullRequests.columnFailures"),
+      ]);
+      const expectedWidths: Record<string, string> = {
+        state: "xl:w-16",
+        reviewing: "xl:w-40",
+        round: "xl:w-12",
+        severity: "xl:w-40",
+        verdict: "xl:w-28",
+        lastSeen: "xl:w-24",
+        failures: "xl:w-12",
+      };
+      const firstRowLine2 = container.querySelector('[data-row-key] [data-slot="queue-line-2"]');
+      for (const cell of headerCells.slice(1)) {
+        const col = cell.getAttribute("data-column") ?? "";
+        const classes = cell.className.split(/\s+/);
+        expect(classes).toContain(expectedWidths[col]!);
+        expect(classes).toContain("block");
+        const rowCell = firstRowLine2?.querySelector(`[data-column="${col}"]`);
+        expect(rowCell?.className.split(/\s+/)).toContain(expectedWidths[col]!);
       }
-      const headerLastSeen = [...(header?.querySelectorAll("span") ?? [])].find(
-        (el) => el.textContent === t("en", "pullRequests.columnLastSeen"),
-      );
-      expect(headerLastSeen?.className.split(/\s+/)).toContain("xl:block");
-      expect(headerLastSeen?.className.split(/\s+/)).not.toContain("lg:block");
+      const headerLastSeen = headerCells.find((el) => el.getAttribute("data-column") === "lastSeen");
+      expect(headerLastSeen?.textContent).toBe(t("en", "pullRequests.columnLastSeen"));
 
       const input = container.querySelector('input[type="search"]');
       expect(input?.className).toContain("w-72");
@@ -472,7 +505,7 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(classes).toContain("overflow-hidden");
       expect(classes).not.toContain("md:w-40");
       const roundCell = cell?.nextElementSibling;
-      expect(roundCell?.className.split(/\s+/)).toContain("xl:w-8");
+      expect(roundCell?.className.split(/\s+/)).toContain("xl:w-12");
       expect(roundCell?.textContent?.trim()).toBe("—");
     });
   });

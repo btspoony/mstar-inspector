@@ -64,6 +64,12 @@ describe("PrQueuePage", () => {
       expect(container.querySelector("h1")?.textContent).toBe(t("en", "pullRequests.queueTitle"));
       expect(calls.some((url) => url.startsWith("/dashboard/acme/api/pull-requests"))).toBe(true);
       expect(container.querySelector('[data-slot="pr-queue-stream"]')).not.toBeNull();
+      for (let tick = 0; tick < 8; tick += 1) {
+        await act(async () => {});
+      }
+      const subtitle = container.querySelector('[data-slot="page-header-subtitle"]')?.textContent ?? "";
+      expect(subtitle).toContain("acme");
+      expect(subtitle).toBe(t("en", "pullRequests.queueSubtitle", { workspace: "acme", count: 1, live: 0 }));
 
       const titleButton = [...container.querySelectorAll("button")].find(
         (b) => b.textContent === LIST_ROW.title,
@@ -87,6 +93,7 @@ describe("PrQueuePage", () => {
     );
     try {
       expect(container.textContent ?? "").toContain("Deep linked PR");
+      expect(container.querySelector('[data-slot="page-header"]')).toBeNull();
       let replaceCalls = 0;
       const originalReplace = win.history.replaceState.bind(win.history);
       win.history.replaceState = ((...args: Parameters<typeof win.history.replaceState>) => {
