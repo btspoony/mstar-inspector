@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   applyMigration,
   createMigratedTestD1,
@@ -1532,6 +1534,72 @@ function insertCatalogVersion(
     );
 }
 
+/** Split a migration into statements while keeping CREATE TRIGGER ... END intact. */
+function splitMigrationStatements(script: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let hasCode = false;
+  let quote: string | null = null;
+  let inTrigger = false;
+  let triggerDepth = 0;
+  for (let index = 0; index < script.length; index += 1) {
+    const char = script[index]!;
+    const next = script[index + 1];
+    if (quote !== null) {
+      current += char;
+      if (char === quote) {
+        if (next === quote) {
+          current += quote;
+          index += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (char === "-" && next === "-") {
+      const end = script.indexOf("\n", index);
+      const stop = end === -1 ? script.length : end;
+      current += script.slice(index, stop);
+      index = stop - 1;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === "`") {
+      quote = char;
+      hasCode = true;
+      current += char;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(char)) {
+      let end = index + 1;
+      while (end < script.length && /[A-Za-z_]/.test(script[end]!)) end += 1;
+      const word = script.slice(index, end);
+      if (/^create$/i.test(word) && /^\s+trigger\b/i.test(script.slice(end))) {
+        inTrigger = true;
+      } else if (inTrigger && /^begin$/i.test(word)) {
+        triggerDepth += 1;
+      } else if (inTrigger && /^end$/i.test(word)) {
+        triggerDepth -= 1;
+      }
+      current += word;
+      hasCode = true;
+      index = end - 1;
+      continue;
+    }
+    if (char === ";" && (!inTrigger || triggerDepth === 0)) {
+      if (hasCode) statements.push(current.trim());
+      current = "";
+      hasCode = false;
+      inTrigger = false;
+      continue;
+    }
+    if (!/\s/.test(char)) hasCode = true;
+    current += char;
+  }
+  if (hasCode) statements.push(current.trim());
+  return statements;
+}
+
 describe("0180 pro unlimited members and catalog sellability", () => {
   test("applies after 0179 with existing catalog rows, preserving rows and constraints", () => {
     const database = through0179();
@@ -1732,6 +1800,88 @@ describe("0180 pro unlimited members and catalog sellability", () => {
     ).toThrow(/plans is frozen once a catalog snapshot references it/);
 
     expect(database.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  test("index-covers every child FK column onto plans and billing_catalog_versions at DROP TABLE time", () => {
+    const database = through0179();
+    const script = readFileSync(
+      join(import.meta.dir, "../../migrations", PRO_UNLIMITED_MIGRATION),
+      "utf8",
+    );
+    const statements = splitMigrationStatements(script);
+    const dropPatterns: Record<string, RegExp> = {
+      plans: /^\s*DROP\s+TABLE\s+(?:"|`|\[)?plans(?:"|`|\[)?\s*$/i,
+      billing_catalog_versions:
+        /^\s*DROP\s+TABLE\s+(?:"|`|\[)?billing_catalog_versions(?:"|`|\[)?\s*$/i,
+    };
+    const expectedChildren: Record<string, string[]> = {
+      plans: [
+        "billing_catalog_versions",
+        "quota_profile_plans",
+        "workspace_billing_projection",
+        "workspace_subscriptions",
+      ],
+      billing_catalog_versions: [
+        "billing_credit_entries",
+        "billing_credit_holds",
+        "billing_credit_lots",
+        "billing_deferred_events",
+        "workspace_billing_projection",
+        "workspace_subscriptions",
+      ],
+    };
+
+    for (const [table, pattern] of Object.entries(dropPatterns)) {
+      expect(
+        statements.filter((statement) => pattern.test(statement)),
+        `DROP TABLE ${table}`,
+      ).toHaveLength(1);
+    }
+
+    database.raw.run("PRAGMA foreign_keys = ON");
+    database.raw.run("BEGIN");
+    const dropsObserved: string[] = [];
+    for (const statement of statements) {
+      for (const [table, pattern] of Object.entries(dropPatterns)) {
+        if (!pattern.test(statement)) continue;
+        dropsObserved.push(table);
+        const tables = database.raw
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+          )
+          .all() as Array<{ name: string }>;
+        const checkedTables = new Set<string>();
+        for (const { name } of tables) {
+          const foreignKeys = database.raw
+            .query(`PRAGMA foreign_key_list(${name})`)
+            .all() as Array<{ table: string; from: string }>;
+          for (const fk of foreignKeys) {
+            if (fk.table !== table) continue;
+            checkedTables.add(name);
+            const indexes = database.raw
+              .query(`PRAGMA index_list(${name})`)
+              .all() as Array<{ name: string; partial: number }>;
+            const covered = indexes.some((index) => {
+              if (index.partial !== 0) return false;
+              const columns = database.raw
+                .query(`PRAGMA index_info(${index.name})`)
+                .all() as Array<{ seqno: number; name: string | null }>;
+              return columns.some((column) => column.seqno === 0 && column.name === fk.from);
+            });
+            expect(covered, `${name}.${fk.from} at DROP TABLE ${table}`).toBe(true);
+          }
+        }
+        expect([...checkedTables].sort()).toEqual([...expectedChildren[table]!].sort());
+      }
+      database.raw.run(statement);
+    }
+    database.raw.run("COMMIT");
+    expect(dropsObserved).toEqual(["plans", "billing_catalog_versions"]);
+
+    const leftovers = database.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig0180_*'")
+      .all();
+    expect(leftovers).toEqual([]);
   });
 
   test("a fresh migration chain ends with the same shape", () => {
