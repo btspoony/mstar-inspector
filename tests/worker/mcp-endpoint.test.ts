@@ -690,7 +690,7 @@ describe("/mcp JSON-RPC protocol", () => {
     expect(body.result).toEqual({});
   });
 
-  test("tools/list exposes exactly the six read-only tools with object input schemas and annotations", async () => {
+  test("tools/list exposes exactly the nine tools with object input schemas and annotations", async () => {
     const db = fixture();
     const token = await mintToken(db, WORKSPACE_A);
     const { body } = await rpc(db, token.secret, "tools/list");
@@ -709,12 +709,32 @@ describe("/mcp JSON-RPC protocol", () => {
       "list_open_findings",
       "get_fix_prompt",
       "get_quality_insights",
+      "get_review_rules",
+      "record_finding_feedback",
+      "list_feedback_candidates",
     ]);
-    const expectedAnnotations = {
+    const readOnlyAnnotations = {
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
+    };
+    const feedbackAnnotations = {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    };
+    const expectedAnnotations: Record<string, Record<string, boolean>> = {
+      list_repositories: readOnlyAnnotations,
+      list_pull_requests: readOnlyAnnotations,
+      get_pr_review: readOnlyAnnotations,
+      list_open_findings: readOnlyAnnotations,
+      get_fix_prompt: readOnlyAnnotations,
+      get_quality_insights: readOnlyAnnotations,
+      get_review_rules: readOnlyAnnotations,
+      record_finding_feedback: feedbackAnnotations,
+      list_feedback_candidates: readOnlyAnnotations,
     };
     for (const tool of result.tools) {
       expect(typeof tool.description).toBe("string");
@@ -727,7 +747,7 @@ describe("/mcp JSON-RPC protocol", () => {
         "openWorldHint",
         "readOnlyHint",
       ]);
-      expect(tool.annotations, tool.name).toEqual(expectedAnnotations);
+      expect(tool.annotations, tool.name).toEqual(expectedAnnotations[tool.name]);
     }
   });
 
