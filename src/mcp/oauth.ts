@@ -4,6 +4,7 @@ import {
   MCP_OAUTH_DEFAULT_SCOPE,
   MCP_OAUTH_SCOPES,
   consumeMcpOAuthAuthRequest,
+  consumeMcpOAuthCode,
   createMcpOAuthAuthRequest,
   getMcpOAuthAuthRequest,
   getMcpOAuthClient,
@@ -15,6 +16,7 @@ import {
   touchMcpOAuthClient,
   type McpOAuthAuthRequest,
 } from "../store/mcp-oauth";
+import { mintWorkspaceMcpToken } from "../store/workspace-mcp-tokens";
 import type { D1Like } from "../store/types";
 import {
   SESSION_COOKIE,
@@ -104,6 +106,10 @@ function redirectWithParams(
     if (value !== null) url.searchParams.set(key, value);
   }
   return url.toString();
+}
+
+function tokenJsonResponse(body: unknown, status = 200): Response {
+  return jsonResponse(body, status, { "cache-control": "no-store", pragma: "no-cache" });
 }
 
 function invalidClientMetadata(description: string): Response {
@@ -460,4 +466,121 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
     state: consumed.state,
   });
   return redirectResponse(location, expireCookie(CSRF_COOKIE));
+}
+
+async function readTokenRequest(c: McpOAuthContext): Promise<Record<string, string> | null> {
+  const contentType = (c.req.header("content-type") ?? "").toLowerCase();
+  let raw: string;
+  try {
+    raw = await c.req.text();
+  } catch {
+    return null;
+  }
+  if (contentType.includes("application/json")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "string") out[key] = value;
+    }
+    return out;
+  }
+  if (contentType.includes("application/x-www-form-urlencoded")) {
+    const out: Record<string, string> = {};
+    for (const [key, value] of new URLSearchParams(raw)) out[key] = value;
+    return out;
+  }
+  return null;
+}
+
+export async function handleOAuthToken(c: McpOAuthContext): Promise<Response> {
+  const db = oauthDbOf(c);
+  if (db === null) {
+    return tokenJsonResponse(
+      { error: "server_error", error_description: "Dashboard storage is not configured." },
+      503,
+    );
+  }
+  const params = await readTokenRequest(c);
+  if (params === null) return tokenJsonResponse({ error: "invalid_request" }, 400);
+  const grantType = params.grant_type;
+  if (grantType === undefined || grantType === "") {
+    return tokenJsonResponse({ error: "invalid_request" }, 400);
+  }
+  if (grantType !== "authorization_code") {
+    return tokenJsonResponse({ error: "unsupported_grant_type" }, 400);
+  }
+  const code = params.code;
+  const clientId = params.client_id;
+  const redirectUri = params.redirect_uri;
+  const codeVerifier = params.code_verifier;
+  if (
+    code === undefined ||
+    code === "" ||
+    clientId === undefined ||
+    clientId === "" ||
+    redirectUri === undefined ||
+    redirectUri === "" ||
+    codeVerifier === undefined ||
+    codeVerifier === ""
+  ) {
+    return tokenJsonResponse({ error: "invalid_request" }, 400);
+  }
+  const now = new Date().toISOString();
+  const consumed = await consumeMcpOAuthCode(db, { code, clientId, redirectUri, codeVerifier, now });
+  if (consumed.kind !== "ok") return tokenJsonResponse({ error: "invalid_grant" }, 400);
+  const issued = consumed.code;
+
+  const workspace = await db
+    .prepare("SELECT id FROM workspaces WHERE id = ? AND deleted_at IS NULL")
+    .bind(issued.workspaceId)
+    .first<{ id: string }>();
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  if (workspace === null) {
+    return tokenJsonResponse(
+      { error: "access_denied", error_description: PRO_REQUIRED_MESSAGE },
+      403,
+    );
+  }
+  const plan = await resolveWorkspacePlan(db, issued.workspaceId, mode, { includeAppCaps: false });
+  if (!isMcpAllowedForPlan(plan.id, mode)) {
+    return tokenJsonResponse(
+      { error: "access_denied", error_description: PRO_REQUIRED_MESSAGE },
+      403,
+    );
+  }
+
+  const client = await getMcpOAuthClient(db, issued.clientId);
+  const clientName = client?.clientName ?? "MCP Client";
+  const label = `OAuth: ${clientName}`.slice(0, 64).trim();
+  const minted = await mintWorkspaceMcpToken(db, {
+    workspaceId: issued.workspaceId,
+    label,
+    createdBy: issued.actor,
+    now,
+    masterKey: c.env.DASHBOARD_ENCRYPTION_KEY,
+  });
+  if (minted.kind === "limit_reached") {
+    return tokenJsonResponse(
+      { error: "invalid_request", error_description: "Workspace MCP token limit reached." },
+      400,
+    );
+  }
+  if (minted.kind === "unconfigured") {
+    return tokenJsonResponse(
+      { error: "server_error", error_description: "MCP token signing is not configured." },
+      503,
+    );
+  }
+  return tokenJsonResponse({
+    access_token: minted.secret,
+    token_type: "Bearer",
+    scope: issued.scope,
+    workspace_id: issued.workspaceId,
+  });
 }

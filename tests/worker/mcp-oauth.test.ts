@@ -1,12 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
-import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import { SESSION_COOKIE, base64urlEncode, createSessionValue } from "../../src/dashboard/session";
 import {
   getMcpOAuthAuthRequest,
   registerMcpOAuthClient,
   sha256Hex,
   type McpOAuthClient,
 } from "../../src/store/mcp-oauth";
+import {
+  listWorkspaceMcpTokens,
+  mintWorkspaceMcpToken,
+  revokeWorkspaceMcpToken,
+} from "../../src/store/workspace-mcp-tokens";
 import { DASHBOARD_THEME_SCRIPT_SHA256 } from "../../src/dashboard/views";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
@@ -25,6 +30,7 @@ const OTHER_WS = "ws-other";
 const REDIRECT_URI = "http://127.0.0.1:8080/cb";
 const CODE_CHALLENGE = "c".repeat(43);
 const CSRF_COOKIE = "__Host-mstar-mcp-oauth-csrf";
+const CODE_VERIFIER = "verifier-value-abcdefghijklmnopqrstuvwxyz0123456789-._~";
 
 function envFor(db: TestD1, overrides: Partial<Env> = {}): Env {
   return withSpaAssets({
@@ -149,6 +155,108 @@ async function postAuthorize(
     }),
     env,
   );
+}
+
+async function challengeFor(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  return base64urlEncode(new Uint8Array(digest));
+}
+
+async function issueCode(
+  env: Env,
+  db: TestD1,
+  client: McpOAuthClient,
+  options: {
+    login?: string;
+    workspaceId?: string;
+    redirectUri?: string;
+    state?: string;
+    scope?: string;
+    codeChallenge?: string;
+  } = {},
+): Promise<{ code: string; state: string | null }> {
+  const redirectUri = options.redirectUri ?? REDIRECT_URI;
+  const codeChallenge = options.codeChallenge ?? (await challengeFor(CODE_VERIFIER));
+  const params: Record<string, string> = { redirect_uri: redirectUri, code_challenge: codeChallenge };
+  if (options.state !== undefined) params.state = options.state;
+  if (options.scope !== undefined) params.scope = options.scope;
+  const { reqId } = await startAuthRequest(env, client, params);
+  const login = options.login ?? OWNER;
+  const picker = await loadPicker(env, db, reqId, login);
+  const res = await postAuthorize(
+    env,
+    {
+      req: reqId,
+      csrf: picker.csrf,
+      decision: "approve",
+      workspace_id: options.workspaceId ?? PRO_WS,
+    },
+    `${await sessionCookie(login)}; ${CSRF_COOKIE}=${picker.csrf}`,
+  );
+  expect(res.status).toBe(302);
+  const location = new URL(res.headers.get("location")!);
+  return { code: location.searchParams.get("code")!, state: location.searchParams.get("state") };
+}
+
+function tokenFields(
+  code: string,
+  clientId: string,
+  overrides: Record<string, string | undefined> = {},
+): Record<string, string> {
+  const fields: Record<string, string | undefined> = {
+    grant_type: "authorization_code",
+    code,
+    client_id: clientId,
+    redirect_uri: REDIRECT_URI,
+    code_verifier: CODE_VERIFIER,
+    ...overrides,
+  };
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+async function postToken(
+  env: Env,
+  body: Record<string, string>,
+  mode: "json" | "form" = "form",
+): Promise<Response> {
+  const headers =
+    mode === "json"
+      ? { "content-type": "application/json" }
+      : { "content-type": "application/x-www-form-urlencoded" };
+  const payload = mode === "json" ? JSON.stringify(body) : new URLSearchParams(body).toString();
+  return worker.fetch(
+    new Request(`${ORIGIN}/mcp/oauth/token`, { method: "POST", headers, body: payload }),
+    env,
+  );
+}
+
+async function postMcpToolsList(env: Env, token: string): Promise<Response> {
+  return worker.fetch(
+    new Request(`${ORIGIN}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }),
+    env,
+  );
+}
+
+async function expectTokenError(
+  res: Response,
+  status: number,
+  error: string,
+): Promise<Record<string, unknown>> {
+  expect(res.status).toBe(status);
+  expect(res.headers.get("cache-control")).toBe("no-store");
+  expect(res.headers.get("pragma")).toBe("no-cache");
+  expect(res.headers.get("content-type") ?? "").toContain("application/json");
+  const body = (await res.json()) as Record<string, unknown>;
+  expect(body.error).toBe(error);
+  return body;
 }
 
 describe("MCP OAuth discovery", () => {
@@ -635,5 +743,250 @@ describe("MCP OAuth authorize POST", () => {
     expect(invalid.headers.get("content-type")).toContain("text/html");
     expect(countRows(db, "mcp_oauth_codes")).toBe(0);
     expect((await getMcpOAuthAuthRequest(db, reqId))!.consumedAt).toBeNull();
+  });
+});
+
+describe("MCP OAuth token exchange", () => {
+  test("full flow: authorize GET -> approve POST -> token -> /mcp tools/list -> listed -> revoked", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db, [REDIRECT_URI], "IDE Client");
+    const challenge = await challengeFor(CODE_VERIFIER);
+    const session = await sessionCookie(OWNER);
+
+    const authorizeRes = await worker.fetch(
+      new Request(
+        authorizeUrl(client.clientId, {
+          code_challenge: challenge,
+          state: "st-flow",
+          scope: "mcp:read mcp:write",
+        }),
+        { headers: { Cookie: session } },
+      ),
+      env,
+    );
+    expect(authorizeRes.status).toBe(200);
+    const html = await authorizeRes.text();
+    const reqId = /name="req" value="([^"]+)"/.exec(html)![1]!;
+    const csrf = /name="csrf" value="([^"]+)"/.exec(html)![1]!;
+    const csrfCookie = new RegExp(`^${CSRF_COOKIE}=([^;]+)`).exec(
+      authorizeRes.headers.get("set-cookie")!,
+    )![1]!;
+    expect(csrfCookie).toBe(csrf);
+
+    const approveRes = await postAuthorize(
+      env,
+      { req: reqId, csrf, decision: "approve", workspace_id: PRO_WS },
+      `${session}; ${CSRF_COOKIE}=${csrfCookie}`,
+    );
+    expect(approveRes.status).toBe(302);
+    const location = new URL(approveRes.headers.get("location")!);
+    const code = location.searchParams.get("code")!;
+    expect(code).toMatch(/^moc_/);
+    expect(location.searchParams.get("state")).toBe("st-flow");
+
+    const tokenRes = await postToken(env, tokenFields(code, client.clientId), "json");
+    expect(tokenRes.status).toBe(200);
+    expect(tokenRes.headers.get("cache-control")).toBe("no-store");
+    expect(tokenRes.headers.get("pragma")).toBe("no-cache");
+    expect(tokenRes.headers.get("content-type") ?? "").toContain("application/json");
+    const tokenBody = (await tokenRes.json()) as Record<string, unknown>;
+    expect(tokenBody.access_token).toMatch(/^msm_/);
+    expect(tokenBody.token_type).toBe("Bearer");
+    expect(tokenBody.scope).toBe("mcp:read mcp:write");
+    expect(tokenBody.workspace_id).toBe(PRO_WS);
+    const accessToken = tokenBody.access_token as string;
+
+    const listRes = await postMcpToolsList(env, accessToken);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { result?: { tools?: unknown[] }; error?: unknown };
+    expect(listBody.error).toBeUndefined();
+    expect(Array.isArray(listBody.result?.tools)).toBe(true);
+    expect(listBody.result!.tools!.length).toBeGreaterThan(0);
+
+    const rows = await listWorkspaceMcpTokens(db, PRO_WS);
+    const row = rows.find((entry) => entry.label === "OAuth: IDE Client");
+    expect(row).toBeDefined();
+    expect(row!.createdBy).toBe(OWNER);
+    expect(row!.revokedAt).toBeNull();
+
+    const revoked = await revokeWorkspaceMcpToken(db, {
+      workspaceId: PRO_WS,
+      id: row!.id,
+      revokedBy: OWNER,
+      now: new Date().toISOString(),
+    });
+    expect(revoked.kind).toBe("ok");
+
+    const afterRevoke = await postMcpToolsList(env, accessToken);
+    expect(afterRevoke.status).toBe(401);
+    expect(afterRevoke.headers.get("www-authenticate")).toBe(
+      `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+    );
+  });
+
+  test("accepts form-urlencoded bodies and returns the requested scope", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client, { scope: "mcp:read" });
+    const res = await postToken(env, tokenFields(code, client.clientId), "form");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("pragma")).toBe("no-cache");
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.access_token).toMatch(/^msm_/);
+    expect(body.token_type).toBe("Bearer");
+    expect(body.scope).toBe("mcp:read");
+    expect(body.workspace_id).toBe(PRO_WS);
+  });
+
+  test("rejects unsupported grant types and missing parameters with 400 and no-store", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client);
+
+    for (const grantType of ["client_credentials", "refresh_token"]) {
+      const res = await postToken(env, tokenFields(code, client.clientId, { grant_type: grantType }));
+      await expectTokenError(res, 400, "unsupported_grant_type");
+    }
+    const missingGrant = await postToken(
+      env,
+      tokenFields(code, client.clientId, { grant_type: undefined }),
+    );
+    await expectTokenError(missingGrant, 400, "invalid_request");
+
+    for (const missing of ["code", "client_id", "redirect_uri", "code_verifier"] as const) {
+      const res = await postToken(env, tokenFields(code, client.clientId, { [missing]: undefined }));
+      await expectTokenError(res, 400, "invalid_request");
+    }
+    const badJson = await worker.fetch(
+      new Request(`${ORIGIN}/mcp/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{not json",
+      }),
+      env,
+    );
+    await expectTokenError(badJson, 400, "invalid_request");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
+
+    const ok = await postToken(env, tokenFields(code, client.clientId));
+    expect(ok.status).toBe(200);
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(1);
+  });
+
+  test("rejects wrong verifier, redirect_uri, client_id and invalid verifier with invalid_grant and zero tokens", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const other = await registerClient(db, ["http://127.0.0.1:8080/other"], "Other Client");
+    const { code } = await issueCode(env, db, client);
+
+    const failures: Array<Record<string, string | undefined>> = [
+      { code_verifier: "w".repeat(64) },
+      { code_verifier: "short" },
+      { redirect_uri: "http://127.0.0.1:9999/cb" },
+      { client_id: other.clientId },
+    ];
+    for (const overrides of failures) {
+      const res = await postToken(env, tokenFields(code, client.clientId, overrides));
+      await expectTokenError(res, 400, "invalid_grant");
+    }
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
+
+    const ok = await postToken(env, tokenFields(code, client.clientId));
+    expect(ok.status).toBe(200);
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(1);
+
+    const replay = await postToken(env, tokenFields(code, client.clientId));
+    await expectTokenError(replay, 400, "invalid_grant");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(1);
+  });
+
+  test("rejects an expired code with invalid_grant and zero tokens", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client);
+    db.raw
+      .prepare("UPDATE mcp_oauth_codes SET expires_at = ?")
+      .run(new Date(Date.now() - 1000).toISOString());
+    const res = await postToken(env, tokenFields(code, client.clientId));
+    await expectTokenError(res, 400, "invalid_grant");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
+  });
+
+  test("Pro-to-Free downgrade before exchange returns 403 access_denied and mints zero tokens", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client);
+    db.raw
+      .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?")
+      .run(PRO_WS);
+    const res = await postToken(env, tokenFields(code, client.clientId));
+    const body = await expectTokenError(res, 403, "access_denied");
+    expect(body.error_description).toBe("Remote MCP requires a Pro workspace plan.");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
+  });
+
+  test("deleted workspace before exchange returns 403 access_denied and mints zero tokens", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client);
+    db.raw
+      .prepare("UPDATE workspaces SET deleted_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), PRO_WS);
+    const res = await postToken(env, tokenFields(code, client.clientId));
+    const body = await expectTokenError(res, 403, "access_denied");
+    expect(body.error_description).toBe("Remote MCP requires a Pro workspace plan.");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
+  });
+
+  test("token cap returns a clear 400 invalid_request with zero additional tokens", async () => {
+    const { db, env } = fixture();
+    for (let index = 0; index < 10; index += 1) {
+      const minted = await mintWorkspaceMcpToken(db, {
+        workspaceId: PRO_WS,
+        label: `cap-${index}`,
+        createdBy: OWNER,
+        now: new Date().toISOString(),
+        masterKey: MASTER_KEY,
+      });
+      expect(minted.kind).toBe("ok");
+    }
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client);
+    const res = await postToken(env, tokenFields(code, client.clientId));
+    const body = await expectTokenError(res, 400, "invalid_request");
+    expect(body.error_description).toBe("Workspace MCP token limit reached.");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(10);
+  });
+
+  test("self-hosted mode allows a free workspace to exchange a code", async () => {
+    const db = createMigratedTestD1();
+    insertWorkspace(db, PRO_WS, "pro-ws", "Pro Workspace");
+    insertWorkspace(db, FREE_WS, "free-ws", "Free Workspace");
+    seedSubscription(db, FREE_WS, "free");
+    seedWorkspaceMember(db, FREE_WS, OWNER, "owner");
+    const env = envFor(db, { DEPLOYMENT_MODE: "self-hosted" });
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client, { workspaceId: FREE_WS });
+    const res = await postToken(env, tokenFields(code, client.clientId));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.access_token).toMatch(/^msm_/);
+    expect(body.token_type).toBe("Bearer");
+    expect(body.workspace_id).toBe(FREE_WS);
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(1);
+  });
+
+  test("missing signing key returns 503 server_error with zero tokens", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client);
+    const res = await postToken(
+      envFor(db, { DASHBOARD_ENCRYPTION_KEY: undefined }),
+      tokenFields(code, client.clientId),
+    );
+    const body = await expectTokenError(res, 503, "server_error");
+    expect(body.error_description).toBe("MCP token signing is not configured.");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
   });
 });
