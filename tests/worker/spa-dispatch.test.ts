@@ -272,6 +272,7 @@ describe("SPA dispatch", () => {
         "/setup/*",
         "/api/billing/*",
         "/api/ops/*",
+        "/mcp*",
         "/",
         "/index.html",
         "/admin.html",

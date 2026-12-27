@@ -142,6 +142,8 @@ const WORKER_ENTRY_PATHS = [
   "/setup/app-id",
   "/api/billing/events",
   "/api/ops/commercial/state",
+  "/mcp",
+  "/mcp/",
   "/index.html",
 ] as const;
 

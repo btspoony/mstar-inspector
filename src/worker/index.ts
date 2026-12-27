@@ -76,6 +76,7 @@ import { DASHBOARD_THEME_SCRIPT_SHA256 } from "../dashboard/views";
 import { billingApp } from "./billing-events";
 import { billingCatalogApp } from "./billing-catalog";
 import { opsCommercialApp } from "./ops-commercial";
+import { mcpApp } from "../mcp/index";
 import { writeWorkerLog } from "../observability/workers-log";
 import { APP_VERSION } from "../version";
 
@@ -105,6 +106,7 @@ app.use("*", async (c, next) => {
 app.route("/", billingApp);
 app.route("/", billingCatalogApp);
 app.route("/", opsCommercialApp);
+app.route("/", mcpApp);
 app.use("*", trailingSlashRedirect());
 app.use("/dashboard/*", dashboardTenantGate);
 app.use("/dashboard/*", dashboardMaintenanceGate);
