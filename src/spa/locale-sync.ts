@@ -3,6 +3,7 @@ import type { SpaBoot } from "./boot";
 
 export const LOCALE_STORAGE_KEY = "mstar-locale";
 export const LOCALE_SYNC_SESSION_KEY = "mstar.locale.synced";
+export const LOCALE_SYNC_TIMEOUT_MS = 2000;
 
 type StoredLocale = "zh" | "en";
 
@@ -54,6 +55,8 @@ export async function syncLocalePreference(
     return true;
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOCALE_SYNC_TIMEOUT_MS);
   try {
     await fetch("/dashboard/locale", {
       method: "POST",
@@ -61,9 +64,12 @@ export async function syncLocalePreference(
       redirect: "manual",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ locale: desired }),
+      signal: controller.signal,
     });
   } catch {
     // Reload once even if the POST failed; the server keeps the current locale.
+  } finally {
+    clearTimeout(timer);
   }
   window.location.reload();
   return false;

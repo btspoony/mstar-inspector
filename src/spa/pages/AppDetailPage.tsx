@@ -383,7 +383,7 @@ export function InstalledChainSection({
   onReordered: () => Promise<unknown>;
 }) {
   const isSelfHosted = deploymentMode === "self-hosted";
-  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned) : chain;
+  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned && row.scope !== "shared") : chain;
   const { busy, notice, move, remove, add } = useChainOrderEditor(locale, appId, chain, visibleChain, onReordered);
   const [addOpen, setAddOpen] = useState(false);
   const [removalId, setRemovalId] = useState<string | null>(null);
@@ -1049,7 +1049,7 @@ export function InstalledAppFace({
   const pill = appStatusPill(locale, payload.app);
   const chain = payload.chain ?? [];
   const isSelfHosted = deploymentMode === "self-hosted";
-  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned) : chain;
+  const visibleChain = isSelfHosted ? chain.filter((row) => row.owned && row.scope !== "shared") : chain;
   const installations = payload.installations ?? [];
   const monthSpendRp = visibleChain.reduce((sum, row) => sum + row.month_used_rp, 0);
   const monthValue =
@@ -1187,7 +1187,7 @@ export function TargetHeader({
       ? t(locale, BLOCKED_REASON_KEYS[payload.blocked_reason])
       : null;
   const chain = payload.chain ?? [];
-  const visibleChain = deploymentMode === "self-hosted" ? chain.filter((row) => row.owned) : chain;
+  const visibleChain = deploymentMode === "self-hosted" ? chain.filter((row) => row.owned && row.scope !== "shared") : chain;
   const metrics: Metric[] = payload.can_manage && !payload.blocked
     ? [
         { key: t(locale, "settings.installations"), value: payload.installations.length },

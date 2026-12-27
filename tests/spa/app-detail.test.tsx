@@ -21,7 +21,7 @@ import {
   type SettingsPayload,
   type SettingsUntargetedPayload,
 } from "../../src/spa/pages/data";
-import { AppDetailPage, AppDetailView, loadAppDetail, TargetHeader } from "../../src/spa/pages/AppDetailPage";
+import { AppDetailPage, AppDetailView, InstalledAppFace, loadAppDetail, TargetHeader } from "../../src/spa/pages/AppDetailPage";
 import { DeliveryStatusView } from "../../src/spa/pages/AppDeliveryTab";
 import { apiBase } from "../../src/spa/workspace-base";
 import { APP_VERSION } from "../../src/version";
@@ -202,14 +202,15 @@ function renderDetail(payload: SettingsPayload, tab: AppDetailTab = "settings") 
 
 describe("TargetHeader mounted bots metric on self-hosted", () => {
   const chain = [
-    chainRow({ position: 1, bot_id: "bot-shared-1", name: "Shared", owned: false }),
+    chainRow({ position: 1, bot_id: "bot-shared-1", name: "Platform Shared", owned: false, scope: "shared" }),
     chainRow({ position: 2, bot_id: "bot-own-1", name: "Owned One", owned: true }),
     chainRow({ position: 3, bot_id: "bot-own-2", name: "Owned Two", owned: true }),
+    chainRow({ position: 4, bot_id: "bot-owned-shared", name: "Owned Shared", owned: true, scope: "shared" }),
   ];
   const base = { ...managePayload, chain, installations: [] };
 
-  test("self-hosted counts only owned chain rows; SaaS counts the full chain", async () => {
-    for (const [deploymentMode, expected] of [["self-hosted", "2"], ["saas", "3"]] as const) {
+  test("self-hosted counts only owned non-shared chain rows; SaaS counts the full chain", async () => {
+    for (const [deploymentMode, expected] of [["self-hosted", "2"], ["saas", "4"]] as const) {
       await withMarkup(
         renderToStaticMarkup(
           createElement(TargetHeader, {
@@ -242,6 +243,30 @@ describe("TargetHeader mounted bots metric on self-hosted", () => {
       );
       expect(full).toContain(`data-slot="metric-value"`);
       expect(full).toContain(`>${expected}</span>`);
+
+      await withMarkup(
+        renderToStaticMarkup(
+          createElement(InstalledAppFace, {
+            locale: "en",
+            appId: "app-demo",
+            payload: base,
+            notice: null,
+            deploymentMode,
+            onReload: noReload,
+          }),
+        ),
+        (container) => {
+          const values = [...container.querySelectorAll('[data-slot="metric-value"]')].map((el) => el.textContent);
+          expect(values[0]).toBe(expected);
+          const section = container.querySelector('[data-slot="installed-chain"]');
+          const rows = [...(section?.querySelectorAll("ul > li") ?? [])].map((el) => el.textContent ?? "");
+          expect(rows).toHaveLength(Number(expected));
+          expect(rows.some((text) => text.includes("Owned One"))).toBe(true);
+          expect(rows.some((text) => text.includes("Owned Two"))).toBe(true);
+          expect(rows.some((text) => text.includes("Platform Shared"))).toBe(deploymentMode === "saas");
+          expect(rows.some((text) => text.includes("Owned Shared"))).toBe(deploymentMode === "saas");
+        },
+      );
     }
   });
 });

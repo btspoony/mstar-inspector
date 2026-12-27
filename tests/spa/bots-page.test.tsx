@@ -853,6 +853,22 @@ describe("CP2 memo-002 Bots list parity", () => {
     expect(saas).toContain(SHARED.name);
   });
 
+  test("self-hosted filters shared-scope rows even when owned; SaaS renders them", () => {
+    const ownedShared = { ...OWNED_BOT, id: "bot-owned-shared", name: "Owned Shared Scanner", scope: "shared" as const };
+    const p = payload([OWNED, ownedShared, SHARED]);
+    const html = render(p, true, "en", { deploymentMode: "self-hosted", planId: null });
+    expect(html).toContain(OWNED.name);
+    expect(html).not.toContain(ownedShared.name);
+    expect(html).not.toContain(SHARED.name);
+    expect(html).not.toContain(t("en", "bots.list.sharedSection"));
+
+    const saas = render(p, true, "en", { deploymentMode: "saas", planId: "pro" });
+    expect(saas).toContain(OWNED.name);
+    expect(saas).toContain(ownedShared.name);
+    expect(saas).toContain(SHARED.name);
+    expect(saas).toContain(t("en", "bots.list.sharedSection"));
+  });
+
   test("self-hosted and Unlimited suppress the Free/Pro shared upgrade notice", async () => {
     const legacyLocked = { ...payload([OWNED]), shared_bot_allowed: false };
     for (const extra of [
