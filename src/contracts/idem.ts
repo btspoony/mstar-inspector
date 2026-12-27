@@ -138,12 +138,28 @@ export function rerunIdemKey(key: IdempotencyKey, checkRunId: number): string {
 }
 
 /**
- * The KV claim key for one review job: a `check_run.rerequested` delivery
- * keys through {@link rerunIdemKey} — its claims must never collide with
- * the ordinary trigger's `done` on the same head — everything else keeps
- * {@link idemKey}'s five-part shape. The ONLY claim-key policy: every KV
- * read/write of a delivery claim routes here, while D1 lookups and the
- * `reviews` primary key use the five-tuple directly.
+ * The KV-only sibling key for a manual rerun request:
+ * `{idemKey(key)}:manual:{rerunRequestId}`. A manual rerun's claims never
+ * collide with the ordinary trigger's `done` on the same head, a redelivery
+ * of the same request dedupes on one key, and a new request id starts a new
+ * round on the same head. KV claims only — `parseIdemKey` keeps the strict
+ * five-part shape.
+ */
+export function manualRerunIdemKey(key: IdempotencyKey, rerunRequestId: string): string {
+  if (typeof rerunRequestId !== "string" || rerunRequestId.length === 0) {
+    throw new Error("manualRerunIdemKey: rerunRequestId must be a non-empty string");
+  }
+  return `${idemKey(key)}:manual:${rerunRequestId}`;
+}
+
+/**
+ * The KV claim key for one review job: a manual rerun delivery keys through
+ * {@link manualRerunIdemKey} (taking precedence over any check-run id), a
+ * `check_run.rerequested` delivery keys through {@link rerunIdemKey} — its
+ * claims must never collide with the ordinary trigger's `done` on the same
+ * head — everything else keeps {@link idemKey}'s five-part shape. The ONLY
+ * claim-key policy: every KV read/write of a delivery claim routes here,
+ * while D1 lookups and the `reviews` primary key use the five-tuple directly.
  */
 export function kvClaimKey(
   payload: {
@@ -152,6 +168,7 @@ export function kvClaimKey(
     repo: string;
     pr_number: number;
     rerun_check_run_id?: number;
+    rerun_request_id?: string;
   },
   headSha: string,
 ): string {
@@ -162,6 +179,9 @@ export function kvClaimKey(
     pr_number: payload.pr_number,
     head_sha: headSha,
   };
+  if (payload.rerun_request_id !== undefined) {
+    return manualRerunIdemKey(key, payload.rerun_request_id);
+  }
   return payload.rerun_check_run_id === undefined
     ? idemKey(key)
     : rerunIdemKey(key, payload.rerun_check_run_id);
