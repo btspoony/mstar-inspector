@@ -466,7 +466,7 @@ export function InstallationFlowView({
               <a
                 data-slot="install-github"
                 href={installHref}
-                className="inline-flex w-fit items-center gap-1.5 text-sm text-(--tone-accent-fg) hover:underline"
+                className="inline-flex w-fit items-center gap-1.5 text-sm text-(--focus-ring) hover:underline"
                 aria-label={t(locale, "settings.installLinkAria", {
                   link: t(locale, "settings.installLink"),
                   name: app.name,
@@ -557,7 +557,7 @@ export function InstallationFlowView({
                 <a
                   href={`${apiBase()}/settings?tab=plan-usage`}
                   onClick={(event) => spaClick(`${apiBase()}/settings?tab=plan-usage`, event)}
-                  className="text-sm font-medium text-(--tone-accent-fg) hover:underline"
+                  className="text-sm font-medium text-(--focus-ring) hover:underline"
                 >
                   {t(locale, "bots.sharedFree.upgradeAction")}
                 </a>
@@ -992,7 +992,7 @@ function FlowBotConfigurator({
         data-slot="install-configure"
         data-bot-id={botId}
         data-phase="loading"
-        className="flex flex-col gap-2 border-l-2 border-l-(--tone-accent-solid) bg-(--surface-inset) px-3 py-3"
+        className="flex flex-col gap-2 border-l-2 border-l-(--tone-accent-fg) bg-(--surface-inset) px-3 py-3"
       >
         <p className="text-sm text-(--text-muted)">{t(locale, "common.loading")}</p>
         {leave}
@@ -1005,7 +1005,7 @@ function FlowBotConfigurator({
         data-slot="install-configure"
         data-bot-id={botId}
         data-phase="failed"
-        className="flex flex-col gap-2 border-l-2 border-l-(--tone-accent-solid) bg-(--surface-inset) px-3 py-3"
+        className="flex flex-col gap-2 border-l-2 border-l-(--tone-accent-fg) bg-(--surface-inset) px-3 py-3"
       >
         <ErrorState
           locale={locale}
@@ -1022,7 +1022,7 @@ function FlowBotConfigurator({
       data-slot="install-configure"
       data-bot-id={botId}
       data-phase="ready"
-      className="flex flex-col gap-3 border-l-2 border-l-(--tone-accent-solid) bg-(--surface-inset) px-3 py-3"
+      className="flex flex-col gap-3 border-l-2 border-l-(--tone-accent-fg) bg-(--surface-inset) px-3 py-3"
     >
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-(--border-subtle) pb-2.5">
         <span className="flex flex-col gap-1">

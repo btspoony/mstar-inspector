@@ -40,11 +40,14 @@
   --card-foreground: var(--text-primary);
   --popover: var(--surface-raised);
   --popover-foreground: var(--text-primary);
-  /* The accent tone: `tone-accent-solid` is the gold filled action face and
-     `on-brand` is its navy ink in both themes (dark and light share the gold
-     fill). Hover goes through the component layer's `button-primary-hover-bg`.
+  /* The Dawn Brass primary action: `tone-accent-solid` is the pure monochrome
+     primary CTA face (ivory in dark, midnight navy in light) paired with its
+     `on-brand` ink and carrying no brass border (`button-primary-border` equals
+     the fill). The twilight-lavender accent (`tone-accent-fg` / `-bg` / `-border`)
+     is reserved for active/selected text and emphasis, not the primary CTA face.
+     Hover goes through the component layer's `button-primary-hover-bg`.
      The action pair goes through the component tokens rather than naming the
-     accent directly, because that is the layer the D15 ops variant re-maps:
+     fill directly, because that is the layer the D15 ops variant re-maps:
      `Button`'s default variant paints `bg-primary` / `text-primary-foreground`,
      so pointing these straight at `tone-accent-solid` / `on-brand` would bypass
      the ops variant's fill and label overrides. Off the ops surface both routes
@@ -73,14 +76,15 @@
      would fall back to the resting fill through `unset`). The derived face
      arrives in the guarded block at the end of this file. */
   --destructive-hover: var(--tone-danger-solid);
-  /* Label on the filled danger solid: dark ink on dark's light red, white on
-     light's deep red. `on-brand` is fixed navy ink for the gold accent and
-     would only reach 3.23:1 on light's danger solid. */
+  /* Label on the filled danger solid: dark ink on dark's light red, light ink
+     on light's deep red. `on-brand` is the ink for the monochrome primary CTA
+     face, not the danger label token, so danger labels use `on-danger-solid`. */
   --destructive-foreground: var(--on-danger-solid);
   --border: var(--border-default);
   --input: var(--border-default);
-  /* Focus and links stay on the blue duty: the gold accent never takes
-     focus, and alerts keep red/amber/green. */
+  /* Focus and links stay on the blue duty (`focus-ring`): the twilight-lavender
+     accent is for active/selected emphasis only and never takes keyboard focus,
+     and alerts keep red/amber/green. */
   --ring: var(--focus-ring);
   --radius: var(--radius-control);
 

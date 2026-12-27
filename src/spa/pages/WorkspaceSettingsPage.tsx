@@ -306,7 +306,7 @@ function WorkspaceBotPrPolicyRow({
                   setSavedCopy(null);
                 }
               }}
-              className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+              className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
             >
               <option value="ignore">{t(locale, "workspace.botPrPolicyModeIgnore")}</option>
               <option value="allow_list">{t(locale, "workspace.botPrPolicyModeAllowList")}</option>
@@ -330,7 +330,7 @@ function WorkspaceBotPrPolicyRow({
                   setSaveError(null);
                   setSavedCopy(null);
                 }}
-                className="min-h-24 w-full max-w-md rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+                className="min-h-24 w-full max-w-md rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
               />
               <p className="text-xs text-(--text-muted)">
                 {t(locale, "workspace.botPrPolicyAllowlistHint", {
@@ -509,7 +509,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                         <a
                           href={policyHref}
                           onClick={(event) => spaClick(policyHref, event)}
-                          className="text-sm font-medium text-(--tone-accent-fg) hover:underline"
+                          className="text-sm font-medium text-(--focus-ring) hover:underline"
                         >
                           {t(boot.locale, "workspace.defaultPolicyLink")}
                         </a>

@@ -339,7 +339,7 @@ export function WorkspaceMcpTokensRow({
                   setLabel(event.target.value);
                   setMintError(null);
                 }}
-                className="h-(--control-h-md) w-full max-w-sm rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+                className="h-(--control-h-md) w-full max-w-sm rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
               />
             </div>
             {mintError !== null ? (
@@ -362,7 +362,7 @@ export function WorkspaceMcpTokensRow({
             <a
               href={upgradeHref}
               onClick={(event) => spaClick(upgradeHref, event)}
-              className="text-sm font-medium text-(--tone-accent-fg) hover:underline"
+              className="text-sm font-medium text-(--focus-ring) hover:underline"
             >
               {t(locale, "workspace.mcpTokensUpgradeAction")}
             </a>

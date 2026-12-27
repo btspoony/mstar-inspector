@@ -199,7 +199,7 @@ function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate
                       asChild
                       isActive={item.current}
                       tooltip={item.label}
-                      className="relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-solid)"
+                      className="relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-fg) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--tone-accent-fg)"
                     >
                       <a
                         href={item.href}

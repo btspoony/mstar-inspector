@@ -1017,7 +1017,7 @@ export function AddRepositoryDialogBody({
                         "flex w-full items-center justify-between gap-2 border-l-2 px-3 py-2.5 text-left transition-colors duration-(--duration-fast) ease-(--ease-out) disabled:cursor-not-allowed disabled:opacity-60",
                         locked ? "cursor-default" : "cursor-pointer",
                         isSelected
-                          ? "border-l-(--tone-accent-solid) bg-(--surface-inset)"
+                          ? "border-l-(--tone-accent-fg) bg-(--surface-inset)"
                           : "border-l-transparent hover:bg-(--surface-inset)",
                       )}
                       onClick={() => {
@@ -1089,7 +1089,7 @@ export function AddRepositoryDialogBody({
                 </p>
                 {selectedApp === null ? null : (
                   <a
-                    className="text-sm text-(--tone-accent-fg) underline-offset-4 hover:underline"
+                    className="text-sm text-(--focus-ring) underline-offset-4 hover:underline"
                     href={`${base}/apps/${selectedApp.app_id}?tab=installations`}
                     onClick={(event) =>
                       jumpInApp(`${base}/apps/${selectedApp.app_id}?tab=installations`, event, onCancel)
