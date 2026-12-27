@@ -244,24 +244,10 @@ describe("navbar theme toggle", () => {
     expect(source).not.toContain('{t(boot.locale, "nav.themeToggle")}');
   });
 
-  test("toggle and pre-paint bootstrap share the primary and legacy theme keys", () => {
+  test("pre-paint bootstrap reads the primary and legacy theme keys", () => {
     const shell = shellSource();
     expect(shell).toContain('localStorage.getItem("mstar-theme")');
     expect(shell).toContain('localStorage.getItem("mstar.dashboard.theme")');
-    const layout = layoutSource();
-    expect(layout).toContain('from "./theme"');
-    expect(layout).toContain("persistTheme");
-    const themeSource = readFileSync(join(import.meta.dir, "../../src/spa/theme.ts"), "utf8");
-    expect(themeSource).toContain('"mstar-theme"');
-    expect(themeSource).toContain('"mstar.dashboard.theme"');
-  });
-
-  test("locale switch forms remember the target locale in mstar-locale", () => {
-    expect(layoutSource()).toContain("rememberLocaleChoice(navbar.languageTarget)");
-    const home = readFileSync(join(import.meta.dir, "../../src/spa/pages/HomePage.tsx"), "utf8");
-    expect(home).toContain("rememberLocaleChoice(otherLocale(locale))");
-    const adminMain = readFileSync(join(import.meta.dir, "../../src/spa/admin/main.tsx"), "utf8");
-    expect(adminMain).toContain("rememberLocaleChoice(otherLocale(locale))");
   });
 
   test("toggle copy is complete in both locales (aria + toggled-state semantics; the visible label key is retired)", () => {

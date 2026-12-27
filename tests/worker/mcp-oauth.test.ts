@@ -575,6 +575,25 @@ describe("MCP OAuth authorize GET", () => {
     expect(html).toContain("不支持的 response_type。");
   });
 
+  test("falls back to Accept-Language when the locale cookie is invalid", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const res = await worker.fetch(
+      new Request(authorizeUrl(client.clientId, { response_type: "token" }), {
+        headers: {
+          Cookie: `${await sessionCookie(OWNER)}; mstar_locale=fr`,
+          "Accept-Language": "zh-CN,zh;q=0.9",
+        },
+      }),
+      env,
+    );
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain('lang="zh-CN"');
+    expect(html).toContain("授权错误");
+    expect(html).toContain("不支持的 response_type。");
+  });
+
   test("keeps the English error page without a locale preference", async () => {
     const { db, env } = fixture();
     const client = await registerClient(db);

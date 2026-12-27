@@ -27,10 +27,10 @@ export function rememberLocaleChoice(locale: Locale): void {
 
 export async function syncLocalePreference(
   boot: Pick<SpaBoot, "locale" | "localeExplicit">,
-): Promise<void> {
+): Promise<boolean> {
   if (boot.localeExplicit === true) {
     rememberLocaleChoice(boot.locale);
-    return;
+    return true;
   }
 
   let desired: Locale | null = null;
@@ -38,19 +38,20 @@ export async function syncLocalePreference(
     const raw = localStore()?.getItem(LOCALE_STORAGE_KEY) ?? null;
     if (raw === "zh" || raw === "en") desired = STORED_TO_LOCALE[raw];
   } catch {
-    return;
+    return true;
   }
-  if (desired === null || desired === boot.locale) return;
+  if (desired === null || desired === boot.locale) return true;
 
   let session: Storage | undefined;
   try {
     const scope = globalThis as { sessionStorage?: Storage; window?: { sessionStorage?: Storage } };
     session = scope.sessionStorage ?? scope.window?.sessionStorage;
-    if (session === undefined) return;
-    if (session.getItem(LOCALE_SYNC_SESSION_KEY) === desired) return;
-    session.setItem(LOCALE_SYNC_SESSION_KEY, desired);
+    if (session === undefined) return true;
+    const transition = `${boot.locale}->${desired}`;
+    if (session.getItem(LOCALE_SYNC_SESSION_KEY) === transition) return true;
+    session.setItem(LOCALE_SYNC_SESSION_KEY, transition);
   } catch {
-    return;
+    return true;
   }
 
   try {
@@ -65,4 +66,5 @@ export async function syncLocalePreference(
     // Reload once even if the POST failed; the server keeps the current locale.
   }
   window.location.reload();
+  return false;
 }

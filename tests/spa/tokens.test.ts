@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 
+import { errorPage } from "../../src/dashboard/views";
 import { survivorSteps } from "../../src/design-system/tokens";
 import {
   SPA_ROOT,
@@ -890,17 +891,15 @@ describe("SSR STYLE token parity", () => {
     expect(used.filter((name) => !declared.has(name))).toEqual([]);
   });
 
-  test("SSR_TOKENS declares the four L3b brand/facet tokens exactly once", async () => {
-    const views = readFileSync(new URL("../../src/dashboard/views.ts", import.meta.url), "utf8");
-    const listBody = views.match(/const SSR_TOKENS = \[([\s\S]*?)\] as const/)?.[1] ?? "";
-    const names = [...listBody.matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]);
-    for (const token of ["brand-mark-navy", "brand-mark-gold", "tone-accent-bg", "tone-accent-border"]) {
-      expect(names.filter((name) => name === token)).toEqual([token]);
-    }
-    const { dark, light } = ssrBlocks(await ssrStyle());
+  test("both SSR themes declare the four L3b brand/facet tokens and the rendered output references them", () => {
+    const html = errorPage("boom");
+    const start = html.indexOf("<style>");
+    const style = html.slice(start, html.indexOf("</style>"));
+    const { dark, light } = ssrBlocks(style);
     for (const token of ["brand-mark-navy", "brand-mark-gold", "tone-accent-bg", "tone-accent-border"]) {
       expect(dark[token]).toBeDefined();
-      expect(light[token] ?? dark[token]).toBeDefined();
+      expect(light[token]).toBeDefined();
+      expect(html).toContain(`var(--${token})`);
     }
   });
 

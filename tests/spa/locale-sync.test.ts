@@ -54,9 +54,9 @@ describe("locale preference sync", () => {
     const { win, cleanup, reloads } = installScopedDom("http://localhost/", calls);
     try {
       win.localStorage.clear();
-      await syncLocalePreference({ locale: "zh_CN", localeExplicit: true });
+      expect(await syncLocalePreference({ locale: "zh_CN", localeExplicit: true })).toBe(true);
       expect(win.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("zh");
-      await syncLocalePreference({ locale: "en", localeExplicit: true });
+      expect(await syncLocalePreference({ locale: "en", localeExplicit: true })).toBe(true);
       expect(win.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("en");
       expect(calls).toEqual([]);
       expect(reloads()).toBe(0);
@@ -74,7 +74,7 @@ describe("locale preference sync", () => {
       win.sessionStorage.clear();
       win.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
 
-      await syncLocalePreference({ locale: "en" });
+      expect(await syncLocalePreference({ locale: "en" })).toBe(false);
 
       expect(calls).toHaveLength(1);
       expect(calls[0]!.url).toBe("/dashboard/locale");
@@ -85,10 +85,10 @@ describe("locale preference sync", () => {
         "application/x-www-form-urlencoded",
       );
       expect((calls[0]!.init?.body as URLSearchParams).get("locale")).toBe("zh_CN");
-      expect(win.sessionStorage.getItem(LOCALE_SYNC_SESSION_KEY)).toBe("zh_CN");
+      expect(win.sessionStorage.getItem(LOCALE_SYNC_SESSION_KEY)).toBe("en->zh_CN");
       expect(reloads()).toBe(1);
 
-      await syncLocalePreference({ locale: "en" });
+      expect(await syncLocalePreference({ locale: "en" })).toBe(true);
       expect(calls).toHaveLength(1);
       expect(reloads()).toBe(1);
     } finally {
@@ -109,16 +109,40 @@ describe("locale preference sync", () => {
       win.sessionStorage.clear();
       win.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
 
-      await syncLocalePreference({ locale: "en" });
+      expect(await syncLocalePreference({ locale: "en" })).toBe(false);
 
       expect(calls).toHaveLength(1);
       expect(calls[0]!.url).toBe("/dashboard/locale");
       expect(calls[0]!.init?.method).toBe("POST");
       expect((calls[0]!.init?.body as URLSearchParams).get("locale")).toBe("zh_CN");
-      expect(win.sessionStorage.getItem(LOCALE_SYNC_SESSION_KEY)).toBe("zh_CN");
+      expect(win.sessionStorage.getItem(LOCALE_SYNC_SESSION_KEY)).toBe("en->zh_CN");
       expect(reloads()).toBe(1);
 
-      await syncLocalePreference({ locale: "en" });
+      expect(await syncLocalePreference({ locale: "en" })).toBe(true);
+      expect(calls).toHaveLength(1);
+      expect(reloads()).toBe(1);
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("a later opposite transition is not blocked by the previous session marker", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const { win, cleanup, reloads } = installScopedDom("http://localhost/", calls);
+    try {
+      win.localStorage.clear();
+      win.sessionStorage.clear();
+      win.sessionStorage.setItem(LOCALE_SYNC_SESSION_KEY, "en->zh_CN");
+      win.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+
+      expect(await syncLocalePreference({ locale: "zh_CN" })).toBe(false);
+      expect(calls).toHaveLength(1);
+      expect((calls[0]!.init?.body as URLSearchParams).get("locale")).toBe("en");
+      expect(win.sessionStorage.getItem(LOCALE_SYNC_SESSION_KEY)).toBe("zh_CN->en");
+      expect(reloads()).toBe(1);
+
+      expect(await syncLocalePreference({ locale: "zh_CN" })).toBe(true);
       expect(calls).toHaveLength(1);
       expect(reloads()).toBe(1);
     } finally {
@@ -134,7 +158,7 @@ describe("locale preference sync", () => {
       win.localStorage.clear();
       win.sessionStorage.clear();
       win.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
-      await syncLocalePreference({ locale: "en" });
+      expect(await syncLocalePreference({ locale: "en" })).toBe(true);
       expect(calls).toEqual([]);
       expect(reloads()).toBe(0);
     } finally {
@@ -157,7 +181,7 @@ describe("locale preference sync", () => {
           throw new Error("local blocked");
         },
       });
-      await syncLocalePreference({ locale: "en" });
+      expect(await syncLocalePreference({ locale: "en" })).toBe(true);
       expect(calls).toEqual([]);
       expect(reloads()).toBe(0);
 
@@ -174,7 +198,7 @@ describe("locale preference sync", () => {
           throw new Error("session blocked");
         },
       });
-      await syncLocalePreference({ locale: "en" });
+      expect(await syncLocalePreference({ locale: "en" })).toBe(true);
       expect(calls).toEqual([]);
       expect(reloads()).toBe(0);
     } finally {

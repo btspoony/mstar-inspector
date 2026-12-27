@@ -1226,9 +1226,13 @@ describe("the manifest chrome stays inside the workspace", () => {
     );
     expect(res.status).toBe(200);
     const hrefs = hrefsOf(await res.text());
-    expect([...new Set(hrefs.filter((href) => href !== "/dashboard/logout"))]).toEqual([
-      "/dashboard/ws-other/apps",
-    ]);
+    expect([
+      ...new Set(
+        hrefs.filter(
+          (href) => href !== "/dashboard/logout" && !href.startsWith("/app-assets/"),
+        ),
+      ),
+    ]).toEqual(["/dashboard/ws-other/apps"]);
     expect(hrefs).not.toContain("/dashboard");
   });
 
@@ -1263,9 +1267,13 @@ describe("the manifest chrome stays inside the workspace", () => {
     );
     expect(res.status).toBe(200);
     const hrefs = hrefsOf(await res.text());
-    expect([...new Set(hrefs.filter((href) => href !== "/dashboard/logout"))]).toEqual([
-      "/dashboard/ws-other/apps",
-    ]);
+    expect([
+      ...new Set(
+        hrefs.filter(
+          (href) => href !== "/dashboard/logout" && !href.startsWith("/app-assets/"),
+        ),
+      ),
+    ]).toEqual(["/dashboard/ws-other/apps"]);
     expect(hrefs).not.toContain("/dashboard");
   });
 

@@ -33,11 +33,13 @@ function App() {
 // The active locale's copy must be registered before the first render: `t()`
 // stays synchronous for every component because this await runs first.
 const boot = readBoot();
-void syncLocalePreference(boot);
-void bootstrapSpa(document.getElementById("root"), boot.locale, "workspace", (root) => {
-  createRoot(root).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+void syncLocalePreference(boot).then((ready) => {
+  if (!ready) return;
+  void bootstrapSpa(document.getElementById("root"), boot.locale, "workspace", (root) => {
+    createRoot(root).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  });
 });
