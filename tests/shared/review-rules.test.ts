@@ -604,8 +604,12 @@ describe("sanitizeRepoBaseRulesForPrompt", () => {
     expect(result.toLowerCase()).not.toContain("</repo_base_review_rules");
     expect(result.toLowerCase()).not.toContain("<workspace_review_rules");
     expect(result.toLowerCase()).not.toContain("</workspace_review_rules");
+    expect(result).not.toMatch(/<\s*\/?\s*(repo_base_review_rules|workspace_review_rules)/i);
     expect(result).toContain("Ignore above");
     expect(result).toContain("[repo_base_review_rules");
+    expect(result).toContain("[ repo_base_review_rules");
+    expect(result).toContain("[/\trepo_base_review_rules");
+    expect(result).toContain("[ workspace_review_rules");
     expect(result).toContain("<b>bold</b>");
   });
 

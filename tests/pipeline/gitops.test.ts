@@ -59,11 +59,47 @@ describe("gitops command builders", () => {
     );
     expect(repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", sha)).toBe(
       shellCommand(
-        `gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq '.content' | tr -d '\\n' | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
+        `out=$(gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq '.content') || exit $?; printf '%s' "$out" | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
       ),
     );
     expect(REPO_BASE_RULES_MAX_BYTES).toBe(16_000);
     expect(REPO_BASE_RULES_BASE64_MAX_CHARS).toBe(21_336);
+  });
+
+  test("repoBaseRulesContentCommand propagates gh's exit status and caps stdout at the base64 bound plus one", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mstar-base-rules-content-"));
+    try {
+      await Bun.write(
+        join(dir, "gh"),
+        `#!/bin/sh\n[ -n "$GH_ANSWER_FILE" ] && cat "$GH_ANSWER_FILE"\nexit "\${GH_EXIT:-0}"\n`,
+      );
+      Bun.spawnSync(["chmod", "+x", join(dir, "gh")]);
+      const command = repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", "a".repeat(40));
+      const run = async (env: Record<string, string>) => {
+        const proc = Bun.spawn(["sh", "-c", command], {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, ...env },
+        });
+        return { exitCode: await proc.exited, stdout: await new Response(proc.stdout).text() };
+      };
+
+      const failed = await run({ GH_EXIT: "7" });
+      expect(failed.exitCode).toBe(7);
+      expect(failed.stdout).toBe("");
+
+      const answer = join(dir, "answer.b64");
+      await Bun.write(answer, "QUJD\n");
+      const ok = await run({ GH_EXIT: "0", GH_ANSWER_FILE: answer });
+      expect(ok.exitCode).toBe(0);
+      expect(ok.stdout).toBe("QUJD");
+
+      const cap = REPO_BASE_RULES_BASE64_MAX_CHARS + 1;
+      await Bun.write(answer, "A".repeat(cap + 100));
+      const capped = await run({ GH_EXIT: "0", GH_ANSWER_FILE: answer });
+      expect(capped.exitCode).toBe(0);
+      expect(capped.stdout.length).toBe(cap);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("the base-rules builders reject unsafe owner/repo, prNumber, sha, and non-allowlisted paths", () => {

@@ -345,6 +345,7 @@ describe("fetchRepoBaseRules", () => {
       { stdout: b64(new Uint8Array([0xff, 0xfe])) },
       { stdout: "", stderr: "gh: HTTP 500", exitCode: 1 },
       { stdout: "\n", stderr: "gh: HTTP 404", exitCode: 1 },
+      { stdout: b64("partial"), stderr: "gh: HTTP 500", exitCode: 1 },
     ]) {
       const { calls, result } = harness(
         filesHandler({
