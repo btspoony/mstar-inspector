@@ -1,6 +1,7 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { getCookie } from "hono/cookie";
 import { resolveLocale, type Locale } from "../i18n";
+import { hasExplicitLocaleCookie } from "../i18n/resolve";
 import { getUserByLogin, type DashboardD1, type DashboardD1Statement } from "../dashboard/users";
 import {
   assembleWorkspaceBoot,
@@ -362,6 +363,7 @@ export async function serveSpaIndex(c: SpaContext): Promise<Response> {
     bootBundle;
   const boot: SpaBoot = {
     ...auth.boot,
+    ...(hasExplicitLocaleCookie(c.req.raw) ? { localeExplicit: true } : {}),
     deploymentMode,
     isOperator:
       deploymentMode === "saas" &&

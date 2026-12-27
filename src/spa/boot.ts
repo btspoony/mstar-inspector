@@ -3,6 +3,7 @@ import type { SupportGrantRow } from "./pages/data";
 
 export type SpaBoot = {
   locale: Locale;
+  localeExplicit?: boolean;
   login: string | null;
   name: string | null;
   workspaceRef?: string;

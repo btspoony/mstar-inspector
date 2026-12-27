@@ -93,10 +93,13 @@ colors:
 themes:
   default: dark
   mechanism: "manual data-theme override (navbar toggle); unset = dark default"
-  # Manual theme contract: the navbar toggle stores light|dark in
-  # localStorage["mstar.dashboard.theme"] and applies documentElement[data-theme]
-  # before first paint; the stored choice wins and unset renders dark — no OS
-  # fallback, deterministic across browsers (v0.3.4, 2026-09-16).
+  # Manual theme contract: the navbar toggle stores light|dark under the
+  # primary key localStorage["mstar-theme"] and mirrors the legacy key
+  # localStorage["mstar.dashboard.theme"]; the pre-paint script on every face
+  # reads mstar-theme first and falls back to mstar.dashboard.theme, then
+  # applies documentElement[data-theme] before first paint; the stored choice
+  # wins and unset renders dark — no OS fallback, deterministic across
+  # browsers (v0.3.4, 2026-09-16).
   dark:
     colors:
       # survivor — surface planes (Dawn Brass midnight solids ladder)
@@ -601,8 +604,11 @@ Apps install-state IA on 2026-12-03.
 Dark is the default console theme — deterministic in every browser. The
 `prefers-color-scheme` OS fallback is gone (v0.3.4, 2026-09-16, user feedback
 round): with no stored choice every face renders dark regardless of the OS
-preference. A manual **navbar theme toggle** stores `light` | `dark` in
-`localStorage["mstar.dashboard.theme"]` and applies
+preference. A manual **navbar theme toggle** stores `light` | `dark` under the
+primary key `localStorage["mstar-theme"]`, mirroring the legacy
+`localStorage["mstar.dashboard.theme"]` key on every write; the pre-paint
+script on every face reads `mstar-theme` first, falls back to
+`mstar.dashboard.theme` for existing visitors, and applies
 `documentElement.dataset.theme` before first paint; the stored choice wins.
 Supersedes the earlier theme lock (2026-09-04, user instruction).
 

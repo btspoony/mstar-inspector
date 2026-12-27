@@ -35,6 +35,7 @@ import { isMcpAllowedForPlan, resolveWorkspacePlan } from "../dashboard/entitlem
 import { deploymentModeOf, type Env } from "../worker/env";
 import { DASHBOARD_THEME_SCRIPT_SHA256, taskPage } from "../dashboard/views";
 import { applySecurityHeaders } from "../worker/security-headers";
+import { resolveLocale, t, type Locale } from "../i18n/server";
 
 type McpOAuthContext = Context<{ Bindings: Env }>;
 type OAuthDb = D1Like & WorkspaceStoreD1;
@@ -47,7 +48,6 @@ const CSRF_COOKIE_MAX_AGE_SEC = 600;
 const CSRF_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32}$/;
 const OAUTH_LABEL_PREFIX = "OAuth: ";
 const MAX_TOKEN_LABEL_LENGTH = 64;
-const PRO_REQUIRED_MESSAGE = "Remote MCP requires a Pro workspace plan.";
 const enc = new TextEncoder();
 
 function escapeHtml(value: string): string {
@@ -80,18 +80,18 @@ function htmlResponse(
   return new Response(html, { status, headers });
 }
 
-function oauthErrorPage(message: string): string {
+function oauthErrorPage(message: string, locale: Locale): string {
   return taskPage({
-    title: "Authorization error",
-    heading: "Authorization error",
+    title: t(locale, "mcpOAuth.error.title"),
+    heading: t(locale, "mcpOAuth.error.title"),
     notice: { tone: "danger", text: escapeHtml(message) },
     refusal: true,
-    locale: "en",
+    locale,
   });
 }
 
-function errorHtmlResponse(message: string, status: number): Response {
-  return htmlResponse(oauthErrorPage(message), status);
+function errorHtmlResponse(message: string, status: number, locale: Locale): Response {
+  return htmlResponse(oauthErrorPage(message, locale), status);
 }
 
 function redirectResponse(location: string, setCookie?: string): Response {
@@ -218,6 +218,7 @@ function renderWorkspacePicker(input: {
   clientName: string;
   reqId: string;
   csrf: string;
+  locale: Locale;
   rows: Array<{
     id: string;
     slug: string;
@@ -234,7 +235,7 @@ function renderWorkspacePicker(input: {
       const upgradeHref = `/dashboard/${encodeURIComponent(row.slug)}/settings?tab=plan-usage`;
       const restriction = row.allowed
         ? ""
-        : ` <span class="pill">Pro required</span> <a class="task-link" href="${escapeHtml(upgradeHref)}">Upgrade to Pro</a>`;
+        : ` <span class="pill">${escapeHtml(t(input.locale, "mcpOAuth.proRequired"))}</span> <a class="task-link" href="${escapeHtml(upgradeHref)}">${escapeHtml(t(input.locale, "mcpOAuth.upgradeToPro"))}</a>`;
       const radioState = row.allowed ? (checked ? " checked" : "") : " disabled";
       return `          <li>
             <label><input type="radio" name="workspace_id" value="${escapeHtml(row.id)}"${radioState}> <span class="pick">${escapeHtml(row.name)}</span> <span class="pill">${escapeHtml(row.plan)}</span>${restriction}</label>
@@ -243,33 +244,36 @@ function renderWorkspacePicker(input: {
     .join("\n");
   const rowsBlock =
     rowsHtml === ""
-      ? `        <p>No workspaces where you are an owner or admin.</p>\n`
+      ? `        <p>${escapeHtml(t(input.locale, "mcpOAuth.noWorkspaces"))}</p>\n`
       : `        <ul class="rows choices">\n${rowsHtml}\n        </ul>\n`;
   const hasAllowed = input.rows.some((row) => row.allowed);
   const approveButton = hasAllowed
-    ? `            <button type="submit" name="decision" value="approve" class="btn btn-primary">Approve</button>\n`
+    ? `            <button type="submit" name="decision" value="approve" class="btn btn-primary">${escapeHtml(t(input.locale, "mcpOAuth.approve"))}</button>\n`
     : "";
   const content = `      <form method="post" action="/mcp/oauth/authorize">
         <input type="hidden" name="req" value="${escapeHtml(input.reqId)}">
         <input type="hidden" name="csrf" value="${escapeHtml(input.csrf)}">
 ${rowsBlock}        <div class="task-actions">
-${approveButton}            <button type="submit" name="decision" value="deny" class="btn btn-secondary">Deny</button>
+${approveButton}            <button type="submit" name="decision" value="deny" class="btn btn-secondary">${escapeHtml(t(input.locale, "mcpOAuth.deny"))}</button>
         </div>
       </form>
 `;
   return taskPage({
-    title: "Authorize remote MCP client",
-    heading: `Connect ${input.clientName} to a workspace`,
-    lede: "Choose a workspace to grant this MCP client access. You can revoke it later in Workspace Settings.",
+    title: t(input.locale, "mcpOAuth.title"),
+    heading: t(input.locale, "mcpOAuth.heading", { client: input.clientName }),
+    lede: t(input.locale, "mcpOAuth.lede"),
     content,
     who: input.login,
-    locale: "en",
+    locale: input.locale,
   });
 }
 
 export async function handleOAuthAuthorizeGet(c: McpOAuthContext): Promise<Response> {
+  const locale = resolveLocale(c.req.raw);
   const db = oauthDbOf(c);
-  if (db === null) return errorHtmlResponse("Dashboard storage is not configured.", 503);
+  if (db === null) {
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.storageNotConfigured"), 503, locale);
+  }
   const now = new Date().toISOString();
   let authRequest: McpOAuthAuthRequest;
   let clientName: string;
@@ -282,35 +286,35 @@ export async function handleOAuthAuthorizeGet(c: McpOAuthContext): Promise<Respo
       existing.consumedAt !== null ||
       Date.parse(existing.expiresAt) <= Date.parse(now)
     ) {
-      return errorHtmlResponse("This authorization request is invalid or has expired.", 400);
+      return errorHtmlResponse(t(locale, "mcpOAuth.error.requestInvalidOrExpired"), 400, locale);
     }
     const client = await getMcpOAuthClient(db, existing.clientId);
-    if (client === null) return errorHtmlResponse("Unknown OAuth client.", 400);
+    if (client === null) return errorHtmlResponse(t(locale, "mcpOAuth.error.unknownClient"), 400, locale);
     authRequest = existing;
     clientName = client.clientName;
   } else {
     if (c.req.query("response_type") !== "code") {
-      return errorHtmlResponse("Unsupported response_type.", 400);
+      return errorHtmlResponse(t(locale, "mcpOAuth.error.unsupportedResponseType"), 400, locale);
     }
     const clientId = c.req.query("client_id");
     if (clientId === undefined || clientId === "") {
-      return errorHtmlResponse("Missing client_id.", 400);
+      return errorHtmlResponse(t(locale, "mcpOAuth.error.missingClientId"), 400, locale);
     }
     const client = await getMcpOAuthClient(db, clientId);
-    if (client === null) return errorHtmlResponse("Unknown OAuth client.", 400);
+    if (client === null) return errorHtmlResponse(t(locale, "mcpOAuth.error.unknownClient"), 400, locale);
     const redirectUri = c.req.query("redirect_uri");
     if (redirectUri === undefined || !client.redirectUris.includes(redirectUri)) {
-      return errorHtmlResponse("Invalid redirect_uri.", 400);
+      return errorHtmlResponse(t(locale, "mcpOAuth.error.invalidRedirectUri"), 400, locale);
     }
     if (c.req.query("code_challenge_method") !== "S256") {
-      return errorHtmlResponse("Unsupported code_challenge_method.", 400);
+      return errorHtmlResponse(t(locale, "mcpOAuth.error.unsupportedChallengeMethod"), 400, locale);
     }
     const codeChallenge = c.req.query("code_challenge");
     if (codeChallenge === undefined || !isValidPkceChallenge(codeChallenge)) {
-      return errorHtmlResponse("Invalid code_challenge.", 400);
+      return errorHtmlResponse(t(locale, "mcpOAuth.error.invalidCodeChallenge"), 400, locale);
     }
     const scope = parseScope(c.req.query("scope"));
-    if (scope === null) return errorHtmlResponse("Invalid scope.", 400);
+    if (scope === null) return errorHtmlResponse(t(locale, "mcpOAuth.error.invalidScope"), 400, locale);
     const stateRaw = c.req.query("state");
     const state = stateRaw === undefined || stateRaw === "" ? null : stateRaw;
     authRequest = await createMcpOAuthAuthRequest(db, {
@@ -356,6 +360,7 @@ export async function handleOAuthAuthorizeGet(c: McpOAuthContext): Promise<Respo
     reqId: authRequest.id,
     csrf,
     rows,
+    locale,
   });
   const headers = new Headers({
     ...HTML_HEADERS,
@@ -367,19 +372,22 @@ export async function handleOAuthAuthorizeGet(c: McpOAuthContext): Promise<Respo
 }
 
 export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Response> {
+  const locale = resolveLocale(c.req.raw);
   const db = oauthDbOf(c);
-  if (db === null) return errorHtmlResponse("Dashboard storage is not configured.", 503);
+  if (db === null) {
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.storageNotConfigured"), 503, locale);
+  }
   const sessionSecret = c.env.DASHBOARD_SESSION_SECRET;
   const session = sessionSecret
     ? await readSessionValue(getCookie(c, SESSION_COOKIE), sessionSecret)
     : null;
-  if (session === null) return errorHtmlResponse("Sign in required.", 403);
+  if (session === null) return errorHtmlResponse(t(locale, "mcpOAuth.error.signInRequired"), 403, locale);
 
   let body: Record<string, unknown>;
   try {
     body = (await c.req.parseBody()) as unknown as Record<string, unknown>;
   } catch {
-    return errorHtmlResponse("Invalid form submission.", 400);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.invalidFormSubmission"), 400, locale);
   }
   const fieldValue = (name: string): string | null => {
     const value = body[name];
@@ -395,12 +403,12 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
     !CSRF_TOKEN_PATTERN.test(csrfCookie) ||
     !timingSafeEqual(enc.encode(csrfCookie), enc.encode(csrf))
   ) {
-    return errorHtmlResponse("CSRF validation failed.", 403);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.csrfFailed"), 403, locale);
   }
 
   const reqId = fieldValue("req");
   if (reqId === null || reqId === "") {
-    return errorHtmlResponse("Missing authorization request.", 400);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.missingAuthRequest"), 400, locale);
   }
   const now = new Date().toISOString();
   const authRequest = await getMcpOAuthAuthRequest(db, reqId);
@@ -409,25 +417,25 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
     authRequest.consumedAt !== null ||
     Date.parse(authRequest.expiresAt) <= Date.parse(now)
   ) {
-    return errorHtmlResponse("This authorization request is invalid or has expired.", 400);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.requestInvalidOrExpired"), 400, locale);
   }
   if (authRequest.csrfTokenHash === null || authRequest.csrfTokenHash === "") {
-    return errorHtmlResponse("CSRF validation failed.", 403);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.csrfFailed"), 403, locale);
   }
   const csrfHash = await sha256Hex(csrf);
   if (!timingSafeEqual(enc.encode(csrfHash), enc.encode(authRequest.csrfTokenHash))) {
-    return errorHtmlResponse("CSRF validation failed.", 403);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.csrfFailed"), 403, locale);
   }
 
   const decision = fieldValue("decision");
   if (decision !== "approve" && decision !== "deny") {
-    return errorHtmlResponse("Invalid decision.", 400);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.invalidDecision"), 400, locale);
   }
 
   if (decision === "deny") {
     const consumed = await consumeMcpOAuthAuthRequest(db, { id: authRequest.id, now });
     if (consumed === null) {
-      return errorHtmlResponse("This authorization request is invalid or has expired.", 400);
+      return errorHtmlResponse(t(locale, "mcpOAuth.error.requestInvalidOrExpired"), 400, locale);
     }
     const location = redirectWithParams(consumed.redirectUri, {
       error: "access_denied",
@@ -438,21 +446,21 @@ export async function handleOAuthAuthorizePost(c: McpOAuthContext): Promise<Resp
 
   const workspaceId = fieldValue("workspace_id");
   if (workspaceId === null || workspaceId === "") {
-    return errorHtmlResponse("Choose a workspace to continue.", 403);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.chooseWorkspace"), 403, locale);
   }
   const options = await listWorkspaceMembershipOptions(db, session.login);
   const manageable = options.filter((row) => canManageRole(row.role));
   if (!manageable.some((row) => row.id === workspaceId)) {
-    return errorHtmlResponse("You do not have permission to manage this workspace.", 403);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.workspacePermission"), 403, locale);
   }
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   const plan = await resolveWorkspacePlan(db, workspaceId, mode, { includeAppCaps: false });
   if (!isMcpAllowedForPlan(plan.id, mode)) {
-    return errorHtmlResponse(PRO_REQUIRED_MESSAGE, 403);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.proRequired"), 403, locale);
   }
   const consumed = await consumeMcpOAuthAuthRequest(db, { id: authRequest.id, now });
   if (consumed === null) {
-    return errorHtmlResponse("This authorization request is invalid or has expired.", 400);
+    return errorHtmlResponse(t(locale, "mcpOAuth.error.requestInvalidOrExpired"), 400, locale);
   }
   const issued = await issueMcpOAuthCode(db, {
     clientId: consumed.clientId,
@@ -555,14 +563,14 @@ export async function handleOAuthToken(c: McpOAuthContext): Promise<Response> {
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   if (workspace === null) {
     return tokenJsonResponse(
-      { error: "access_denied", error_description: PRO_REQUIRED_MESSAGE },
+      { error: "access_denied", error_description: "Remote MCP requires a Pro workspace plan." },
       403,
     );
   }
   const plan = await resolveWorkspacePlan(db, issued.workspaceId, mode, { includeAppCaps: false });
   if (!isMcpAllowedForPlan(plan.id, mode)) {
     return tokenJsonResponse(
-      { error: "access_denied", error_description: PRO_REQUIRED_MESSAGE },
+      { error: "access_denied", error_description: "Remote MCP requires a Pro workspace plan." },
       403,
     );
   }

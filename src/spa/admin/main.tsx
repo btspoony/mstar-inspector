@@ -18,6 +18,7 @@ import { t, type Locale } from "../../i18n";
 import { otherLocale } from "../shell";
 import { readBoot } from "../boot";
 import { bootstrapSpa } from "../bootstrap";
+import { rememberLocaleChoice } from "../locale-sync";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { ADMIN_PAGES, type AdminPageId } from "./pages";
 
@@ -116,7 +117,12 @@ export function App() {
         </div>
         <div className="flex items-center gap-2">
           <a href="/dashboard">{t(locale, "admin.header.dashboardLink")}</a>
-          <form className="m-0" method="post" action="/dashboard/locale">
+          <form
+            className="m-0"
+            method="post"
+            action="/dashboard/locale"
+            onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
+          >
             <input type="hidden" name="locale" value={otherLocale(locale)} />
             <button type="submit" className="admin-locale-switch">
               {t(locale, "nav.language")}

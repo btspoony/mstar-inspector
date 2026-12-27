@@ -217,4 +217,20 @@ describe("admin App locale plumbing", () => {
     expect(form.querySelector("button")?.textContent).toBe("中文");
     await cleanup();
   });
+
+  test("submitting the locale switch remembers the target locale in mstar-locale", async () => {
+    for (const [bootLocale, expected] of [
+      ["zh_CN", "en"],
+      ["en", "zh"],
+    ] as const) {
+      const { container, cleanup } = await mountApp({ locale: bootLocale, login: "op", name: null });
+      const form = switchForm(container);
+      await act(async () => {
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+      const storage = container.ownerDocument.defaultView!.localStorage;
+      expect(storage.getItem("mstar-locale")).toBe(expected);
+      await cleanup();
+    }
+  });
 });

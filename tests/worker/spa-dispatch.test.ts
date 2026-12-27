@@ -441,7 +441,7 @@ describe("SPA dispatch", () => {
     expect(bootAt).toBeGreaterThan(-1);
     expect(bootstrapAt).toBeLessThan(bootAt);
     expect(bootstrapAt).toBeLessThan(body.indexOf("./main.tsx"));
-    expect(body).toContain('if (t === "light" || t === "dark")');
+    expect(body).toContain('if (theme === "light" || theme === "dark")');
     expect(body).not.toContain(SPA_BOOT_MARKER);
   });
 
@@ -507,6 +507,17 @@ describe("SPA dispatch", () => {
     );
     const body = await res.text();
     expect(body).toContain('"locale":"zh_CN"');
+  });
+
+  test("boot marks localeExplicit only when a valid mstar_locale cookie is present", async () => {
+    const { env } = makeEnv();
+    const explicit = await worker.fetch(
+      htmlGetRequest("/dashboard/login", { Cookie: `${LOCALE_COOKIE}=zh_CN` }),
+      env,
+    );
+    expect(await explicit.text()).toContain('"localeExplicit":true');
+    const implicit = await worker.fetch(htmlGetRequest("/dashboard/login"), env);
+    expect(await implicit.text()).not.toContain("localeExplicit");
   });
 
   test("login HTML GET with Accept-Language zh injects locale zh_CN in boot", async () => {

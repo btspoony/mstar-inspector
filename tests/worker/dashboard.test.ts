@@ -2817,6 +2817,16 @@ describe("SSR views honor the stored theme (F-13)", () => {
     expect(root).toContain("--surface-page: #0b1524");
   });
 
+  test("SSR page links the L3b SVG favicon and declares the app-asset Outfit face without CSP relaxation", () => {
+    const html = errorPage("boom");
+    expect(html).toContain('<link rel="icon" type="image/svg+xml" href="/app-assets/favicon-l3b.svg">');
+    expect(html.indexOf("<script>")).toBeLessThan(html.indexOf("<style>"));
+    const style = html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
+    expect(style).toContain("@font-face");
+    expect(style).toContain('url("/app-assets/outfit-latin-variable.woff2")');
+    expect(CSP_STATIC).not.toContain("data:");
+  });
+
   test("every SSR face inlines the pre-paint theme bootstrap before STYLE", () => {
     const user = { login: "octocat", name: "Octo Cat" };
     const app = {

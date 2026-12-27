@@ -62,7 +62,15 @@ describe("AppSidebar brand mark and active navigation", () => {
     expect(svg).toContain('aria-hidden="true"');
     expect(svg).toContain('fill="var(--brand-mark-navy)"');
     expect(svg).toContain('fill="var(--brand-mark-gold)"');
-    expect(svg).toContain("M256 72l36 140 140 36-140 36-36 156-36-156-140-36 140-36 36-140z");
+    expect(svg).toContain("M256 104L286 224L374 256L286 288L256 408L226 288L138 256L226 224Z");
+    for (const points of [
+      "54,256 174,136 192,136 116,256",
+      "54,256 116,256 192,376 174,376",
+      "458,256 338,136 320,136 396,256",
+      "458,256 396,256 320,376 338,376",
+    ]) {
+      expect(svg).toContain(`points="${points}"`);
+    }
     expect(svg).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
 
     const activeLink = html.match(/<a[^>]*data-active="true"[^>]*>/)?.[0] ?? "";

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 
+import { errorPage } from "../../src/dashboard/views";
 import { survivorSteps } from "../../src/design-system/tokens";
 import {
   SPA_ROOT,
@@ -888,6 +889,38 @@ describe("SSR STYLE token parity", () => {
     const used = [...new Set([...style.matchAll(/var\(--([a-z0-9-]+)\)/g)].map((m) => m[1] as string))];
     expect(used.length, "the stylesheet references no token").toBeGreaterThan(20);
     expect(used.filter((name) => !declared.has(name))).toEqual([]);
+  });
+
+  test("both SSR themes declare the four L3b brand/facet tokens and the rendered output references them", () => {
+    const html = errorPage("boom");
+    const start = html.indexOf("<style>");
+    const style = html.slice(start, html.indexOf("</style>"));
+    const { dark, light } = ssrBlocks(style);
+    for (const token of ["brand-mark-navy", "brand-mark-gold", "tone-accent-bg", "tone-accent-border"]) {
+      expect(dark[token]).toBeDefined();
+      expect(light[token]).toBeDefined();
+      expect(html).toContain(`var(--${token})`);
+    }
+  });
+
+  test("SSR STYLE leads with an Outfit @font-face on the app-assets URL excluding CJK", async () => {
+    const style = await ssrStyle();
+    const face = style.slice(0, style.indexOf(":root {"));
+    const blocks = [...face.matchAll(/@font-face\s*\{([^}]*)\}/g)].map((m) => m[1]!);
+    expect(blocks).toHaveLength(1);
+    const block = blocks[0]!;
+    expect(block).toContain('font-family: "Outfit"');
+    expect(block).toContain("font-weight: 100 900");
+    expect(block).toContain("font-display: swap");
+    expect(block).toContain('src: url("/app-assets/outfit-latin-variable.woff2") format("woff2")');
+    expect(block).toContain("unicode-range:");
+    for (const cp of [0x3000, 0x3042, 0x4e00, 0xff0c]) {
+      for (const m of block.matchAll(/U\+([0-9A-Fa-f]{4,6})(?:-([0-9A-Fa-f]{4,6}))?/g)) {
+        const lo = parseInt(m[1]!, 16);
+        const hi = parseInt(m[2] ?? m[1]!, 16);
+        expect(cp >= lo && cp <= hi).toBe(false);
+      }
+    }
   });
 
   test("both faces paint the same primary fill from the component layer", async () => {

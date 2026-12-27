@@ -23,6 +23,7 @@ import {
 import type { SidebarModel } from "../shell";
 import { prefetchApiJson } from "../query-cache";
 import { spaClick } from "../spa-click";
+import styles from "./logo.module.css";
 
 const NAV_ICONS = { repos: FolderGit2, apps: LayoutGrid, bots: Bot, members: Users, settings: Settings } as const;
 
@@ -51,16 +52,18 @@ function prefetchDestination(href: string): void {
 /**
  * Brand mark: the sidebar wordmark mark is the single source —
  * the login face's wordmark echo imports this same silhouette instead of
- * duplicating it. Fills ride the theme-fixed brand-mark tokens; default size is 24px.
+ * duplicating it. Fills ride semantic brand-mark and accent tokens; default size is 24px.
  */
 export function Logo() {
   return (
     <svg viewBox="0 0 512 512" width="24" height="24" aria-hidden="true" className="size-6 shrink-0">
       <rect width="512" height="512" rx="112" fill="var(--brand-mark-navy)" />
-      <path
-        fill="var(--brand-mark-gold)"
-        d="M256 72l36 140 140 36-140 36-36 156-36-156-140-36 140-36 36-140z"
-      />
+      <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="var(--border-default)" strokeWidth="6" strokeOpacity="0.68" />
+      <polygon className={styles.facetHi} points="54,256 174,136 192,136 116,256" />
+      <polygon className={styles.facetLo} points="54,256 116,256 192,376 174,376" />
+      <polygon className={styles.facetHi} points="458,256 338,136 320,136 396,256" />
+      <polygon className={styles.facetLo} points="458,256 396,256 320,376 338,376" />
+      <path fill="var(--brand-mark-gold)" d="M256 104L286 224L374 256L286 288L256 408L226 288L138 256L226 224Z" />
     </svg>
   );
 }

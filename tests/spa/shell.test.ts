@@ -244,10 +244,10 @@ describe("navbar theme toggle", () => {
     expect(source).not.toContain('{t(boot.locale, "nav.themeToggle")}');
   });
 
-  test("toggle and pre-paint bootstrap agree on the storage key", () => {
-    const bootstrapKey = shellSource().match(/localStorage\.getItem\("([^"]+)"\)/)?.[1];
-    expect(bootstrapKey).toBe("mstar.dashboard.theme");
-    expect(layoutSource()).toContain(`"${bootstrapKey}"`);
+  test("pre-paint bootstrap reads the primary and legacy theme keys", () => {
+    const shell = shellSource();
+    expect(shell).toContain('localStorage.getItem("mstar-theme")');
+    expect(shell).toContain('localStorage.getItem("mstar.dashboard.theme")');
   });
 
   test("toggle copy is complete in both locales (aria + toggled-state semantics; the visible label key is retired)", () => {

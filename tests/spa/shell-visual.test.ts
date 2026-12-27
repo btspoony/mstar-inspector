@@ -120,7 +120,17 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(sidebar).toContain('rx="112"');
     expect(sidebar).toContain('fill="var(--brand-mark-navy)"');
     expect(sidebar).toContain('fill="var(--brand-mark-gold)"');
-    expect(sidebar).toContain('d="M256 72l36 140 140 36-140 36-36 156-36-156-140-36 140-36 36-140z"');
+    expect(sidebar).toContain('d="M256 104L286 224L374 256L286 288L256 408L226 288L138 256L226 224Z"');
+    for (const points of [
+      "54,256 174,136 192,136 116,256",
+      "54,256 116,256 192,376 174,376",
+      "458,256 338,136 320,136 396,256",
+      "458,256 396,256 320,376 338,376",
+    ]) {
+      expect(sidebar).toContain(`points="${points}"`);
+    }
+    expect(sidebar).not.toContain('stroke-linecap="round"');
+    expect(sidebar).not.toContain('stroke-linejoin="round"');
     expect(sidebar).not.toMatch(/<img\b|url\(/);
     expect(sidebar).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
