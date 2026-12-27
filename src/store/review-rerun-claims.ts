@@ -1,3 +1,4 @@
+import { REMOTE_OBSERVED_STATES_SQL } from "./check-pair-sql";
 import type { D1Like } from "./types";
 
 /**
@@ -199,6 +200,7 @@ SELECT desired
    AND pr_number = ?5 AND head_sha = ?6
    AND triggered_by = 'manual_rerun'
    AND terminal_ms IS NOT NULL
+   AND recovery_state IN (${REMOTE_OBSERVED_STATES_SQL})
    AND desired <> 'in_progress'
    AND substr(attempt_key, -length(?7)) = ?7
  ORDER BY terminal_ms DESC, generation DESC, id DESC
@@ -271,9 +273,10 @@ async function claimTerminalState(
     .prepare(FAILURES_FOR_HEAD_SQL)
     .bind(claim.targetId, claim.installationId, claim.owner, claim.repo, claim.prNumber, claim.headSha)
     .all<{ createdAt: string }>();
+  const claimSecondMs = Math.floor(claim.createdMs / 1000) * 1000;
   const failedAfterClaim = failures.some((row) => {
     const at = parseFailureCreatedAtMs(row.createdAt);
-    return Number.isFinite(at) && at >= claim.createdMs;
+    return Number.isFinite(at) && at >= claimSecondMs;
   });
   if (!failedAfterClaim) return null;
   const inflight = await db

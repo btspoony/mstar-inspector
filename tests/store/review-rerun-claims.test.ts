@@ -73,6 +73,7 @@ function seedCheck(
     prNumber?: number;
     headSha?: string;
     triggeredBy?: string;
+    recoveryState?: string;
   } = {},
 ): void {
   const id = opts.id ?? "check-1";
@@ -85,7 +86,7 @@ function seedCheck(
           execution_deadline_ms, desired, observed, recovery_state, terminal_ms,
           created_ms, updated_ms)
        VALUES (?, 'app-1', 1001, ?, ?, ?, ?, ?, ?, 'review', ?, 1, ?, 'known',
-               ?, ?, ?, 'done', ?, ?, ?)`,
+              ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -100,6 +101,7 @@ function seedCheck(
       NOW_MS + 60_000,
       desired,
       desired,
+      opts.recoveryState ?? "done",
       opts.terminalMs === undefined ? NOW_MS + 100 : opts.terminalMs,
       NOW_MS,
       NOW_MS,
@@ -380,6 +382,28 @@ describe("reconcileOrphanedManualRerunClaims", () => {
     }
   });
 
+  test("ignores terminal local-error manual review_checks rows and accepts remote-observed ones", async () => {
+    const localOnly = seededDb();
+    await claimManualRerun(localOnly.db, claimInput(localOnly.targetId));
+    seedCheck(localOnly.db, { desired: "success", recoveryState: "local-error" });
+
+    const summary = await reconcileOrphanedManualRerunClaims(localOnly.db, { nowMs: NOW_MS + 1_000 });
+
+    expect(summary).toEqual({ examined: 1, released: 0 });
+    expect((await findReviewRerunClaim(localOnly.db, "claim-1"))?.state).toBe("active");
+
+    for (const recoveryState of ["done", "remote-unconfirmed"] as const) {
+      const { db, targetId } = seededDb();
+      await claimManualRerun(db, claimInput(targetId));
+      seedCheck(db, { desired: "success", recoveryState });
+
+      const observed = await reconcileOrphanedManualRerunClaims(db, { nowMs: NOW_MS + 1_000 });
+
+      expect(observed).toEqual({ examined: 1, released: 1 });
+      expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("completed");
+    }
+  });
+
   test("ignores non-terminal, mismatched, non-manual and other-head review_checks rows", async () => {
     const variants = [
       { terminalMs: null },
@@ -417,6 +441,18 @@ describe("reconcileOrphanedManualRerunClaims", () => {
       expect(summary).toEqual({ examined: 1, released: 1 });
       expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("failed");
     }
+  });
+
+  test("fails a claim from a same-second whole-second review_failures timestamp when created_ms has milliseconds", async () => {
+    const { db, targetId } = seededDb();
+    const claimMs = NOW_MS + 500;
+    await claimManualRerun(db, claimInput(targetId, { nowMs: claimMs, expiresMs: claimMs + 60_000 }));
+    seedFailure(db, "failure-1", { targetId, createdAt: "1970-01-01 00:16:40" });
+
+    const summary = await reconcileOrphanedManualRerunClaims(db, { nowMs: claimMs + 1_000 });
+
+    expect(summary).toEqual({ examined: 1, released: 1 });
+    expect((await findReviewRerunClaim(db, "claim-1"))?.state).toBe("failed");
   });
 
   test("ignores review_failures rows recorded before the claim or for another target/head", async () => {
