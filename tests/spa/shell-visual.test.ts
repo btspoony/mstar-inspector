@@ -3,10 +3,13 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { SidebarProvider } from "@design-system";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
+import { AppSidebar } from "../../src/spa/components/AppSidebar";
 import { WorkspaceSwitcher } from "../../src/spa/components/WorkspaceSwitcher";
-import { buildWorkspaceSwitcherModel } from "../../src/spa/shell";
+import { buildSidebarModel, buildWorkspaceSwitcherModel } from "../../src/spa/shell";
 import { installDom } from "./dom";
 
 const primitivesDir = join(import.meta.dir, "../../src/design-system/primitives");
@@ -141,6 +144,32 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(sidebar).not.toMatch(/before:bg-\(--brand-/);
   });
 
+  test("desktop sidebar collapse state switches width and label visibility on the motion-token clock", () => {
+    const model = buildSidebarModel(
+      { locale: "en", login: "dana", name: "Dana", workspaceRef: "acme" },
+      "/dashboard/acme/prs",
+    );
+    const markup = (collapsed: boolean) =>
+      renderToStaticMarkup(
+        createElement(
+          SidebarProvider,
+          { defaultOpen: true },
+          createElement(AppSidebar, { model, collapsed }),
+        ),
+      );
+    const expandedHtml = markup(false);
+    const collapsedHtml = markup(true);
+    expect(expandedHtml).toContain('data-collapsed="false"');
+    expect(collapsedHtml).toContain('data-collapsed="true"');
+    const sidebarTag = (html: string) => html.match(/<div[^>]*data-slot="sidebar"[^>]*>/)?.[0] ?? "";
+    expect(sidebarTag(expandedHtml)).toContain("w-(--sidebar-width)");
+    expect(sidebarTag(collapsedHtml)).not.toContain("w-(--sidebar-width)");
+    for (const tag of [sidebarTag(expandedHtml), sidebarTag(collapsedHtml)]) {
+      expect(tag).toContain("transition-[width]");
+      expect(tag).toMatch(/duration-\(--duration-[\w-]+\)/);
+      expect(tag).toMatch(/ease-\(--ease-[\w-]+\)/);
+    }
+  });
   test("navbar is a 44px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
     const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
     expect(headerTag).toContain("h-11");

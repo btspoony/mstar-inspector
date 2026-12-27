@@ -1,14 +1,20 @@
-import { NAV_ITEMS, t, type Locale } from "../i18n";
+import { t, type DictionaryKey, type Locale } from "../i18n";
+import { NAV_GROUPS, NAV_ITEMS, type NavGroupId } from "../i18n/nav";
 import type { SpaBoot } from "./boot";
-import { workspaceRefOf } from "./routes";
+import { matchSpaRoute, workspaceRefOf, type SpaPageId } from "./routes";
+import { pullRequestRefOf, type PullRequestRow } from "./pages/data";
 
-type ShellNavItem = { href: string; label: string; current: boolean };
+export type ShellNavItem = { href: string; label: string; current: boolean };
+export type SidebarNavGroup = { id: NavGroupId; label: string; items: ShellNavItem[] };
+export type BreadcrumbSegment = { label: string; href?: string; current: boolean };
 
 export type SidebarModel = {
   brand: string;
   brandHref: string;
   navLabel: string;
   items: ShellNavItem[];
+  groups?: SidebarNavGroup[];
+  reviewingCount?: number;
   operatorLink?: { href: string; label: string };
 };
 
@@ -31,27 +37,22 @@ export function accountDisplay(boot: Pick<SpaBoot, "login" | "name">): string | 
 }
 
 /**
- * The sidebar nav is workspace-scoped throughout: Repositories →
- * `/dashboard/<ref>/repos`, Apps → `/dashboard/<ref>/apps` (+ settings under
- * `/dashboard/<ref>/apps/:appId`), Members and Settings likewise. The
- * repository overview is the dashboard default, so the brand href and the
- * Repositories entry point at the same page.
- *
- * The workspace comes from the pathname, else from the boot
- * (`SpaBoot.workspaceRef`), else from the login's first membership — so no
- * entry ever points at a retired family. The generic prefix rule marks an
- * entry current on its own detail pages too.
+ * The sidebar nav is workspace-scoped throughout and grouped into Review
+ * (PR queue, insights) and Configure (repositories, bots, apps, settings).
+ * Members has no standalone entry (`/members` remains reachable under settings
+ * and bookmarks); the dashboard root still highlights Repositories.
  */
 export function isNavCurrent(href: string, pathname: string): boolean {
-  if (href === "/dashboard/repos") {
+  const path = pathname.split("?")[0] ?? pathname;
+  if (href === "/dashboard/repos" || /^\/dashboard\/[^/]+\/repos$/.test(href)) {
     return (
-      pathname === "/dashboard" ||
-      pathname === "/dashboard/apps" ||
-      pathname === "/dashboard/repos" ||
-      pathname.startsWith("/dashboard/repos/")
+      path === "/dashboard" ||
+      path === href ||
+      path.startsWith(`${href}/`) ||
+      (href === "/dashboard/repos" && (path === "/dashboard/apps" || path.startsWith("/dashboard/repos/")))
     );
   }
-  return pathname === href || pathname.startsWith(`${href}/`);
+  return path === href || path.startsWith(`${href}/`);
 }
 
 function navHref(baseHref: string, workspaceRef: string | null): string {
@@ -59,25 +60,92 @@ function navHref(baseHref: string, workspaceRef: string | null): string {
 }
 
 export function buildSidebarModel(boot: SpaBoot, pathname: string): SidebarModel {
+  const path = pathname.split("?")[0] ?? pathname;
   const workspaceRef =
-    workspaceRefOf(pathname) ?? boot.workspaceRef ?? boot.memberships?.[0]?.id ?? null;
-  const items = boot.needsWorkspace === true || boot.supportOnly === true ? [] : NAV_ITEMS;
+    workspaceRefOf(path) ?? boot.workspaceRef ?? boot.memberships?.[0]?.id ?? null;
+  const restricted = boot.needsWorkspace === true || boot.supportOnly === true;
+  const entries = restricted
+    ? []
+    : NAV_ITEMS.map((item) => {
+        const href = navHref(item.href, workspaceRef);
+        return {
+          group: item.group,
+          item: { href, label: t(boot.locale, item.labelKey), current: isNavCurrent(href, path) },
+        };
+      });
+  const items = entries.map((entry) => entry.item);
+  const groups = restricted
+    ? []
+    : NAV_GROUPS.map((group) => ({
+        id: group.id,
+        label: t(boot.locale, group.labelKey),
+        items: entries.filter((entry) => entry.group === group.id).map((entry) => entry.item),
+      })).filter((group) => group.items.length > 0);
   return {
     brand: t(boot.locale, "nav.brand"),
     brandHref: workspaceRef === null ? "/dashboard" : `/dashboard/${workspaceRef}/repos`,
     navLabel: t(boot.locale, "nav.primary"),
-    items: items.map((item) => {
-      const href = navHref(item.href, workspaceRef);
-      return {
-        href,
-        label: t(boot.locale, item.labelKey),
-        current: isNavCurrent(href, pathname),
-      };
-    }),
+    items,
+    groups,
+    reviewingCount: 0,
     ...(boot.isOperator === true
       ? { operatorLink: { href: "/_internal_admin", label: t(boot.locale, "nav.platformOperations") } }
       : {}),
   };
+}
+
+export const PULL_REQUESTS_UPDATED_EVENT = "mstar:pull-requests-updated";
+
+export function countLiveReviewing(rows: readonly Pick<PullRequestRow, "reviewing">[]): number {
+  return rows.filter((row) => row.reviewing.state === "live").length;
+}
+
+const BREADCRUMB_LABELS: Record<SpaPageId, DictionaryKey> = {
+  home: "home.documentTitle",
+  repos: "nav.targets",
+  prs: "nav.prs",
+  insights: "nav.insights",
+  apps: "nav.apps",
+  bots: "nav.bots",
+  members: "nav.members",
+  settings: "nav.settings",
+  login: "login.heading",
+  "app-detail": "appDetail.documentPage",
+  "bot-detail": "bots.overviewTitle",
+  onboarding: "manifest.onboarding.title",
+};
+
+export function buildBreadcrumbModel(
+  locale: Locale,
+  pathname: string,
+  search = "",
+): BreadcrumbSegment[] {
+  const route = matchSpaRoute(pathname);
+  const params = new URLSearchParams(search);
+  const wsRef = workspaceRefOf(pathname);
+  if (route?.page === "prs") {
+    const href = wsRef === null ? "/dashboard/prs" : `/dashboard/${wsRef}/prs`;
+    const rawPr = params.get("pr");
+    const ref = rawPr === null ? null : pullRequestRefOf(rawPr);
+    const label = t(locale, "nav.prs");
+    if (ref === null) return [{ label, current: true }];
+    return [
+      { label, href, current: false },
+      { label: `#${ref.number}`, current: true },
+    ];
+  }
+  if (route?.page === "settings") {
+    const label = t(locale, "nav.settings");
+    if (params.get("tab") === "members") {
+      return [
+        { label, href: navHref("/dashboard/settings", wsRef), current: false },
+        { label: t(locale, "nav.members"), current: true },
+      ];
+    }
+    return [{ label, current: true }];
+  }
+  const key = route === null ? null : BREADCRUMB_LABELS[route.page];
+  return [{ label: key === null ? t(locale, "nav.brand") : t(locale, key), current: true }];
 }
 
 /**

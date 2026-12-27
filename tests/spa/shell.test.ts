@@ -3,66 +3,88 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   accountDisplay,
+  buildBreadcrumbModel,
   buildNavbarModel,
   buildSidebarModel,
+  countLiveReviewing,
   isNavCurrent,
   otherLocale,
+  PULL_REQUESTS_UPDATED_EVENT,
   workspaceMembershipForRef,
 } from "../../src/spa/shell";
 import { NAV_ITEMS, t } from "../../src/i18n";
 import { injectSpaBoot, SPA_BOOT_MARKER, type SpaBoot } from "../../src/spa/boot";
+import { matchSpaRoute } from "../../src/spa/routes";
 
 const member: SpaBoot = { locale: "en", login: "mallory", name: "Mallory" };
 const admin: SpaBoot = { locale: "zh_CN", login: "octocat", name: "The Octocat" };
 
+const SCOPED_HREFS = (ws: string) => [
+  `/dashboard/${ws}/prs`,
+  `/dashboard/${ws}/insights`,
+  `/dashboard/${ws}/repos`,
+  `/dashboard/${ws}/bots`,
+  `/dashboard/${ws}/apps`,
+  `/dashboard/${ws}/settings`,
+];
+
 describe("shell models", () => {
-  test("nav order is Repositories → Apps → Bots → Members → Settings (insights retired)", () => {
+  test("nav is grouped into Review (PR Queue, Insights) and Configure (Repositories, Bots, Apps, Settings)", () => {
     expect(NAV_ITEMS.map((item) => item.href)).toEqual([
+      "/dashboard/prs",
+      "/dashboard/insights",
       "/dashboard/repos",
-      "/dashboard/apps",
       "/dashboard/bots",
-      "/dashboard/members",
+      "/dashboard/apps",
       "/dashboard/settings",
     ]);
     expect(NAV_ITEMS.map((item) => item.labelKey)).toEqual([
+      "nav.prs",
+      "nav.insights",
       "nav.targets",
-      "nav.apps",
       "nav.bots",
-      "nav.members",
+      "nav.apps",
       "nav.settings",
     ]);
+    expect(NAV_ITEMS.map((item) => item.group)).toEqual([
+      "review",
+      "review",
+      "configure",
+      "configure",
+      "configure",
+      "configure",
+    ]);
+
+    const sidebar = buildSidebarModel(admin, "/dashboard/acme/prs");
+    expect(sidebar.groups?.map((group) => group.label)).toEqual(["Review", "Configure"]);
+    expect(sidebar.groups?.map((group) => group.items.map((item) => item.label))).toEqual([
+      ["PR 队列", "质量洞察"],
+      ["仓库", "机器人", "应用", "设置"],
+    ]);
+    expect(sidebar.groups?.map((group) => group.items.map((item) => item.href))).toEqual([
+      ["/dashboard/acme/prs", "/dashboard/acme/insights"],
+      ["/dashboard/acme/repos", "/dashboard/acme/bots", "/dashboard/acme/apps", "/dashboard/acme/settings"],
+    ]);
   });
 
-  test("a plain member sees Members too (nav is not role-gated)", () => {
-    const sidebar = buildSidebarModel(member, "/dashboard/apps");
-    expect(sidebar.items.map((item) => item.label)).toEqual([
+  test("a plain member and an admin see the same grouped entries; Members leaves the sidebar but /members stays routable", () => {
+    const plain = buildSidebarModel({ ...member, workspaceRef: "acme" }, "/dashboard/acme/apps");
+    expect(plain.items.map((item) => item.label)).toEqual([
+      "PR Queue",
+      "Insights",
       "Repositories",
-      "Apps",
       "Bots",
-      "Members",
+      "Apps",
       "Settings",
     ]);
-    const scoped = buildSidebarModel(member, "/dashboard/acme/apps");
-    expect(scoped.items.map((item) => item.href)).toEqual([
-      "/dashboard/acme/repos",
-      "/dashboard/acme/apps",
-      "/dashboard/acme/bots",
-      "/dashboard/acme/members",
-      "/dashboard/acme/settings",
-    ]);
-    expect(sidebar.items.some((item) => item.href === "/dashboard/insights")).toBe(false);
-  });
+    expect(plain.items.map((item) => item.href)).toEqual(SCOPED_HREFS("acme"));
 
-  test("the admin sees the same entries", () => {
-    const sidebar = buildSidebarModel(admin, "/dashboard/acme/members");
-    expect(sidebar.items.map((item) => item.href)).toEqual([
-      "/dashboard/acme/repos",
-      "/dashboard/acme/apps",
-      "/dashboard/acme/bots",
-      "/dashboard/acme/members",
-      "/dashboard/acme/settings",
-    ]);
-    expect(sidebar.items.map((item) => item.label)).toEqual(["仓库", "应用", "机器人", "成员", "设置"]);
+    const scoped = buildSidebarModel(admin, "/dashboard/acme/settings");
+    expect(scoped.items.map((item) => item.href)).toEqual(SCOPED_HREFS("acme"));
+    expect(scoped.items.map((item) => item.label)).toEqual(["PR 队列", "质量洞察", "仓库", "机器人", "应用", "设置"]);
+    expect(scoped.items.some((item) => item.href.endsWith("/members"))).toBe(false);
+    expect(matchSpaRoute("/dashboard/acme/members")?.page).toBe("members");
+    expect(matchSpaRoute("/dashboard/acme/members")).toMatchObject({ workspaceRef: "acme" });
   });
 
   test("navbar is slim: theme + Lang + account + logout only", () => {
@@ -106,86 +128,78 @@ describe("shell models", () => {
     expect(navbar.accountLabel).toBeNull();
   });
 
-  test("Repositories is current on the overview and both dashboard roots", () => {
+  test("Repositories is current on the overview and dashboard roots", () => {
     expect(isNavCurrent("/dashboard/repos", "/dashboard/repos")).toBe(true);
     expect(isNavCurrent("/dashboard/repos", "/dashboard/repos/12345")).toBe(true);
     expect(isNavCurrent("/dashboard/repos", "/dashboard")).toBe(true);
+    expect(isNavCurrent("/dashboard/acme/repos", "/dashboard")).toBe(true);
     expect(isNavCurrent("/dashboard/repos", "/dashboard/apps")).toBe(true);
     expect(isNavCurrent("/dashboard/apps", "/dashboard/acme/apps")).toBe(false);
   });
 
-  test("root highlights Repositories", () => {
-    const root = buildSidebarModel(member, "/dashboard");
-    expect(root.items.find((item) => item.href === "/dashboard/repos")?.current).toBe(true);
-    expect(root.items.find((item) => item.href === "/dashboard/apps")?.current).toBe(false);
+  test("root highlights Repositories only", () => {
+    for (const boot of [member, { ...member, workspaceRef: "acme" }]) {
+      const root = buildSidebarModel(boot, "/dashboard");
+      expect(root.items.filter((item) => item.current).map((item) => item.href)).toEqual([
+        boot.workspaceRef === "acme" ? "/dashboard/acme/repos" : "/dashboard/repos",
+      ]);
+    }
+  });
+
+  test("isNavCurrent supports workspace PR queue (including ?pr= detail) and insights", () => {
+    expect(isNavCurrent("/dashboard/acme/prs", "/dashboard/acme/prs")).toBe(true);
+    expect(isNavCurrent("/dashboard/acme/prs", "/dashboard/acme/prs?pr=acme/api/418")).toBe(true);
+    expect(isNavCurrent("/dashboard/acme/prs", "/dashboard/acme/insights")).toBe(false);
+    expect(isNavCurrent("/dashboard/acme/insights", "/dashboard/acme/insights")).toBe(true);
+    expect(isNavCurrent("/dashboard/acme/insights", "/dashboard/acme/prs")).toBe(false);
   });
 
   test("each surface lights exactly one entry — its own", () => {
     const cases: Array<[string, string]> = [
+      ["/dashboard/acme/prs", "/dashboard/acme/prs"],
+      ["/dashboard/acme/prs?pr=acme/api/418", "/dashboard/acme/prs"],
+      ["/dashboard/acme/insights", "/dashboard/acme/insights"],
       ["/dashboard/acme/apps", "/dashboard/acme/apps"],
       ["/dashboard/acme/apps/12345", "/dashboard/acme/apps"],
       ["/dashboard/acme/repos", "/dashboard/acme/repos"],
       ["/dashboard/acme/repos/12345", "/dashboard/acme/repos"],
-      ["/dashboard/acme/members", "/dashboard/acme/members"],
+      ["/dashboard/acme/bots", "/dashboard/acme/bots"],
       ["/dashboard/acme/settings", "/dashboard/acme/settings"],
     ];
     for (const [pathname, current] of cases) {
       const sidebar = buildSidebarModel(admin, pathname);
       const active = sidebar.items.filter((item) => item.current).map((item) => item.href);
       expect(active, pathname).toEqual([current]);
+      expect(sidebar.groups?.flatMap((group) => group.items).filter((item) => item.current).map((item) => item.href)).toEqual([current]);
     }
   });
 
-  test("a workspace page keeps BOTH nav entries inside its workspace", () => {
+  test("a workspace page keeps every nav entry inside its workspace", () => {
     const sidebar = buildSidebarModel(admin, "/dashboard/acme/apps");
-    expect(sidebar.items.map((item) => item.href)).toEqual([
-      "/dashboard/acme/repos",
-      "/dashboard/acme/apps",
-      "/dashboard/acme/bots",
-      "/dashboard/acme/members",
-      "/dashboard/acme/settings",
-    ]);
+    expect(sidebar.items.map((item) => item.href)).toEqual(SCOPED_HREFS("acme"));
     expect(sidebar.items.find((item) => item.href === "/dashboard/acme/apps")?.current).toBe(true);
     const detail = buildSidebarModel(admin, "/dashboard/acme/apps/acme-app/settings");
     expect(detail.items.find((item) => item.href === "/dashboard/acme/apps")?.current).toBe(true);
-    expect(detail.items.find((item) => item.href === "/dashboard/acme/members")?.current).toBe(false);
+    expect(detail.items.filter((item) => item.current)).toHaveLength(1);
   });
 
-  test("a workspace-active Members page names its own workspace from the pathname", () => {
-    const sidebar = buildSidebarModel({ ...admin, workspaceRef: "other" }, "/dashboard/acme/members");
+  test("a pathname naming a workspace names its own nav scope and brand link", () => {
+    const sidebar = buildSidebarModel({ ...admin, workspaceRef: "other" }, "/dashboard/acme/prs");
     expect(sidebar.brandHref).toBe("/dashboard/acme/repos");
-    expect(sidebar.items.map((item) => item.href)).toEqual([
-      "/dashboard/acme/repos",
-      "/dashboard/acme/apps",
-      "/dashboard/acme/bots",
-      "/dashboard/acme/members",
-      "/dashboard/acme/settings",
-    ]);
-    expect(sidebar.items.find((item) => item.href === "/dashboard/acme/members")?.current).toBe(true);
+    expect(sidebar.items.map((item) => item.href)).toEqual(SCOPED_HREFS("acme"));
+    expect(sidebar.items.find((item) => item.href === "/dashboard/acme/prs")?.current).toBe(true);
   });
 
   test("the page's own workspace wins over the boot ref (one workspace identity per page)", () => {
     const sidebar = buildSidebarModel({ ...admin, workspaceRef: "other" }, "/dashboard/acme/apps");
-    expect(sidebar.items.map((item) => item.href)).toEqual([
-      "/dashboard/acme/repos",
-      "/dashboard/acme/apps",
-      "/dashboard/acme/bots",
-      "/dashboard/acme/members",
-      "/dashboard/acme/settings",
-    ]);
+    expect(sidebar.items.map((item) => item.href)).toEqual(SCOPED_HREFS("acme"));
     expect(sidebar.brandHref).toBe("/dashboard/acme/repos");
   });
 
   test("the boot ref still scopes a pathname that names no workspace", () => {
     const sidebar = buildSidebarModel({ ...admin, workspaceRef: "acme" }, "/dashboard/apps");
     expect(sidebar.brandHref).toBe("/dashboard/acme/repos");
-    expect(sidebar.items.map((item) => item.href)).toEqual([
-      "/dashboard/acme/repos",
-      "/dashboard/acme/apps",
-      "/dashboard/acme/bots",
-      "/dashboard/acme/members",
-      "/dashboard/acme/settings",
-    ]);
+    expect(sidebar.items.map((item) => item.href)).toEqual(SCOPED_HREFS("acme"));
   });
 
   test("with no boot ref the login's first membership supplies the id, not its slug", () => {
@@ -196,25 +210,46 @@ describe("shell models", () => {
       },
       "/dashboard/apps",
     );
-    expect(sidebar.items.map((item) => item.href)).toEqual([
-      "/dashboard/ws_acme/repos",
-      "/dashboard/ws_acme/apps",
-      "/dashboard/ws_acme/bots",
-      "/dashboard/ws_acme/members",
-      "/dashboard/ws_acme/settings",
-    ]);
+    expect(sidebar.items.map((item) => item.href)).toEqual(SCOPED_HREFS("ws_acme"));
   });
 
   test("no boot ref → the legacy paths are unchanged", () => {
     const sidebar = buildSidebarModel(admin, "/dashboard/apps");
     expect(sidebar.brandHref).toBe("/dashboard");
     expect(sidebar.items.map((item) => item.href)).toEqual([
+      "/dashboard/prs",
+      "/dashboard/insights",
       "/dashboard/repos",
-      "/dashboard/apps",
       "/dashboard/bots",
-      "/dashboard/members",
+      "/dashboard/apps",
       "/dashboard/settings",
     ]);
+  });
+
+  test("topbar breadcrumb model resolves queue detail, insights, settings members, and other page titles", () => {
+    const queueList = buildBreadcrumbModel("zh_CN", "/dashboard/acme/prs", "");
+    expect(queueList.map((seg) => seg.label)).toEqual(["PR 队列"]);
+    const queueDetail = buildBreadcrumbModel("zh_CN", "/dashboard/acme/prs", "?pr=acme/api/418");
+    expect(queueDetail.map((seg) => seg.label)).toEqual(["PR 队列", "#418"]);
+    expect(queueDetail[0]?.href).toBe("/dashboard/acme/prs");
+    expect(buildBreadcrumbModel("zh_CN", "/dashboard/acme/insights", "").map((seg) => seg.label)).toEqual(["质量洞察"]);
+    const members = buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", "?tab=members");
+    expect(members.map((seg) => seg.label)).toEqual(["设置", "成员"]);
+    expect(members[0]?.href).toBe("/dashboard/acme/settings");
+    expect(buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", "?tab=billing").map((seg) => seg.label)).toEqual(["设置"]);
+    expect(buildBreadcrumbModel("en", "/dashboard/acme/repos", "").map((seg) => seg.label)).toEqual(["Repositories"]);
+  });
+
+  test("reviewing count counts only live rows and exposes the refresh event name", () => {
+    expect(PULL_REQUESTS_UPDATED_EVENT).toBe("mstar:pull-requests-updated");
+    expect(
+      countLiveReviewing([
+        { reviewing: { state: "live", head_sha: "abc", acquired_at: "2026-12-28T00:00:00Z" } },
+        { reviewing: { state: "none" } },
+        { reviewing: { state: "unknown" } },
+      ]),
+    ).toBe(1);
+    expect(countLiveReviewing([])).toBe(0);
   });
 
   test("workspaceMembershipForRef resolves by id or slug and carries the role", () => {
