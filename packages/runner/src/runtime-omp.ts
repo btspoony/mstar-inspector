@@ -54,6 +54,7 @@ import {
   filterIgnoredFindings,
   outputLanguageBlock,
   pathIgnoreReconFact,
+  repoBaseRulesBlock,
 } from "./review-policy-prompt";
 import { ReviewNoOutputFailure, RunnerBudgetExhausted } from "../../shared/src/budget-exhausted-wire";
 import {
@@ -878,6 +879,11 @@ function seatAssignment(
   if (prContextFence !== null) parts.push(prContextFence);
   const rules = customRulesBlock(input.reviewPolicy?.customRules);
   if (rules !== null) parts.push(rules);
+  const repoBaseRules = repoBaseRulesBlock(
+    input.reviewPolicy?.repoBaseRules,
+    input.reviewPolicy?.repoBaseRulesPath,
+  );
+  if (repoBaseRules !== null) parts.push(repoBaseRules);
   const language = outputLanguageBlock(input.reviewPolicy?.outputLanguage);
   if (language !== null) parts.push(language);
   return parts.join("\n\n");
@@ -1295,6 +1301,10 @@ async function deepAssignment(
   const remainingMinutes = dispatchBudgetMinutes(input.level);
   const prContextFence = formatPrContextFence(input.prContext);
   const rules = customRulesBlock(input.reviewPolicy?.customRules);
+  const repoBaseRules = repoBaseRulesBlock(
+    input.reviewPolicy?.repoBaseRules,
+    input.reviewPolicy?.repoBaseRulesPath,
+  );
   const language = outputLanguageBlock(input.reviewPolicy?.outputLanguage);
   return [
     "Review budget — the shared soft clock this session must finish inside:",
@@ -1349,6 +1359,7 @@ async function deepAssignment(
     "--- end /amazing-pr-review ---",
     "",
     ...(rules === null ? [] : [rules, ""]),
+    ...(repoBaseRules === null ? [] : [repoBaseRules, ""]),
     ...(language === null ? [] : [language, ""]),
     "Final answer: call the `yield` tool once with data = the complete",
     "mstar.review/v1 envelope JSON.",
