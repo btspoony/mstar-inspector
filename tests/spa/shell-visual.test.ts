@@ -162,8 +162,9 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(expandedHtml).toContain('data-collapsed="false"');
     expect(collapsedHtml).toContain('data-collapsed="true"');
     const sidebarTag = (html: string) => html.match(/<div[^>]*data-slot="sidebar"[^>]*>/)?.[0] ?? "";
-    expect(sidebarTag(expandedHtml)).toContain("w-(--sidebar-width)");
-    expect(sidebarTag(collapsedHtml)).not.toContain("w-(--sidebar-width)");
+    expect(sidebarTag(expandedHtml)).toContain("w-56");
+    expect(sidebarTag(collapsedHtml)).not.toContain("w-56");
+    expect(sidebarTag(collapsedHtml)).toContain("w-14");
     for (const tag of [sidebarTag(expandedHtml), sidebarTag(collapsedHtml)]) {
       expect(tag).toContain("transition-[width]");
       expect(tag).toMatch(/duration-\(--duration-[\w-]+\)/);

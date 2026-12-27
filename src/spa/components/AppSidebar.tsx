@@ -313,7 +313,7 @@ export function AppSidebar({ model, collapsed = false }: { model: SidebarModel; 
       collapsible="none"
       data-collapsed={collapsed ? "true" : "false"}
       data-state={collapsed ? "collapsed" : "expanded"}
-      className={`h-full max-md:hidden shrink-0 overflow-hidden transition-[width] duration-(--duration-base) ease-(--ease-in-out) ${collapsed ? "w-14" : "w-(--sidebar-width)"}`}
+      className={`h-full max-md:hidden shrink-0 overflow-hidden transition-[width] duration-(--duration-base) ease-(--ease-in-out) ${collapsed ? "w-14" : "w-56"}`}
       role="navigation"
       aria-label={model.navLabel}
     >

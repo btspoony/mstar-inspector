@@ -893,7 +893,16 @@ describe("tenant gate runs before SPA dispatch (ASSETS bound)", () => {
     expect(boot.workspaceRef).toBe("default");
     const hrefs = await renderMembersHrefs(boot);
     expect(hrefs).toContain("/dashboard/default/apps");
-    expect(hrefs).toContain("/dashboard/default/members");
+    for (const href of [
+      "/dashboard/default/prs",
+      "/dashboard/default/insights",
+      "/dashboard/default/repos",
+      "/dashboard/default/bots",
+      "/dashboard/default/settings",
+    ]) {
+      expect(hrefs).toContain(href);
+    }
+    expect(hrefs).not.toContain("/dashboard/default/members");
     expect(hrefs).not.toContain("/dashboard/apps");
   });
 
@@ -919,7 +928,16 @@ describe("tenant gate runs before SPA dispatch (ASSETS bound)", () => {
     expect(boot.workspaceRef).toBe("default");
     const hrefs = await renderMembersHrefs(boot);
     expect(hrefs).toContain("/dashboard/default/apps");
-    expect(hrefs).toContain("/dashboard/default/members");
+    for (const href of [
+      "/dashboard/default/prs",
+      "/dashboard/default/insights",
+      "/dashboard/default/repos",
+      "/dashboard/default/bots",
+      "/dashboard/default/settings",
+    ]) {
+      expect(hrefs).toContain(href);
+    }
+    expect(hrefs).not.toContain("/dashboard/default/members");
     expect(hrefs).not.toContain("/dashboard/apps");
   });
 
