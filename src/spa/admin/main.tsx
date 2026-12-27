@@ -11,6 +11,7 @@ import {
   type MouseEvent,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { Moon, Sun } from "lucide-react";
 import "../styles/fonts.css";
 import "../styles/tokens.css";
 import "../styles/shadcn-theme.css";
@@ -19,6 +20,7 @@ import { otherLocale } from "../shell";
 import { readBoot } from "../boot";
 import { bootstrapSpa } from "../bootstrap";
 import { rememberLocaleChoice } from "../locale-sync";
+import { effectiveTheme, persistTheme, type Theme } from "../theme";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { ADMIN_PAGES, type AdminPageId } from "./pages";
 
@@ -98,6 +100,18 @@ export function App() {
   const boot = readBoot();
   const locale = boot.locale;
   const pathname = useAdminPathname();
+  const [theme, setTheme] = useState<Theme>(() => effectiveTheme());
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  function toggleTheme(): void {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    persistTheme(next);
+  }
+
   const segment = pathname.split("/").filter(Boolean)[1];
   const page =
     ADMIN_PAGES.find((entry) => entry.id === segment) ?? ADMIN_PAGES[0];
@@ -128,6 +142,18 @@ export function App() {
               {t(locale, "nav.language")}
             </button>
           </form>
+          <button
+            type="button"
+            data-slot="admin-theme-toggle"
+            className="admin-locale-switch"
+            onClick={toggleTheme}
+            aria-label={t(locale, "nav.themeToggleAria", {
+              mode: t(locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"),
+              target: t(locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark"),
+            })}
+          >
+            {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
+          </button>
         </div>
       </header>
       <nav className="admin-nav">

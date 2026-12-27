@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { initLocaleMessages, type Locale } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
+import { App as AdminApp } from "../../src/spa/admin/main";
 import { FixPromptDrawer } from "../../src/spa/components/FixPromptDrawer";
 import { HomePage } from "../../src/spa/pages/HomePage";
 import { PullRequestDetail, PullRequestDetailView, type RecordSections } from "../../src/spa/pages/PullRequestDetail";
@@ -15,7 +16,7 @@ import type {
 } from "../../src/spa/pages/data";
 import { clearQueryCache } from "../../src/spa/query-cache";
 
-export const ATELIER_U2_VIEWS = ["pr-detail", "fix-prompt-drawer", "home"] as const;
+export const ATELIER_U2_VIEWS = ["pr-detail", "fix-prompt-drawer", "home", "admin"] as const;
 export type AtelierU2View = (typeof ATELIER_U2_VIEWS)[number];
 
 export const ATELIER_U2_THEMES = ["dark", "light"] as const;
@@ -244,14 +245,16 @@ export function installAtelierU2Environment(search: string): AtelierU2Environmen
     "",
     config.view === "home"
       ? "/"
-      : `/dashboard/${WORKSPACE_REF}/prs?pr=${encodeURIComponent(PR_KEY)}`,
+      : config.view === "admin"
+        ? "/_internal_admin/flags"
+        : `/dashboard/${WORKSPACE_REF}/prs?pr=${encodeURIComponent(PR_KEY)}`,
   );
   const bootWindow = window as unknown as { __BOOT__?: SpaBoot };
   bootWindow.__BOOT__ = boot;
   clearQueryCache();
 
   document.documentElement.dataset.theme = config.theme;
-  document.documentElement.dataset.surface = "workspace";
+  document.documentElement.dataset.surface = config.view === "admin" ? "ops" : "workspace";
   document.documentElement.dataset.viewport = config.viewport;
   document.documentElement.lang = config.locale === "zh_CN" ? "zh-CN" : "en";
   try {
@@ -278,6 +281,15 @@ export function installAtelierU2Environment(search: string): AtelierU2Environmen
     if (/pull-requests\/[^/]+\/[^/]+\/\d+$/.test(path)) return json(DETAIL_BODY);
     if (path.endsWith("/api/billing/catalog")) return json({ packs: [] });
     if (path.endsWith("/api/billing")) return json({});
+    if (path === "/_internal_admin/api/flags") {
+      return json({
+        flags: [
+          { key: "review_global", enabled: true },
+          { key: "signup_open", enabled: true },
+          { key: "workspace_creation_open", enabled: false },
+        ],
+      });
+    }
     return json({});
   }) as typeof fetch;
 
@@ -334,6 +346,13 @@ export function AtelierU2HarnessApp({ boot, config }: { boot: SpaBoot; config: A
       </div>
     );
   }
+  if (config.view === "admin") {
+    return (
+      <div data-overflow-probe="admin-shell" className="min-w-0">
+        <AdminApp />
+      </div>
+    );
+  }
 
   let body: ReactNode;
   switch (config.view) {
@@ -364,7 +383,7 @@ export function AtelierU2HarnessApp({ boot, config }: { boot: SpaBoot; config: A
 
 if (typeof document !== "undefined" && document.getElementById("harness-root") !== null) {
   const env = installAtelierU2Environment(window.location.search);
-  void initLocaleMessages(env.boot.locale, "workspace").then(() => {
+  void initLocaleMessages(env.boot.locale, env.config.view === "admin" ? "admin" : "workspace").then(() => {
     const container = document.getElementById("harness-root")!;
     createRoot(container).render(<AtelierU2HarnessApp boot={env.boot} config={env.config} />);
   });
