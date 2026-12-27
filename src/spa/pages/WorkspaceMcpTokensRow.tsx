@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type SubmitEvent } from "react";
 import { t, type Locale } from "../../i18n";
 import { Button, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, postJson } from "../api";
+import { readBoot } from "../boot";
 import { spaClick } from "../spa-click";
 import { apiBase, currentOrigin } from "../workspace-base";
 
@@ -99,6 +100,16 @@ function parseTokenList(raw: unknown): TokenList | null {
   };
 }
 
+function bootMcpEntitlement(workspaceRef: string | null): boolean | null {
+  const boot = readBoot();
+  if (boot.deploymentMode === "self-hosted") return true;
+  if (boot.deploymentMode !== "saas") return null;
+  const membership = boot.memberships?.find(
+    (item) => item.slug === workspaceRef || item.id === workspaceRef,
+  );
+  return membership ? membership.planId !== "free" : null;
+}
+
 function formatTimestamp(value: string): string {
   return value.length >= 16 ? `${value.slice(0, 10)} ${value.slice(11, 16)} UTC` : value;
 }
@@ -119,6 +130,7 @@ async function deleteTokenRequest(url: string): Promise<{ status: number; body: 
 
 export function WorkspaceMcpTokensRow({
   locale,
+  workspaceRef,
 }: {
   locale: Locale;
   workspaceRef: string | null;
@@ -145,9 +157,11 @@ export function WorkspaceMcpTokensRow({
   }, []);
 
   const tokens = list?.tokens ?? null;
-  const mcpAllowed = list?.mcpAllowed ?? true;
+  const bootAllowed = bootMcpEntitlement(workspaceRef);
+  const entitlementKnown = list !== null || bootAllowed !== null;
+  const mcpAllowed = list !== null ? list.mcpAllowed : bootAllowed === true;
   const endpointUrl = `${currentOrigin()}/mcp`;
-  const upgradeHref = `${apiBase()}/settings?tab=billing`;
+  const upgradeHref = `${apiBase()}/settings?tab=plan-usage`;
   const trimmedLabel = label.trim();
   const labelInvalid = trimmedLabel.length === 0 || trimmedLabel.length > MAX_LABEL_LENGTH;
   const mintDisabled = minting || labelInvalid;
@@ -308,7 +322,7 @@ export function WorkspaceMcpTokensRow({
           </p>
         </div>
 
-        {mcpAllowed ? (
+        {entitlementKnown && mcpAllowed ? (
           <form className="flex flex-col gap-3" onSubmit={(event) => void mint(event)}>
             <div className="flex flex-col gap-1.5">
               <label htmlFor={labelId} className="text-xs font-medium text-(--text-secondary)">
@@ -339,7 +353,7 @@ export function WorkspaceMcpTokensRow({
               </Button>
             </div>
           </form>
-        ) : (
+        ) : entitlementKnown ? (
           <div
             data-slot="mcp-token-pro-lock"
             className="flex flex-col items-start gap-2 rounded-sm border border-(--border-default) bg-(--surface-card) p-3 text-xs text-(--text-secondary)"
@@ -353,7 +367,7 @@ export function WorkspaceMcpTokensRow({
               {t(locale, "workspace.mcpTokensUpgradeAction")}
             </a>
           </div>
-        )}
+        ) : null}
 
         {mintedSecret !== null ? (
           <div

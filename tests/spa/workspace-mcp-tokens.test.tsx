@@ -128,12 +128,15 @@ function findButton(root: Element | null | undefined, text: string): HTMLButtonE
 
 async function mountConfig(options: {
   locale?: SpaBoot["locale"];
+  deploymentMode?: SpaBoot["deploymentMode"];
   memberships?: NonNullable<SpaBoot["memberships"]>;
 } = {}) {
-  const { locale = "en", memberships = baseBoot.memberships } = options;
+  const { locale = "en", deploymentMode = baseBoot.deploymentMode, memberships = baseBoot.memberships } =
+    options;
   clearQueryCache();
-  const activeBoot: SpaBoot = { ...baseBoot, locale, memberships };
+  const activeBoot: SpaBoot = { ...baseBoot, locale, deploymentMode, memberships };
   const { win, cleanup } = installDom(`http://localhost${PATH}`);
+  (win as unknown as { __BOOT__?: SpaBoot }).__BOOT__ = activeBoot;
   const raw = win.document.createElement("div");
   win.document.body.appendChild(raw);
   const container = raw as unknown as Element;
@@ -440,7 +443,7 @@ describe("workspace MCP tokens row", () => {
       expect(lock?.textContent).toContain(t("en", "workspace.mcpTokensProLockNotice"));
       const upgradeLink = lock?.querySelector("a");
       expect(upgradeLink?.textContent).toBe(t("en", "workspace.mcpTokensUpgradeAction"));
-      expect(upgradeLink?.getAttribute("href")).toBe("/dashboard/ws_acme/settings?tab=billing");
+      expect(upgradeLink?.getAttribute("href")).toBe("/dashboard/ws_acme/settings?tab=plan-usage");
       expect(page.labelInput()).toBeNull();
       expect(page.row()?.querySelector("form")).toBeNull();
 
@@ -453,6 +456,48 @@ describe("workspace MCP tokens row", () => {
       expect(fetchStub.calls.filter((call) => call.method === "DELETE")).toHaveLength(1);
       expect(page.row()?.textContent).toContain(t("en", "workspace.mcpTokensStatusRevoked"));
       expect(page.row()?.textContent).not.toContain(t("en", "workspace.mcpTokensStatusActive"));
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("SaaS Free boot shows Pro lock on mount before loading tokens and links to Plan & Usage", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig({
+      deploymentMode: "saas",
+      memberships: [{ ...baseBoot.memberships![0]!, planId: "free", plan: "Free" }],
+    });
+    try {
+      const lock = page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]');
+      expect(lock).not.toBeNull();
+      expect(lock?.textContent).toContain(t("en", "workspace.mcpTokensProLockNotice"));
+      expect(lock?.querySelector("a")?.getAttribute("href")).toBe(
+        "/dashboard/ws_acme/settings?tab=plan-usage",
+      );
+      expect(page.labelInput()).toBeNull();
+      expect(page.row()?.querySelector("form")).toBeNull();
+      expect(
+        fetchStub.calls.filter(
+          (call) => call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens"),
+        ),
+      ).toEqual([]);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("SaaS Pro boot shows mint form on mount before loading tokens", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig({
+      deploymentMode: "saas",
+      memberships: [{ ...baseBoot.memberships![0]!, planId: "pro", plan: "Pro" }],
+    });
+    try {
+      expect(page.labelInput()).not.toBeNull();
+      expect(page.row()?.querySelector("form")).not.toBeNull();
+      expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
     } finally {
       await page.close();
       fetchStub.restore();
