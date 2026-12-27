@@ -76,7 +76,7 @@ import {
   type RecordFamily,
   type SeverityTone,
 } from "./pullRequestDetailModel";
-import { buildPrFixPrompt } from "./pr-fix-prompt";
+import { buildPrFixPrompt, type PrFixPromptFormat, type PrFixPromptScope } from "./pr-fix-prompt";
 /**
  * One detail read, stamped with the pr it belongs to (S2/N1). A read whose
  * stamp mismatches the ACTIVE pr is a different PR's result — view, error
@@ -1052,8 +1052,16 @@ export function PullRequestDetailView({
   };
   const fixPromptOutcome = copyOutcome["fix-prompt"];
   const fixPromptInFlight = useRef(false);
+  const [fixScope, setFixScope] = useState<PrFixPromptScope>("all");
+  const [fixFormat, setFixFormat] = useState<PrFixPromptFormat>("markdown");
+  const [fixPromptScopeEmpty, setFixPromptScopeEmpty] = useState(false);
+  const fixScopeKnownEmpty = fixScope === "must-fix" && counts.must_fix === 0;
   const writeFixPrompt = async (): Promise<void> => {
     if (fixPromptInFlight.current) return;
+    if (fixScope === "must-fix" && counts.must_fix === 0) {
+      setFixPromptScopeEmpty(true);
+      return;
+    }
     const clipboard: Clipboard | undefined =
       typeof navigator === "undefined" ? undefined : navigator.clipboard;
     if (clipboard === undefined || typeof clipboard.writeText !== "function") {
@@ -1085,12 +1093,19 @@ export function PullRequestDetailView({
       const prompt = buildPrFixPrompt({
         pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha },
         findings,
+        scope: fixScope,
+        format: fixFormat,
       });
       if (prompt === null) {
-        announceCopy("fix-prompt", "failed");
+        if (fixScope !== "all") {
+          if (mounted.current) setFixPromptScopeEmpty(true);
+        } else {
+          announceCopy("fix-prompt", "failed");
+        }
         return;
       }
       await clipboard.writeText(prompt);
+      setFixPromptScopeEmpty(false);
       announceCopy("fix-prompt", "copied");
     } catch {
       announceCopy("fix-prompt", "failed");
@@ -1313,6 +1328,7 @@ export function PullRequestDetailView({
                   fixPromptOutcome === "copied" && "text-(--tone-success-fg)",
                 )}
                 aria-label={t(locale, "pullRequests.fixPrompt.label")}
+                disabled={fixScopeKnownEmpty}
                 onClick={writeFixPrompt}
               >
                 <Copy aria-hidden="true" />
@@ -1340,6 +1356,15 @@ export function PullRequestDetailView({
                     : t(locale, "pullRequests.fixPrompt.failed")}
                 </span>
               )}
+              {fixScopeKnownEmpty || fixPromptScopeEmpty ? (
+                <span
+                  data-slot="fix-prompt-scope-hint"
+                  role="status"
+                  className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)"
+                >
+                  {t(locale, "pullRequests.fixPrompt.emptyScope")}
+                </span>
+              ) : null}
             </div>
           ) : null}
           {family === "findings" && counts.findings > 0 ? (
@@ -1365,6 +1390,50 @@ export function PullRequestDetailView({
                       {t(locale, option.labelKey)}
                     </SelectItem>
                   ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+          {counts.findings > 0 ? (
+            <div data-slot="fix-prompt-options" className="flex flex-wrap items-center gap-2">
+              <Select
+                value={fixScope}
+                onValueChange={(next) => {
+                  setFixScope(next === "must-fix" || next === "should-fix" ? next : "all");
+                  setFixPromptScopeEmpty(false);
+                }}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="min-w-40 shrink-0"
+                  aria-label={t(locale, "pullRequests.fixPrompt.scopeLabel")}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t(locale, "pullRequests.fixPrompt.scopeAll")}</SelectItem>
+                  <SelectItem value="must-fix">{t(locale, "pullRequests.fixPrompt.scopeMustFix")}</SelectItem>
+                  <SelectItem value="should-fix">{t(locale, "pullRequests.fixPrompt.scopeShouldFix")}</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
+                value={fixFormat}
+                onValueChange={(next) => {
+                  setFixFormat(next === "checklist" || next === "json" ? next : "markdown");
+                  setFixPromptScopeEmpty(false);
+                }}
+              >
+                <SelectTrigger
+                  size="sm"
+                  className="min-w-40 shrink-0"
+                  aria-label={t(locale, "pullRequests.fixPrompt.formatLabel")}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="markdown">{t(locale, "pullRequests.fixPrompt.formatMarkdown")}</SelectItem>
+                  <SelectItem value="checklist">{t(locale, "pullRequests.fixPrompt.formatChecklist")}</SelectItem>
+                  <SelectItem value="json">{t(locale, "pullRequests.fixPrompt.formatJson")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>

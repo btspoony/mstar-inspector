@@ -18,6 +18,9 @@ export type PrFixPromptFinding = {
   body?: string | null;
 };
 
+export type PrFixPromptScope = "all" | "must-fix" | "should-fix";
+export type PrFixPromptFormat = "markdown" | "checklist" | "json";
+
 export type PrFixPromptInput = {
   pr: {
     owner: string;
@@ -30,6 +33,8 @@ export type PrFixPromptInput = {
   findings: readonly PrFixPromptFinding[];
   includeNit?: boolean;
   maxChars?: number;
+  scope?: PrFixPromptScope;
+  format?: PrFixPromptFormat;
 };
 
 const MERGE_CLASS_RANK: Record<string, number> = {
@@ -62,10 +67,16 @@ function mergeClassOf(finding: PrFixPromptFinding): string {
 function orderedFindings(
   findings: readonly PrFixPromptFinding[],
   includeNit: boolean,
+  scope: PrFixPromptScope,
 ): PrFixPromptFinding[] {
+  const inScope = (mergeClass: string): boolean => {
+    if (scope === "must-fix") return mergeClass === "must-fix";
+    if (scope === "should-fix") return mergeClass === "must-fix" || mergeClass === "should-fix";
+    return includeNit || mergeClass !== "nit";
+  };
   return findings
     .map((finding, index) => ({ finding, index, mergeClass: mergeClassOf(finding) }))
-    .filter(({ mergeClass }) => includeNit || mergeClass !== "nit")
+    .filter(({ mergeClass }) => inScope(mergeClass))
     .sort((a, b) => {
       const rankDiff =
         (MERGE_CLASS_RANK[a.mergeClass] ?? 2.5) - (MERGE_CLASS_RANK[b.mergeClass] ?? 2.5);
@@ -92,23 +103,28 @@ function sliceWithoutSplittingPair(text: string, end: number): string {
   return text.slice(0, lastKept >= 0xd800 && lastKept <= 0xdbff ? end - 1 : end);
 }
 
-function formatItem(item: PreparedFinding, index: number, bodyLimit: number): string {
-  let location = "";
-  if (item.filePath !== "") {
-    if (item.lineStart === null) location = item.filePath;
-    else if (item.lineEnd === null || item.lineEnd === item.lineStart) {
-      location = `${item.filePath}:${item.lineStart}`;
-    } else location = `${item.filePath}:${item.lineStart}-${item.lineEnd}`;
+function locationOf(item: PreparedFinding): string {
+  if (item.filePath === "") return "";
+  if (item.lineStart === null) return item.filePath;
+  if (item.lineEnd === null || item.lineEnd === item.lineStart) {
+    return `${item.filePath}:${item.lineStart}`;
   }
+  return `${item.filePath}:${item.lineStart}-${item.lineEnd}`;
+}
+
+function excerptBody(body: string, bodyLimit: number): string {
+  if (bodyLimit <= 0 || body === "") return "";
+  if (body.length <= bodyLimit) return body;
+  if (bodyLimit === 1) return "…";
+  return `${sliceWithoutSplittingPair(body, bodyLimit - 1).trimEnd()}…`;
+}
+
+function formatItem(item: PreparedFinding, index: number, bodyLimit: number): string {
+  const location = locationOf(item);
   const locationPart = location === "" ? "" : ` ${location}`;
   const categoryPart = item.category === "" ? "" : ` (${item.category})`;
   const heading = `${index + 1}. [${item.mergeClass}]${locationPart}${categoryPart} — ${item.title}`;
-  let body = "";
-  if (bodyLimit > 0 && item.body !== "") {
-    if (item.body.length <= bodyLimit) body = item.body;
-    else if (bodyLimit === 1) body = "…";
-    else body = `${sliceWithoutSplittingPair(item.body, bodyLimit - 1).trimEnd()}…`;
-  }
+  const body = excerptBody(item.body, bodyLimit);
   return body === "" ? heading : `${heading}\n${body}`;
 }
 
@@ -130,15 +146,72 @@ function renderPrompt(header: string, items: readonly PreparedFinding[], bodyLim
   return `${fence}\n${content}\n${fence}`;
 }
 
+function renderChecklist(items: readonly PreparedFinding[]): string[] {
+  return items.map((item) => {
+    const location = locationOf(item);
+    const locationPart = location === "" ? "" : `\`${location}\` `;
+    const title = item.title.replace(/\s+/g, " ").trim();
+    return `- [ ] ${locationPart}(${item.mergeClass}): ${title}`;
+  });
+}
+
+function buildChecklist(items: readonly PreparedFinding[], budget: number): string | null {
+  const lines = renderChecklist(items);
+  for (let kept = lines.length; kept >= 1; kept -= 1) {
+    const candidate = lines.slice(0, kept).join("\n");
+    if (candidate.length <= budget) return candidate;
+  }
+  const single = sliceWithoutSplittingPair(lines[0] ?? "", budget).trimEnd();
+  return single === "" ? null : single;
+}
+
+function renderJson(prNumber: number, headSha: string, items: readonly PreparedFinding[], bodyLimit: number): string {
+  // Whitelisted public fields only; never spread raw finding payloads (internal ids/RP fields).
+  return JSON.stringify({
+    pr: prNumber,
+    head_sha: headSha,
+    findings: items.map((item) => ({
+      merge_class: item.mergeClass,
+      category: item.category,
+      file_path: item.filePath,
+      line_start: item.lineStart,
+      line_end: item.lineEnd,
+      title: item.title,
+      body: excerptBody(item.body, bodyLimit),
+    })),
+  });
+}
+
+function buildJson(prNumber: number, headSha: string, items: readonly PreparedFinding[], budget: number): string | null {
+  for (let kept = items.length; kept >= 1; kept -= 1) {
+    const candidate = renderJson(prNumber, headSha, items.slice(0, kept), BODY_EXCERPT_MAX);
+    if (candidate.length <= budget) return candidate;
+  }
+  const first = items.slice(0, 1);
+  if (renderJson(prNumber, headSha, first, 0).length > budget) return null;
+  let low = 0;
+  let high = BODY_EXCERPT_MAX;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (renderJson(prNumber, headSha, first, mid).length <= budget) low = mid;
+    else high = mid - 1;
+  }
+  return renderJson(prNumber, headSha, first, low);
+}
+
 export function buildPrFixPrompt(input: PrFixPromptInput): string | null {
   const budget = input.maxChars ?? DEFAULT_PR_FIX_PROMPT_MAX_CHARS;
   if (!(budget > 0)) return null;
-  const ordered = orderedFindings(input.findings, input.includeNit === true);
+  const scope = input.scope ?? "all";
+  const format = input.format ?? "markdown";
+  const ordered = orderedFindings(input.findings, input.includeNit === true, scope);
   if (ordered.length === 0) return null;
   const headSha = cleanText(input.pr.headSha ?? input.pr.head_sha);
   const prNumber = input.pr.number ?? input.pr.prNumber ?? 0;
-  const header = `Fix prompt for ${cleanText(input.pr.owner)}/${cleanText(input.pr.repo)}#${prNumber}${headSha === "" ? "" : ` (head ${headSha})`}`;
   const prepared = ordered.map(prepareFinding);
+  if (format === "checklist") return buildChecklist(prepared, budget);
+  if (format === "json") return buildJson(prNumber, headSha, prepared, budget);
+  const header = `Fix prompt for ${cleanText(input.pr.owner)}/${cleanText(input.pr.repo)}#${prNumber}${headSha === "" ? "" : ` (head ${headSha})`}`;
 
   // Drop lowest-priority tail items first; the fence length is recomputed per render.
   for (let kept = prepared.length; kept >= 1; kept -= 1) {
