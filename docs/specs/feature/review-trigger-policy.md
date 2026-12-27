@@ -150,6 +150,30 @@ Separate from webhook event classification above (§1–§2.3) and from the bare
 
 Full contracts, route shapes, OD-W6 billing disclosure, and badge suppression live in [review rerun entry points](review-rerun-entrypoints.md).
 
+### 2.5 Non-review whitelisted event: `pull_request_review_comment`
+
+`pull_request_review_comment` is declared in the App manifest `default_events`
+(`src/dashboard/manifest.ts`) and whitelisted in webhook classification as a
+**non-review** event handled by inline feedback. It never creates or enqueues a
+review job, is never gated by the target's trigger mode (`open` /
+`every_push` / `manual`), pause, queue, or comment-claim paths, and adds no
+GitHub App permission.
+
+- Signature verification still precedes classification: a missing or invalid
+  `X-Hub-Signature-256` rejects with `401` before any parsing or classification,
+  and a malformed or schema-invalid payload rejects with `400`.
+- Only `comment.created` replies (`comment.in_reply_to_id` a positive integer)
+  from non-bot senders carrying a standalone `@<appSlug>` mention and a declared
+  feedback instruction classify as `inline_feedback`; every other
+  `pull_request_review_comment` delivery is ignored with HTTP `200`.
+- `classifyWebhook` runs the trigger resolver for this event alongside
+  `pull_request`, `issue_comment`, and `check_run`, so the resolver supplies the
+  real `trigger.appSlug` and admits the repository/target; a delivery that
+  resolves no repository/target is ignored with `NO_TARGET_REASON`.
+- Feedback grammar, fail-closed authorization, parent-thread lookup, recording,
+  best-effort `+1` reaction, and delivery `ok`/`ignored` mapping are specified
+  in [finding feedback loop](finding-feedback-loop.md) §7.
+
 ### 3. Bot-mention comment trigger (normative)
 
 - **Mention target:** the App's own bot identity, taken from the row's cached `github_slug` — GitHub's App slug, refreshed from `GET /app` at manifest conversion and on every metadata refresh (migration `0036`). The webhook face routes by `{workspaceId}/{appId}` (workspace id and internal App id) and resolves the row before classification, so matching is keyed to the resolved row — one App's mention never triggers another App. A comment body matches when it contains `@{github_slug}` (ASCII case-insensitive compare against the cached slug, matched as a literal) as a **standalone token**: the character immediately before `@` and the character immediately after the match, when present, must both be outside the GitHub login continuation set `A-Z a-z 0-9 -`. GitHub logins may contain hyphens, so `-` continues a mention rather than ending it: `@{github_slug}-other` and `@{github_slug}bot` never match, and an email-shaped body (`name@{github_slug}.host`) never matches. `@{github_slug}`, the canonical `@{github_slug}[bot]`, `@{github_slug},`, `@{github_slug}.` and a match at either end of the body all match (`[` is not a continuation character, so the `[bot]` suffix needs no separate grammar).
@@ -181,11 +205,15 @@ Full contracts, route shapes, OD-W6 billing disclosure, and badge suppression li
 - `/review` has no alias or compatibility window; mention presence is the entire grammar.
 - Bot-authored PRs not admitted by the workspace Bot-PR policy, this App's own bot-authored PRs (under all modes), bot comment senders, and authorless PRs never trigger; malformed-payload rejection precedes policy gates after action whitelisting.
 - The target's business pause, the bot's operational pause and the platform review flag gate enqueue. Terminal comment claims retain permanent tombstones.
+- `pull_request_review_comment` is a non-review whitelisted event: it never enqueues a review job and is never gated by target trigger mode, signature verification precedes classification, and a delivery that resolves no target is ignored with `NO_TARGET_REASON`.
 
 ## Where it lives
 
 - `src/store/workspace-bot-pr-policy.ts`: `readWorkspaceBotPrPolicy`, `setWorkspaceBotPrPolicy`, `parseBotPrPolicyInput`, `parseStoredBotPrPolicy`, `isBotLoginAllowed`, `normalizeBotLogin`, `isValidBotAllowlistEntry`, `BOT_PR_ALLOWLIST_MAX_ENTRIES`, `BOT_PR_ALLOWLIST_MAX_ENTRY_LENGTH`.
-- `src/worker/webhooks.ts`: `classifyWebhook`, `classifyEvent`, `classifyPullRequest`, `classifyIssueComment`, `checkRunSchema`, `classifyCheckRun`, `SELF_APP_BOT_PR_REASON`, `SELF_APP_SLUG_UNSYNCED_REASON`.
+- `src/worker/webhooks.ts`: `classifyWebhook`, `classifyEvent`, `classifyPullRequest`, `classifyIssueComment`, `checkRunSchema`, `classifyCheckRun`, `classifyPullRequestReviewComment`, `parseInlineFeedbackInstruction`, `truncateFeedbackNote`, `SELF_APP_BOT_PR_REASON`, `SELF_APP_SLUG_UNSYNCED_REASON`.
+- `src/dashboard/manifest.ts`: `pull_request_review_comment` in the App manifest `default_events` (both the `ManifestPayload` type and `buildManifest`).
+- `src/worker/inline-feedback.ts`, `src/worker/index.ts`: `handleInlineFeedback` / `authorizeInlineFeedback` / `addCommentReaction` and the `inline_feedback` webhook branch with its `ok`/`ignored` delivery mapping (see [finding feedback loop](finding-feedback-loop.md) §7).
+- Tests: `tests/worker/webhooks.test.ts`, `tests/worker/webhook-routing.test.ts`, `tests/worker/inline-feedback.test.ts`.
 - `src/worker/index.ts`: streamed-body cap, target resolution by repository, direct `readWorkspaceBotPrPolicy` read per delivery, pause gates and durable comment claim/enqueue; `check_rerun` → `review_checks` resolution via `findCheckAttemptByRunId` and the job merge (`resolveCheckRerunOutcome` maps the unresolved arm to `ignored`; the delivery's own owner/repo win over the row's historical names).
 - `src/store/review-checks.ts`: `findCheckAttemptByRunId` — the `(github_app_id, check_run_id)` attempt lookup.
 - `src/contracts/review-job.ts`: `ReviewJobPayload`.
@@ -197,6 +225,6 @@ Full contracts, route shapes, OD-W6 billing disclosure, and badge suppression li
 
 ## Change obligations
 
-Keep the mode/event/actor/author matrix, mention boundaries, guard precedence, claim lifecycle and wire labels synchronized with classification/pipeline tests. Body-cap coverage includes truthful/lying headers, headerless chunking, and at-limit acceptance. Membership tests preserve last-admin protection and zero-cookie/zero-write denial.
+Keep the mode/event/actor/author matrix, mention boundaries, guard precedence, claim lifecycle and wire labels synchronized with classification/pipeline tests. Body-cap coverage includes truthful/lying headers, headerless chunking, and at-limit acceptance. Membership tests preserve last-admin protection and zero-cookie/zero-write denial. Keep the manifest `default_events` entry, trigger-resolver admission, non-review classification, and signature-before-classification behavior for `pull_request_review_comment` synchronized with the webhook classification and routing tests and with [finding feedback loop](finding-feedback-loop.md) §7.
 
 Decision history: [bare mention](../../../.agents/adr/implemented/feature/2026-09-17-bare-bot-mention.md).
