@@ -7,6 +7,7 @@ import { DashboardPage } from "../../src/spa/pages";
 import { PrQueuePage } from "../../src/spa/pages/PrQueuePage";
 import { InsightsPage } from "../../src/spa/pages/InsightsPage";
 import { clearQueryCache } from "../../src/spa/query-cache";
+import { LOCATION_UPDATED_EVENT } from "../../src/spa/shell";
 import { jsonResponse, mountView, press, scene } from "./pull-request-fixtures";
 import type { PullRequestRow } from "../../src/spa/pages/data";
 
@@ -155,6 +156,124 @@ describe("PrQueuePage", () => {
       }
     }
     clearQueryCache();
+  });
+
+  test("header summary never renders 0 counts while initial list load is pending or fails", async () => {
+    clearQueryCache();
+    const gate = Promise.withResolvers<Response>();
+    const liveRow: PullRequestRow = {
+      ...LIST_ROW,
+      reviewing: { state: "live", head_sha: "abc1234", acquired_at: LIST_ROW.last_seen_at },
+    };
+    const pendingFetch = (async (input: unknown) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/pull-requests")) return gate.promise;
+      return workspaceFetch([])(input as RequestInfo);
+    }) as unknown as typeof fetch;
+    const first = await mountView(createElement(PrQueuePage, { boot: BOOT }), {
+      fetch: pendingFetch,
+      url: "http://localhost/dashboard/acme/prs",
+    });
+    try {
+      const subtitle = () =>
+        first.container.querySelector('[data-slot="page-header-subtitle"]')?.textContent ?? "";
+      expect(subtitle()).toBe("acme");
+      expect(subtitle()).not.toContain("visible pull requests");
+
+      await act(async () => {
+        gate.resolve(jsonResponse({ pull_requests: [liveRow], repos: ["acme/api"] }));
+      });
+      for (let tick = 0; tick < 6; tick += 1) await act(async () => {});
+      expect(subtitle()).toBe(
+        t("en", "pullRequests.queueSubtitle", { workspace: "acme", count: 1, live: 1 }),
+      );
+    } finally {
+      await first.unmount();
+    }
+
+    const failingFetch = (async (input: unknown) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/pull-requests")) return jsonResponse({ error: "boom" }, 500);
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+    const failed = await mountView(createElement(PrQueuePage, { boot: BOOT }), {
+      fetch: failingFetch,
+      url: "http://localhost/dashboard/acme/prs",
+    });
+    try {
+      for (let tick = 0; tick < 8; tick += 1) await act(async () => {});
+      const subtitle =
+        failed.container.querySelector('[data-slot="page-header-subtitle"]')?.textContent ?? "";
+      expect(subtitle).toBe("acme");
+      expect(subtitle).not.toContain("0 visible");
+    } finally {
+      await failed.unmount();
+    }
+  });
+
+  test("header summary and search track LOCATION_UPDATED_EVENT without popstate and workspace switch via popstate", async () => {
+    clearQueryCache();
+    const betaRow2: PullRequestRow = { ...LIST_ROW, number: 419, title: "Beta second PR" };
+    const calls: string[] = [];
+    const fetchByWorkspace = (async (input: unknown) => {
+      const url = new URL(String(input), "http://localhost");
+      calls.push(`${url.pathname}${url.search}`);
+      if (url.pathname === "/dashboard/beta/api/pull-requests") {
+        return jsonResponse({
+          pull_requests: [
+            {
+              ...LIST_ROW,
+              reviewing: { state: "live", head_sha: "def5678", acquired_at: LIST_ROW.last_seen_at },
+            },
+            betaRow2,
+          ],
+          repos: ["acme/api"],
+        });
+      }
+      return workspaceFetch([])(input as RequestInfo);
+    }) as unknown as typeof fetch;
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueuePage, { boot: BOOT }),
+      { fetch: fetchByWorkspace, url: "http://localhost/dashboard/acme/prs" },
+    );
+    try {
+      const subtitle = () =>
+        container.querySelector('[data-slot="page-header-subtitle"]')?.textContent ?? "";
+      for (let tick = 0; tick < 6; tick += 1) await act(async () => {});
+      expect(subtitle()).toBe(
+        t("en", "pullRequests.queueSubtitle", { workspace: "acme", count: 1, live: 0 }),
+      );
+
+      await act(async () => {
+        win.history.replaceState(null, "", "/dashboard/acme/prs?pr=acme%2Fapi%2F418");
+        win.dispatchEvent(new win.Event(LOCATION_UPDATED_EVENT));
+      });
+      for (let tick = 0; tick < 8; tick += 1) await act(async () => {});
+      expect(container.querySelector('[data-slot="page-header"]')).toBeNull();
+      expect(container.textContent ?? "").toContain("Deep linked PR");
+
+      await act(async () => {
+        win.history.replaceState(null, "", "/dashboard/acme/prs");
+        win.dispatchEvent(new win.Event(LOCATION_UPDATED_EVENT));
+      });
+      for (let tick = 0; tick < 6; tick += 1) await act(async () => {});
+      expect(subtitle()).toBe(
+        t("en", "pullRequests.queueSubtitle", { workspace: "acme", count: 1, live: 0 }),
+      );
+
+      await act(async () => {
+        win.history.pushState(null, "", "/dashboard/beta/prs");
+        win.dispatchEvent(new win.Event("popstate"));
+      });
+      for (let tick = 0; tick < 8; tick += 1) await act(async () => {});
+      expect(calls.some((url) => url.startsWith("/dashboard/beta/api/pull-requests"))).toBe(true);
+      expect(subtitle()).toBe(
+        t("en", "pullRequests.queueSubtitle", { workspace: "beta", count: 2, live: 1 }),
+      );
+    } finally {
+      await unmount();
+      clearQueryCache();
+    }
   });
 
   test("DashboardPage dispatches prs and insights routes to the new pages", async () => {

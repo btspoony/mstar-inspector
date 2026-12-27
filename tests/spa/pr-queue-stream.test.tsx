@@ -312,6 +312,45 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     }
   });
 
+  test("j/k move DOM focus to the active row with stable ids; Enter from row focus opens once and button focus does not double-open", async () => {
+    const opened: PullRequestRow[] = [];
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ onOpen: (r: PullRequestRow) => opened.push(r) })),
+    );
+    try {
+      const liveEl = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`) as HTMLElement;
+      const blockedEl = container.querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`) as HTMLElement;
+      expect(liveEl.id).toBeTruthy();
+      expect(blockedEl.id).toBeTruthy();
+      expect(liveEl.id).not.toBe(blockedEl.id);
+
+      await keydown(win, win, "j");
+      expect(win.document.activeElement === (blockedEl as unknown)).toBe(true);
+      expect(blockedEl.getAttribute("aria-selected")).toBe("true");
+      expect(blockedEl.getAttribute("data-active")).toBe("true");
+      expect(liveEl.getAttribute("aria-selected")).toBe("false");
+      expect(liveEl.getAttribute("data-active")).toBe("false");
+
+      await keydown(win, blockedEl, "Enter");
+      expect(opened).toEqual([BLOCKED]);
+
+      const titleButton = blockedEl.querySelector("button") as HTMLButtonElement;
+      expect(titleButton).not.toBeNull();
+      await act(async () => titleButton.focus());
+      await keydown(win, titleButton, "Enter");
+      expect(opened).toEqual([BLOCKED]);
+      await press(win, titleButton);
+      expect(opened).toEqual([BLOCKED, BLOCKED]);
+
+      await keydown(win, win, "k");
+      expect(win.document.activeElement === (liveEl as unknown)).toBe(true);
+      expect(liveEl.getAttribute("aria-selected")).toBe("true");
+      expect(liveEl.getAttribute("data-active")).toBe("true");
+    } finally {
+      await unmount();
+    }
+  });
+
   test("keyboard triage ignores input/select/textarea/contenteditable focus and open dialogs", async () => {
     const opened: PullRequestRow[] = [];
     const { container, win, unmount } = await mountView(
@@ -481,6 +520,13 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         const rowCell = firstRowLine2?.querySelector(`[data-column="${col}"]`);
         expect(rowCell?.className.split(/\s+/)).toContain(expectedWidths[col]!);
       }
+      for (const col of ["round", "verdict", "lastSeen"]) {
+        const classes = firstRowLine2?.querySelector(`[data-column="${col}"]`)?.className.split(/\s+/);
+        expect(classes).toContain("hidden");
+        expect(classes).not.toContain("md:block");
+      }
+      expect(firstRowLine2?.querySelector('[data-column="round"]')?.className.split(/\s+/)).toContain("xl:block");
+      expect(firstRowLine2?.querySelector('[data-column="verdict"]')?.className.split(/\s+/)).toContain("xl:block");
       const headerLastSeen = headerCells.find((el) => el.getAttribute("data-column") === "lastSeen");
       expect(headerLastSeen?.textContent).toBe(t("en", "pullRequests.columnLastSeen"));
 

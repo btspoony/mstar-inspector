@@ -11,6 +11,7 @@ import {
   ATELIER_U1_VIEWS,
   AtelierU1HarnessApp,
   installAtelierU1Environment,
+  measureAtelierU1,
   parseAtelierU1Config,
 } from "./atelier-u1-visual";
 
@@ -117,6 +118,9 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           expect(container.textContent ?? "").toContain("Add workspace billing export filter");
         } else if (view === "sidebar-collapsed") {
           expect(document.querySelector('[data-slot="nav-reviewing-count"]')).not.toBeNull();
+          const settled = document.documentElement.dataset.sidebarSettled;
+          expect(settled).not.toBe("timeout");
+          expect(settled === "true" || settled === "false").toBe(true);
         } else if (view === "settings-members") {
           const selectedTab = [...document.querySelectorAll('[role="tab"]')].find(
             (tab) => tab.getAttribute("aria-selected") === "true",
@@ -134,6 +138,36 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           expect(container.textContent ?? "").toContain("synth-morgan");
           expect(container.querySelector("h1")).not.toBeNull();
         }
+
+        const measure = measureAtelierU1();
+        expect(typeof measure.documentOverflow).toBe("number");
+        expect(measure.documentOverflow).toBeGreaterThanOrEqual(0);
+        expect(Array.isArray(measure.containerOverflows)).toBe(true);
+        for (const entry of measure.containerOverflows) {
+          expect(typeof entry.slot).toBe("string");
+          expect(typeof entry.overflow).toBe("number");
+          expect(entry.overflow).toBeGreaterThanOrEqual(0);
+        }
+        expect(typeof measure.reviewingCount).toBe("number");
+        expect(measure.reviewingCount).toBeGreaterThanOrEqual(0);
+        expect(Array.isArray(measure.queueRowLineCounts)).toBe(true);
+        for (const lines of measure.queueRowLineCounts) {
+          expect(typeof lines).toBe("number");
+          expect(lines).toBeGreaterThanOrEqual(0);
+        }
+        expect(typeof measure.queueRailsInFirstLine).toBe("boolean");
+        expect(typeof measure.memberMetaOverlapCount).toBe("number");
+        expect(measure.memberMetaOverlapCount).toBeGreaterThanOrEqual(0);
+        expect(typeof measure.sidebarWidth).toBe("number");
+        expect(measure.sidebarWidth).toBeGreaterThanOrEqual(0);
+        expect(typeof measure.sidebarCollapsed).toBe("boolean");
+        expect(typeof measure.sidebarReviewingCountVisible).toBe("boolean");
+        expect(typeof measure.searchPlaceholderTruncated).toBe("boolean");
+        expect(typeof measure.topbarHeight).toBe("number");
+        expect(measure.topbarHeight).toBeGreaterThanOrEqual(0);
+        expect(typeof measure.breadcrumbVisible).toBe("boolean");
+        expect(typeof measure.pulseVisible).toBe("boolean");
+        expect(typeof measure.activeTabVisible).toBe("boolean");
       } finally {
         await act(async () => root.unmount());
         env.restore();

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import type { Locale } from "../../i18n";
@@ -131,6 +131,7 @@ export function PrQueueStream({
   const [stateFilter, setStateFilter] = useState<PrQueueStateFilter>("all");
   const [query, setQuery] = useState("");
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  const rowElements = useRef(new Map<string, HTMLDivElement>());
 
   const counts: Record<PrQueueStateFilter, number> = {
     all: rows.length,
@@ -162,7 +163,12 @@ export function PrQueueStream({
       if (flatRows.length === 0) return;
       if (event.key === "Enter") {
         if (isButtonTarget(event.target)) return;
-        const target = flatRows.find((row) => rowKey(row) === effectiveActiveKey) ?? flatRows[0];
+        const focusedRowKey =
+          event.target instanceof Element
+            ? event.target.closest("[data-row-key]")?.getAttribute("data-row-key")
+            : null;
+        const target =
+          flatRows.find((row) => rowKey(row) === (focusedRowKey ?? effectiveActiveKey)) ?? flatRows[0];
         if (target !== undefined) {
           event.preventDefault();
           onOpen(target);
@@ -180,7 +186,11 @@ export function PrQueueStream({
             ? 0
             : Math.max(currentIndex - 1, 0);
       const next = flatRows[nextIndex];
-      if (next !== undefined) setActiveKey(rowKey(next));
+      if (next !== undefined) {
+        const nextKey = rowKey(next);
+        setActiveKey(nextKey);
+        rowElements.current.get(nextKey)?.focus();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -365,6 +375,11 @@ export function PrQueueStream({
                   return (
                     <div
                       key={key}
+                      id={`pr-queue-row-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
+                      ref={(node) => {
+                        if (node === null) rowElements.current.delete(key);
+                        else rowElements.current.set(key, node);
+                      }}
                       role="row"
                       data-row-key={key}
                       data-active={isActive ? "true" : "false"}
@@ -424,7 +439,7 @@ export function PrQueueStream({
                       </div>
                       <div
                         data-slot="queue-line-2"
-                        className="flex min-w-0 flex-nowrap items-center gap-1.5 text-xs xl:ml-auto xl:shrink-0 xl:gap-3"
+                        className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden text-xs xl:ml-auto xl:shrink-0 xl:gap-3 xl:overflow-visible"
                       >
                         <span data-column="state" className={cn("flex shrink-0 items-center whitespace-nowrap", QUEUE_COLUMN_WIDTH.state)}>
                           <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
@@ -442,7 +457,7 @@ export function PrQueueStream({
                         <span data-column="reviewing" className={cn("hidden shrink-0 items-center overflow-hidden whitespace-nowrap xl:inline-flex", QUEUE_COLUMN_WIDTH.reviewing)}>
                           <ReviewingBadge locale={locale} reviewing={row.reviewing} />
                         </span>
-                        <span data-column="round" className={cn("hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums md:block", QUEUE_COLUMN_WIDTH.round)}>
+                        <span data-column="round" className={cn("hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums xl:block", QUEUE_COLUMN_WIDTH.round)}>
                           {round !== null ? (
                             <span data-slot="queue-round">{`R${round}`}</span>
                           ) : (
@@ -484,7 +499,7 @@ export function PrQueueStream({
                           data-slot="queue-verdict"
                           data-column="verdict"
                           className={cn(
-                            "shrink-0 truncate font-mono text-xs whitespace-nowrap",
+                            "hidden shrink-0 truncate font-mono text-xs whitespace-nowrap xl:block",
                             QUEUE_COLUMN_WIDTH.verdict,
                             verdictClass(verdict),
                           )}

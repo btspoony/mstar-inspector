@@ -344,6 +344,54 @@ describe("Atelier topbar and grouped sidebar", () => {
     }
   });
 
+  test("reviewing pulse keeps previous count on transient 500/parse failure and reads workspace-scoped URL on popstate", async () => {
+    const shell = await mountShell({
+      url: "http://localhost/dashboard/acme/prs",
+      pullRequestHandler: () =>
+        json({ pull_requests: [prRow(418, "live"), prRow(419, "none")], repos: ["acme/api"] }),
+    });
+    try {
+      const pulse = () => shell.container.querySelector('[data-slot="reviewing-pulse"]');
+      expect(pulse()?.textContent).toContain("1");
+      expect(
+        shell.requested.some((url) => url.includes("/dashboard/acme/api/pull-requests")),
+      ).toBe(true);
+
+      shell.setPullRequestResponse(() => json({ error: "server" }, 500));
+      await act(async () => {
+        dispatchOn(shell.win, new shell.win.CustomEvent(PULL_REQUESTS_UPDATED_EVENT));
+      });
+      await shell.settle();
+      expect(pulse()?.textContent).toContain("1");
+
+      shell.setPullRequestResponse(() => json({ unexpected: true }));
+      await act(async () => {
+        dispatchOn(shell.win, new shell.win.CustomEvent(PULL_REQUESTS_UPDATED_EVENT));
+      });
+      await shell.settle();
+      expect(pulse()?.textContent).toContain("1");
+
+      const before = shell.requested.filter((url) =>
+        url.includes("/dashboard/acme/api/pull-requests"),
+      ).length;
+      shell.setPullRequestResponse(() =>
+        json({ pull_requests: [prRow(418, "live"), prRow(420, "live")], repos: ["acme/api"] }),
+      );
+      await act(async () => {
+        shell.win.history.pushState(null, "", "/dashboard/acme/prs?pr=&tab=all");
+        dispatchOn(shell.win, new shell.win.PopStateEvent("popstate"));
+      });
+      await shell.settle();
+      expect(pulse()?.textContent).toContain("2");
+      expect(
+        shell.requested.filter((url) => url.includes("/dashboard/acme/api/pull-requests")).length,
+      ).toBeGreaterThan(before);
+    } finally {
+      await shell.unmount();
+      mounted.splice(mounted.indexOf(shell), 1);
+    }
+  });
+
   test("a plain member never triggers a pull-requests read for the pulse or sidebar count", async () => {
     const shell = await mountShell({ url: "http://localhost/dashboard/acme/prs", role: "member" });
     shell.setPullRequestResponse(() => json({ pull_requests: [prRow(418, "live")], repos: ["acme/api"] }));

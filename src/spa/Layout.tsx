@@ -9,7 +9,7 @@ import { SupportNotice } from "./components/SupportNotice";
 import { TopUpCreditsModal } from "./components/TopUpCreditsModal";
 import type { FlashKind } from "./flash";
 import { PageNotice } from "./pages/PageNotice";
-import { parsePullRequestList } from "./pages/data";
+import { parsePullRequestList, scopedPullRequestsUrl } from "./pages/data";
 import { documentFaceOf, pageDocumentTitle } from "./document-title";
 import { matchSpaRoute, workspaceRefOf } from "./routes";
 import { cachedApiJson, clearQueryCache } from "./query-cache";
@@ -71,6 +71,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     workspaceRef ?? boot.workspaceRef ?? null,
   );
   const canManage = membership?.role === "owner" || membership?.role === "admin";
+  const listUrl = scopedPullRequestsUrl(apiBase(pathname), { kind: "workspace" });
   const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search);
   const collapseLabel = t(
     boot.locale,
@@ -113,15 +114,16 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     let stamp = 0;
     const read = (force: boolean) => {
       const mine = ++stamp;
-      const url = `${apiBase()}/api/pull-requests`;
+      const url = scopedPullRequestsUrl(apiBase(), { kind: "workspace" });
       cachedApiJson<unknown>(url, force ? { force: true } : {}).promise.then(
         (data) => {
           if (!active || mine !== stamp) return;
           const parsed = parsePullRequestList(data);
-          setReviewingCount(parsed === null ? 0 : countLiveReviewing(parsed.rows));
+          if (parsed !== null) setReviewingCount(countLiveReviewing(parsed.rows));
         },
         () => {
-          if (active && mine === stamp) setReviewingCount(0);
+          // A transient failure or 403 never zeroes a live indicator; only
+          // workspace change or losing canManage (effect re-run) resets it.
         },
       );
     };
@@ -135,7 +137,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
       window.removeEventListener(PULL_REQUESTS_UPDATED_EVENT, onRefresh);
       window.removeEventListener("popstate", onRefresh);
     };
-  }, [canManage, workspaceRef]);
+  }, [canManage, listUrl]);
 
   function onNavOpenChange(open: boolean): void {
     if (open) openedPathname.current = window.location.pathname;

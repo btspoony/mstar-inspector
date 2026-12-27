@@ -1053,8 +1053,7 @@ describe("the post-authentication landing follows the workspace role", () => {
       .prepare("SELECT role FROM workspace_members WHERE workspace_id = 'ws-acme' AND user_id = ?")
       .get(users.legacyAdmin) as { role: string };
     expect(role, "octocat's ws-acme seeded membership role").toBe("member");
-    const expectedLanding =
-      role === "owner" || role === "admin" ? "/dashboard/ws-acme/prs" : "/dashboard/ws-acme/repos";
+    const expectedLanding = "/dashboard/ws-acme/repos";
     const res = await worker.fetch(
       await authedRequest("/dashboard", "octocat", { accept: "text/html" }),
       withSpaAssets(envFor(db)),

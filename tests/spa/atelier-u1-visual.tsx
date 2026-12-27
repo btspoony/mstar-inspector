@@ -618,7 +618,7 @@ function SidebarCollapseEffect() {
           return;
         }
         if (performance.now() - startedAt >= 2000) {
-          document.documentElement.dataset.sidebarSettled = "true";
+          document.documentElement.dataset.sidebarSettled = "timeout";
           return;
         }
         window.requestAnimationFrame(checkSettled);

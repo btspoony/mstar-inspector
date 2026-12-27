@@ -24,6 +24,11 @@ import { useLiveMemberships } from "../workspace-memberships";
 
 type QueueSummary = { visible: number; live: number };
 
+function parseQueueSummary(raw: unknown): QueueSummary | null {
+  const parsed = parsePullRequestList(raw);
+  return parsed === null ? null : { visible: parsed.rows.length, live: countLiveReviewing(parsed.rows) };
+}
+
 export function PrQueuePage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
   const pathname = usePathname();
@@ -34,41 +39,57 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
     workspaceRef,
   );
   const canManage = membership?.role === "owner" || membership?.role === "admin";
-  const listUrl = scopedPullRequestsUrl(apiBase(), { kind: "workspace" });
-  const [summary, setSummary] = useState<QueueSummary | null>(null);
+  const listUrl = scopedPullRequestsUrl(apiBase(pathname), { kind: "workspace" });
+  const [summary, setSummary] = useState<QueueSummary | null>(() =>
+    parseQueueSummary(cachedApiJson<unknown>(listUrl).snapshot),
+  );
   const [search, setSearch] = useState<AppDetailSearch>(() =>
     parseAppDetailSearch(window.location.search),
   );
 
   useEffect(() => {
-    const onPop = () => setSearch(parseAppDetailSearch(window.location.search));
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+    const onLocation = () => setSearch(parseAppDetailSearch(window.location.search));
+    window.addEventListener("popstate", onLocation);
+    window.addEventListener(LOCATION_UPDATED_EVENT, onLocation);
+    return () => {
+      window.removeEventListener("popstate", onLocation);
+      window.removeEventListener(LOCATION_UPDATED_EVENT, onLocation);
+    };
   }, []);
 
   useEffect(() => {
     let active = true;
+    let stamp = 0;
     const apply = (raw: unknown) => {
-      if (!active) return;
-      const parsed = parsePullRequestList(raw);
-      setSummary(
-        parsed === null
-          ? null
-          : { visible: parsed.rows.length, live: countLiveReviewing(parsed.rows) },
-      );
+      const next = parseQueueSummary(raw);
+      if (next !== null) setSummary(next);
     };
     const cached = cachedApiJson<unknown>(listUrl);
-    if (cached.snapshot !== null) apply(cached.snapshot);
-    cached.promise.then(apply, () => {
-      if (active) setSummary(null);
-    });
+    setSummary(cached.snapshot === null ? null : parseQueueSummary(cached.snapshot));
+    const initialStamp = ++stamp;
+    cached.promise.then((raw) => {
+      if (active && stamp === initialStamp) apply(raw);
+    }, () => {});
     const onRefresh = () => {
-      cachedApiJson<unknown>(listUrl, { force: true }).promise.then(apply, () => {});
+      const mine = ++stamp;
+      cachedApiJson<unknown>(listUrl, { force: true }).promise.then((raw) => {
+        if (active && mine === stamp) apply(raw);
+      }, () => {});
+    };
+    const onLocationChange = () => {
+      const mine = ++stamp;
+      cachedApiJson<unknown>(listUrl).promise.then((raw) => {
+        if (active && mine === stamp) apply(raw);
+      }, () => {});
     };
     window.addEventListener(PULL_REQUESTS_UPDATED_EVENT, onRefresh);
+    window.addEventListener(LOCATION_UPDATED_EVENT, onLocationChange);
+    window.addEventListener("popstate", onLocationChange);
     return () => {
       active = false;
       window.removeEventListener(PULL_REQUESTS_UPDATED_EVENT, onRefresh);
+      window.removeEventListener(LOCATION_UPDATED_EVENT, onLocationChange);
+      window.removeEventListener("popstate", onLocationChange);
     };
   }, [listUrl]);
 
@@ -88,11 +109,15 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
       {search.pr === "" ? (
         <PageHeader
           title={t(locale, "pullRequests.queueTitle")}
-          description={t(locale, "pullRequests.queueSubtitle", {
-            workspace: workspaceName,
-            count: summary?.visible ?? 0,
-            live: summary?.live ?? 0,
-          })}
+          description={
+            summary === null
+              ? workspaceName
+              : t(locale, "pullRequests.queueSubtitle", {
+                  workspace: workspaceName,
+                  count: summary.visible,
+                  live: summary.live,
+                })
+          }
         />
       ) : null}
       <AppPullRequestsTab

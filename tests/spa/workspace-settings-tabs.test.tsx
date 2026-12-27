@@ -82,7 +82,10 @@ const billing = (beta = false) => ({
   updatedAt: "2026-11-16T00:00:00.000Z",
 });
 
-function stubPageFetch(calls?: string[]): typeof fetch {
+function stubPageFetch(
+  calls?: string[],
+  viewerRole: "owner" | "admin" | "member" = "owner",
+): typeof fetch {
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
     const url = String(input);
@@ -98,7 +101,7 @@ function stubPageFetch(calls?: string[]): typeof fetch {
     }
     if (url.endsWith("/api/members")) {
       return json({
-        viewer: { role: "owner" },
+        viewer: { role: viewerRole },
         members: [
           {
             id: "u-hubot",
@@ -158,8 +161,11 @@ async function mountPage(
   options: { search?: string; boot?: Partial<SpaBoot>; calls?: string[] } = {},
 ) {
   const { win, cleanup } = installDom(`http://localhost${PATH}${options.search ?? ""}`);
-  const realFetch = stubPageFetch(options.calls);
   const activeBoot: SpaBoot = { ...boot, ...options.boot, locale };
+  const realFetch = stubPageFetch(
+    options.calls,
+    activeBoot.memberships?.[0]?.role ?? "owner",
+  );
   (win as unknown as { __BOOT__: SpaBoot }).__BOOT__ = activeBoot;
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -369,6 +375,44 @@ describe("workspace settings tabs", () => {
       expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
     } finally {
       await page.close();
+    }
+  });
+
+  test("members settings tab role matrix: plain member gets read-only list without invites read or error face, owner/admin get invite controls", async () => {
+    const actionLabel = t("en", "members.actionsMenuLabel", { login: "hubot" });
+    for (const role of ["owner", "admin", "member"] as const) {
+      const calls: string[] = [];
+      const page = await mountPage("en", {
+        search: "?tab=members",
+        boot: { login: "dana", memberships: [membership({ role })] },
+        calls,
+      });
+      try {
+        const membersTab = pageTabs(page.container).find(
+          (tab) => tab.textContent === t("en", "workspace.tabMembers"),
+        );
+        expect(membersTab?.getAttribute("data-state")).toBe("active");
+        expect(page.container.textContent).toContain("hubot");
+        expect(page.container.querySelector('[data-slot="error-state"]')).toBeNull();
+        expect(page.container.querySelectorAll('[data-slot="list-row"]').length).toBe(1);
+
+        const invitesCalls = calls.filter((url) => url.endsWith("/api/members/invites"));
+        const inviteInput = page.container.querySelector("#member-invite-login");
+        const hasRowAction = [...page.container.querySelectorAll("button")].some(
+          (button) => button.getAttribute("aria-label") === actionLabel,
+        );
+        if (role === "member") {
+          expect(invitesCalls).toEqual([]);
+          expect(inviteInput).toBeNull();
+          expect(hasRowAction).toBe(false);
+        } else {
+          expect(invitesCalls.length).toBeGreaterThan(0);
+          expect(inviteInput).not.toBeNull();
+          expect(hasRowAction).toBe(true);
+        }
+      } finally {
+        await page.close();
+      }
     }
   });
 
