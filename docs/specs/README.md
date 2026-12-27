@@ -20,3 +20,4 @@ These specifications describe current contracts; decision history lives in the A
 | Feature | [Repository target model](feature/repository-target-model.md) |
 | Feature | [Operator data upgrade](feature/operator-data-upgrade.md) |
 | Feature | [Bot scope and installation binding](feature/bot-scope-and-claiming.md) |
+| Feature | [Cross-round review memory](feature/cross-round-review-memory.md) |

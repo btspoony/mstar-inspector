@@ -24,6 +24,10 @@ import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../rev
 import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import type { FallbackPlan } from "../../packages/shared/src/capability-token";
+import {
+  validatePriorFindings,
+  type PriorFinding,
+} from "../../packages/shared/src/prior-findings-wire";
 import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
 import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
@@ -37,6 +41,7 @@ import {
   type ReviewPolicyInput,
 } from "../../packages/shared/src/review-rules";
 import { readEffectiveReviewRules } from "../store/review-rules-policy";
+import { listPriorFindingsForPrompt } from "../store/prior-findings";
 import {
   carriesSecretForm,
   redactExactSecrets,
@@ -222,6 +227,7 @@ import {
   launchReviewRunner,
   settleReviewRunner,
   runReviewAttempt,
+  priorFindingsSnapshotField,
   ConfigDecisionMovedError,
   runnerProviderConfigJson,
   readGateSecretsEnvelope,
@@ -2971,6 +2977,7 @@ export type PreparedAttempt = {
   recheckInput: RecheckInput | undefined;
   recheckAssignmentMaxBytes: number | undefined;
   prContext: PrContext | undefined;
+  priorFindings?: PriorFinding[];
   sinceSha: string | null;
   diffText: string;
   /** Bounded diff prefix retained on overflow; proves only the hunks it contains. */
@@ -5480,6 +5487,16 @@ async function preparePhase(
     basePolicy === undefined && repoBaseRules === undefined
       ? undefined
       : { ...(basePolicy ?? {}), ...(repoBaseRules ?? {}) };
+  const priorFindings =
+    targetRow === null
+      ? undefined
+      : await listPriorFindingsForPrompt(deps.env.DB, {
+          workspaceId: targetRow.workspace_id,
+          targetId: payload.targetId,
+          owner: payload.owner,
+          repo: payload.repo,
+          prNumber: payload.pr_number,
+        });
   const admittedSnapshot: PreparedAttempt = {
       headSha,
       runnerDeadlineMs: anchor.execDeadlineMs,
@@ -5501,6 +5518,7 @@ async function preparePhase(
       recheckInput,
       recheckAssignmentMaxBytes,
       prContext,
+      ...priorFindingsSnapshotField(priorFindings, [token, ...progress.secretValues]),
       sinceSha,
       diffText,
       lineCommentDiffPrefix,
@@ -5783,6 +5801,7 @@ function legacyInputOf(preparedOnly: PreparedAttempt | null) {
           recheckInput: preparedOnly.recheckInput,
           recheckAssignmentMaxBytes: preparedOnly.recheckAssignmentMaxBytes,
           prContext: preparedOnly.prContext,
+          priorFindings: preparedOnly.priorFindings,
           reviewPolicy: preparedOnly.reviewPolicy,
           seats: preparedOnly.seatSelection?.seats,
         },
@@ -6130,6 +6149,7 @@ export async function reviewAttempt(
               recheckInput: preparedOnly.recheckInput,
               recheckAssignmentMaxBytes: preparedOnly.recheckAssignmentMaxBytes,
               prContext: preparedOnly.prContext,
+              priorFindings: preparedOnly.priorFindings,
               reviewPolicy: preparedOnly.reviewPolicy,
               seats: preparedOnly.seatSelection?.seats,
             },
@@ -9409,6 +9429,11 @@ export function decodeWorkflowInput(
     const policy = parseReviewPolicyInput(prepared.reviewPolicy);
     if (!policy.ok) return null;
     prepared.reviewPolicy = policy.value;
+  }
+  if (prepared.priorFindings !== undefined) {
+    const priorFindings = validatePriorFindings(prepared.priorFindings);
+    if (!priorFindings.ok) return null;
+    prepared.priorFindings = priorFindings.findings;
   }
   if (typeof prepared.runnerDeadlineMs !== "number") return null;
   if (typeof candidate.ref.attemptId !== "string") return null;
