@@ -228,7 +228,7 @@ export function PrQueueStream({
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder={t(locale, "pullRequests.searchPlaceholder")}
                 aria-label={t(locale, "pullRequests.searchPlaceholder")}
-                className="w-56 max-w-full"
+                className="w-72 max-w-full"
               />
             </>
           )}
@@ -273,14 +273,21 @@ export function PrQueueStream({
         <>
       <div
         aria-hidden="true"
-        className="hidden items-center gap-3 px-2 text-xs text-(--text-faint) md:flex"
+        data-slot="queue-column-header"
+        className="hidden items-center gap-3 px-2 text-xs whitespace-nowrap text-(--text-faint) lg:flex"
       >
-        <span className="min-w-0 flex-1">{t(locale, "pullRequests.columnPr")}</span>
-        <span className="flex w-80 shrink-0 items-center justify-end gap-3">
-          <span>{t(locale, "pullRequests.columnVerdict")}</span>
-          <span>{t(locale, "pullRequests.columnLastSeen")}</span>
-          <span>{t(locale, "pullRequests.columnFailures")}</span>
-        </span>
+        <span className="min-w-0 flex-1 truncate">{t(locale, "pullRequests.columnPr")}</span>
+        <div className="flex shrink-0 items-center gap-3">
+          <span className="w-16 shrink-0">{t(locale, "pullRequests.columnState")}</span>
+          <span className="w-40 shrink-0"></span>
+          <span className="w-8 shrink-0"></span>
+          <span className="w-40 shrink-0">{t(locale, "pullRequests.filterSeverity")}</span>
+          <span className="w-28 shrink-0">{t(locale, "pullRequests.columnVerdict")}</span>
+          <span className="hidden w-24 shrink-0 text-right lg:block">
+            {t(locale, "pullRequests.columnLastSeen")}
+          </span>
+          <span className="w-12 shrink-0 text-right">{t(locale, "pullRequests.columnFailures")}</span>
+        </div>
       </div>
 
       {loading && rows.length === 0 ? (
@@ -361,35 +368,38 @@ export function PrQueueStream({
                         onOpen(row);
                       }}
                       className={cn(
-                        "flex min-w-0 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 border-b border-(--border-subtle) px-2 py-2.5 transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:bg-(--surface-raised)",
+                        "flex min-w-0 cursor-pointer flex-col gap-y-1.5 border-b border-(--border-subtle) px-2 py-2 transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:bg-(--surface-raised) md:flex-row md:flex-nowrap md:items-center md:gap-3",
                         isActive ? "bg-(--surface-raised)" : "",
                       )}
                     >
-                      <span
-                        aria-hidden="true"
-                        data-slot={isReviewing ? "queue-rail" : undefined}
-                        className={cn(
-                          "w-0.5 shrink-0 self-stretch rounded-full",
-                          isReviewing
-                            ? "animate-pulse bg-(--tone-accent-fg) motion-reduce:animate-none"
-                            : "bg-transparent",
-                        )}
-                      />
-                      <span
-                        aria-hidden="true"
-                        data-slot={isReviewing ? "queue-breathing-dot" : undefined}
-                        className={cn(
-                          "size-1.5 shrink-0 rounded-full",
-                          isReviewing
-                            ? "animate-pulse bg-(--tone-accent-fg) motion-reduce:animate-none"
-                            : "bg-(--tone-neutral-solid)",
-                        )}
-                      />
-                      <div className="flex min-w-0 flex-1 items-center gap-2 max-md:basis-full">
-                        <span className="shrink-0 font-mono text-xs text-(--text-muted) tabular-nums">
+                      <div
+                        data-slot="queue-line-1"
+                        className="flex min-w-0 flex-nowrap items-center gap-2 md:flex-1"
+                      >
+                        <span
+                          aria-hidden="true"
+                          data-slot={isReviewing ? "queue-rail" : undefined}
+                          className={cn(
+                            "w-0.5 shrink-0 self-stretch rounded-full",
+                            isReviewing
+                              ? "animate-pulse bg-(--tone-accent-fg) motion-reduce:animate-none"
+                              : "bg-transparent",
+                          )}
+                        />
+                        <span
+                          aria-hidden="true"
+                          data-slot={isReviewing ? "queue-breathing-dot" : undefined}
+                          className={cn(
+                            "size-1.5 shrink-0 rounded-full",
+                            isReviewing
+                              ? "animate-pulse bg-(--tone-accent-fg) motion-reduce:animate-none"
+                              : "bg-(--tone-neutral-solid)",
+                          )}
+                        />
+                        <span className="shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums">
                           {`${row.owner}/${row.repo}`}
                         </span>
-                        <span className="shrink-0 font-mono text-xs text-(--text-faint) tabular-nums">
+                        <span className="shrink-0 font-mono text-xs whitespace-nowrap text-(--text-faint) tabular-nums">
                           {`#${row.number}`}
                         </span>
                         <button
@@ -398,49 +408,65 @@ export function PrQueueStream({
                             event.stopPropagation();
                             onOpen(row);
                           }}
-                          className="min-w-0 truncate text-left text-sm font-medium text-(--text-primary) hover:underline"
+                          className="min-w-0 flex-1 truncate text-left text-sm font-medium text-(--text-primary) hover:underline"
                         >
                           {row.title}
                         </button>
                       </div>
-                      <div className="flex items-center gap-1.5 max-md:order-3 max-md:pl-5 md:shrink-0">
-                        <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
-                        <ReviewingBadge locale={locale} reviewing={row.reviewing} />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs max-md:basis-full max-md:pl-5 md:ml-auto md:w-80 md:flex-nowrap md:shrink-0 md:justify-end">
-                        {round !== null ? (
-                          <span
-                            data-slot="queue-round"
-                            className="font-mono text-xs text-(--text-secondary) tabular-nums"
-                          >
-                            {`R${round}`}
-                          </span>
-                        ) : null}
-                        {severityParts.length > 0 ? (
-                          <span
-                            data-slot="queue-severity"
-                            className="flex items-center gap-2 font-mono text-xs tabular-nums"
-                          >
-                            {severityParts.map((part) => (
-                              <span
-                                key={part.key}
-                                title={part.title}
-                                className={
-                                  part.key === "must_fix"
-                                    ? "text-(--tone-danger-fg)"
-                                    : part.key === "should_fix"
-                                      ? "text-(--tone-warn-fg)"
-                                      : "text-(--text-muted)"
-                                }
-                              >
-                                {`${part.label} ${part.value}`}
-                              </span>
-                            ))}
-                          </span>
-                        ) : null}
+                      <div
+                        data-slot="queue-line-2"
+                        className="flex min-w-0 flex-nowrap items-center gap-1.5 text-xs md:ml-auto md:shrink-0 md:gap-3"
+                      >
+                        <span className="flex shrink-0 items-center whitespace-nowrap md:w-16">
+                          <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
+                        </span>
+                        <span className="hidden shrink-0 items-center whitespace-nowrap md:inline-flex md:w-40">
+                          <ReviewingBadge locale={locale} reviewing={row.reviewing} />
+                        </span>
+                        <span className="hidden w-8 shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums md:block">
+                          {round !== null ? (
+                            <span data-slot="queue-round">{`R${round}`}</span>
+                          ) : (
+                            <span aria-hidden="true" className="text-(--text-faint)">
+                              —
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center whitespace-nowrap md:w-40">
+                          {severityParts.length > 0 ? (
+                            <span
+                              data-slot="queue-severity"
+                              className="flex items-center gap-1.5 font-mono text-xs whitespace-nowrap tabular-nums md:gap-2"
+                            >
+                              {severityParts.map((part) => (
+                                <span
+                                  key={part.key}
+                                  title={part.title}
+                                  className={cn(
+                                    "whitespace-nowrap",
+                                    part.key === "must_fix"
+                                      ? "text-(--tone-danger-fg)"
+                                      : part.key === "should_fix"
+                                        ? "text-(--tone-warn-fg)"
+                                        : "text-(--text-muted)",
+                                  )}
+                                >
+                                  {`${part.label} ${part.value}`}
+                                </span>
+                              ))}
+                            </span>
+                          ) : (
+                            <span aria-hidden="true" className="font-mono text-xs text-(--text-faint)">
+                              —
+                            </span>
+                          )}
+                        </span>
                         <span
                           data-slot="queue-verdict"
-                          className={cn("font-mono text-xs", verdictClass(verdict))}
+                          className={cn(
+                            "shrink-0 truncate font-mono text-xs whitespace-nowrap md:w-28",
+                            verdictClass(verdict),
+                          )}
                         >
                           {verdict === "" ? (
                             <span aria-hidden="true" className="text-(--text-faint)">
@@ -451,7 +477,7 @@ export function PrQueueStream({
                           )}
                         </span>
                         <span
-                          className="hidden font-mono text-xs text-(--text-muted) tabular-nums lg:inline"
+                          className="hidden w-24 shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums lg:block"
                           title={row.last_seen_at}
                         >
                           {formatRelativeTime(row.last_seen_at, locale)}
@@ -460,7 +486,7 @@ export function PrQueueStream({
                           data-slot="queue-failures"
                           title={t(locale, "pullRequests.columnFailures")}
                           className={cn(
-                            "font-mono text-xs tabular-nums",
+                            "shrink-0 text-right font-mono text-xs whitespace-nowrap tabular-nums md:w-12",
                             row.failure_count > 0 ? "text-(--tone-danger-fg)" : "text-(--text-muted)",
                           )}
                         >

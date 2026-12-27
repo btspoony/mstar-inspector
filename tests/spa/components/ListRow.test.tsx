@@ -79,12 +79,38 @@ describe("ListRow", () => {
     expect(row).not.toContain("py-[9px]");
     expect(rowClasses).not.toContain("bg-(--surface-inset)");
     expect(rowClasses).toContain("hover:bg-(--surface-inset)");
-    expect(rowClasses).toContain("h-(--row-h-compact)");
+    expect(rowClasses).toContain("min-h-(--row-h-compact)");
+    expect(rowClasses).toContain("md:h-(--row-h-compact)");
+    expect(rowClasses).toContain("flex-wrap");
+    expect(rowClasses).toContain("md:flex-nowrap");
     expect(row).toContain("px-3");
-    expect(row).toContain("gap-3");
+    expect(row).toContain("md:gap-x-3");
     const actions = between('data-slot="list-row-actions"', "</div>");
     expect(actions).toContain("ml-auto");
     expect(actions).toContain("Revoke");
+  });
+
+  test("mobile wraps meta onto its own auto-height line with min-w-0 truncation", () => {
+    const row = between('data-slot="list-row"', 'data-slot="list-row-identity"');
+    const identity = between('data-slot="list-row-identity"', 'data-slot="list-row-status"');
+    const meta = between('data-slot="list-row-meta"', 'data-slot="list-row-actions"');
+    expect(row).toContain("min-h-(--row-h-compact)");
+    expect(row).not.toContain('class="flex h-(--row-h-compact)');
+    expect(identity).toContain("min-w-19");
+    expect(identity).toContain("truncate");
+    expect(meta).toContain("max-md:basis-full");
+    expect(meta).toContain("max-md:order-3");
+    expect(meta).toContain("min-w-0");
+    expect(meta).toContain("truncate");
+    const actions = between('data-slot="list-row-actions"', "</div>");
+    expect(actions).toContain("max-md:order-2");
+  });
+
+  test("an omitted meta slot renders no meta wrapper on narrow or wide screens", () => {
+    const bare = renderToStaticMarkup(
+      createElement(ListRow, { identity: "login-only", status: createElement("span", null, "Role") }),
+    );
+    expect(bare).not.toContain('data-slot="list-row-meta"');
   });
 
   test("an omitted slot renders no empty node", () => {

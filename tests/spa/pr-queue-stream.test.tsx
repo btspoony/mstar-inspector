@@ -382,6 +382,63 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(container.textContent).not.toContain("$");
     });
   });
+
+  test("rows expose two-line mobile bands and a single nowrap desktop flex line with reserved severity cells", async () => {
+    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
+    await withMarkup(markup, (container) => {
+      const rows = [...container.querySelectorAll("[data-row-key]")];
+      expect(rows.length).toBe(ALL_ROWS.length);
+      for (const rowEl of rows) {
+        const line1 = rowEl.querySelector('[data-slot="queue-line-1"]');
+        const line2 = rowEl.querySelector('[data-slot="queue-line-2"]');
+        expect(line1).not.toBeNull();
+        expect(line2).not.toBeNull();
+        expect(line1?.nextElementSibling).toBe(line2 as Element);
+        expect(line1?.className).toContain("flex-nowrap");
+        expect(line2?.className).toContain("flex-nowrap");
+        expect(rowEl.className).toContain("md:flex-row");
+        expect(rowEl.className).toContain("md:flex-nowrap");
+
+        expect(line1?.querySelector("button")?.className).toContain("truncate");
+        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className).toContain("whitespace-nowrap");
+        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className).toContain("md:w-28");
+        expect(line2?.querySelector('[data-slot="queue-failures"]')?.className).toContain("whitespace-nowrap");
+        expect(line2?.querySelector('[data-slot="status-badge"]')?.parentElement?.className).toContain("md:w-16");
+        expect(line2?.querySelector('[data-slot="status-badge"]')?.parentElement?.className).toContain("shrink-0");
+      }
+
+      const reviewingRow = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`);
+      const rail = reviewingRow?.querySelector('[data-slot="queue-rail"]');
+      const dot = reviewingRow?.querySelector('[data-slot="queue-breathing-dot"]');
+      const line1 = reviewingRow?.querySelector('[data-slot="queue-line-1"]');
+      expect(line1?.contains(rail ?? null)).toBe(true);
+      expect(line1?.contains(dot ?? null)).toBe(true);
+
+      const blockedRow = container.querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`);
+      expect(blockedRow?.querySelector('[data-slot="queue-line-2"]')?.textContent).toContain("must");
+      const plainLine2 = container
+        .querySelector(`[data-row-key="${rowKey(SHIP)}"]`)
+        ?.querySelector('[data-slot="queue-line-2"]');
+      expect(plainLine2?.querySelector('[data-slot="queue-severity"]')).toBeNull();
+      expect(plainLine2?.textContent).toContain("—");
+      expect(plainLine2?.textContent).toContain("ship it");
+    });
+  });
+
+  test("column header and desktop trailing cells share the same fixed column widths", async () => {
+    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
+    await withMarkup(markup, (container) => {
+      const header = container.querySelector('[data-slot="queue-column-header"]');
+      expect(header).not.toBeNull();
+      expect(header?.className).toContain("lg:flex");
+      for (const widthClass of ["w-16", "w-8", "w-40", "w-28", "w-24", "w-12"]) {
+        expect(header?.querySelectorAll(`.${widthClass}`).length).toBeGreaterThan(0);
+      }
+      const input = container.querySelector('input[type="search"]');
+      expect(input?.className).toContain("w-72");
+      expect(input?.getAttribute("placeholder")).toBe(t("en", "pullRequests.searchPlaceholder"));
+    });
+  });
 });
 
 describe("PullRequestRow optional latest_review fields", () => {

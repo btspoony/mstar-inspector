@@ -24,10 +24,25 @@ function expectStableMeasureShape(measure: AtelierU1Measure): void {
   expect(Object.keys(measure).sort()).toEqual([
     "containerOverflows",
     "documentOverflow",
+    "memberMetaOverlapCount",
+    "queueRailsInFirstLine",
+    "queueRowLineCounts",
     "reviewingCount",
+    "searchPlaceholderTruncated",
+    "sidebarCollapsed",
+    "sidebarReviewingCountVisible",
+    "sidebarWidth",
   ]);
   expect(typeof measure.documentOverflow).toBe("number");
   expect(typeof measure.reviewingCount).toBe("number");
+  expect(Array.isArray(measure.queueRowLineCounts)).toBe(true);
+  for (const count of measure.queueRowLineCounts) expect(typeof count).toBe("number");
+  expect(typeof measure.queueRailsInFirstLine).toBe("boolean");
+  expect(typeof measure.memberMetaOverlapCount).toBe("number");
+  expect(typeof measure.sidebarWidth).toBe("number");
+  expect(typeof measure.sidebarCollapsed).toBe("boolean");
+  expect(typeof measure.sidebarReviewingCountVisible).toBe("boolean");
+  expect(typeof measure.searchPlaceholderTruncated).toBe("boolean");
   expect(Array.isArray(measure.containerOverflows)).toBe(true);
   expect(measure.containerOverflows.length).toBeGreaterThan(0);
   for (const entry of measure.containerOverflows) {
@@ -120,6 +135,7 @@ describe("atelier-u1 visual harness contract", () => {
           expect(container.textContent ?? "").toContain("Add workspace billing export filter");
         } else if (view === "sidebar-collapsed") {
           expect(document.querySelector('[data-collapsed="true"]')).not.toBeNull();
+          expect(measure.sidebarCollapsed).toBe(true);
         } else if (view === "settings-members") {
           const selectedTab = [...document.querySelectorAll('[role="tab"]')].find(
             (tab) => tab.getAttribute("aria-selected") === "true",

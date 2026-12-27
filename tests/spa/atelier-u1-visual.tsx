@@ -45,6 +45,13 @@ export type AtelierU1Measure = {
   documentOverflow: number;
   containerOverflows: Array<{ slot: string; overflow: number }>;
   reviewingCount: number;
+  queueRowLineCounts: number[];
+  queueRailsInFirstLine: boolean;
+  memberMetaOverlapCount: number;
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  sidebarReviewingCountVisible: boolean;
+  searchPlaceholderTruncated: boolean;
 };
 
 declare global {
@@ -87,21 +94,101 @@ export function buildAtelierU1ScenarioTable(): AtelierU1ScenarioEntry[] {
 
 export const ATELIER_U1_SCENARIO_TABLE: readonly AtelierU1ScenarioEntry[] = buildAtelierU1ScenarioTable();
 
+function countVisualBands(elements: Element[], win: Window | null): number {
+  const centers: number[] = [];
+  for (const el of elements) {
+    if (win && win.getComputedStyle(el).display === "none") continue;
+    const rect = el.getBoundingClientRect();
+    centers.push((rect.top + rect.bottom) / 2);
+  }
+  centers.sort((a, b) => a - b);
+  let bands = 0;
+  let last = Number.NEGATIVE_INFINITY;
+  for (const center of centers) {
+    if (center - last > 8) {
+      bands += 1;
+      last = center;
+    }
+  }
+  return bands;
+}
+
 export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
   const root = doc.documentElement;
+  const win = doc.defaultView ?? null;
   const probes = Array.from(doc.querySelectorAll("[data-overflow-probe]"));
+  const rows = Array.from(doc.querySelectorAll("[data-row-key]"));
+  const railChecks: boolean[] = [];
+  const queueRowLineCounts = rows.map((row) => {
+    const line1 = row.querySelector('[data-slot="queue-line-1"]');
+    const line2 = row.querySelector('[data-slot="queue-line-2"]');
+    const children = [
+      ...Array.from(line1?.children ?? []),
+      ...Array.from(line2?.children ?? []),
+    ];
+    const r1 = line1?.getBoundingClientRect();
+    for (const rail of row.querySelectorAll('[data-slot="queue-rail"]')) {
+      const rr = rail.getBoundingClientRect();
+      railChecks.push(
+        r1 !== undefined && Math.abs((rr.top + rr.bottom) / 2 - (r1.top + r1.bottom) / 2) <= 4,
+      );
+    }
+    return countVisualBands(children, win);
+  });
+
+  let memberMetaOverlapCount = 0;
+  let prevRowBottom = Number.NEGATIVE_INFINITY;
+  let prevMetaBottom = Number.NEGATIVE_INFINITY;
+  for (const memberRow of doc.querySelectorAll('[data-slot="list-row"]')) {
+    const rowRect = memberRow.getBoundingClientRect();
+    const meta = memberRow.querySelector('[data-slot="list-row-meta"]');
+    const metaRect = meta?.getBoundingClientRect();
+    if (
+      rowRect.top < prevRowBottom - 0.5 ||
+      (metaRect !== undefined &&
+        (metaRect.bottom > rowRect.bottom + 0.5 ||
+          metaRect.top < rowRect.top - 0.5 ||
+          metaRect.top < prevMetaBottom - 0.5))
+    ) {
+      memberMetaOverlapCount += 1;
+    }
+    prevRowBottom = rowRect.bottom;
+    if (metaRect !== undefined) prevMetaBottom = metaRect.bottom;
+  }
+
+  const sidebar = doc.querySelector('[data-slot="sidebar"][data-collapsed]');
+  const sidebarRect = sidebar?.getBoundingClientRect();
+  const sidebarCollapsed = sidebar?.getAttribute("data-collapsed") === "true";
+  const countBadge = sidebar?.querySelector('[data-slot="nav-reviewing-count"]');
+  const countRect = countBadge?.getBoundingClientRect();
+  const searchInput = doc.querySelector<HTMLInputElement>('input[type="search"]');
+
   return {
     documentOverflow: Math.max(0, root.scrollWidth - root.clientWidth),
     containerOverflows: probes.map((el, index) => {
       const explicit = el.getAttribute("data-overflow-probe");
       const rowKey = el.getAttribute("data-row-key");
+      const named =
+        explicit !== null && explicit !== "" && explicit !== "true" ? explicit : null;
       const slot =
-        (explicit !== null && explicit !== "" ? explicit : null) ??
-        el.getAttribute("data-slot") ??
-        (rowKey !== null ? `row:${rowKey}` : `probe-${index}`);
+        named ??
+        (rowKey !== null
+          ? `row:${rowKey}`
+          : el.getAttribute("data-slot") ?? `probe-${index}`);
       return { slot, overflow: Math.max(0, el.scrollWidth - el.clientWidth) };
     }),
     reviewingCount: doc.querySelectorAll('[data-group="reviewing"] [data-row-key]').length,
+    queueRowLineCounts,
+    queueRailsInFirstLine: railChecks.length === 0 ? true : railChecks.every(Boolean),
+    memberMetaOverlapCount,
+    sidebarWidth: sidebarRect?.width ?? 0,
+    sidebarCollapsed,
+    sidebarReviewingCountVisible:
+      countBadge != null &&
+      !countBadge.classList.contains("sr-only") &&
+      (sidebarRect?.width === 0 || (countRect?.width ?? 0) > 0),
+    searchPlaceholderTruncated:
+      searchInput != null && searchInput.scrollWidth - searchInput.clientWidth > 1,
   };
 }
 
@@ -457,10 +544,29 @@ function QueueStreamFixture({ locale, scenario }: { locale: Locale; scenario: At
 
 function SidebarCollapseEffect() {
   useEffect(() => {
+    document.documentElement.dataset.sidebarSettled = "false";
     const timer = window.setTimeout(() => {
       document.querySelector<HTMLButtonElement>('[data-slot="sidebar-collapse-toggle"]')?.click();
+      const startedAt = performance.now();
+      const checkSettled = () => {
+        const sidebar = document.querySelector<HTMLElement>('[data-slot="sidebar"][data-collapsed="true"]');
+        const width = sidebar?.getBoundingClientRect().width ?? 0;
+        if (width > 0 && Math.abs(width - 56) < 0.5) {
+          document.documentElement.dataset.sidebarSettled = "true";
+          return;
+        }
+        if (performance.now() - startedAt >= 2000) {
+          document.documentElement.dataset.sidebarSettled = "true";
+          return;
+        }
+        window.requestAnimationFrame(checkSettled);
+      };
+      window.requestAnimationFrame(checkSettled);
     }, 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      delete document.documentElement.dataset.sidebarSettled;
+    };
   }, []);
   return null;
 }

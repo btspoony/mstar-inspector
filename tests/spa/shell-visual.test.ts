@@ -171,6 +171,28 @@ describe("shell brand surfaces (A1/A2)", () => {
       expect(tag).toMatch(/ease-\(--ease-[\w-]+\)/);
     }
   });
+
+  test("collapsed sidebar centers icons and keeps a visible reviewing count badge", () => {
+    const model = buildSidebarModel(
+      { locale: "en", login: "dana", name: "Dana", workspaceRef: "acme" },
+      "/dashboard/acme/prs",
+    );
+    const renderCollapsed = (reviewingCount: number) =>
+      renderToStaticMarkup(
+        createElement(
+          SidebarProvider,
+          { defaultOpen: true },
+          createElement(AppSidebar, { model: { ...model, reviewingCount }, collapsed: true }),
+        ),
+      );
+    const withCount = renderCollapsed(3);
+    const countTag = withCount.match(/<span[^>]*data-slot="nav-reviewing-count"[^>]*>/)?.[0] ?? "";
+    expect(countTag).not.toBe("");
+    expect(countTag).not.toContain("sr-only");
+    expect(withCount).toContain('data-slot="nav-reviewing-count"');
+    expect(withCount).toContain("justify-center");
+    expect(renderCollapsed(0)).not.toContain("data-slot=\"nav-reviewing-count\"");
+  });
   test("navbar is a 44px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
     const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
     expect(headerTag).toContain("h-11");

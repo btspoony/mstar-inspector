@@ -327,6 +327,15 @@ describe("members list (rendered)", () => {
     expect(html).toContain(t("en", `members.role.${ROW.role}`));
     expect(html).toContain(`title="${ROW.created_at}"`);
     expect(html).toContain(`${t("en", "members.tableJoined")} · ${relative}`);
+
+    const rowTag = html.match(/<div[^>]*data-slot="list-row"[^>]*>/)?.[0] ?? "";
+    const metaTag = html.match(/<span[^>]*data-slot="list-row-meta"[^>]*>/)?.[0] ?? "";
+    const rowClasses = rowTag.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
+    expect(rowClasses).toContain("flex-wrap");
+    expect(rowClasses).toContain("min-h-(--row-h-compact)");
+    expect(rowClasses).not.toContain("h-(--row-h-compact)");
+    expect(metaTag).toContain("max-md:basis-full");
+    expect(metaTag).toContain("truncate");
   });
 
   test("the viewer's own row renders no actions menu", () => {

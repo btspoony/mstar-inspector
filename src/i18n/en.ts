@@ -699,7 +699,7 @@ export const en = {
     groupReviewing: "Reviewing",
     groupNeedsAttention: "Needs attention",
     groupReady: "Ready / Completed",
-    searchPlaceholder: "Search #number, title, or owner/repo",
+    searchPlaceholder: "Search #number, title, or repo",
     kbdHint: "j/k to move · Enter to open",
     refreshAria: "Refresh the pull request list",
     columnPr: "Pull request",

@@ -303,6 +303,17 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(shell.requested.some((url) => url.includes("/dashboard/acme/api/pull-requests"))).toBe(true);
     expect(shell.container.querySelector('[data-slot="nav-reviewing-count"]')?.textContent).toBe("1");
 
+    await click(shell.win, shell.container.querySelector('[data-slot="sidebar-collapse-toggle"]'));
+    const collapsedSidebar = sidebarOf(shell);
+    expect(collapsedSidebar?.getAttribute("data-collapsed")).toBe("true");
+    expect(collapsedSidebar?.className).toContain("w-14");
+    const collapsedBadge = collapsedSidebar?.querySelector('[data-slot="nav-reviewing-count"]');
+    expect(collapsedBadge?.textContent).toBe("1");
+    expect(collapsedBadge?.className).not.toContain("sr-only");
+    for (const button of collapsedSidebar?.querySelectorAll('[data-slot="sidebar-menu-button"]') ?? []) {
+      expect(button.className).toContain("justify-center");
+    }
+
     shell.setPullRequestResponse(() =>
       json({ pull_requests: [prRow(418, "live"), prRow(420, "live")], repos: ["acme/api"] }),
     );

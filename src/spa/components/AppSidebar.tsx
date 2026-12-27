@@ -214,7 +214,7 @@ function SidebarNavBody({
       </SidebarHeader>
       <SidebarContent>
         {groups.map((group) => (
-          <SidebarGroup key={group.id} className="p-2">
+          <SidebarGroup key={group.id} className={collapsed ? "px-1 py-2" : "p-2"}>
             {group.label !== null ? (
               <SidebarGroupLabel className={collapsed ? "sr-only" : "text-xs text-(--text-muted)"}>
                 {group.label}
@@ -232,7 +232,7 @@ function SidebarNavBody({
                         asChild
                         isActive={item.current}
                         tooltip={item.label}
-                        className="relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-fg) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--tone-accent-fg)"
+                        className={`relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-fg) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--tone-accent-fg) ${collapsed ? "justify-center" : ""}`}
                       >
                         <a
                           href={item.href}
@@ -249,7 +249,11 @@ function SidebarNavBody({
                           {showReviewingCount ? (
                             <span
                               data-slot="nav-reviewing-count"
-                              className={collapsed ? "sr-only" : "ml-auto text-xs tabular-nums text-(--tone-accent-fg)"}
+                              className={
+                                collapsed
+                                  ? "absolute top-0.5 right-0.5 inline-flex min-w-4 items-center justify-center rounded-(--radius-pill) bg-(--tone-accent-solid) px-1 font-mono text-xs leading-tight text-(--on-brand) tabular-nums"
+                                  : "ml-auto text-xs tabular-nums text-(--tone-accent-fg)"
+                              }
                             >
                               {reviewingCount}
                             </span>
@@ -289,7 +293,11 @@ function SidebarNavBody({
           {model.operatorLink ? (
             <SidebarMenu>
               <SidebarMenuItem>
-                <SidebarMenuButton asChild tooltip={model.operatorLink.label}>
+                <SidebarMenuButton
+                  asChild
+                  tooltip={model.operatorLink.label}
+                  className={collapsed ? "justify-center" : undefined}
+                >
                   <a
                     href={model.operatorLink.href}
                     onClick={(event) => closeOnNavigate(event, onNavigate)}

@@ -640,7 +640,7 @@ export const zhCN: WorkspaceDictionary = {
     groupReviewing: "审查中",
     groupNeedsAttention: "需要关注",
     groupReady: "就绪 / 已完成",
-    searchPlaceholder: "搜索 #编号、标题或 owner/repo",
+    searchPlaceholder: "搜索 #编号、标题或仓库",
     kbdHint: "j/k 上下移动 · Enter 打开",
     refreshAria: "刷新拉取请求列表",
     columnPr: "拉取请求",
