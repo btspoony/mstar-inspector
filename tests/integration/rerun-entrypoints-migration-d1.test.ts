@@ -180,6 +180,11 @@ describe("0182 -> 0183 on real D1", () => {
       "idx_reviews_target_pr_reviewed",
       "idx_reviews_target_reviewed_at",
     ]);
+    expect(await explicitIndexes(db, "findings")).toEqual([
+      "idx_findings_fingerprint",
+      "idx_findings_review_id",
+      "idx_findings_severity",
+    ]);
     const byName = new Map(
       (await rows<IndexInfo>(db, "PRAGMA index_list(reviews)")).map((index) => [index.name, index]),
     );

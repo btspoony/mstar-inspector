@@ -120,6 +120,51 @@ function tableExists(db: TestD1, table: string): boolean {
   );
 }
 
+/** Split a migration into statements, skipping comments and quoted semicolons. */
+function splitStatements(script: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let hasCode = false;
+  let quote: string | null = null;
+  for (let index = 0; index < script.length; index += 1) {
+    const char = script[index]!;
+    const next = script[index + 1];
+    if (quote !== null) {
+      current += char;
+      if (char === quote) {
+        if (next === quote) {
+          current += quote;
+          index += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (char === "-" && next === "-") {
+      const end = script.indexOf("\n", index);
+      index = (end === -1 ? script.length : end) - 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      hasCode = true;
+      current += char;
+      continue;
+    }
+    if (char === ";") {
+      if (hasCode) statements.push(current.trim());
+      current = "";
+      hasCode = false;
+      continue;
+    }
+    if (!/\s/.test(char)) hasCode = true;
+    current += char;
+  }
+  if (hasCode) statements.push(current.trim());
+  return statements;
+}
+
 const HEAD_SHA = "a".repeat(40);
 
 function seedReviewRow(db: TestD1, targetId: string): void {
@@ -551,5 +596,78 @@ describe(`migrations/${MIGRATION}`, () => {
     };
     expect(updated.author_login).toBe("octocat");
     expect(updated.repo_private).toBe(1);
+  });
+
+  test("keeps reviews child FKs indexed at DROP TABLE time and restores findings indexes", () => {
+    const db = preMigrationDb();
+    const targetId = seedTarget(db, "app-1", { id: "target-1" });
+    seedReviewRow(db, targetId);
+    db.raw
+      .prepare(
+        `INSERT INTO findings
+           (id, review_id, severity, category, file_path, line_start, line_end, title, body, fingerprint, status)
+         VALUES ('finding-1', 'rev-1', 'must-fix', 'bug', 'src/a.ts', 1, 2, 'title', 'body', 'fp-1', 'open')`,
+      )
+      .run();
+
+    const statements = splitStatements(migrationScript());
+    const dropReviews = /^\s*DROP\s+TABLE\s+(?:"|`|\[)?reviews(?:"|`|\[)?\s*$/i;
+    expect(statements.filter((statement) => dropReviews.test(statement))).toHaveLength(1);
+
+    db.raw.run("PRAGMA foreign_keys = ON");
+    db.raw.run("BEGIN");
+    const dropsObserved: string[] = [];
+    for (const statement of statements) {
+      if (dropReviews.test(statement)) {
+        dropsObserved.push("reviews");
+        expect(
+          db.raw
+            .query(
+              "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_findings_review_id'",
+            )
+            .get(),
+        ).toEqual({ name: "idx_findings_review_id" });
+        expect(explicitIndexes(db, "findings")).toEqual(["idx_findings_review_id"]);
+
+        const tables = db.raw
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+          .all() as Array<{ name: string }>;
+        const checkedTables = new Set<string>();
+        for (const { name } of tables) {
+          const foreignKeys = db.raw
+            .query(`PRAGMA foreign_key_list(${name})`)
+            .all() as Array<{ table: string; from: string }>;
+          for (const fk of foreignKeys) {
+            if (fk.table !== "reviews") continue;
+            checkedTables.add(name);
+            const indexes = db.raw
+              .query(`PRAGMA index_list(${name})`)
+              .all() as Array<{ name: string; partial: number }>;
+            const covered = indexes.some((index) => {
+              if (index.partial !== 0) return false;
+              const columns = db.raw
+                .query(`PRAGMA index_info(${index.name})`)
+                .all() as Array<{ seqno: number; name: string | null }>;
+              return columns.some((column) => column.seqno === 0 && column.name === fk.from);
+            });
+            expect(covered, `${name}.${fk.from} at DROP TABLE reviews`).toBe(true);
+          }
+        }
+        expect([...checkedTables]).toEqual(["findings"]);
+      }
+      db.raw.run(statement);
+    }
+    db.raw.run("COMMIT");
+    expect(dropsObserved).toEqual(["reviews"]);
+
+    expect(
+      db.raw.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig*'").all(),
+    ).toEqual([]);
+    expect(explicitIndexes(db, "findings")).toEqual([
+      "idx_findings_fingerprint",
+      "idx_findings_review_id",
+      "idx_findings_severity",
+    ]);
+    expect(db.raw.query("SELECT id FROM findings").all()).toEqual([{ id: "finding-1" }]);
   });
 });
