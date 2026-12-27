@@ -18,6 +18,9 @@ import { partialSeatCoverageLine, type ReviewCoverage } from "../../packages/sha
 import { normalizePrivateKey } from "../../packages/shared/src/private-key";
 import { claimDegradedTarget, hasUnprovenDegradedPublication, releaseDegradedTarget, type Lease, type LineIntent, type PublicationDispatchState, type VerifiedResolution } from "../store/finding-lifecycle";
 import type { D1Like } from "../store/types";
+import { readPublicOrigin } from "../dashboard/runtime-config-store";
+import { readWorkspaceRerunBadgeSettings } from "../store/workspace-rerun-badge";
+import { deploymentModeOf, type DeploymentMode } from "../worker/env";
 import { listDiscussionWithOctokit, type ListDiscussionInput } from "./discussion-context";
 import {
   observePublication as observeExactPublication,
@@ -72,17 +75,78 @@ export type RerunBadge = {
   prNumber: number;
 };
 
+export function safeDeploymentMode(value: string | undefined): DeploymentMode {
+  try {
+    return deploymentModeOf(value);
+  } catch {
+    return "self-hosted";
+  }
+}
+
+/**
+ * Dashboard PR-detail URL. Carries no token, signature, or execution state.
+ */
+export function buildDashboardPrUrl(badge: RerunBadge): string {
+  const workspaceRef = encodeURIComponent(badge.workspaceRef);
+  const targetId = encodeURIComponent(badge.targetId);
+  return (
+    `${badge.publicOrigin}/dashboard/${workspaceRef}/repos/${targetId}` +
+    `?tab=pull-requests&pr=${badge.owner}/${badge.repo}/${badge.prNumber}`
+  );
+}
+
 /**
  * Dashboard PR-detail URL that opens the rerun confirmation. Carries no token,
  * signature, or execution state.
  */
 export function buildRerunBadgeUrl(badge: RerunBadge): string {
-  const workspaceRef = encodeURIComponent(badge.workspaceRef);
-  const targetId = encodeURIComponent(badge.targetId);
-  return (
-    `${badge.publicOrigin}/dashboard/${workspaceRef}/repos/${targetId}` +
-    `?tab=pull-requests&pr=${badge.owner}/${badge.repo}/${badge.prNumber}&rerun=1`
-  );
+  return `${buildDashboardPrUrl(badge)}&rerun=1`;
+}
+
+/**
+ * Resolve the PR-detail URL for one authenticated scope from D1 only. Fails
+ * closed on privacy when suppression is on and fails open on lookup faults.
+ */
+export async function resolveDashboardPrUrlForScope(
+  db: D1Like,
+  deploymentMode: DeploymentMode,
+  scope: Scope,
+): Promise<string | undefined> {
+  try {
+    const publicOrigin = await readPublicOrigin(db, deploymentMode);
+    if (publicOrigin === null) return undefined;
+    const target = await db
+      .prepare(
+        `SELECT * FROM review_targets
+          WHERE app_id = ? AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE
+            AND deleted_at IS NULL
+          ORDER BY created_at, id LIMIT 1`,
+      )
+      .bind(scope.appId, scope.owner, scope.repo)
+      .first<{ id: string; workspace_id: string }>();
+    if (target === null) return undefined;
+    const { suppressPublicRepoBadge } = await readWorkspaceRerunBadgeSettings(db, target.workspace_id);
+    if (suppressPublicRepoBadge) {
+      const row = await db
+        .prepare(
+          `SELECT repo_private FROM pull_requests
+            WHERE target_id = ? AND owner = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND pr_number = ?`,
+        )
+        .bind(target.id, scope.owner, scope.repo, scope.prNumber)
+        .first<{ repo_private: number | null }>();
+      if (row?.repo_private !== 1) return undefined;
+    }
+    return buildDashboardPrUrl({
+      publicOrigin,
+      workspaceRef: target.workspace_id,
+      targetId: target.id,
+      owner: scope.owner,
+      repo: scope.repo,
+      prNumber: scope.prNumber,
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 /** Restrained static markdown link appended after the review body. */
@@ -809,6 +873,7 @@ export type ReviewCommenterOptions = {
   fetchImpl?: CommenterFetch;
   authSeam?: AuthSeam;
   checksUpdateBudgetMs?: number;
+  deploymentMode?: DeploymentMode;
 };
 
 /** One `createAppAuth` construction, as observed through `authSeam`. */
@@ -2616,12 +2681,20 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
     return (await getOctokit({ installationId: scope.installationId, repo: scope.repo })) as unknown as ChecksOctokit;
   }
 
-  const checksAdapter = options?.db
+  const db = options?.db;
+  const deploymentMode = options?.deploymentMode;
+  const checksAdapter = db
     ? createChecksAdapter({
-        db: options.db,
+        db,
         nowMs: options.nowMs ?? (() => Date.now()),
         getOctokit: async ({ scope }) => getChecksOctokit(scope),
         updateBudgetMs: options.checksUpdateBudgetMs,
+        ...(deploymentMode === undefined
+          ? {}
+          : {
+              resolveDetailsUrl: (scope: Scope) =>
+                resolveDashboardPrUrlForScope(db, deploymentMode, scope),
+            }),
       })
     : null;
 
