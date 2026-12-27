@@ -2892,6 +2892,187 @@ describe("streamlined Bots step (compare cards + 1-Paste quick setup)", () => {
       await page.cleanup();
     }
   });
+
+  const fillQuickSetupField = async (
+    page: ChainEditorDriver & { settle: () => Promise<void> },
+    selector: string,
+    value: string,
+  ): Promise<void> => {
+    const field = page.node(selector) as unknown as HTMLInputElement | HTMLSelectElement | null;
+    expect(field).not.toBeNull();
+    if (field === null) return;
+    const proto =
+      field.tagName === "SELECT" ? page.win.HTMLSelectElement : page.win.HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(proto.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(field, value);
+      field.dispatchEvent(
+        new page.win.Event(
+          field.tagName === "SELECT" ? "change" : "input",
+          { bubbles: true },
+        ) as unknown as Event,
+      );
+    });
+    await page.settle();
+  };
+
+  test("Quick Setup retains key, Base URL, provider and verified models across card toggles and resets on another App", async () => {
+    const payload = streamlinedPending({
+      eligibility: ELIGIBLE,
+      estimates: ESTIMATES,
+      bots: [sharedReadyBot],
+      selected: [],
+    });
+    const otherAppPayload = {
+      ...payload,
+      app: { ...payload.app, id: "app-row-other", github_app_id: 7777 },
+    };
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: (url) => json(url.includes("/api/apps/7777/") ? otherAppPayload : payload),
+      post: (url) =>
+        url.endsWith("/api/review-bots/quick-setup/verify")
+          ? json({ ok: true, models: ["model-alpha", "model-beta"], defaultModel: "model-beta" })
+          : json({}, 404),
+    });
+    try {
+      expect(page.node('[data-choice="shared"]')?.getAttribute("aria-checked")).toBe("true");
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+
+      await page.click(page.node('[data-choice="byok"]'));
+      await page.click(page.node('[data-slot="quick-setup-provider"][data-provider="custom"]'));
+      await fillQuickSetupField(page, '[data-slot="quick-setup-base-url"]', "https://custom.example.test/v1");
+      await fillQuickSetupField(page, '[data-slot="quick-setup-api-key"]', "sk-card-toggle-key");
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      expect((page.node('[data-slot="quick-setup-models"]') as unknown as HTMLSelectElement).value).toBe("model-beta");
+      await fillQuickSetupField(page, '[data-slot="quick-setup-models"]', "model-alpha");
+
+      await page.click(page.node('[data-choice="shared"]'));
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      await page.click(page.node('[data-choice="byok"]'));
+
+      expect((page.node('[data-slot="quick-setup-api-key"]') as unknown as HTMLInputElement).value).toBe(
+        "sk-card-toggle-key",
+      );
+      expect((page.node('[data-slot="quick-setup-base-url"]') as unknown as HTMLInputElement).value).toBe(
+        "https://custom.example.test/v1",
+      );
+      expect(
+        page.node('[data-slot="quick-setup-provider"][data-provider="custom"]')?.getAttribute("aria-pressed"),
+      ).toBe("true");
+      const models = page.node('[data-slot="quick-setup-models"]') as unknown as HTMLSelectElement;
+      expect(models.value).toBe("model-alpha");
+      expect([...models.querySelectorAll("option")].map((option) => option.getAttribute("value"))).toEqual([
+        "model-alpha",
+        "model-beta",
+      ]);
+
+      await page.navigate(`/dashboard/${WORKSPACE_REF}/apps?install=7777`);
+      await page.click(page.node('[data-choice="byok"]'));
+      const otherKey = page.node('[data-slot="quick-setup-api-key"]') as HTMLInputElement | null;
+      expect(otherKey?.value).toBe("");
+      expect(page.node('[data-slot="quick-setup-models"]')).toBeNull();
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("Use existing then reopening the new-Bot form after create keeps form state and the created Bot", async () => {
+    const ownedExisting = readyChoice("own-ready", { name: "Existing Owned" });
+    const createdBot = readyChoice("created-quick-1", { name: "Created Quick" });
+    const initialPayload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: ESTIMATES,
+      bots: [ownedExisting],
+      selected: ["own-ready"],
+    });
+    let setupReads = 0;
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(initialPayload.app.installation)),
+      setup: () => {
+        setupReads += 1;
+        return json(
+          setupReads === 1
+            ? initialPayload
+            : { ...initialPayload, bots: [createdBot, ownedExisting] },
+        );
+      },
+      post: (url) => {
+        if (url.endsWith("/api/review-bots/quick-setup/verify")) {
+          return json({ ok: true, models: ["m-alpha", "m-beta"], defaultModel: "m-alpha" });
+        }
+        if (url.endsWith("/api/review-bots/quick-setup")) {
+          return json({
+            id: createdBot.id,
+            name: createdBot.name,
+            readiness: { ready: true, reason: null },
+            defaultChain: "openai/m-beta",
+          });
+        }
+        return json({}, 404);
+      },
+    });
+    try {
+      await page.click(page.node('[data-slot="toggle-new-byok-form"]'));
+      await fillQuickSetupField(page, '[data-slot="quick-setup-api-key"]', "sk-create-reopen-key");
+      await page.click(page.node('[data-slot="quick-setup-verify"]'));
+      await fillQuickSetupField(page, '[data-slot="quick-setup-models"]', "m-beta");
+      await page.click(page.node('[data-slot="quick-setup-create"]'));
+
+      expect(selectedDraft(page)).toEqual(["created-quick-1"]);
+      expect((page.node('[data-slot="quick-setup-api-key"]') as unknown as HTMLInputElement).value).toBe(
+        "sk-create-reopen-key",
+      );
+
+      await page.click(page.node('[data-slot="use-existing-byok"]'));
+      expect(page.node('[data-slot="quick-setup-api-key"]')).toBeNull();
+      expect(selectedDraft(page)).toEqual(["created-quick-1"]);
+
+      await page.click(page.node('[data-slot="toggle-new-byok-form"]'));
+      expect((page.node('[data-slot="quick-setup-api-key"]') as unknown as HTMLInputElement).value).toBe(
+        "sk-create-reopen-key",
+      );
+      expect((page.node('[data-slot="quick-setup-models"]') as unknown as HTMLSelectElement).value).toBe("m-beta");
+      expect((page.node('[data-slot="quick-setup-create"]') as unknown as HTMLButtonElement).disabled).toBe(true);
+      expect(selectedDraft(page)).toEqual(["created-quick-1"]);
+      expect(
+        page.stub.sent.find((request) => request.url.endsWith("/api/review-bots/quick-setup"))?.body,
+      ).toEqual({ providerId: "openai", apiKey: "sk-create-reopen-key", modelId: "m-beta" });
+    } finally {
+      await page.cleanup();
+    }
+  });
+
+  test("in-card Use existing keeps chip-added draft rows when the BYOK Bot is already selected", async () => {
+    const existingBot = readyChoice("own-ready", { name: "Existing Owned" });
+    const spareBot = readyChoice("spare-ready", { name: "Spare Ready" });
+    const payload = streamlinedPending({
+      eligibility: LOCKED_NEW_ACCOUNT,
+      estimates: ESTIMATES,
+      bots: [existingBot, spareBot, sharedReadyBot],
+      selected: ["own-ready"],
+    });
+    const page = await mountFlow(`/dashboard/${WORKSPACE_REF}/apps?install=${GITHUB_ID}`, {
+      list: () => json(listPayload(payload.app.installation)),
+      setup: () => json(payload),
+    });
+    try {
+      expect(selectedDraft(page)).toEqual(["own-ready"]);
+      await page.click(page.node('[data-slot="use-existing-byok"]'));
+      expect(selectedDraft(page)).toEqual(["own-ready"]);
+
+      await page.click(page.button(t("en", "apps.chain.addNamed", { bot: spareBot.name })));
+      expect(selectedDraft(page)).toEqual(["own-ready", "spare-ready"]);
+
+      await page.click(page.node('[data-slot="use-existing-byok"]'));
+      expect(selectedDraft(page)).toEqual(["own-ready", "spare-ready"]);
+      expect(page.node('[data-slot="use-existing-byok"]')?.textContent).toBe(
+        t("en", "onboarding.selectedLabel"),
+      );
+    } finally {
+      await page.cleanup();
+    }
+  });
 });
 
 describe("CP2 memo-002 installation flow parity", () => {

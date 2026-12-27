@@ -631,7 +631,14 @@ export function InstallationFlowView({
                     sharedBotMultiplier={isSelfHosted ? null : (firstSharedBot?.multiplier ?? null)}
                     onUseExistingByok={() => {
                       setBotChoice("byok");
-                      if (existingByokBot !== null) replaceDraft([existingByokBot.id]);
+                      if (
+                        existingByokBot !== null &&
+                        (activeChoice !== "byok" ||
+                          !useExistingByok ||
+                          !draft.includes(existingByokBot.id))
+                      ) {
+                        replaceDraft([existingByokBot.id]);
+                      }
                       setUseExistingByok(true);
                       setShowNewByokForm(false);
                     }}
@@ -655,25 +662,28 @@ export function InstallationFlowView({
                       {t(locale, "settings.installConnectFailed")}
                     </p>
                   ) : null}
-                  {activeChoice === "byok" && (existingByokBot === null || showNewByokForm) ? (
-                    <QuickSetupPanel
-                      locale={locale}
-                      base={base}
-                      readOnly={!canManage || busy}
-                      onReady={(result) => {
-                        setCreatedBot(result);
-                        replaceDraft([result.id]);
-                        setUseExistingByok(false);
-                        setShowNewByokForm(true);
-                        onRetryRead();
-                      }}
-                      onAdvanced={
-                        configurableOwnedBot === null
-                          ? undefined
-                          : () => onConfigure(configurableOwnedBot.id)
-                      }
-                    />
-                  ) : null}
+                  <QuickSetupPanel
+                    key={`${base}:${app.github_app_id}`}
+                    hidden={
+                      activeChoice !== "byok" ||
+                      (existingByokBot !== null && !showNewByokForm)
+                    }
+                    locale={locale}
+                    base={base}
+                    readOnly={!canManage || busy}
+                    onReady={(result) => {
+                      setCreatedBot(result);
+                      replaceDraft([result.id]);
+                      setUseExistingByok(false);
+                      setShowNewByokForm(true);
+                      onRetryRead();
+                    }}
+                    onAdvanced={
+                      configurableOwnedBot === null
+                        ? undefined
+                        : () => onConfigure(configurableOwnedBot.id)
+                    }
+                  />
                 </div>
               ) : null}
               {configPanel}

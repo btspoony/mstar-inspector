@@ -21,6 +21,7 @@ export type QuickSetupPanelProps = {
   readOnly: boolean;
   onReady: (result: QuickSetupCreateResult) => void;
   onAdvanced?: () => void;
+  hidden?: boolean;
 };
 
 function providerLabel(locale: Locale, id: ProviderId): string {
@@ -39,7 +40,7 @@ const FAILURE_COPY = {
   other: { title: "onboarding.failureOtherTitle", desc: "onboarding.failureOtherDesc" },
 } as const;
 
-export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }: QuickSetupPanelProps) {
+export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced, hidden = false }: QuickSetupPanelProps) {
   const idPrefix = useId();
   const [providerId, setProviderId] = useState<ProviderId>("openai");
   const [customApi, setCustomApi] = useState<CustomProtocol>("openai-completions");
@@ -143,6 +144,8 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
   }
 
   const failureKeys = error?.source === "verify" ? FAILURE_COPY[error.kind] : null;
+  // Stay mounted while hidden so toggles retain local form state without rendering hidden inputs.
+  if (hidden) return null;
 
   return (
     <section
