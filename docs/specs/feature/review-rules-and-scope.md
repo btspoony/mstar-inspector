@@ -100,9 +100,10 @@ without review rules.
   resolve a previously null `file_path` onto an ignored path); the deep path
   filters before and after grounding too. Whenever any finding is removed, the
   envelope is recomputed through `synthesizeReview` preserving `target`,
-  `summary_md`, `incomplete`, and coverage so precomputed tally and verdict stay
-  consistent and `validateMstarReviewV1` passes. Findings with no `file_path`
-  are kept.
+  `summary_md`, and `incomplete` so precomputed tally and verdict stay
+  consistent and `validateMstarReviewV1` passes. `coverage` is carried
+  separately on `ReviewRunResult` and is not altered by envelope recomputation.
+  Findings with no `file_path` are kept.
 
 ### 5. Custom rules trust and fence boundary (normative)
 
@@ -221,7 +222,8 @@ not-found response (`404`); unknown or foreign target returns `404 { error: "unk
 - The zero-LLM synthetic envelope fires only when
   `recheck === undefined && totalFiles > 0 && keptFiles === 0`.
 - Every removed finding triggers a `synthesizeReview` recompute that preserves
-  `target`, `summary_md`, `incomplete`, and coverage.
+  `target`, `summary_md`, and `incomplete`; `coverage` is carried separately on
+  `ReviewRunResult` and is not altered by envelope recomputation.
 - Custom rules stay inside the bounded `<workspace_review_rules>` fence and
   cannot override the JSON schema, secret redaction, or evidence grounding.
 - Non-`auto` output language changes prose only; enum values, identifiers,
