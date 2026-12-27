@@ -62,6 +62,35 @@ describe("parseQualityMetrics", () => {
     nullable.cost_per_addressed_finding_micros = null;
     nullable.unverifiable_by_reason = {};
     expect(parseQualityMetrics(nullable)).toEqual(nullable);
+    expect(parseQualityMetrics(structuredClone(VALID))?.feedback_summary).toBeUndefined();
+  });
+
+  test("accepts optional feedback_summary with nullable precision and validates its fields", () => {
+    const summary = {
+      total_feedback: 12,
+      helpful_count: 6,
+      false_positive_count: 3,
+      intentional_count: 2,
+      noisy_style_count: 1,
+      precision_rate: 0.5,
+      top_false_positive_categories: [{ category: "style", count: 2 }],
+    };
+    const withSummary = { ...structuredClone(VALID), feedback_summary: summary };
+    expect(parseQualityMetrics(withSummary)).toEqual(withSummary);
+    expect(
+      parseQualityMetrics({
+        ...structuredClone(VALID),
+        feedback_summary: { ...summary, precision_rate: null, top_false_positive_categories: [] },
+      })?.feedback_summary?.precision_rate,
+    ).toBeNull();
+
+    for (const bad of [
+      { ...summary, precision_rate: "0.5" },
+      { ...summary, helpful_count: "6" },
+      { ...summary, top_false_positive_categories: [{ category: 1, count: 2 }] },
+    ]) {
+      expect(parseQualityMetrics({ ...structuredClone(VALID), feedback_summary: bad })).toBeNull();
+    }
   });
 
   test("rejects non-record and non-finite top-level values without throwing", () => {
