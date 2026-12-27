@@ -25,7 +25,13 @@ export type AtelierU1Theme = (typeof ATELIER_U1_THEMES)[number];
 export const ATELIER_U1_LOCALES = ["en", "zh_CN"] as const;
 export type AtelierU1Locale = (typeof ATELIER_U1_LOCALES)[number];
 
-export const ATELIER_U1_VIEWPORTS = ["1440x900", "375x812"] as const;
+export const ATELIER_U1_VIEWPORTS = [
+  "1440x900",
+  "375x812",
+  "768x900",
+  "1024x900",
+  "1180x900",
+] as const;
 export type AtelierU1Viewport = (typeof ATELIER_U1_VIEWPORTS)[number];
 
 export const ATELIER_U1_SCENARIOS = ["default", "fallback-fields", "member-readonly"] as const;
@@ -113,6 +119,21 @@ function countVisualBands(elements: Element[], win: Window | null): number {
   return bands;
 }
 
+export function isSearchPlaceholderTruncated(input: HTMLInputElement | null): boolean {
+  if (input === null || input.placeholder === "") return false;
+  const win = input.ownerDocument.defaultView;
+  // happy-dom has no canvas 2D context and no glyph layout; real browsers measure glyph width.
+  const ctx = input.ownerDocument.createElement("canvas").getContext("2d");
+  if (win === null || ctx === null) return false;
+  const style = win.getComputedStyle(input);
+  ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  const horizontalPadding =
+    (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
+  if (input.clientWidth === 0) return false;
+  const contentWidth = Math.max(0, input.clientWidth - horizontalPadding);
+  return ctx.measureText(input.placeholder).width > contentWidth + 1;
+}
+
 export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
   const root = doc.documentElement;
   const win = doc.defaultView ?? null;
@@ -187,8 +208,7 @@ export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
       countBadge != null &&
       !countBadge.classList.contains("sr-only") &&
       (sidebarRect?.width === 0 || (countRect?.width ?? 0) > 0),
-    searchPlaceholderTruncated:
-      searchInput != null && searchInput.scrollWidth - searchInput.clientWidth > 1,
+    searchPlaceholderTruncated: isSearchPlaceholderTruncated(searchInput),
   };
 }
 
@@ -279,7 +299,7 @@ function buildQueueRows(scenario: AtelierU1Scenario): PullRequestRow[] {
       head_sha: "synth-head-414",
       first_seen_at: "2026-12-25 09:00:00",
       last_seen_at: "2026-12-28 07:55:00",
-      reviewing: { state: "none" },
+      reviewing: { state: "unknown" },
       latest_review: {
         verdict: "ship it",
         reviewed_at: "2026-12-28 07:55:00",

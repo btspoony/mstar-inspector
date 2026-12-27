@@ -54,7 +54,7 @@ function expectStableMeasureShape(measure: AtelierU1Measure): void {
 }
 
 describe("atelier-u1 visual harness contract", () => {
-  test("scenario table covers every view × theme × locale × viewport combination exactly once", () => {
+  test("scenario table covers every view × theme × locale × viewport including intermediate widths exactly once", () => {
     const expectedKeys: string[] = [];
     for (const view of ATELIER_U1_VIEWS) {
       for (const theme of ATELIER_U1_THEMES) {
@@ -65,7 +65,7 @@ describe("atelier-u1 visual harness contract", () => {
         }
       }
     }
-    expect(expectedKeys.length).toBe(40);
+    expect(expectedKeys.length).toBe(100);
     expect(ATELIER_U1_SCENARIO_TABLE.length).toBe(expectedKeys.length);
 
     const actualKeys = ATELIER_U1_SCENARIO_TABLE.map(
@@ -73,6 +73,15 @@ describe("atelier-u1 visual harness contract", () => {
     );
     expect(new Set(actualKeys).size).toBe(expectedKeys.length);
     expect(actualKeys.slice().sort()).toEqual(expectedKeys.slice().sort());
+
+    for (const base of ["1440x900", "375x812"] as const) {
+      expect(ATELIER_U1_VIEWPORTS).toContain(base);
+    }
+    for (const intermediate of ["768x900", "1024x900", "1180x900"] as const) {
+      expect(ATELIER_U1_VIEWPORTS).toContain(intermediate);
+      expect(actualKeys).toContain(`queue|dark|en|${intermediate}`);
+      expect(parseAtelierU1Config(`?view=queue&viewport=${intermediate}`).viewport).toBe(intermediate);
+    }
 
     for (const entry of ATELIER_U1_SCENARIO_TABLE) {
       expect(parseAtelierU1Config(entry.search)).toEqual({
@@ -89,7 +98,7 @@ describe("atelier-u1 visual harness contract", () => {
     const html = readFileSync(htmlPath, "utf8");
     expect(html).toMatch(/configFile:\s*false/);
     expect(html).toContain("tests/spa/atelier-u1-visual.html");
-    for (const value of [...ATELIER_U1_VIEWS, ...ATELIER_U1_THEMES, ...ATELIER_U1_LOCALES, ...ATELIER_U1_VIEWPORTS]) {
+    for (const value of [...ATELIER_U1_VIEWS, ...ATELIER_U1_THEMES, ...ATELIER_U1_LOCALES, "1440x900", "375x812"]) {
       expect(html).toContain(value);
     }
   });
@@ -121,9 +130,22 @@ describe("atelier-u1 visual harness contract", () => {
           expect(entry.overflow).toBe(0);
         }
         expect(measure.documentOverflow).toBe(0);
+        expect(measure.queueRailsInFirstLine).toBe(true);
+        expect(measure.memberMetaOverlapCount).toBe(0);
+        expect(measure.searchPlaceholderTruncated).toBe(false);
+        expect(measure.sidebarCollapsed).toBe(view === "sidebar-collapsed");
+        // happy-dom has no layout boxes, so measured widths are 0; Chromium matrix asserts real widths.
+        expect(measure.sidebarWidth).toBe(0);
+        expect(measure.queueRowLineCounts.every((count) => Number.isInteger(count) && count >= 1)).toBe(true);
 
         if (view === "queue") {
           expect(measure.reviewingCount).toBe(2);
+          expect(measure.queueRowLineCounts.length).toBe(6);
+          // Fixture row 414 carries the unknown review state cue for mobile probes.
+          expect(document.querySelectorAll('[data-slot="queue-reviewing-unknown"]').length).toBe(1);
+          expect(measure.queueRowLineCounts.length).toBe(
+            document.querySelectorAll("[data-row-key]").length,
+          );
           const groups = [...document.querySelectorAll("[data-group]")].map((el) =>
             el.getAttribute("data-group"),
           );
@@ -136,6 +158,8 @@ describe("atelier-u1 visual harness contract", () => {
         } else if (view === "sidebar-collapsed") {
           expect(document.querySelector('[data-collapsed="true"]')).not.toBeNull();
           expect(measure.sidebarCollapsed).toBe(true);
+          expect(measure.sidebarReviewingCountVisible).toBe(true);
+          expect(measure.queueRowLineCounts.length).toBe(6);
         } else if (view === "settings-members") {
           const selectedTab = [...document.querySelectorAll('[role="tab"]')].find(
             (tab) => tab.getAttribute("aria-selected") === "true",

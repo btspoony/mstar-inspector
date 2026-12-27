@@ -274,7 +274,7 @@ export function PrQueueStream({
       <div
         aria-hidden="true"
         data-slot="queue-column-header"
-        className="hidden items-center gap-3 px-2 text-xs whitespace-nowrap text-(--text-faint) lg:flex"
+        className="hidden items-center gap-3 px-2 text-xs whitespace-nowrap text-(--text-faint) xl:flex"
       >
         <span className="min-w-0 flex-1 truncate">{t(locale, "pullRequests.columnPr")}</span>
         <div className="flex shrink-0 items-center gap-3">
@@ -283,7 +283,7 @@ export function PrQueueStream({
           <span className="w-8 shrink-0"></span>
           <span className="w-40 shrink-0">{t(locale, "pullRequests.filterSeverity")}</span>
           <span className="w-28 shrink-0">{t(locale, "pullRequests.columnVerdict")}</span>
-          <span className="hidden w-24 shrink-0 text-right lg:block">
+          <span className="hidden w-24 shrink-0 text-right xl:block">
             {t(locale, "pullRequests.columnLastSeen")}
           </span>
           <span className="w-12 shrink-0 text-right">{t(locale, "pullRequests.columnFailures")}</span>
@@ -368,13 +368,13 @@ export function PrQueueStream({
                         onOpen(row);
                       }}
                       className={cn(
-                        "flex min-w-0 cursor-pointer flex-col gap-y-1.5 border-b border-(--border-subtle) px-2 py-2 transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:bg-(--surface-raised) md:flex-row md:flex-nowrap md:items-center md:gap-3",
+                        "flex min-w-0 cursor-pointer flex-col gap-y-1.5 border-b border-(--border-subtle) px-2 py-2 transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:bg-(--surface-raised) xl:flex-row xl:flex-nowrap xl:items-center xl:gap-3",
                         isActive ? "bg-(--surface-raised)" : "",
                       )}
                     >
                       <div
                         data-slot="queue-line-1"
-                        className="flex min-w-0 flex-nowrap items-center gap-2 md:flex-1"
+                        className="flex min-w-0 flex-nowrap items-center gap-2 xl:flex-1"
                       >
                         <span
                           aria-hidden="true"
@@ -415,15 +415,25 @@ export function PrQueueStream({
                       </div>
                       <div
                         data-slot="queue-line-2"
-                        className="flex min-w-0 flex-nowrap items-center gap-1.5 text-xs md:ml-auto md:shrink-0 md:gap-3"
+                        className="flex min-w-0 flex-nowrap items-center gap-1.5 text-xs xl:ml-auto xl:shrink-0 xl:gap-3"
                       >
-                        <span className="flex shrink-0 items-center whitespace-nowrap md:w-16">
+                        <span className="flex shrink-0 items-center whitespace-nowrap xl:w-16">
                           <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
                         </span>
-                        <span className="hidden shrink-0 items-center whitespace-nowrap md:inline-flex md:w-40">
+                        {row.reviewing.state === "unknown" ? (
+                          <span
+                            data-slot="queue-reviewing-unknown"
+                            title={t(locale, "pullRequests.reviewingUnknownHint")}
+                            className="inline-flex size-5 shrink-0 items-center justify-center rounded-(--radius-pill) border border-(--tone-neutral-border) font-mono text-xs leading-none text-(--tone-neutral-fg) xl:hidden"
+                          >
+                            <span aria-hidden="true">?</span>
+                            <span className="sr-only">{t(locale, "pullRequests.reviewingUnknown")}</span>
+                          </span>
+                        ) : null}
+                        <span className="hidden shrink-0 items-center overflow-hidden whitespace-nowrap xl:inline-flex xl:w-40">
                           <ReviewingBadge locale={locale} reviewing={row.reviewing} />
                         </span>
-                        <span className="hidden w-8 shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums md:block">
+                        <span className="hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums md:block xl:w-8">
                           {round !== null ? (
                             <span data-slot="queue-round">{`R${round}`}</span>
                           ) : (
@@ -432,11 +442,11 @@ export function PrQueueStream({
                             </span>
                           )}
                         </span>
-                        <span className="flex shrink-0 items-center whitespace-nowrap md:w-40">
+                        <span className="flex shrink-0 items-center whitespace-nowrap xl:w-40">
                           {severityParts.length > 0 ? (
                             <span
                               data-slot="queue-severity"
-                              className="flex items-center gap-1.5 font-mono text-xs whitespace-nowrap tabular-nums md:gap-2"
+                              className="flex items-center gap-1.5 font-mono text-xs whitespace-nowrap tabular-nums xl:gap-2"
                             >
                               {severityParts.map((part) => (
                                 <span
@@ -464,7 +474,7 @@ export function PrQueueStream({
                         <span
                           data-slot="queue-verdict"
                           className={cn(
-                            "shrink-0 truncate font-mono text-xs whitespace-nowrap md:w-28",
+                            "shrink-0 truncate font-mono text-xs whitespace-nowrap xl:w-28",
                             verdictClass(verdict),
                           )}
                         >
@@ -477,7 +487,7 @@ export function PrQueueStream({
                           )}
                         </span>
                         <span
-                          className="hidden w-24 shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums lg:block"
+                          className="hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:block xl:w-24"
                           title={row.last_seen_at}
                         >
                           {formatRelativeTime(row.last_seen_at, locale)}
@@ -486,7 +496,7 @@ export function PrQueueStream({
                           data-slot="queue-failures"
                           title={t(locale, "pullRequests.columnFailures")}
                           className={cn(
-                            "shrink-0 text-right font-mono text-xs whitespace-nowrap tabular-nums md:w-12",
+                            "shrink-0 text-right font-mono text-xs whitespace-nowrap tabular-nums xl:w-12",
                             row.failure_count > 0 ? "text-(--tone-danger-fg)" : "text-(--text-muted)",
                           )}
                         >

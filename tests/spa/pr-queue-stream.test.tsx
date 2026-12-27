@@ -383,12 +383,13 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     });
   });
 
-  test("rows expose two-line mobile bands and a single nowrap desktop flex line with reserved severity cells", async () => {
+  test("rows stay two-line below xl and switch to a single nowrap desktop flex line at xl", async () => {
     const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
     await withMarkup(markup, (container) => {
       const rows = [...container.querySelectorAll("[data-row-key]")];
       expect(rows.length).toBe(ALL_ROWS.length);
       for (const rowEl of rows) {
+        const rowClasses = rowEl.className.split(/\s+/);
         const line1 = rowEl.querySelector('[data-slot="queue-line-1"]');
         const line2 = rowEl.querySelector('[data-slot="queue-line-2"]');
         expect(line1).not.toBeNull();
@@ -396,15 +397,21 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
         expect(line1?.nextElementSibling).toBe(line2 as Element);
         expect(line1?.className).toContain("flex-nowrap");
         expect(line2?.className).toContain("flex-nowrap");
-        expect(rowEl.className).toContain("md:flex-row");
-        expect(rowEl.className).toContain("md:flex-nowrap");
+        // Fixed single-line layout only engages at xl (1280px), never at md/lg where it overflows.
+        expect(rowClasses).toContain("xl:flex-row");
+        expect(rowClasses).toContain("xl:flex-nowrap");
+        expect(rowClasses).not.toContain("md:flex-row");
+        expect(rowClasses).not.toContain("md:flex-nowrap");
+        expect(rowClasses).not.toContain("lg:flex-nowrap");
 
         expect(line1?.querySelector("button")?.className).toContain("truncate");
-        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className).toContain("whitespace-nowrap");
-        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className).toContain("md:w-28");
-        expect(line2?.querySelector('[data-slot="queue-failures"]')?.className).toContain("whitespace-nowrap");
-        expect(line2?.querySelector('[data-slot="status-badge"]')?.parentElement?.className).toContain("md:w-16");
-        expect(line2?.querySelector('[data-slot="status-badge"]')?.parentElement?.className).toContain("shrink-0");
+        expect(line1?.className.split(/\s+/)).toContain("xl:flex-1");
+        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className.split(/\s+/)).toContain("xl:w-28");
+        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className.split(/\s+/)).not.toContain("md:w-28");
+        expect(line2?.querySelector('[data-slot="queue-failures"]')?.className.split(/\s+/)).toContain("xl:w-12");
+        const stateCell = line2?.querySelector('[data-slot="status-badge"]')?.parentElement;
+        expect(stateCell?.className.split(/\s+/)).toContain("xl:w-16");
+        expect(stateCell?.className.split(/\s+/)).toContain("shrink-0");
       }
 
       const reviewingRow = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`);
@@ -425,19 +432,97 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     });
   });
 
-  test("column header and desktop trailing cells share the same fixed column widths", async () => {
+  test("column header and desktop trailing cells share the same xl fixed column widths", async () => {
     const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
     await withMarkup(markup, (container) => {
       const header = container.querySelector('[data-slot="queue-column-header"]');
+      const headerClasses = header?.className.split(/\s+/) ?? [];
       expect(header).not.toBeNull();
-      expect(header?.className).toContain("lg:flex");
+      expect(headerClasses).toContain("xl:flex");
+      expect(headerClasses).toContain("hidden");
+      expect(headerClasses).not.toContain("lg:flex");
+      expect(headerClasses).not.toContain("md:flex");
       for (const widthClass of ["w-16", "w-8", "w-40", "w-28", "w-24", "w-12"]) {
         expect(header?.querySelectorAll(`.${widthClass}`).length).toBeGreaterThan(0);
       }
+      const headerLastSeen = [...(header?.querySelectorAll("span") ?? [])].find(
+        (el) => el.textContent === t("en", "pullRequests.columnLastSeen"),
+      );
+      expect(headerLastSeen?.className.split(/\s+/)).toContain("xl:block");
+      expect(headerLastSeen?.className.split(/\s+/)).not.toContain("lg:block");
+
       const input = container.querySelector('input[type="search"]');
       expect(input?.className).toContain("w-72");
       expect(input?.getAttribute("placeholder")).toBe(t("en", "pullRequests.searchPlaceholder"));
     });
+  });
+
+  test("reviewing badge cell clips overflow inside xl:w-40 so badge text cannot spill into round cell", async () => {
+    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
+    await withMarkup(markup, (container) => {
+      const liveRow = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`);
+      const badge = [...(liveRow?.querySelectorAll('[data-slot="status-badge"]') ?? [])].find((el) =>
+        (el.textContent ?? "").includes(t("en", "pullRequests.reviewingHead", { head: "abc1234" })),
+      );
+      const cell = badge?.parentElement;
+      const classes = cell?.className.split(/\s+/) ?? [];
+      expect(classes).toContain("hidden");
+      expect(classes).toContain("xl:inline-flex");
+      expect(classes).toContain("xl:w-40");
+      expect(classes).toContain("overflow-hidden");
+      expect(classes).not.toContain("md:w-40");
+      const roundCell = cell?.nextElementSibling;
+      expect(roundCell?.className.split(/\s+/)).toContain("xl:w-8");
+      expect(roundCell?.textContent?.trim()).toBe("—");
+    });
+  });
+
+  test("mobile-mounted unknown review state stays visibly distinct while live badge stays hidden below xl", async () => {
+    const unknownRow = row({
+      number: 55,
+      reviewing: { state: "unknown" },
+      latest_review: { verdict: "ship it", reviewed_at: NOW },
+    });
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, unknownRow, SHIP] })),
+      { url: "http://localhost/dashboard/acme/prs" },
+    );
+    Object.defineProperty(win, "innerWidth", { configurable: true, value: 375 });
+    Object.defineProperty(win, "innerHeight", { configurable: true, value: 812 });
+    try {
+      const unknownEl = container.querySelector(`[data-row-key="${rowKey(unknownRow)}"]`);
+      const line2 = unknownEl?.querySelector('[data-slot="queue-line-2"]');
+      const cue = line2?.querySelector('[data-slot="queue-reviewing-unknown"]');
+      expect(cue).not.toBeNull();
+      expect(cue?.classList.contains("hidden")).toBe(false);
+      expect(cue?.classList.contains("xl:hidden")).toBe(true);
+      expect(cue?.textContent).toContain(t("en", "pullRequests.reviewingUnknown"));
+      expect(cue?.getAttribute("title")).toBe(t("en", "pullRequests.reviewingUnknownHint"));
+      // No hidden ancestor between the cue and the row: visible on mobile line 2.
+      let parent = cue?.parentElement ?? null;
+      while (parent && parent !== unknownEl) {
+        expect(parent.classList.contains("hidden")).toBe(false);
+        parent = parent.parentElement;
+      }
+      // Unknown row sits in Ready, not Reviewing, yet still carries the cue.
+      expect(unknownEl?.closest("[data-group]")?.getAttribute("data-group")).toBe("ready");
+
+      // Live row keeps rail/dot on mobile and hides only the verbose badge cell below xl.
+      const liveEl = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`);
+      expect(liveEl?.querySelector('[data-slot="queue-reviewing-unknown"]')).toBeNull();
+      expect(liveEl?.querySelector('[data-slot="queue-rail"]')).not.toBeNull();
+      const liveBadge = liveEl?.querySelector('[data-strength="quiet"][data-tone="accent"]');
+      const liveBadgeCell = liveBadge?.parentElement;
+      expect(liveBadgeCell?.classList.contains("hidden")).toBe(true);
+      expect(liveBadgeCell?.classList.contains("xl:inline-flex")).toBe(true);
+
+      // Idle row gets neither the unknown cue nor an unknown badge.
+      const idleEl = container.querySelector(`[data-row-key="${rowKey(SHIP)}"]`);
+      expect(idleEl?.querySelector('[data-slot="queue-reviewing-unknown"]')).toBeNull();
+      expect(idleEl?.textContent).not.toContain(t("en", "pullRequests.reviewingUnknown"));
+    } finally {
+      await unmount();
+    }
   });
 });
 
