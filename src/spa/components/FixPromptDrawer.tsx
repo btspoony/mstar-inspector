@@ -43,7 +43,6 @@ export type FixPromptDrawerProps = {
   locale: SpaBoot["locale"];
   pr: { owner: string; repo: string; number: number; headSha?: string | null };
   scope?: ReadScope;
-  counts?: { findings: number; must_fix?: number };
 };
 
 type CopyOutcome = "copied" | "failed" | "selected";
@@ -94,6 +93,7 @@ export function FixPromptDrawer({
           pagesRead < MAX_FINDINGS_PAGES && all.length < MAX_FIX_PROMPT_FINDINGS;
           pagesRead += 1
         ) {
+          if (cancelled || !mountedRef.current) return;
           const raw = await fetchJson(
             scopedPullRequestRecordsUrl(apiBase(), scopeRef.current, ref, "findings", {
               offset,
@@ -289,7 +289,13 @@ export function FixPromptDrawer({
             </span>
           )}
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={selectAll}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={status !== "ready" || prompt === null}
+              onClick={selectAll}
+            >
               {t(locale, "pullRequests.fixPrompt.selectAllAction")}
             </Button>
             <Button

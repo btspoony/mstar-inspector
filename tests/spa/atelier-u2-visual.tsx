@@ -332,7 +332,6 @@ function DrawerViewFixture({ config }: { config: AtelierU2Config }) {
         locale={config.locale}
         pr={{ owner: OWNER, repo: REPO, number: NUMBER, headSha: HEAD_SHA }}
         scope={SCOPE}
-        counts={DETAIL_BODY.counts}
       />
     </div>
   );

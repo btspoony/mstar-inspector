@@ -502,7 +502,9 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(hint?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
 
       const copy = drawerCopyButton(doc);
-      if (copy !== undefined && !copy.disabled) await press(win, copy);
+      expect(copy).toBeDefined();
+      expect(copy?.disabled).toBe(true);
+      await press(win, copy);
       await flush();
       expect(written).toHaveLength(0);
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).not.toBe("copied");
@@ -527,7 +529,9 @@ describe("PR detail Copy Fix Prompt action", () => {
       const hint = doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]');
       expect(hint?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
       const copy = drawerCopyButton(doc);
-      if (copy !== undefined && !copy.disabled) await press(win, copy);
+      expect(copy).toBeDefined();
+      expect(copy?.disabled).toBe(true);
+      await press(win, copy);
       await flush();
       expect(written).toHaveLength(0);
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).not.toBe("copied");

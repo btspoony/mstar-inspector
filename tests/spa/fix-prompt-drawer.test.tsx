@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import { FixPromptDrawer } from "../../src/spa/components/FixPromptDrawer";
@@ -101,7 +101,6 @@ function mountDrawer(
       locale: "en",
       pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
       scope: scopeValue,
-      counts: { findings: MIXED.length, must_fix: 1 },
     }),
     { fetch: handler as typeof fetch },
   );
@@ -265,6 +264,8 @@ describe("FixPromptDrawer contract", () => {
       findingsFetch(MIXED, urls)(input),
     );
     try {
+      await flush();
+      expect(selectAllButton(win)?.disabled).toBe(false);
       await press(win, selectAllButton(win));
       const textarea = textareaOf(win);
       expect(textarea).toBeDefined();
@@ -378,9 +379,16 @@ describe("FixPromptDrawer contract", () => {
         const empty = emptyOf(onlyShouldMount.win);
         expect(empty?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
         const copyBtn = copyPromptButton(onlyShouldMount.win);
-        if (copyBtn !== undefined && !copyBtn.disabled) await press(onlyShouldMount.win, copyBtn);
+        expect(copyBtn).toBeDefined();
+        expect(copyBtn?.disabled).toBe(true);
+        const selectBtn = selectAllButton(onlyShouldMount.win);
+        expect(selectBtn).toBeDefined();
+        expect(selectBtn?.disabled).toBe(true);
+        await press(onlyShouldMount.win, copyBtn);
+        await press(onlyShouldMount.win, selectBtn);
         await flush();
         expect(written).toHaveLength(0);
+        expect(feedbackOf(onlyShouldMount.win)).toBeNull();
         expect(feedbackOf(onlyShouldMount.win)?.getAttribute("data-outcome")).not.toBe("copied");
         expect(docOf(onlyShouldMount.win).body.textContent ?? "").not.toContain(
           t("en", "pullRequests.fixPrompt.copied"),
@@ -419,6 +427,9 @@ describe("FixPromptDrawer contract", () => {
         t("en", "pullRequests.fixPrompt.loadFailed"),
       );
       expect(written).toHaveLength(0);
+      expect(selectAllButton(win)?.disabled).toBe(true);
+      await press(win, selectAllButton(win));
+      expect(feedbackOf(win)).toBeNull();
 
       const retry = buttonByText(drawerOf(win)!, t("en", "common.retry"));
       expect(retry).toBeDefined();
@@ -430,8 +441,67 @@ describe("FixPromptDrawer contract", () => {
         t("en", "pullRequests.fixPrompt.loadFailed"),
       );
       expect(textareaOf(win)?.value).toContain("Must fix query");
+      expect(selectAllButton(win)?.disabled).toBe(false);
       expect(written).toHaveLength(0);
     } finally {
+      await unmount();
+    }
+  });
+
+  test("closing while the first page is pending stops issuing remaining page requests and keeps Select all disabled", async () => {
+    const items = Array.from({ length: 120 }, (_, i) =>
+      findingRow({ finding_id: `pending-${i}`, severity: "must-fix" }),
+    );
+    const urls: URL[] = [];
+    const firstPage = Promise.withResolvers<Response>();
+    const handler = (input: RequestInfo | URL): Promise<Response> => {
+      const url = new URL(String(input), "http://localhost");
+      urls.push(url);
+      if (urls.length === 1) return firstPage.promise;
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      return Promise.resolve(
+        jsonResponse({ items: items.slice(offset, offset + 50), total: items.length, limit: 50 }),
+      );
+    };
+
+    function CloseHarness() {
+      const [open, setOpen] = useState(true);
+      return createElement(FixPromptDrawer, {
+        open,
+        onOpenChange: setOpen,
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        scope: { kind: "target" as const, targetId: "1" },
+      });
+    }
+
+    const { win, unmount } = await mountView(createElement(CloseHarness), {
+      fetch: handler as typeof fetch,
+    });
+    try {
+      await flush();
+      expect(urls).toHaveLength(1);
+      expect(urls[0]?.searchParams.get("offset")).toBe("0");
+      expect(selectAllButton(win)?.disabled).toBe(true);
+      await press(win, selectAllButton(win));
+      expect(feedbackOf(win)).toBeNull();
+
+      const closeButton = [...docOf(win).querySelectorAll<HTMLButtonElement>("button")].find(
+        (button) => button.textContent?.trim() === "Close",
+      );
+      expect(closeButton).toBeDefined();
+      await press(win, closeButton);
+      await flush();
+      expect(drawerOf(win)?.getAttribute("data-state") ?? "closed").not.toBe("open");
+
+      firstPage.resolve(
+        jsonResponse({ items: items.slice(0, 50), total: items.length, limit: 50 }),
+      );
+      await flush();
+
+      expect(urls.map((url) => url.searchParams.get("offset"))).toEqual(["0"]);
+    } finally {
+      firstPage.resolve(jsonResponse({ items: [], total: 0, limit: 50 }));
       await unmount();
     }
   });

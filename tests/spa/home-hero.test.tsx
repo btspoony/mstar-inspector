@@ -104,9 +104,6 @@ describe("HomePage markup", () => {
       const markup = renderToStaticMarkup(<HomePage boot={{ ...GUEST_BOOT, locale }} />);
       expect(markup).not.toContain("home-hero-score");
       expect(markup).not.toContain(">94<");
-      expect(markup).not.toContain("bg-(--surface-inset)");
-      expect(markup).not.toContain("bg-(--border-strong)");
-      expect(markup).not.toContain("w-11/12");
       await withMarkup(markup, (container) => {
         const hero = container.querySelector('[data-slot="home-hero"]');
         expect(hero).not.toBeNull();

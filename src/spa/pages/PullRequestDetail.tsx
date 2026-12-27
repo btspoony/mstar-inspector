@@ -1990,7 +1990,6 @@ export function PullRequestDetailView({
         locale={locale}
         pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
         scope={scope}
-        counts={counts}
       />
     </div>
   );
