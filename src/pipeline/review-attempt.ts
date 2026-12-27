@@ -49,6 +49,7 @@ import type {
   ModelsProxyAliasProvider,
 } from "../../packages/runner/src/models-synthesis";
 import { validateUpstreamBaseUrl } from "../../packages/shared/src/upstream-url";
+import type { PriorFinding } from "../../packages/shared/src/prior-findings-wire";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import { buildPoolManifest } from "../../packages/shared/src/pool-manifest";
 import { getLlmProxyEnabled, getLlmProxyPolicy } from "../dashboard/runtime-config-store";
@@ -4059,6 +4060,7 @@ export type RunReviewAttemptInput = {
   recheckInput?: RecheckInput;
   recheckAssignmentMaxBytes?: number;
   prContext?: PrContext;
+  priorFindings?: PriorFinding[];
   observedChangedLines?: number | null;
   seats?: number;
   reviewPolicy?: ReviewPolicyInput;
@@ -4067,6 +4069,7 @@ export type RunReviewAttemptInput = {
     recheckInput: RecheckInput | undefined;
     recheckAssignmentMaxBytes: number | undefined;
     prContext: PrContext | undefined;
+    priorFindings?: PriorFinding[];
     reviewPolicy?: ReviewPolicyInput;
     seats: number | undefined;
   };
@@ -4132,6 +4135,7 @@ function reviewRunLegacyInput(input: RunReviewAttemptInput): RunReviewAttemptInp
           recheckInput: input.recheckInput,
           recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes,
           prContext: input.prContext,
+          priorFindings: input.priorFindings,
           reviewPolicy: input.reviewPolicy,
           seats: input.seats,
         }
@@ -4394,6 +4398,7 @@ export async function launchReviewRunner(
         ? { recheckAssignmentMaxBytes: legacyInput.recheckAssignmentMaxBytes }
         : {}),
       ...(legacyInput?.prContext !== undefined ? { prContext: legacyInput.prContext } : {}),
+      ...(legacyInput?.priorFindings !== undefined ? { priorFindings: legacyInput.priorFindings } : {}),
       ...(legacyInput?.reviewPolicy !== undefined ? { reviewPolicy: legacyInput.reviewPolicy } : {}),
       ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
     };
