@@ -25,8 +25,6 @@ import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire"
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
 import type { FallbackPlan } from "../../packages/shared/src/capability-token";
 import {
-  PRIOR_FINDING_NOTE_MAX_CHARS,
-  PRIOR_FINDING_TITLE_MAX_CHARS,
   validatePriorFindings,
   type PriorFinding,
 } from "../../packages/shared/src/prior-findings-wire";
@@ -229,6 +227,7 @@ import {
   launchReviewRunner,
   settleReviewRunner,
   runReviewAttempt,
+  priorFindingsSnapshotField,
   ConfigDecisionMovedError,
   runnerProviderConfigJson,
   readGateSecretsEnvelope,
@@ -2993,42 +2992,6 @@ export type PreparedAttempt = {
   catalogBudgetExcluded: string[];
   budgetExcluded: string[];
 };
-
-function capUtf16(text: string, max: number): string {
-  if (text.length <= max) return text;
-  let end = max;
-  const prev = text.charCodeAt(end - 1);
-  const next = text.charCodeAt(end);
-  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
-  return text.slice(0, end);
-}
-
-/**
- * The `priorFindings` field a PreparedAttempt carries. Free text is scrubbed
- * with secret-shape and exact-secret redaction before serialization, and an
- * empty or absent list omits the field entirely so legacy snapshots stay
- * byte-identical.
- */
-export function priorFindingsSnapshotField(
-  findings: readonly PriorFinding[] | undefined,
-  secretValues: readonly string[],
-): Pick<PreparedAttempt, "priorFindings"> | Record<string, never> {
-  if (findings === undefined || findings.length === 0) return {};
-  const scrub = (text: string): string => redactExactSecrets(redactSecrets(text), secretValues);
-  return {
-    priorFindings: findings.map((finding) => ({
-      ...finding,
-      title: capUtf16(scrub(finding.title), PRIOR_FINDING_TITLE_MAX_CHARS),
-      ...(finding.filePath === undefined ? {} : { filePath: scrub(finding.filePath) }),
-      ...(finding.category === undefined ? {} : { category: scrub(finding.category) }),
-      ...(finding.feedbackNote === undefined
-        ? {}
-        : {
-            feedbackNote: capUtf16(scrub(finding.feedbackNote), PRIOR_FINDING_NOTE_MAX_CHARS),
-          }),
-    })),
-  };
-}
 
 /**
  * The small control fields the review callback, cleanup and settlement read. It

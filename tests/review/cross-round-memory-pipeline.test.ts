@@ -20,9 +20,12 @@ import {
 
 // why: the Workers mock must be installed before the pipeline module graph is
 // evaluated; static imports of review-attempt would be hoisted ahead of it.
-const { claimReviewAttempt, launchReviewRunner } = await import("../../src/pipeline/review-attempt");
-const { WORKFLOW_INPUT_VERSION, decodeWorkflowInput, inspectWorkflowInput, priorFindingsSnapshotField } =
-  await import("../../src/pipeline/review-attempt-execution");
+const { claimReviewAttempt, launchReviewRunner, priorFindingsSnapshotField } = await import(
+  "../../src/pipeline/review-attempt"
+);
+const { WORKFLOW_INPUT_VERSION, decodeWorkflowInput, inspectWorkflowInput } = await import(
+  "../../src/pipeline/review-attempt-execution"
+);
 
 const HEAD = "a".repeat(40);
 const PAYLOAD = {
@@ -294,15 +297,25 @@ describe("legacy runner input JSON — priorFindings only when present", () => {
   test("redacts secrets and caps long free text before serializing", async () => {
     const exactSecret = "custom_exact_secret_value_42";
     const secretShaped = "ghp_ABCDEF1234567890abcdef1234567890";
+    const longTitle = "abcdefghij".repeat(25);
+    const longNote = "klmnopqrst".repeat(25);
     const findings: PriorFinding[] = [
       {
         state: "open",
-        title: `${"a".repeat(198)} ${secretShaped}`,
+        title: `title ${secretShaped}`,
         filePath: `src/${exactSecret}/a.ts`,
         lineStart: 10,
         lineEnd: 20,
         category: `auth ${secretShaped}`,
-        feedbackNote: `${"b".repeat(198)} ${exactSecret}`,
+        feedbackNote: `note ${exactSecret}`,
+      },
+      {
+        state: "open",
+        title: longTitle,
+        filePath: "src/b.ts",
+        lineStart: 1,
+        lineEnd: 2,
+        feedbackNote: longNote,
       },
     ];
     const input = await writtenInput(findings, [exactSecret]);
@@ -311,14 +324,16 @@ describe("legacy runner input JSON — priorFindings only when present", () => {
     expect(serialized).not.toContain(secretShaped);
     const priorFindings = input.priorFindings as PriorFinding[];
     expect(validatePriorFindings(priorFindings).ok).toBe(true);
-    const finding = priorFindings[0]!;
-    expect(finding.title).toContain(REDACTED);
-    expect(finding.feedbackNote).toContain(REDACTED);
-    expect(finding.filePath).toContain(REDACTED);
-    expect(finding.category).toContain(REDACTED);
-    expect(finding.title.length).toBeLessThanOrEqual(200);
-    expect(finding.feedbackNote!.length).toBeLessThanOrEqual(200);
-    expect(finding).toMatchObject({ state: "open", lineStart: 10, lineEnd: 20 });
+    const [redacted, long] = priorFindings;
+    expect(redacted!.title).toContain(REDACTED);
+    expect(redacted!.feedbackNote).toContain(REDACTED);
+    expect(redacted!.filePath).toContain(REDACTED);
+    expect(redacted!.category).toContain(REDACTED);
+    expect(redacted).toMatchObject({ state: "open", lineStart: 10, lineEnd: 20 });
+    expect(long!.title.length).toBe(200);
+    expect(long!.title).toBe(longTitle.slice(0, 200));
+    expect(long!.feedbackNote!.length).toBe(200);
+    expect(long!.feedbackNote).toBe(longNote.slice(0, 200));
   });
 });
 
