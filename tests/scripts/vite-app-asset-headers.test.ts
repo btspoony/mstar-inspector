@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { appAssetHeadersContent } from "../../vite.config";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { appAssetHeadersContent, copyAppStaticAssets } from "../../vite.config";
 import { CSP_STATIC, SECURITY_HEADERS } from "../../src/worker/security-headers";
 
 function headerValue(content: string, name: string): string | undefined {
@@ -78,6 +81,17 @@ describe("vite _headers app-asset block", () => {
     expect(blockHeaderValue(fallback, "Content-Security-Policy")).toBe(CSP_STATIC);
     expect(blockHeaderValue(fallback, "Cache-Control")).toBeUndefined();
     expect(fallback.toLowerCase()).not.toContain("cache-control");
+  });
+
+  test("copyAppStaticAssets writes the L3b favicon and Outfit font into app-assets", () => {
+    const dir = mkdtempSync(join(tmpdir(), "app-static-assets-"));
+    try {
+      copyAppStaticAssets(dir);
+      expect(readFileSync(join(dir, "app-assets/favicon-l3b.svg"), "utf8")).toContain('viewBox="0 0 512 512"');
+      expect(readFileSync(join(dir, "app-assets/outfit-latin-variable.woff2")).subarray(0, 4).toString("latin1")).toBe("wOF2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("keeps the /app-assets/* and /* header sets disjoint so no header is comma-joined", () => {

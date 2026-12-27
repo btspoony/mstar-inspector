@@ -1,0 +1,4 @@
+.facetHi { fill: var(--tone-accent-fg); }
+.facetLo { fill: var(--tone-accent-fg); fill-opacity: 0.65; }
+:global(:root[data-theme="light"]) .facetHi { fill: var(--tone-accent-bg); }
+:global(:root[data-theme="light"]) .facetLo { fill: var(--tone-accent-border); }

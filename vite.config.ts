@@ -1,5 +1,5 @@
 import path from "node:path";
-import { writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -41,6 +41,16 @@ export function appAssetHeadersContent(): string {
   ].join("\n");
 }
 
+export function copyAppStaticAssets(outDir: string): void {
+  const assetDir = path.join(outDir, "app-assets");
+  mkdirSync(assetDir, { recursive: true });
+  copyFileSync(fileURLToPath(new URL("./src/spa/icon.svg", import.meta.url)), path.join(assetDir, "favicon-l3b.svg"));
+  copyFileSync(
+    fileURLToPath(new URL("./src/spa/assets/fonts/outfit-latin-variable.woff2", import.meta.url)),
+    path.join(assetDir, "outfit-latin-variable.woff2"),
+  );
+}
+
 function appAssetHeaders(): Plugin {
   return {
     name: "mstar-app-assets-headers",
@@ -48,6 +58,7 @@ function appAssetHeaders(): Plugin {
     writeBundle(options) {
       if (!options.dir) return;
       writeFileSync(path.join(options.dir, "_headers"), appAssetHeadersContent());
+      copyAppStaticAssets(options.dir);
     },
   };
 }

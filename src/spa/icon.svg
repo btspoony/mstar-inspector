@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Morning Star Inspector logo</title>
+  <desc id="desc">Dawn Brass four-point star framed by sharp faceted two-tone lavender code blades.</desc>
+  <rect width="512" height="512" rx="112" fill="#0B1524"/>
+  <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#2E3F57" stroke-width="6" stroke-opacity="0.68"/>
+  <polygon points="54,256 174,136 192,136 116,256" fill="#D4CEF7"/>
+  <polygon points="54,256 116,256 192,376 174,376" fill="#8B83C7"/>
+  <polygon points="458,256 338,136 320,136 396,256" fill="#D4CEF7"/>
+  <polygon points="458,256 396,256 320,376 338,376" fill="#8B83C7"/>
+  <path fill="#EBCB84" d="M256 104L286 224L374 256L286 288L256 408L226 288L138 256L226 224Z"/>
+</svg>

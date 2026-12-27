@@ -87,6 +87,8 @@ const SSR_TOKENS = [
   "tone-neutral-fg",
   "tone-accent-bg",
   "tone-accent-border",
+  "brand-mark-navy",
+  "brand-mark-gold",
   "tone-success-bg",
   "tone-success-border",
   "tone-success-fg",
@@ -135,6 +137,16 @@ function escapeHtml(value: string): string {
 }
 
 const STYLE = `<style>
+@font-face {
+  font-family: "Outfit";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/app-assets/outfit-latin-variable.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0100-024F, U+02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
 /* The SSR face's token block. The values are the generated semantic/component
    layer (the checked-in ssr-tokens.generated.ts table), so these pages paint exactly
    what the SPA paints in the same theme; nothing here names a palette step.
@@ -293,6 +305,10 @@ main.task.refusal { padding-top: var(--spacing-16); }
   letter-spacing: -0.025em;
 }
 .brand svg { width: 24px; height: 24px; flex: none; color: var(--tone-accent-fg); }
+.brand .facet-hi { fill: var(--tone-accent-fg); }
+.brand .facet-lo { fill: var(--tone-accent-fg); fill-opacity: 0.65; }
+:root[data-theme="light"] .brand .facet-hi { fill: var(--tone-accent-bg); }
+:root[data-theme="light"] .brand .facet-lo { fill: var(--tone-accent-border); }
 .masthead .who {
   margin-left: auto;
   font-size: var(--typo-label-12-size);
@@ -446,7 +462,7 @@ function wrapPhraseAsLink(text: string, phrase: string, href: string): string {
 }
 
 const AUTH_MARK =
-  '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.5"></circle><path d="M12 4 L13.2 10.2 L20 12 L13.2 13.8 L12 20 L10.8 13.8 L4 12 L10.8 10.2 Z" fill="currentColor"></path></svg>';
+  '<svg viewBox="0 0 512 512" width="24" height="24" aria-hidden="true"><rect width="512" height="512" rx="112" fill="var(--brand-mark-navy)"></rect><rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="var(--border-default)" stroke-width="6" stroke-opacity="0.68"></rect><polygon class="facet-hi" points="54,256 174,136 192,136 116,256"></polygon><polygon class="facet-lo" points="54,256 116,256 192,376 174,376"></polygon><polygon class="facet-hi" points="458,256 338,136 320,136 396,256"></polygon><polygon class="facet-lo" points="458,256 396,256 320,376 338,376"></polygon><path fill="var(--brand-mark-gold)" d="M256 104L286 224L374 256L286 288L256 408L226 288L138 256L226 224Z"></path></svg>';
 
 /** One fact in the task shell's definition list: label left, value right. */
 type TaskFact = { label: string; value: string; mono?: boolean };
@@ -566,6 +582,7 @@ function page(title: string, body: string, locale: Locale = "en"): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(t(locale, "common.pageTitle", { page: title, brand: t(locale, "nav.brand") }))}</title>
 <script>${DASHBOARD_THEME_SCRIPT}</script>
+<link rel="icon" type="image/svg+xml" href="/app-assets/favicon-l3b.svg">
 ${STYLE}
 </head>
 <body>${body}</body>
