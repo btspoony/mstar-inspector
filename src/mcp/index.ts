@@ -7,6 +7,13 @@ import type { WorkspaceStoreD1 } from "../dashboard/workspace-store";
 import { APP_VERSION } from "../version";
 import { deploymentModeOf, type Env } from "../worker/env";
 import { MCP_TOOLS, type McpToolContext } from "./tools";
+import {
+  handleOAuthAuthorizationServerMetadata,
+  handleOAuthAuthorizeGet,
+  handleOAuthAuthorizePost,
+  handleOAuthProtectedResourceMetadata,
+  handleOAuthRegister,
+} from "./oauth";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
@@ -171,6 +178,13 @@ async function handleMcpBoundary(c: McpContext): Promise<Response> {
 }
 
 export const mcpApp = new Hono<{ Bindings: Env }>();
+
+mcpApp.get("/.well-known/oauth-protected-resource", handleOAuthProtectedResourceMetadata);
+mcpApp.get("/.well-known/oauth-protected-resource/mcp", handleOAuthProtectedResourceMetadata);
+mcpApp.get("/.well-known/oauth-authorization-server", handleOAuthAuthorizationServerMetadata);
+mcpApp.post("/mcp/oauth/register", handleOAuthRegister);
+mcpApp.get("/mcp/oauth/authorize", handleOAuthAuthorizeGet);
+mcpApp.post("/mcp/oauth/authorize", handleOAuthAuthorizePost);
 
 mcpApp.all("/mcp", handleMcpBoundary);
 mcpApp.all("/mcp/", handleMcpBoundary);
