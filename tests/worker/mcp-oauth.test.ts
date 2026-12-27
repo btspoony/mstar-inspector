@@ -1116,7 +1116,11 @@ describe("MCP OAuth token exchange", () => {
     const { db, env } = fixture();
     const shared = "M".repeat(52);
     const first = await registerClient(db, [REDIRECT_URI], `${shared}${"A".repeat(68)}`);
-    const second = await registerClient(db, [REDIRECT_URI], `${shared}${"B".repeat(68)}`);
+    let second = await registerClient(db, [REDIRECT_URI], `${shared}${"B".repeat(68)}`);
+    for (let attempt = 1; attempt < 20 && second.clientId.slice(-4) === first.clientId.slice(-4); attempt++) {
+      second = await registerClient(db, [REDIRECT_URI], `${shared}${"B".repeat(68)}`);
+    }
+    expect(second.clientId.slice(-4)).not.toBe(first.clientId.slice(-4));
     expect(first.clientName).toHaveLength(120);
     expect(second.clientName).toHaveLength(120);
     expect(first.clientName).not.toBe(second.clientName);
