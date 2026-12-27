@@ -109,6 +109,7 @@ import {
   resolveCheckRecoveryOwed,
   upgradeCheckRecoveryOwedTarget,
 } from "../store/check-recovery-owed";
+import { reconcileOrphanedManualRerunClaims } from "../store/review-rerun-claims";
 
 
 export type CheckReconcileSummary = {
@@ -902,6 +903,24 @@ export async function reconcileReviewChecks(
     const credentials = deps.credentials ?? productionCheckCredentials;
     const credentialCache = new Map<string, Promise<CheckCredentialResolution>>();
     const events: CheckEventContext = checkEventContext(db, deps.waitUntil);
+
+    try {
+      const reconciled = await reconcileOrphanedManualRerunClaims(db, { nowMs: now() });
+      if (reconciled.released > 0) {
+        log.info(
+          { event: "ops_check_manual_rerun_claims_reconciled", ...reconciled },
+          "orphaned manual rerun claims reconciled",
+        );
+      }
+    } catch (error) {
+      log.warn(
+        {
+          event: "ops_check_manual_rerun_claims_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        },
+        "manual rerun claim reconciliation failed — claims stay for the next pass",
+      );
+    }
 
     // With a reserved debt window, EVERY ordinary step — not only a request —
     // must yield once the window opens: a local query or a slow re-enable probe

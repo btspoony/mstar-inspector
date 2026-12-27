@@ -38,6 +38,7 @@ import {
   type Lease,
 } from "../../src/store/review-checks";
 import { claimPublication, recordPublicationProof } from "../../src/store/finding-lifecycle";
+import { claimManualRerun, findReviewRerunClaim } from "../../src/store/review-rerun-claims";
 import {
   defaultCheckReconcileLog,
   reconcileReviewChecks,
@@ -8501,5 +8502,74 @@ describe("a dead instance's input refusal is concluded from its own durable fact
       checkFactsOf(db).filter((fact) => fact.outcome === "concluded" && fact.failure_status === "input-refused"),
     ).toHaveLength(0);
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM review_checks").get()).toEqual({ n: 1 });
+  });
+});
+
+describe("orphaned manual rerun claims in the Check reconciler pass", () => {
+  test("a stuck claim with terminal D1 evidence is healed before its TTL expires", async () => {
+    const db = seededDb();
+    expect(
+      await claimManualRerun(db, {
+        id: "stuck-claim",
+        appId: APP,
+        targetId: `target-${APP}`,
+        workspaceId: "default",
+        installationId: SCOPE.installationId,
+        owner: SCOPE.owner,
+        repo: SCOPE.repo,
+        prNumber: SCOPE.prNumber,
+        headSha: SHA,
+        requestedBy: "user-1",
+        nowMs: T0,
+        claimTtlMs: 60 * 60 * 1000,
+      }),
+    ).toEqual({ kind: "claimed", id: "stuck-claim" });
+    db.raw
+      .prepare(
+        `INSERT INTO reviews
+           (id, installation_id, owner, repo, pr_number, head_sha, verdict, rerun_request_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'ship it', ?)`,
+      )
+      .run("review-stuck", SCOPE.installationId, SCOPE.owner, SCOPE.repo, SCOPE.prNumber, SHA, "stuck-claim");
+
+    const summary = await run(db, {
+      now: () => T0 + 60_000,
+      credentials: scriptedCredentials(db),
+    });
+
+    expect(summary.errors).toBe(0);
+    expect((await findReviewRerunClaim(db, "stuck-claim"))?.state).toBe("completed");
+  });
+
+  test("a reconciler fault is non-fatal and logged during the pass", async () => {
+    const db = seededDb();
+    const warnings: Array<{ event: string; detail: string }> = [];
+    const log = {
+      warn: (fields: { event: string; detail: string }) => warnings.push(fields),
+      info: () => {},
+    };
+    const failing = {
+      prepare(sql: string) {
+        if (sql.includes("review_rerun_claims")) throw new Error("claim store down");
+        return db.prepare(sql);
+      },
+      batch: (statements: Parameters<TestD1["batch"]>[0]) => db.batch(statements),
+    } as unknown as TestD1;
+
+    const summary = await run(failing, {
+      now: () => T0,
+      log,
+      credentials: scriptedCredentials(db),
+    });
+
+    expect(summary.errors).toBe(0);
+    expect(
+      warnings.some(
+        (warning) =>
+          warning.event === "ops_check_manual_rerun_claims_failed" &&
+          warning.detail.includes("claim store down"),
+      ),
+    ).toBe(true);
+    expect(warnings.some((warning) => warning.event === "ops_check_reconcile_failed")).toBe(false);
   });
 });

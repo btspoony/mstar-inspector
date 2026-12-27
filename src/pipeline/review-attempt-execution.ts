@@ -585,19 +585,28 @@ export async function releaseManualRerunClaimForPayload(
   log: Pick<ConsumerLog, "warn">,
 ): Promise<void> {
   if (payload.rerun_request_id === undefined) return;
-  try {
-    await releaseManualRerunClaim(db as unknown as D1Like, {
-      id: payload.rerun_request_id,
-      state,
-      nowMs: Date.now(),
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    log.warn(
-      payloadIdentityFields(payload),
-      `manual rerun claim release failed (${state}): ${detail}`,
-    );
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await releaseManualRerunClaim(db as unknown as D1Like, {
+        id: payload.rerun_request_id,
+        state,
+        nowMs: Date.now(),
+      });
+      return;
+    } catch (err) {
+      lastError = err;
+    }
   }
+  const detail = lastError instanceof Error ? lastError.message : String(lastError);
+  // ConsumerLogFields' event union is closed; keep this structured warning local to the helper.
+  const fields = {
+    ...payloadIdentityFields(payload),
+    event: "manual_rerun_claim_release_failed",
+    rerun_request_id: payload.rerun_request_id,
+    target_state: state,
+  } as unknown as ConsumerLogFields;
+  log.warn(fields, `manual rerun claim release failed (${state}): ${detail}`);
 }
 
 /**
