@@ -210,6 +210,26 @@ describe("GET /dashboard/:workspaceRef/api/targets", () => {
     expect(JSON.stringify(body)).not.toContain("foreign");
   });
 
+  test("a target on a Bot owned by another workspace reports blocked while an owned target stays reviewable", async () => {
+    const { db } = await seededWorld({});
+    seedTarget(db, "bot-foreign", {
+      workspaceId: "default",
+      repoId: 555010,
+      repoOwner: "acme",
+      repoName: "revoked",
+    });
+
+    const res = await get(db, "/dashboard/default/api/targets", "trudy");
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      targets: Array<{ repo_name: string; blocked: boolean; blocked_reason: string | null }>;
+    };
+    const byName = new Map(body.targets.map((row) => [row.repo_name, row]));
+    expect(byName.get("api")).toMatchObject({ blocked: false, blocked_reason: null });
+    expect(byName.get("revoked")).toMatchObject({ blocked: true, blocked_reason: "bot_not_shared" });
+  });
+
   test("a member of the foreign workspace sees its own target only", async () => {
     const { db } = await seededWorld({});
     db.raw

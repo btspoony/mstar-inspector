@@ -268,3 +268,46 @@ describe("add-key refusal: status first, body second", () => {
     }
   });
 });
+
+describe("Apps installation refusal copy", () => {
+  const keyed = (locale: "en" | "zh_CN", key: string): string =>
+    settingsErrorMessage(locale, JSON.stringify({ key, message: "server prose" }), "common.saveFailed");
+
+  test("ordinary chain-save refusals name their rule while confirmation keeps panel copy", () => {
+    expect(keyed("en", "apps.installation.botNotConfigured")).toBe(t("en", "apps.installation.botNotConfigured"));
+    expect(keyed("en", "apps.installation.botUnavailable")).toBe(t("en", "apps.installation.botUnavailable"));
+    expect(keyed("en", "apps.installation.botNotReady")).toBe(t("en", "apps.installation.botNotReady"));
+    for (const key of ["apps.installation.botNotConfigured", "apps.installation.botUnavailable"] as const) {
+      expect(t("en", key)).not.toContain("Refresh installation setup");
+      expect(t("zh_CN", key)).not.toContain("刷新安装设置");
+      expect(t("zh_CN", key)).not.toBe(t("en", key));
+    }
+    expect(t("zh_CN", "apps.installation.botNotReady")).toContain("刷新安装设置");
+  });
+
+  test("apps list read failure keys exist in both locales and stay distinct", () => {
+    for (const key of ["apps.loadFailed", "apps.installation.readFailed"] as const) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key)).not.toBe(key);
+      expect(t("en", key)).not.toBe(t("zh_CN", key));
+    }
+    expect(t("en", "apps.loadFailed")).not.toBe(t("en", "apps.installation.readFailed"));
+  });
+});
+
+describe("bots.modelsFailed copy", () => {
+  test("both locales blame only model options and keep chain rows editable and savable", () => {
+    const en = t("en", "bots.modelsFailed");
+    const zh = t("zh_CN", "bots.modelsFailed");
+    expect(en).not.toBe(zh);
+    expect(en).toContain("model options");
+    expect(en).toMatch(/editable/i);
+    expect(en).toMatch(/saved|savable/i);
+    expect(en.toLowerCase()).not.toContain("editor is unavailable");
+    expect(zh).toContain("模型选项");
+    expect(zh).toContain("可编辑");
+    expect(zh).toContain("保存");
+    expect(zh).not.toContain("编辑器暂不可用");
+    expect(zh).not.toContain("编辑器不可用");
+  });
+});

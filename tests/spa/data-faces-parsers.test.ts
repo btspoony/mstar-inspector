@@ -874,6 +874,27 @@ describe("onboarding optional payload fields on existing faces", () => {
     expect(parseUsableBots({ ...extended, shared_bot_eligibility: { ...sharedEligibility, reason: "bad" } })).toBeNull();
   });
 
+  test("parseAppInstallationSetup accepts a shared Bot whose owner has not finished configuring it", () => {
+    const shared = {
+      id: "shared-unconfigured",
+      name: "Shared Reviewer",
+      description: null,
+      owned: false,
+      can_manage: false,
+      readiness: { ready: false as const, reason: "shared_unconfigured" as const },
+    };
+    const payload = { ...setupBase, bots: [shared] };
+    expect(parseAppInstallationSetup(payload)).toEqual(payload);
+    expect(parseAppInstallationSetup({
+      ...setupBase,
+      bots: [{ ...shared, readiness: { ready: true, reason: null } }],
+    })).not.toBeNull();
+    expect(parseAppInstallationSetup({
+      ...setupBase,
+      bots: [{ ...shared, readiness: { ready: false, reason: "model_chain_missing" } }],
+    })).toBeNull();
+  });
+
   test("parseAppInstallationSetup validates and preserves row eligible and top-level estimates/eligibility", () => {
     const extended = {
       ...setupBase,

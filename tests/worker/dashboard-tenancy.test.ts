@@ -1631,7 +1631,7 @@ describe("the route-local member gate", () => {
 
   const USER_READ = /FROM users WHERE github_login/;
 
-  test("the repository list fits in three reads: maintenance, access, and data", async () => {
+  test("the repository list fits in four reads: maintenance, access, targets and Bot ownership", async () => {
     const { db } = tenancyFixture();
     const { observed, statements } = recordingDb(db);
     const res = await worker.fetch(
@@ -1645,7 +1645,7 @@ describe("the route-local member gate", () => {
     expect(userReads).toHaveLength(1);
     expect(userReads[0]).toMatch(/\bworkspaces\b/i);
     expect(userReads[0]).toMatch(/\bworkspace_members\b/i);
-    expect(statements).toHaveLength(3);
+    expect(statements).toHaveLength(4);
   });
 
   test("a mount without the session guard still resolves the user", async () => {

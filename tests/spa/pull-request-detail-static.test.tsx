@@ -319,6 +319,15 @@ describe("pull request detail face (static SSR)", () => {
       name: tab.getAttribute("aria-label") ?? tab.textContent ?? "",
     }));
 
+  test("family tab strip stays horizontally scrollable on narrow screens", async () => {
+    await withMarkup(face(), (container) => {
+      const list = container.querySelector('[data-slot="record-toolbar"] [role="tablist"]')!;
+      expect(list).not.toBeNull();
+      expect(list.className).toContain("min-w-0");
+      expect(list.className).toContain("overflow-x-auto");
+    });
+  });
+
   const severityGroups = (container: HTMLElement) =>
     [...container.querySelectorAll<HTMLElement>('[data-slot="severity-group"]')].map((group) => ({
       severity: group.getAttribute("data-severity"),

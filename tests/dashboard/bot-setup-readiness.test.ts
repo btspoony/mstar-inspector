@@ -224,10 +224,10 @@ describe("readBotSetupReadiness", () => {
     expect((await readBotSetupReadiness(db, "owner", ["custom"])).get("custom"))
       .toEqual(unready("provider_configuration_missing"));
     expect((await readBotSetupReadiness(db, "consumer", ["custom"])).get("custom"))
-      .toEqual(unready("unavailable"));
+      .toEqual(unready("shared_unconfigured"));
   });
 
-  test("shared consumers never receive private readiness diagnostics", async () => {
+  test("shared consumers receive one non-leaking reason for unfinished owner configuration", async () => {
     const db = world();
     for (const id of ["empty", "missing-key", "bad-chain", "runtime", "archive"]) bot(db, id, "shared");
     chain(db, "missing-key");
@@ -235,7 +235,11 @@ describe("readBotSetupReadiness", () => {
     db.raw.run("UPDATE review_bots SET sandbox_image_id = 'unknown' WHERE id = 'runtime'");
     db.raw.run("UPDATE review_bots SET archived_at = datetime('now') WHERE id = 'archive'");
     const result = await readBotSetupReadiness(db, "consumer", ["empty", "missing-key", "bad-chain", "runtime", "archive"]);
-    for (const value of result.values()) expect(value).toEqual(unready("unavailable"));
+    for (const id of ["empty", "missing-key", "bad-chain"]) {
+      expect(result.get(id)).toEqual(unready("shared_unconfigured"));
+    }
+    for (const id of ["runtime", "archive"]) expect(result.get(id)).toEqual(unready("unavailable"));
+    expect(JSON.stringify([...result])).not.toMatch(/model_chain_missing|provider_configuration_missing|configuration_invalid/);
     expect((await readBotSetupReadiness(db, "owner", ["archive"])).get("archive")).toEqual(unready("archived"));
   });
 
@@ -291,7 +295,7 @@ describe("readBotSetupReadiness", () => {
     const result = await readBotSetupReadiness(db, "owner", ["bad", "good"]);
     expect(result.get("bad")).toEqual(unready("configuration_invalid"));
     expect(result.get("good")).toEqual(ready);
-    expect((await readBotSetupReadiness(db, "consumer", ["bad"])).get("bad")).toEqual(unready("unavailable"));
+    expect((await readBotSetupReadiness(db, "consumer", ["bad"])).get("bad")).toEqual(unready("shared_unconfigured"));
   });
 
   test("failed access reads reject instead of reporting Bot unavailability", async () => {

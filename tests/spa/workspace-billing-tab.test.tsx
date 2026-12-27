@@ -311,6 +311,88 @@ describe("WorkspaceBillingTab", () => {
     }
   });
 
+  test("filter switch enters loading directly without empty or stale-error frames and keeps filter and new rows", async () => {
+    const activeGate = Promise.withResolvers<Response>();
+    const allGate = Promise.withResolvers<Response>();
+    let allPending = false;
+    const page = await mountBilling({
+      handler: (url) => {
+        if (!url.pathname.endsWith("/api/billing/lots")) return DEFAULT_HANDLER(url);
+        const status = url.searchParams.get("status");
+        if (status === "active") return activeGate.promise;
+        if (status === "inactive") return json({ error: "down" }, 503);
+        if (allPending) return allGate.promise;
+        return json(
+          {
+            items: [lotRow(1, { id: "lot-1" }), lotRow(2, { id: "lot-2" })],
+            nextCursor: null,
+          },
+          200,
+        );
+      },
+    });
+    try {
+      const lotsCard = cardAt(page.container, 0);
+      expect(lotsCard.querySelectorAll('[data-slot="lot-row"]')).toHaveLength(2);
+
+      // First frame after switching to Active, before the response settles.
+      await act(async () => {
+        page.container
+          .querySelector('[data-filter="active"]')
+          ?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(page.container.querySelector('[data-filter="active"]')?.getAttribute("aria-pressed")).toBe("true");
+      expect(listShell(lotsCard).getAttribute("data-state")).toBe("initial-loading");
+      expect(listShell(lotsCard).getAttribute("aria-busy")).toBe("true");
+      expect(lotsCard.querySelector('[data-slot="long-list-empty"]')).toBeNull();
+      expect(lotsCard.querySelector('[data-slot="long-list-error"]')).toBeNull();
+
+      await act(async () => {
+        activeGate.resolve(json({ items: [lotRow(101, { id: "lot-active-new" })], nextCursor: null }));
+      });
+      await flush();
+      expect(lotsCard.querySelectorAll('[data-slot="lot-row"]')).toHaveLength(1);
+      expect(listShell(lotsCard).getAttribute("data-state")).toBe("end");
+      expect(page.container.querySelector('[data-filter="active"]')?.getAttribute("aria-pressed")).toBe("true");
+
+      // Produce a visible error face, then switch away while the next read is pending.
+      await click(page.win, page.container.querySelector('[data-filter="inactive"]'));
+      expect(listShell(lotsCard).getAttribute("data-state")).toBe("error");
+      expect(lotsCard.querySelector('[data-slot="long-list-error"]')).not.toBeNull();
+
+      allPending = true;
+      await act(async () => {
+        page.container
+          .querySelector('[data-filter="all"]')
+          ?.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+      expect(page.container.querySelector('[data-filter="all"]')?.getAttribute("aria-pressed")).toBe("true");
+      expect(listShell(lotsCard).getAttribute("data-state")).toBe("initial-loading");
+      expect(lotsCard.querySelector('[data-slot="long-list-error"]')).toBeNull();
+      expect(lotsCard.querySelector('[data-slot="long-list-empty"]')).toBeNull();
+
+      await act(async () => {
+        allGate.resolve(
+          json(
+            {
+              items: [lotRow(1, { id: "lot-all-1" }), lotRow(2, { id: "lot-all-2" }), lotRow(3, { id: "lot-all-3" })],
+              nextCursor: null,
+            },
+            200,
+          ),
+        );
+      });
+      await flush();
+      expect(lotsCard.querySelectorAll('[data-slot="lot-row"]')).toHaveLength(3);
+      expect(page.container.querySelector('[data-filter="all"]')?.getAttribute("aria-pressed")).toBe("true");
+      const allUrls = urlsFor(page.calls, "/api/billing/lots");
+      expect(allUrls.at(-1)!.searchParams.get("status")).toBeNull();
+      expect(allUrls.at(-1)!.searchParams.get("cursor")).toBeNull();
+    } finally {
+      await page.close();
+    }
+  });
+
   test("loads more than 25 lots through nextCursor and reaches end state", async () => {
     const firstPage = Array.from({ length: 25 }, (_, i) => lotRow(i));
     const secondPage = Array.from({ length: 5 }, (_, i) => lotRow(i + 25));

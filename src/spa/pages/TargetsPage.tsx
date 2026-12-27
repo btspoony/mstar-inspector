@@ -146,13 +146,14 @@ export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): 
       ? t(locale, "targets.repositoryCount")
       : t(locale, "targets.repositoryCountMany", { count });
 }
-/** A target's status pill: awaiting its first delivery, paused, or reviewable. */
+/** A target's status pill: awaiting its first delivery, paused, blocked, or reviewable. */
 export function targetStatusPill(
   locale: SpaBoot["locale"],
   target: TargetListRow,
-): { tone: "warn" | "neutral" | "success"; label: string } {
+): { tone: "warn" | "neutral" | "success" | "danger"; label: string } {
   if (target.repo_id === null) return { tone: "warn", label: t(locale, "targets.status.uninstalled") };
   if (target.review_enabled === 0) return { tone: "neutral", label: t(locale, "targets.status.paused") };
+  if (target.blocked) return { tone: "danger", label: t(locale, "targets.status.blocked") };
   return { tone: "success", label: t(locale, "targets.status.reviewable") };
 }
 type RepositoryIdentity = { repo_owner: string | null; repo_name: string | null };
@@ -1959,17 +1960,24 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       <Tabs value={tab} onValueChange={commitTab} className="gap-(--spacing-4)">
-        <TabsList
-          variant="line"
-          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-(--border-subtle) p-0"
-        >
-          <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
-          <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
-          <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
-          {all ? null : (
-            <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
-          )}
-        </TabsList>
+        <div className="relative w-full min-w-0">
+          <TabsList
+            variant="line"
+            className="group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
+          >
+            <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
+            <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
+            <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
+            {all ? null : (
+              <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
+            )}
+          </TabsList>
+          <div
+            data-slot="tabs-scroll-cue"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 w-(--spacing-8) bg-linear-to-r from-transparent to-(--surface-page) sm:hidden"
+          />
+        </div>
         <TabsContent value="pull-requests" forceMount>
           {isActivated("pull-requests") ? (
             <AppPullRequestsTab

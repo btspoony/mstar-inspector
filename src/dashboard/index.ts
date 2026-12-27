@@ -299,6 +299,7 @@ import {
   parseModelChain,
   type AppConfigBatchFace,
   type AppConfigBatchResult,
+  type AppConfigStatement,
   type AppConfigStore,
   type BotWriteAuthority,
   type CustomProviderApi,
@@ -3041,14 +3042,17 @@ const appInstallationSetupRoute = async (c: DashboardContext): Promise<Response>
   }
 };
 
+class AppListInstallationReadError extends Error {}
+
 const appListRoute = async (c: DashboardContext) => {
   const gate = await requireMember(c);
   if (!gate.ok) return gate.response;
   c.header("Cache-Control", "private, no-store");
   try {
     return await appListResponse(c, gate);
-  } catch {
-    return c.json({ key: "apps.installation.readFailed", message: t("en", "apps.installation.readFailed") }, 503);
+  } catch (error) {
+    if (error instanceof AppListInstallationReadError) return installationError(c, "readFailed", 503);
+    return c.json({ key: "apps.loadFailed", message: t("en", "apps.loadFailed") }, 503);
   }
 };
 
@@ -3063,28 +3067,39 @@ async function appListResponse(
   const apps = createReviewBotsStore(gate.db);
   const targetsStore = createTargetsStore(gate.db);
 
-  const wave1Statements = [
-    targetsStore.listLiveStatement(workspaceId),
-    workspaceReviewDefaultsAndDefaultAppStatement(gate.db, workspaceId),
-    apps.listWorkspaceAppsStatement(workspaceId),
-    gate.db
-      .prepare(
-        `SELECT bot_id, COALESCE(SUM(rp), 0) AS total FROM usage_events
-          WHERE workspace_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3 AND bot_id IS NOT NULL
-          GROUP BY bot_id`,
-      )
-      .bind(workspaceId, month.startIso, month.endIso),
-    apps.listInstallChainBotsStatement(workspaceId),
-    apps.listBoundInstallationsByWorkspaceStatement(workspaceId),
-    apps.listSharedAppsStatement(workspaceId),
-    ...apps.installationSetupFactsStatements(workspaceId),
-    apps.listSharedBotsStatement(workspaceId),
-    officialWorkspaceIdStatement(gate.db),
-    apps.platformAppStatement(),
-    workspaceQuotaProfileWithPlansStatement(gate.db, workspaceId, month.month, now.toISOString()),
-    ...(mode === "saas" ? [workspacePlanStatement(gate.db, workspaceId, now)] : []),
-  ];
-  const wave1 = await runD1Batch(gate.db, wave1Statements);
+  let wave1: Array<{ results: unknown[] }>;
+  try {
+    const wave1Statements = [
+      targetsStore.listLiveStatement(workspaceId),
+      workspaceReviewDefaultsAndDefaultAppStatement(gate.db, workspaceId),
+      apps.listWorkspaceAppsStatement(workspaceId),
+      gate.db
+        .prepare(
+          `SELECT bot_id, COALESCE(SUM(rp), 0) AS total FROM usage_events
+            WHERE workspace_id = ?1 AND occurred_at >= ?2 AND occurred_at < ?3 AND bot_id IS NOT NULL
+            GROUP BY bot_id`,
+        )
+        .bind(workspaceId, month.startIso, month.endIso),
+      apps.listInstallChainBotsStatement(workspaceId),
+      apps.listBoundInstallationsByWorkspaceStatement(workspaceId),
+      apps.listSharedAppsStatement(workspaceId),
+      ...apps.installationSetupFactsStatements(workspaceId),
+      apps.listSharedBotsStatement(workspaceId),
+      officialWorkspaceIdStatement(gate.db),
+      apps.platformAppStatement(),
+      workspaceQuotaProfileWithPlansStatement(gate.db, workspaceId, month.month, now.toISOString()),
+      ...(mode === "saas" ? [workspacePlanStatement(gate.db, workspaceId, now)] : []),
+    ];
+    wave1 = await runD1Batch(gate.db, wave1Statements);
+  } catch (error) {
+    // The mixed list read cannot name the failing statement; re-read the installation projection alone to choose its copy.
+    try {
+      await runD1Batch(gate.db, apps.installationSetupFactsStatements(workspaceId));
+    } catch {
+      throw new AppListInstallationReadError("installation projection read failed");
+    }
+    throw error;
+  }
 
   const targetByBot = new Map(
     (wave1[0]!.results as ReviewTargetRow[]).map((target) => [target.app_id, target]),
@@ -3213,12 +3228,29 @@ async function appListResponse(
         ];
 
   const summariesPlan = apps.deliverySummariesPairPlan(ownedAppIds, consumedAppIds, workspaceId);
-  const readinessStmts = botSetupReadinessStatements(gate.db, workspaceId, botIds);
+  let readinessStmts: AppConfigStatement[];
+  try {
+    readinessStmts = botSetupReadinessStatements(gate.db, workspaceId, botIds);
+  } catch {
+    throw new AppListInstallationReadError("installation readiness read failed");
+  }
   const wave2Statements = [...summariesPlan.statements, ...readinessStmts, ...connectStmts];
-  const wave2 =
-    wave2Statements.length === 0
-      ? []
-      : await runD1Batch(gate.db, wave2Statements);
+  let wave2: Array<{ results: unknown[] }>;
+  try {
+    wave2 =
+      wave2Statements.length === 0
+        ? []
+        : await runD1Batch(gate.db, wave2Statements);
+  } catch (error) {
+    if (readinessStmts.length > 0) {
+      try {
+        await runD1Batch(gate.db, readinessStmts);
+      } catch {
+        throw new AppListInstallationReadError("installation readiness read failed");
+      }
+    }
+    throw error;
+  }
   const summaries =
     summariesPlan.statements.length === 0
       ? {}
@@ -7207,7 +7239,8 @@ export async function mintAppUserState(
 }
 
 type InstallationNotice = "appUnavailable" | "managerRequired" | "invalidSelection" |
-  "connectionRequired" | "botNotReady" | "chainTooLarge" | "sharedBotNotInPlan" | "readFailed" | "saveFailed";
+  "connectionRequired" | "botNotReady" | "botNotConfigured" | "botUnavailable" | "chainTooLarge" |
+  "sharedBotNotInPlan" | "readFailed" | "saveFailed";
 
 function installationError(c: DashboardContext, notice: InstallationNotice, status: 400 | 403 | 404 | 409 | 503,
   error?: string, extra?: Record<string, unknown>): Response {
@@ -7271,8 +7304,10 @@ const appChainRoute = async (c: DashboardContext): Promise<Response> => {
       case "not_manager": return installationError(c, "managerRequired", 403);
       case "not_connected": return installationError(c, "connectionRequired", 409);
       case "invalid_selection": return installationError(c, "invalidSelection", 400);
-      case "bot_not_ready": return installationError(c, "botNotReady", 409);
-      case "bot_unavailable": return installationError(c, "botNotReady", confirm ? 409 : 400);
+      case "bot_not_ready":
+        return confirm ? installationError(c, "botNotReady", 409) : installationError(c, "botNotConfigured", 409);
+      case "bot_unavailable":
+        return confirm ? installationError(c, "botNotReady", 409) : installationError(c, "botUnavailable", 400);
       case "chain_too_large": return installationError(c, "chainTooLarge", 400,
         "the chain's combined multiplier is priced above what this workspace can be served");
       case "shared_bot_not_in_plan": return installationError(c, "sharedBotNotInPlan", 400, "shared_bot_not_in_plan", {
@@ -9415,6 +9450,8 @@ type TargetListRow = {
   last_reviewed_at: string | null;
   reviews_total: number;
   reviews_7d: number;
+  blocked: boolean;
+  blocked_reason: BlockedReason | null;
 };
 
 const targetListRoute = async (c: DashboardContext): Promise<Response> => {
@@ -9422,19 +9459,43 @@ const targetListRoute = async (c: DashboardContext): Promise<Response> => {
   if (!gate.ok) return gate.response;
   const targets = await createTargetsStore(gate.db).listLiveWithApp(gate.scope.workspaceId);
   const defaults = workspaceDefaultsOfListRow(targets[0]);
-  const rows: TargetListRow[] = targets.map((target) => ({
-    target_id: target.id,
-    repo_id: target.repo_id,
-    repo_owner: target.repo_owner,
-    repo_name: target.repo_name,
-    bot_id: target.app_id,
-    app_name: target.app_name,
-    review_enabled: effectiveTargetSettings(target, defaults).reviewEnabled ? 1 : 0,
-    follow_workspace_defaults: target.follow_workspace_defaults,
-    last_reviewed_at: target.last_reviewed_at,
-    reviews_total: target.reviews_total,
-    reviews_7d: target.reviews_7d,
-  }));
+  const appIds = [...new Set(targets.map((target) => target.app_id))];
+  const appTenancy = new Map<string, Pick<GithubAppRow, "id" | "scope" | "workspace_id">>();
+  if (appIds.length > 0) {
+    const { results } = await gate.db
+      .prepare(
+        `SELECT g.id, g.scope,
+                (SELECT w.workspace_id FROM app_workspaces w
+                   JOIN workspaces ws ON ws.id = w.workspace_id AND ws.deleted_at IS NULL
+                  WHERE w.app_id = g.id
+                  ORDER BY (w.workspace_id = ?2) DESC, w.workspace_id
+                  LIMIT 1) AS workspace_id
+           FROM github_apps g
+          WHERE g.id IN (SELECT value FROM json_each(?1)) AND g.deleted_at IS NULL`,
+      )
+      .bind(JSON.stringify(appIds), gate.scope.workspaceId)
+      .all<Pick<GithubAppRow, "id" | "scope" | "workspace_id">>();
+    for (const row of results) appTenancy.set(row.id, row);
+  }
+  const rows: TargetListRow[] = targets.map((target) => {
+    const app = appTenancy.get(target.app_id);
+    const blockedReason = app === undefined ? null : blockedReasonFor(app, gate.scope.workspaceId);
+    return {
+      target_id: target.id,
+      repo_id: target.repo_id,
+      repo_owner: target.repo_owner,
+      repo_name: target.repo_name,
+      bot_id: target.app_id,
+      app_name: target.app_name,
+      review_enabled: effectiveTargetSettings(target, defaults).reviewEnabled ? 1 : 0,
+      follow_workspace_defaults: target.follow_workspace_defaults,
+      last_reviewed_at: target.last_reviewed_at,
+      reviews_total: target.reviews_total,
+      reviews_7d: target.reviews_7d,
+      blocked: blockedReason !== null,
+      blocked_reason: blockedReason,
+    };
+  });
   return c.json({ targets: rows });
 };
 

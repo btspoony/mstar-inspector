@@ -631,6 +631,59 @@ describe("BotCompareCards", () => {
     });
   }
 
+  test("nested estimate summary toggles via keyboard without selecting card; card Enter/Space still selects", async () => {
+    const choices: string[] = [];
+    const m = await mountTracked(
+      createElement(BotCompareCards, {
+        locale: "en",
+        base: BASE,
+        eligibility: ELIGIBLE,
+        estimates: makeEstimates(),
+        selected: "shared",
+        onSelect: (choice: string) => choices.push(choice),
+        readOnly: false,
+      }),
+    );
+    const byokRadio = m.container.querySelector('[role="radio"][data-choice="byok"]')!;
+    const details = byokRadio.querySelector("details")!;
+    const summary = byokRadio.querySelector("summary")!;
+    expect(details.open).toBe(false);
+
+    for (const [key, open] of [
+      ["Enter", true],
+      [" ", false],
+    ] as const) {
+      let notPrevented = false;
+      await act(async () => {
+        notPrevented = summary.dispatchEvent(
+          new m.win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      // Nested target is left alone: no card selection and no preventDefault,
+      // so the browser's default summary activation can run.
+      expect(notPrevented).toBe(true);
+      expect(choices).toEqual([]);
+      expect(byokRadio.getAttribute("aria-checked")).toBe("false");
+      await act(async () => {
+        summary.click();
+      });
+      expect(details.open).toBe(open);
+    }
+    expect(choices).toEqual([]);
+    expect(byokRadio.getAttribute("aria-checked")).toBe("false");
+
+    for (const key of ["Enter", " "]) {
+      let defaultPrevented = true;
+      await act(async () => {
+        defaultPrevented = !byokRadio.dispatchEvent(
+          new m.win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      expect(defaultPrevented).toBe(true);
+    }
+    expect(choices).toEqual(["byok", "byok"]);
+  });
+
   test("readOnly disables all BotCompareCards interaction and inner controls", async () => {
     const choices: string[] = [];
     let used = 0;

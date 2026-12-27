@@ -30,6 +30,7 @@ export type BotSetupReadiness = {
     | "model_chain_missing"
     | "provider_configuration_missing"
     | "configuration_invalid"
+    | "shared_unconfigured"
     | null;
 };
 
@@ -148,7 +149,12 @@ export function decodeBotSetupReadiness(
       bot.archived_at !== null
         ? notReady("archived")
         : classifyBotSetupReadiness(configs.get(bot.id) ?? null, getSandboxImage(bot.sandbox_image_id));
-    readiness.set(bot.id, bot.workspace_id === workspaceId || status.ready ? status : notReady("unavailable"));
+    const sharedConfigMissing =
+      status.reason === "model_chain_missing" ||
+      status.reason === "provider_configuration_missing" ||
+      status.reason === "configuration_invalid";
+    const shared = sharedConfigMissing ? notReady("shared_unconfigured") : notReady("unavailable");
+    readiness.set(bot.id, bot.workspace_id === workspaceId || status.ready ? status : shared);
   }
   return readiness;
 }

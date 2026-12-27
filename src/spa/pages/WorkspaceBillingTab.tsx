@@ -188,6 +188,9 @@ function LotsGroupCard({
                   if (filter === value) return;
                   setItems([]);
                   setNextCursor(null);
+                  setError(null);
+                  setLoading(true);
+                  setLoadingMore(false);
                   setFilter(value);
                 }}
               >

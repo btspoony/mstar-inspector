@@ -1370,14 +1370,21 @@ export function AppDetailView({
       />
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       <Tabs value={search.tab} onValueChange={onTabChange} className="gap-(--spacing-4)">
-        <TabsList
-          variant="line"
-          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-(--border-subtle) p-0"
-        >
-          <TabsTrigger value="settings">{t(locale, "appDetail.tabSettings")}</TabsTrigger>
-          <TabsTrigger value="delivery">{t(locale, "appDetail.tabDelivery")}</TabsTrigger>
-          <TabsTrigger value="installations">{t(locale, "appDetail.tabInstallations")}</TabsTrigger>
-        </TabsList>
+        <div className="relative w-full min-w-0">
+          <TabsList
+            variant="line"
+            className="group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
+          >
+            <TabsTrigger value="settings">{t(locale, "appDetail.tabSettings")}</TabsTrigger>
+            <TabsTrigger value="delivery">{t(locale, "appDetail.tabDelivery")}</TabsTrigger>
+            <TabsTrigger value="installations">{t(locale, "appDetail.tabInstallations")}</TabsTrigger>
+          </TabsList>
+          <div
+            data-slot="tabs-scroll-cue"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 w-(--spacing-8) bg-linear-to-r from-transparent to-(--surface-page) sm:hidden"
+          />
+        </div>
         <TabsContent value="settings" forceMount>
           <div className="flex flex-col">
             {payload.blocked ? null : (

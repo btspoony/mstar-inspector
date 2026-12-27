@@ -85,6 +85,7 @@ const INSTALLATION_SUMMARY_KEYS = {
 const READINESS_KEYS: Record<NonNullable<BotSetupReadiness["reason"]>, DictionaryKey> = {
   archived: "apps.installFlow.readiness.archived",
   unavailable: "apps.installFlow.readiness.unavailable",
+  shared_unconfigured: "apps.installFlow.readiness.sharedUnconfigured",
   runtime_unavailable: "apps.installFlow.readiness.runtimeUnavailable",
   model_chain_missing: "apps.installFlow.readiness.modelChainMissing",
   provider_configuration_missing: "apps.installFlow.readiness.providerMissing",
@@ -631,7 +632,14 @@ export function InstallationFlowView({
                     sharedBotMultiplier={isSelfHosted ? null : (firstSharedBot?.multiplier ?? null)}
                     onUseExistingByok={() => {
                       setBotChoice("byok");
-                      if (existingByokBot !== null) replaceDraft([existingByokBot.id]);
+                      if (
+                        existingByokBot !== null &&
+                        (activeChoice !== "byok" ||
+                          !useExistingByok ||
+                          !draft.includes(existingByokBot.id))
+                      ) {
+                        replaceDraft([existingByokBot.id]);
+                      }
                       setUseExistingByok(true);
                       setShowNewByokForm(false);
                     }}
@@ -655,25 +663,28 @@ export function InstallationFlowView({
                       {t(locale, "settings.installConnectFailed")}
                     </p>
                   ) : null}
-                  {activeChoice === "byok" && (existingByokBot === null || showNewByokForm) ? (
-                    <QuickSetupPanel
-                      locale={locale}
-                      base={base}
-                      readOnly={!canManage || busy}
-                      onReady={(result) => {
-                        setCreatedBot(result);
-                        replaceDraft([result.id]);
-                        setUseExistingByok(false);
-                        setShowNewByokForm(true);
-                        onRetryRead();
-                      }}
-                      onAdvanced={
-                        configurableOwnedBot === null
-                          ? undefined
-                          : () => onConfigure(configurableOwnedBot.id)
-                      }
-                    />
-                  ) : null}
+                  <QuickSetupPanel
+                    key={`${base}:${app.github_app_id}`}
+                    hidden={
+                      activeChoice !== "byok" ||
+                      (existingByokBot !== null && !showNewByokForm)
+                    }
+                    locale={locale}
+                    base={base}
+                    readOnly={!canManage || busy}
+                    onReady={(result) => {
+                      setCreatedBot(result);
+                      replaceDraft([result.id]);
+                      setUseExistingByok(false);
+                      setShowNewByokForm(true);
+                      onRetryRead();
+                    }}
+                    onAdvanced={
+                      configurableOwnedBot === null
+                        ? undefined
+                        : () => onConfigure(configurableOwnedBot.id)
+                    }
+                  />
                 </div>
               ) : null}
               {configPanel}
@@ -886,6 +897,7 @@ export function InstallationFlowView({
 const OWNER_ONLY_REASONS = new Set<NonNullable<BotSetupReadiness["reason"]>>([
   "archived",
   "unavailable",
+  "shared_unconfigured",
 ]);
 
 /** An owned Bot this workspace may configure here, offered by the empty ready set. */
@@ -1157,13 +1169,33 @@ export function AppInstallationFlow({
    * never an auto-confirm: a Bot that is still not ready stays in the draft,
    * blocks the confirm and shows its reason.
    */
-  const refreshReadiness = useCallback(async (): Promise<void> => {
-    const request = readOwnership.begin();
-    const payload = await loadInstallationSetup(base, githubAppId);
-    if (!readOwnership.owns(request) || apiBase() !== base) return;
-    if (payload === null) return;
-    applyReadiness(payload);
-  }, [applyReadiness, base, githubAppId, readOwnership]);
+  const refreshReadiness = useCallback(
+    async (userInitiated = false): Promise<void> => {
+      const request = readOwnership.begin();
+      const payload = await loadInstallationSetup(base, githubAppId);
+      if (!readOwnership.owns(request) || apiBase() !== base) return;
+      if (payload === null) {
+        if (userInitiated) {
+          setNotice({
+            kind: "error",
+            message: t(locale, "apps.installation.readFailed"),
+            retry: true,
+          });
+        }
+        return;
+      }
+      applyReadiness(payload);
+      if (userInitiated) {
+        const failedMessage = t(locale, "apps.installation.readFailed");
+        setNotice((current) =>
+          current?.kind === "error" && current.retry && current.message === failedMessage
+            ? null
+            : current,
+        );
+      }
+    },
+    [applyReadiness, base, githubAppId, locale, readOwnership],
+  );
   /**
    * The return to a parked document — a bfcache restore, a tab switch or a
    * window focus. GitHub's install page and the OAuth hand-off leave this page
@@ -1210,10 +1242,11 @@ export function AppInstallationFlow({
    * One retry for every read-failure control in the panel. A read that last
    * succeeded keeps the draft the reader arranged — `refreshReadiness` is the
    * only re-read that does — while a failed read has no draft to keep and
-   * starts the panel over through `load`.
+   * starts the panel over through `load`. A reader's own retry says so when
+   * the re-read fails; background re-reads stay silent.
    */
   const retryRead = useCallback((): void => {
-    void (read.kind === "ok" ? refreshReadiness() : load());
+    void (read.kind === "ok" ? refreshReadiness(true) : load());
   }, [load, read.kind, refreshReadiness]);
   // A new intent is a new visit: the write in flight, its busy flag, the
   // refusal it was answering and the Bot being configured all belong to the
