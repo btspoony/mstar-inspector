@@ -1256,6 +1256,17 @@ export const zhCN: WorkspaceDictionary = {
       "创建只读令牌，供 MCP 客户端查询本工作区的仓库、拉取请求、审查发现与质量洞察。",
     mcpTokensEndpointLabel: "MCP 端点 URL",
     mcpTokensEndpointHint: "客户端通过 Authorization: Bearer <token> 连接此 URL。",
+    mcpTokensConnectHeading: "连接你的编码助手",
+    mcpTokensConnectOauthDescription:
+      "OAuth 2.1 一键连接：在支持 OAuth 的客户端（Claude Code、Cursor、Codex）中填入 {endpoint}，并在浏览器中确认授权。签发的令牌会以 OAuth: <client> 显示在下方列表中，可随时撤销。",
+    mcpTokensConnectClaudeLabel: "Claude Code CLI",
+    mcpTokensConnectCursorLabel: "Cursor / Windsurf（mcp.json）",
+    mcpTokensConnectCodexLabel: "Codex / 通用 HTTP",
+    mcpTokensConnectHttpHint:
+      "支持 OAuth 的客户端只需 URL；如需手动 Bearer 鉴权，请添加请求头并将 <token> 替换为下方创建的令牌。",
+    mcpTokensConnectCopyAria: "复制 {client} 配置片段",
+    mcpTokensConnectSamplePromptLabel: "快速试用提示词",
+    mcpTokensConnectSamplePrompt: "列出本工作区所有未解决的 must-fix 问题，并总结我们的审查质量洞察。",
     mcpTokensCopy: "复制",
     mcpTokensCopied: "已复制",
     mcpTokensCopyFailed: "复制失败，请手动选中并复制该值。",

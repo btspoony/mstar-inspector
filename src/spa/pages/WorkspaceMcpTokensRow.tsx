@@ -167,6 +167,23 @@ export function WorkspaceMcpTokensRow({
   const mintDisabled = minting || labelInvalid;
   const endpointId = "workspace-mcp-tokens-endpoint";
   const labelId = "workspace-mcp-token-label";
+  const connectSnippets = [
+    {
+      id: "claude-code",
+      label: t(locale, "workspace.mcpTokensConnectClaudeLabel"),
+      text: `claude mcp add --transport http mstar-inspector ${endpointUrl}`,
+    },
+    {
+      id: "cursor",
+      label: t(locale, "workspace.mcpTokensConnectCursorLabel"),
+      text: JSON.stringify({ mcpServers: { "mstar-inspector": { url: endpointUrl } } }, null, 2),
+    },
+    {
+      id: "codex",
+      label: t(locale, "workspace.mcpTokensConnectCodexLabel"),
+      text: `URL: ${endpointUrl}\nAuthorization: Bearer <token>`,
+    },
+  ];
 
   async function loadTokens(): Promise<void> {
     const seq = ++loadSeqRef.current;
@@ -321,6 +338,62 @@ export function WorkspaceMcpTokensRow({
             {t(locale, "workspace.mcpTokensEndpointHint")}
           </p>
         </div>
+
+        {entitlementKnown && mcpAllowed ? (
+          <div data-slot="mcp-token-connect-guide" className="flex flex-col gap-3 rounded-sm border border-(--border-default) bg-(--surface-card) p-3">
+            <div className="flex flex-col gap-1">
+              <h4 className="text-sm font-medium text-(--text-primary)">
+                {t(locale, "workspace.mcpTokensConnectHeading")}
+              </h4>
+              <p className="text-xs leading-relaxed text-(--text-secondary)">
+                {t(locale, "workspace.mcpTokensConnectOauthDescription", { endpoint: endpointUrl })}
+              </p>
+            </div>
+            <div className="flex flex-col gap-3">
+              {connectSnippets.map((snippet) => {
+                const copyTarget = `connect-${snippet.id}`;
+                const failed = copyOutcome?.target === copyTarget && !copyOutcome.ok;
+                return (
+                  <div key={snippet.id} data-snippet={snippet.id} className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium text-(--text-secondary)">{snippet.label}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-default) px-3 py-2">
+                      <pre className="min-w-0 font-mono text-xs break-all whitespace-pre-wrap text-(--text-primary)">
+                        {snippet.text}
+                      </pre>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        aria-label={t(locale, "workspace.mcpTokensConnectCopyAria", { client: snippet.label })}
+                        onClick={() => void copyText(copyTarget, snippet.text)}
+                      >
+                        {copyOutcome?.target === copyTarget && copyOutcome.ok
+                          ? t(locale, "workspace.mcpTokensCopied")
+                          : t(locale, "workspace.mcpTokensCopy")}
+                      </Button>
+                    </div>
+                    {snippet.id === "codex" ? (
+                      <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensConnectHttpHint")}</p>
+                    ) : null}
+                    {failed ? (
+                      <p role="alert" className="text-xs text-(--tone-danger-fg)">
+                        {t(locale, "workspace.mcpTokensCopyFailed")}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-(--text-secondary)">
+                {t(locale, "workspace.mcpTokensConnectSamplePromptLabel")}
+              </span>
+              <p data-slot="mcp-token-connect-sample-prompt" className="text-xs leading-relaxed text-(--text-primary)">
+                {t(locale, "workspace.mcpTokensConnectSamplePrompt")}
+              </p>
+            </div>
+          </div>
+        ) : null}
 
         {entitlementKnown && mcpAllowed ? (
           <form className="flex flex-col gap-3" onSubmit={(event) => void mint(event)}>

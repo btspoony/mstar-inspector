@@ -1343,6 +1343,18 @@ export const en = {
       "Create read-only tokens so MCP clients can query this workspace's repositories, pull requests, findings, and review insights.",
     mcpTokensEndpointLabel: "MCP endpoint URL",
     mcpTokensEndpointHint: "Clients connect to this URL with Authorization: Bearer <token>.",
+    mcpTokensConnectHeading: "Connect your coding agent",
+    mcpTokensConnectOauthDescription:
+      "OAuth 2.1 one-click connect: enter {endpoint} in an OAuth-capable client (Claude Code, Cursor, Codex) and approve in your browser. The issued token appears in the list below as OAuth: <client> and can be revoked at any time.",
+    mcpTokensConnectClaudeLabel: "Claude Code CLI",
+    mcpTokensConnectCursorLabel: "Cursor / Windsurf (mcp.json)",
+    mcpTokensConnectCodexLabel: "Codex / Generic HTTP",
+    mcpTokensConnectHttpHint:
+      "OAuth clients need only the URL. For manual bearer auth, add the header and replace <token> with a token minted below.",
+    mcpTokensConnectCopyAria: "Copy {client} setup snippet",
+    mcpTokensConnectSamplePromptLabel: "Ready-to-try prompt",
+    mcpTokensConnectSamplePrompt:
+      "List open must-fix findings in this workspace and summarize our review quality insights.",
     mcpTokensCopy: "Copy",
     mcpTokensCopied: "Copied",
     mcpTokensCopyFailed: "Copy failed — select and copy the value manually.",
