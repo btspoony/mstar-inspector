@@ -882,6 +882,11 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
     return c.text("ignored", 200);
   }
 
+  // Temporary narrowing guard; the inline-feedback handler branch replaces it.
+  if (settled.kind === "inline_feedback") {
+    return c.text("ignored", 200);
+  }
+
   if (settled.kind === "installation") {
     return c.text("accepted", 200);
   }

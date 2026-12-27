@@ -11,6 +11,10 @@ import {
   type BotPrPolicy,
 } from "../store/workspace-bot-pr-policy";
 import type { HandlerLog } from "./handlers";
+import {
+  FINDING_FEEDBACK_NOTE_MAX_CHARS,
+  type FindingFeedbackSignal,
+} from "../store/finding-feedback";
 
 /** Review-triggering PR actions; `closed` classifies separately as `pr-closed`. */
 export const PULL_REQUEST_ACTIONS = ["opened", "synchronize", "reopened", "ready_for_review"] as const;
@@ -87,12 +91,16 @@ function asciiFoldEquals(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
 
-function bodyMentionsApp(body: string, appSlug: string): boolean {
+function findStandaloneMention(
+  body: string,
+  appSlug: string,
+  fromIndex = 0,
+): { start: number; end: number } | null {
   if (!appSlug) {
-    return false;
+    return null;
   }
   const needle = `@${appSlug}`.toLowerCase();
-  let i = body.indexOf("@");
+  let i = body.indexOf("@", fromIndex);
   while (i !== -1) {
     const end = i + needle.length;
     if (end <= body.length) {
@@ -107,13 +115,89 @@ function bodyMentionsApp(body: string, appSlug: string): boolean {
         const before = i > 0 ? body[i - 1]! : "";
         const after = end < body.length ? body[end]! : "";
         if (!LOGIN_CONTINUATION.test(before) && !LOGIN_CONTINUATION.test(after)) {
-          return true;
+          return { start: i, end };
         }
       }
     }
     i = body.indexOf("@", i + 1);
   }
-  return false;
+  return null;
+}
+
+const INLINE_FEEDBACK_INSTRUCTIONS: Record<string, FindingFeedbackSignal> = {
+  "false-positive": "false_positive",
+  false_positive: "false_positive",
+  fp: "false_positive",
+  "误报": "false_positive",
+  intentional: "intentional",
+  wontfix: "intentional",
+  expected: "intentional",
+  "有意为之": "intentional",
+  "预期如此": "intentional",
+  noisy: "noisy_style",
+  noise: "noisy_style",
+  "noisy-style": "noisy_style",
+  noisy_style: "noisy_style",
+  "噪音": "noisy_style",
+  helpful: "helpful",
+  good: "helpful",
+  "有帮助": "helpful",
+};
+
+function asciiLower(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : value[i]!;
+  }
+  return out;
+}
+
+export function truncateFeedbackNote(note: string | null | undefined): string | null {
+  const trimmed = (note ?? "").trim();
+  if (trimmed === "") {
+    return null;
+  }
+  if (trimmed.length <= FINDING_FEEDBACK_NOTE_MAX_CHARS) {
+    return trimmed;
+  }
+  const last = trimmed.charCodeAt(FINDING_FEEDBACK_NOTE_MAX_CHARS - 1);
+  return trimmed.slice(
+    0,
+    last >= 0xd800 && last <= 0xdbff ? FINDING_FEEDBACK_NOTE_MAX_CHARS - 1 : FINDING_FEEDBACK_NOTE_MAX_CHARS,
+  );
+}
+
+export function parseInlineFeedbackInstruction(
+  body: string,
+  appSlug: string,
+): { signal: FindingFeedbackSignal; note: string | null } | null {
+  if (!appSlug) {
+    return null;
+  }
+  const text = body
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(">"))
+    .join("\n");
+  let from = 0;
+  while (true) {
+    const mention = findStandaloneMention(text, appSlug, from);
+    if (mention === null) {
+      return null;
+    }
+    const rest = text.slice(mention.end).trim();
+    const tokenMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+    if (tokenMatch !== null) {
+      const token = asciiLower(tokenMatch[1]!);
+      if (Object.prototype.hasOwnProperty.call(INLINE_FEEDBACK_INSTRUCTIONS, token)) {
+        return {
+          signal: INLINE_FEEDBACK_INSTRUCTIONS[token]!,
+          note: truncateFeedbackNote(tokenMatch[2]),
+        };
+      }
+    }
+    from = mention.start + 1;
+  }
 }
 
 /**
@@ -333,6 +417,21 @@ export type WebhookOutcome =
   | { kind: "installation_removed"; installationId: number }
   | { kind: "pr-closed"; installationId: number; owner: string; repo: string; prNumber: number }
   | {
+      kind: "inline_feedback";
+      installationId: number;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      commentId: number;
+      inReplyToId: number;
+      senderLogin: string;
+      authorAssociation: string | null;
+      prAuthorLogin: string | null;
+      repoOwnerLogin: string;
+      signal: FindingFeedbackSignal;
+      note: string | null;
+    }
+  | {
       kind: "check_rerun";
       checkRunId: number;
       installationId: number;
@@ -411,6 +510,29 @@ const issueCommentSchema = z.object({
     .optional(),
   repository: repositorySchema,
   sender: z.object({ type: z.string().optional(), login: z.string().optional() }).nullable().optional(),
+});
+
+const pullRequestReviewCommentSchema = z.object({
+  action: z.string(),
+  installation: installationSchema,
+  repository: repositorySchema,
+  pull_request: z
+    .object({
+      number: z.number().optional(),
+      user: z.object({ login: z.string().optional() }).nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  comment: z
+    .object({
+      id: z.number().int().positive().optional(),
+      body: z.string().nullable().optional(),
+      in_reply_to_id: z.unknown().optional(),
+      author_association: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  sender: z.object({ login: z.string().optional(), type: z.string().optional() }).nullable().optional(),
 });
 
 const checkRunSchema = z.object({
@@ -505,7 +627,10 @@ export async function classifyWebhook(
   onParsed?.(parsed);
   if (
     typeof trigger === "function" &&
-    (eventName === "pull_request" || eventName === "issue_comment" || eventName === "check_run")
+    (eventName === "pull_request" ||
+      eventName === "issue_comment" ||
+      eventName === "check_run" ||
+      eventName === "pull_request_review_comment")
   ) {
     const identity = deliveryIdentityOf(parsed);
     if (identity.installationId !== null && identity.repository !== null) {
@@ -591,6 +716,9 @@ function classifyParsed(
   }
   if (eventName === "check_run") {
     return classifyCheckRun(parsed, trigger);
+  }
+  if (eventName === "pull_request_review_comment") {
+    return classifyPullRequestReviewComment(parsed, trigger.appSlug);
   }
   return { kind: "ignore", reason: `event ${eventName} is not whitelisted` };
 }
@@ -781,7 +909,7 @@ function classifyIssueComment(
     return authorIgnore;
   }
   const body = comment?.body ?? "";
-  if (!bodyMentionsApp(body, appSlug)) {
+  if (findStandaloneMention(body, appSlug) === null) {
     return { kind: "ignore", reason: MENTION_MISS_REASON };
   }
   if (sender?.type === "Bot") {
@@ -816,6 +944,64 @@ function classifyIssueComment(
     },
     installationAccount,
     accountAuthoritative: false,
+  };
+}
+
+function classifyPullRequestReviewComment(parsed: unknown, appSlug: string): WebhookOutcome {
+  if (parsed === null) {
+    return { kind: "reject", status: 400, reason: "invalid JSON body" };
+  }
+  const result = pullRequestReviewCommentSchema.safeParse(parsed);
+  if (!result.success) {
+    return { kind: "reject", status: 400, reason: "pull_request_review_comment payload failed validation" };
+  }
+  const { action, installation, repository, pull_request, comment, sender } = result.data;
+  if (action !== "created") {
+    return { kind: "ignore", reason: `pull_request_review_comment action ${action} is not whitelisted` };
+  }
+  const installationId = installation?.id;
+  const owner = repository?.owner.login;
+  const repo = repository?.name;
+  const prNumber = pull_request?.number;
+  const commentId = comment?.id;
+  if (
+    installationId === undefined ||
+    owner === undefined ||
+    repo === undefined ||
+    prNumber === undefined ||
+    commentId === undefined
+  ) {
+    return { kind: "reject", status: 400, reason: "pull_request_review_comment payload missing required fields" };
+  }
+  const inReplyToId = comment?.in_reply_to_id;
+  if (typeof inReplyToId !== "number" || !Number.isInteger(inReplyToId) || inReplyToId <= 0) {
+    return { kind: "ignore", reason: "review comment is not a reply to another comment" };
+  }
+  const senderLogin = sender?.login ?? "";
+  if (sender?.type === "Bot" || (senderLogin !== "" && BOT_LOGIN.test(senderLogin))) {
+    return { kind: "ignore", reason: "review comment sent by a bot (self-comment loop guard)" };
+  }
+  if (senderLogin === "") {
+    return { kind: "ignore", reason: "review comment sender login is missing" };
+  }
+  const feedback = parseInlineFeedbackInstruction(comment?.body ?? "", appSlug);
+  if (feedback === null) {
+    return { kind: "ignore", reason: "review comment does not carry a recognized feedback instruction" };
+  }
+  return {
+    kind: "inline_feedback",
+    installationId,
+    owner,
+    repo,
+    prNumber,
+    commentId,
+    inReplyToId,
+    senderLogin,
+    authorAssociation: comment?.author_association ?? null,
+    prAuthorLogin: pull_request?.user?.login ?? null,
+    repoOwnerLogin: owner,
+    signal: feedback.signal,
+    note: feedback.note,
   };
 }
 
