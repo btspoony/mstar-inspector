@@ -1157,3 +1157,132 @@ describe("/mcp tools", () => {
     }
   });
 });
+
+function seedSubscription(db: TestD1, workspaceId: string, planId: string): void {
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (workspace_id, plan_id, status, created_at, updated_at, current_period_end)
+       VALUES (?, ?, 'active', '2026-10-24T00:00:00.000Z', '2026-10-24T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`,
+    )
+    .run(workspaceId, planId);
+}
+
+describe("/mcp SaaS plan gating", () => {
+  const SAAS: Partial<Env> = { DEPLOYMENT_MODE: "saas" };
+
+  function lastUsedAtOf(db: TestD1, tokenId: string): string | null {
+    const row = db.raw
+      .query("SELECT last_used_at FROM workspace_mcp_tokens WHERE id = ?")
+      .get(tokenId);
+    if (row === null || typeof row !== "object" || !("last_used_at" in row)) return null;
+    return typeof row.last_used_at === "string" ? row.last_used_at : null;
+  }
+
+  async function expectRequiresPro(res: Response, label: string): Promise<void> {
+    expect(res.status, label).toBe(403);
+    expect(res.headers.get("www-authenticate"), label).toBeNull();
+    expect(res.headers.get("content-type") ?? "", label).toContain("application/json");
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body, label).toEqual({ error: "mcp_requires_pro" });
+    expect(body, label).not.toHaveProperty("result");
+    expect(body, label).not.toHaveProperty("jsonrpc");
+  }
+
+  test("saas free workspace is refused before JSON-RPC parsing or tool execution", async () => {
+    const db = fixture();
+    seedSubscription(db, WORKSPACE_B, "free");
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+
+    for (const [label, secret] of [
+      ["no subscription", tokenA.secret],
+      ["free subscription", tokenB.secret],
+    ] as const) {
+      const ping = await postMcp(
+        db,
+        secret,
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { env: SAAS },
+      );
+      await expectRequiresPro(ping, `${label} ping`);
+
+      const list = await postMcp(
+        db,
+        secret,
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+        { env: SAAS },
+      );
+      await expectRequiresPro(list, `${label} tools/list`);
+
+      const call = await postMcp(
+        db,
+        secret,
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_repositories", arguments: {} } },
+        { env: SAAS },
+      );
+      await expectRequiresPro(call, `${label} tools/call`);
+    }
+    expect(lastUsedAtOf(db, tokenA.id)).toBeNull();
+    expect(lastUsedAtOf(db, tokenB.id)).toBeNull();
+  });
+
+  test("saas pro and unlimited workspaces keep normal JSON-RPC responses", async () => {
+    const db = fixture();
+    seedSubscription(db, WORKSPACE_A, "pro");
+    seedSubscription(db, WORKSPACE_B, "unlimited");
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const tokenB = await mintToken(db, WORKSPACE_B);
+
+    for (const [label, secret] of [
+      ["pro", tokenA.secret],
+      ["unlimited", tokenB.secret],
+    ] as const) {
+      const res = await postMcp(
+        db,
+        secret,
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { env: SAAS },
+      );
+      expect(res.status, label).toBe(200);
+      const body = (await res.json()) as RpcBody;
+      expect(body.jsonrpc, label).toBe("2.0");
+      expect(body.result, label).toEqual({});
+    }
+    expect(typeof lastUsedAtOf(db, tokenA.id)).toBe("string");
+    expect(typeof lastUsedAtOf(db, tokenB.id)).toBe("string");
+  });
+
+  test("downgrading pro to free rejects the same existing token on the next request", async () => {
+    const db = fixture();
+    seedSubscription(db, WORKSPACE_A, "pro");
+    const token = await mintToken(db, WORKSPACE_A);
+    const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
+
+    const before = await postMcp(db, token.secret, ping, { env: SAAS });
+    expect(before.status).toBe(200);
+    expect(typeof lastUsedAtOf(db, token.id)).toBe("string");
+
+    const staleAt = "2026-12-22T10:00:00.000Z";
+    db.raw
+      .prepare("UPDATE workspace_mcp_tokens SET last_used_at = ? WHERE id = ?")
+      .run(staleAt, token.id);
+    db.raw
+      .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?")
+      .run(WORKSPACE_A);
+
+    const after = await postMcp(db, token.secret, ping, { env: SAAS });
+    await expectRequiresPro(after, "after downgrade");
+    expect(lastUsedAtOf(db, token.id)).toBe(staleAt);
+  });
+
+  test("self-hosted workspace with a free subscription is exempt", async () => {
+    const db = fixture();
+    seedSubscription(db, WORKSPACE_A, "free");
+    const token = await mintToken(db, WORKSPACE_A);
+
+    const res = await postMcp(db, token.secret, { jsonrpc: "2.0", id: 1, method: "ping" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as RpcBody;
+    expect(body.result).toEqual({});
+  });
+});

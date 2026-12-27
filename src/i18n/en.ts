@@ -1329,6 +1329,10 @@ export const en = {
     mcpTokensMintFailed: "Could not create token — try again.",
     mcpTokensLimitReached:
       "Active token limit reached (10). Revoke an unused token before creating another.",
+    mcpTokensProLockNotice:
+      "Remote MCP is a Pro feature. Upgrade to Pro to create new tokens; existing tokens can still be revoked below.",
+    mcpTokensUpgradeAction: "Upgrade to Pro",
+    mcpTokensRequiresPro: "Remote MCP requires a Pro plan. Upgrade to Pro to create new MCP tokens.",
     mcpTokensRevokeFailed: "Could not revoke token — try again.",
     deleteHeading: "Delete workspace",
     deleteDescription: "Permanently removes this workspace and all its data (owner only).",

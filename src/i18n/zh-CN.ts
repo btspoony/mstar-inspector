@@ -1239,6 +1239,10 @@ export const zhCN: WorkspaceDictionary = {
     mcpTokensRevokeConfirmHint: "确定撤销 {label}？使用此令牌的客户端将立即失去访问权限。",
     mcpTokensMintFailed: "无法创建令牌，请重试。",
     mcpTokensLimitReached: "已达到有效令牌上限（10 个），请先撤销一个不再使用的令牌。",
+    mcpTokensProLockNotice:
+      "Remote MCP 是 Pro 专属功能。升级到 Pro 即可创建新令牌；现有令牌仍可在下方撤销。",
+    mcpTokensUpgradeAction: "升级到 Pro",
+    mcpTokensRequiresPro: "Remote MCP 需要 Pro 套餐。请升级到 Pro 后再创建新的 MCP 令牌。",
     mcpTokensRevokeFailed: "无法撤销令牌，请重试。",
     deleteHeading: "删除工作区",
     deleteDescription: "永久移除本工作区及全部内容（仅所有者可操作）。",

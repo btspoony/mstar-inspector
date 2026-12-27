@@ -128,12 +128,15 @@ function findButton(root: Element | null | undefined, text: string): HTMLButtonE
 
 async function mountConfig(options: {
   locale?: SpaBoot["locale"];
+  deploymentMode?: SpaBoot["deploymentMode"];
   memberships?: NonNullable<SpaBoot["memberships"]>;
 } = {}) {
-  const { locale = "en", memberships = baseBoot.memberships } = options;
+  const { locale = "en", deploymentMode = baseBoot.deploymentMode, memberships = baseBoot.memberships } =
+    options;
   clearQueryCache();
-  const activeBoot: SpaBoot = { ...baseBoot, locale, memberships };
+  const activeBoot: SpaBoot = { ...baseBoot, locale, deploymentMode, memberships };
   const { win, cleanup } = installDom(`http://localhost${PATH}`);
+  (win as unknown as { __BOOT__?: SpaBoot }).__BOOT__ = activeBoot;
   const raw = win.document.createElement("div");
   win.document.body.appendChild(raw);
   const container = raw as unknown as Element;
@@ -415,6 +418,166 @@ describe("workspace MCP tokens row", () => {
         t("en", "workspace.mcpTokensLimitReached"),
       );
       expect(page.row()?.querySelector('[data-slot="mcp-token-secret"]')).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("mcp_allowed false shows Pro lock and upgrade link, hides mint form, and keeps legacy revoke working", async () => {
+    const updatedToken = { ...ACTIVE_TOKEN, revokedAt: "2026-12-27T10:00:00.000Z" };
+    const fetchStub = stubFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")) {
+        return json({ tokens: [ACTIVE_TOKEN], mcp_allowed: false, plan_id: "free" });
+      }
+      if (call.method === "DELETE" && call.url.endsWith(`/api/settings/mcp-tokens/${ACTIVE_TOKEN.id}`)) {
+        return json({ token: updatedToken });
+      }
+      return undefined;
+    });
+    const page = await mountConfig();
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+
+      const lock = page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]');
+      expect(lock?.textContent).toContain(t("en", "workspace.mcpTokensProLockNotice"));
+      const upgradeLink = lock?.querySelector("a");
+      expect(upgradeLink?.textContent).toBe(t("en", "workspace.mcpTokensUpgradeAction"));
+      expect(upgradeLink?.getAttribute("href")).toBe("/dashboard/ws_acme/settings?tab=plan-usage");
+      expect(page.labelInput()).toBeNull();
+      expect(page.row()?.querySelector("form")).toBeNull();
+
+      const items = [...(page.row()?.querySelectorAll("li[data-token-id]") ?? [])];
+      expect(items).toHaveLength(1);
+      expect(items[0]?.textContent).toContain("Laptop CLI");
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRevokeAction")));
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRevokeConfirm")));
+
+      expect(fetchStub.calls.filter((call) => call.method === "DELETE")).toHaveLength(1);
+      expect(page.row()?.textContent).toContain(t("en", "workspace.mcpTokensStatusRevoked"));
+      expect(page.row()?.textContent).not.toContain(t("en", "workspace.mcpTokensStatusActive"));
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("SaaS Free boot shows Pro lock on mount before loading tokens and links to Plan & Usage", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig({
+      deploymentMode: "saas",
+      memberships: [{ ...baseBoot.memberships![0]!, planId: "free", plan: "Free" }],
+    });
+    try {
+      const lock = page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]');
+      expect(lock).not.toBeNull();
+      expect(lock?.textContent).toContain(t("en", "workspace.mcpTokensProLockNotice"));
+      expect(lock?.querySelector("a")?.getAttribute("href")).toBe(
+        "/dashboard/ws_acme/settings?tab=plan-usage",
+      );
+      expect(page.labelInput()).toBeNull();
+      expect(page.row()?.querySelector("form")).toBeNull();
+      expect(
+        fetchStub.calls.filter(
+          (call) => call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens"),
+        ),
+      ).toEqual([]);
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("SaaS Pro boot shows mint form on mount before loading tokens", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig({
+      deploymentMode: "saas",
+      memberships: [{ ...baseBoot.memberships![0]!, planId: "pro", plan: "Pro" }],
+    });
+    try {
+      expect(page.labelInput()).not.toBeNull();
+      expect(page.row()?.querySelector("form")).not.toBeNull();
+      expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("mcp_allowed true keeps mint form visible and lock notice absent", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ tokens: [], mcp_allowed: true, plan_id: "pro" })
+        : undefined,
+    );
+    const page = await mountConfig();
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      expect(page.labelInput()).not.toBeNull();
+      expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("legacy GET response without mcp_allowed defaults to allowed mint form", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ tokens: [] })
+        : undefined,
+    );
+    const page = await mountConfig();
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      expect(page.labelInput()).not.toBeNull();
+      expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("POST 403 mcp_requires_pro shows Pro-required error and no secret box", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "POST" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ error: "mcp_requires_pro" }, 403)
+        : undefined,
+    );
+    const page = await mountConfig();
+    try {
+      await typeInput(page.win, page.labelInput(), "Laptop CLI");
+      await submit(page.win, page.labelInput()?.closest("form") ?? null);
+      expect(page.row()?.querySelector('[data-slot="mcp-token-mint-error"]')?.textContent).toBe(
+        t("en", "workspace.mcpTokensRequiresPro"),
+      );
+      expect(page.row()?.querySelector('[data-slot="mcp-token-secret"]')).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("locked notice and upgrade label switch EN to ZH without refetching", async () => {
+    const fetchStub = stubFetch((call) =>
+      call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ tokens: [], mcp_allowed: false, plan_id: "free" })
+        : undefined,
+    );
+    const page = await mountConfig({ locale: "en" });
+    try {
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')?.textContent).toContain(
+        t("en", "workspace.mcpTokensProLockNotice"),
+      );
+
+      await page.rerender("zh_CN");
+      const lock = page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]');
+      expect(lock?.textContent).toContain(t("zh_CN", "workspace.mcpTokensProLockNotice"));
+      expect(lock?.querySelector("a")?.textContent).toBe(t("zh_CN", "workspace.mcpTokensUpgradeAction"));
+      expect(
+        fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens") && call.method === "GET"),
+      ).toHaveLength(1);
     } finally {
       await page.close();
       fetchStub.restore();
