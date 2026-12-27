@@ -59,14 +59,14 @@ describe("gitops command builders", () => {
     );
     expect(repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", sha)).toBe(
       shellCommand(
-        `out=$(gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq '.content') || exit $?; printf '%s' "$out" | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
+        `out=$(gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq '.content') || exit $?; printf '%s' "$out" | tr -d '\\n' | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
       ),
     );
     expect(REPO_BASE_RULES_MAX_BYTES).toBe(16_000);
     expect(REPO_BASE_RULES_BASE64_MAX_CHARS).toBe(21_336);
   });
 
-  test("repoBaseRulesContentCommand propagates gh's exit status and caps stdout at the base64 bound plus one", async () => {
+  test("repoBaseRulesContentCommand propagates gh's exit status, strips base64 line wraps, and caps stdout at the base64 bound plus one", async () => {
     const dir = await mkdtemp(join(tmpdir(), "mstar-base-rules-content-"));
     try {
       await Bun.write(
@@ -93,7 +93,16 @@ describe("gitops command builders", () => {
       expect(ok.stdout).toBe("QUJD");
 
       const cap = REPO_BASE_RULES_BASE64_MAX_CHARS + 1;
-      await Bun.write(answer, "A".repeat(cap + 100));
+      const wrap60 = (value: string) => value.replace(/(.{60})/g, "$1\n");
+      const nearCap = Buffer.from("😀".repeat(4_000)).toString("base64");
+      expect(Buffer.byteLength("😀".repeat(4_000))).toBe(16_000);
+      expect(nearCap.length).toBe(REPO_BASE_RULES_BASE64_MAX_CHARS);
+      await Bun.write(answer, wrap60(nearCap));
+      const accepted = await run({ GH_EXIT: "0", GH_ANSWER_FILE: answer });
+      expect(accepted.exitCode).toBe(0);
+      expect(accepted.stdout).toBe(nearCap);
+
+      await Bun.write(answer, wrap60("A".repeat(cap + 500)));
       const capped = await run({ GH_EXIT: "0", GH_ANSWER_FILE: answer });
       expect(capped.exitCode).toBe(0);
       expect(capped.stdout.length).toBe(cap);

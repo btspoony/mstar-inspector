@@ -280,9 +280,11 @@ export function repoBaseRulesSizeCommand(
  * Base64 content of one allowlisted repo-base rules file at the resolved base
  * SHA. `gh api` runs in a command substitution so a non-zero exit propagates
  * before any output is emitted (POSIX `/bin/sh` has no pipefail); the shell
- * caps the stream at the base64 bound plus one probe byte, so a file that grew
- * after the size check cannot stream unbounded data into Worker memory. The
- * caller strips whitespace and treats any overflow as oversized, failing open.
+ * strips the Contents API's base64 line wraps before capping the stream at the
+ * base64 bound plus one probe byte, so the cap counts base64 characters only
+ * and a file that grew after the size check cannot stream unbounded data into
+ * Worker memory. The caller strips whitespace and treats any overflow as
+ * oversized, failing open.
  */
 export function repoBaseRulesContentCommand(
   owner: string,
@@ -296,7 +298,7 @@ export function repoBaseRulesContentCommand(
     throw new Error(`unsafe base sha for shell interpolation: ${JSON.stringify(sha)}`);
   }
   return shellCommand(
-    `out=$(gh api 'repos/${owner}/${repo}/contents/${path}?ref=${sha}' --jq '.content') || exit $?; printf '%s' "$out" | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
+    `out=$(gh api 'repos/${owner}/${repo}/contents/${path}?ref=${sha}' --jq '.content') || exit $?; printf '%s' "$out" | tr -d '\\n' | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
   );
 }
 

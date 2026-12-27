@@ -339,6 +339,36 @@ describe("fetchRepoBaseRules", () => {
     expect(decodedOver.calls).toHaveLength(3);
   });
 
+  test("accepts a line-wrapped base64 near-cap payload and rejects a wrapped overflow", async () => {
+    const wrap60 = (value: string) => value.replace(/(.{60})/g, "$1\n");
+    const nearCap = b64("😀".repeat(4_000));
+    expect(Buffer.byteLength("😀".repeat(4_000))).toBe(REPO_BASE_RULES_MAX_BYTES);
+    expect(nearCap.length).toBe(REPO_BASE_RULES_BASE64_MAX_CHARS);
+    const accepted = harness(
+      filesHandler({
+        ".mstar-inspector.md": {
+          size: { stdout: `${REPO_BASE_RULES_MAX_BYTES}\n` },
+          content: { stdout: wrap60(nearCap) },
+        },
+      }),
+    );
+    const acceptedResult = await accepted.result;
+    expect(acceptedResult?.repoBaseRulesPath).toBe(".mstar-inspector.md");
+    expect(acceptedResult?.repoBaseRules.length).toBeGreaterThan(0);
+
+    const overflow = harness(
+      filesHandler({
+        ".mstar-inspector.md": {
+          size: { stdout: "10\n" },
+          content: { stdout: wrap60("A".repeat(REPO_BASE_RULES_BASE64_MAX_CHARS + 1)) },
+        },
+        ".github/mstar-inspector.md": { size: { stdout: "1\n" }, content: { stdout: b64("never") } },
+      }),
+    );
+    expect(await overflow.result).toBeUndefined();
+    expect(overflow.calls).toHaveLength(3);
+  });
+
   test("fails open immediately on invalid base64, invalid UTF-8, or a content API error", async () => {
     for (const content of [
       { stdout: "!!!not-base64!!!" },
