@@ -46,6 +46,7 @@ import {
   setMaintenance,
   setPreemptionGraceMs,
   setProAppLimit,
+  setPublicOrigin,
   setRecheckAssignmentMaxBytes,
   setReviewSignalSettings,
   setSeatSettings,
@@ -76,6 +77,7 @@ import {
   type MultiPushStrategy,
   type PreemptionGraceConfig,
   type ProAppLimitConfig,
+  type PublicOriginConfig,
   type QueueBacklog,
   type RecheckAssignmentConfig,
   type ReviewsRunningAnswer,
@@ -151,6 +153,17 @@ const LLM_PROXY_POLICY_FIELD_KEYS: Record<LlmProxyPolicyField["key"], Dictionary
 };
 function multiPushStrategyLabel(locale: Locale, strategy: MultiPushStrategy): string {
   return t(locale, MULTI_PUSH_STRATEGY_KEYS[strategy]);
+}
+/** Empty disables the badge; otherwise a canonical https:// origin with no trailing slash. */
+function publicOriginValid(value: string): boolean {
+  if (value === "") return true;
+  if (!value.startsWith("https://") || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.origin === value;
+  } catch {
+    return false;
+  }
 }
 const REVIEWS_UNREADABLE_KEYS: Record<string, DictionaryKey> = {
   maintenance: "admin.runtime.reviewsAnswerUnreadableMaintenance",
@@ -474,6 +487,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const [drainCushionDraft, setDrainCushionDraft] = useState<string | null>(null);
   const [checkProgressDraft, setCheckProgressDraft] = useState<string | null>(null);
   const [proLimitDraft, setProLimitDraft] = useState<string | null>(null);
+  const [publicOriginDraft, setPublicOriginDraft] = useState<string | null>(null);
   const [freeSharedBotAllowedTarget, setFreeSharedBotAllowedTarget] = useState<boolean | null>(null);
   const [llmProxyEnabledTarget, setLlmProxyEnabledTarget] = useState<boolean | null>(null);
   const [llmProxyPolicyDraft, setLlmProxyPolicyDraft] = useState<
@@ -507,6 +521,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
   const drainCushionSignal = useSaveSignal();
   const checkProgressSignal = useSaveSignal();
   const proLimitSignal = useSaveSignal();
+  const publicOriginSignal = useSaveSignal();
   const freeSharedBotAllowedSignal = useSaveSignal();
   const llmProxyEnabledSignal = useSaveSignal();
   const llmProxyPolicySignal = useSaveSignal();
@@ -536,6 +551,7 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       | "drainCushion"
       | "checkProgress"
       | "proAppLimit"
+      | "publicOrigin"
       | "freeSharedBotAllowed"
       | "llmProxyEnabled"
       | "llmProxyPolicy"
@@ -1186,6 +1202,42 @@ export function RuntimePage({ locale }: { locale: Locale }) {
       setBusy(false);
     }
   }
+  async function onSavePublicOrigin(
+    event: SubmitEvent<HTMLFormElement>,
+    stored: PublicOriginConfig,
+  ): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const next = (publicOriginDraft ?? (stored.value ?? "")).trim();
+    if (!publicOriginValid(next)) return;
+    setBusy(true);
+    setNotice(null);
+    publicOriginSignal.start();
+    try {
+      const saved = await setPublicOrigin(next === "" ? null : next, stored.default);
+      update((data) => ({ ...data, publicOrigin: saved }));
+      setPublicOriginDraft(null);
+      setNotice({
+        kind: "success",
+        message: t(locale, "admin.runtime.publicOriginSaved"),
+        source: "publicOrigin",
+      });
+      publicOriginSignal.succeed();
+    } catch (error) {
+      const generic = t(locale, "admin.runtime.publicOriginFailed");
+      setNotice({
+        kind: "error",
+        message:
+          error instanceof AdminWriteError
+            ? `${generic} ${t(locale, "admin.refusalDetail", { detail: error.message })}`
+            : generic,
+        source: "publicOrigin",
+      });
+      publicOriginSignal.fail();
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onSaveFreeSharedBotAllowed(
     stored: FreeSharedBotAllowedConfig,
     value: boolean,
@@ -1593,6 +1645,9 @@ export function RuntimePage({ locale }: { locale: Locale }) {
           const drainCushion = data.drainCushion;
           const checkProgress = data.checkProgress;
           const proAppLimit = data.proAppLimit;
+          const publicOrigin = data.publicOrigin;
+          const publicOriginInput = publicOriginDraft ?? (publicOrigin?.value ?? "");
+          const publicOriginInputValid = publicOriginValid(publicOriginInput.trim());
           const freeSharedBotAllowed = data.freeSharedBotAllowed;
           const llmProxyEnabled = data.llmProxyEnabled;
           const llmProxyPolicy = data.llmProxyPolicy;
@@ -2074,6 +2129,62 @@ export function RuntimePage({ locale }: { locale: Locale }) {
                     {t(locale, "admin.runtime.proAppLimitCurrent", { value: proAppLimit.value })}
                   </p>
                 )}
+              </CardContent>
+            </SectionCard>
+            )}
+            {publicOrigin === null ? null : (
+            <SectionCard tier="secondary">
+              <CardHeader>
+                <SectionCardTitle>{t(locale, "admin.runtime.publicOriginTitle")}</SectionCardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  {t(locale, "admin.runtime.publicOriginDescription")}
+                </p>
+                {notice?.source === "publicOrigin" ? (
+                  <CardOutcome notice={notice} status={publicOriginSignal.status} />
+                ) : null}
+                <form
+                  className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => void onSavePublicOrigin(event, publicOrigin)}
+                >
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    <label className="text-sm font-medium" htmlFor="public-origin">
+                      {t(locale, "admin.runtime.publicOriginLabel")}
+                    </label>
+                    <Input
+                      id="public-origin"
+                      type="text"
+                      inputMode="url"
+                      className="w-full max-w-md"
+                      autoComplete="off"
+                      placeholder="https://inspector.mstar.page"
+                      value={publicOriginInput}
+                      onChange={(event) => setPublicOriginDraft(event.target.value)}
+                    />
+                  </div>
+                  <Button
+                    type="submit"
+                    disabled={busy || !publicOriginInputValid}
+                    status={publicOriginSignal.status === "idle" ? undefined : publicOriginSignal.status}
+                  >
+                    {t(locale, "admin.runtime.publicOriginSave")}
+                  </Button>
+                  <SaveInFlight show={publicOriginSignal.status === "loading"} locale={locale} />
+                </form>
+                {!publicOriginInputValid ? (
+                  <p role="alert" className="mt-2 text-xs text-destructive">
+                    {t(locale, "admin.runtime.publicOriginInvalid")}
+                  </p>
+                ) : null}
+                <p className="mt-2 text-xs text-muted-foreground" data-public-origin="current">
+                  {t(locale, "admin.runtime.publicOriginCurrent", {
+                    value: publicOrigin.value ?? t(locale, "admin.runtime.publicOriginDisabled"),
+                  })}{" "}
+                  {t(locale, "admin.runtime.publicOriginDefault", {
+                    value: publicOrigin.default ?? t(locale, "admin.runtime.publicOriginDisabled"),
+                  })}
+                </p>
               </CardContent>
             </SectionCard>
             )}

@@ -730,6 +730,17 @@ export const zhCN: WorkspaceDictionary = {
     timelineFailureNoStage: "审查失败",
     timelineFirstSeen: "PR 出现",
     timelineHidden: "更早事件未显示：{count} 条",
+    rerunAction: "重新审查",
+    rerunBannerTitle: "重新审查当前提交？",
+    rerunBillingDisclosure:
+      "重新审查会开启新一轮审查，并按照当前计费策略消耗工作区的审查配额和 Credits。恢复未完成的发布不会产生新的模型费用。",
+    rerunConfirmButton: "确认重新审查",
+    rerunRefusedComment:
+      "你没有权限在此处重新审查。如需重新审查，请在 GitHub 的拉取请求评论中提及机器人。",
+    rerunRefused: "你没有权限重新审查此拉取请求。",
+    rerunAlreadyRunning: "此提交已有一项审查正在运行。",
+    rerunStarting: "正在启动重新审查。",
+    rerunFailed: "无法启动重新审查。请确认审查已启用后重试。",
   },
   insights: {
     heading: "审查健康",
@@ -1186,6 +1197,13 @@ export const zhCN: WorkspaceDictionary = {
     botPrPolicyRetry: "重试",
     botPrPolicySaved: "Bot PR 审查策略已更新。",
     botPrPolicySaveFailed: "Bot PR 审查策略保存失败，请重试。",
+    rerunBadgeHeading: "公开仓库重跑徽标",
+    rerunBadgeDescription:
+      "在 GitHub 审查评论中显示一个静态链接，打开此工作区的重新审查确认页。",
+    rerunBadgeSuppressLabel: "在公开仓库中隐藏重跑徽标",
+    rerunBadgeLoadFailed: "无法加载重跑徽标设置。",
+    rerunBadgeSaveFailed: "无法保存重跑徽标设置，请重试。",
+    rerunBadgeSaved: "重跑徽标设置已更新。",
     mcpTokensHeading: "MCP 访问令牌",
     mcpTokensDescription:
       "创建只读令牌，供 MCP 客户端查询本工作区的仓库、拉取请求、审查发现与质量洞察。",

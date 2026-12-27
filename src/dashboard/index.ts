@@ -9245,7 +9245,30 @@ type LedgerGate = () => Promise<
 const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) => {
   c.header("Cache-Control", "private, no-store");
   const gate = await gateOf();
-  if (!gate.ok) return gate.response;
+  if (!gate.ok) {
+    // A non-manager opening a rerun badge link lands on the PR detail route and gets
+    // the immediate refusal banner; carry the comment-route hint on that 403 without
+    // touching the manager read's D1 budget.
+    if (gate.response.status !== 403) return gate.response;
+    const member = await requireMember(c);
+    if (!member.ok) return gate.response;
+    const number = pullRequestNumberOf(c);
+    const owner = c.req.param("owner") ?? "";
+    const repo = c.req.param("repo") ?? "";
+    const targetIdParam = c.req.param("targetId") ?? null;
+    const ledger =
+      number === null
+        ? null
+        : await rerunLedgerRow(member.db, member.scope.workspaceId, targetIdParam, owner, repo, number);
+    const authorLogin = ledger !== null && ledger !== "ambiguous" ? ledger.authorLogin : null;
+    return c.json(
+      {
+        error: "forbidden",
+        can_use_comment_trigger: canUseCommentTrigger(member.session.login, authorLogin, owner),
+      },
+      403,
+    );
+  }
   const number = pullRequestNumberOf(c);
   if (number === null) return c.json({ error: "unknown pull request" }, 404);
   const owner = c.req.param("owner") ?? "";

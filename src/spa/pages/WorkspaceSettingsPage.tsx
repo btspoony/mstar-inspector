@@ -17,6 +17,7 @@ import { WorkspaceBillingTab } from "./WorkspaceBillingTab";
 import { WorkspaceNameCard } from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 import { WorkspaceMcpTokensRow } from "./WorkspaceMcpTokensRow";
+import { WorkspaceRerunBadgeRow } from "./WorkspaceRerunBadgeRow";
 
 export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration";
 
@@ -515,6 +516,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                       }
                     />
                     <WorkspaceBotPrPolicyRow locale={boot.locale} workspaceRef={ref} />
+                    <WorkspaceRerunBadgeRow locale={boot.locale} workspaceRef={ref} />
                     <WorkspaceMcpTokensRow locale={boot.locale} workspaceRef={ref} />
                   </section>
                   {isOwner ? (

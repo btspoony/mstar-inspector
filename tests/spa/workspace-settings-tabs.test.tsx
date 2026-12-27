@@ -724,7 +724,7 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("opening Configuration triggers only the bot-PR policy read once plan usage has loaded", async () => {
+  test("opening Configuration triggers the settings row reads once plan usage has loaded", async () => {
     const calls: string[] = [];
     const page = await mountPage("en", { calls });
     try {
@@ -733,7 +733,12 @@ describe("workspace settings tabs", () => {
       expect(countAfterPlan).toBeGreaterThan(0);
 
       await click(page.win, pageTabs(page.container)[2]);
-      expect(calls.slice(countAfterPlan)).toEqual(["/dashboard/ws_acme/api/settings/bot-pr-policy"]);
+      expect(calls.slice(countAfterPlan).sort()).toEqual(
+        [
+          "/dashboard/ws_acme/api/settings/bot-pr-policy",
+          "/dashboard/ws_acme/api/settings/rerun-badge",
+        ].sort(),
+      );
 
       const countAfterConfig = calls.length;
       await click(page.win, pageTabs(page.container)[0]);

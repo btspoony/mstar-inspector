@@ -100,6 +100,18 @@ export const enAdmin = {
       proAppLimitCurrent: "Effective for new Apps: {value}.",
       proAppLimitUnreadable:
         "The stored Pro App cap could not be read, so the documented default is in use. Entering a value in range saves a new one, and retrying the read re-checks the row.",
+      publicOriginTitle: "Public origin",
+      publicOriginDescription:
+        "The https:// origin (without a trailing slash) used for rerun badge links in GitHub review comments. Leave empty to disable the badge links.",
+      publicOriginLabel: "Public origin URL",
+      publicOriginSave: "Save",
+      publicOriginSaved: "Saved.",
+      publicOriginFailed: "Could not change the public origin.",
+      publicOriginInvalid:
+        "Enter a valid https:// origin without a path, query, fragment or trailing slash, or leave it empty to disable.",
+      publicOriginCurrent: "Effective value: {value}.",
+      publicOriginDefault: "Deployment default: {value}.",
+      publicOriginDisabled: "Disabled (no badge links)",
       freeSharedBotAllowedTitle: "Free shared bot",
       freeSharedBotAllowedDescription:
         "Whether workspaces on the Free plan may review through the platform's shared bot. A change is stored here and applies without a deploy.",

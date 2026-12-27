@@ -354,6 +354,7 @@ export type RuntimeConfig = {
   workspaceConcurrency: WorkspaceConcurrencyConfig | null;
   multiPush: MultiPushConfig | null;
   proAppLimit: ProAppLimitConfig | null;
+  publicOrigin: PublicOriginConfig | null;
   freeSharedBotAllowed: FreeSharedBotAllowedConfig | null;
   llmProxyEnabled: LlmProxyEnabledConfig | null;
   llmProxyPolicy: LlmProxyPolicyConfig | null;
@@ -424,6 +425,25 @@ function parseProAppLimit(row: Json): ProAppLimitConfig | null {
     min: num(limit, "min"),
     max: num(limit, "max"),
     degraded: bool(limit, "degraded"),
+  };
+}
+export type PublicOriginConfig = {
+  value: string | null;
+  default: string | null;
+};
+function parsePublicOrigin(row: Json): PublicOriginConfig | null {
+  const raw = row.publicOrigin;
+  if (raw === undefined || raw === null) return null;
+  const group = map(raw, "runtime publicOrigin");
+  if (group.value !== null && typeof group.value !== "string") {
+    throw new Error("admin API: runtime publicOrigin value is not a string");
+  }
+  if (group.default !== null && group.default !== undefined && typeof group.default !== "string") {
+    throw new Error("admin API: runtime publicOrigin default is not a string");
+  }
+  return {
+    value: group.value === null ? null : (group.value as string),
+    default: group.default === null || group.default === undefined ? null : (group.default as string),
   };
 }
 function parseFreeSharedBotAllowed(row: Json): FreeSharedBotAllowedConfig | null {
@@ -802,6 +822,7 @@ export async function readRuntime(): Promise<RuntimeConfig> {
     workspaceConcurrency: parseWorkspaceConcurrency(body),
     multiPush: parseMultiPush(body),
     proAppLimit: parseProAppLimit(body),
+    publicOrigin: parsePublicOrigin(body),
     freeSharedBotAllowed: parseFreeSharedBotAllowed(body),
     llmProxyEnabled: parseLlmProxyEnabled(body),
     llmProxyPolicy: parseLlmProxyPolicyConfig(body),
@@ -999,6 +1020,22 @@ export async function setProAppLimit(value: number): Promise<number> {
     return typeof answer.proAppLimit === "number" ? answer.proAppLimit : value;
   }
   return value;
+}
+/**
+ * Save `dashboard.public_origin` (`null` disables it), answering the stored group.
+ * A 2xx whose body is unreadable still landed the write, so the accepted request
+ * value stands in for the missing echo.
+ */
+export async function setPublicOrigin(
+  value: string | null,
+  fallbackDefault: string | null = null,
+): Promise<PublicOriginConfig> {
+  const answer = await write("PATCH", "/runtime", { publicOrigin: value });
+  if (typeof answer === "object" && answer !== null) {
+    const parsed = parsePublicOrigin(answer as Json);
+    if (parsed !== null) return parsed;
+  }
+  return { value, default: fallbackDefault };
 }
 /**
  * Save the Free shared-bot switch, answering the value the server stored. A 2xx
