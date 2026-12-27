@@ -6790,6 +6790,8 @@ describe("owed Check reconciliation (§7.2)", () => {
       checkAttemptId?: string | null;
       publicationId?: string | null;
       headSha?: string | null;
+      triggeredBy?: string;
+      action?: string;
     } = {},
   ): void {
     db.raw
@@ -6798,7 +6800,7 @@ describe("owed Check reconciliation (§7.2)", () => {
            (id, publication_id, trigger_id, app_id, installation_id, owner, repo, pr_number,
             head_sha, triggered_by, action, cause, create_state, check_attempt_id, alert,
             attempts, next_attempt_ms, created_ms, updated_ms)
-         VALUES (?, ?, ?, ?, 123, 'acme', 'widgets', 42, ?, 'issue_comment', 'opened',
+         VALUES (?, ?, ?, ?, 123, 'acme', 'widgets', 42, ?, ?, ?,
                  ?, ?, ?, 'no Check could be created', 0, ?, ?, ?)`,
       )
       .run(
@@ -6807,6 +6809,8 @@ describe("owed Check reconciliation (§7.2)", () => {
         triggerId,
         APP,
         fields.headSha === undefined ? SHA : fields.headSha,
+        fields.triggeredBy ?? "issue_comment",
+        fields.action ?? "opened",
         fields.cause ?? "no-adapter",
         fields.checkAttemptId === undefined || fields.checkAttemptId === null ? "not-sent" : "known",
         fields.checkAttemptId ?? null,
@@ -8155,6 +8159,48 @@ describe("owed Check reconciliation (§7.2)", () => {
     expect(row.correction_desired).toBe("success");
     expect(row.holder).toBe("check-reconcile");
     expect(debtRow(db).resolved_ms).not.toBeNull();
+  });
+
+  test("a recovered manual-rerun Check keeps its #manual:<rerun_request_id> attempt key", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db, "manual:req-1", {
+      cause: "link-failed",
+      triggeredBy: "manual_rerun",
+      action: "manual_rerun",
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.attempt_key.endsWith("#manual:req-1")).toBe(true);
+    const debt = debtRow(db, "manual:req-1");
+    expect(debt.resolved_ms).not.toBeNull();
+    expect(debt.check_attempt_id).toBe(rows[0]!.id);
+  });
+
+  test("two distinct manual reruns on the same head recover with distinct attempt keys", async () => {
+    const db = seededDb();
+    seedPublicationWithoutProof(db);
+    seedDebt(db, "manual:req-1", {
+      cause: "link-failed",
+      triggeredBy: "manual_rerun",
+      action: "manual_rerun",
+    });
+    seedDebt(db, "manual:req-2", {
+      cause: "link-failed",
+      triggeredBy: "manual_rerun",
+      action: "manual_rerun",
+    });
+    await run(db, { now: () => T0, credentials: maybeCreate(db) });
+    const rows = checkRowsForHead(db);
+    expect(rows).toHaveLength(2);
+    const keys = rows.map((row) => row.attempt_key);
+    expect(new Set(keys).size).toBe(2);
+    expect(keys.filter((key) => key.endsWith("#manual:req-1"))).toHaveLength(1);
+    expect(keys.filter((key) => key.endsWith("#manual:req-2"))).toHaveLength(1);
+    expect(debtRow(db, "manual:req-1").resolved_ms).not.toBeNull();
+    expect(debtRow(db, "manual:req-2").resolved_ms).not.toBeNull();
+    expect(debtRow(db, "manual:req-1").check_attempt_id).not.toBe(debtRow(db, "manual:req-2").check_attempt_id);
   });
 });
 

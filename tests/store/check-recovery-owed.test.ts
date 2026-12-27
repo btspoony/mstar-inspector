@@ -4,6 +4,7 @@ import {
   bindCheckRecoveryOwedCheckAttempt,
   checkRecoveryOwedId,
   listCheckRecoveryOwed,
+  manualRerunRequestIdFromTrigger,
   markCheckRecoveryOwedAttempt,
   readCheckRecoveryOwed,
   recordCheckRecoveryOwed,
@@ -145,5 +146,29 @@ describe("0149 check_recovery_owed", () => {
       publicationId: "pub-1",
       headSha: SHA,
     });
+  });
+});
+
+describe("manualRerunRequestIdFromTrigger", () => {
+  test("returns the suffix after manual: for an explicit manual rerun trigger", () => {
+    expect(manualRerunRequestIdFromTrigger("manual_rerun", "manual:req-1")).toBe("req-1");
+  });
+
+  test("returns undefined for a non-manual triggeredBy", () => {
+    expect(manualRerunRequestIdFromTrigger("issue_comment", "manual:req-1")).toBeUndefined();
+    expect(manualRerunRequestIdFromTrigger("pull_request", "comment:9001")).toBeUndefined();
+  });
+
+  test("returns undefined for a non-manual triggerId", () => {
+    expect(manualRerunRequestIdFromTrigger("manual_rerun", "comment:9001")).toBeUndefined();
+    expect(manualRerunRequestIdFromTrigger("manual_rerun", "req-1")).toBeUndefined();
+  });
+
+  test("returns undefined for an empty suffix", () => {
+    expect(manualRerunRequestIdFromTrigger("manual_rerun", "manual:")).toBeUndefined();
+  });
+
+  test("returns undefined for an undefined suffix", () => {
+    expect(manualRerunRequestIdFromTrigger("manual_rerun", "manual:undefined")).toBeUndefined();
   });
 });

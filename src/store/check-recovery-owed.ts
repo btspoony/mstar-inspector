@@ -95,6 +95,20 @@ export function checkRecoveryOwedId(appId: string, triggerId: string): string {
 }
 
 /**
+ * The manual rerun request id a recovered Check must preserve in its
+ * `#manual:<rerun_request_id>` attempt key. Only an explicit manual rerun
+ * trigger id carries one; anything else is not guessed.
+ */
+export function manualRerunRequestIdFromTrigger(
+  triggeredBy: string,
+  triggerId: string,
+): string | undefined {
+  if (triggeredBy !== "manual_rerun" || !triggerId.startsWith("manual:")) return undefined;
+  const suffix = triggerId.slice("manual:".length);
+  return suffix.length === 0 || suffix === "undefined" ? undefined : suffix;
+}
+
+/**
  * Persist the obligation an accepted trigger still carries for its Check. One
  * row per (App, trigger): a redelivery updates the observed cause and alert but
  * can never clear a `known` create state, overwrite an already known exact

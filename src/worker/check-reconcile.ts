@@ -103,6 +103,7 @@ import type { ReconcileTransport } from "./lifecycle-reconcile";
 import {
   bindCheckRecoveryOwedCheckAttempt,
   listCheckRecoveryOwed,
+  manualRerunRequestIdFromTrigger,
   markCheckRecoveryOwedAttempt,
   recordCheckRecoveryOwedRetry,
   resolveCheckRecoveryOwed,
@@ -786,6 +787,7 @@ async function reconcileRecoveryDebt(
           headSha,
           triggeredBy: debt.triggeredBy,
           action: debt.action,
+          rerunRequestId: manualRerunRequestIdFromTrigger(debt.triggeredBy, debt.triggerId),
           attemptId: plannedAttemptId,
           executionDeadlineMs: now() + CHECK_RECOVERY_LEASE_MS,
         });
