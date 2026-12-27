@@ -69,11 +69,7 @@ const tokenValue = (theme: ThemeName, name: string): string | undefined => {
 };
 
 const THEME_FIXED: Readonly<Record<string, true>> = {
-  "brand-mark-gold": true,
-  "brand-mark-navy": true,
   "chart-4": true,
-  "on-brand": true,
-  "tone-accent-solid": true,
 };
 
 const TOKEN_REF = /--([a-z][a-z0-9-]*)\)/g;
