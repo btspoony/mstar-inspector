@@ -370,6 +370,19 @@ describe("tab shell rendering (static SSR)", () => {
     expect(rootTag).toContain("gap-(--spacing-4)");
   });
 
+  test("manager line tab strip is horizontally scrollable with a narrow-viewport scroll cue", async () => {
+    await withMarkup(renderDetail(managePayload), (container) => {
+      const list = container.querySelector('[data-slot="tabs-list"]')!;
+      expect(list.className).toContain("overflow-x-auto");
+      expect(list.className).toContain("min-w-0");
+      const cue = list.parentElement?.querySelector(":scope > [data-slot='tabs-scroll-cue']") ?? null;
+      expect(cue).not.toBeNull();
+      expect(cue!.getAttribute("aria-hidden")).toBe("true");
+      expect(cue!.className).toContain("to-(--surface-page)");
+      expect(cue!.className).toContain("sm:hidden");
+    });
+  });
+
   test("a non-manager sees identity-only with no tab bar at all — absence pinned", async () => {
     const identity = renderDetail(identityPayload);
     expect(await withMarkup(identity, pageTabs)).toEqual([]);

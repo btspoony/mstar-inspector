@@ -1252,7 +1252,7 @@ export function PullRequestDetailView({
           data-slot="record-toolbar"
           className="flex flex-wrap items-center justify-between gap-(--spacing-4)"
         >
-          <TabsList variant="default" aria-label={t(locale, "pullRequests.recordsLabel")} className="min-w-0">
+          <TabsList variant="default" aria-label={t(locale, "pullRequests.recordsLabel")} className="min-w-0 max-w-full overflow-x-auto">
           <TabsTrigger
             value="findings"
             aria-label={t(locale, "pullRequests.familyTabName", {

@@ -157,7 +157,7 @@ function cardClass(active: boolean, disabled: boolean): string {
 }
 
 function activateOnKey(event: KeyboardEvent<HTMLDivElement>, disabled: boolean, action: () => void) {
-  if (disabled) return;
+  if (disabled || event.target !== event.currentTarget) return;
   if (event.key === "Enter" || event.key === " ") {
     event.preventDefault();
     action();

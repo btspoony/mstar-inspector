@@ -3572,6 +3572,25 @@ describe("repository detail page (mounted)", () => {
     }
   });
 
+  test("repository detail line tab strip is horizontally scrollable with a narrow-viewport scroll cue", async () => {
+    const view = await mountDetail(
+      (wire) => (wire.url.endsWith("/api/targets/t-1") ? wireJson(targetPayload(0)) : wireJson({}, 500)),
+    );
+    try {
+      const list = view.win.document.querySelector('[data-slot="tabs-list"]')!;
+      expect(list.className).toContain("overflow-x-auto");
+      expect(list.className).toContain("min-w-0");
+      expect(list.querySelectorAll('[role="tab"]')).toHaveLength(4);
+      const cue = list.parentElement?.querySelector(":scope > [data-slot='tabs-scroll-cue']") ?? null;
+      expect(cue).not.toBeNull();
+      expect(cue!.getAttribute("aria-hidden")).toBe("true");
+      expect(cue!.className).toContain("to-(--surface-page)");
+      expect(cue!.className).toContain("sm:hidden");
+    } finally {
+      await view.unmount();
+    }
+  });
+
   test("the draft switch saves only review_drafts from the inline editor on an explicit target", async () => {
     let draftOn = true;
     const view = await mountDetail(
