@@ -69,6 +69,7 @@ export type ChecksCreateParams = {
   head_sha: string;
   external_id: string;
   status: "queued";
+  details_url?: string;
 };
 
 /**
@@ -214,6 +215,7 @@ export type ChecksDeps = {
   getOctokit(input: { scope: Scope }): Promise<ChecksOctokit | null>;
   nowMs: () => number;
   updateBudgetMs?: number;
+  resolveDetailsUrl?: (scope: Scope) => Promise<string | undefined>;
 };
 
 /** The §7.9 adapter surface, bound to one App credential. */
@@ -398,6 +400,14 @@ async function beginCheckWith(
       return refused(`publication lease ${fence.actionKey} lapsed before the create request`);
     }
     const { scope } = identity;
+    let detailsUrl: string | undefined;
+    if (deps.resolveDetailsUrl) {
+      try {
+        detailsUrl = await deps.resolveDetailsUrl(scope);
+      } catch {
+        detailsUrl = undefined;
+      }
+    }
     const attempted = await sendRequests(
       client.client.rest.checks.create({
         owner: scope.owner,
@@ -406,6 +416,7 @@ async function beginCheckWith(
         head_sha: identity.headSha,
         external_id: identity.externalId,
         status: "queued",
+        ...(detailsUrl ? { details_url: detailsUrl } : {}),
       }),
     );
     if ("failure" in attempted.outcome) {

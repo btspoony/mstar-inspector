@@ -3,11 +3,13 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import {
+  buildDashboardPrUrl,
   buildDegradedBody,
   buildPreparedDegradedBody,
   buildPreparedReviewBody,
   buildPublicationMarker,
   buildRevalidatedSection,
+  buildRerunBadgeUrl,
   buildReviewBody,
   CLOSURE_MAX_ROWS,
   createReviewCommenter,
@@ -29,7 +31,9 @@ import {
   PublicationDispatchDrift,
   PreparedSendRejected,
   deleteDegradedCommentWithOctokit,
+  resolveDashboardPrUrlForScope,
   REVIEW_BODY_LIMIT,
+  safeDeploymentMode,
   SUMMARY_MD_LIMIT,
   TRUNCATION_MARKER,
   truncateSummary,
@@ -37,11 +41,23 @@ import {
   type ClosureRow,
   type CommenterFetch,
   type PostOctokit,
+  type RerunBadge,
 } from "../../src/pipeline/comment";
 import { FINDING_BODY_MAX, type ReviewFinding, type ReviewOutput } from "../../src/review/schema";
 import type { D1Like } from "../../src/store/types";
+import { createReviewBotsStore } from "../../src/dashboard/apps-store";
+import { PUBLIC_ORIGIN_KEY } from "../../src/dashboard/runtime-config-store";
+import type { Scope } from "../../packages/shared/src/recheck-wire";
 import { testAppPem } from "../helpers/rsa-key";
 import { sha256Hex } from "../../src/pipeline/review-threads";
+import {
+  createSeededTestD1,
+  TEST_APP_ID,
+  TEST_OWNER,
+  TEST_PR_NUMBER,
+  TEST_REPO,
+} from "../helpers/consumer-fixtures";
+import type { TestD1 } from "../store/helpers";
 
 function finding(mergeClass: ReviewFinding["mergeClass"], title: string): ReviewFinding {
   return {
@@ -3091,5 +3107,134 @@ process.stdout.write(JSON.stringify({ restStatus, authStatus, errorCalls: errorC
       errorCalls: 0,
       warnCalls: 0,
     });
+  });
+});
+
+describe("dashboard PR details URL", () => {
+  const BADGE: RerunBadge = {
+    publicOrigin: "https://reviews.example.com",
+    workspaceRef: "ws/alpha",
+    targetId: "target/alpha",
+    owner: TEST_OWNER,
+    repo: TEST_REPO,
+    prNumber: TEST_PR_NUMBER,
+  };
+  const BADGE_URL =
+    `https://reviews.example.com/dashboard/ws%2Falpha/repos/target%2Falpha` +
+    `?tab=pull-requests&pr=${TEST_OWNER}/${TEST_REPO}/${TEST_PR_NUMBER}`;
+  const SCOPE: Scope = {
+    appId: TEST_APP_ID,
+    installationId: 123,
+    owner: TEST_OWNER,
+    repo: TEST_REPO,
+    prNumber: TEST_PR_NUMBER,
+  };
+  const TARGET_ID = `target-${TEST_APP_ID}`;
+  const PR_URL =
+    `https://reviews.example.com/dashboard/default/repos/${TARGET_ID}` +
+    `?tab=pull-requests&pr=${TEST_OWNER}/${TEST_REPO}/${TEST_PR_NUMBER}`;
+
+  function setOrigin(db: TestD1, origin: string): void {
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES (?, ?, '2026-12-27T00:00:00.000Z', 'operator')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(PUBLIC_ORIGIN_KEY, origin);
+  }
+
+  function setSuppression(db: TestD1, suppress: boolean): void {
+    db.raw
+      .prepare(
+        `INSERT INTO workspace_rerun_badge_settings
+           (workspace_id, suppress_public_repo_badge, updated_by, updated_at)
+         VALUES ('default', ?, 'owner', '2026-12-27T00:00:00.000Z')
+         ON CONFLICT(workspace_id) DO UPDATE SET suppress_public_repo_badge = excluded.suppress_public_repo_badge`,
+      )
+      .run(suppress ? 1 : 0);
+  }
+
+  async function seedPrivacy(db: TestD1, repoPrivate: number | null): Promise<void> {
+    await createReviewBotsStore(db).upsertPullRequest({
+      appId: TEST_APP_ID,
+      targetId: TARGET_ID,
+      owner: TEST_OWNER,
+      repo: TEST_REPO,
+      prNumber: TEST_PR_NUMBER,
+      state: "open",
+      headSha: "0123456789abcdef0123456789abcdef01234567",
+      updatedAt: "2026-12-27T00:00:00.000Z",
+      repoPrivate,
+    });
+  }
+
+  test("builds the exact PR detail URL without rerun and delegates the rerun badge", () => {
+    expect(buildDashboardPrUrl(BADGE)).toBe(BADGE_URL);
+    expect(BADGE_URL).not.toContain("rerun=1");
+    expect(buildRerunBadgeUrl(BADGE)).toBe(`${BADGE_URL}&rerun=1`);
+  });
+
+  test("safeDeploymentMode defaults unset and invalid values to self-hosted", () => {
+    expect(safeDeploymentMode("saas")).toBe("saas");
+    expect(safeDeploymentMode("self-hosted")).toBe("self-hosted");
+    expect(safeDeploymentMode(undefined)).toBe("self-hosted");
+    expect(safeDeploymentMode("invalid")).toBe("self-hosted");
+  });
+
+  test("resolver returns undefined when public_origin is null or the active target is absent", async () => {
+    const db = await createSeededTestD1();
+    expect(await resolveDashboardPrUrlForScope(db, "self-hosted", SCOPE)).toBeUndefined();
+
+    setOrigin(db, "https://reviews.example.com");
+    expect(
+      await resolveDashboardPrUrlForScope(db, "self-hosted", { ...SCOPE, owner: "other-owner" }),
+    ).toBeUndefined();
+
+    db.raw.prepare("UPDATE review_targets SET deleted_at = datetime('now') WHERE app_id = ?").run(TEST_APP_ID);
+    expect(await resolveDashboardPrUrlForScope(db, "self-hosted", SCOPE)).toBeUndefined();
+  });
+
+  test("resolver returns the URL when suppression is off regardless of privacy", async () => {
+    const db = await createSeededTestD1();
+    setOrigin(db, "https://reviews.example.com");
+    setSuppression(db, false);
+    await seedPrivacy(db, 0);
+    expect(await resolveDashboardPrUrlForScope(db, "self-hosted", SCOPE)).toBe(PR_URL);
+  });
+
+  test("resolver fails closed when suppression is on and repo_private is 0 or NULL", async () => {
+    const publicDb = await createSeededTestD1();
+    setOrigin(publicDb, "https://reviews.example.com");
+    setSuppression(publicDb, true);
+    await seedPrivacy(publicDb, 0);
+    expect(await resolveDashboardPrUrlForScope(publicDb, "self-hosted", SCOPE)).toBeUndefined();
+
+    const unknownDb = await createSeededTestD1();
+    setOrigin(unknownDb, "https://reviews.example.com");
+    setSuppression(unknownDb, true);
+    await seedPrivacy(unknownDb, null);
+    expect(await resolveDashboardPrUrlForScope(unknownDb, "self-hosted", SCOPE)).toBeUndefined();
+  });
+
+  test("resolver returns the URL when suppression is on and repo_private is 1", async () => {
+    const db = await createSeededTestD1();
+    setOrigin(db, "https://reviews.example.com");
+    setSuppression(db, true);
+    await seedPrivacy(db, 1);
+    expect(await resolveDashboardPrUrlForScope(db, "self-hosted", SCOPE)).toBe(PR_URL);
+  });
+
+  test("resolver fails open on a lookup exception", async () => {
+    const db = await createSeededTestD1();
+    setOrigin(db, "https://reviews.example.com");
+    const failing: D1Like = {
+      prepare: (query: string) => {
+        if (query.includes("review_targets")) throw new Error("d1 down");
+        return db.prepare(query);
+      },
+      batch: (statements) => db.batch(statements),
+    };
+    expect(await resolveDashboardPrUrlForScope(failing, "self-hosted", SCOPE)).toBeUndefined();
   });
 });

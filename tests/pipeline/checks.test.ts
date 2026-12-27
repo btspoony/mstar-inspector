@@ -60,6 +60,7 @@ import {
   type AuthSeam,
 } from "../../src/pipeline/comment";
 import { syncSplitPair, createMigratedTestD1, mapAppToDefaultWorkspace, type TestD1, syncReviewBotColumn } from "../store/helpers";
+import { PUBLIC_ORIGIN_KEY } from "../../src/dashboard/runtime-config-store";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
 const GITHUB_APP_ID = 1001;
@@ -197,6 +198,62 @@ describe("beginCheck — the create contract", () => {
     expect("id" in raw).toBe(false);
     expect("check_run_id" in raw).toBe(false);
     expect("output" in raw).toBe(false);
+  });
+
+  test("sends details_url only when the resolver returns one", async () => {
+    const db = await seededDb();
+    const { attempt, lease } = await claimedAttempt(db);
+    const detailsUrl =
+      "https://reviews.example.com/dashboard/default/repos/target-1?tab=pull-requests&pr=acme/widgets/42";
+    const fake = fakeChecks({ create: () => runPayload(attempt.identity) });
+    const adapter = createChecksAdapter({
+      db,
+      nowMs: () => CLOCK,
+      getOctokit: async () => fake.octokit,
+      resolveDetailsUrl: async (scope) => {
+        expect(scope).toEqual(attempt.identity.scope);
+        return detailsUrl;
+      },
+    });
+
+    const result = await adapter.beginCheck({ identity: attempt.identity, lease });
+    expect(result.kind).toBe("ready");
+    expect(fake.creates[0]!.raw.details_url).toBe(detailsUrl);
+  });
+
+  test("omits details_url when the resolver returns undefined", async () => {
+    const db = await seededDb();
+    const { attempt, lease } = await claimedAttempt(db);
+    const fake = fakeChecks({ create: () => runPayload(attempt.identity) });
+    const adapter = createChecksAdapter({
+      db,
+      nowMs: () => CLOCK,
+      getOctokit: async () => fake.octokit,
+      resolveDetailsUrl: async () => undefined,
+    });
+
+    const result = await adapter.beginCheck({ identity: attempt.identity, lease });
+    expect(result.kind).toBe("ready");
+    expect("details_url" in fake.creates[0]!.raw).toBe(false);
+  });
+
+  test("a throwing details resolver fails open while creating the Check Run", async () => {
+    const db = await seededDb();
+    const { attempt, lease } = await claimedAttempt(db);
+    const fake = fakeChecks({ create: () => runPayload(attempt.identity) });
+    const adapter = createChecksAdapter({
+      db,
+      nowMs: () => CLOCK,
+      getOctokit: async () => fake.octokit,
+      resolveDetailsUrl: async () => {
+        throw new Error("d1 down");
+      },
+    });
+
+    const result = await adapter.beginCheck({ identity: attempt.identity, lease });
+    expect(result.kind).toBe("ready");
+    expect(fake.creates).toHaveLength(1);
+    expect("details_url" in fake.creates[0]!.raw).toBe(false);
   });
 
   test("`sending` is persisted BEFORE the create request leaves", async () => {
@@ -2188,6 +2245,20 @@ describe("credential boundary (spec §7.6 / §7.9)", () => {
       );
     };
 
+    db.raw
+      .prepare(
+        `INSERT INTO review_targets
+           (id, workspace_id, app_id, name, repo_owner, repo_name, check_min_score,
+            created_by, created_at, updated_at)
+         VALUES (?, 'default', ?, 'checks-test', ?, ?, 80, 'tester', datetime('now'), datetime('now'))`,
+      )
+      .run("target-details", APP_ID, SCOPE.owner, SCOPE.repo);
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES (?, 'https://reviews.example.com', '2026-12-27T00:00:00.000Z', 'operator')`,
+      )
+      .run(PUBLIC_ORIGIN_KEY);
     const CLOCK_T = T0;
     const attempt = await claimedAttempt(db);
     const expected = attempt.attempt.identity.externalId;
@@ -2204,6 +2275,7 @@ describe("credential boundary (spec §7.6 / §7.9)", () => {
     expect(checksCall?.method).toBe("POST");
     expect(checksCall?.url).toBe("https://api.github.com/repos/acme/widgets/check-runs");
     expect(checksCall?.body).toContain(expected);
+    expect(checksCall?.body).not.toContain("details_url");
 
     expect(seam.constructed).toHaveLength(1);
     const write = seam.minted.find((m) => m.purpose === "review-write");

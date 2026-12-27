@@ -49,6 +49,8 @@ export type ReviewJobPayload = {
   targetId: string;
   attachDeliveryId?: string;
   successor_of?: string;
+  /** Set only on the single automatic replacement delivery after a confirmed pre-paid container loss: the failed attempt's `attemptId`. */
+  container_loss_retry_of?: string;
   /** The coordinator generation this job belongs to. Set only by PrReviewCoordinator; absent on legacy and replayed payloads. */
   generation?: number;
 };

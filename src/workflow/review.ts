@@ -80,6 +80,7 @@ import {
 } from "../review-budget";
 import {
   acquireAdoptionFence,
+  containerLossRetryIntentOf,
   readInputAdmission,
   readInputRefusal,
   beginAttemptSettlement,
@@ -1246,6 +1247,10 @@ export async function runReviewAttemptWorkflow(
   const cleanup: CleanupInput = {};
   let handedOff = false;
   let settlementOwed = false;
+  let settlementConcluded = false;
+  let movedHeadFailure: { headSha: string | null } | null = null;
+  let prePaidContainerLoss: { headSha: string | null } | null = null;
+  let cleanupCompleted = false;
   let waitPlatformFault: unknown;
   let waitPlatformFaulted = false;
   let summary: ReviewExecutionSummary | null = null;
@@ -1751,6 +1756,15 @@ export async function runReviewAttemptWorkflow(
     // unclassified throw still settles as an ordinary failure, and any process
     // evidence it carries must reach cleanup just the same.
     const settleFailure = failure ?? ordinaryFailure(thrownError, inPhase, summary, transient);
+    if (
+      failure !== null &&
+      failure.class === "container-lost" &&
+      failureCodeOf(failure) === "review.container.lost_before_paid"
+    ) {
+      prePaidContainerLoss = {
+        headSha: failure.headSha ?? summary?.headSha ?? ref.payload.head_sha ?? null,
+      };
+    }
     // The originating invocation issued the paid exec and lost its reply: the
     // child may still run and its result can never be collected, so cleanup
     // destroys the container as the stop proof before releasing the guard
@@ -1767,6 +1781,7 @@ export async function runReviewAttemptWorkflow(
       cleanup.observation = settleFailure.observation ?? null;
     }
     const moved = failure?.class === "moved-head" ? { headSha: failure.headSha } : null;
+    movedHeadFailure = moved;
     // A callback that threw before returning its recorded handoff (an
     // unexpected fault) still leaves its batch in this isolate's buffer. Merge
     // it with the retained handoff through the counter-preserving path: the
@@ -1886,6 +1901,7 @@ export async function runReviewAttemptWorkflow(
       },
     );
     settlementOwed = settlementOwed || settlementResult.cleanupHeld === true;
+    settlementConcluded = settlementResult.settled === true;
     if (moved !== null) {
       await tracedStep<{ recorded: true }>(
         deps,
@@ -1917,7 +1933,7 @@ export async function runReviewAttemptWorkflow(
       .catch(() => undefined);
     try {
       if (!waitPlatformFaulted) {
-        await tracedStep<{ cleaned: boolean; skipped: boolean }>(
+        const cleaned = await tracedStep<{ cleaned: boolean; skipped: boolean }>(
           deps,
           ref,
           step,
@@ -1936,6 +1952,30 @@ export async function runReviewAttemptWorkflow(
             return { cleaned: true, skipped: false };
           },
         );
+        cleanupCompleted = cleaned.cleaned === true && cleaned.skipped === false;
+        // Re-admission runs ONLY after the lost container was cleaned up and the
+        // terminal failure settled with nothing owed: one bounded replacement.
+        if (
+          cleanupCompleted &&
+          !settlementOwed &&
+          settlementConcluded &&
+          movedHeadFailure === null &&
+          prePaidContainerLoss !== null &&
+          ref.payload.container_loss_retry_of === undefined
+        ) {
+          const loss = prePaidContainerLoss;
+          await tracedStep<{ recorded: true }>(
+            deps,
+            ref,
+            step,
+            "container-loss-retry",
+            { retries: { limit: 0, delay: 0 }, timeout: "5 minutes" },
+            async () => {
+              await recordContainerLossRetry(deps, ref, loss, enqueueSuccessor);
+              return { recorded: true };
+            },
+          );
+        }
       }
     } finally {
       try {
@@ -2072,5 +2112,54 @@ async function recordSuccessor(
       `the moved head's successor is recorded and owed — the recovery pass will deliver it (${detail})`,
     );
     submitWorkflowEvents(deps, ref, [successorEventInput(ref, "owed", moved.headSha)]);
+  }
+}
+
+function containerLossRetryEventInput(
+  ref: AttemptRef,
+  outcome: "enqueued" | "owed",
+  headSha: string | null,
+): AttemptEventInput {
+  return {
+    ...successorEventInput(ref, outcome, headSha),
+    data: { outcome, head_sha: headSha, container_loss_retry_of: ref.attemptId },
+  };
+}
+
+/**
+ * Persist and deliver the single replacement delivery for a confirmed
+ * pre-paid container loss through the same durable successor outbox the
+ * moved-head path uses, so a transient queue failure stays owed for
+ * `reconcileReviewRoute`.
+ */
+async function recordContainerLossRetry(
+  deps: ProcessDeps,
+  ref: AttemptRef,
+  loss: { headSha: string | null },
+  enqueueSuccessor: SuccessorQueue,
+): Promise<void> {
+  const fields = { ...payloadIdentityFields(ref.payload), attempt_id: ref.attemptId };
+  const intent = containerLossRetryIntentOf(ref.payload, ref.attemptId, loss.headSha);
+  if (intent === null) return;
+  const stored = await recordSuccessorIntent(deps.env.DB, {
+    dedupeKey: intent.dedupeKey,
+    payload: intent.payload,
+    nowMs: Date.now(),
+  });
+  try {
+    await enqueueSuccessor(stored.payload);
+    await markSuccessorDelivered(deps.env.DB, intent.dedupeKey, stored.generation, Date.now());
+    deps.log.warn(
+      { ...fields, event: "review_container_loss_retry_enqueued", head_sha: stored.payload.head_sha },
+      "confirmed pre-paid container loss re-admitted as one bounded replacement delivery",
+    );
+    submitWorkflowEvents(deps, ref, [containerLossRetryEventInput(ref, "enqueued", stored.payload.head_sha)]);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    deps.log.warn(
+      { ...fields, event: "review_container_loss_retry_owed", head_sha: stored.payload.head_sha },
+      `the container-loss replacement is recorded and owed — the recovery pass will deliver it (${detail})`,
+    );
+    submitWorkflowEvents(deps, ref, [containerLossRetryEventInput(ref, "owed", stored.payload.head_sha)]);
   }
 }

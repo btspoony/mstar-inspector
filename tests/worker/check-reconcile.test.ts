@@ -41,6 +41,7 @@ import { claimPublication, recordPublicationProof } from "../../src/store/findin
 import { claimManualRerun, findReviewRerunClaim } from "../../src/store/review-rerun-claims";
 import {
   defaultCheckReconcileLog,
+  productionCheckCredentials,
   reconcileReviewChecks,
   type CheckCredentialFactory,
   type CheckReconcileDeps,
@@ -54,7 +55,10 @@ import { defaultSweepLog } from "../../src/worker/sweep";
 import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
 import worker from "../../src/worker/index";
 import { sha256Hex } from "../../src/pipeline/review-threads";
-import { CHECK_UPDATE_DEFAULT } from "../../src/dashboard/runtime-config-store";
+import { CHECK_UPDATE_DEFAULT, PUBLIC_ORIGIN_KEY } from "../../src/dashboard/runtime-config-store";
+import { createSecretbox } from "../../src/dashboard/secretbox";
+import type { CommenterFetch } from "../../src/pipeline/comment";
+import { testAppPem } from "../helpers/rsa-key";
 import { inputRefusalStatement, recordKnownStop, type KnownStop } from "../../src/store/review-route-store";
 import { requiredClassifiedEventStatement } from "../../src/store/attempt-log-store";
 import { appendAttemptEvents } from "../../src/store/attempt-log-store";
@@ -8571,5 +8575,83 @@ describe("orphaned manual rerun claims in the Check reconciler pass", () => {
       ),
     ).toBe(true);
     expect(warnings.some((warning) => warning.event === "ops_check_reconcile_failed")).toBe(false);
+  });
+});
+
+describe("production Check credentials details_url wiring", () => {
+  test("passes deploymentMode with self-hosted fallback so configured public_origin reaches Check creation", async () => {
+    const db = seededDb();
+    const boxKey = Buffer.alloc(32, 7).toString("base64");
+    const encrypted = await createSecretbox(boxKey).encryptSecret(
+      await testAppPem(),
+      `github_apps.private_key_enc:${APP}`,
+    );
+    db.raw.prepare("UPDATE github_apps SET private_key_enc = ? WHERE id = ?").run(encrypted, APP);
+    db.raw
+      .prepare(
+        `INSERT INTO review_runtime_settings (key, value, updated_at, updated_by)
+         VALUES (?, 'https://reviews.example.com', '2026-12-27T00:00:00.000Z', 'operator')`,
+      )
+      .run(PUBLIC_ORIGIN_KEY);
+    const createParams: Record<string, unknown>[] = [];
+    const fetchImpl: CommenterFetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://api.github.com/app") {
+        return new Response(JSON.stringify({ id: NUMERIC_APP, slug: "checks-test" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/access_tokens")) {
+        return new Response(
+          JSON.stringify({
+            token: "ghs_test",
+            expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+            repositories: [{ id: 1, name: SCOPE.repo }],
+            permissions: { contents: "write", metadata: "read", pull_requests: "write", issues: "write", checks: "write" },
+            repository_selection: "selected",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/check-runs")) {
+        const params = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        createParams.push(params);
+        return new Response(
+          JSON.stringify({
+            id: 4242,
+            name: CHECK_NAME,
+            head_sha: params.head_sha,
+            external_id: params.external_id,
+            status: "queued",
+            conclusion: null,
+            app: { id: NUMERIC_APP },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected request ${url}`);
+    };
+    const env: ScheduledEnv = { ...asEnv(db), DASHBOARD_ENCRYPTION_KEY: boxKey };
+    const resolved = await productionCheckCredentials({
+      db,
+      env,
+      scope: SCOPE,
+      now: () => T0,
+      transport: { boundMs: () => 5_000, fetchImpl },
+    });
+    expect(resolved.kind).toBe("ok");
+    if (resolved.kind !== "ok") throw new Error(`expected ok credentials, got ${resolved.reason}`);
+
+    const { attempt, lease } = await claim(db, { nowMs: T0, executionDeadlineMs: T0 + CHECK_LEASE_MS });
+    const begun = await resolved.adapter.beginCheck({ identity: attempt.identity, lease });
+    expect(begun.kind).toBe("ready");
+    expect(createParams).toHaveLength(1);
+    const detailsUrl = createParams[0]!.details_url;
+    expect(detailsUrl).toBe(
+      `https://reviews.example.com/dashboard/default/repos/target-${APP}` +
+        `?tab=pull-requests&pr=${SCOPE.owner}/${SCOPE.repo}/${SCOPE.prNumber}`,
+    );
+    expect(String(detailsUrl)).not.toContain("rerun=1");
   });
 });
