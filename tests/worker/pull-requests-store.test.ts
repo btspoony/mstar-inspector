@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { syncSplitPair, createMigratedTestD1, seedTarget, type TestD1, syncReviewBotColumn } from "../store/helpers";
 import {
   createReviewBotsStore,
+  parseLatestReview,
   PULL_REQUEST_LIST_LIMIT,
   type LedgerScope,
 } from "../../src/dashboard/apps-store";
@@ -175,6 +176,34 @@ describe("listPullRequests", () => {
     expect(byNumber.get(131)!.failure_count).toBe(2);
     expect(byNumber.get(132)!.latest_review).toBeNull();
     expect(byNumber.get(132)!.failure_count).toBe(0);
+  });
+
+  test("parseLatestReview normalizes severity_counts returned as JSON text or as an object", () => {
+    const asText = JSON.stringify({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: 2,
+      severity_counts: JSON.stringify({ must_fix: 1, should_fix: 2, may_fix: 0, nit: 3 }),
+    });
+    expect(parseLatestReview(asText)).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: 2,
+      severity_counts: { must_fix: 1, should_fix: 2, may_fix: 0, nit: 3 },
+    });
+    const asObject = JSON.stringify({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    });
+    expect(parseLatestReview(asObject)).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    });
+    expect(parseLatestReview(null)).toBeNull();
   });
 
   test("latest_review carries the round and severity counts as a nested object", async () => {

@@ -5137,14 +5137,23 @@ export type PullRequestHeadRow = PullRequestBaseRow & {
   reviewing: PullRequestReviewing;
 };
 
-function parseLatestReview(raw: string | null): PullRequestRow["latest_review"] {
+export function parseLatestReview(raw: string | null): PullRequestRow["latest_review"] {
   if (raw === null) return null;
-  const parsed = JSON.parse(raw) as NonNullable<PullRequestRow["latest_review"]>;
+  const parsed = JSON.parse(raw) as NonNullable<PullRequestRow["latest_review"]> & {
+    severity_counts?: unknown;
+  };
+  // Some SQLite builds embed a nested json_object() result as JSON text rather
+  // than a typed object; normalize both shapes to one object or null.
+  const rawCounts = parsed.severity_counts;
+  const severity_counts =
+    typeof rawCounts === "string"
+      ? (JSON.parse(rawCounts) as NonNullable<NonNullable<PullRequestRow["latest_review"]>["severity_counts"]>)
+      : ((rawCounts as NonNullable<PullRequestRow["latest_review"]>["severity_counts"]) ?? null);
   return {
     verdict: parsed.verdict,
     reviewed_at: parsed.reviewed_at,
     round: parsed.round ?? null,
-    severity_counts: parsed.severity_counts ?? null,
+    severity_counts,
   };
 }
 
