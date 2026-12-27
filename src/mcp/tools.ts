@@ -3,19 +3,39 @@ import { clampWindow, createInsightsStore } from "../dashboard/insights-store";
 import { buildAgentFixPrompt, GITHUB_COMMENT_MAX_CHARS, type AgentFixPromptPr } from "../pipeline/fix-prompt";
 import type { ReviewFinding } from "../review/schema";
 import type { D1Like } from "../store/types";
+import type { Env } from "../worker/env";
 
 /** Runtime context every MCP tool receives: the authenticated workspace is fixed. */
 export type McpToolContext = {
   db: D1Like;
   workspaceId: string;
+  tokenId: string;
+  env: Env;
+  waitUntil?: (promise: Promise<unknown>) => void;
 };
 
-/** One read-only MCP tool: JSON Schema for discovery, Zod validation + run for execution. */
+/** MCP 2025-03-26 tool annotations. */
+export type McpToolAnnotations = {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+};
+
+/** One MCP tool: JSON Schema for discovery, Zod validation + run for execution. */
 export type McpTool = {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations: McpToolAnnotations;
   run: (ctx: McpToolContext, args: unknown) => Promise<unknown>;
+};
+
+const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
 };
 
 const MERGE_CLASSES = ["must-fix", "should-fix", "may-fix", "nit"] as const;
@@ -475,6 +495,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: listRepositories,
   },
   {
@@ -493,6 +514,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: listPullRequests,
   },
   {
@@ -507,6 +529,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       },
       required: ["owner", "repo", "prNumber"],
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: getPrReview,
   },
   {
@@ -531,6 +554,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: listOpenFindings,
   },
   {
@@ -552,6 +576,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       },
       required: ["owner", "repo", "prNumber"],
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: getFixPrompt,
   },
   {
@@ -573,6 +598,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: getQualityInsights,
   },
 ];
