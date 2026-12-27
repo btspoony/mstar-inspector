@@ -97,6 +97,36 @@ describe("locale preference sync", () => {
     }
   });
 
+  test("fetch rejection still posts once, marks the session, and reloads once without retrying", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const { win, cleanup, reloads } = installScopedDom("http://localhost/", calls);
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      throw new Error("network");
+    }) as unknown as typeof fetch;
+    try {
+      win.localStorage.clear();
+      win.sessionStorage.clear();
+      win.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+
+      await syncLocalePreference({ locale: "en" });
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe("/dashboard/locale");
+      expect(calls[0]!.init?.method).toBe("POST");
+      expect((calls[0]!.init?.body as URLSearchParams).get("locale")).toBe("zh_CN");
+      expect(win.sessionStorage.getItem(LOCALE_SYNC_SESSION_KEY)).toBe("zh_CN");
+      expect(reloads()).toBe(1);
+
+      await syncLocalePreference({ locale: "en" });
+      expect(calls).toHaveLength(1);
+      expect(reloads()).toBe(1);
+    } finally {
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
   test("matching stored and boot locales do nothing", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const { win, cleanup, reloads } = installScopedDom("http://localhost/", calls);

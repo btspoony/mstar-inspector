@@ -531,6 +531,31 @@ describe("MCP OAuth authorize GET", () => {
     expect(html).not.toContain("Authorization error");
   });
 
+  test("escapes HTML in the OAuth client name in en and zh_CN pickers", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db, [REDIRECT_URI], '<img src=x onerror=alert(1)> & "');
+    const session = await sessionCookie(OWNER);
+    const cases = [
+      { cookie: session, approve: "Approve", deny: "Deny" },
+      { cookie: `${session}; mstar_locale=zh_CN`, approve: "批准", deny: "拒绝" },
+    ];
+    for (const { cookie, approve, deny } of cases) {
+      const { reqId } = await startAuthRequest(env, client);
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/mcp/oauth/authorize?req=${encodeURIComponent(reqId)}`, {
+          headers: { Cookie: cookie },
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain("&lt;img src=x onerror=alert(1)&gt; &amp; &quot;");
+      expect(html).not.toContain("<img src=x onerror=alert(1)>");
+      expect(html).toContain(approve);
+      expect(html).toContain(deny);
+    }
+  });
+
   test("localizes the error page for zh_CN via Accept-Language", async () => {
     const { db, env } = fixture();
     const client = await registerClient(db);
@@ -1043,6 +1068,31 @@ describe("MCP OAuth token exchange", () => {
     const res = await postToken(env, tokenFields(code, client.clientId));
     const body = await expectTokenError(res, 403, "access_denied");
     expect(body.error_description).toBe("Remote MCP requires a Pro workspace plan.");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
+  });
+
+  test("Pro-gate token error_description stays ASCII under a Chinese locale", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db);
+    const { code } = await issueCode(env, db, client);
+    db.raw
+      .prepare("UPDATE workspace_subscriptions SET plan_id = 'free' WHERE workspace_id = ?")
+      .run(PRO_WS);
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/mcp/oauth/token`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "Accept-Language": "zh-CN,zh;q=0.9",
+          Cookie: "mstar_locale=zh_CN",
+        },
+        body: new URLSearchParams(tokenFields(code, client.clientId)).toString(),
+      }),
+      env,
+    );
+    const body = await expectTokenError(res, 403, "access_denied");
+    expect(body.error_description).toBe("Remote MCP requires a Pro workspace plan.");
+    expect(/^[\x20-\x7E]+$/.test(body.error_description as string)).toBe(true);
     expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
   });
 

@@ -519,7 +519,6 @@ function oauthTokenLabel(clientName: string, clientId: string): string {
 }
 
 export async function handleOAuthToken(c: McpOAuthContext): Promise<Response> {
-  const locale = resolveLocale(c.req.raw);
   const db = oauthDbOf(c);
   if (db === null) {
     return tokenJsonResponse(
@@ -564,14 +563,14 @@ export async function handleOAuthToken(c: McpOAuthContext): Promise<Response> {
   const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
   if (workspace === null) {
     return tokenJsonResponse(
-      { error: "access_denied", error_description: t(locale, "mcpOAuth.error.proRequired") },
+      { error: "access_denied", error_description: "Remote MCP requires a Pro workspace plan." },
       403,
     );
   }
   const plan = await resolveWorkspacePlan(db, issued.workspaceId, mode, { includeAppCaps: false });
   if (!isMcpAllowedForPlan(plan.id, mode)) {
     return tokenJsonResponse(
-      { error: "access_denied", error_description: t(locale, "mcpOAuth.error.proRequired") },
+      { error: "access_denied", error_description: "Remote MCP requires a Pro workspace plan." },
       403,
     );
   }
