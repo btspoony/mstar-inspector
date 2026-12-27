@@ -289,6 +289,7 @@ export function attemptKey(input: {
   triggeredBy: string;
   action: string;
   rerunCheckRunId?: number;
+  rerunRequestId?: string;
 }): string {
   const base = JSON.stringify([
     input.appId,
@@ -300,7 +301,9 @@ export function attemptKey(input: {
     input.triggeredBy,
     input.action,
   ]);
-  return input.rerunCheckRunId === undefined ? base : `${base}#rerun:${input.rerunCheckRunId}`;
+  const withRerun =
+    input.rerunCheckRunId === undefined ? base : `${base}#rerun:${input.rerunCheckRunId}`;
+  return input.rerunRequestId === undefined ? withRerun : `${withRerun}#manual:${input.rerunRequestId}`;
 }
 
 /**
@@ -544,6 +547,7 @@ export async function claimAttempt(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     holder: string;
     nowMs: number;
     executionDeadlineMs: number;
@@ -575,6 +579,7 @@ export async function claimAttempt(
     triggeredBy: input.triggeredBy,
     action: input.action,
     rerunCheckRunId: input.rerunCheckRunId,
+    rerunRequestId: input.rerunRequestId,
   });
   if (input.expect !== undefined) {
     // The expectation probe is a read-only lookup of an existing generation
@@ -1005,6 +1010,7 @@ export async function claimAttachedCheckForSettlement(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     holder: string;
     nowMs: number;
@@ -1026,6 +1032,7 @@ export async function claimAttachedCheckForSettlement(
     triggeredBy: input.triggeredBy,
     action: input.action,
     rerunCheckRunId: input.rerunCheckRunId,
+    rerunRequestId: input.rerunRequestId,
   });
   const claimable = `terminal_ms IS NULL
           AND create_state = 'known' AND check_run_id IS NOT NULL
@@ -1715,6 +1722,7 @@ export async function markCheckQueuedBehindInflight(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     title: string;
     summary: string;
@@ -1732,6 +1740,7 @@ export async function markCheckQueuedBehindInflight(
     triggeredBy: input.triggeredBy,
     action: input.action,
     rerunCheckRunId: input.rerunCheckRunId,
+    rerunRequestId: input.rerunRequestId,
   });
   const relabelable = `terminal_ms IS NULL
           AND create_state = 'known' AND check_run_id IS NOT NULL

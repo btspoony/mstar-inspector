@@ -791,6 +791,17 @@ export const en = {
     timelineFailureNoStage: "Review failed",
     timelineFirstSeen: "PR first seen",
     timelineHidden: "Earlier events not shown: {count}",
+    rerunAction: "Rerun review",
+    rerunBannerTitle: "Rerun review for the current commit?",
+    rerunBillingDisclosure:
+      "Rerunning starts a new review round and consumes workspace review quota and Credits under the active billing policy. Recovery of an unresolved publication incurs no new model charge.",
+    rerunConfirmButton: "Confirm Rerun",
+    rerunRefusedComment:
+      "You don’t have permission to rerun this review here. To rerun on GitHub, mention the bot in a PR comment.",
+    rerunRefused: "You don’t have permission to rerun this review.",
+    rerunAlreadyRunning: "A review is already running for this commit.",
+    rerunStarting: "Starting the rerun.",
+    rerunFailed: "Could not start the rerun. Check that reviews are enabled and try again.",
   },
   insights: {
     heading: "Review health",
@@ -1273,6 +1284,13 @@ export const en = {
     botPrPolicyRetry: "Retry",
     botPrPolicySaved: "Bot PR review policy updated.",
     botPrPolicySaveFailed: "Could not save bot PR review policy — try again.",
+    rerunBadgeHeading: "Public repository rerun badge",
+    rerunBadgeDescription:
+      "Show a static link in GitHub review comments that opens the rerun confirmation page for this workspace.",
+    rerunBadgeSuppressLabel: "Suppress the rerun badge on public repositories",
+    rerunBadgeLoadFailed: "Could not load the rerun badge setting.",
+    rerunBadgeSaveFailed: "Could not save the rerun badge setting — try again.",
+    rerunBadgeSaved: "Rerun badge setting updated.",
     mcpTokensHeading: "MCP access tokens",
     mcpTokensDescription:
       "Create read-only tokens so MCP clients can query this workspace's repositories, pull requests, findings, and review insights.",

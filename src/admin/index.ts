@@ -41,6 +41,8 @@ import {
   MULTI_PUSH_STRATEGIES,
   PREEMPTION_GRACE_MAX_MS,
   PREEMPTION_GRACE_MIN_MS,
+  PUBLIC_ORIGIN_KEY,
+  PUBLIC_ORIGIN_SAAS_DEFAULT,
   PRO_APP_LIMIT_MAX,
   PRO_APP_LIMIT_MIN,
   RAPID_PUSH_DEBOUNCE_MAX_MS,
@@ -85,6 +87,7 @@ import {
   parseMultiPushSettings,
   parsePreemptionGrace,
   parseProAppLimit,
+  parsePublicOrigin,
   parseRecheckAssignmentMaxBytes,
   parseReconcileSettings,
   parseReviewAttemptCapSetting,
@@ -116,6 +119,7 @@ import {
   setOfficialWorkspace,
   setPreemptionGraceMs,
   setProAppLimit,
+  setPublicOrigin,
   setRecheckAssignmentMaxBytes,
   setReconcileSettings,
   setReviewAttemptCap,
@@ -152,7 +156,7 @@ import {
   type AdmissionDropReason,
 } from "../store/failure-store";
 import type { DashboardD1 } from "../dashboard/users";
-import type { Env } from "../worker/env";
+import { deploymentModeOf, type Env } from "../worker/env";
 import { flagEnabledStatement, isServerFlagKey, listFlags, parseFlagEnabledRow } from "./flags";
 import {
   parseSoleWorkspaceAccessRows,
@@ -429,6 +433,11 @@ async function readRuntime(c: AdminContext): Promise<Response> {
   const drainCushion = parseDrainCushion(settings);
   const checkProgress = parseCheckProgress(settings);
   const maintenance = parseMaintenanceSettings(settings);
+  const deploymentMode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  const publicOrigin = parsePublicOrigin(
+    settings === null ? undefined : settings.get(PUBLIC_ORIGIN_KEY),
+    deploymentMode,
+  );
   const reviews = resolveReviewRunState(
     parseReviewRouteWorkflowGate(settings),
     snapshot.platform,
@@ -603,6 +612,10 @@ async function readRuntime(c: AdminContext): Promise<Response> {
       pausedApps: snapshot.pausedApps,
       appsHref: snapshot.appsHref,
     },
+    publicOrigin: {
+      value: publicOrigin,
+      default: deploymentMode === "saas" ? PUBLIC_ORIGIN_SAAS_DEFAULT : null,
+    },
     maintenance,
   });
 }
@@ -715,6 +728,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
   let rawFreeSharedBotMinGithubAgeDays: unknown;
   let rawLlmProxyEnabled: unknown;
   let rawLlmProxyPolicy: unknown;
+  let rawPublicOrigin: unknown;
   let rawBillingGrace: unknown;
   let rawBillingLowBalanceWarn: unknown;
   let rawGateSecretsRetentionHours: unknown;
@@ -744,6 +758,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       freeSharedBotMinGithubAgeDays?: unknown;
       llmProxyEnabled?: unknown;
       llmProxyPolicy?: unknown;
+      publicOrigin?: unknown;
       billingPastDueGraceHours?: unknown;
       billingLowBalanceWarnPercent?: unknown;
       gateSecretsRetentionHours?: unknown;
@@ -772,6 +787,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     rawFreeSharedBotMinGithubAgeDays = body.freeSharedBotMinGithubAgeDays;
     rawLlmProxyEnabled = body.llmProxyEnabled;
     rawLlmProxyPolicy = body.llmProxyPolicy;
+    rawPublicOrigin = body.publicOrigin;
     rawBillingGrace = body.billingPastDueGraceHours;
     rawBillingLowBalanceWarn = body.billingLowBalanceWarnPercent;
     rawGateSecretsRetentionHours = body.gateSecretsRetentionHours;
@@ -811,6 +827,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
       rawFreeSharedBotMinGithubAgeDays,
       rawLlmProxyEnabled,
       rawLlmProxyPolicy,
+      rawPublicOrigin,
       rawBillingGrace,
       rawBillingLowBalanceWarn,
       rawGateSecretsRetentionHours,
@@ -819,7 +836,7 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     return c.json(
       {
         error:
-          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent | llmProxyPolicy | gateSecretsRetentionHours",
+          "body must carry exactly one of concurrency | workspaceConcurrency | multiPush | checkBudgets | commentClaim | reviewSignal | sweep | reconcile | reviewLevel | recheckAssignment | attemptCap | lostReplySettle | preemptionGrace | livenessHeartbeat | drainCushion | checkProgress | maintenance | seatSettings | proAppLimit | freeSharedBotAllowed | freeSharedBotMinGithubAgeDays | llmProxyEnabled | billingPastDueGraceHours | billingLowBalanceWarnPercent | llmProxyPolicy | publicOrigin | gateSecretsRetentionHours",
       },
       400,
     );
@@ -1182,6 +1199,24 @@ async function setRuntime(c: AdminContext): Promise<Response> {
     try {
       return c.json({
         llmProxyPolicy: await setLlmProxyPolicy(db, rawLlmProxyPolicy, login),
+      });
+    } catch (error) {
+      if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+  }
+  if (rawPublicOrigin !== undefined) {
+    const deploymentMode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+    if (rawPublicOrigin !== null && typeof rawPublicOrigin !== "string") {
+      return c.json({ error: "body must be { publicOrigin: <https origin | null> }" }, 400);
+    }
+    try {
+      const saved = await setPublicOrigin(db, rawPublicOrigin, login, new Date().toISOString());
+      return c.json({
+        publicOrigin: {
+          value: saved,
+          default: deploymentMode === "saas" ? PUBLIC_ORIGIN_SAAS_DEFAULT : null,
+        },
       });
     } catch (error) {
       if (error instanceof RuntimeConfigError) return c.json({ error: error.message }, 400);

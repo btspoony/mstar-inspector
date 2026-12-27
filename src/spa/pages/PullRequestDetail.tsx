@@ -18,16 +18,16 @@ import {
   TabsList,
   TabsTrigger,
 } from "@design-system";
-import { fetchJson } from "../api";
-import { cachedApiJson } from "../query-cache";
-import type { SpaBoot } from "../boot";
+import { ApiError, fetchJson, postJson } from "../api";
+import { cachedApiJson, invalidateApiPrefix } from "../query-cache";
+import { readBoot, type SpaBoot } from "../boot";
 import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
 import { LongListPagination } from "../components/LongListPagination";
 import { MetricBand, type Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
 import { useOptionalWorkspaceBilling } from "../workspace-billing";
-import { PageNotice } from "./PageNotice";
+import { PageNotice, type NoticeKind } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
   formatCredits,
@@ -79,6 +79,19 @@ export type DetailRead =
 /** The read for the active pr — null when the stamp mismatches or nothing was read. */
 export function currentDetailRead(read: DetailRead | null, pr: string): DetailRead | null {
   return read !== null && read.pr === pr ? read : null;
+}
+function commentTriggerHint(raw: unknown): boolean | null {
+  let value = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value !== "object" || value === null || !("can_use_comment_trigger" in value)) return null;
+  const flag = value.can_use_comment_trigger;
+  return typeof flag === "boolean" ? flag : null;
 }
 /**
  * Epoch ms as the ledger's own UTC stamp (`YYYY-MM-DD HH:MM:SS`) — the shape
@@ -248,6 +261,25 @@ export function PullRequestDetail({
   });
   const [nonce, setNonce] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const [rerunPrompt, setRerunPrompt] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("rerun") === "1",
+  );
+  const [commentTrigger, setCommentTrigger] = useState<boolean>(() => {
+    const login = readBoot().login;
+    return login !== null && login.toLowerCase() === prRef.owner.toLowerCase();
+  });
+  const [rerunBusy, setRerunBusy] = useState(false);
+  const [rerunNotice, setRerunNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
+  const rerunInFlight = useRef(false);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const current = currentDetailRead(read, prKey);
   const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page),
@@ -321,10 +353,16 @@ export function PullRequestDetail({
         }
         setRead({ pr: prKey, kind: "ok", data: parsed });
         setNotice(null);
+        const hint = commentTriggerHint(raw);
+        if (hint !== null) setCommentTrigger(hint);
         ensureSection(defaultFamily(parsed.counts));
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
+        if (error instanceof ApiError && error.status === 403) {
+          const hint = commentTriggerHint(error.body);
+          if (hint !== null) setCommentTrigger(hint);
+        }
         if (warm) setNotice(t(locale, "common.loadFailed"));
         else setRead({ pr: prKey, kind: "error" });
       });
@@ -336,6 +374,63 @@ export function PullRequestDetail({
     setRead({ pr: prKey, kind: "loading" });
     setNonce((value) => value + 1);
   };
+  const rerunDetailUrl = scopedPullRequestDetailUrl(apiBase(), scope, { owner, repo, number });
+  const runRerun = async (): Promise<void> => {
+    if (rerunInFlight.current) return;
+    rerunInFlight.current = true;
+    setRerunBusy(true);
+    setRerunNotice(null);
+    try {
+      const { status, body } = await postJson(`${rerunDetailUrl}/rerun`, {});
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        parsed = null;
+      }
+      const record =
+        typeof parsed === "object" && parsed !== null
+          ? (parsed as Record<string, unknown>)
+          : null;
+      if (!aliveRef.current) return;
+      if (status === 202 && record?.status === "starting") {
+        if (typeof window !== "undefined") {
+          const params = new URLSearchParams(window.location.search);
+          params.delete("rerun");
+          const query = params.toString();
+          window.history.replaceState(
+            window.history.state,
+            "",
+            `${window.location.pathname}${query === "" ? "" : `?${query}`}${window.location.hash}`,
+          );
+        }
+        setRerunPrompt(false);
+        invalidateApiPrefix(rerunDetailUrl);
+        setNonce((value) => value + 1);
+        setRerunNotice({ kind: "success", message: t(locale, "pullRequests.rerunStarting") });
+      } else if (status === 409 && record?.status === "already_running") {
+        setRerunNotice({ kind: "warn", message: t(locale, "pullRequests.rerunAlreadyRunning") });
+      } else if (status === 403) {
+        const serverHint = record?.can_use_comment_trigger;
+        const canComment = typeof serverHint === "boolean" ? serverHint : commentTrigger;
+        if (typeof serverHint === "boolean") setCommentTrigger(serverHint);
+        setRerunNotice({
+          kind: "error",
+          message: t(locale, canComment ? "pullRequests.rerunRefusedComment" : "pullRequests.rerunRefused"),
+        });
+      } else {
+        setRerunNotice({ kind: "error", message: t(locale, "pullRequests.rerunFailed") });
+      }
+    } catch {
+      if (aliveRef.current) {
+        setRerunNotice({ kind: "error", message: t(locale, "pullRequests.rerunFailed") });
+      }
+    } finally {
+      rerunInFlight.current = false;
+      if (aliveRef.current) setRerunBusy(false);
+    }
+  };
+  const headSha = current !== null && current.kind === "ok" ? current.data.pull_request.head_sha : "";
   return (
     <div className="flex flex-col gap-6">
       {notice === null ? null : <PageNotice kind="error" message={notice} />}
@@ -343,6 +438,76 @@ export function PullRequestDetail({
         <ArrowLeft aria-hidden="true" />
         {t(locale, "pullRequests.backToList")}
       </Button>
+      <section
+        data-slot="pr-rerun-panel"
+        className="flex flex-col gap-3 rounded-md border border-(--border-subtle) bg-(--surface-card) p-4"
+      >
+        {rerunPrompt ? (
+          canManage === false ? (
+            <div data-slot="rerun-refusal-banner" className="flex flex-col gap-2">
+              {headSha === "" ? null : (
+                <p className="text-xs text-(--text-muted)">
+                  {t(locale, "pullRequests.headSha")}{" "}
+                  <code className="font-mono text-(--text-primary)" data-slot="rerun-head-sha">
+                    {headSha}
+                  </code>
+                </p>
+              )}
+              <PageNotice
+                kind="warn"
+                message={t(locale, commentTrigger ? "pullRequests.rerunRefusedComment" : "pullRequests.rerunRefused")}
+              />
+            </div>
+          ) : (
+            <div data-slot="rerun-confirmation-banner" className="flex flex-col gap-3">
+              <h3 className="text-sm font-medium text-(--text-primary)">
+                {t(locale, "pullRequests.rerunBannerTitle")}
+              </h3>
+              {headSha === "" ? null : (
+                <p className="text-xs text-(--text-muted)">
+                  {t(locale, "pullRequests.headSha")}{" "}
+                  <code className="font-mono text-(--text-primary)" data-slot="rerun-head-sha">
+                    {headSha}
+                  </code>
+                </p>
+              )}
+              <p className="text-xs leading-relaxed text-(--text-muted)">
+                {t(locale, "pullRequests.rerunBillingDisclosure")}
+              </p>
+              <div>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void runRerun()}
+                  disabled={rerunBusy}
+                  status={rerunBusy ? "loading" : undefined}
+                >
+                  {t(locale, "pullRequests.rerunConfirmButton")}
+                </Button>
+              </div>
+            </div>
+          )
+        ) : (
+          <div data-slot="pr-rerun-action" className="flex flex-col gap-2">
+            <div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void runRerun()}
+                disabled={rerunBusy}
+                status={rerunBusy ? "loading" : undefined}
+              >
+                {t(locale, "pullRequests.rerunAction")}
+              </Button>
+            </div>
+            <p className="text-xs leading-relaxed text-(--text-muted)">
+              {t(locale, "pullRequests.rerunBillingDisclosure")}
+            </p>
+          </div>
+        )}
+        {rerunNotice === null ? null : <PageNotice kind={rerunNotice.kind} message={rerunNotice.message} />}
+      </section>
       <div aria-busy={current === null || current.kind === "loading"}>
         {current !== null && current.kind === "ok" ? (
           <PullRequestDetailView

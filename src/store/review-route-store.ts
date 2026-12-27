@@ -134,7 +134,7 @@ function parseAdoptionFence(raw: string | null): AdoptionFence | null {
  */
 export function deliveryKeyOf(payload: ReviewJobPayload): string {
   const botRef = payload.botRef as { appId?: string } | undefined;
-  return JSON.stringify([
+  const tuple: unknown[] = [
     payload.installation_id,
     payload.owner,
     payload.repo,
@@ -148,7 +148,10 @@ export function deliveryKeyOf(payload: ReviewJobPayload): string {
     payload.targetId,
     payload.action,
     payload.triggered_by,
-  ]);
+  ];
+  // Appended only for manual reruns so every existing trigger's key stays byte-identical.
+  if (payload.rerun_request_id !== undefined) tuple.push(payload.rerun_request_id);
+  return JSON.stringify(tuple);
 }
 
 function successorDedupeKeyOf(input: {

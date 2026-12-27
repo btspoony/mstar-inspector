@@ -267,7 +267,7 @@ import {
   RECONCILE_DEFAULTS,
   publicationTriggerBudgetOf,
 } from "../contracts/reconcile-settings";
-import { getReconcileSettings } from "../dashboard/runtime-config-store";
+import { getReconcileSettings, readPublicOrigin } from "../dashboard/runtime-config-store";
 import {
   checkRecoveryOwedId,
   readCheckRecoveryOwedById,
@@ -302,9 +302,12 @@ import {
   type ClosureRow,
   type CommenterEnv,
   type PostPreparedLineCommentsInput,
+  type RerunBadge,
   type ReviewCommenter,
   type UpsertPlan,
 } from "./comment";
+import { readWorkspaceRerunBadgeSettings } from "../store/workspace-rerun-badge";
+import { deploymentModeOf, type DeploymentMode } from "../worker/env";
 import { createTargetsStore } from "../dashboard/targets-store";
 import {
   getLlmProxyEnabled,
@@ -322,6 +325,7 @@ import {
   type CheckTerminalOutcome,
 } from "./checks";
 import { releaseInflight, type InflightKey, type InflightRefusal } from "../store/inflight-store";
+import { releaseManualRerunClaim } from "../store/review-rerun-claims";
 import { type DegradedReason } from "./concurrency-reader";
 import {
   CHECK_TERMINALIZE_DEFAULT,
@@ -422,7 +426,7 @@ type DiffCaptureDecline = {
  * query finds every occurrence; `last_stage` is the runner's last traced stage,
  * the only structured answer to where a review stopped without a dashboard read. */
 export type ConsumerLogFields = {
-  event: "pull_request" | "issue_comment" | "check_run" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_multi_push_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed" | "review_preemption_grace_degraded" | "review_preempt_refused" | "review_wait_platform_fault";
+  event: "pull_request" | "issue_comment" | "check_run" | "manual_rerun" | "review_paused" | "review_superseded" | "review_concurrency_degraded" | "review_multi_push_degraded" | "review_check_budgets_degraded" | "review_attempt_cap_degraded" | "review_level_degraded" | "review_recheck_assignment_degraded" | "review_seat_settings_degraded" | "review_trigger_budget_degraded" | "review_recheck_no_fit" | "review_no_increment" | "review_no_diff" | "review_unresolved" | "sandbox_teardown_unproven" | "review_succession_refused" | "check_terminalize_budget_exceeded" | "check_terminalize_failed" | "check_abandon_released" | "check_abandon_not_owned" | "check_abandon_failed" | "check_settlement_not_adopted" | "check_settlement_owed" | "review_moved_head" | "check_skip_settle_failed" | "check_queued_relabel_failed" | "check_in_progress_failed" | "maintenance_defer" | "review_blocked_deployment_gate" | "review_workflow_create_ambiguous" | "review_moved_head_successor" | "review_moved_head_no_successor" | "review_successor_enqueue_failed" | "review_halt_settle_failed" | "review_preemption_grace_degraded" | "review_preempt_refused" | "review_wait_platform_fault";
   action: string;
   installation_id: number;
   owner: string;
@@ -557,6 +561,38 @@ export type AdmissionRefusalFields = Required<Pick<ConsumerLogFields, "system_ca
   };
 
 /**
+ * Release the `review_rerun_claims` row a manual rerun took before enqueue.
+ * Terminal-state mapping for every terminal exit of a manual rerun:
+ * - `completed`: publication applied (publishPhase) or degraded notice confirmed;
+ * - `superseded`: skip/drop/paused (including every `settleSkippedRow` call),
+ *   publication handoff, moved-head;
+ * - `failed`: attempt failure, rejected/degraded publication failure.
+ * Best-effort: a release fault is logged and never masks settlement. A non-manual
+ * payload is a no-op.
+ */
+export async function releaseManualRerunClaimForPayload(
+  db: PipelineEnv["DB"],
+  payload: ReviewJobPayload,
+  state: "completed" | "failed" | "superseded",
+  log: Pick<ConsumerLog, "warn">,
+): Promise<void> {
+  if (payload.rerun_request_id === undefined) return;
+  try {
+    await releaseManualRerunClaim(db as unknown as D1Like, {
+      id: payload.rerun_request_id,
+      state,
+      nowMs: Date.now(),
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log.warn(
+      payloadIdentityFields(payload),
+      `manual rerun claim release failed (${state}): ${detail}`,
+    );
+  }
+}
+
+/**
  * §7.9 skip settlement over one delivery's identity: a delivery that ACKs
  * before (or without) a handle leaves its attached run with nobody to
  * terminalize it, so the lifecycle takes that row and concludes it from the
@@ -581,8 +617,22 @@ export async function settleSkippedRow(
   payload: ReviewJobPayload,
   attachedHeadSha: string | null | undefined,
   reason: string,
-  opts: { announceNoOp?: boolean; paused?: boolean; attemptId?: string } = {},
+  opts: {
+    announceNoOp?: boolean;
+    paused?: boolean;
+    attemptId?: string;
+    /** Manual rerun claim state for this skip event; omitted maps to `"superseded"`. */
+    claimState?: "superseded" | "failed";
+  } = {},
 ): Promise<void> {
+  // Released BEFORE the early-return guards: a missing Check attachment still
+  // concludes the manual rerun's claim.
+  await releaseManualRerunClaimForPayload(
+    deps.env.DB,
+    payload,
+    opts.claimState ?? "superseded",
+    deps.log,
+  );
   // Pre-attempt callers hold no attempt id; the delivery key is the correlation
   // identity the read path and the backfill can still resolve.
   const deliveryKey = opts.attemptId === undefined ? deliveryKeyOf(payload) : undefined;
@@ -624,6 +674,7 @@ export async function settleSkippedRow(
       triggeredBy: payload.triggered_by,
       action: payload.action,
       rerunCheckRunId: payload.rerun_check_run_id,
+      rerunRequestId: payload.rerun_request_id,
       attachDeliveryId: payload.attachDeliveryId,
       reason,
       ...(opts.paused === true ? { paused: true } : {}),
@@ -903,6 +954,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     executionDeadlineMs: number;
     latch?: CheckBeginLatch;
     botId?: string;
@@ -916,6 +968,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     owned?: { attemptId: string; lease: Lease };
     attachDeliveryId?: string;
     botId?: string;
@@ -947,6 +1000,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     reason: string;
     warn?: (detail: string) => void;
@@ -958,6 +1012,7 @@ export type CheckLifecycleHooks = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     summary: string;
     updateBudgetMs: number;
@@ -1026,6 +1081,7 @@ export async function journalHandoffRow(
  */
 export function isExplicitTrigger(payload: ReviewJobPayload): boolean {
   if (payload.triggered_by === "issue_comment") return payload.comment_id !== undefined;
+  if (payload.triggered_by === "manual_rerun") return payload.rerun_request_id !== undefined;
   return payload.triggered_by === "check_run" && payload.rerun_check_run_id !== undefined;
 }
 
@@ -1034,7 +1090,8 @@ export function isExplicitTrigger(payload: ReviewJobPayload): boolean {
  * run the user asked to rerun: a redelivery of the same event is the same
  * trigger, while the next concluded generation is a new one.
  */
-function triggerIdentityOf(payload: ReviewJobPayload): string {
+export function triggerIdentityOf(payload: ReviewJobPayload): string {
+  if (payload.triggered_by === "manual_rerun") return `manual:${payload.rerun_request_id}`;
   return payload.triggered_by === "check_run"
     ? `rerun:${payload.rerun_check_run_id}`
     : `comment:${payload.comment_id}`;
@@ -1352,6 +1409,7 @@ async function settlePublicationHandoff(input: {
       await recordDebt(triggerId, debtCause, alert);
     }
   }
+  await releaseManualRerunClaimForPayload(deps.env.DB, payload, "superseded", deps.log);
 }
 
 async function applyPendingLifecycleJournals(
@@ -3368,6 +3426,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           triggeredBy: payload.triggered_by,
           action: payload.action,
           rerunCheckRunId: payload.rerun_check_run_id,
+          rerunRequestId: payload.rerun_request_id,
           executionDeadlineMs: deadlineMs,
           latch: beginLatch,
           botId: payload.botRef.botId,
@@ -3421,6 +3480,7 @@ export function createCheckSettlement(input: CheckSettlementInput): CheckSettlem
           triggeredBy: payload.triggered_by,
           action: payload.action,
           rerunCheckRunId: payload.rerun_check_run_id,
+          rerunRequestId: payload.rerun_request_id,
           ...(owned === null ? {} : { owned: { attemptId: owned.attemptId, lease: owned.lease } }),
           ...(payload.attachDeliveryId === undefined ? {} : { attachDeliveryId: payload.attachDeliveryId }),
           botId: payload.botRef.botId,
@@ -4535,7 +4595,10 @@ async function preparePhase(
       checkCreate = { state: "unknown", fault: err instanceof Error ? err.message : String(err) };
     }
   }
-  if (isExplicitTrigger(payload)) {
+  // A manual rerun is a NEW round, never a retry of an earlier publication: an
+  // applied publication must not hand it off. An unresolved non-terminal
+  // publication still hands off below via the active-only `journalHandoffRow`.
+  if (isExplicitTrigger(payload) && payload.rerun_request_id === undefined) {
     const exact = await findPublicationJournal(deps.env.DB, {
       scope: lifecycleScope,
       headSha,
@@ -4567,7 +4630,10 @@ async function preparePhase(
     await settleSkippedRow(deps, payload, payload.head_sha, "already reviewed for this head", { attemptId });
     return { kind: "settled", outcome: { kind: "ok" } };
   }
-  const existing = await deps.store.findByIdempotencyKey(key);
+  const existing =
+    payload.rerun_request_id !== undefined
+      ? await deps.store.findByRerunRequestId(payload.rerun_request_id)
+      : await deps.store.findByIdempotencyKey(key);
   if (existing) {
     deps.log.info(fields, "idempotency hit — ack");
     emitReviewClassified(deps, attemptId, "prepare", {
@@ -6123,6 +6189,7 @@ async function finalizeRejectedPublication(
 ): Promise<PublishDischarge> {
   if (publicationClosed) await check?.terminalize(stagedId, "pre-publication-failure");
   await settleAttemptPublication(deps, ref.attemptId, attemptFields(ref.payload, ref.level, ref.attemptId, null), publicationClosed ? ["publication"] : []);
+  await releaseManualRerunClaimForPayload(deps.env.DB, ref.payload, "failed", deps.log);
   let journalFailed = false;
   try {
     journalFailed = (await readPublication(deps.env.DB, stagedId))?.phase === "failed";
@@ -6192,6 +6259,55 @@ function terminalJournalFailure(headSha: string, id: string, phase: string): Pha
     sendAttemptPublicationId: null,
     code: "review.internal.unclassified",
   };
+}
+
+/**
+ * Resolve the static GitHub review-comment rerun badge for one publication.
+ *
+ * Omits the badge when no public origin is configured, when the target cannot
+ * be read, or when the workspace suppresses public-repo badges and repository
+ * privacy is not proven private (`repo_private = 1`, fail-closed). Reads D1
+ * only — zero GitHub API calls.
+ */
+export async function resolveRerunBadge(
+  deps: ProcessDeps,
+  payload: ReviewJobPayload,
+): Promise<RerunBadge | null> {
+  try {
+    let mode: DeploymentMode;
+    try {
+      mode = deploymentModeOf(deps.env.DEPLOYMENT_MODE);
+    } catch {
+      mode = "self-hosted";
+    }
+    const publicOrigin = await readPublicOrigin(deps.env.DB, mode);
+    if (publicOrigin === null) return null;
+    const target = await deps.targets.getForExecution(payload.targetId);
+    if (target === null) return null;
+    const { suppressPublicRepoBadge } = await readWorkspaceRerunBadgeSettings(
+      deps.env.DB,
+      target.workspace_id,
+    );
+    if (suppressPublicRepoBadge) {
+      const row = await deps.env.DB.prepare(
+        `SELECT repo_private FROM pull_requests
+          WHERE target_id = ? AND owner = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND pr_number = ?`,
+      )
+        .bind(payload.targetId, payload.owner, payload.repo, payload.pr_number)
+        .first<{ repo_private: number | null }>();
+      if (row?.repo_private !== 1) return null;
+    }
+    return {
+      publicOrigin,
+      workspaceRef: target.workspace_id,
+      targetId: payload.targetId,
+      owner: payload.owner,
+      repo: payload.repo,
+      prNumber: payload.pr_number,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function collectPhase(
@@ -6558,6 +6674,12 @@ async function collectPhase(
         }
       }
     }
+    await releaseManualRerunClaimForPayload(
+      deps.env.DB,
+      payload,
+      degradedOutcome.phase === "confirmed" ? "completed" : "failed",
+      deps.log,
+    );
     return { kind: "settled", outcome: { kind: "degraded" } };
   }
 
@@ -6621,6 +6743,7 @@ async function collectPhase(
   const round = plan.round;
   const publicationId = crypto.randomUUID();
   const publicationMarker = buildPublicationMarker({ publicationId, headSha, kind: "review" });
+  const rerunBadge = await resolveRerunBadge(deps, payload);
   const preparedBody = buildPreparedReviewBody({
     output,
     // A recovered result was capped before it crossed the step boundary, so the
@@ -6634,6 +6757,7 @@ async function collectPhase(
     seatCoverage,
     pr: { owner: payload.owner, repo: payload.repo, prNumber: payload.pr_number },
     fixPrompt: { secretValues: progress.secretValues },
+    rerunBadge,
   });
   const bodySha256 = await sha256Hex(preparedBody);
 
@@ -6729,6 +6853,7 @@ async function collectPhase(
       provider: appliedProvider,
       contextIncomplete: staleContext || partialSeatCoverageLine(seatCoverage) !== "",
       durationMs: Date.now() - roundStartedAt,
+      ...(payload.rerun_request_id === undefined ? {} : { rerunRequestId: payload.rerun_request_id }),
     },
     lifecycle: lifecycleRound,
     lineIntents,
@@ -6744,6 +6869,8 @@ async function collectPhase(
     // claimed due instant). Omitting it means the LIVE identity, because this
     // phase is only reached by a live workflow or an adoption holder.
     adoptionToken: options.adoptionToken ?? { owner: attemptId, untilMs: ref.deadlineMs },
+    // Only a manual rerun may supersede a prior applied publication for Round N+1.
+    allowSupersedeApplied: payload.rerun_request_id !== undefined,
   });
   if (staged === null) {
     // The settlement lane already owns this attempt (its window closed and its
@@ -7124,6 +7251,7 @@ async function publishPhase(
     await check?.terminalize(stagedId, "publication-unknown");
     return owed("publication-recovery", "apply-owed");
   }
+  await releaseManualRerunClaimForPayload(deps.env.DB, payload, "completed", deps.log);
 
   if (lineIntents.length > 0) {
     const lineAttemptId = checkAttemptId;
@@ -9477,6 +9605,7 @@ async function settleAttemptFailureCore(
   });
   if (failure.class === "moved-head") {
     await markSettled(["skip"]);
+    await releaseManualRerunClaimForPayload(deps.env.DB, payload, "superseded", deps.log);
     return { outcome: { kind: "ok" }, errorClass: null };
   }
   // The sealed credential set is read ONCE per settlement, lazily. Exact
@@ -9844,6 +9973,7 @@ async function settleAttemptFailureCore(
     await recordUnresolvedHeadDebt(deps, ref, failure);
     await check?.terminalize(null, "budget-exhausted", undefined, budgetOutcome);
     await markSettled(["failure-row"]);
+    await releaseManualRerunClaimForPayload(deps.env.DB, payload, "failed", deps.log);
     return done({ kind: "budget-exhausted", outcome: budgetOutcome });
   }
 
@@ -10062,6 +10192,7 @@ async function settleAttemptFailureCore(
   if (durableOutcome) effects.push("failure-row");
   if (claimStampLanded) effects.push("claim-stamp");
   await markSettled(effects);
+  await releaseManualRerunClaimForPayload(deps.env.DB, payload, "failed", deps.log);
   return { outcome: { kind: "ok" }, errorClass: sanitizedErrorClass ?? null, failureRowInserted };
 }
 /**

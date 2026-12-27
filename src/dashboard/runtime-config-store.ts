@@ -3252,7 +3252,7 @@ export const OFFICIAL_WORKSPACE_KEY = "platform.official_workspace_id";
  * Existing writers keep their constant keys; this registry is what stops the
  * next writer from turning the table into a general key/value store.
  */
-export const RUNTIME_SETTING_DOMAINS = ["review.", "platform.", "billing."] as const;
+export const RUNTIME_SETTING_DOMAINS = ["review.", "platform.", "billing.", "dashboard."] as const;
 
 const SETTING_SEGMENT = "[a-z0-9_]+";
 
@@ -3649,4 +3649,90 @@ export async function setMaintenanceMode(
     put(MAINTENANCE_SINCE_KEY, enabled ? now : null),
     put(MAINTENANCE_REASON_KEY, reason),
   ]);
+}
+
+/** PK of the public origin used for dashboard links in GitHub comments. */
+export const PUBLIC_ORIGIN_KEY = "dashboard.public_origin";
+/** Absent row in `saas` mode: the production dashboard origin. */
+export const PUBLIC_ORIGIN_SAAS_DEFAULT = "https://inspector.mstar.page";
+
+/**
+ * A valid public origin is a canonical `https://` origin: no path, query,
+ * fragment, userinfo or trailing slash. `URL.origin` round-trips exactly only
+ * for that canonical form, so one comparison rejects every other shape.
+ */
+export function isValidPublicOrigin(value: unknown): value is string {
+  if (typeof value !== "string" || value === "" || value.length > 2048) return false;
+  if (!value.startsWith("https://")) return false;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return url.protocol === "https:" && url.origin === value;
+}
+
+/**
+ * Parse a stored `dashboard.public_origin` value. An absent row (`undefined`)
+ * answers the deployment-mode default (saas origin, self-hosted none); a stored
+ * empty string is the explicit "disabled" marker and answers null in both
+ * modes; any other unreadable value fails safe to null.
+ */
+export function parsePublicOrigin(value: unknown, mode: DeploymentMode): string | null {
+  if (value === undefined) return mode === "saas" ? PUBLIC_ORIGIN_SAAS_DEFAULT : null;
+  if (value === null || value === "") return null;
+  return isValidPublicOrigin(value) ? value : null;
+}
+
+/** The public origin in ONE `review_runtime_settings` read. */
+export async function readPublicOrigin(
+  db: DashboardD1,
+  mode: DeploymentMode,
+): Promise<string | null> {
+  try {
+    const row = await db
+      .prepare(`SELECT value FROM review_runtime_settings WHERE key = ?1`)
+      .bind(PUBLIC_ORIGIN_KEY)
+      .first<RuntimeSettingRow>();
+    return parsePublicOrigin(row === null ? undefined : row.value, mode);
+  } catch {
+    return parsePublicOrigin(undefined, mode);
+  }
+}
+
+const PUBLIC_ORIGIN_AUDIT_SQL = `
+  INSERT INTO platform_audit_events
+    (id, actor_login, action, target_type, target_id, detail_json, created_at)
+  VALUES (?1, ?2, 'runtime.public_origin.set', 'runtime', ?3,
+          json_object('before', (SELECT value FROM review_runtime_settings WHERE key = ?5),
+                      'after', ?4),
+          ?6)`;
+
+/**
+ * Persist the public origin. `null` explicitly disables it (stored as the empty
+ * string so it differs from an absent row); any other value must be a canonical
+ * `https://` origin, or the write refuses with `invalid_value` and touches
+ * nothing. The setting and its audit row share one batch.
+ */
+export async function setPublicOrigin(
+  db: DashboardD1,
+  value: string | null,
+  actor: string,
+  now: string,
+): Promise<string | null> {
+  if (value !== null && !isValidPublicOrigin(value)) {
+    throw new RuntimeConfigError(
+      "invalid_value",
+      "public origin must be an https:// origin without a path, query, fragment or trailing slash",
+    );
+  }
+  const stored = value ?? "";
+  await db.batch([
+    db
+      .prepare(PUBLIC_ORIGIN_AUDIT_SQL)
+      .bind(crypto.randomUUID(), actor, PUBLIC_ORIGIN_KEY, value, PUBLIC_ORIGIN_KEY, now),
+    db.prepare(SYSTEM_UPSERT_SQL).bind(PUBLIC_ORIGIN_KEY, stored, now, actor),
+  ]);
+  return value;
 }

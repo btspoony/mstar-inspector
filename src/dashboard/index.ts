@@ -1,3 +1,5 @@
+/// <reference path="../pipeline/cloudflare-workers.d.ts" />
+import type { D1Database } from "@cloudflare/workers-types";
 import { Hono, type Context, type Handler } from "hono";
 import { getCookie } from "hono/cookie";
 import { orderedReads } from "./ordered-reads";
@@ -118,6 +120,7 @@ import {
   effectiveTargetSettings,
   getWorkspaceReviewDefaults,
   parseWorkspaceDefaults,
+  readEffectiveTargetSettings,
   reviewConfigOverrides,
   reviewConfigTouchesGate,
   REVIEW_CONFIG_OVERRIDE_BITS,
@@ -177,6 +180,20 @@ import {
   mintWorkspaceMcpToken,
   revokeWorkspaceMcpToken,
 } from "../store/workspace-mcp-tokens";
+import {
+  readWorkspaceRerunBadgeSettings,
+  setWorkspaceRerunBadgeSettings,
+} from "../store/workspace-rerun-badge";
+import {
+  defaultLog,
+  deliveryRefusalReason,
+  handleReviewJob,
+  type DeliveryRefusal,
+  type HandlerDeps,
+} from "../worker/handlers";
+import { selectReviewBot, type RelayRefusal } from "../worker/select-review-bot";
+import { createDiagnosticQueue } from "../pipeline/review-attempt-execution";
+import type { ReviewJobPayload } from "../contracts/review-job";
 import {
   ACCEPT_MEMBER_CAP_REFUSAL,
   FREE_SLOT_REFUSAL,
@@ -354,6 +371,7 @@ import {
   officialWorkspaceIdStatement,
   parseDefaultReviewLevelRows,
   parseMaintenanceModeRows,
+  readDefaultReviewLevel,
   type DegradedReason,
   type MaintenanceMode,
 } from "./runtime-config-store";
@@ -2584,6 +2602,297 @@ const reviewUsageReadRoute = async (c: DashboardContext) => {
     review_estimates: reviewEstimates,
   });
 };
+
+const rerunBadgeReadRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  return c.json(await readWorkspaceRerunBadgeSettings(member.db, member.scope.workspaceId));
+};
+
+const rerunBadgeWriteRoute = async (c: DashboardContext) => {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  if (!canManageApp(member.scope)) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const suppress =
+    typeof raw === "object" &&
+    raw !== null &&
+    !Array.isArray(raw) &&
+    "suppressPublicRepoBadge" in raw
+      ? raw.suppressPublicRepoBadge
+      : undefined;
+  if (typeof suppress !== "boolean") {
+    return c.json({ error: "suppressPublicRepoBadge must be a boolean" }, 400);
+  }
+  const saved = await setWorkspaceRerunBadgeSettings(member.db, {
+    workspaceId: member.scope.workspaceId,
+    suppressPublicRepoBadge: suppress,
+    updatedBy: member.session.login,
+    updatedAt: new Date().toISOString(),
+  });
+  if (saved === null) return await tenantNotFound(c);
+  return c.json(saved);
+};
+
+/** Whether the signed-in viewer may still rerun through the GitHub comment trigger. */
+function canUseCommentTrigger(
+  viewerLogin: string,
+  authorLogin: string | null,
+  repoOwner: string,
+): boolean {
+  const viewer = viewerLogin.toLowerCase();
+  if (authorLogin !== null && authorLogin.trim() !== "" && authorLogin.toLowerCase() === viewer) {
+    return true;
+  }
+  const owner = repoOwner.trim().toLowerCase();
+  return owner !== "" && owner === viewer;
+}
+
+type RerunLedgerRow = {
+  targetId: string;
+  headSha: string | null;
+  authorLogin: string | null;
+};
+
+/**
+ * The PR ledger row a rerun request names, scoped to live targets of the
+ * workspace. `null` when absent; `"ambiguous"` when more than one live target
+ * holds the same repository PR and the request names no target.
+ */
+async function rerunLedgerRow(
+  db: DashboardD1,
+  workspaceId: string,
+  targetId: string | null,
+  owner: string,
+  repo: string,
+  prNumber: number,
+): Promise<RerunLedgerRow | "ambiguous" | null> {
+  const selectSql = `SELECT p.target_id, p.head_sha, p.author_login
+                       FROM pull_requests p
+                       JOIN review_targets t
+                         ON t.id = p.target_id AND t.workspace_id = ? AND t.deleted_at IS NULL`;
+  type Row = { target_id: string; head_sha: string | null; author_login: string | null };
+  const toRow = (row: Row): RerunLedgerRow => ({
+    targetId: row.target_id,
+    headSha: row.head_sha,
+    authorLogin: row.author_login,
+  });
+  if (targetId !== null) {
+    const row = await db
+      .prepare(`${selectSql} WHERE p.target_id = ? AND p.owner = ? AND p.repo = ? AND p.pr_number = ?`)
+      .bind(workspaceId, targetId, owner, repo, prNumber)
+      .first<Row>();
+    return row === null ? null : toRow(row);
+  }
+  const rows = await db
+    .prepare(`${selectSql} WHERE p.owner = ? AND p.repo = ? AND p.pr_number = ?`)
+    .bind(workspaceId, owner, repo, prNumber)
+    .all<Row>();
+  if (rows.results.length === 0) return null;
+  if (rows.results.length > 1) return "ambiguous";
+  return toRow(rows.results[0]!);
+}
+
+function rerunRelayRefusal(refusal: RelayRefusal, planId: string): DeliveryRefusal {
+  switch (refusal.kind) {
+    case "quota-plan":
+      return { kind: "quota-plan" };
+    case "quota-bot":
+      return { kind: "quota-bot", botId: refusal.botId };
+    case "no-review-bot":
+      return { kind: "no-review-bot" };
+    case "shared-bot-not-included":
+      return { kind: "shared-bot-not-included", planId };
+    case "entitlement-unreadable":
+      return { kind: "entitlement-unreadable" };
+  }
+}
+
+/** The installation this workspace can act on for the target's App and repo owner. */
+async function resolveRerunInstallationId(
+  apps: ReturnType<typeof createReviewBotsStore>,
+  app: Pick<GithubAppRow, "id"> & { workspace_id?: string },
+  workspaceId: string,
+  owner: string,
+): Promise<number | null> {
+  const ownerLower = owner.toLowerCase();
+  const visible = (await apps.listWorkspaceInstallations(app.id, workspaceId)).filter(
+    (row) => row.removed_at === null,
+  );
+  const matched = visible.find(
+    (row) => row.account_login !== null && row.account_login.toLowerCase() === ownerLower,
+  );
+  if (matched !== undefined) return matched.installation_id;
+  if (visible.length === 1) return visible[0]!.installation_id;
+  if (app.workspace_id === workspaceId) {
+    const owned = await apps.listInstallations(app.id);
+    const ownerMatch = owned.find(
+      (row) => row.account_login !== null && row.account_login.toLowerCase() === ownerLower,
+    );
+    if (ownerMatch !== undefined) return ownerMatch.installation_id;
+    if (owned.length === 1) return owned[0]!.installation_id;
+  }
+  return null;
+}
+
+async function handleRerunRequest(
+  c: DashboardContext,
+  targetIdParam: string | null,
+): Promise<Response> {
+  const member = await requireMember(c);
+  if (!member.ok) return member.response;
+  const number = pullRequestNumberOf(c);
+  if (number === null) return c.json({ error: "unknown pull request" }, 404);
+  const owner = c.req.param("owner") ?? "";
+  const repo = c.req.param("repo") ?? "";
+  const workspaceId = member.scope.workspaceId;
+  const ledger = await rerunLedgerRow(member.db, workspaceId, targetIdParam, owner, repo, number);
+
+  if (!canManageApp(member.scope)) {
+    const authorLogin =
+      ledger !== null && ledger !== "ambiguous" ? ledger.authorLogin : null;
+    return c.json(
+      {
+        error: "forbidden",
+        can_use_comment_trigger: canUseCommentTrigger(member.session.login, authorLogin, owner),
+      },
+      403,
+    );
+  }
+
+  const targets = createTargetsStore(member.db);
+  let target: ReviewTargetRow | null = null;
+  if (targetIdParam !== null) {
+    target = await targets.getInWorkspace(workspaceId, targetIdParam);
+    if (target === null) return c.json({ error: "unknown target" }, 404);
+  }
+  if (ledger === null || ledger === "ambiguous") {
+    return c.json({ error: "unknown pull request" }, 404);
+  }
+  if (target === null) {
+    target = await targets.getInWorkspace(workspaceId, ledger.targetId);
+    if (target === null) return c.json({ error: "unknown target" }, 404);
+  }
+
+  const headSha = ledger.headSha;
+  if (headSha === null || headSha.trim() === "") {
+    return c.json({ error: "no_head" }, 409);
+  }
+
+  const apps = createReviewBotsStore(member.db);
+  const app = await apps.getAppById(target.app_id);
+  if (app === null || app.deleted_at !== null) {
+    return c.json({ error: "unknown app" }, 404);
+  }
+  const installationId = await resolveRerunInstallationId(apps, app, workspaceId, owner);
+  if (installationId === null) {
+    return c.json({ error: "no_installation" }, 409);
+  }
+
+  if (app.review_enabled === 0) {
+    return c.json({ status: "refused", reason: "operational_paused" }, 409);
+  }
+  const effective = await readEffectiveTargetSettings(member.db, target);
+  if (!effective.reviewEnabled) {
+    return c.json({ status: "refused", reason: "business_paused" }, 409);
+  }
+  let reviewGlobal = true;
+  try {
+    reviewGlobal = await isFlagEnabled(member.db, "review_global");
+  } catch {
+    reviewGlobal = false;
+  }
+  if (!reviewGlobal) {
+    return c.json({ status: "refused", reason: "review_global_off" }, 409);
+  }
+
+  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
+  let refusal: DeliveryRefusal | null = null;
+  let selectedBotId: string | null = null;
+  try {
+    const level = effective.level ?? (await readDefaultReviewLevel(member.db)).value;
+    const relay = await selectReviewBot({
+      db: member.db,
+      mode,
+      target,
+      now: new Date(),
+      level,
+    });
+    if (relay.kind === "selected") {
+      selectedBotId = relay.botId;
+    } else {
+      refusal = rerunRelayRefusal(relay.refusal, app.id);
+    }
+  } catch {
+    refusal = { kind: "entitlement-unreadable" };
+  }
+
+  const rerunRequestId = crypto.randomUUID();
+  const payload: ReviewJobPayload = {
+    installation_id: installationId,
+    owner,
+    repo,
+    pr_number: number,
+    head_sha: headSha,
+    action: "manual_rerun",
+    triggered_by: "manual_rerun",
+    rerun_request_id: rerunRequestId,
+    botRef: { appId: app.id, botId: selectedBotId ?? app.id },
+    targetId: target.id,
+  };
+  let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+  try {
+    const ctx = c.executionCtx;
+    waitUntil = (promise) => ctx.waitUntil(promise);
+  } catch {
+    waitUntil = undefined;
+  }
+  const deps: HandlerDeps = {
+    env: {
+      IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV,
+      REVIEW_QUEUE: c.env.REVIEW_QUEUE,
+      PR_COORDINATOR: c.env.PR_COORDINATOR,
+      DB: member.db as unknown as D1Database,
+    },
+    log: defaultLog,
+    waitUntil,
+    events: createDiagnosticQueue(),
+    manualRerunRequestedBy: member.session.login,
+  };
+
+  const outcome = await handleReviewJob(payload, deps, refusal).catch(() => null);
+  if (outcome === null) return c.json({ status: "retry" }, 503);
+  if (outcome.kind === "enqueued") {
+    return c.json({ status: "starting", rerun_request_id: rerunRequestId, head_sha: headSha }, 202);
+  }
+  if (outcome.kind === "already_running") {
+    return c.json({ status: "already_running" }, 409);
+  }
+  if (outcome.kind === "skipped") {
+    return c.json(
+      {
+        status: "refused",
+        reason: refusal !== null ? deliveryRefusalReason(refusal) : "duplicate",
+      },
+      409,
+    );
+  }
+  return c.json({ status: "retry" }, 503);
+}
+
+const targetRerunRoute = async (c: DashboardContext) =>
+  handleRerunRequest(c, c.req.param("targetId") ?? null);
+const workspaceRerunRoute = async (c: DashboardContext) => handleRerunRequest(c, null);
 
 
 /**
@@ -8936,7 +9245,30 @@ type LedgerGate = () => Promise<
 const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) => {
   c.header("Cache-Control", "private, no-store");
   const gate = await gateOf();
-  if (!gate.ok) return gate.response;
+  if (!gate.ok) {
+    // A non-manager opening a rerun badge link lands on the PR detail route and gets
+    // the immediate refusal banner; carry the comment-route hint on that 403 without
+    // touching the manager read's D1 budget.
+    if (gate.response.status !== 403) return gate.response;
+    const member = await requireMember(c);
+    if (!member.ok) return gate.response;
+    const number = pullRequestNumberOf(c);
+    const owner = c.req.param("owner") ?? "";
+    const repo = c.req.param("repo") ?? "";
+    const targetIdParam = c.req.param("targetId") ?? null;
+    const ledger =
+      number === null
+        ? null
+        : await rerunLedgerRow(member.db, member.scope.workspaceId, targetIdParam, owner, repo, number);
+    const authorLogin = ledger !== null && ledger !== "ambiguous" ? ledger.authorLogin : null;
+    return c.json(
+      {
+        error: "forbidden",
+        can_use_comment_trigger: canUseCommentTrigger(member.session.login, authorLogin, owner),
+      },
+      403,
+    );
+  }
   const number = pullRequestNumberOf(c);
   if (number === null) return c.json({ error: "unknown pull request" }, 404);
   const owner = c.req.param("owner") ?? "";
@@ -10371,6 +10703,22 @@ dashboardApp.post(
 dashboardApp.delete(
   "/:workspaceRef/api/settings/mcp-tokens/:id",
   workspaceOnly(mcpTokenRevokeRoute),
+);
+dashboardApp.get(
+  "/:workspaceRef/api/settings/rerun-badge",
+  workspaceOnly(rerunBadgeReadRoute),
+);
+dashboardApp.put(
+  "/:workspaceRef/api/settings/rerun-badge",
+  workspaceOnly(rerunBadgeWriteRoute),
+);
+dashboardApp.post(
+  "/:workspaceRef/api/targets/:targetId/pull-requests/:owner/:repo/:number/rerun",
+  workspaceOnly(targetRerunRoute),
+);
+dashboardApp.post(
+  "/:workspaceRef/api/pull-requests/:owner/:repo/:number/rerun",
+  workspaceOnly(workspaceRerunRoute),
 );
 const DELETED_BOT_CONFIG_PATH =
   /^\/[^/]+\/(?:api\/apps\/[^/]+\/(?:settings|models|keys\/(?:verify|usage)|provider-models\/preview|bot(?:\/scope)?)|apps\/[^/]+\/settings(?:\/key\/delete)?)\/?$/;

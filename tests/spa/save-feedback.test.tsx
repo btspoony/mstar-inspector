@@ -312,6 +312,12 @@ function stubWorkspaceSettingsFetch(put: (body: string) => Response) {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.endsWith("/api/settings/rerun-badge")) {
+      return new Response(JSON.stringify({ suppressPublicRepoBadge: false }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.endsWith("/api/settings/review-usage")) {
       return new Response(
         JSON.stringify({

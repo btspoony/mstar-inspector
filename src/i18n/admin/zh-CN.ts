@@ -95,6 +95,18 @@ export const zhCNAdmin: AdminDictionary = {
       proAppLimitCurrent: "对新 App 生效的上限：{value}。",
       proAppLimitUnreadable:
         "无法读取已存储的 Pro 套餐 App 上限，因此正在使用文档默认值。输入范围内的值可保存为新值，重新读取会重新检查该行。",
+      publicOriginTitle: "公开源地址",
+      publicOriginDescription:
+        "用于 GitHub 审查评论中重跑徽标链接的 https:// 源地址（末尾不带斜杠）。留空可禁用徽标链接。",
+      publicOriginLabel: "公开源地址 URL",
+      publicOriginSave: "保存",
+      publicOriginSaved: "已保存。",
+      publicOriginFailed: "无法修改公开源地址。",
+      publicOriginInvalid:
+        "请输入有效的 https:// 源地址（不含路径、查询参数、锚点或末尾斜杠），或留空以禁用。",
+      publicOriginCurrent: "当前生效值：{value}。",
+      publicOriginDefault: "部署默认值：{value}。",
+      publicOriginDisabled: "已禁用（不生成徽标链接）",
       freeSharedBotAllowedTitle: "Free 共享 Bot",
       freeSharedBotAllowedDescription:
         "Free 套餐的工作区是否可以使用平台的共享 Bot 进行审查。修改保存在此处，无需部署即可生效。",

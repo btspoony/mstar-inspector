@@ -26,6 +26,12 @@
  * claim keyed through `rerunIdemKey` lets a rerun of an already-reviewed head
  * reach the pipeline's settle-skip instead of dying on the plain key's `done`,
  * so GitHub's redelivery of the same rerequested event enqueues once.
+ *
+ * `manual_rerun` is an operator-requested rerun from the dashboard or a
+ * comment badge link. `rerun_request_id` names that one request: redelivery of
+ * the same id dedupes against the same round (KV key via `manualRerunIdemKey`,
+ * `reviews.rerun_request_id`), while a new id is a new round that persists
+ * beside prior rounds on the same head.
  */
 export type ReviewJobPayload = {
   installation_id: number;
@@ -36,8 +42,9 @@ export type ReviewJobPayload = {
   head_at?: string;
   comment_id?: number;
   action: string;
-  triggered_by: "pull_request" | "issue_comment" | "check_run";
+  triggered_by: "pull_request" | "issue_comment" | "check_run" | "manual_rerun";
   rerun_check_run_id?: number;
+  rerun_request_id?: string;
   botRef: { appId: string; botId: string };
   targetId: string;
   attachDeliveryId?: string;

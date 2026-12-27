@@ -253,6 +253,7 @@ export type ChecksAdapter = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     checkRunId: number;
     summary: string;
@@ -647,6 +648,7 @@ async function markQueuedBehindInflightWith(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     checkRunId: number;
     summary: string;
@@ -666,6 +668,7 @@ async function markQueuedBehindInflightWith(
       triggeredBy: input.triggeredBy,
       action: input.action,
       rerunCheckRunId: input.rerunCheckRunId,
+      rerunRequestId: input.rerunRequestId,
       attachDeliveryId: input.attachDeliveryId,
       title: CHECK_NAME,
       summary: input.summary,
@@ -1532,6 +1535,7 @@ export type CheckLifecycle = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     executionDeadlineMs: number;
     expect?: { key: string; generation: number };
     latch?: CheckBeginLatch;
@@ -1571,6 +1575,7 @@ export type CheckLifecycle = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     owned?: { attemptId: string; lease: Lease };
     attachDeliveryId?: string;
     botId?: string;
@@ -1603,6 +1608,7 @@ export type CheckLifecycle = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     reason: string;
     paused?: boolean;
@@ -1615,6 +1621,7 @@ export type CheckLifecycle = {
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     attachDeliveryId?: string;
     summary: string;
     updateBudgetMs: number;
@@ -1688,6 +1695,7 @@ export async function attachCheckAtAcceptance(
     triggeredBy: string;
     action: string;
     rerunCheckRunId?: number;
+    rerunRequestId?: string;
     deliveryId: string;
   },
 ): Promise<CheckAttachResult> {
@@ -1699,6 +1707,7 @@ export async function attachCheckAtAcceptance(
     triggeredBy: input.triggeredBy,
     action: input.action,
     rerunCheckRunId: input.rerunCheckRunId,
+    rerunRequestId: input.rerunRequestId,
     attachDeliveryId: deliveryId,
     holder: `delivery:${deliveryId}`,
     nowMs: deps.nowMs(),
@@ -1906,6 +1915,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         triggeredBy: input.triggeredBy,
         action: input.action,
         rerunCheckRunId: input.rerunCheckRunId,
+        rerunRequestId: input.rerunRequestId,
         holder: consumerHolder,
         nowMs: deps.nowMs(),
         executionDeadlineMs: input.executionDeadlineMs,
@@ -2022,6 +2032,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
           triggeredBy: input.triggeredBy,
           action: input.action,
           rerunCheckRunId: input.rerunCheckRunId,
+          rerunRequestId: input.rerunRequestId,
           attachDeliveryId: input.attachDeliveryId,
           holder,
           nowMs,
@@ -2080,6 +2091,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         triggeredBy: input.triggeredBy,
         action: input.action,
         rerunCheckRunId: input.rerunCheckRunId,
+        rerunRequestId: input.rerunRequestId,
         attachDeliveryId: input.attachDeliveryId,
         holder: `skip:${crypto.randomUUID()}`,
         nowMs,
@@ -2210,6 +2222,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
           triggeredBy: input.triggeredBy,
           action: input.action,
           rerunCheckRunId: input.rerunCheckRunId,
+          rerunRequestId: input.rerunRequestId,
           attachDeliveryId: input.attachDeliveryId,
           title: CHECK_NAME,
           summary: input.summary,
@@ -2225,6 +2238,7 @@ export function createCheckLifecycle(deps: CheckLifecycleDeps): CheckLifecycle {
         triggeredBy: input.triggeredBy,
         action: input.action,
         rerunCheckRunId: input.rerunCheckRunId,
+        rerunRequestId: input.rerunRequestId,
         attachDeliveryId: input.attachDeliveryId,
         checkRunId: relabeled.checkRunId,
         summary: input.summary,

@@ -54,6 +54,9 @@ function stubFetch(
     if (call.url.endsWith("/api/settings/bot-pr-policy") && call.method === "GET") {
       return json({ mode: "ignore", allowlist: [] });
     }
+    if (call.url.endsWith("/api/settings/rerun-badge") && call.method === "GET") {
+      return json({ suppressPublicRepoBadge: false });
+    }
     if (call.method === "PUT") return json({ name: "Acme Labs" });
     return json({ grants: [] });
   }) as unknown as typeof fetch;
@@ -209,6 +212,7 @@ describe("workspace configuration", () => {
       ).toEqual([
         "GET /dashboard/ws_acme/api/settings/review-usage",
         "GET /dashboard/ws_acme/api/settings/bot-pr-policy",
+        "GET /dashboard/ws_acme/api/settings/rerun-badge",
         "PUT /dashboard/ws_acme/api/settings/name",
       ]);
     } finally {

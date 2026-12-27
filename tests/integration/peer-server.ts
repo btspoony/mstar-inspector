@@ -45,32 +45,39 @@ const MIGRATIONS_DIR = join(import.meta.dir, "../../migrations");
  * The migrations have no CASE expression inside a trigger body; one would need
  * a real SQL parser.
  */
-function migrationStatements(): string[] {
+function statementsOfMigrationFile(file: string): string[] {
   const statements: string[] = [];
-  const files = readdirSync(MIGRATIONS_DIR)
-    .filter((name) => name.endsWith(".sql"))
-    .sort();
-  for (const file of files) {
-    let pending: string | null = null;
-    for (const fragment of splitSqlStatements(readFileSync(join(MIGRATIONS_DIR, file), "utf8"))) {
-      if (pending !== null) {
-        pending += `;\n${fragment}`;
-        if (/\bEND$/i.test(fragment.trim())) {
-          statements.push(`${pending};`);
-          pending = null;
-        }
-        continue;
+  let pending: string | null = null;
+  for (const fragment of splitSqlStatements(readFileSync(join(MIGRATIONS_DIR, file), "utf8"))) {
+    if (pending !== null) {
+      pending += `;\n${fragment}`;
+      if (/\bEND$/i.test(fragment.trim())) {
+        statements.push(`${pending};`);
+        pending = null;
       }
-      if (/CREATE\s+TRIGGER\b/i.test(fragment)) {
-        if (/\bEND$/i.test(fragment.trim())) statements.push(`${fragment};`);
-        else pending = fragment;
-        continue;
-      }
-      statements.push(fragment);
+      continue;
     }
-    if (pending !== null) throw new Error(`unterminated trigger body in ${file}`);
+    if (/CREATE\s+TRIGGER\b/i.test(fragment)) {
+      if (/\bEND$/i.test(fragment.trim())) statements.push(`${fragment};`);
+      else pending = fragment;
+      continue;
+    }
+    statements.push(fragment);
   }
+  if (pending !== null) throw new Error(`unterminated trigger body in ${file}`);
   return statements;
+}
+
+function migrationStatements(beforeFile?: string): string[] {
+  return readdirSync(MIGRATIONS_DIR)
+    .filter((name) => name.endsWith(".sql") && (beforeFile === undefined || name < beforeFile))
+    .sort()
+    .flatMap((file) => statementsOfMigrationFile(file));
+}
+
+/** Statements of one migration file, as D1 executes them (trigger bodies intact). */
+export function migrationFileStatements(file: string): string[] {
+  return statementsOfMigrationFile(file);
 }
 
 /** Parsed once; every peer applies the same statements to its own fresh D1. */
@@ -78,6 +85,19 @@ const MIGRATION_STATEMENTS = migrationStatements();
 
 /** A real local D1 (Miniflare/workerd), migrated statement by statement. */
 export async function openBillingDb(): Promise<{ db: D1Database; dispose: () => Promise<void> }> {
+  return openD1With(MIGRATION_STATEMENTS);
+}
+
+/** A real local D1 migrated only through the migrations strictly before `beforeFile`. */
+export async function openBillingDbBefore(
+  beforeFile: string,
+): Promise<{ db: D1Database; dispose: () => Promise<void> }> {
+  return openD1With(migrationStatements(beforeFile));
+}
+
+async function openD1With(
+  statements: readonly string[],
+): Promise<{ db: D1Database; dispose: () => Promise<void> }> {
   const instance = new Miniflare(
     convertV4MiniflareOptions({
       script: "export default { fetch() { return new Response('ok') } }",
@@ -87,9 +107,9 @@ export async function openBillingDb(): Promise<{ db: D1Database; dispose: () => 
   );
   try {
     const db = await instance.getD1Database("DB");
-    for (let index = 0; index < MIGRATION_STATEMENTS.length; index += CHUNK) {
+    for (let index = 0; index < statements.length; index += CHUNK) {
       await db.batch(
-        MIGRATION_STATEMENTS.slice(index, index + CHUNK).map((sql) => db.prepare(sql)),
+        statements.slice(index, index + CHUNK).map((sql) => db.prepare(sql)),
       );
     }
     return { db: db as unknown as D1Database, dispose: () => instance.dispose() };

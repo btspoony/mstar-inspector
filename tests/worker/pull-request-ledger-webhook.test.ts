@@ -242,4 +242,23 @@ describe("pull_request delivery → PR ledger", () => {
     expect(body).toBe("accepted");
     expect(warns.some((line) => line.includes("pull_request_record_failed"))).toBe(true);
   });
+
+  test("records the PR author login from pull_request.user.login", async () => {
+    const db = createMigratedTestD1();
+    const appId = await seedApp(db, "every_push");
+    await deliver(appId, PR_PAYLOAD, makeEnv(db));
+    expect(ledger(db, appId)[0]!.author_login).toBe("btspoony");
+  });
+
+  test("a later payload without an author login keeps the stored author_login", async () => {
+    const db = createMigratedTestD1();
+    const appId = await seedApp(db, "every_push");
+    await deliver(appId, PR_PAYLOAD, makeEnv(db));
+    await deliver(
+      appId,
+      { ...PR_PAYLOAD, action: "synchronize", pull_request: { ...PR_PAYLOAD.pull_request, user: null } },
+      makeEnv(db),
+    );
+    expect(ledger(db, appId)[0]!.author_login).toBe("btspoony");
+  });
 });

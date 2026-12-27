@@ -578,6 +578,10 @@ export type UpsertPullRequestInput = {
   title?: string | null;
   state: string;
   headSha?: string | null;
+  /** The PR author login; NULL when unknown. Later omitting payloads keep the stored value. */
+  authorLogin?: string | null;
+  /** 1 private, 0 public, NULL unknown; later omitting payloads keep the stored value. */
+  repoPrivate?: number | null;
   updatedAt?: string | null;
 };
 
@@ -1219,8 +1223,8 @@ function pullRequestUpsertStatement(db: AppsStoreD1, input: UpsertPullRequestInp
   return db
     .prepare(
       `INSERT INTO pull_requests
-         (id, app_id, target_id, owner, repo, pr_number, title, state, head_sha, head_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
+         (id, app_id, target_id, owner, repo, pr_number, title, state, author_login, repo_private, head_sha, head_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
        ON CONFLICT (target_id, owner, repo, pr_number) DO UPDATE SET
          title = COALESCE(excluded.title, title),
          state = CASE
@@ -1228,6 +1232,8 @@ function pullRequestUpsertStatement(db: AppsStoreD1, input: UpsertPullRequestInp
            WHEN excluded.last_seen_at >= pull_requests.last_seen_at THEN excluded.state
            ELSE pull_requests.state
          END,
+         author_login = COALESCE(excluded.author_login, pull_requests.author_login),
+         repo_private = COALESCE(excluded.repo_private, pull_requests.repo_private),
          head_sha = CASE
            WHEN excluded.head_at IS NULL THEN COALESCE(head_sha, excluded.head_sha)
            WHEN head_at IS NULL OR excluded.head_at >= head_at THEN excluded.head_sha
@@ -1249,6 +1255,8 @@ function pullRequestUpsertStatement(db: AppsStoreD1, input: UpsertPullRequestInp
       input.prNumber,
       input.title ?? null,
       input.state,
+      input.authorLogin ?? null,
+      input.repoPrivate ?? null,
       input.headSha ?? null,
       headAt,
       seenAt,

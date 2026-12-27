@@ -355,6 +355,7 @@ const repositorySchema = z
     owner: z.object({ login: z.string() }),
     full_name: z.string().min(1).optional(),
     id: z.number().int().optional(),
+    private: z.boolean().optional(),
   })
   .nullable()
   .optional();
@@ -838,6 +839,8 @@ export function pullRequestRecord(parsed: unknown): {
   title: string | null;
   state: string;
   headSha: string | null;
+  authorLogin: string | null;
+  repoPrivate: number | null;
   updatedAt: string | null;
 } | null {
   if (parsed === null) return null;
@@ -857,6 +860,8 @@ export function pullRequestRecord(parsed: unknown): {
     title: pull_request?.title ?? null,
     state,
     headSha: pull_request?.head?.sha ?? null,
+    authorLogin: pull_request?.user?.login ?? null,
+    repoPrivate: repository?.private === true ? 1 : repository?.private === false ? 0 : null,
     updatedAt: normalizeRfc3339(pull_request?.updated_at) ?? null,
   };
 }

@@ -195,6 +195,7 @@ import {
   isExplicitTrigger,
   kvDoneHit,
   payloadIdentityFields,
+  releaseManualRerunClaimForPayload,
   settleSkippedRow,
   toBaseFields,
   type AdmissionRefusalFields,
@@ -399,6 +400,7 @@ async function markQueuedBehindInflightRow(
         triggeredBy: payload.triggered_by,
         action: payload.action,
         rerunCheckRunId: payload.rerun_check_run_id,
+        rerunRequestId: payload.rerun_request_id,
         attachDeliveryId: payload.attachDeliveryId,
         summary: `Queued — the review in flight for this pull request (head ${heldHeadSha.slice(0, 7)}) holds the slot; this commit starts when it finishes.`,
         updateBudgetMs: budgets.updateMs,
@@ -532,6 +534,9 @@ async function handleGuardHeld(
         });
       });
     }
+    // A manual rerun dropped as a benign duplicate still owns the active claim
+    // `handleReviewJob` took; release it before the ACK (no-op for other triggers).
+    await releaseManualRerunClaimForPayload(deps.env.DB, message.body, "superseded", deps.log);
     message.ack();
     queueAttemptEvents(deps, [
       {
@@ -2196,7 +2201,13 @@ async function processMessage(
         let earlyReviewed = earlyDone;
         if (!earlyReviewed) {
           try {
-            earlyReviewed = (await deps.store.findByIdempotencyKey(earlyKey)) !== null;
+            // A manual rerun dedupes on its own request id: redelivery of THIS
+            // rerun ACKs, while a new request id proceeds to Round N+1 even when
+            // the head already has an automatic or earlier manual review row.
+            earlyReviewed =
+              payload.rerun_request_id !== undefined
+                ? (await deps.store.findByRerunRequestId(payload.rerun_request_id)) !== null
+                : (await deps.store.findByIdempotencyKey(earlyKey)) !== null;
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
             deps.log.warn(

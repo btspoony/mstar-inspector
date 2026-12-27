@@ -8,7 +8,7 @@ import {
   type ArtifactRef,
   type ArtifactStore,
 } from "@mstar-harness/engine/workflow";
-import type { IdempotencyKey } from "../contracts/idem";
+import { manualRerunIdemKey, type IdempotencyKey } from "../contracts/idem";
 import { OMP_SANDBOX_IMAGE_PINS } from "../contracts/sandbox-images";
 import type { D1Like, ReviewRow } from "./types";
 import { computeFindingFingerprint } from "./fingerprint";
@@ -108,6 +108,8 @@ export type ReviewArtifactDoc = ArtifactDoc & {
   contextIncomplete?: boolean;
   durationMs?: number;
   round?: number | null;
+  /** Manual rerun request id; a present value persists a distinct Round N+1 row. */
+  rerunRequestId?: string;
 };
 
 /**
@@ -140,6 +142,7 @@ export type D1ArtifactStore = ArtifactStore & {
   put(doc: ReviewArtifactDoc, options?: ArtifactPutOptions): Promise<void>;
   statementsFor(doc: ReviewArtifactDoc, options?: ArtifactPutOptions): ComposedStatement[];
   findByIdempotencyKey(key: IdempotencyKey): Promise<ReviewRow | null>;
+  findByRerunRequestId(rerunRequestId: string): Promise<ReviewRow | null>;
 };
 
 /**
@@ -187,22 +190,28 @@ export function createArtifactStore(db: D1Like): D1ArtifactStore {
     const payload = doc.payload as MstarReviewV1;
     assertTargetAgrees(key, payload);
 
-    const reviewId = doc.key;
+    const manualRerun = doc.rerunRequestId !== undefined;
+    // Same shared formula as `reviewIdForPayload`, so billing and `reviews.id`
+    // cannot drift.
+    const reviewId =
+      doc.rerunRequestId !== undefined ? manualRerunIdemKey(key, doc.rerunRequestId) : doc.key;
     const appId = doc.appId;
     const targetIdSql = options?.targetIdExpression?.sql ?? "?";
     const targetIdBinds: readonly unknown[] =
       options?.targetIdExpression === undefined ? [doc.targetId] : options.targetIdExpression.binds;
-    const reviewColumns = `(id, installation_id, owner, repo, pr_number, head_sha, verdict, summary_md, skill_version, envelope, app_id, bot_id, target_id, model, provider, context_incomplete, duration_ms, round)`;
-    const reviewValues = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${targetIdSql}, ?, ?, ?, ?, ?`;
+    const reviewColumns = `(id, installation_id, owner, repo, pr_number, head_sha, verdict, summary_md, skill_version, envelope, app_id, bot_id, target_id, model, provider, context_incomplete, duration_ms, round, rerun_request_id)`;
+    const reviewValues = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${targetIdSql}, ?, ?, ?, ?, ?, ?`;
+    // Target-less ON CONFLICT: 0183 replaced the head table-level UNIQUE with
+    // partial unique indexes, so a named head conflict target no longer matches.
     const reviewStmt: ComposedStatement = {
       sql:
         options?.guard === undefined
           ? `INSERT INTO reviews ${reviewColumns}
            VALUES (${reviewValues})
-           ON CONFLICT (installation_id, owner, repo, pr_number, head_sha) DO NOTHING`
+           ON CONFLICT DO NOTHING`
           : `INSERT INTO reviews ${reviewColumns}
            SELECT ${reviewValues} WHERE ${options.guard.sql}
-           ON CONFLICT (installation_id, owner, repo, pr_number, head_sha) DO NOTHING`,
+           ON CONFLICT DO NOTHING`,
       binds: [
         reviewId,
         key.installation_id,
@@ -222,35 +231,58 @@ export function createArtifactStore(db: D1Like): D1ArtifactStore {
         doc.contextIncomplete === true ? 1 : 0,
         doc.durationMs ?? null,
         doc.round ?? null,
+        doc.rerunRequestId ?? null,
         ...(options?.guard?.binds ?? []),
       ],
     };
 
     const findingStmts: ComposedStatement[] = payload.findings.map((finding, index) => ({
-      sql: `INSERT INTO findings (id, review_id, severity, category, file_path, line_start, line_end, title, body, fingerprint)
+      sql: manualRerun
+        ? `INSERT INTO findings (id, review_id, severity, category, file_path, line_start, line_end, title, body, fingerprint)
+             SELECT ?, COALESCE((SELECT id FROM reviews WHERE rerun_request_id = ?), ?),
+                    ?, ?, ?, ?, ?, ?, ?, ?
+                ${options?.guard === undefined ? "WHERE 1" : `WHERE ${options.guard.sql}`}
+             ON CONFLICT (id) DO NOTHING`
+        : `INSERT INTO findings (id, review_id, severity, category, file_path, line_start, line_end, title, body, fingerprint)
              SELECT ?, COALESCE((SELECT id FROM reviews
-                                  WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?), ?),
+                                  WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?
+                                    AND rerun_request_id IS NULL), ?),
                     ?, ?, ?, ?, ?, ?, ?, ?
                 ${options?.guard === undefined ? "WHERE 1" : `WHERE ${options.guard.sql}`}
              ON CONFLICT (id) DO NOTHING`,
-      binds: [
-          `${doc.key}#${index}`,
-          key.installation_id,
-          key.owner,
-          key.repo,
-          key.pr_number,
-          key.head_sha,
-          reviewId,
-          finding.mergeClass,
-          finding.category ?? null,
-          finding.file_path ?? null,
-          finding.line_start ?? null,
-          finding.line_end ?? null,
-          finding.title,
-          finding.body,
-          computeFindingFingerprint(finding),
-          ...(options?.guard?.binds ?? []),
-      ],
+      binds: manualRerun
+        ? [
+            `${reviewId}#${index}`,
+            doc.rerunRequestId,
+            reviewId,
+            finding.mergeClass,
+            finding.category ?? null,
+            finding.file_path ?? null,
+            finding.line_start ?? null,
+            finding.line_end ?? null,
+            finding.title,
+            finding.body,
+            computeFindingFingerprint(finding),
+            ...(options?.guard?.binds ?? []),
+          ]
+        : [
+            `${doc.key}#${index}`,
+            key.installation_id,
+            key.owner,
+            key.repo,
+            key.pr_number,
+            key.head_sha,
+            reviewId,
+            finding.mergeClass,
+            finding.category ?? null,
+            finding.file_path ?? null,
+            finding.line_start ?? null,
+            finding.line_end ?? null,
+            finding.title,
+            finding.body,
+            computeFindingFingerprint(finding),
+            ...(options?.guard?.binds ?? []),
+          ],
     }));
 
     return [reviewStmt, ...findingStmts];
@@ -294,9 +326,18 @@ export function createArtifactStore(db: D1Like): D1ArtifactStore {
       return db
         .prepare(
           `SELECT * FROM reviews
-           WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?`,
+           WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?
+           ORDER BY CASE WHEN rerun_request_id IS NULL THEN 0 ELSE 1 END, reviewed_at ASC, id ASC
+           LIMIT 1`,
         )
         .bind(key.installation_id, key.owner, key.repo, key.pr_number, key.head_sha)
+        .first<ReviewRow>();
+    },
+
+    async findByRerunRequestId(rerunRequestId) {
+      return db
+        .prepare(`SELECT * FROM reviews WHERE rerun_request_id = ?`)
+        .bind(rerunRequestId)
         .first<ReviewRow>();
     },
   };

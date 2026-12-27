@@ -512,7 +512,11 @@ describe("Target pull-request ledger read-face permission matrix", () => {
         const res = await getFace(path, actor.login, makeEnv(await seededWorld()));
         expect(res.status).toBe(actor.expected);
         if (actor.expected === 403) {
-          expect(await res.json()).toEqual({ error: "forbidden" });
+          expect(await res.json()).toEqual(
+            path === DETAIL
+              ? { error: "forbidden", can_use_comment_trigger: false }
+              : { error: "forbidden" },
+          );
         }
       });
     }

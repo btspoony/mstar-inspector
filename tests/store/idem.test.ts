@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { idemKey, IDEMPOTENCY_SECONDS, isEnqueuedClaim, type IdempotencyKey } from "../../src/contracts/idem";
+import {
+  idemKey,
+  IDEMPOTENCY_SECONDS,
+  isEnqueuedClaim,
+  kvClaimKey,
+  manualRerunIdemKey,
+  rerunIdemKey,
+  type IdempotencyKey,
+} from "../../src/contracts/idem";
+import { parseIdemKey } from "../../src/store/artifact-store";
 
 const KEY: IdempotencyKey = {
   installation_id: 12345,
@@ -66,5 +75,38 @@ describe("contracts/idem — rerun claims", () => {
         KEY.head_sha,
       ),
     ).toBe(`${idemKey(KEY)}:rerun:4242`);
+  });
+
+  test("manualRerunIdemKey suffixes the base with :manual:{rerun_request_id}", () => {
+    const manual = manualRerunIdemKey(KEY, "req-abc");
+    expect(manual).toBe(`${idemKey(KEY)}:manual:req-abc`);
+    expect(manual).not.toBe(idemKey(KEY));
+    expect(manualRerunIdemKey(KEY, "req-other")).not.toBe(manual);
+  });
+
+  test("manualRerunIdemKey rejects an empty rerun_request_id", () => {
+    expect(() => manualRerunIdemKey(KEY, "")).toThrow(/rerunRequestId must be a non-empty string/);
+  });
+
+  test("kvClaimKey routes manual reruns through manualRerunIdemKey, taking precedence over rerun_check_run_id", () => {
+    const base = { installation_id: KEY.installation_id, owner: KEY.owner, repo: KEY.repo, pr_number: KEY.pr_number };
+    expect(kvClaimKey({ ...base, rerun_request_id: "req-1" }, KEY.head_sha)).toBe(
+      `${idemKey(KEY)}:manual:req-1`,
+    );
+    expect(
+      kvClaimKey({ ...base, rerun_check_run_id: 4242, rerun_request_id: "req-1" }, KEY.head_sha),
+    ).toBe(`${idemKey(KEY)}:manual:req-1`);
+    expect(
+      kvClaimKey({ ...base, rerun_check_run_id: 4242 }, KEY.head_sha),
+    ).toBe(`${idemKey(KEY)}:rerun:4242`);
+    expect(kvClaimKey(base, KEY.head_sha)).toBe(idemKey(KEY));
+  });
+
+  test("parseIdemKey stays strictly five-part: suffixed manual/rerun keys are rejected", () => {
+    expect(parseIdemKey(idemKey(KEY))).toEqual(KEY);
+    expect(() => parseIdemKey(manualRerunIdemKey(KEY, "req-1"))).toThrow(
+      /key is not an idemKey\(\) string/,
+    );
+    expect(() => parseIdemKey(rerunIdemKey(KEY, 4242))).toThrow(/key is not an idemKey\(\) string/);
   });
 });
