@@ -989,4 +989,73 @@ describe("MCP OAuth token exchange", () => {
     expect(body.error_description).toBe("MCP token signing is not configured.");
     expect(countRows(db, "workspace_mcp_tokens")).toBe(0);
   });
+
+  test("HTTP token replay returns 400 invalid_grant with no-store and mints one token", async () => {
+    const { db, env } = fixture();
+    const client = await registerClient(db, [REDIRECT_URI], "Replay Client");
+    const { code } = await issueCode(env, db, client);
+    const before = countRows(db, "workspace_mcp_tokens");
+
+    const first = await postToken(env, tokenFields(code, client.clientId));
+    expect(first.status).toBe(200);
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(before + 1);
+
+    const replay = await postToken(env, tokenFields(code, client.clientId));
+    await expectTokenError(replay, 400, "invalid_grant");
+    expect(countRows(db, "workspace_mcp_tokens")).toBe(before + 1);
+  });
+
+  test("Settings HTTP routes list and revoke an OAuth-issued token and kill /mcp access", async () => {
+    const { db } = fixture();
+    const env = envFor(db, {
+      GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+      GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
+    });
+    const client = await registerClient(db, [REDIRECT_URI], "Settings Client");
+    const { code } = await issueCode(env, db, client, { workspaceId: PRO_WS });
+    const tokenRes = await postToken(env, tokenFields(code, client.clientId));
+    expect(tokenRes.status).toBe(200);
+    const { access_token: accessToken } = (await tokenRes.json()) as { access_token: string };
+
+    const before = await postMcpToolsList(env, accessToken);
+    expect(before.status).toBe(200);
+
+    const cookie = await sessionCookie(OWNER);
+    const listRes = await worker.fetch(
+      new Request(`${ORIGIN}/dashboard/pro-ws/api/settings/mcp-tokens`, {
+        method: "GET",
+        headers: { Accept: "application/json", Cookie: cookie },
+      }),
+      env,
+    );
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      tokens: Array<{ id: string; label: string; createdBy: string; revokedAt: string | null }>;
+      mcp_allowed: boolean;
+      plan_id: string;
+    };
+    expect(listBody.mcp_allowed).toBe(true);
+    expect(listBody.plan_id).toBe("pro");
+    const row = listBody.tokens.find((entry) => entry.label === "OAuth: Settings Client");
+    expect(row).toBeDefined();
+    expect(row!.createdBy).toBe(OWNER);
+    expect(row!.revokedAt).toBeNull();
+
+    const revokeRes = await worker.fetch(
+      new Request(`${ORIGIN}/dashboard/pro-ws/api/settings/mcp-tokens/${row!.id}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json", Cookie: cookie },
+      }),
+      env,
+    );
+    expect(revokeRes.status).toBe(200);
+    const revokeBody = (await revokeRes.json()) as { token: { revokedAt: string | null } };
+    expect(revokeBody.token.revokedAt).not.toBeNull();
+
+    const after = await postMcpToolsList(env, accessToken);
+    expect(after.status).toBe(401);
+    expect(after.headers.get("www-authenticate")).toBe(
+      `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`,
+    );
+  });
 });

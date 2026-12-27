@@ -544,4 +544,57 @@ describe("authorization codes", () => {
     });
     expect(result.kind).toBe("ok");
   });
+
+  test("S256 near-miss verifier is rejected while the exact verifier is accepted", async () => {
+    expect(CHALLENGE).toBe(createHash("sha256").update(VERIFIER).digest("base64url"));
+    const { db, client } = await setup();
+    const issued = await issue(db, client.clientId);
+    const nearMiss = `${VERIFIER.slice(0, -1)}w`;
+    expect(nearMiss).not.toBe(VERIFIER);
+    expect(createHash("sha256").update(nearMiss).digest("base64url")).not.toBe(CHALLENGE);
+
+    const rejected = await consumeMcpOAuthCode(db, {
+      code: issued.code,
+      clientId: client.clientId,
+      redirectUri: REDIRECT_URI,
+      codeVerifier: nearMiss,
+      now: T_PLUS_1M,
+    });
+    expect(rejected).toEqual({ kind: "invalid_grant" });
+    expect(codeRows(db)[0]?.used_at).toBeNull();
+
+    const accepted = await consumeMcpOAuthCode(db, {
+      code: issued.code,
+      clientId: client.clientId,
+      redirectUri: REDIRECT_URI,
+      codeVerifier: VERIFIER,
+      now: T_PLUS_1M,
+    });
+    expect(accepted.kind).toBe("ok");
+    expect(codeRows(db)[0]?.used_at).toBe(T_PLUS_1M);
+  });
+
+  test("concurrent consume lets exactly one caller win", async () => {
+    const { db, client } = await setup();
+    const issued = await issue(db, client.clientId);
+    const outcomes = await Promise.all([
+      consumeMcpOAuthCode(db, {
+        code: issued.code,
+        clientId: client.clientId,
+        redirectUri: REDIRECT_URI,
+        codeVerifier: VERIFIER,
+        now: T_PLUS_1M,
+      }),
+      consumeMcpOAuthCode(db, {
+        code: issued.code,
+        clientId: client.clientId,
+        redirectUri: REDIRECT_URI,
+        codeVerifier: VERIFIER,
+        now: T_PLUS_1M,
+      }),
+    ]);
+    expect(outcomes.filter((outcome) => outcome.kind === "ok")).toHaveLength(1);
+    expect(outcomes.filter((outcome) => outcome.kind === "invalid_grant")).toHaveLength(1);
+    expect(codeRows(db)[0]?.used_at).toBe(T_PLUS_1M);
+  });
 });
