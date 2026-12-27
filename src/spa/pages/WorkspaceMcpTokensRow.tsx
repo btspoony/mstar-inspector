@@ -352,7 +352,6 @@ export function WorkspaceMcpTokensRow({
             <div className="flex flex-col gap-3">
               {connectSnippets.map((snippet) => {
                 const copyTarget = `connect-${snippet.id}`;
-                const failed = copyOutcome?.target === copyTarget && !copyOutcome.ok;
                 return (
                   <div key={snippet.id} data-snippet={snippet.id} className="flex flex-col gap-1.5">
                     <span className="text-xs font-medium text-(--text-secondary)">{snippet.label}</span>
@@ -374,11 +373,6 @@ export function WorkspaceMcpTokensRow({
                     </div>
                     {snippet.id === "codex" ? (
                       <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensConnectHttpHint")}</p>
-                    ) : null}
-                    {failed ? (
-                      <p role="alert" className="text-xs text-(--tone-danger-fg)">
-                        {t(locale, "workspace.mcpTokensCopyFailed")}
-                      </p>
                     ) : null}
                   </div>
                 );

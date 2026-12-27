@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Button,
   FlowSection,
@@ -59,12 +59,15 @@ export function FeedbackPromotionCandidatesCard({
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; message: string } | null>(null);
   const scopeKey = readScopeKey(scope);
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
 
   useEffect(() => {
     let cancelled = false;
     setCandidates(null);
     setLoadFailed(false);
     setNotice(null);
+    setSubmittingKey(null);
     fetchJson(scopedFeedbackCandidatesUrl(apiBase(), scope))
       .then((raw) => {
         if (cancelled) return;
@@ -90,6 +93,7 @@ export function FeedbackPromotionCandidatesCard({
     const value = drafts[id] ?? defaultDraft(item);
     const targetScope = promoteScopes[id] ?? "workspace";
     if (submittingKey !== null || value.trim() === "") return;
+    const promotingScopeKey = scopeKey;
     setSubmittingKey(id);
     setNotice(null);
     try {
@@ -108,6 +112,7 @@ export function FeedbackPromotionCandidatesCard({
       }
       const result = status >= 200 && status < 300 ? parsePromoteFeedbackResult(raw) : null;
       if (result === null) throw new Error(`promote failed: ${status}`);
+      if (scopeKeyRef.current !== promotingScopeKey) return;
       setCandidates((previous) =>
         previous === null
           ? previous
@@ -127,9 +132,11 @@ export function FeedbackPromotionCandidatesCard({
         message: t(locale, "insights.quality.promotionSuccess", { count: result.feedback_updated }),
       });
     } catch {
-      setNotice({ kind: "error", message: t(locale, "insights.quality.promotionFailed") });
+      if (scopeKeyRef.current === promotingScopeKey) {
+        setNotice({ kind: "error", message: t(locale, "insights.quality.promotionFailed") });
+      }
     } finally {
-      setSubmittingKey(null);
+      if (scopeKeyRef.current === promotingScopeKey) setSubmittingKey(null);
     }
   }
 

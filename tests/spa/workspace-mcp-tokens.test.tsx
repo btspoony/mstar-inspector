@@ -741,18 +741,22 @@ describe("workspace MCP tokens row", () => {
       rejectCopy = true;
       const codexBox = snippetBox(page.row(), "codex");
       await click(page.win, codexBox?.querySelector("button"));
-      expect(codexBox?.textContent).toContain(t("en", "workspace.mcpTokensCopyFailed"));
-      expect(codexBox?.querySelector('[role="alert"]')?.textContent).toBe(
-        t("en", "workspace.mcpTokensCopyFailed"),
-      );
+      expect(codexBox?.textContent).not.toContain(t("en", "workspace.mcpTokensCopyFailed"));
+      expect(codexBox?.querySelector('[role="alert"]')).toBeNull();
       expect(codexBox?.textContent).not.toContain(t("en", "workspace.mcpTokensCopied"));
+      expect(page.row()?.querySelectorAll('[role="alert"]')).toHaveLength(1);
       expect(page.row()?.querySelector('[data-slot="mcp-token-copy-error"]')?.textContent).toBe(
         t("en", "workspace.mcpTokensCopyFailed"),
       );
 
       stubClipboard(page.win, undefined);
       await click(page.win, snippetBox(page.row(), "claude-code")?.querySelector("button"));
-      expect(snippetBox(page.row(), "claude-code")?.querySelector('[role="alert"]')?.textContent).toBe(
+      expect(snippetBox(page.row(), "claude-code")?.textContent).not.toContain(
+        t("en", "workspace.mcpTokensCopyFailed"),
+      );
+      expect(page.row()?.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      expect(page.row()?.querySelectorAll('[data-slot="mcp-token-copy-error"]')).toHaveLength(1);
+      expect(page.row()?.querySelector('[data-slot="mcp-token-copy-error"]')?.textContent).toBe(
         t("en", "workspace.mcpTokensCopyFailed"),
       );
     } finally {

@@ -439,6 +439,64 @@ describe("FeedbackPromotionCandidatesCard", () => {
     }
   });
 
+  test("ignores in-flight promote outcome after scope change and unlocks the new scope", async () => {
+    const workspaceCandidates: FeedbackCandidates = {
+      ...CANDIDATES,
+      custom_rule: [{ ...CANDIDATES.custom_rule[0]!, category: "workspace-rule" }],
+    };
+    const pending = Promise.withResolvers<Response>();
+    const calls: FetchCall[] = [];
+    const view = await mountNode(
+      createElement(FeedbackPromotionCandidatesCard, {
+        locale: "en",
+        scope: { kind: "target", targetId: "t-1" },
+        canManage: true,
+      }),
+      {
+        fetchImpl: recordingFetch(calls, (url, init) => {
+          if (init?.method === "POST") return pending.promise;
+          return json(url.includes("/api/targets/") ? CANDIDATES : workspaceCandidates);
+        }),
+      },
+    );
+    try {
+      const targetSubmit = candidateItem(view.container, "custom_rule").querySelector<HTMLButtonElement>(
+        '[data-slot="feedback-promotion-submit"]',
+      );
+      await press(view.win, targetSubmit);
+      expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+      expect(candidateItem(view.container, "custom_rule").querySelector<HTMLButtonElement>('[data-slot="feedback-promotion-submit"]')?.disabled).toBe(true);
+
+      await view.rerender(
+        createElement(FeedbackPromotionCandidatesCard, {
+          locale: "en",
+          scope: { kind: "workspace" },
+          canManage: true,
+        }),
+      );
+
+      const workspaceItem = candidateItem(view.container, "custom_rule");
+      expect(workspaceItem.textContent).toContain("workspace-rule");
+      expect(workspaceItem.querySelector<HTMLButtonElement>('[data-slot="feedback-promotion-submit"]')?.disabled).toBe(false);
+
+      await act(async () => pending.resolve(json({ value: "ok", feedback_updated: 4, rules: {} })));
+      await flush();
+
+      expect(candidateItem(view.container, "custom_rule").textContent).toContain("workspace-rule");
+      expect(view.container.textContent).not.toContain(
+        t("en", "insights.quality.promotionSuccess", { count: 4 }),
+      );
+      expect(view.container.textContent).not.toContain(t("en", "insights.quality.promotionFailed"));
+      expect(
+        candidateItem(view.container, "custom_rule").querySelector<HTMLButtonElement>(
+          '[data-slot="feedback-promotion-submit"]',
+        )?.disabled,
+      ).toBe(false);
+    } finally {
+      await view.close();
+    }
+  });
+
   test("renders candidate details without edit or promote controls when canManage is false", async () => {
     const view = await mountNode(
       createElement(FeedbackPromotionCandidatesCard, {
