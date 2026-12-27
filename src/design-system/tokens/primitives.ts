@@ -25,7 +25,7 @@ export type ThemeName = "dark" | "light";
 const survivorDark = {
   "background-100": "#0b1524",
   "background-200": "#17263b",
-  "background-300": "#17263b",
+  "background-300": "#20324b",
 
   "gray-200": "#1e2e45",
   "gray-600": "#a3aec0",
@@ -65,7 +65,7 @@ type SurvivorColors = Readonly<Record<SurvivorStep, string>>;
 const survivorLight: SurvivorColors = {
   "background-100": "#f6f3ec",
   "background-200": "#fffdf8",
-  "background-300": "#fffdf8",
+  "background-300": "#f2ede3",
 
   "gray-200": "#e3ddd0",
   "gray-600": "#4a5463",

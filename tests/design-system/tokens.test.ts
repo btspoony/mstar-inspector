@@ -12,6 +12,18 @@ import {
   tokenNames,
 } from "../../src/design-system/tokens";
 
+const luminance = (hex: string): number => {
+  const [r, g, b] = [1, 3, 5]
+    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)) as [number, number, number];
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+
+const contrast = (a: string, b: string): number => {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
+  return (hi + 0.05) / (lo + 0.05);
+};
+
 const D14_SURVIVORS = [
   "background-100",
   "background-200",
@@ -200,6 +212,28 @@ describe("resolution", () => {
       expect(component["button-primary-border"]).toBe(component["button-primary-bg"]);
       expect(component["button-primary-hover-bg"]).not.toBe(component["button-primary-bg"]);
       expect(component["button-primary-hover-bg"]).not.toBe(semantic["brand-mark-gold"]);
+    }
+  });
+
+  test("primary CTA label clears 4.5:1 on rest and hover in both themes", () => {
+    for (const theme of THEMES) {
+      const { component } = resolveTheme(theme);
+      const fg = component["button-primary-fg"] as string;
+      expect(contrast(fg, component["button-primary-bg"] as string), `${theme} primary fg on bg`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+      expect(
+        contrast(fg, component["button-primary-hover-bg"] as string),
+        `${theme} primary fg on hover`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(component["button-primary-hover-bg"]).not.toBe(component["button-primary-bg"]);
+    }
+  });
+
+  test("surface-overlay is distinct from surface-card so hover and overlay states remain visible", () => {
+    for (const theme of THEMES) {
+      const { semantic } = resolveTheme(theme);
+      expect(semantic["surface-overlay"], `${theme} overlay vs card`).not.toBe(semantic["surface-card"]);
     }
   });
 });

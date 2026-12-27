@@ -13,7 +13,7 @@ colors:
   # survivor — surface planes (Dawn Brass midnight solids ladder)
   background-100: "#0b1524"
   background-200: "#17263b"
-  background-300: "#17263b"
+  background-300: "#20324b"
   gray-200: "#1e2e45"
   gray-600: "#a3aec0"
   gray-700: "#a3aec0"
@@ -43,7 +43,7 @@ colors:
   surface-raised: "#17263b"
   surface-card: "#17263b"
   surface-inset: "#1e2e45"
-  surface-overlay: "#17263b"
+  surface-overlay: "#20324b"
   surface-scrim: "#081322ad"
   border-subtle: "#f5f1e814"
   border-default: "#f5f1e824"
@@ -102,7 +102,7 @@ themes:
       # survivor — surface planes (Dawn Brass midnight solids ladder)
       background-100: "#0b1524"
       background-200: "#17263b"
-      background-300: "#17263b"
+      background-300: "#20324b"
       gray-200: "#1e2e45"
       gray-600: "#a3aec0"
       gray-700: "#a3aec0"
@@ -132,7 +132,7 @@ themes:
       surface-raised: "#17263b"
       surface-card: "#17263b"
       surface-inset: "#1e2e45"
-      surface-overlay: "#17263b"
+      surface-overlay: "#20324b"
       surface-scrim: "#081322ad"
       border-subtle: "#f5f1e814"
       border-default: "#f5f1e824"
@@ -183,7 +183,7 @@ themes:
       # survivor — surface planes (Dawn Brass alabaster ladder)
       background-100: "#f6f3ec"
       background-200: "#fffdf8"
-      background-300: "#fffdf8"
+      background-300: "#f2ede3"
       gray-200: "#e3ddd0"
       gray-600: "#4a5463"
       gray-700: "#4a5463"
@@ -213,7 +213,7 @@ themes:
       surface-raised: "#fffdf8"
       surface-card: "#fffdf8"
       surface-inset: "#e3ddd0"
-      surface-overlay: "#fffdf8"
+      surface-overlay: "#f2ede3"
       surface-scrim: "#10243f52"
       border-subtle: "#13233a0f"
       border-default: "#13233a24"
@@ -769,13 +769,15 @@ tokens. Carve-outs keep the rule honest:
 ### Surfaces
 
 `surface-page` (the canvas) → `surface-shell` (the nav band) →
-`surface-raised` / `surface-card` / `surface-overlay` (one raised plane: dark
-`#17263b`, light `#fffdf8`) → `surface-inset` (wells, inputs-in-card, quiet
+`surface-raised` / `surface-card` (dark `#17263b`, light `#fffdf8`) →
+`surface-overlay` (a derived elevation and hover step: dark `#20324b`, light
+`#f2ede3`, kept distinct from `surface-raised` so secondary-button hover and
+overlay states remain visible) → `surface-inset` (wells, inputs-in-card, quiet
 rows: dark `#1e2e45`, light `#e3ddd0`). Dark steps the planes apart with
-midnight navy (`#0b1524` → `#111d2f` → `#17263b` → `#1e2e45`); light steps
-them with warm alabaster (`#f6f3ec` → `#ece7dc` → `#fffdf8` → `#e3ddd0`),
-where the raised plane is brighter than the page — a card reads by its
-hairline, radius and brighter fill, not by elevation.
+midnight navy (`#0b1524` → `#111d2f` → `#17263b` → `#20324b` → `#1e2e45`);
+light steps them with warm alabaster (`#f6f3ec` → `#ece7dc` → `#fffdf8` →
+`#f2ede3` → `#e3ddd0`), where the raised plane is brighter than the page — a
+card reads by its hairline, radius and brighter fill, not by elevation.
 
 `surface-scrim` is not a plane but the veil under an overlay: a deep navy veil
 (`#081322ad`) in dark and a navy-tinted veil (`#10243f52`) in light. It is one
@@ -873,7 +875,7 @@ inherit it) re-maps a closed set of tokens to neutral emphasis:
 | `button-primary-bg` | `tone-neutral-bg` |
 | `button-primary-fg` | `text-primary` |
 | `button-primary-border` | `border-strong` |
-| `button-primary-hover-bg` | `surface-overlay` (one plane up the neutral ladder, so no accent leaks back through the hover) |
+| `button-primary-hover-bg` | `surface-overlay` (a derived neutral step distinct from card and inset, so no accent leaks back through the hover) |
 
 Every value is a reference to a token that already exists — a literal here
 would be a new colour, which D15 forbids. The whole accent tone is withheld,
@@ -919,10 +921,10 @@ that differ by more than value:
   tone solid clears 4.5:1 against `surface-page` in both themes, and the
   accent solid is labelled with `on-brand` (see Appendix A).
 - **`surface-card` lifts off the page**: light `surface-page` is warm alabaster
-  `#f6f3ec`, `surface-card` / `surface-raised` / `surface-overlay` are
-  `#fffdf8`, `surface-shell` is `#ece7dc`, and `surface-inset` is `#e3ddd0`.
-  A card reads by its hairline, radius and brighter fill rather than by
-  elevation.
+  `#f6f3ec`, `surface-card` / `surface-raised` are `#fffdf8`, `surface-overlay`
+  is the derived elevation/hover step `#f2ede3`, `surface-shell` is `#ece7dc`,
+  and `surface-inset` is `#e3ddd0`. A card reads by its hairline, radius and
+  brighter fill rather than by elevation.
 - **Brand mark tokens follow the theme**: `brand-mark-navy` is `#0b1524` and
   `brand-mark-gold` is `#946a1c` in light (dark `#111d2f` / `#ebcb84`),
   keeping brass confined to the star mark.
