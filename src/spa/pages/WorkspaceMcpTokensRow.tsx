@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type SubmitEvent } from "react";
 import { t, type Locale } from "../../i18n";
 import { Button, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, postJson } from "../api";
+import { spaClick } from "../spa-click";
 import { apiBase, currentOrigin } from "../workspace-base";
 
 const MAX_LABEL_LENGTH = 64;
@@ -75,17 +76,27 @@ function parseToken(raw: unknown): McpToken | null {
   };
 }
 
-function parseTokenList(raw: unknown): McpToken[] | null {
+type TokenList = {
+  tokens: McpToken[];
+  mcpAllowed: boolean;
+  planId: string | null;
+};
+
+function parseTokenList(raw: unknown): TokenList | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const tokens = (raw as Record<string, unknown>).tokens;
-  if (!Array.isArray(tokens)) return null;
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.tokens)) return null;
   const parsed: McpToken[] = [];
-  for (const item of tokens) {
+  for (const item of record.tokens) {
     const token = parseToken(item);
     if (token === null) return null;
     parsed.push(token);
   }
-  return parsed;
+  return {
+    tokens: parsed,
+    mcpAllowed: typeof record.mcp_allowed === "boolean" ? record.mcp_allowed : true,
+    planId: typeof record.plan_id === "string" ? record.plan_id : null,
+  };
 }
 
 function formatTimestamp(value: string): string {
@@ -116,7 +127,7 @@ export function WorkspaceMcpTokensRow({
   const [minting, setMinting] = useState(false);
   const [mintError, setMintError] = useState<string | null>(null);
   const [mintedSecret, setMintedSecret] = useState<string | null>(null);
-  const [tokens, setTokens] = useState<McpToken[] | null>(null);
+  const [list, setList] = useState<TokenList | null>(null);
   const [listLoading, setListLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -133,7 +144,10 @@ export function WorkspaceMcpTokensRow({
     };
   }, []);
 
+  const tokens = list?.tokens ?? null;
+  const mcpAllowed = list?.mcpAllowed ?? true;
   const endpointUrl = `${currentOrigin()}/mcp`;
+  const upgradeHref = `${apiBase()}/settings?tab=billing`;
   const trimmedLabel = label.trim();
   const labelInvalid = trimmedLabel.length === 0 || trimmedLabel.length > MAX_LABEL_LENGTH;
   const mintDisabled = minting || labelInvalid;
@@ -152,7 +166,7 @@ export function WorkspaceMcpTokensRow({
         setLoadFailed(true);
         return;
       }
-      setTokens(parsed);
+      setList(parsed);
     } catch (err) {
       if (!aliveRef.current || seq !== loadSeqRef.current || isRedirectApiError(err)) return;
       setLoadFailed(true);
@@ -194,9 +208,11 @@ export function WorkspaceMcpTokensRow({
           : null;
       if (status < 200 || status >= 300 || secret === null) {
         setMintError(
-          errorCode === "mcp_token_limit_reached"
-            ? t(locale, "workspace.mcpTokensLimitReached")
-            : t(locale, "workspace.mcpTokensMintFailed"),
+          errorCode === "mcp_requires_pro"
+            ? t(locale, "workspace.mcpTokensRequiresPro")
+            : errorCode === "mcp_token_limit_reached"
+              ? t(locale, "workspace.mcpTokensLimitReached")
+              : t(locale, "workspace.mcpTokensMintFailed"),
         );
         return;
       }
@@ -230,10 +246,13 @@ export function WorkspaceMcpTokensRow({
         typeof body === "object" && body !== null && "token" in body ? parseToken(body.token) : null;
       const revokedToken =
         updated ?? { ...token, revokedAt: token.revokedAt ?? new Date().toISOString() };
-      setTokens((previous) =>
+      setList((previous) =>
         previous === null
           ? previous
-          : previous.map((item) => (item.id === token.id ? revokedToken : item)),
+          : {
+              ...previous,
+              tokens: previous.tokens.map((item) => (item.id === token.id ? revokedToken : item)),
+            },
       );
       setConfirmingId(null);
     } catch (err) {
@@ -289,36 +308,52 @@ export function WorkspaceMcpTokensRow({
           </p>
         </div>
 
-        <form className="flex flex-col gap-3" onSubmit={(event) => void mint(event)}>
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor={labelId} className="text-xs font-medium text-(--text-secondary)">
-              {t(locale, "workspace.mcpTokensLabelField")}
-            </label>
-            <input
-              id={labelId}
-              type="text"
-              maxLength={MAX_LABEL_LENGTH}
-              value={label}
-              disabled={minting}
-              placeholder={t(locale, "workspace.mcpTokensLabelPlaceholder")}
-              onChange={(event) => {
-                setLabel(event.target.value);
-                setMintError(null);
-              }}
-              className="h-(--control-h-md) w-full max-w-sm rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
-            />
+        {mcpAllowed ? (
+          <form className="flex flex-col gap-3" onSubmit={(event) => void mint(event)}>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor={labelId} className="text-xs font-medium text-(--text-secondary)">
+                {t(locale, "workspace.mcpTokensLabelField")}
+              </label>
+              <input
+                id={labelId}
+                type="text"
+                maxLength={MAX_LABEL_LENGTH}
+                value={label}
+                disabled={minting}
+                placeholder={t(locale, "workspace.mcpTokensLabelPlaceholder")}
+                onChange={(event) => {
+                  setLabel(event.target.value);
+                  setMintError(null);
+                }}
+                className="h-(--control-h-md) w-full max-w-sm rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+              />
+            </div>
+            {mintError !== null ? (
+              <p data-slot="mcp-token-mint-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+                {mintError}
+              </p>
+            ) : null}
+            <div>
+              <Button type="submit" size="sm" disabled={mintDisabled} status={minting ? "loading" : undefined}>
+                {minting ? t(locale, "workspace.mcpTokensMinting") : t(locale, "workspace.mcpTokensMintAction")}
+              </Button>
+            </div>
+          </form>
+        ) : (
+          <div
+            data-slot="mcp-token-pro-lock"
+            className="flex flex-col items-start gap-2 rounded-sm border border-(--border-default) bg-(--surface-card) p-3 text-xs text-(--text-secondary)"
+          >
+            <p>{t(locale, "workspace.mcpTokensProLockNotice")}</p>
+            <a
+              href={upgradeHref}
+              onClick={(event) => spaClick(upgradeHref, event)}
+              className="text-sm font-medium text-(--tone-accent-fg) hover:underline"
+            >
+              {t(locale, "workspace.mcpTokensUpgradeAction")}
+            </a>
           </div>
-          {mintError !== null ? (
-            <p data-slot="mcp-token-mint-error" role="alert" className="text-xs text-(--tone-danger-fg)">
-              {mintError}
-            </p>
-          ) : null}
-          <div>
-            <Button type="submit" size="sm" disabled={mintDisabled} status={minting ? "loading" : undefined}>
-              {minting ? t(locale, "workspace.mcpTokensMinting") : t(locale, "workspace.mcpTokensMintAction")}
-            </Button>
-          </div>
-        </form>
+        )}
 
         {mintedSecret !== null ? (
           <div
