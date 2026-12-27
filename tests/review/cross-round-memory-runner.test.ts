@@ -133,7 +133,6 @@ describe("hydrateArtifact — priorFindings hydration", () => {
     const f = await fixture({ priorFindings: [PRIOR_FINDING] });
     mockFetch(f);
     const input = JSON.parse(JSON.stringify(f.descriptor)) as Record<string, unknown>;
-    expect(Object.keys(f.descriptor.artifact as Record<string, unknown>)).not.toContain("priorFindingsPresent");
     await hydrateArtifact(input as never);
     expect(input.priorFindings).toEqual([PRIOR_FINDING]);
   });

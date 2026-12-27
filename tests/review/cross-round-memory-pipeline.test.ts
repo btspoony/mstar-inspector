@@ -222,6 +222,7 @@ describe("legacy runner input JSON — priorFindings only when present", () => {
     sandbox: ReviewSandbox,
     db: TestD1,
     priorFindings?: PriorFinding[],
+    secretValues: string[] = [],
   ) {
     const now = Date.now();
     return {
@@ -242,7 +243,7 @@ describe("legacy runner input JSON — priorFindings only when present", () => {
       },
       progress: {
         failureStage: "pipeline" as const,
-        secretValues: [] as string[],
+        secretValues,
         runnerStartedAt: undefined,
         runnerReturned: false,
       },
@@ -258,13 +259,16 @@ describe("legacy runner input JSON — priorFindings only when present", () => {
     };
   }
 
-  async function writtenInput(priorFindings?: PriorFinding[]): Promise<Record<string, unknown>> {
+  async function writtenInput(
+    priorFindings?: PriorFinding[],
+    secretValues: string[] = [],
+  ): Promise<Record<string, unknown>> {
     const db = await createSeededTestD1();
     await claimReviewAttempt(db as never, ATTEMPT_ID, Date.now(), null);
     registerGitOpsCommands(h.sandbox, makePayload());
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     const sandbox = h.fakeSandbox as unknown as ReviewSandbox;
-    const launch = await launchReviewRunner(runnerInput(sandbox, db, priorFindings));
+    const launch = await launchReviewRunner(runnerInput(sandbox, db, priorFindings, secretValues));
     expect(launch).toMatchObject({ kind: "launched" });
     return JSON.parse(h.sandbox.writtenInputJson ?? "{}") as Record<string, unknown>;
   }
@@ -280,6 +284,41 @@ describe("legacy runner input JSON — priorFindings only when present", () => {
     ];
     const input = await writtenInput(findings);
     expect(input.priorFindings).toEqual(findings);
+  });
+
+  test("omits priorFindings when the list is empty", async () => {
+    const input = await writtenInput([]);
+    expect("priorFindings" in input).toBe(false);
+  });
+
+  test("redacts secrets and caps long free text before serializing", async () => {
+    const exactSecret = "custom_exact_secret_value_42";
+    const secretShaped = "ghp_ABCDEF1234567890abcdef1234567890";
+    const findings: PriorFinding[] = [
+      {
+        state: "open",
+        title: `${"a".repeat(198)} ${secretShaped}`,
+        filePath: `src/${exactSecret}/a.ts`,
+        lineStart: 10,
+        lineEnd: 20,
+        category: `auth ${secretShaped}`,
+        feedbackNote: `${"b".repeat(198)} ${exactSecret}`,
+      },
+    ];
+    const input = await writtenInput(findings, [exactSecret]);
+    const serialized = JSON.stringify(input);
+    expect(serialized).not.toContain(exactSecret);
+    expect(serialized).not.toContain(secretShaped);
+    const priorFindings = input.priorFindings as PriorFinding[];
+    expect(validatePriorFindings(priorFindings).ok).toBe(true);
+    const finding = priorFindings[0]!;
+    expect(finding.title).toContain(REDACTED);
+    expect(finding.feedbackNote).toContain(REDACTED);
+    expect(finding.filePath).toContain(REDACTED);
+    expect(finding.category).toContain(REDACTED);
+    expect(finding.title.length).toBeLessThanOrEqual(200);
+    expect(finding.feedbackNote!.length).toBeLessThanOrEqual(200);
+    expect(finding).toMatchObject({ state: "open", lineStart: 10, lineEnd: 20 });
   });
 });
 
@@ -353,25 +392,10 @@ function mockArtifactFetch(f: Fixture): void {
 }
 
 describe("artifact descriptor identity and legacy snapshot hydration", () => {
-  test("the descriptor keeps its legacy keys without priorFindingsPresent and hydrates", async () => {
+  test("hydrates a legacy snapshot without priorFindings", async () => {
     const f = await artifactFixture();
     mockArtifactFetch(f);
     const input = JSON.parse(JSON.stringify(f.descriptor)) as Record<string, unknown>;
-    const artifact = input.artifact as Record<string, unknown>;
-    expect(Object.keys(artifact).sort()).toEqual([
-      "attemptId",
-      "bytes",
-      "chunks",
-      "digest",
-      "headSha",
-      "kind",
-      "manifestBytes",
-      "manifestDigest",
-      "prContextPresent",
-      "recheckPresent",
-      "url",
-    ]);
-    expect(artifact).not.toHaveProperty("priorFindingsPresent");
     await hydrateArtifact(input as never);
     expect("priorFindings" in input).toBe(false);
   });

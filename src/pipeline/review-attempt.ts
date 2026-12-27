@@ -153,7 +153,11 @@ import { describeStoredReviewInput } from "../store/review-input-store";
 import { readInputAdmission } from "../store/review-route-store";
 import { redactReviewInputUrls, reviewInputUrlExpirySeconds, reviewInputUrlSigner } from "../store/review-input-url";
 import type { ReviewInputUrlSigner } from "../store/review-input-url";
-import type { ArtifactRef, ReviewExecutionSummary } from "./review-attempt-execution";
+import {
+  priorFindingsSnapshotField,
+  type ArtifactRef,
+  type ReviewExecutionSummary,
+} from "./review-attempt-execution";
 import type { ReviewPolicyInput } from "../../packages/shared/src/review-rules";
 
 /**
@@ -4398,7 +4402,7 @@ export async function launchReviewRunner(
         ? { recheckAssignmentMaxBytes: legacyInput.recheckAssignmentMaxBytes }
         : {}),
       ...(legacyInput?.prContext !== undefined ? { prContext: legacyInput.prContext } : {}),
-      ...(legacyInput?.priorFindings !== undefined ? { priorFindings: legacyInput.priorFindings } : {}),
+      ...priorFindingsSnapshotField(legacyInput?.priorFindings, [token, ...progress.secretValues]),
       ...(legacyInput?.reviewPolicy !== undefined ? { reviewPolicy: legacyInput.reviewPolicy } : {}),
       ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
     };
