@@ -124,28 +124,28 @@ export function App() {
 
   return (
     <div className="admin">
-      <header className="admin-header border-b border-(--border-default)">
+      <header className="admin-header flex-wrap items-center justify-between gap-2 border-b border-(--border-default)">
         <div>
           <h1>{t(locale, "admin.header.title")}</h1>
           <p className="muted">{boot.login ?? t(locale, "admin.header.signedOut")}</p>
         </div>
-        <div className="flex items-center gap-2">
-          <a href="/dashboard">{t(locale, "admin.header.dashboardLink")}</a>
+        <div className="flex flex-wrap items-center gap-2">
+          <a href="/dashboard" className="whitespace-nowrap shrink-0">{t(locale, "admin.header.dashboardLink")}</a>
           <form
-            className="m-0"
+            className="m-0 shrink-0"
             method="post"
             action="/dashboard/locale"
             onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
           >
             <input type="hidden" name="locale" value={otherLocale(locale)} />
-            <button type="submit" className="admin-locale-switch">
+            <button type="submit" className="admin-locale-switch whitespace-nowrap shrink-0">
               {t(locale, "nav.language")}
             </button>
           </form>
           <button
             type="button"
             data-slot="admin-theme-toggle"
-            className="admin-locale-switch"
+            className="admin-locale-switch shrink-0"
             onClick={toggleTheme}
             aria-label={t(locale, "nav.themeToggleAria", {
               mode: t(locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"),

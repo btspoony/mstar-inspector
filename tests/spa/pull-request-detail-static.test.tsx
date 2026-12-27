@@ -348,10 +348,17 @@ describe("pull request detail face (static SSR)", () => {
 
       const actionbar = header.nextElementSibling!;
       expect(actionbar.getAttribute("data-slot")).toBe("pr-detail-actionbar");
+      expect(actionbar.className).toContain("flex-col");
+      expect(actionbar.className).toContain("sm:flex-row");
       const copyAction = actionbar.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
       expect(copyAction).not.toBeNull();
       expect(copyAction.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.label"));
-      expect(actionbar.nextElementSibling?.querySelector('[data-slot="metric-band"]')).not.toBeNull();
+      expect(copyAction.className).toContain("w-full");
+      expect(copyAction.className).toContain("sm:w-auto");
+      const band = actionbar.nextElementSibling?.querySelector<HTMLElement>('[data-slot="metric-band"]');
+      expect(band).not.toBeNull();
+      expect(band!.className).toContain("grid-cols-2");
+      expect(band!.className).toContain("sm:grid-cols-4");
       expect(actionbar.previousElementSibling).toBe(header);
     });
     await withMarkup(face({ findings: page([]) }), (container) => {
@@ -505,6 +512,14 @@ describe("pull request detail face (static SSR)", () => {
       t("en", "pullRequests.findings"),
       `3${t("en", "pullRequests.mustFixNote", { count: 1 })}`,
     ]);
+    await withMarkup(face(), (container) => {
+      for (const node of container.querySelectorAll<HTMLElement>('[data-slot="metric-key"], [data-slot="metric-value"]')) {
+        expect(node.className).toContain("whitespace-nowrap");
+      }
+      const mustFixNote = container.querySelectorAll<HTMLElement>('[data-slot="metric-value"]')[3]?.querySelector("span");
+      expect(mustFixNote?.textContent).toBe(t("en", "pullRequests.mustFixNote", { count: 1 }));
+      expect(mustFixNote?.className).toContain("whitespace-nowrap");
+    });
   });
 
   test("a review whose configured head IS the serving provider prints its name once", async () => {

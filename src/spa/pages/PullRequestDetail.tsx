@@ -26,7 +26,7 @@ import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
 import { FixPromptDrawer } from "../components/FixPromptDrawer";
 import { LongListPagination } from "../components/LongListPagination";
-import { MetricBand, type Metric } from "../components/MetricBand";
+import type { Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
 import { useOptionalWorkspaceBilling } from "../workspace-billing";
 import { PageNotice, type NoticeKind } from "./PageNotice";
@@ -1088,7 +1088,7 @@ export function PullRequestDetailView({
         <>
           {counts.findings}
           {counts.must_fix > 0 ? (
-            <span className="ml-1 text-(length:--typo-label-12-size) font-normal text-(--text-muted)">
+            <span className="ml-1 whitespace-nowrap text-(length:--typo-label-12-size) font-normal text-(--text-muted)">
               {t(locale, "pullRequests.mustFixNote", { count: counts.must_fix })}
             </span>
           ) : null}
@@ -1198,15 +1198,16 @@ export function PullRequestDetailView({
       </header>
       <div
         data-slot="pr-detail-actionbar"
-        className="mt-(--spacing-2) flex flex-wrap items-center justify-between gap-(--spacing-4) border-b border-(--border-subtle) py-(--spacing-3)"
+        className="mt-(--spacing-2) flex flex-col items-stretch gap-(--spacing-3) border-b border-(--border-subtle) py-(--spacing-3) sm:flex-row sm:items-center sm:justify-between sm:gap-(--spacing-4)"
       >
-        {actionSlot === undefined ? null : <div className="min-w-0 flex-1">{actionSlot}</div>}
+        {actionSlot === undefined ? null : <div className="min-w-0 sm:flex-1">{actionSlot}</div>}
         {counts.findings > 0 ? (
           <Button
             data-slot="copy-fix-prompt"
             type="button"
             variant="default"
             size="sm"
+            className="w-full sm:w-auto"
             aria-label={t(locale, "pullRequests.fixPrompt.label")}
             onClick={() => setFixDrawerOpen(true)}
           >
@@ -1216,7 +1217,34 @@ export function PullRequestDetailView({
         ) : null}
       </div>
       <div className="mt-(--spacing-6)">
-        <MetricBand metrics={metrics} />
+        <div
+          data-slot="metric-band"
+          className="grid grid-cols-2 gap-x-(--spacing-4) gap-y-3 border-t border-(--border-subtle) sm:grid-cols-4"
+        >
+          {metrics.map((metric, index) => (
+            <div
+              key={index}
+              data-slot="metric"
+              className="flex min-w-0 flex-col items-start gap-1 py-(--spacing-3) text-left"
+            >
+              <span
+                data-slot="metric-key"
+                className="whitespace-nowrap text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-faint)"
+              >
+                {metric.key}
+              </span>
+              <span
+                data-slot="metric-value"
+                data-tone={metric.tone}
+                className={`whitespace-nowrap font-mono text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking) font-(weight:--typo-heading-20-weight) tabular-nums${
+                  metric.tone === "danger" ? " text-(--tone-danger-fg)" : ""
+                }`}
+              >
+                {metric.value}
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
       <Tabs value={family} onValueChange={selectFamily} className="mt-(--spacing-6)">
         <div
