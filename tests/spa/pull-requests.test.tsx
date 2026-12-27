@@ -165,13 +165,21 @@ describe("pull requests list face (static SSR)", () => {
     expect(verdictTone("blocked")).toBe("danger");
     expect(verdictTone("incomplete")).toBe("danger");
     expect(verdictTone("comment")).toBe("neutral");
+    expect(verdictTone("94 · Ship It")).toBe("success");
+    expect(verdictTone("54 · Fix Prompt")).toBe("danger");
+    expect(verdictTone("82 · Pass")).toBe("success");
+    expect(verdictTone("76 · Fix Prompt")).toBe("warn");
 
     const expectedClasses: readonly (readonly [string, string])[] = [
       ["Ship It", "text-(--tone-success-fg)"],
       ["Pass", "text-(--tone-success-fg)"],
       ["Fix Prompt", "text-(--tone-warn-fg)"],
-      ["Needs Fixes", "text-(--tone-danger-fg)"],
-      ["Comment", "text-(--text-secondary)"],
+      ["needs fixes", "text-(--tone-danger-fg)"],
+      ["comment", "text-(--text-secondary)"],
+      ["94 · Ship It", "text-(--tone-success-fg)"],
+      ["54 · Fix Prompt", "text-(--tone-danger-fg)"],
+      ["82 · Pass", "text-(--tone-success-fg)"],
+      ["76 · Fix Prompt", "text-(--tone-warn-fg)"],
     ];
     const rows = expectedClasses.map(([verdict], index) => ({
       ...ROW_OPEN,
@@ -185,15 +193,16 @@ describe("pull requests list face (static SSR)", () => {
     await withMarkup(markup, (container) => {
       const headers = [...container.querySelectorAll("thead th")];
       const headerText = headers.map((th) => th.textContent ?? "");
+      const stateAt = headerText.indexOf(t("en", "pullRequests.columnState"));
       const verdictAt = headerText.indexOf(t("en", "pullRequests.columnVerdict"));
       const lastSeenAt = headerText.indexOf(t("en", "pullRequests.columnLastSeen"));
       const failuresAt = headerText.indexOf(t("en", "pullRequests.columnFailures"));
       expect(verdictAt).toBeGreaterThan(-1);
-      for (const responsiveIndex of [lastSeenAt, failuresAt]) {
+      for (const responsiveIndex of [stateAt, lastSeenAt, failuresAt]) {
         expect(responsiveIndex).toBeGreaterThan(-1);
         expect(headers[responsiveIndex]?.className).toContain("hidden sm:table-cell");
       }
-      for (const index of [0, 1, verdictAt]) {
+      for (const index of [0, verdictAt]) {
         expect(headers[index]?.className).not.toContain("hidden");
       }
 
@@ -203,8 +212,9 @@ describe("pull requests list face (static SSR)", () => {
         );
         const cells = [...(row?.querySelectorAll("td") ?? [])];
         expect(cells[verdictAt]?.querySelector("span")?.className).toContain(toneClass);
-        expect(cells[lastSeenAt]?.className).toContain("hidden sm:table-cell");
-        expect(cells[failuresAt]?.className).toContain("hidden sm:table-cell");
+        for (const responsiveIndex of [stateAt, lastSeenAt, failuresAt]) {
+          expect(cells[responsiveIndex]?.className).toContain("hidden sm:table-cell");
+        }
       }
     });
   });
