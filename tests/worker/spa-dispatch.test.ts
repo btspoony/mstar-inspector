@@ -273,6 +273,8 @@ describe("SPA dispatch", () => {
         "/api/billing/*",
         "/api/ops/*",
         "/mcp*",
+        "/.well-known/oauth-protected-resource*",
+        "/.well-known/oauth-authorization-server",
         "/",
         "/index.html",
         "/admin.html",
