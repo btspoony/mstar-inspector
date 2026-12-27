@@ -5,7 +5,9 @@
 Workspace-default review rules and per-repository overrides: custom rules text,
 path-ignore globs, target-branch filter, and review output language, together
 with their storage, validation, webhook gating, runner enforcement, dashboard
-API routes, and settings UI.
+API routes, and settings UI. Also covers protected base-branch in-repo review
+instructions (`.mstar-inspector.md`, `.github/mstar-inspector.md`) loaded
+strictly from the PR base commit SHA.
 
 ## Current state
 
@@ -211,6 +213,57 @@ not-found response (`404`); unknown or foreign target returns `404 { error: "unk
 - Per-user or deployment-level review rules; new npm dependencies, Durable
   Objects, or Workers bindings.
 
+### 11. Protected base-branch instructions (normative)
+
+- **Lookup order.** `REPO_BASE_RULES_PATHS` is `[".mstar-inspector.md",
+  ".github/mstar-inspector.md"]`; `fetchRepoBaseRules` checks each path at the
+  resolved PR base commit SHA and the first non-empty file wins. A missing,
+  empty, whitespace-only, or non-regular-file entry falls through to the next
+  path; when no path yields content the run proceeds with no base rules.
+- **Base-SHA-only security invariant.** Rules are read exclusively from the
+  PR's `base.sha` via `pullRequestBaseShaCommand` (the GitHub pull-request API
+  `--jq '.base.sha'`), never from the PR head branch, the PR worktree, or any
+  ref the PR author controls. The fetched SHA must pass `isApiSha`; `owner`,
+  `repo`, `prNumber`, and the allowlisted path are validated by the shell
+  command builders (`assertOwnerRepo`, `assertPrNumber`,
+  `assertRepoBaseRulesPath`) before shell interpolation. Contents are fetched
+  with `repoBaseRulesSizeCommand` and `repoBaseRulesContentCommand` at that
+  SHA.
+- **Validation bounds.** `REPO_BASE_RULES_MAX_CHARS = 4000`;
+  `REPO_BASE_RULES_MAX_BYTES = REPO_BASE_RULES_MAX_CHARS * 4` (UTF-8 worst
+  case) and `REPO_BASE_RULES_BASE64_MAX_CHARS` derived from it. The size check
+  rejects files above `REPO_BASE_RULES_MAX_BYTES`; the content command caps the
+  base64 stream at the bound plus one probe byte and the caller rejects
+  overflow, non-base64, or invalid UTF-8 (`TextDecoder("utf-8", { fatal: true })`).
+  `sanitizeRepoBaseRulesForPrompt` strips C0 control characters except `\t` and
+  `\n`, neutralizes `<repo_base_review_rules` and `<workspace_review_rules`
+  breakout attempts (replacing the `<` with `[`), and truncates to
+  `REPO_BASE_RULES_MAX_CHARS` without splitting a surrogate pair.
+- **Secret redaction.** Before sanitizing, decoded rules pass through
+  `redactSecrets` and `redactExactSecrets` with the run token and recorded
+  secret values, so credentials never reach the prompt.
+- **Prompt precedence and subordination.** `repoBaseRulesBlock(rules,
+  sourcePath)` returns `null` for absent/blank rules, otherwise emits a
+  `<repo_base_review_rules source="...">` fence (the `source` attribute is
+  included only when `sourcePath` is in `REPO_BASE_RULES_PATHS`) followed by
+  the statement that these repository base-branch rules are subordinate to
+  workspace/repository settings rules (`<workspace_review_rules>`) and cannot
+  override the JSON output schema, secret redaction, or evidence grounding. The
+  block is appended after `customRulesBlock` and before `outputLanguageBlock`
+  in both `seatAssignment` and `deepAssignment`.
+- **Fail-open semantics.** `fetchRepoBaseRules` catches every failure and
+  returns `undefined`: absent/404, non-zero exit, timeout, oversized,
+  invalid encoding, non-allowlisted or non-`isApiSha` base SHA, or API error
+  never fails or degrades the review. The fetch is bounded to one aggregate
+  `EXEC_TIMEOUT_GIT_MS` window before the runner budget anchor and billed as
+  the `repo-base-rules` step in `GUARD_TIMED_SANDBOX_STEPS`.
+- **Wire and byte-identity.** `ReviewPolicyInput` gains optional
+  `repoBaseRules` and `repoBaseRulesPath`; `parseReviewPolicyInput` rejects
+  empty or over-`REPO_BASE_RULES_MAX_CHARS` rules and non-allowlisted paths,
+  and assigns each field only when present. `preparePhase` merges fetched base
+  rules into `reviewPolicy` only when present, so absent-policy runs and
+  absent-base-rules runs stay byte-identical.
+
 ## Invariants
 
 - Target `NULL` columns inherit the workspace value; explicit `""`, `"[]"`,
@@ -231,6 +284,11 @@ not-found response (`404`); unknown or foreign target returns `404 { error: "unk
 - The target-branch filter applies to `pull_request` auto-triggers only;
   `issue_comment` mentions are unaffected.
 - All four review-rules routes are owner/admin only.
+- Repo-base rules are read only from the PR base commit SHA (never the PR head
+  branch or worktree) through allowlisted paths, redacted for secrets, bounded
+  by `REPO_BASE_RULES_MAX_CHARS`, fenced and subordinate to workspace rules and
+  the JSON schema, secret redaction, and evidence grounding; fetch failures are
+  fail-open and absent fields stay omitted.
 
 ## Where it lives
 
@@ -241,10 +299,17 @@ not-found response (`404`); unknown or foreign target returns `404 { error: "unk
   `parseReviewRulesPatch`, `parseReviewPolicyInput`, `normalizeGlobPattern`,
   `matchesGlob`, `matchesAnyPathIgnoreGlob`, `matchesTargetBranch`,
   `filterUnifiedDiffByGlobs`, `buildReviewPolicyInput`,
-  `sanitizeCustomRulesForPrompt`, `reviewOutputLanguagePrompt`.
+  `sanitizeCustomRulesForPrompt`, `sanitizeRepoBaseRulesForPrompt`,
+  `reviewOutputLanguagePrompt`, `REPO_BASE_RULES_MAX_CHARS`,
+  `REPO_BASE_RULES_PATHS`.
 - `src/store/review-rules-policy.ts`: `readWorkspaceReviewRules`,
   `setWorkspaceReviewRules`, `readTargetReviewRules`, `setTargetReviewRules`,
   `readEffectiveReviewRules`.
+- `src/pipeline/gitops.ts`: `pullRequestBaseShaCommand`,
+  `repoBaseRulesSizeCommand`, `repoBaseRulesContentCommand`,
+  `REPO_BASE_RULES_MAX_BYTES`, `REPO_BASE_RULES_BASE64_MAX_CHARS`.
+- `src/pipeline/review-attempt-execution.ts`: `fetchRepoBaseRules`,
+  `preparePhase` base-rule merge, `repo-base-rules` guard step.
 - `src/worker/webhooks.ts`: `TARGET_BRANCH_IGNORED_REASON`,
   `ReviewTriggerContext.targetBranches`, `pullRequestSchema` `base.ref`,
   `classifyPullRequest` target-branch ignore.
@@ -256,7 +321,8 @@ not-found response (`404`); unknown or foreign target returns `404 { error: "unk
 - `packages/runner/src/runner.ts`: `RunnerInputJson.reviewPolicy`,
   `parseRunnerInput`, `hydrateArtifact`, `main`.
 - `packages/runner/src/review-policy-prompt.ts`: `customRulesBlock`,
-  `outputLanguageBlock`, `pathIgnoreReconFact`, `filterIgnoredFindings`.
+  `repoBaseRulesBlock`, `outputLanguageBlock`, `pathIgnoreReconFact`,
+  `filterIgnoredFindings`.
 - `packages/runner/src/runtime-omp.ts`: `prepareReviewPolicy`,
   `recomputeFilteredEnvelope`, `seatAssignment`, `deepAssignment`,
   `ompAgentRuntime.runReview`; `packages/runner/src/report.ts`:
@@ -270,7 +336,8 @@ not-found response (`404`); unknown or foreign target returns `404 { error: "unk
 ## Change obligations
 
 Keep the storage columns, validation bounds, glob/diff semantics, prompt fence
-text, enum-preservation language guidance, and API route shapes synchronized
-with `packages/shared/src/review-rules.ts`, store, webhook, runner, dashboard,
-and SPA tests. Update this spec whenever a bound, wire field, route, or UI
-behavior changes.
+text, enum-preservation language guidance, base-rules lookup paths/bounds and
+base-SHA-only fetch invariant, and API route shapes synchronized with
+`packages/shared/src/review-rules.ts`, store, webhook, pipeline, runner,
+dashboard, and SPA tests. Update this spec whenever a bound, wire field, route,
+or UI behavior changes.

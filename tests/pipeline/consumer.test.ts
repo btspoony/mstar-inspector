@@ -83,6 +83,7 @@ import {
   mergeBaseCommand,
   numstatCommand,
   pullRequestBaseRefCommand,
+  pullRequestBaseShaCommand,
   readRecheckCommand,
   readRecheckStatusCommand,
   readReportCommand,
@@ -540,6 +541,7 @@ describe("createReviewConsumer", () => {
       expect.stringContaining("gh pr diff '42' --repo 'acme/widgets'"),
       expect.stringContaining("git apply --numstat '/workspace/pr.diff'"),
       expect.stringContaining("gh pr view '42' --repo 'acme/widgets' --json body"),
+      pullRequestBaseShaCommand(TEST_OWNER, TEST_REPO, TEST_PR_NUMBER),
       expect.stringContaining(WRITE_INPUT_FILE),
       expect.stringContaining(
         "bun run '/opt/runner/packages/runner/src/runner.ts' --level 'default' --input '/workspace/review-input.json.",
@@ -581,11 +583,16 @@ describe("createReviewConsumer", () => {
       timeout: PR_CONTEXT_EXEC_TIMEOUT_MS,
     });
     expect(h.sandbox.calls[5]!.opts).toEqual({
+      env: { GH_TOKEN: gh("s", "installation_token") },
+      timeout: EXEC_TIMEOUT_GIT_MS,
+      deadlineEpochMs: expect.any(Number),
+    });
+    expect(h.sandbox.calls[6]!.opts).toEqual({
       path: expect.stringMatching(/^\/workspace\/review-input\.json\.[0-9a-f-]{36}$/),
       bytes: expect.any(Number),
       deadlineEpochMs: expect.any(Number),
     });
-    expect(h.sandbox.calls[6]!.opts).toEqual({
+    expect(h.sandbox.calls[7]!.opts).toEqual({
       cwd: "/workspace/repo",
       env: {
         HARNESS_PLUGIN_ROOT: "/opt/mstar-harness",
@@ -596,7 +603,7 @@ describe("createReviewConsumer", () => {
       stdin: encodeCredentialPayload({ "opencode-zen": ["opencode-key"] }),
       deadlineEpochMs: expect.any(Number),
     });
-    const paidRunnerEnv = (h.sandbox.calls[6]!.opts as { env: Record<string, string> }).env;
+    const paidRunnerEnv = (h.sandbox.calls[7]!.opts as { env: Record<string, string> }).env;
     expect(paidRunnerEnv.MSTAR_ATTEMPT_ID).toMatch(/^[0-9a-f-]{36}$/);
     expect(runnerExecDeadline()).toBe(runnerInput.outerDeadlineEpochMs as number);
     expect(h.commenterCalls.filter((c) => c.op === "token")).toHaveLength(1);
@@ -2668,7 +2675,7 @@ describe("createReviewConsumer", () => {
     expect(reviewCount(db)).toBe(2);
   });
 
-  test("App row review_level 'deep' → derived runner exec timeout 646_000 + admission TTL 2458; quick/default are 480_000/600_000 (AC-S10-clock)", async () => {
+  test("App row review_level 'deep' → derived runner exec timeout 646_000 + admission TTL 2578; quick/default are 480_000/600_000 (AC-S10-clock)", async () => {
     h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
     h.sandbox.numstatStdout = SATURATED_NUMSTAT;
     const db = await createSeededTestD1();
@@ -2686,7 +2693,7 @@ describe("createReviewConsumer", () => {
 
     const deepInput = JSON.parse(h.sandbox.writtenInputJson!) as { outerDeadlineEpochMs?: number };
     expect(runnerExecDeadline()).toBe(deepInput.outerDeadlineEpochMs);
-    expect(admissionTtlMs).toBe(2_458_000);
+    expect(admissionTtlMs).toBe(2_578_000);
     expect(runnerTimeoutMs("quick")).toBe(480_000);
     expect(runnerTimeoutMs("default")).toBe(600_000);
     expect(runnerTimeoutMs("deep")).toBe(646_000);
@@ -4553,9 +4560,9 @@ describe("createReviewConsumer", () => {
     expect(warnLine!.msg).toContain("expires by TTL");
   });
   test("reviewGuardTtlSeconds covers the full step-budget arithmetic per level (qc3 F-301 pin / AC-S10-guard)", () => {
-    expect(reviewGuardTtlSeconds("quick")).toBe(2292);
-    expect(reviewGuardTtlSeconds("default")).toBe(2412);
-    expect(reviewGuardTtlSeconds("deep")).toBe(2458);
+    expect(reviewGuardTtlSeconds("quick")).toBe(2412);
+    expect(reviewGuardTtlSeconds("default")).toBe(2532);
+    expect(reviewGuardTtlSeconds("deep")).toBe(2578);
   });
 
   test("round budget: the reserve covers the live post-runner tail and derives the runner cutoff", () => {

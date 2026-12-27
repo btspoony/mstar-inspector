@@ -225,9 +225,9 @@ is the same five rungs for every level:
 
 | Level | Tenant label | Orchestration | Runner budget | `review_inflight` TTL |
 |---|---|---|---|---|
-| `quick` | Quick | Bun fan-out, 1 seat | 480 s | 2292 s |
-| `default` | Standard | Bun fan-out, 2 seats | 600 s | 2412 s |
-| `deep` | Deep | one parent session, no seat split | 646 s | 2458 s |
+| `quick` | Quick | Bun fan-out, 1 seat | 480 s | 2412 s |
+| `default` | Standard | Bun fan-out, 2 seats | 600 s | 2532 s |
+| `deep` | Deep | one parent session, no seat split | 646 s | 2578 s |
 
 `runnerTimeoutMs` and `reviewGuardTtlSeconds` are the tier's consumers; the
 cap-only `CAP_RETRY_DELAYS_SECONDS` ladder is not tier-specific. The review's

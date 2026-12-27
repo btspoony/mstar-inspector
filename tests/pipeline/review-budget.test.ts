@@ -78,9 +78,9 @@ describe("tier table inside the derived ceiling", () => {
   });
 
   test("the guard TTL and Check windows share the level's tier maximum", () => {
-    expect(budgetFor("quick", 10_000).guardTtlSeconds).toBe(2_292);
-    expect(budgetFor("default", 10_000).guardTtlSeconds).toBe(2_412);
-    expect(budgetFor("deep", 10_000).guardTtlSeconds).toBe(2_458);
+    expect(budgetFor("quick", 10_000).guardTtlSeconds).toBe(2_412);
+    expect(budgetFor("default", 10_000).guardTtlSeconds).toBe(2_532);
+    expect(budgetFor("deep", 10_000).guardTtlSeconds).toBe(2_578);
     for (const level of LEVELS) {
       const budget = budgetFor(level, 10_000);
       expect(budget.checkWindowMs).toBe(ROUND_BUDGET_MS);

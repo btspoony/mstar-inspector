@@ -7,6 +7,12 @@
  */
 
 export const CUSTOM_RULES_MAX_CHARS = 4000;
+export const REPO_BASE_RULES_MAX_CHARS = 4000;
+export const REPO_BASE_RULES_PATHS = [
+  ".mstar-inspector.md",
+  ".github/mstar-inspector.md",
+] as const;
+export type RepoBaseRulesPath = (typeof REPO_BASE_RULES_PATHS)[number];
 export const PATH_IGNORE_GLOBS_MAX = 50;
 export const PATH_IGNORE_GLOB_MAX_CHARS = 200;
 export const TARGET_BRANCHES_MAX = 30;
@@ -40,6 +46,8 @@ export type ReviewPolicyInput = {
   customRules?: string;
   pathIgnoreGlobs?: string[];
   outputLanguage?: Exclude<ReviewOutputLanguage, "auto">;
+  repoBaseRules?: string;
+  repoBaseRulesPath?: RepoBaseRulesPath;
 };
 
 export const DEFAULT_REVIEW_RULES: ReviewRulesValues = Object.freeze({
@@ -450,22 +458,23 @@ function asciiLowerChar(ch: string): string {
   return code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : ch;
 }
 
-const RULES_TAG_NAME = "workspace_review_rules";
+const WORKSPACE_RULES_TAG_NAME = "workspace_review_rules";
+const REPO_BASE_RULES_TAG_NAME = "repo_base_review_rules";
 
-function matchesTagNameAt(input: string, start: number): boolean {
-  if (start + RULES_TAG_NAME.length > input.length) return false;
-  for (let k = 0; k < RULES_TAG_NAME.length; k += 1) {
-    if (asciiLowerChar(input[start + k]!) !== RULES_TAG_NAME[k]) return false;
+function matchesTagNameAt(input: string, start: number, tagName: string): boolean {
+  if (start + tagName.length > input.length) return false;
+  for (let k = 0; k < tagName.length; k += 1) {
+    if (asciiLowerChar(input[start + k]!) !== tagName[k]) return false;
   }
   return true;
 }
 
 /**
- * Replace the `<` of any case-insensitive `<workspace_review_rules` or
- * `</workspace_review_rules` occurrence so custom rules cannot close or
- * nest the prompt fence.
+ * Replace the `<` of any case-insensitive `<tag` or `</tag` occurrence (with
+ * optional spaces/tabs/newlines before the tag name) for each listed tag so
+ * content cannot close or nest the prompt fence.
  */
-function neutralizeRulesTagBreakouts(input: string): string {
+function neutralizeTagBreakouts(input: string, tagNames: readonly string[]): string {
   let out = "";
   let i = 0;
   while (i < input.length) {
@@ -477,7 +486,7 @@ function neutralizeRulesTagBreakouts(input: string): string {
         if (ch !== " " && ch !== "\t" && ch !== "\n") break;
         j += 1;
       }
-      if (matchesTagNameAt(input, j)) {
+      if (tagNames.some((tagName) => matchesTagNameAt(input, j, tagName))) {
         out += "[";
         i += 1;
         continue;
@@ -489,22 +498,51 @@ function neutralizeRulesTagBreakouts(input: string): string {
   return out;
 }
 
+function stripControlCharsExceptTabNewline(input: string): string {
+  let stripped = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code < 0x20 && code !== 0x09 && code !== 0x0a) continue;
+    stripped += input[i]!;
+  }
+  return stripped;
+}
+
+function truncateWithoutSplittingSurrogatePair(input: string, max: number): string {
+  if (input.length <= max) return input;
+  const prev = input.charCodeAt(max - 1);
+  const next = input.charCodeAt(max);
+  const splitsPair =
+    prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+  return input.slice(0, splitsPair ? max - 1 : max);
+}
+
 /**
  * Sanitize owner-authored custom rules for a prompt fence: strip C0 control
  * chars except `\n`/`\t`, neutralize `<workspace_review_rules` breakout
  * attempts, and bound the result to `CUSTOM_RULES_MAX_CHARS`.
  */
 export function sanitizeCustomRulesForPrompt(customRules: string): string {
-  let stripped = "";
-  for (let i = 0; i < customRules.length; i += 1) {
-    const code = customRules.charCodeAt(i);
-    if (code < 0x20 && code !== 0x09 && code !== 0x0a) continue;
-    stripped += customRules[i]!;
-  }
-  const neutralized = neutralizeRulesTagBreakouts(stripped);
+  const stripped = stripControlCharsExceptTabNewline(customRules);
+  const neutralized = neutralizeTagBreakouts(stripped, [WORKSPACE_RULES_TAG_NAME]);
   return neutralized.length > CUSTOM_RULES_MAX_CHARS
     ? neutralized.slice(0, CUSTOM_RULES_MAX_CHARS)
     : neutralized;
+}
+
+/**
+ * Sanitize repo-base review rules for a prompt fence: strip C0 control chars
+ * except `\n`/`\t`, neutralize `<repo_base_review_rules` and
+ * `<workspace_review_rules` breakout attempts, then bound the result to
+ * `REPO_BASE_RULES_MAX_CHARS` without splitting a surrogate pair.
+ */
+export function sanitizeRepoBaseRulesForPrompt(rules: string): string {
+  const stripped = stripControlCharsExceptTabNewline(rules);
+  const neutralized = neutralizeTagBreakouts(stripped, [
+    REPO_BASE_RULES_TAG_NAME,
+    WORKSPACE_RULES_TAG_NAME,
+  ]);
+  return truncateWithoutSplittingSurrogatePair(neutralized, REPO_BASE_RULES_MAX_CHARS);
 }
 
 const LANGUAGE_NAMES: Record<Exclude<ReviewOutputLanguage, "auto">, string> = {
@@ -687,6 +725,8 @@ const POLICY_KEYS: Record<string, true> = {
   customRules: true,
   pathIgnoreGlobs: true,
   outputLanguage: true,
+  repoBaseRules: true,
+  repoBaseRulesPath: true,
 };
 
 export type ParseReviewPolicyInputResult =
@@ -728,6 +768,36 @@ export function parseReviewPolicyInput(raw: unknown): ParseReviewPolicyInputResu
       return { ok: false, error: 'outputLanguage must be a non-"auto" review output language' };
     }
     value.outputLanguage = parsed.value;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "repoBaseRules")) {
+    const rawRules = record.repoBaseRules;
+    if (typeof rawRules !== "string") {
+      return { ok: false, error: "repoBaseRules must be a string" };
+    }
+    const trimmed = rawRules.trim();
+    if (trimmed.length === 0) {
+      return { ok: false, error: "repoBaseRules must not be empty" };
+    }
+    if (trimmed.length > REPO_BASE_RULES_MAX_CHARS) {
+      return {
+        ok: false,
+        error: `repoBaseRules must be at most ${REPO_BASE_RULES_MAX_CHARS} characters`,
+      };
+    }
+    value.repoBaseRules = trimmed;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "repoBaseRulesPath")) {
+    const rawPath = record.repoBaseRulesPath;
+    if (
+      typeof rawPath !== "string" ||
+      !(REPO_BASE_RULES_PATHS as readonly string[]).includes(rawPath)
+    ) {
+      return {
+        ok: false,
+        error: `repoBaseRulesPath must be one of: ${REPO_BASE_RULES_PATHS.join(", ")}`,
+      };
+    }
+    value.repoBaseRulesPath = rawPath as RepoBaseRulesPath;
   }
   return { ok: true, value };
 }

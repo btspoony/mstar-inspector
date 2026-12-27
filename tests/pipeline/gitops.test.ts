@@ -26,10 +26,15 @@ import {
   preemptSignalCommand,
   processEvidenceDir,
   pullRequestBaseRefCommand,
+  pullRequestBaseShaCommand,
   readRecheckCommand,
   readRecheckHeadCatalogCommand,
   readRecheckStatusCommand,
   readReportCommand,
+  repoBaseRulesContentCommand,
+  repoBaseRulesSizeCommand,
+  REPO_BASE_RULES_BASE64_MAX_CHARS,
+  REPO_BASE_RULES_MAX_BYTES,
   runnerCommand,
 } from "../../src/pipeline/gitops";
 import { shellCommand } from "../../src/pipeline/shell-command";
@@ -37,6 +42,114 @@ import { RECHECK_FILE_MAX_BYTES } from "../../packages/shared/src/recheck-wire";
 import { REPORT_FILE_MAX_BYTES } from "../../packages/shared/src/report-wire";
 
 describe("gitops command builders", () => {
+  test("pullRequestBaseShaCommand, repoBaseRulesSizeCommand, and repoBaseRulesContentCommand emit base-SHA Contents API commands", () => {
+    const sha = "a".repeat(40);
+    expect(pullRequestBaseShaCommand("acme", "widgets", 42)).toBe(
+      shellCommand("gh api 'repos/acme/widgets/pulls/42' --jq '.base.sha'"),
+    );
+    expect(repoBaseRulesSizeCommand("acme", "widgets", ".mstar-inspector.md", sha)).toBe(
+      shellCommand(
+        `gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq 'if type == "object" and .type == "file" then .size else "" end'`,
+      ),
+    );
+    expect(repoBaseRulesSizeCommand("acme", "widgets", ".github/mstar-inspector.md", sha)).toBe(
+      shellCommand(
+        `gh api 'repos/acme/widgets/contents/.github/mstar-inspector.md?ref=${sha}' --jq 'if type == "object" and .type == "file" then .size else "" end'`,
+      ),
+    );
+    expect(repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", sha)).toBe(
+      shellCommand(
+        `out=$(gh api 'repos/acme/widgets/contents/.mstar-inspector.md?ref=${sha}' --jq '.content') || exit $?; printf '%s' "$out" | tr -d '\\n' | head -c '${REPO_BASE_RULES_BASE64_MAX_CHARS + 1}'`,
+      ),
+    );
+    expect(REPO_BASE_RULES_MAX_BYTES).toBe(16_000);
+    expect(REPO_BASE_RULES_BASE64_MAX_CHARS).toBe(21_336);
+  });
+
+  test("repoBaseRulesContentCommand propagates gh's exit status, strips base64 line wraps, and caps stdout at the base64 bound plus one", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mstar-base-rules-content-"));
+    try {
+      await Bun.write(
+        join(dir, "gh"),
+        `#!/bin/sh\n[ -n "$GH_ANSWER_FILE" ] && cat "$GH_ANSWER_FILE"\nexit "\${GH_EXIT:-0}"\n`,
+      );
+      Bun.spawnSync(["chmod", "+x", join(dir, "gh")]);
+      const command = repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", "a".repeat(40));
+      const run = async (env: Record<string, string>) => {
+        const proc = Bun.spawn(["sh", "-c", command], {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, ...env },
+        });
+        return { exitCode: await proc.exited, stdout: await new Response(proc.stdout).text() };
+      };
+
+      const failed = await run({ GH_EXIT: "7" });
+      expect(failed.exitCode).toBe(7);
+      expect(failed.stdout).toBe("");
+
+      const answer = join(dir, "answer.b64");
+      await Bun.write(answer, "QUJD\n");
+      const ok = await run({ GH_EXIT: "0", GH_ANSWER_FILE: answer });
+      expect(ok.exitCode).toBe(0);
+      expect(ok.stdout).toBe("QUJD");
+
+      const cap = REPO_BASE_RULES_BASE64_MAX_CHARS + 1;
+      const wrap60 = (value: string) => value.replace(/(.{60})/g, "$1\n");
+      const nearCap = Buffer.from("😀".repeat(4_000)).toString("base64");
+      expect(Buffer.byteLength("😀".repeat(4_000))).toBe(16_000);
+      expect(nearCap.length).toBe(REPO_BASE_RULES_BASE64_MAX_CHARS);
+      await Bun.write(answer, wrap60(nearCap));
+      const accepted = await run({ GH_EXIT: "0", GH_ANSWER_FILE: answer });
+      expect(accepted.exitCode).toBe(0);
+      expect(accepted.stdout).toBe(nearCap);
+
+      await Bun.write(answer, wrap60("A".repeat(cap + 500)));
+      const capped = await run({ GH_EXIT: "0", GH_ANSWER_FILE: answer });
+      expect(capped.exitCode).toBe(0);
+      expect(capped.stdout.length).toBe(cap);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the base-rules builders reject unsafe owner/repo, prNumber, sha, and non-allowlisted paths", () => {
+    const sha = "a".repeat(40);
+    for (const [owner, repo] of [
+      ["acme; rm -rf /", "widgets"],
+      ["acme", "widgets'"],
+      ["ac me", "widgets"],
+      ["", "widgets"],
+    ] as const) {
+      expect(() => pullRequestBaseShaCommand(owner, repo, 42)).toThrow(/unsafe (owner|repo)/);
+      expect(() => repoBaseRulesSizeCommand(owner, repo, ".mstar-inspector.md", sha)).toThrow(
+        /unsafe (owner|repo)/,
+      );
+      expect(() => repoBaseRulesContentCommand(owner, repo, ".mstar-inspector.md", sha)).toThrow(
+        /unsafe (owner|repo)/,
+      );
+    }
+    for (const prNumber of [0, -1, 1.5, Number.NaN]) {
+      expect(() => pullRequestBaseShaCommand("acme", "widgets", prNumber)).toThrow(/unsafe prNumber/);
+    }
+    for (const badSha of ["", "main", "c".repeat(7), "g".repeat(40), `${sha}\n`, `${sha}'`]) {
+      expect(() => repoBaseRulesSizeCommand("acme", "widgets", ".mstar-inspector.md", badSha)).toThrow();
+      expect(() => repoBaseRulesContentCommand("acme", "widgets", ".mstar-inspector.md", badSha)).toThrow();
+    }
+    for (const badPath of [
+      "README.md",
+      "docs/rules.md",
+      ".mstar-inspector.md/../secret",
+      ".github/mstar-inspector.md ",
+      "",
+    ]) {
+      expect(() =>
+        repoBaseRulesSizeCommand("acme", "widgets", badPath as never, sha),
+      ).toThrow(/unsafe repo base rules path/);
+      expect(() =>
+        repoBaseRulesContentCommand("acme", "widgets", badPath as never, sha),
+      ).toThrow(/unsafe repo base rules path/);
+    }
+  });
+
   test("valid inputs produce single-quoted, allowlisted commands", () => {
     expect(cloneCommand("acme", "widgets", 42, "/workspace/repo")).toBe(
       shellCommand(

@@ -3055,7 +3055,7 @@ null.
 
 The tier decides two bounds: the runner budget and the guard TTL are derived
 in `src/review-budget.ts` — `runnerTimeoutMs` (480 s / 600 s / 646 s) and
-`reviewGuardTtlSeconds` (2292 s / 2412 s / 2458 s) — while the cap-only retry
+`reviewGuardTtlSeconds` (2412 s / 2532 s / 2578 s) — while the cap-only retry
 schedule `capRetryDelaysSeconds` (`CAP_RETRY_DELAYS_SECONDS`: 15 s → 30 s →
 60 s → 120 s → 240 s, the same five rungs for every level) lives in
 `src/pipeline/consumer.ts`. The review's Check is bounded separately:
