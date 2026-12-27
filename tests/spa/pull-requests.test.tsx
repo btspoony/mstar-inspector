@@ -153,6 +153,8 @@ describe("pull requests list face (static SSR)", () => {
     expect(markup).toContain("ship it");
     expect(markup).toContain("Revert the cache change");
     expect(markup).toContain(t("en", "pullRequests.columnFailures"));
+    expect(markup).toContain('data-group="attention"');
+    expect(markup).toContain('data-group="ready"');
   });
 
   test("display verdict strings map to their semantic tones and render tone classes in the verdict cell", async () => {
@@ -187,36 +189,19 @@ describe("pull requests list face (static SSR)", () => {
       title: `Row for ${verdict}`,
       latest_review: { verdict, reviewed_at: ROW_OPEN.last_seen_at },
     }));
-    const markup = renderToStaticMarkup(
-      createElement(PullRequestsListView, { locale: "en", rows, onOpen: noSearch }),
-    );
-    await withMarkup(markup, (container) => {
-      const headers = [...container.querySelectorAll("thead th")];
-      const headerText = headers.map((th) => th.textContent ?? "");
-      const stateAt = headerText.indexOf(t("en", "pullRequests.columnState"));
-      const verdictAt = headerText.indexOf(t("en", "pullRequests.columnVerdict"));
-      const lastSeenAt = headerText.indexOf(t("en", "pullRequests.columnLastSeen"));
-      const failuresAt = headerText.indexOf(t("en", "pullRequests.columnFailures"));
-      expect(verdictAt).toBeGreaterThan(-1);
-      for (const responsiveIndex of [stateAt, lastSeenAt, failuresAt]) {
-        expect(responsiveIndex).toBeGreaterThan(-1);
-        expect(headers[responsiveIndex]?.className).toContain("hidden sm:table-cell");
-      }
-      for (const index of [0, verdictAt]) {
-        expect(headers[index]?.className).not.toContain("hidden");
-      }
-
-      for (const [verdict, toneClass] of expectedClasses) {
-        const row = [...container.querySelectorAll("tbody tr")].find((tr) =>
-          (tr.textContent ?? "").includes(`Row for ${verdict}`),
-        );
-        const cells = [...(row?.querySelectorAll("td") ?? [])];
-        expect(cells[verdictAt]?.querySelector("span")?.className).toContain(toneClass);
-        for (const responsiveIndex of [stateAt, lastSeenAt, failuresAt]) {
-          expect(cells[responsiveIndex]?.className).toContain("hidden sm:table-cell");
+      const markup = renderToStaticMarkup(
+        createElement(PullRequestsListView, { locale: "en", rows, onOpen: noSearch }),
+      );
+      await withMarkup(markup, (container) => {
+        for (const [verdict, toneClass] of expectedClasses) {
+          const rowEl = [...container.querySelectorAll("[data-row-key]")].find((el) =>
+            (el.textContent ?? "").includes(`Row for ${verdict}`),
+          );
+          const verdictEl = rowEl?.querySelector('[data-slot="queue-verdict"]');
+          expect(verdictEl?.textContent).toBe(verdict);
+          expect(verdictEl?.className).toContain(toneClass);
         }
-      }
-    });
+      });
   });
 
   test("the empty state renders when the scope has seen no PR yet", () => {
@@ -446,19 +431,15 @@ describe("pull requests tab (mounted)", () => {
     }
   });
 
-  test("the failures column carries the row's failure count", async () => {
+  test("the failure cell carries the row's failure count", async () => {
     const { container, unmount } = await mountView(
       createElement(PullRequestsListView, { locale: "en", rows: [ROW_OPEN, ROW_CLOSED], onOpen: noSearch }),
     );
     try {
-      const headers = [...container.querySelectorAll("th")].map((th) => th.textContent ?? "");
-      const failuresAt = headers.indexOf(t("en", "pullRequests.columnFailures"));
-      expect(failuresAt).toBeGreaterThan(-1);
-      const row = [...container.querySelectorAll("tr")].find((tr) =>
-        (tr.textContent ?? "").includes("Revert the cache change"),
+      const row = [...container.querySelectorAll("[data-row-key]")].find((el) =>
+        (el.textContent ?? "").includes("Revert the cache change"),
       );
-      const cells = [...(row?.querySelectorAll("td") ?? [])];
-      expect(cells[failuresAt]?.textContent?.trim()).toBe("2");
+      expect(row?.querySelector('[data-slot="queue-failures"]')?.textContent?.trim()).toBe("2");
     } finally {
       await unmount();
     }
@@ -474,14 +455,44 @@ describe("pull requests tab (mounted)", () => {
       }),
     );
     try {
-      const title = [...container.querySelectorAll("tbody button")].find(
+      const row = container.querySelector("[data-row-key]");
+      const title = [...(row?.querySelectorAll("button") ?? [])].find(
         (button) => button.textContent === ROW_OPEN.title,
       );
       await press(win, title);
       expect(opened).toEqual([ROW_OPEN]);
-      await press(win, container.querySelector("tbody td:last-child"));
+      await press(win, row?.querySelector('[data-slot="queue-verdict"]'));
       expect(opened).toEqual([ROW_OPEN, ROW_OPEN]);
     } finally {
+      await unmount();
+    }
+  });
+
+  test("AppPullRequestsTab renders PrQueueStream on the list branch and dispatches pull-requests-updated on refresh", async () => {
+    const { container, win, fetches, resolve, unmount } = await mountTabWithGatedFetch("");
+    let updatedEvents = 0;
+    const onUpdated = () => { updatedEvents += 1; };
+    win.addEventListener("mstar:pull-requests-updated", onUpdated);
+    try {
+      await act(async () =>
+        resolve("/pull-requests", jsonResponse({ pull_requests: [ROW_OPEN], repos: ["acme/web"] })),
+      );
+      await act(async () => {});
+      expect(container.querySelector('[data-slot="pr-queue-stream"]')).not.toBeNull();
+      expect(container.querySelector('[data-row-key="acme/web/42"]')).not.toBeNull();
+
+      await press(
+        win,
+        [...container.querySelectorAll("button")].find(
+          (button) => button.getAttribute("aria-label") === t("en", "pullRequests.refreshAria"),
+        ),
+      );
+      await act(async () => resolve("/pull-requests", jsonResponse({ pull_requests: [ROW_OPEN] })));
+      await act(async () => {});
+      expect(fetches.filter((url) => url.endsWith("/pull-requests")).length).toBe(2);
+      expect(updatedEvents).toBe(1);
+    } finally {
+      win.removeEventListener("mstar:pull-requests-updated", onUpdated);
       await unmount();
     }
   });

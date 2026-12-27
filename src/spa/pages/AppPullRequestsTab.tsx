@@ -1,38 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { LockKeyhole, RefreshCw } from "lucide-react";
+import { LockKeyhole } from "lucide-react";
 import { t } from "../../i18n";
-import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
-import {
-  Button,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-  Skeleton,
-  StatusBadge,
-  cn,
-} from "@design-system";
+import { PrQueueStream } from "../components/PrQueueStream";
+import { Button } from "@design-system";
 import { ApiError } from "../api";
 import { cachedApiJson, normalizeCacheKey } from "../query-cache";
 import type { SpaBoot } from "../boot";
-import { formatRelativeTime } from "../relative-time";
+import { PULL_REQUESTS_UPDATED_EVENT } from "../shell";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { PageNotice } from "./PageNotice";
 import { PullRequestDetail } from "./PullRequestDetail";
-import { ReviewingBadge } from "./ReviewingBadge";
-import { verdictTone } from "./pullRequestDetailModel";
 import {
-  INSIGHTS_REPO_ALL,
-  insightsRepoFromSelect,
-  insightsRepoOptions,
-  insightsRepoSelectValue,
   parsePullRequestList,
   pullRequestRefOf,
-  pullRequestStatePill,
   readScopeKey,
   scopedPullRequestsUrl,
   type AppDetailSearch,
@@ -138,7 +121,6 @@ export function AppPullRequestsTab({
   );
   const requestKey = normalizeCacheKey(requestUrl);
   const current = currentListRead(read, scopeKey, requestKey);
-  const repoOptions = insightsRepoOptions(current.repos ?? [], repoFilterValue);
   const ref = search.pr === "" ? null : pullRequestRefOf(search.pr);
   const detailOpen = ref !== null;
   useEffect(() => {
@@ -188,6 +170,7 @@ export function AppPullRequestsTab({
         }
         setRead({ scope: scopeKey, url: readUrl, rows: parsed.rows, repos: parsed.repos, kind: "ok" });
         setNotice(null);
+        if (force) window.dispatchEvent(new window.Event(PULL_REQUESTS_UPDATED_EVENT));
       })
       .catch((error: unknown) => {
         if (cancelled) return;
@@ -251,53 +234,6 @@ export function AppPullRequestsTab({
   return (
     <div className="flex flex-col gap-4" aria-busy={current.kind === "loading" || refreshing}>
       {notice === null ? null : <PageNotice kind="error" message={notice} />}
-      {current.kind === "loading" && current.rows === null ? (
-        <div data-slot="pr-list-skeleton" role="status" className="flex flex-col gap-2">
-          <span className="sr-only">{t(locale, "common.loading")}</span>
-          <div aria-hidden="true" className="flex flex-col gap-2">
-            {Array.from({ length: 4 }, (_, row) => (
-              <Skeleton key={row} className="h-10 w-full rounded-md" />
-            ))}
-          </div>
-        </div>
-      ) : null}
-      <div className="flex flex-wrap items-center justify-end gap-3">
-        <Select
-          value={insightsRepoSelectValue(repoFilterValue)}
-          onValueChange={(next) => setRepoFilter({ scope: scopeKey, value: insightsRepoFromSelect(next) })}
-        >
-          <SelectTrigger
-            className="min-w-48"
-            size="sm"
-            aria-label={t(locale, "pullRequests.filterRepo")}
-          >
-            <SelectValue placeholder={t(locale, "pullRequests.filterRepoAll")} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={INSIGHTS_REPO_ALL}>
-              {t(locale, "pullRequests.filterRepoAll")}
-            </SelectItem>
-            {repoOptions.map((repo) => (
-              <SelectItem key={repo} value={repo}>
-                {repo}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-label={t(locale, "pullRequests.refreshAria")}
-          disabled={current.kind === "loading" || refreshing}
-          onClick={() => {
-            forceNextRead.current = true;
-            setReloadNonce((nonce) => nonce + 1);
-          }}
-        >
-          <RefreshCw aria-hidden="true" />
-        </Button>
-      </div>
       {current.kind === "error" ? (
         <ErrorState
           locale={locale}
@@ -306,17 +242,26 @@ export function AppPullRequestsTab({
             setReloadNonce((nonce) => nonce + 1);
           }}
         />
-      ) : current.rows !== null ? (
-        <PullRequestsListView locale={locale} rows={current.rows} onOpen={openPr} />
       ) : null}
+      <PrQueueStream
+        locale={locale}
+        rows={current.rows ?? []}
+        repos={current.repos ?? []}
+        repoFilter={repoFilterValue}
+        onRepoFilterChange={(value) => setRepoFilter({ scope: scopeKey, value })}
+        onOpen={openPr}
+        onRefresh={() => {
+          forceNextRead.current = true;
+          setReloadNonce((nonce) => nonce + 1);
+        }}
+        refreshing={refreshing}
+        loading={current.kind === "loading"}
+      />
     </div>
   );
 }
 /**
- * The list face — pure `t()` + data rendering, no window/router access, so
- * tests can static-render it. The table is the shared `DataTable`; a row
- * click opens the detail (the PR cell keeps a real button so keyboard
- * users reach the same destination).
+ * The list face — same props signature as before, delegating to `PrQueueStream`.
  */
 export function PullRequestsListView({
   locale,
@@ -327,104 +272,18 @@ export function PullRequestsListView({
   rows: readonly PullRequestRow[];
   onOpen: (row: PullRequestRow) => void;
 }) {
-  const columns: DataTableColumn<PullRequestRow>[] = [
-    {
-      header: t(locale, "pullRequests.columnPr"),
-      cell: (row) => (
-        <div className="flex max-w-40 sm:max-w-64 items-baseline gap-2">
-          <span className="shrink-0 font-mono text-xs text-(--text-faint) tabular-nums">#{row.number}</span>
-          <button
-            type="button"
-            className="min-w-0 truncate text-left text-sm font-medium text-(--text-primary) hover:underline"
-            onClick={(event) => {
-              event.stopPropagation();
-              onOpen(row);
-            }}
-          >
-            {row.title}
-          </button>
-        </div>
-      ),
-      meta: (row) => <span className="font-mono">{row.owner}/{row.repo}</span>,
-    },
-    {
-      header: t(locale, "pullRequests.columnState"),
-      className: "hidden sm:table-cell",
-      cell: (row) => {
-        const pill = pullRequestStatePill(locale, row.state);
-        return (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
-            <ReviewingBadge locale={locale} reviewing={row.reviewing} />
-          </div>
-        );
-      },
-    },
-    {
-      header: t(locale, "pullRequests.columnVerdict"),
-      cell: (row) => {
-        if (row.latest_review === null || row.latest_review.verdict === "") {
-          return (
-            <span aria-hidden="true" className="text-(--text-faint)">
-              —
-            </span>
-          );
-        }
-        const verdict = row.latest_review.verdict;
-        const tone = verdictTone(verdict);
-        return (
-          <span
-            className={cn(
-              "font-mono text-xs",
-              tone === "success"
-                ? "text-(--tone-success-fg)"
-                : tone === "danger"
-                  ? "text-(--tone-danger-fg)"
-                  : tone === "warn"
-                    ? "text-(--tone-warn-fg)"
-                    : "text-(--text-secondary)",
-            )}
-          >
-            {verdict}
-          </span>
-        );
-      },
-    },
-    {
-      header: t(locale, "pullRequests.columnLastSeen"),
-      className: "hidden sm:table-cell",
-      cell: (row) => (
-        <span className="font-mono text-xs text-(--text-muted) tabular-nums" title={row.last_seen_at}>
-          {formatRelativeTime(row.last_seen_at, locale)}
-        </span>
-      ),
-    },
-    {
-      header: t(locale, "pullRequests.columnFailures"),
-      align: "right",
-      className: "hidden sm:table-cell",
-      cell: (row) => (
-        <span
-          className={cn(
-            "font-mono text-xs tabular-nums",
-            row.failure_count > 0 ? "text-(--tone-danger-fg)" : "text-(--text-muted)",
-          )}
-        >
-          {row.failure_count}
-        </span>
-      ),
-    },
-  ];
+  const [repoFilter, setRepoFilter] = useState("");
   return (
-    <DataTable
-      columns={columns}
+    <PrQueueStream
+      locale={locale}
       rows={rows}
-      rowKey={(row) => `${row.owner}/${row.repo}/${row.number}`}
-      rowProps={(row) => ({
-        className: "cursor-pointer",
-        onClick: () => onOpen(row),
-      })}
-      empty={<EmptyState title={t(locale, "pullRequests.emptyTitle")} />}
+      repos={[]}
+      repoFilter={repoFilter}
+      onRepoFilterChange={setRepoFilter}
+      onOpen={onOpen}
+      onRefresh={() => {}}
+      refreshing={false}
+      loading={false}
     />
   );
 }
