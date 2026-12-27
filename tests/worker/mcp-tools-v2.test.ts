@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import type { ExecutionContext } from "@cloudflare/workers-types";
 import "../helpers/cloudflare-workers-mock";
 import worker from "../../src/worker/index";
 import { NO_REVIEW_BOT_SKIP_REASON } from "../../src/contracts/failure-stages";
 import type { ReviewJobPayload } from "../../src/contracts/review-job";
+import { mcpApp } from "../../src/mcp/index";
 import type { TriggerRerunOutcome } from "../../src/mcp/rerun";
+import { MCP_TOOLS } from "../../src/mcp/tools";
 import { mintWorkspaceMcpToken } from "../../src/store/workspace-mcp-tokens";
 import type { Env } from "../../src/worker/env";
 import { createMigratedTestD1, seedBot, seedTarget, syncSplitPair, type TestD1 } from "../store/helpers";
@@ -942,6 +945,32 @@ describe("list_feedback_candidates", () => {
 });
 
 describe("trigger_rerun", () => {
+  test("tool description documents billing for fresh runs, already_running, and refused or recovered requests", () => {
+    const tool = MCP_TOOLS.find((candidate) => candidate.name === "trigger_rerun");
+    expect(tool).toBeDefined();
+    const description = tool?.description ?? "";
+    expect(description).toContain(
+      "a fresh model execution is billed normally (same metering as a manual rerun, no billing bypass)",
+    );
+    expect(description).toContain("no new model charge when a run is already in progress (`already_running`)");
+    expect(description).toContain(
+      "when a guard refuses before enqueue, or when the request is handed off to recovery",
+    );
+  });
+
+  test("soft-deleted target returns not_found with zero enqueue", async () => {
+    const db = rerunFixture();
+    db.raw
+      .prepare("UPDATE review_targets SET deleted_at = '2026-12-21T00:00:00.000Z' WHERE id = ?")
+      .run(TARGET_A_WIDGETS);
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const result = await callRerun(db, tokenA.secret, { owner: "acme", repo: "widgets", prNumber: 1 });
+    expect(result.result.isError).toBeUndefined();
+    expect(result.payload).toEqual({ ok: false, reason: "not_found" });
+    expect(result.sent).toHaveLength(0);
+    expect(rerunClaims(db)).toHaveLength(0);
+  });
+
   test("unknown PR and foreign workspace return not_found with zero enqueue", async () => {
     const db = rerunFixture();
     seedRerunPullRequest(db, {
@@ -1293,5 +1322,105 @@ describe("trigger_rerun", () => {
       targetId: TARGET_A_WIDGETS,
     });
     expect(rerunClaims(db)).toHaveLength(0);
+  });
+});
+
+describe("self-hosted entitlement", () => {
+  test("all four tools succeed without pro gating in self-hosted mode", async () => {
+    const db = rerunFixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const selfHosted: Partial<Env> = { DEPLOYMENT_MODE: "self-hosted" };
+
+    const rules = await callTool<{ scope: string }>(db, tokenA.secret, "get_review_rules", {}, selfHosted);
+    expect(rules.res.status).toBe(200);
+    expect(rules.result.isError).toBeUndefined();
+    expect(rules.payload.scope).toBe("workspace");
+
+    const feedback = await callTool<{ recorded: boolean; feedback: FeedbackRow }>(
+      db,
+      tokenA.secret,
+      "record_finding_feedback",
+      { reviewFindingId: "rf-a1", signal: "false_positive", note: "self-hosted check" },
+      selfHosted,
+    );
+    expect(feedback.res.status).toBe(200);
+    expect(feedback.result.isError).toBeUndefined();
+    expect(feedback.payload.recorded).toBe(true);
+    expect(feedback.payload.feedback.reviewFindingId).toBe("rf-a1");
+
+    const candidates = await callTool<CandidatePayload>(
+      db,
+      tokenA.secret,
+      "list_feedback_candidates",
+      {},
+      selfHosted,
+    );
+    expect(candidates.res.status).toBe(200);
+    expect(candidates.result.isError).toBeUndefined();
+    expect(candidates.payload.pathIgnore.map((candidate) => candidate.filePath)).toEqual(["src/app.ts"]);
+    expect(candidates.payload.customRule.map((candidate) => candidate.key)).toEqual(["bug|must-fix"]);
+
+    const rerun = await callRerun(
+      db,
+      tokenA.secret,
+      { owner: "acme", repo: "widgets", prNumber: 1 },
+      { env: selfHosted },
+    );
+    expect(rerun.res.status).toBe(200);
+    expect(rerun.result.isError).toBeUndefined();
+    expect(rerun.payload).toMatchObject({ ok: true, status: "starting", targetId: TARGET_A_WIDGETS });
+    expect(rerun.sent).toHaveLength(1);
+  });
+});
+
+describe("mcpApp execution context", () => {
+  async function callListRepositories(
+    executionCtx?: ExecutionContext,
+  ): Promise<{ res: Response; body: RpcBody }> {
+    const db = fixture();
+    const tokenA = await mintToken(db, WORKSPACE_A);
+    const request = new Request("https://worker.local/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${tokenA.secret}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "list_repositories", arguments: {} },
+      }),
+    });
+    const res =
+      executionCtx === undefined
+        ? await mcpApp.fetch(request, envFor(db))
+        : await mcpApp.fetch(request, envFor(db), executionCtx);
+    return { res, body: (await res.json()) as RpcBody };
+  }
+
+  test("list_repositories succeeds without an ExecutionContext and with one present", async () => {
+    const fallback = await callListRepositories();
+    expect(fallback.res.status).toBe(200);
+    expect(fallback.body.error).toBeUndefined();
+    const fallbackResult = fallback.body.result as ToolCallBody;
+    expect(fallbackResult.isError).toBeUndefined();
+    expect(JSON.parse(fallbackResult.content[0]?.text ?? "null")).toEqual({
+      repositories: expect.any(Array),
+    });
+
+    const waits: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(promise: Promise<unknown>) {
+        waits.push(promise);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+    const present = await callListRepositories(ctx);
+    expect(present.res.status).toBe(200);
+    expect(present.body.error).toBeUndefined();
+    const presentResult = present.body.result as ToolCallBody;
+    expect(presentResult.isError).toBeUndefined();
+    expect(JSON.parse(presentResult.content[0]?.text ?? "null")).toEqual({
+      repositories: expect.any(Array),
+    });
+    await Promise.all(waits);
   });
 });
