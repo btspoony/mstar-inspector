@@ -24,8 +24,8 @@ later analysis.
 - **Isolated execution** — every review runs in a one-shot Cloudflare Sandbox container (clone → review → destroy), with no secrets baked into the image
 - **Structured results** — reviews emit a `mstar.review/v1` envelope (verdict + classified findings) stored in D1, so dedup, recurrence, and health analytics are possible later
 - **Retained finding lifecycle** — unresolved findings survive across rounds: each round re-verifies them against the current code and discussion, reports the outcome in the same overall comment, and automatically resolves only the Inspector-owned review threads it can prove are its own and positively fixed (a finding's *addressed* disposition is never equated with a *resolved* GitHub thread)
-- **Per-repository trigger modes** — set **Review trigger** on the repository's **Review settings** tab, or on **All repositories** for the workspace default: `open` (`opened` and `ready_for_review`), `every_push` (default — those plus `synchronize` and `reopened`) or `manual` (never auto); in every mode a PR comment that @mentions the App's bot (`@your-app-slug`) from the PR author or the repo owner (re-)starts a review; a PR opened by a bot account — any login ending in `[bot]` — follows the workspace **Bot PR mode** under **Workspace Settings → Configuration**: `ignore` (default), `allow_list` (only listed external bot logins), or `all` (all external bot PRs), while this App's own bot account and bot comments are always excluded
-- **Review rules and scope** — custom review rules, ignored path globs, target-branch filters, and review output language, with workspace defaults and per-repository overrides; when every changed file is ignored, the review short-circuits with zero model calls
+- **Per-repository trigger modes** — set **Review trigger** on the repository's **Review configuration** tab, or on **All repositories** for the workspace default: `open` (`opened` and `ready_for_review`), `every_push` (default — those plus `synchronize` and `reopened`) or `manual` (never auto); in every mode a PR comment that @mentions the App's bot (`@your-app-slug`) from the PR author or the repo owner (re-)starts a review; a PR opened by a bot account — any login ending in `[bot]` — follows the workspace **Bot PR mode** under **Workspace Settings → Configuration**: `ignore` (default), `allow_list` (only listed external bot logins), or `all` (all external bot PRs), while this App's own bot account and bot comments are always excluded
+- **Review rules and scope** — custom review rules, ignored path globs, target-branch filters, and review output language, with workspace defaults and per-repository overrides; when every changed file is ignored and no recheck is pending, the review short-circuits with zero model calls
 - **Protected in-repo instructions** — `.mstar-inspector.md` or `.github/mstar-inspector.md` is loaded strictly from the PR base commit SHA (never the PR head or worktree), bounded and secret-redacted, and fails open when absent or unreadable
 - **Actionable review output** — PR comments include a collapsible **Fix prompt for AI coding agents** section, and finding feedback (`helpful` / `false_positive` / `intentional` / `noisy_style`) can be promoted into workspace or repository rules; **Quality Insights** reports truthful lifecycle, recheck, cost, category, hotspot, per-bot, and feedback precision metrics
 - **Rerun entries and static badge** — workspace App managers can rerun the current PR head in one click from the PR detail page, and review comments carry a static `[Rerun review]` link to the same confirmation page
@@ -82,6 +82,7 @@ Deploy a pinned release to your own Cloudflare account:
    wrangler queues create review-dlq
    wrangler kv namespace create IDEMPOTENCY_KV   # new id → wrangler.jsonc kv_namespaces
    wrangler d1 create mstar-inspector-db         # new id → wrangler.jsonc d1_databases
+   wrangler r2 bucket create mstar-inspector-review-input   # private R2 bucket → wrangler.jsonc r2_buckets
    ```
 
 3. **Apply D1 migrations**:
@@ -90,13 +91,15 @@ Deploy a pinned release to your own Cloudflare account:
    wrangler d1 migrations apply mstar-inspector-db --remote
    ```
 
-4. **Set the four Worker secrets** (Worker-level names, direct — no GitHub Secrets involved; values: two `openssl rand -base64 32`, plus a GitHub **OAuth App** whose callback is `{origin}/dashboard/oauth/callback`). The review GitHub App is NOT a Worker secret — it gets registered per-App through the dashboard later:
+4. **Set the Worker secrets and R2 review-input configuration** (Worker-level names, direct — no GitHub Secrets involved; values: two `openssl rand -base64 32`, plus a GitHub **OAuth App** whose callback is `{origin}/dashboard/oauth/callback`). The review GitHub App is NOT a Worker secret — it gets registered per-App through the dashboard later. Admission signing also requires the private R2 bucket from step 2: set the two R2 presign Worker secrets below, and fill the `REVIEW_INPUT_ACCOUNT_ID` and `REVIEW_INPUT_BUCKET_NAME` `vars` in `wrangler.jsonc` (`REVIEW_INPUT_ACCOUNT_ID` is blank in the committed top-level `vars`; `REVIEW_INPUT_BUCKET_NAME` already names the bucket) — see [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite):
 
    ```bash
    wrangler secret put GITHUB_OAUTH_CLIENT_ID
    wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
    wrangler secret put DASHBOARD_SESSION_SECRET
    wrangler secret put DASHBOARD_ENCRYPTION_KEY
+   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID
+   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY
    ```
 
 5. **Build, deploy, verify** — `/healthz` reports the deployed version, so you can confirm the tag you pinned is what's running:
@@ -121,7 +124,7 @@ Deploy a pinned release to your own Cloudflare account:
 
 8. **Add a repository** — open **Repositories** and choose **Add repository**. Pick the App, confirm its installation, and add the repository to review. A new repository inherits the current **All repositories** defaults (a fresh workspace starts with reviews on and trigger mode `every_push`). A pull request in a repository you have not added is answered `200` and starts no review: nothing is enqueued and no pull-request ledger row is written.
 
-9. **Open a PR** — open or update a pull request in that repository. Change **Review trigger** on that repository's **Review settings** tab, or on **All repositories** for the workspace default. On `manual` the pull request alone starts nothing; a comment by the pull-request author or a repository owner that @mentions the App still does.
+9. **Open a PR** — open or update a pull request in that repository. Change **Review trigger** on that repository's **Review configuration** tab, or on **All repositories** for the workspace default. On `manual` the pull request alone starts nothing; a comment by the pull-request author or a repository owner that @mentions the App still does.
 
    The review runs in a sandbox container and its result appears as one comment on the PR (upserted — no comment spam across force-pushes).
 
@@ -143,10 +146,10 @@ Deploy a pinned release to your own Cloudflare account:
 
 ## Review rules, scope and in-repo instructions
 
-Each review target resolves four fields independently — the workspace holds defaults under **All repositories** → **Review settings** (**Review rules and scope**), and each repository's **Review settings** tab can override or restore inheritance per field:
+Each review target resolves four fields independently — the workspace holds defaults under **All repositories** → **Review configuration** (**Review rules and scope**), and each repository's **Review configuration** tab can override or restore inheritance per field:
 
 - **Custom review rules** — free-form review instructions injected into the review prompt (up to 4,000 characters).
-- **Ignored path globs** — diff blocks and findings matching a glob (`*`, `**`, `?`; linear-time matching) are filtered out; when every changed file is ignored, the review short-circuits with zero model calls.
+- **Ignored path globs** — diff blocks and findings matching a glob (`*`, `**`, `?`; linear-time matching) are filtered out; when every changed file is ignored and no recheck is pending, the review short-circuits with zero model calls.
 - **Target-branch filter** — a non-empty list of branch patterns restricts `pull_request` auto-triggers to matching base branches (`*`, `**`, `?` globs); an empty list admits every branch. Comment mentions and Check rerun requests are unaffected.
 - **Review output language** — `auto` (default), `en`, `zh-CN`, `ja`, `ko`, `es`, `fr`, or `de`.
 
@@ -159,7 +162,7 @@ Each review target resolves four fields independently — the workspace holds de
 - **Finding feedback** — record or clear one signal per finding: `helpful`, `false_positive`, `intentional`, or `noisy_style`. Feedback is open to all tiers; writing requires a workspace manager, and non-managers see a read-only badge.
 - **Dismissal-to-rule promotion** — dismissal signals (`false_positive`, `intentional`, `noisy_style`) become deterministic promotion candidates, and the inline **Promote to rule** panel promotes them into a workspace-default or repository-scoped custom rule or path-ignore glob.
 - **One-click rerun** — workspace App managers (`canManageApp`, enforced server-side) can rerun the current PR head from the PR detail page; the `?rerun=1` link opens a confirmation banner and never auto-submits.
-- **Static rerun badge** — review comments append a plain `[Rerun review](...)` link (never in the PR description, carrying no token or execution state) that opens the same confirmation page. It is omitted when the operator setting `dashboard.public_origin` is unset, and the workspace setting **Suppress the rerun badge on public repositories** hides it on public repositories.
+- **Static rerun badge** — review comments append a plain `[Rerun review](...)` link (never in the PR description, carrying no token or execution state) that opens the same confirmation page. It is omitted when the operator setting `dashboard.public_origin` resolves to null — on self-hosted an unset value resolves to null (badge omitted), on SaaS an unset value defaults to `https://inspector.mstar.page` while an explicit disable hides it — and the workspace setting **Suppress the rerun badge on public repositories** hides it on public repositories.
 
 ## Quality Insights and Remote MCP
 

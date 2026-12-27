@@ -23,7 +23,7 @@ findings 落入 D1 供后续分析。
 - **结构化结果** —— 审查产出 `mstar.review/v1` envelope（verdict + 分级 findings）持久化到 D1，为后续去重、复现统计和健康分析提供数据层
 - **findings 生命周期跨轮保留** —— 未解决的 findings 跨轮存续：每轮将它们对照当前代码与讨论重新验证，结果呈现在同一条总体评论中，且只自动 resolve 那些 Inspector 能证明属于自己、且被积极修复的 review thread（finding 的 *addressed* 处置从不等同于 *resolved* 的 GitHub thread）
 - **按仓库的触发模式** —— 在仓库的 **评审配置** 页设置 **审查触发**，工作区默认在 **所有仓库**：`open`（`opened` 与 `ready_for_review`）、`every_push`（默认——再加上 `synchronize` 与 `reopened`）或 `manual`（从不自动审查）；任何模式下，PR 作者或仓库所有者在 PR 评论中 @提及 App 的 bot（`@your-app-slug`）即可（重新）启动一次审查；由 bot 账号（登录名以 `[bot]` 结尾）创建的 PR 遵循工作区级 **Bot PR 模式**（位于 **工作区设置 → 配置**）：`ignore`（默认）、`allow_list`（仅白名单中的外部 bot 登录名）或 `all`（所有外部 bot PR），且本 App 自身的 bot 账号与 bot 评论始终排除
-- **审查规则与范围** —— 自定义审查规则、忽略路径 glob、目标分支过滤与审查输出语言，支持工作区默认值与按仓库覆盖；当全部变更文件都被忽略时，审查以零模型调用短路返回
+- **审查规则与范围** —— 自定义审查规则、忽略路径 glob、目标分支过滤与审查输出语言，支持工作区默认值与按仓库覆盖；当无进行中的复核（recheck）且全部变更文件都被忽略时，审查以零模型调用短路返回
 - **受保护的仓库内指令** —— 严格从 PR 基提交 SHA（绝不从 PR head 或工作树）读取 `.mstar-inspector.md` 或 `.github/mstar-inspector.md`，有界且脱敏，文件缺失或不可读时 fail-open
 - **可执行的审查产出** —— PR 评论内嵌可折叠的 **Fix prompt for AI coding agents** 区块；发现项反馈（`helpful` / `false_positive` / `intentional` / `noisy_style`）可晋升为工作区或仓库规则；**质量洞察** 提供真实可信的生命周期、复核、成本、分类、热点、按 Bot 及反馈准确率指标
 - **重新审查入口与静态徽标** —— 工作区 App 管理员可在 PR 详情页一键重新审查当前 head，审查评论附静态 `[Rerun review]` 链接指向同一确认页
@@ -77,6 +77,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
    wrangler queues create review-dlq
    wrangler kv namespace create IDEMPOTENCY_KV   # 新 id → wrangler.jsonc kv_namespaces
    wrangler d1 create mstar-inspector-db         # 新 id → wrangler.jsonc d1_databases
+   wrangler r2 bucket create mstar-inspector-review-input   # 私有 R2 bucket → wrangler.jsonc r2_buckets
    ```
 
 3. **应用 D1 迁移**：
@@ -85,13 +86,15 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
    wrangler d1 migrations apply mstar-inspector-db --remote
    ```
 
-4. **设置四个 Worker secret**（Worker 层命名，直接设置——不经过 GitHub Secrets；两个随机值用 `openssl rand -base64 32` 生成；OAuth App 为 GitHub **OAuth App**，回调地址 `{origin}/dashboard/oauth/callback`）。审查用的 GitHub App 不是 Worker secret——后面通过 dashboard 按 App 注册：
+4. **设置 Worker secret 与 R2 review-input 配置**（Worker 层命名，直接设置——不经过 GitHub Secrets；两个随机值用 `openssl rand -base64 32` 生成；OAuth App 为 GitHub **OAuth App**，回调地址 `{origin}/dashboard/oauth/callback`）。审查用的 GitHub App 不是 Worker secret——后面通过 dashboard 按 App 注册。准入签名还需要第 2 步创建的私有 R2 bucket：设置下面两个 R2 presign Worker secret，并在 `wrangler.jsonc` 的 `vars` 中填好 `REVIEW_INPUT_ACCOUNT_ID` 与 `REVIEW_INPUT_BUCKET_NAME`（提交的顶层 `vars` 中 `REVIEW_INPUT_ACCOUNT_ID` 为空，`REVIEW_INPUT_BUCKET_NAME` 已指向该 bucket）——见 [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite)：
 
    ```bash
    wrangler secret put GITHUB_OAUTH_CLIENT_ID
    wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
    wrangler secret put DASHBOARD_SESSION_SECRET
    wrangler secret put DASHBOARD_ENCRYPTION_KEY
+   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID
+   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY
    ```
 
 5. **构建、部署、验证**——`/healthz` 会回报部署的版本，可直接确认线上跑的就是你 pin 的 tag：
@@ -173,7 +176,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 每个审查目标独立解析四个字段——工作区持有默认值（位于 **所有仓库** → **评审配置** 的 **审查规则与范围**），每个仓库的 **评审配置** 页可按字段覆盖或恢复继承：
 
 - **自定义审查规则** —— 注入审查提示词的自由文本审查指令（最多 4,000 字符）。
-- **忽略路径 glob** —— 路径匹配 glob（`*`、`**`、`?`；线性时间匹配）的 diff 块与发现项会被过滤；当全部变更文件都被忽略时，审查以零模型调用短路返回。
+- **忽略路径 glob** —— 路径匹配 glob（`*`、`**`、`?`；线性时间匹配）的 diff 块与发现项会被过滤；当无进行中的复核（recheck）且全部变更文件都被忽略时，审查以零模型调用短路返回。
 - **目标分支过滤** —— 非空分支模式列表只放行基分支匹配的 `pull_request` 自动触发（支持 `*`、`**`、`?` glob）；空列表放行所有分支。评论 @提及 与 Check 重跑请求不受影响。
 - **审查输出语言** —— `auto`（默认）、`en`、`zh-CN`、`ja`、`ko`、`es`、`fr` 或 `de`。
 
@@ -186,7 +189,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 - **发现项反馈** —— 可为每条发现项记录或清除一个信号：`helpful`、`false_positive`、`intentional` 或 `noisy_style`。反馈对所有套餐开放；写入需要工作区管理员，非管理员看到只读标识。
 - **驳回转规则** —— 驳回类信号（`false_positive`、`intentional`、`noisy_style`）生成确定性的晋升候选，内联 **提升为规则** 面板可将其晋升为工作区默认或仓库级自定义规则或路径忽略 glob。
 - **一键重新审查** —— 工作区 App 管理员（服务端强制校验 `canManageApp`）可在 PR 详情页重新审查当前 PR head；`?rerun=1` 链接打开确认横幅，页面加载时绝不自动提交。
-- **静态重跑徽标** —— 审查评论附加一个纯 `[Rerun review](...)` 链接（绝不写入 PR 描述，不含 token 或执行状态），点击进入同一确认页。未配置运营设置 `dashboard.public_origin` 时不显示；工作区设置 **在公开仓库上隐藏重跑徽标** 可在公开仓库中隐藏。
+- **静态重跑徽标** —— 审查评论附加一个纯 `[Rerun review](...)` 链接（绝不写入 PR 描述，不含 token 或执行状态），点击进入同一确认页。当运营设置 `dashboard.public_origin` 解析为 null 时不显示——自托管上未设置即解析为 null（不显示徽标），SaaS 上未设置默认取 `https://inspector.mstar.page`，需显式禁用才隐藏——工作区设置 **在公开仓库中隐藏重跑徽标** 可在公开仓库中隐藏。
 
 ## 质量洞察与 Remote MCP
 
