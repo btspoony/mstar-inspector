@@ -301,10 +301,11 @@ export function randomToken(byteLength = 16): string {
 const RETURN_PATH_BASE = "https://placeholder.invalid";
 
 /**
- * The one return path the login leg will honour: this origin's setup route.
+ * The return paths the login leg will honour: this origin's setup route and
+ * the MCP OAuth authorize route (exact pathname, optional query).
  * The raw string is only a candidate — it is resolved against a placeholder
  * origin and accepted only when EVERY part of the normalization is a no-op:
- * the same origin, the same pathname, still under `/setup/`, no `//`, no
+ * the same origin, the same pathname, still an allowlisted path, no `//`, no
  * backslash. That refuses an explicit scheme or authority, and any `.`/`..`
  * segment in raw or percent-encoded form (normalization would shorten the
  * path, so the pathname would no longer match). 512 chars keeps the signed
@@ -313,10 +314,10 @@ const RETURN_PATH_BASE = "https://placeholder.invalid";
 export function safeReturnPath(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   if (value.length === 0 || value.length > 512) return null;
-  if (!value.startsWith("/setup/")) return null;
   if (value.includes("//") || value.includes("\\")) return null;
   const queryAt = value.indexOf("?");
   const rawPath = queryAt === -1 ? value : value.slice(0, queryAt);
+  if (!rawPath.startsWith("/setup/") && rawPath !== "/mcp/oauth/authorize") return null;
   let url: URL;
   try {
     url = new URL(value, RETURN_PATH_BASE);
@@ -326,7 +327,7 @@ export function safeReturnPath(value: string | null | undefined): string | null 
   if (url.origin !== RETURN_PATH_BASE) return null;
   if (url.username !== "" || url.password !== "") return null;
   if (url.pathname !== rawPath) return null;
-  if (!url.pathname.startsWith("/setup/")) return null;
+  if (!url.pathname.startsWith("/setup/") && url.pathname !== "/mcp/oauth/authorize") return null;
   if (url.pathname.includes("//") || url.pathname.includes("\\")) return null;
   return `${url.pathname}${url.search}`;
 }

@@ -1,8 +1,8 @@
 /**
  * The login leg carries one restricted post-callback return path so a fresh
- * install can finish where GitHub sent it. Only this origin's setup route is
- * accepted; every other value is treated as absent, and the callback never
- * redirects off-origin.
+ * install can finish where GitHub sent it. Only this origin's setup route and
+ * the MCP OAuth authorize route are accepted; every other value is treated as
+ * absent, and the callback never redirects off-origin.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import worker from "../../src/worker/index";
@@ -141,6 +141,35 @@ describe("the login state carries one restricted return path", () => {
     // The same rule at the helper itself, so a future caller cannot skip it.
     for (const value of rejected) expect(safeReturnPath(value), value).toBeNull();
     expect(safeReturnPath("/setup/ws/app?installation_id=1")).toBe("/setup/ws/app?installation_id=1");
+  });
+
+  test("the MCP OAuth authorize route is accepted with and without a query", async () => {
+    expect(safeReturnPath("/mcp/oauth/authorize?req=abc")).toBe("/mcp/oauth/authorize?req=abc");
+    expect(safeReturnPath("/mcp/oauth/authorize")).toBe("/mcp/oauth/authorize");
+    const target = "/mcp/oauth/authorize?req=abc";
+    const state = await createStateValue(SESSION_SECRET, target);
+    expect(await verifyStateValue(state, state, SESSION_SECRET)).toEqual({ returnTo: target });
+  });
+
+  test("unsafe variants of the MCP OAuth authorize route are rejected", async () => {
+    const rejected = [
+      "/mcp/oauth/authorize/../dashboard",
+      "/mcp/oauth/authorize/%2e%2e/dashboard",
+      "/mcp/oauth/authorize//x",
+      "/mcp/oauth/authorize\\x",
+      "/mcp/oauth/authorizex",
+      "/mcp/oauth/authorize/extra",
+      "//evil.example/mcp/oauth/authorize",
+      "https://evil.example/mcp/oauth/authorize",
+      "http://evil.example/mcp/oauth/authorize",
+      `/mcp/oauth/authorize?req=${"a".repeat(600)}`,
+      "/mcp/oauth/authorize@evil.example",
+    ];
+    for (const value of rejected) {
+      expect(safeReturnPath(value), value).toBeNull();
+      const state = await createStateValue(SESSION_SECRET, value);
+      expect(await verifyStateValue(state, state, SESSION_SECRET), value).toEqual({ returnTo: null });
+    }
   });
 
   test("a tampered or mismatched state still fails closed", async () => {
