@@ -315,6 +315,15 @@ describe("createInsightsStore", () => {
         total_credit_micros: 0,
         cost_per_addressed_finding_micros: null,
         by_bot: [],
+        feedback_summary: {
+          total_feedback: 0,
+          helpful_count: 0,
+          false_positive_count: 0,
+          intentional_count: 0,
+          noisy_style_count: 0,
+          precision_rate: null,
+          top_false_positive_categories: [],
+        },
       },
     });
   });

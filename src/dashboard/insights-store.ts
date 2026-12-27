@@ -48,6 +48,17 @@ export type FindingsDistributionBucket = {
 /** Lifecycle counts for one merge class of `qualityMetrics.by_merge_class`. */
 export type MergeClassCounts = { total: number; addressed: number; dismissed: number; open: number };
 
+/** Additive feedback summary for `qualityMetrics.feedback_summary`. */
+export type FeedbackSummary = {
+  total_feedback: number;
+  helpful_count: number;
+  false_positive_count: number;
+  intentional_count: number;
+  noisy_style_count: number;
+  precision_rate: number | null;
+  top_false_positive_categories: Array<{ category: string; count: number }>;
+};
+
 /**
  * The truthful quality metrics aggregation (additive on `Insights`). Wire
  * shape is snake_case and passes through the route untouched; zero internal
@@ -76,6 +87,7 @@ export type QualityMetrics = {
     total_credit_micros: number;
     cost_per_addressed_finding_micros: number | null;
   }>;
+  feedback_summary: FeedbackSummary;
 };
 
 /** The full insights aggregation shape. */
@@ -211,6 +223,12 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   const rfBinds = [...tenantBinds, ...repoBinds];
   const rfWindowWhere = `${rfWhere} AND ${windowMsSql("rf")}`;
   const rfWindowBinds = [...rfBinds, windowDays];
+  const ffTenantWhere = `${tenantWhereSql("ff", opts.kind)} AND ff.workspace_id = ?`;
+  const ffBinds = [...tenantBinds, opts.workspaceId];
+  const ffWhere = repoFilter === undefined ? ffTenantWhere : `${ffTenantWhere} AND ${repoWhereSql("ff")}`;
+  const ffWhereBinds = repoFilter === undefined ? ffBinds : [...ffBinds, opts.workspaceId, repoFilter.owner, repoFilter.repo];
+  const ffWindowWhere = `${ffWhere} AND ff.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')`;
+  const ffWindowBinds = [...ffWhereBinds, windowDays];
 
   type DayTrendRow = { day_start: string; reviews: number; findings: number };
   type DistributionRow = { bucket_start: string; severity: string; count: number };
@@ -225,6 +243,8 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     addressed_findings: number;
     total_credit_micros: number;
   };
+  type FeedbackSignalRow = { signal: string; count: number };
+  type FeedbackCategoryRow = { category: string; count: number };
 
   const statements: InsightsStatement[] = [
     db
@@ -396,6 +416,26 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
         windowDays,
         ...rfWindowBinds,
       ),
+    db
+      .prepare(
+        `SELECT ff.signal AS signal, COUNT(*) AS count
+         FROM finding_feedback ff
+         WHERE ${ffWindowWhere}
+         GROUP BY ff.signal`,
+      )
+      .bind(...ffWindowBinds),
+    db
+      .prepare(
+        `SELECT LOWER(TRIM(ff.category)) AS category, COUNT(*) AS count
+         FROM finding_feedback ff
+         WHERE ${ffWindowWhere}
+           AND ff.signal IN ('false_positive','noisy_style')
+           AND ff.category IS NOT NULL AND TRIM(ff.category) <> ''
+         GROUP BY LOWER(TRIM(ff.category))
+         ORDER BY count DESC, category ASC
+         LIMIT 10`,
+      )
+      .bind(...ffWindowBinds),
   );
 
   const batchResults = await runD1Batch(db, statements);
@@ -409,6 +449,8 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   const hotspotRows = batchResults[qualityBase + 3]!.results as HotspotRow[];
   const totalCostRows = batchResults[qualityBase + 4]!.results as TotalCostRow[];
   const botRows = batchResults[qualityBase + 5]!.results as BotRow[];
+  const feedbackSignalRows = batchResults[qualityBase + 6]!.results as FeedbackSignalRow[];
+  const feedbackCategoryRows = batchResults[qualityBase + 7]!.results as FeedbackCategoryRow[];
 
   const reviewsTotal = verdictRows.reduce((sum, row) => sum + Number(row.count), 0);
 
@@ -518,6 +560,19 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     Object.entries(unverifiableReasons).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
   );
 
+  let helpfulCount = 0;
+  let falsePositiveCount = 0;
+  let intentionalCount = 0;
+  let noisyStyleCount = 0;
+  for (const row of feedbackSignalRows) {
+    const count = Number(row.count);
+    if (row.signal === "helpful") helpfulCount += count;
+    else if (row.signal === "false_positive") falsePositiveCount += count;
+    else if (row.signal === "intentional") intentionalCount += count;
+    else if (row.signal === "noisy_style") noisyStyleCount += count;
+  }
+  const precisionDenominator = helpfulCount + falsePositiveCount + noisyStyleCount;
+
   const totalCreditMicros = Number(totalCostRows[0]?.total ?? 0);
   const qualityMetrics: QualityMetrics = {
     total_findings: totalFindings,
@@ -553,6 +608,18 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
           addressed_findings === 0 ? null : Math.round(total_credit_micros / addressed_findings),
       };
     }),
+    feedback_summary: {
+      total_feedback: helpfulCount + falsePositiveCount + intentionalCount + noisyStyleCount,
+      helpful_count: helpfulCount,
+      false_positive_count: falsePositiveCount,
+      intentional_count: intentionalCount,
+      noisy_style_count: noisyStyleCount,
+      precision_rate: precisionDenominator === 0 ? null : helpfulCount / precisionDenominator,
+      top_false_positive_categories: feedbackCategoryRows.map((row) => ({
+        category: String(row.category),
+        count: Number(row.count),
+      })),
+    },
   };
 
   return {

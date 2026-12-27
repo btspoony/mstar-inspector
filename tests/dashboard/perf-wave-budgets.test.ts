@@ -387,7 +387,7 @@ describe("Task 4 D1 wave and statement budgets", () => {
       const actual = await createInsightsStore(observed, opts);
       expect(events).toHaveLength(1);
       expect(events[0]!.kind).toBe("batch");
-      expect(events[0]!.sqls.length).toBeLessThanOrEqual(opts.includeRepos ? 10 : 9);
+      expect(events[0]!.sqls.length).toBeLessThanOrEqual(opts.includeRepos ? 12 : 11);
 
       // Independent reference SQL comparison on db.raw
       const scopeWhere =
