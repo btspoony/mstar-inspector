@@ -28,7 +28,7 @@ export type InlineFeedbackInput = {
   actorPrefix?: string;
   now?: () => string;
   idFactory?: () => string;
-  addReaction?: () => Promise<boolean>;
+  addReaction: () => Promise<boolean>;
 };
 
 export function authorizeInlineFeedback(input: {
@@ -116,9 +116,6 @@ export async function handleInlineFeedback(input: InlineFeedbackInput): Promise<
       reason: result.kind === "not_found" ? "not_found" : result.error,
       reaction: "skipped",
     };
-  }
-  if (input.addReaction === undefined) {
-    return { recorded: true, reason: "recorded", reaction: "skipped" };
   }
   let added = false;
   try {

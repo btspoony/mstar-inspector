@@ -1627,6 +1627,8 @@ describe("classifyEvent — pull_request_review_comment inline feedback", () => 
       repoOwnerLogin: "test-owner",
       signal: "false_positive",
       note: "fix typo",
+      installationAccount: "test-owner",
+      accountAuthoritative: false,
     });
   });
 

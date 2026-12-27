@@ -917,7 +917,12 @@ app.post("/webhook/:workspaceId/:appId", async (c) => {
             reason: recorded ? null : `inline feedback ${reason}`,
           },
           pullRequest: null,
-          installation: null,
+          installation: {
+            appId: row.id,
+            installationId: feedback.installationId,
+            accountLogin: feedback.installationAccount,
+            authoritative: feedback.accountAuthoritative,
+          },
         }),
     );
     return c.text("accepted", 200);

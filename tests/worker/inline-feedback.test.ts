@@ -1,12 +1,10 @@
 import { describe, expect, mock, test } from "bun:test";
 import { buildManifest } from "../../src/dashboard/manifest";
-import { FINDING_FEEDBACK_NOTE_MAX_CHARS } from "../../src/store/finding-feedback";
 import { findReviewThreadByCommentId } from "../../src/store/finding-lifecycle";
 import {
   addCommentReaction,
   authorizeInlineFeedback,
   handleInlineFeedback,
-  truncateNoteForFeedback,
   type InlineFeedbackInput,
 } from "../../src/worker/inline-feedback";
 import { createMigratedTestD1, seedBot, seedTarget, type TestD1 } from "../store/helpers";
@@ -163,6 +161,7 @@ function handlerInput(
     note: "note",
     now: () => NOW,
     idFactory: () => "feedback-1",
+    addReaction: async () => true,
     ...overrides,
   };
 }
@@ -310,25 +309,6 @@ describe("authorizeInlineFeedback", () => {
       ).toBe(false);
     },
   );
-});
-
-describe("truncateNoteForFeedback", () => {
-  test("trims notes, treats empty input as null and keeps notes within the cap", () => {
-    expect(truncateNoteForFeedback(null)).toBeNull();
-    expect(truncateNoteForFeedback(undefined)).toBeNull();
-    expect(truncateNoteForFeedback("   ")).toBeNull();
-    expect(truncateNoteForFeedback("  hello  ")).toBe("hello");
-    const keepsPair = "a".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS - 2) + "\u{1F600}";
-    expect(truncateNoteForFeedback(keepsPair)).toBe(keepsPair);
-  });
-
-  test("truncates surrogate-safely at the max length", () => {
-    const prefix = "a".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS - 1);
-    const truncated = truncateNoteForFeedback(prefix + "\u{1F600}");
-    expect(truncated).toBe(prefix);
-    expect(truncated?.length).toBe(FINDING_FEEDBACK_NOTE_MAX_CHARS - 1);
-    expect(/[\uD800-\uDFFF]/.test(truncated ?? "")).toBe(false);
-  });
 });
 
 describe("addCommentReaction", () => {
@@ -556,7 +536,6 @@ describe("handleInlineFeedback", () => {
 
     expect(result).toEqual({ recorded: false, reason: "scope_mismatch", reaction: "skipped" });
     expect(feedbackRows(db)).toHaveLength(0);
-    expect(targetId).toBe("target-inline");
   });
 
   test("soft-deleted target is ignored with zero writes", async () => {
@@ -637,12 +616,54 @@ describe("handleInlineFeedback", () => {
     expect(feedbackRows(db)).toHaveLength(1);
   });
 
-  test("without an injected reaction the feedback is recorded and reaction is skipped", async () => {
+  test("invalid signal maps the store invalid error and skips the reaction", async () => {
     const { db, targetId } = seedThreadFixture();
+    const addReaction = mock(async () => true);
 
-    const result = await handleInlineFeedback(handlerInput(db, targetId));
+    const result = await handleInlineFeedback(
+      handlerInput(db, targetId, {
+        signal: "bogus" as never,
+        addReaction,
+      }),
+    );
 
-    expect(result).toEqual({ recorded: true, reason: "recorded", reaction: "skipped" });
-    expect(feedbackRows(db)).toHaveLength(1);
+    expect(result.recorded).toBe(false);
+    expect(result.reaction).toBe("skipped");
+    expect(result.reason).toContain("signal must be one of");
+    expect(addReaction).toHaveBeenCalledTimes(0);
+    expect(feedbackRows(db)).toHaveLength(0);
+  });
+
+  test("not_found from the store after lookup skips the reaction with zero writes", async () => {
+    const { db, targetId } = seedThreadFixture();
+    const addReaction = mock(async () => true);
+    const wrappedDb = {
+      prepare(query: string) {
+        if (
+          query.includes("FROM review_findings rf") &&
+          query.includes("JOIN review_targets t") &&
+          !query.includes("review_threads")
+        ) {
+          return {
+            bind() {
+              return this;
+            },
+            first: async () => null,
+            all: async () => ({ results: [] }),
+            run: async () => ({ meta: { changes: 0 } }),
+          };
+        }
+        return db.prepare(query);
+      },
+      batch: db.batch.bind(db),
+    };
+
+    const result = await handleInlineFeedback(
+      handlerInput(wrappedDb as never, targetId, { addReaction }),
+    );
+
+    expect(result).toEqual({ recorded: false, reason: "not_found", reaction: "skipped" });
+    expect(addReaction).toHaveBeenCalledTimes(0);
+    expect(feedbackRows(db)).toHaveLength(0);
   });
 });

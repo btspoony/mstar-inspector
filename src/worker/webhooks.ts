@@ -430,6 +430,8 @@ export type WebhookOutcome =
       repoOwnerLogin: string;
       signal: FindingFeedbackSignal;
       note: string | null;
+      installationAccount: string;
+      accountAuthoritative: false;
     }
   | {
       kind: "check_rerun";
@@ -1002,6 +1004,8 @@ function classifyPullRequestReviewComment(parsed: unknown, appSlug: string): Web
     repoOwnerLogin: owner,
     signal: feedback.signal,
     note: feedback.note,
+    installationAccount: installationAccountOf(installation, owner),
+    accountAuthoritative: false,
   };
 }
 
