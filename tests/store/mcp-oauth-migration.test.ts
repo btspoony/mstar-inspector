@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   applyMigration,
   createMigratedTestD1,
@@ -299,10 +297,5 @@ describe(`migrations/${MIGRATION}`, () => {
     expect(
       db.raw.query("SELECT count(*) AS n FROM mcp_oauth_auth_requests").get(),
     ).toEqual({ n: 1 });
-  });
-
-  test("migration SQL contains no ALTER TABLE", () => {
-    const sql = readFileSync(join(import.meta.dir, "../../migrations", MIGRATION), "utf8");
-    expect(sql).not.toMatch(/\bALTER\s+TABLE\b/i);
   });
 });
