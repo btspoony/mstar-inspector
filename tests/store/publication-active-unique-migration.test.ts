@@ -234,8 +234,12 @@ function indexSql(db: TestD1, name: string): string {
 function assertLightweightStagingTable(db: TestD1, table: string): void {
   const columns = db.raw.query(`PRAGMA table_info(${table})`).all() as Array<{ pk: number }>;
   expect(columns.length).toBeGreaterThan(0);
-  expect(columns.every((column) => column.pk === 0)).toBe(true);
-  expect(db.raw.query(`PRAGMA foreign_key_list(${table})`).all()).toEqual([]);
+  expect(columns.every((column) => column.pk === 0), `${table} pk`).toBe(true);
+  expect(db.raw.query(`PRAGMA foreign_key_list(${table})`).all(), `${table} fk`).toEqual([]);
+  const indexes = db.raw.query(`PRAGMA index_list(${table})`).all() as Array<{
+    unique: number;
+  }>;
+  expect(indexes.filter((index) => index.unique === 1), `${table} unique`).toEqual([]);
   const sql =
     (
       db.raw
@@ -244,6 +248,7 @@ function assertLightweightStagingTable(db: TestD1, table: string): void {
     )?.sql ?? "";
   expect(sql).not.toMatch(/\bPRIMARY\s+KEY\b/i);
   expect(sql).not.toMatch(/\bREFERENCES\b/i);
+  expect(sql).not.toMatch(/\bUNIQUE\b/i);
   expect(sql).not.toMatch(/\bCHECK\b/i);
 }
 
