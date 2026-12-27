@@ -103,7 +103,7 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
                 </div>
               </div>
               <div className="mt-5 h-1.5 w-full overflow-hidden rounded-(--radius-pill) bg-(--surface-inset)">
-                <div className="h-full w-11/12 rounded-(--radius-pill) bg-(--tone-accent-solid)" />
+                <div className="h-full w-11/12 rounded-(--radius-pill) bg-(--tone-accent-fg)" />
               </div>
               <div className="mt-5 flex items-center justify-between gap-4 border-t border-(--border-subtle) pt-4">
                 <div className="flex items-center gap-2">

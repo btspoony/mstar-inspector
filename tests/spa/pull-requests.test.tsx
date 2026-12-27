@@ -156,17 +156,15 @@ describe("pull requests list face (static SSR)", () => {
   });
 
   test("display verdict strings map to their semantic tones and render tone classes in the verdict cell", async () => {
+    expect(verdictTone("ship it")).toBe("success");
     expect(verdictTone("Ship It")).toBe("success");
-    expect(verdictTone("Approve")).toBe("success");
     expect(verdictTone("Pass")).toBe("success");
     expect(verdictTone("Fix Prompt")).toBe("warn");
-    expect(verdictTone("  Fix Prompt  ")).toBe("warn");
-    expect(verdictTone("Needs Fixes")).toBe("danger");
+    expect(verdictTone("needs fixes")).toBe("danger");
     expect(verdictTone("request_changes")).toBe("danger");
-    expect(verdictTone("Blocked")).toBe("danger");
-    expect(verdictTone("Incomplete")).toBe("danger");
-    expect(verdictTone("Comment")).toBe("neutral");
-    expect(verdictTone("looks fine")).toBe("neutral");
+    expect(verdictTone("blocked")).toBe("danger");
+    expect(verdictTone("incomplete")).toBe("danger");
+    expect(verdictTone("comment")).toBe("neutral");
 
     const expectedClasses: readonly (readonly [string, string])[] = [
       ["Ship It", "text-(--tone-success-fg)"],

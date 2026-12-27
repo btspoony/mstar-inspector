@@ -16,7 +16,7 @@ The Inspector SPA serves a minimal Dawn Brass Atelier Hero landing page on the b
 - `pages.tsx` exempts `home` from the `needsWorkspace` and `supportOnly` early returns (same as `login`), so workspace setup and support-grant faces never replace the Hero.
 - `HomePage` (`src/spa/pages/HomePage.tsx`) renders:
   - `data-slot="home-hero"` on its root element;
-  - a decorative Dawn Brass Atelier Hero preview (`data-slot="home-hero-preview"`, `aria-hidden="true"`): a semantic-token optical delivery-score card combining card and shell surfaces, hairline borders, a `tone-accent-solid` score track, a `brand-mark-gold` accent star, and status-tone badges, rendered entirely in Tailwind utilities and inline SVG with no raster artwork asset;
+  - a decorative Dawn Brass Atelier Hero preview (`data-slot="home-hero-preview"`, `aria-hidden="true"`): a semantic-token optical delivery-score card combining card and shell surfaces, hairline borders, a `tone-accent-fg` score track, a `brand-mark-gold` accent star, and status-tone badges, rendered entirely in Tailwind utilities and inline SVG with no raster artwork asset;
   - the brand `Logo` plus the `nav.brand` wordmark;
   - one concise localized subtitle (`home.subtitle`, English and Chinese variants);
   - one primary CTA `<a href="/dashboard">` labeled `Enter Dashboard →` (`en`) or `进入 Dashboard →` (`zh_CN`);
