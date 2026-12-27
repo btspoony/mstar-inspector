@@ -123,6 +123,7 @@ async function handleMcpRequest(c: McpContext): Promise<Response> {
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
+          annotations: tool.annotations,
         })),
       });
     case "tools/call": {
@@ -138,7 +139,20 @@ async function handleMcpRequest(c: McpContext): Promise<Response> {
           isError: true,
         });
       }
-      const ctx: McpToolContext = { db: d1, workspaceId: auth.workspaceId };
+      let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+      try {
+        const executionCtx = c.executionCtx;
+        waitUntil = (promise) => executionCtx.waitUntil(promise);
+      } catch {
+        waitUntil = undefined;
+      }
+      const ctx: McpToolContext = {
+        db: d1,
+        workspaceId: auth.workspaceId,
+        tokenId: auth.tokenId,
+        env: c.env,
+        waitUntil,
+      };
       try {
         const payload = await tool.run(ctx, toolArgs);
         return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(payload) }] });

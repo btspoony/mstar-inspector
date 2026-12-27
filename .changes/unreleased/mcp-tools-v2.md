@@ -1,0 +1,8 @@
+---
+category: Added
+---
+
+- **Remote MCP adds four workspace-scoped tools and tool annotations:** `get_review_rules` (workspace default review rules or a unique live repository target's effective rules and overrides), `record_finding_feedback` (records finding feedback attributed to the MCP token as `mcp:<tokenId>`), `list_feedback_candidates` (path-ignore and custom-rule promotion candidates scoped to the workspace or a unique live target), and `trigger_rerun` (manual review rerun for a PR head inside the workspace after the live ledger row, app, installation, pause, global-flag, review-bot entitlement, and binding guards; a fresh model execution is billed normally with no billing bypass, while `already_running`, guard refusals, and recovery handoffs carry no new model charge). All ten tools in `tools/list` now carry MCP `2025-03-26` annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). The Pro entitlement gate is unchanged: SaaS Free workspaces still receive HTTP `403` `{"error":"mcp_requires_pro"}` before JSON-RPC dispatch with no side effects, and self-hosted deployments keep all ten tools.
+
+<!-- CN -->
+- **Remote MCP 新增四个工作区级工具与工具注解：** `get_review_rules`（读取工作区默认评审规则，或某个唯一存活仓库目标的有效规则与覆盖项）、`record_finding_feedback`（记录评审发现反馈，归属者为 MCP 令牌 `mcp:<tokenId>`）、`list_feedback_candidates`（按工作区或唯一存活目标筛选路径忽略与自定义规则晋升候选），以及 `trigger_rerun`（在通过存活 PR 账本行、App、安装、暂停状态、全局开关、评审 Bot 权益与绑定配置等校验后，为工作区内某个 PR 的当前 head 触发手动评审重跑；新的模型执行按正常计费、不存在计费绕过，而 `already_running`、校验拒绝和恢复交接不产生新的模型费用）。`tools/list` 中全部十个工具现在都带有 MCP `2025-03-26` 注解（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。Pro 权益门禁保持不变：SaaS Free 工作区在 JSON-RPC 分发前仍收到 HTTP `403` `{"error":"mcp_requires_pro"}` 且无任何副作用，自托管部署继续可用全部十个工具。

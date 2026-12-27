@@ -3,19 +3,47 @@ import { clampWindow, createInsightsStore } from "../dashboard/insights-store";
 import { buildAgentFixPrompt, GITHUB_COMMENT_MAX_CHARS, type AgentFixPromptPr } from "../pipeline/fix-prompt";
 import type { ReviewFinding } from "../review/schema";
 import type { D1Like } from "../store/types";
+import {
+  FINDING_FEEDBACK_NOTE_MAX_CHARS,
+  FINDING_FEEDBACK_SIGNALS,
+  listFeedbackPromotionCandidates,
+  recordFindingFeedback,
+} from "../store/finding-feedback";
+import { readTargetReviewRules, readWorkspaceReviewRules } from "../store/review-rules-policy";
+import type { Env } from "../worker/env";
+import { triggerMcpRerun } from "./rerun";
 
 /** Runtime context every MCP tool receives: the authenticated workspace is fixed. */
 export type McpToolContext = {
   db: D1Like;
   workspaceId: string;
+  tokenId: string;
+  env: Env;
+  waitUntil?: (promise: Promise<unknown>) => void;
 };
 
-/** One read-only MCP tool: JSON Schema for discovery, Zod validation + run for execution. */
+/** MCP 2025-03-26 tool annotations. */
+export type McpToolAnnotations = {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+};
+
+/** One MCP tool: JSON Schema for discovery, Zod validation + run for execution. */
 export type McpTool = {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations: McpToolAnnotations;
   run: (ctx: McpToolContext, args: unknown) => Promise<unknown>;
+};
+
+const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
 };
 
 const MERGE_CLASSES = ["must-fix", "should-fix", "may-fix", "nit"] as const;
@@ -61,6 +89,38 @@ const getFixPromptArgs = z.object({
 const getQualityInsightsArgs = z.object({
   windowDays: z.number().int().min(1).max(90).optional(),
   repo: z.string().regex(REPO_PATTERN).optional(),
+});
+
+const getReviewRulesArgs = z
+  .object({
+    owner: z.string().min(1).optional(),
+    repo: z.string().min(1).optional(),
+  })
+  .refine((args) => (args.owner === undefined) === (args.repo === undefined), {
+    message: "owner and repo must be provided together",
+  });
+
+const recordFindingFeedbackArgs = z.object({
+  reviewFindingId: z.string().min(1),
+  signal: z.enum(FINDING_FEEDBACK_SIGNALS),
+  note: z.string().max(FINDING_FEEDBACK_NOTE_MAX_CHARS).optional(),
+});
+
+const listFeedbackCandidatesArgs = z
+  .object({
+    owner: z.string().min(1).optional(),
+    repo: z.string().min(1).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  })
+  .refine((args) => (args.owner === undefined) === (args.repo === undefined), {
+    message: "owner and repo must be provided together",
+  });
+
+const triggerRerunArgs = z.object({
+  owner: z.string().min(1),
+  repo: z.string().min(1),
+  prNumber: z.number().int().positive(),
+  targetId: z.string().min(1).optional(),
 });
 
 type RepositoryRow = {
@@ -459,7 +519,80 @@ async function getQualityInsights(ctx: McpToolContext, rawArgs: unknown): Promis
   };
 }
 
-/** The six read-only workspace tools, in tools/list order. */
+type UniqueLiveTarget = { id: string; owner: string; repo: string };
+
+async function resolveUniqueLiveTarget(
+  db: D1Like,
+  workspaceId: string,
+  owner: string,
+  repo: string,
+): Promise<UniqueLiveTarget> {
+  const { results } = await db
+    .prepare(
+      `SELECT id, repo_owner AS owner, repo_name AS repo
+         FROM review_targets
+        WHERE workspace_id = ?1 AND deleted_at IS NULL
+          AND repo_owner = ?2 AND repo_name = ?3`,
+    )
+    .bind(workspaceId, owner, repo)
+    .all<UniqueLiveTarget>();
+  if (results.length === 0) throw new Error(`Target not found: ${owner}/${repo}`);
+  if (results.length > 1) {
+    throw new Error(`Ambiguous target: ${owner}/${repo}; use a unique repository`);
+  }
+  return results[0]!;
+}
+
+async function getReviewRules(ctx: McpToolContext, rawArgs: unknown): Promise<unknown> {
+  const args = getReviewRulesArgs.parse(rawArgs ?? {});
+  if (args.owner === undefined || args.repo === undefined) {
+    const rules = await readWorkspaceReviewRules(ctx.db, ctx.workspaceId);
+    return { scope: "workspace", workspace: rules };
+  }
+  const target = await resolveUniqueLiveTarget(ctx.db, ctx.workspaceId, args.owner, args.repo);
+  const state = await readTargetReviewRules(ctx.db, ctx.workspaceId, target.id);
+  if (state === null) throw new Error(`Target not found: ${args.owner}/${args.repo}`);
+  return {
+    scope: "target",
+    target,
+    effective: state.effective,
+    defaults: state.defaults,
+    overrides: state.overrides,
+  };
+}
+
+async function recordFindingFeedbackTool(ctx: McpToolContext, rawArgs: unknown): Promise<unknown> {
+  const args = recordFindingFeedbackArgs.parse(rawArgs ?? {});
+  const result = await recordFindingFeedback(ctx.db, {
+    id: crypto.randomUUID(),
+    workspaceId: ctx.workspaceId,
+    reviewFindingId: args.reviewFindingId,
+    signal: args.signal,
+    note: args.note,
+    actor: `mcp:${ctx.tokenId}`,
+    now: new Date().toISOString(),
+  });
+  if (result.kind === "ok") return { recorded: true, feedback: result.feedback };
+  if (result.kind === "not_found") throw new Error("Finding not found");
+  throw new Error(result.error);
+}
+
+async function listFeedbackCandidates(ctx: McpToolContext, rawArgs: unknown): Promise<unknown> {
+  const args = listFeedbackCandidatesArgs.parse(rawArgs ?? {});
+  let targetId: string | undefined;
+  if (args.owner !== undefined && args.repo !== undefined) {
+    const target = await resolveUniqueLiveTarget(ctx.db, ctx.workspaceId, args.owner, args.repo);
+    targetId = target.id;
+  }
+  const candidates = await listFeedbackPromotionCandidates(ctx.db, {
+    workspaceId: ctx.workspaceId,
+    targetId,
+    limit: args.limit,
+  });
+  return { pathIgnore: candidates.pathIgnore, customRule: candidates.customRule };
+}
+
+/** The workspace tools, in tools/list order. */
 export const MCP_TOOLS: readonly McpTool[] = [
   {
     name: "list_repositories",
@@ -475,6 +608,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: listRepositories,
   },
   {
@@ -493,6 +627,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: listPullRequests,
   },
   {
@@ -507,6 +642,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       },
       required: ["owner", "repo", "prNumber"],
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: getPrReview,
   },
   {
@@ -531,6 +667,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: listOpenFindings,
   },
   {
@@ -552,6 +689,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       },
       required: ["owner", "repo", "prNumber"],
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: getFixPrompt,
   },
   {
@@ -573,6 +711,90 @@ export const MCP_TOOLS: readonly McpTool[] = [
         },
       },
     },
+    annotations: READ_ONLY_ANNOTATIONS,
     run: getQualityInsights,
+  },
+  {
+    name: "get_review_rules",
+    description: "Read the workspace's review rules, or one live repository target's effective rules and overrides.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", minLength: 1, description: "Repository owner (requires repo)." },
+        repo: { type: "string", minLength: 1, description: "Repository name (requires owner)." },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+    run: getReviewRules,
+  },
+  {
+    name: "record_finding_feedback",
+    description: "Record feedback on a review finding in the authenticated workspace (actor is the MCP token).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reviewFindingId: { type: "string", minLength: 1, description: "Review finding id." },
+        signal: { type: "string", enum: [...FINDING_FEEDBACK_SIGNALS], description: "Feedback signal." },
+        note: {
+          type: "string",
+          maxLength: FINDING_FEEDBACK_NOTE_MAX_CHARS,
+          description: "Optional feedback note.",
+        },
+      },
+      required: ["reviewFindingId", "signal"],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    run: recordFindingFeedbackTool,
+  },
+  {
+    name: "list_feedback_candidates",
+    description:
+      "List finding-feedback promotion candidates (path-ignore and custom-rule) for the authenticated workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", minLength: 1, description: "Repository owner (requires repo)." },
+        repo: { type: "string", minLength: 1, description: "Repository name (requires owner)." },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum candidates per kind.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+    run: listFeedbackCandidates,
+  },
+  {
+    name: "trigger_rerun",
+    description:
+      "Trigger a manual review rerun for the current head of a pull request in the authenticated workspace. Enforces live guards before enqueueing: the pull request must belong to a live target in this workspace, the target's App must be live with a resolved installation, the App and target must not be paused, the global review flag must be on, the workspace must be entitled to a review bot, and queue/coordinator bindings must be configured. Billing: a fresh model execution is billed normally (same metering as a manual rerun, no billing bypass); no new model charge when a run is already in progress (`already_running`), when a guard refuses before enqueue, or when the request is handed off to recovery.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", minLength: 1, description: "Repository owner." },
+        repo: { type: "string", minLength: 1, description: "Repository name." },
+        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        targetId: {
+          type: "string",
+          minLength: 1,
+          description: "Optional target id to disambiguate a repository tracked by multiple live targets.",
+        },
+      },
+      required: ["owner", "repo", "prNumber"],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    run: async (ctx, rawArgs) => triggerMcpRerun(ctx, triggerRerunArgs.parse(rawArgs ?? {})),
   },
 ];

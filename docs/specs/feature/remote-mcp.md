@@ -2,12 +2,12 @@
 
 ## Scope
 
-Workspace-scoped, read-only remote Model Context Protocol (MCP) access to review data in `mstar-inspector`. External MCP clients connect over stateless Streamable HTTP to `/mcp` with a workspace bearer token and call six read-only tools covering repositories, pull requests, reviews, open findings, agent fix prompts, and quality insights. Workspace owners and admins mint, list, and revoke tokens from Workspace Settings; tokens are stored encrypted at rest with a one-way hash for lookup and revoked immediately.
+Workspace-scoped remote Model Context Protocol (MCP) access to review data in `mstar-inspector`. External MCP clients connect over stateless Streamable HTTP to `/mcp` with a workspace bearer token and call ten workspace-scoped tools: eight read-only tools (`list_repositories`, `list_pull_requests`, `get_pr_review`, `list_open_findings`, `get_fix_prompt`, `get_quality_insights`, `get_review_rules`, `list_feedback_candidates`) plus two state-changing tools within workspace scope (`record_finding_feedback`, `trigger_rerun`). Every tool carries MCP `2025-03-26` `annotations`. Workspace owners and admins mint, list, and revoke tokens from Workspace Settings; tokens are stored encrypted at rest with a one-way hash for lookup and revoked immediately.
 
 Non-goals:
 
 - No OAuth 2.1 flow, OAuth client registration, or RFC 9728 `/.well-known/oauth-protected-resource` metadata. Authentication is static bearer tokens only (`WWW-Authenticate: Bearer` carries no resource metadata).
-- No write or mutation tools (no review rerun, settings writes, or repository mutations).
+- No settings writes or repository mutations; the only state-changing tools are workspace-scoped finding feedback (`record_finding_feedback`) and manual review rerun triggering (`trigger_rerun`).
 - No Durable Objects, no MCP session state (`Mcp-Session-Id` is neither issued nor required), and no server-initiated SSE stream (`GET /mcp` returns `405`).
 - No new runtime npm dependency: the endpoint is Hono plus Zod (already a project dependency) speaking JSON-RPC 2.0 directly.
 
@@ -72,7 +72,7 @@ Remote MCP is a Pro feature on SaaS and is always available on self-hosted deplo
 
 The plan is resolved per request, never stored on the token: `resolveWorkspacePlan(db, workspaceId, mode, { includeAppCaps: false })` returns `unlimited` for `self-hosted` before any database read, otherwise the workspace's active subscription plan or the seeded `free` plan. Because the check runs on every request, a Pro-to-Free downgrade takes effect on the very next `/mcp` call with an already-valid token; no token revocation or redeploy is needed.
 
-- **Runtime gate (`handleMcpRequest` in `src/mcp/index.ts`):** after bearer-token authentication succeeds (authentication is called with `touchLastUsed: false`) and before the request body is read or parsed as JSON-RPC, the handler resolves the active plan and returns HTTP `403` with `Content-Type: application/json; charset=utf-8` and body `{"error":"mcp_requires_pro"}` when `isMcpAllowedForPlan(plan.id, mode)` is false. A rejected request has no `WWW-Authenticate` header, produces no JSON-RPC response, executes no method or tool, and does not update `last_used_at`. Only when the gate passes does `touchWorkspaceMcpTokenLastUsed` refresh `last_used_at` under the existing best-effort 60-second throttle.
+- **Runtime gate (`handleMcpRequest` in `src/mcp/index.ts`):** after bearer-token authentication succeeds (authentication is called with `touchLastUsed: false`) and before the request body is read or parsed as JSON-RPC, the handler resolves the active plan and returns HTTP `403` with `Content-Type: application/json; charset=utf-8` and body `{"error":"mcp_requires_pro"}` when `isMcpAllowedForPlan(plan.id, mode)` is false. A rejected request has no `WWW-Authenticate` header, produces no JSON-RPC response, executes no method or tool, and does not update `last_used_at`. Only when the gate passes does `touchWorkspaceMcpTokenLastUsed` refresh `last_used_at` under the existing best-effort 60-second throttle. All ten tools, including the state-changing `record_finding_feedback` and `trigger_rerun`, remain behind this runtime `403` before JSON-RPC parsing or dispatch.
 - **Settings API:** `GET /dashboard/:workspaceRef/api/settings/mcp-tokens` (`mcpTokenListRoute`) returns `{ "tokens": ..., "mcp_allowed": boolean, "plan_id": string }` where `mcp_allowed` is `isMcpAllowedForPlan(plan.id, mode)` and `plan_id` is the resolved plan id; it remains open on Free so legacy tokens stay visible. `POST /dashboard/:workspaceRef/api/settings/mcp-tokens` (`mcpTokenCreateRoute`) checks the plan after `canManageApp` and before JSON body parsing or minting, returning `403` `{ "error": "mcp_requires_pro" }` on a disallowed plan and writing no token row. `DELETE /dashboard/:workspaceRef/api/settings/mcp-tokens/:id` (`mcpTokenRevokeRoute`) stays open to `canManageApp` on Free so downgraded workspaces can revoke legacy tokens.
 - **Settings UI (`WorkspaceMcpTokensRow`):** reads `mcp_allowed` and `plan_id` from the list response (`mcp_allowed` defaults to allowed when the field is missing or not a boolean, preserving compatibility with older responses). Before the list is loaded, initial entitlement comes from boot (`deploymentMode` and the membership's `planId`); once loaded, the list response wins. When `mcp_allowed === false` (including SaaS Free boot on first render), it renders the Pro lock notice and an upgrade link to the workspace Plan & Usage tab (`${apiBase()}/settings?tab=plan-usage`) instead of the mint form, while still listing legacy tokens and allowing Revoke. A `403 mcp_requires_pro` from minting maps to the Pro-required error copy rather than the generic mint failure.
 
@@ -104,8 +104,16 @@ Supported JSON-RPC methods on `POST /mcp` (all require HTTP-level bearer authent
 | `notifications/initialized` | Notification without `id` | HTTP `202` with empty body (no JSON-RPC response object, never an error) |
 | `notifications/initialized` (sent with `id`) | Any | `result: {}` |
 | `ping` | Any | `result: {}` |
-| `tools/list` | Any | `result: { "tools": [...] }` listing exactly the 6 tools below, each `{ name, description, inputSchema }` |
+| `tools/list` | Any | `result: { "tools": [...] }` listing exactly the 10 tools below in order, each `{ name, description, inputSchema, annotations }` where `annotations` is `{ readOnlyHint, destructiveHint, idempotentHint, openWorldHint }` (all four booleans) |
 | `tools/call` | `{ name: string, arguments?: object }` | Success: `result: { content: [{ type: "text", text: JSON.stringify(payload) }] }` (no `isError` field, or falsy). Failure: HTTP `200` `result` with `content: [{ type: "text", text: <message> }]` and `isError: true`. |
+
+Annotation matrix emitted by `tools/list`:
+
+| Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+|---|---|---|---|---|
+| `list_repositories`, `list_pull_requests`, `get_pr_review`, `list_open_findings`, `get_fix_prompt`, `get_quality_insights`, `get_review_rules`, `list_feedback_candidates` | `true` | `false` | `true` | `false` |
+| `record_finding_feedback` | `false` | `false` | `true` | `false` |
+| `trigger_rerun` | `false` | `false` | `false` | `true` |
 
 Error handling rules:
 
@@ -121,14 +129,16 @@ Error handling rules:
 
 ## Workspace isolation and response data safety
 
-- **Token-bound `workspace_id` only:** `McpToolContext` is constructed as `{ db, workspaceId: auth.workspaceId }` from the authenticated token row. Tool schemas expose no `workspaceId`, `workspace`, `tenant`, or similar parameter; a caller cannot select or override a workspace through tool arguments.
+- **Token-bound `workspace_id` only:** `McpToolContext` is `{ db, workspaceId: auth.workspaceId, tokenId: auth.tokenId, env: c.env, waitUntil? }` built from the authenticated token row (`waitUntil` is a best-effort wrapper around `c.executionCtx.waitUntil`, `undefined` when the execution context is unavailable). Tool schemas expose no `workspaceId`, `workspace`, `tenant`, or similar parameter; a caller cannot select or override a workspace through tool arguments.
 - **SQL-level scoping on every tool:** every query filters `review_targets` (`t`) on `t.workspace_id = ?1 AND t.deleted_at IS NULL` and joins child tables (`pull_requests p`, `reviews r`, `review_findings rf`) through `target_id`. Soft-deleted (`deleted_at` set) targets and other workspaces' targets are excluded everywhere. `pull_requests`, `reviews`, and `review_findings` have no `workspace_id` column of their own, so isolation is enforced exclusively through this live-target join.
 - **No cross-workspace existence disclosure:** `get_pr_review` and `get_fix_prompt` return not-found payloads (`{ "found": false }` and `{ "prompt": null, "pr": null }`) for foreign-workspace or deleted-target PRs, identical to nonexistent PRs. Token revocation in the settings API is likewise scoped by `workspace_id` and returns `404` for foreign IDs. Tokens belonging to a deleted workspace are rejected at authentication (`401`), and deleting a workspace revokes its active tokens.
 - **Zero internal RP fields:** no MCP tool response or settings response exposes internal billing/accounting fields such as `rp_per_credit`, `rpPerCredit`, `cost_rp`, or any `rp_*` key. Raw internal blobs (`original_json`) and storage secrets (`secret_enc`, `token_hash`) are never returned. `get_quality_insights` exposes cost figures only as `*_credit_micros` fields from `quality_metrics`.
+- **Feedback attribution is token-derived:** `record_finding_feedback` always writes with `workspaceId: ctx.workspaceId` and `actor: "mcp:<tokenId>"` (recorded as `created_by` and `updated_by`); workspace and actor are never taken from tool arguments. Findings in foreign workspaces, deleted targets, or unknown IDs return `isError: true` with no row written.
+- **Rerun isolation:** `trigger_rerun` resolves the live PR ledger row strictly within `ctx.workspaceId` (`review_targets.workspace_id` and `deleted_at IS NULL`); a foreign-workspace, deleted-target, or unknown PR returns `not_found` and never enqueues or mutates state. The `mcp:<tokenId>` attribution is passed to `handleReviewJob` as `manualRerunRequestedBy`.
 
-## Read-only tools reference
+## Tools reference
 
-`tools/list` returns these six tools in this exact order. None of them mutate state (apart from the transport's throttled `last_used_at` touch on authentication).
+`tools/list` returns these ten tools in this exact order, each with the `annotations` object from the matrix above. The eight read-only tools never mutate state (apart from the transport's throttled `last_used_at` touch on authentication); `record_finding_feedback` and `trigger_rerun` change state only within the authenticated workspace.
 
 ### Finding object shape (shared)
 
@@ -292,6 +302,93 @@ Read workspace-level review quality metrics and trends, reusing `createInsightsS
   - Top-level keys: `window_days`, optional `repo` (echoed only when the `repo` argument was provided), `reviews_total`, `findings_by_severity`, `verdict_distribution`, `weekly_trend`, `daily_trend`, `findings_distribution`, `repos`, `quality_metrics`.
   - `quality_metrics` contains finding/addressed/dismissal counts and rates, per-`mergeClass` counts (`by_merge_class`), verification/recheck counters and `unverifiable_by_reason`, `top_categories`, `hotspot_files`, `total_credit_micros`, `cost_per_addressed_finding_micros`, and per-bot `by_bot` aggregates with credit-micros costs. It contains zero internal RP fields.
 
+### 7. `get_review_rules`
+
+Read the workspace's default review rules, or one live repository target's effective rules, defaults, and overrides. Reuses `readWorkspaceReviewRules` and `readTargetReviewRules` (`src/store/review-rules-policy.ts`).
+
+- **Annotations:** `{ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }`.
+- **Parameters:**
+  - `owner` (string, optional, non-empty) — requires `repo`; providing only one of the pair is a Zod validation error (`owner and repo must be provided together`).
+  - `repo` (string, optional, non-empty) — requires `owner`.
+- **Response payload:**
+  - With no arguments: `{ "scope": "workspace", "workspace": { "customRules": "", "pathIgnoreGlobs": [], "targetBranches": [], "outputLanguage": "auto" } }` (stored invalid or absent fields fall back to safe defaults).
+  - With `owner` and `repo`: resolves the unique live target (`review_targets` where `workspace_id` matches the token workspace and `deleted_at IS NULL`) and returns:
+    ```json
+    {
+      "scope": "target",
+      "target": { "id": "target-uuid", "owner": "org", "repo": "mstar-inspector" },
+      "effective": { "customRules": "", "pathIgnoreGlobs": [], "targetBranches": [], "outputLanguage": "auto" },
+      "defaults": { "customRules": "", "pathIgnoreGlobs": [], "targetBranches": [], "outputLanguage": "auto" },
+      "overrides": { "customRules": false, "pathIgnoreGlobs": false, "targetBranches": false, "outputLanguage": false }
+    }
+    ```
+    `overrides` flags which fields are explicitly set on the target (a `false` field inherits `defaults`); `effective` is the resolved rule set.
+- **Errors:** missing, soft-deleted, or foreign-workspace target → `isError: true` with `Target not found: <owner>/<repo>`; more than one live target with the same `owner`/`repo` in the workspace → `isError: true` with `Ambiguous target: <owner>/<repo>; use a unique repository`.
+
+### 8. `record_finding_feedback`
+
+Record or update reviewer feedback on one review finding in the authenticated workspace. Reuses `recordFindingFeedback` (`src/store/finding-feedback.ts`).
+
+- **Annotations:** `{ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }`.
+- **Parameters:**
+  - `reviewFindingId` (string, required, non-empty) — `review_findings.id` within a live target of the token workspace.
+  - `signal` (string enum, required) — one of `"helpful"`, `"false_positive"`, `"intentional"`, `"noisy_style"`.
+  - `note` (string, optional, max 500 characters; trimmed, blank becomes `null`).
+- **Behavior:**
+  - The finding is resolved inside `ctx.workspaceId` with live target and live workspace checks; foreign-workspace, deleted-target, or unknown finding IDs return `isError: true` with `Finding not found` and write nothing.
+  - Writes `finding_feedback` with `workspaceId: ctx.workspaceId`, `actor: "mcp:<tokenId>"` as both `created_by` and `updated_by`, and snapshots of the finding's `category`, `filePath`, and `mergeClass`. Re-recording feedback for the same `(workspace_id, review_finding_id)` upserts in place (idempotent): the original row `id`, `created_by`, and `created_at` are preserved while `signal`, `note`, `updated_by`, and `updated_at` update. Tool arguments cannot override workspace or actor.
+- **Response payload:** `{ "recorded": true, "feedback": FindingFeedbackRow }`, where `FindingFeedbackRow` has `id`, `workspaceId`, `targetId`, `reviewFindingId`, `owner`, `repo`, `prNumber`, `findingId`, `signal`, `note`, `category`, `filePath`, `mergeClass`, `createdBy`, `createdAt`, `updatedBy`, `updatedAt`, `promotedAt`, `promotedKind`, `promotedValue`, `promotedScope`.
+- **Errors:** invalid `signal` or over-long `note` fails Zod validation (`isError: true`, no write); store-level `invalid` returns `isError: true` with the validation message and no write; `not_found` returns `isError: true` with `Finding not found` and no write.
+
+### 9. `list_feedback_candidates`
+
+List unpromoted negative finding-feedback promotion candidates (path-ignore and custom-rule) scoped to the authenticated workspace, or to one unique live target. Reuses `listFeedbackPromotionCandidates` (`src/store/finding-feedback.ts`).
+
+- **Annotations:** `{ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }`.
+- **Parameters:**
+  - `owner` (string, optional, non-empty) — requires `repo`; half-provided pairs are rejected by Zod (`owner and repo must be provided together`).
+  - `repo` (string, optional, non-empty) — requires `owner`.
+  - `limit` (integer, optional, 1–100) — maximum candidates per kind; the store clamps it to 1–50 (default 20).
+- **Behavior:** considers only feedback rows in the token workspace with `promoted_at IS NULL` and `signal IN ('false_positive','noisy_style','intentional')`; when `owner` and `repo` are supplied, resolves the unique live target (missing, deleted, foreign, or ambiguous target → `isError: true`, same messages as `get_review_rules`) and filters to that target.
+- **Response payload:**
+  ```json
+  {
+    "pathIgnore": [
+      { "kind": "path_ignore", "key": "src/app.ts", "filePath": "src/app.ts", "count": 1, "feedbackIds": ["fb-id"], "signals": ["false_positive"] }
+    ],
+    "customRule": [
+      { "kind": "custom_rule", "key": "bug|must-fix", "category": "bug", "mergeClass": "must-fix", "count": 1, "feedbackIds": ["fb-id"], "sampleNotes": ["note"], "draftRuleText": "..." }
+    ]
+  }
+  ```
+  Candidates are sorted by `count DESC` then `key ASC`, and each array is truncated to the clamped limit. Foreign-workspace feedback rows and IDs never appear.
+
+### 10. `trigger_rerun`
+
+Trigger a manual review rerun for the current head of a pull request in the authenticated workspace, mirroring the dashboard rerun guards before invoking `handleReviewJob` (`src/mcp/rerun.ts`).
+
+- **Annotations:** `{ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true }`.
+- **Parameters:**
+  - `owner` (string, required, non-empty)
+  - `repo` (string, required, non-empty)
+  - `prNumber` (integer, required, >= 1)
+  - `targetId` (string, optional, non-empty) — disambiguates a PR tracked by multiple live targets in the workspace.
+- **Billing disclosure (OD-W6):** the tool description states that a fresh model execution is billed normally (same metering as a manual rerun, no billing bypass), and that there is no new model charge when a run is already in progress (`already_running`), when a guard refuses before enqueue, or when the request is handed off to recovery.
+- **Guard order (all failures return a structured `{ "ok": false, "reason": ... }` payload, enqueue zero review jobs, and take no manual-rerun claim or state transition; `selectReviewBot` refusals additionally record the standard refusal bookkeeping — a `review_failures` row and diagnostic events — through `handleReviewJob`, matching the dashboard rerun route):**
+  1. **Workspace-scoped live PR ledger row:** joins `pull_requests` to `review_targets` on `target_id` with `t.workspace_id = ctx.workspaceId` and `t.deleted_at IS NULL` (plus `p.target_id = targetId` when supplied). No row → `not_found`; multiple rows without `targetId` → `ambiguous`; `head_sha` null or blank → `no_head`.
+  2. **Live target:** `createTargetsStore.getInWorkspace(ctx.workspaceId, targetId)`; missing → `not_found`.
+  3. **Live app:** `createReviewBotsStore.getAppById(target.app_id)`; missing or `deleted_at !== null` → `no_app`.
+  4. **Installation:** live (`removed_at IS NULL`) workspace-visible installation matching the PR owner login (case-insensitive), else the single visible installation, else — when the workspace owns the app — an owner-matching owned installation or the single owned installation; none resolved → `no_installation`.
+  5. **Pauses:** `app.review_enabled === 0` → `operational_paused`; effective target settings `reviewEnabled === false` → `business_paused`.
+  6. **Global flag:** `review_global` must be enabled (flag read failure treated as disabled) → `review_global_off`.
+  7. **Review bot entitlement/plan:** `selectReviewBot` with the deployment mode and effective review level (or default level); a refusal becomes a `DeliveryRefusal`, and a thrown check becomes `entitlement-unreadable`.
+  8. **Unconfigured bindings:** missing `REVIEW_QUEUE`, `PR_COORDINATOR`, or `IDEMPOTENCY_KV` → `unconfigured` before any handler call or queue send.
+- **Execution:** calls `handleReviewJob` with payload `{ installation_id, owner, repo, pr_number, head_sha, action: "manual_rerun", triggered_by: "manual_rerun", rerun_request_id: <fresh UUID>, botRef: { appId, botId }, targetId }` and deps `manualRerunRequestedBy: "mcp:<tokenId>"` (plus `waitUntil` from `McpToolContext` when available).
+- **Outcomes:**
+  - `{ "ok": true, "status": "starting", "rerunRequestId": "<uuid>", "headSha": "...", "targetId": "..." }` — job enqueued.
+  - `{ "ok": true, "status": "already_running", "headSha": "...", "targetId": "..." }` — an active manual rerun claim exists for the same head; nothing enqueued or claimed.
+  - `{ "ok": false, "reason": "<reason>", "headSha": "...", "targetId": "..." }` — `targetId` is included once the ledger row resolves; `headSha` is included once a non-blank head is resolved (omitted on `no_head`). `reason` is one of the guard reasons above, `retry` (handler threw or returned a retry outcome; the claim is released), or a delivery refusal string (`deliveryRefusalReason(refusal)` or the skipped outcome reason, e.g. `this app has no review bot available for this repository yet`, the plan/bot quota reasons, `the review target's plan does not include the shared bot`, or `this delivery could not be checked against the workspace's plan`).
+
 ## Workspace settings API (browser session)
 
 These routes live on `dashboardApp` (`src/dashboard/index.ts`) under the dashboard prefix, wrapped in `workspaceOnly`, and use dashboard session cookies plus standard dashboard CSRF/origin protections (unlike `/mcp`). All three require:
@@ -331,7 +428,7 @@ Prerequisites:
 
 1. Sign in to the dashboard as a workspace **owner** or **admin**, open **Workspace Settings → Configuration**, find **MCP access tokens**, create a token with a descriptive label (e.g. `Claude Code laptop`), and copy the `msm_...` secret from the one-time reveal.
 2. Use your deployment origin as `<origin>` (SaaS production: `https://inspector.mstar.page`) and append `/mcp`.
-3. Keep the token secret out of committed config files: prefer environment variable references or user-level config where supported. The token is read-only and scoped to one workspace; mint separate tokens per client/machine so each can be revoked independently.
+3. Keep the token secret out of committed config files: prefer environment variable references or user-level config where supported. The token is scoped to one workspace: it grants the eight read-only tools plus workspace-scoped `record_finding_feedback` and `trigger_rerun`; mint separate tokens per client/machine so each can be revoked independently.
 
 ### Claude Code
 
@@ -376,7 +473,7 @@ Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project). Cursor sup
 }
 ```
 
-After saving, reload MCP servers in Cursor Settings and verify that the six `mstar-inspector` tools appear.
+After saving, reload MCP servers in Cursor Settings and verify that the ten `mstar-inspector` tools appear.
 
 ### Google Antigravity
 
@@ -419,7 +516,7 @@ With `export MSTAR_MCP_TOKEN="msm_..."` in the environment before launching `omp
 
 ## Operational and security notes
 
-- **Transport security:** always use `https://` endpoints outside local development; bearer tokens grant read access to all review data in their workspace.
+- **Transport security:** always use `https://` endpoints outside local development; bearer tokens grant read access to all review data in their workspace and allow recording finding feedback and triggering manual review reruns within that workspace (subject to the Pro entitlement gate and live rerun guards).
 - **Revocation procedure:** revoke from Workspace Settings (`DELETE` under the hood) — no restart or redeploy is needed, and subsequent requests with that token immediately fail with `401` and `WWW-Authenticate: Bearer`.
 - **Loss of plaintext:** a lost token cannot be recovered because only ciphertext and SHA-256 hash are stored; mint a replacement token and revoke the old one.
 - **Troubleshooting `401` vs `503`:** on `POST /mcp`, `401` (always with `WWW-Authenticate: Bearer`) means the Bearer header is missing/malformed or — on a configured server — the token is unknown, revoked, or invalid: fix the header or mint/re-copy a token. `503 {"error":"mcp_unconfigured"}` (returned on `POST` with a well-formed Bearer header) means the deployment is missing a valid `DASHBOARD_ENCRYPTION_KEY` or D1 binding and must be fixed by the operator. Non-`POST` methods on `/mcp` return `405` regardless of token or configuration.
