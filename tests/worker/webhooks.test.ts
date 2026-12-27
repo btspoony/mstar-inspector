@@ -5,14 +5,21 @@ import {
   classifyWebhook,
   DRAFT_PULL_REQUEST_REASON,
   NO_TARGET_REASON,
+  parseInlineFeedbackInstruction,
   payloadMentionsALogin,
   PULL_REQUEST_ACTIONS,
   SELF_APP_BOT_PR_REASON,
   SELF_APP_SLUG_UNSYNCED_REASON,
+  truncateFeedbackNote,
   verifySignature,
   type DeliveryIdentity,
   type ReviewTriggerContext,
+  type WebhookOutcome,
 } from "../../src/worker/webhooks";
+import {
+  FINDING_FEEDBACK_NOTE_MAX_CHARS,
+  type FindingFeedbackSignal,
+} from "../../src/store/finding-feedback";
 
 const SECRET = ["s3cret", "webhook", "secret"].join("-");
 const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -1525,5 +1532,350 @@ describe("classifyEvent — workspace bot-PR policy matrix & anti-loop invariant
       kind: "ignore",
       reason: "comment actor is not the PR author or repo owner",
     });
+  });
+});
+
+type ReviewCommentOptions = {
+  action?: string;
+  comment?: Record<string, unknown> | null;
+  sender?: Record<string, unknown> | null;
+  installation?: unknown;
+  repository?: unknown;
+  pull_request?: unknown;
+};
+
+function reviewCommentPayload(body: string, opts: ReviewCommentOptions = {}): string {
+  return JSON.stringify({
+    action: opts.action ?? "created",
+    installation: opts.installation === undefined ? { id: 123 } : opts.installation,
+    repository:
+      opts.repository === undefined
+        ? { name: "test-repo", owner: { login: "test-owner" } }
+        : opts.repository,
+    pull_request:
+      opts.pull_request === undefined
+        ? { number: 42, user: { login: "test-author" } }
+        : opts.pull_request,
+    comment:
+      opts.comment === null
+        ? null
+        : {
+            id: 2222,
+            body,
+            in_reply_to_id: 1111,
+            author_association: "MEMBER",
+            ...opts.comment,
+          },
+    sender: opts.sender === undefined ? { type: "User", login: "test-author" } : opts.sender,
+  });
+}
+
+function classifyReviewComment(
+  body: string,
+  opts: ReviewCommentOptions = {},
+  trigger: ReviewTriggerContext = EVERY_PUSH,
+): WebhookOutcome {
+  return classifyEvent(
+    "pull_request_review_comment",
+    reviewCommentPayload(body, opts),
+    undefined,
+    trigger,
+  );
+}
+
+function expectInlineFeedback(outcome: WebhookOutcome) {
+  if (outcome.kind !== "inline_feedback") {
+    throw new Error(`expected inline_feedback, got ${outcome.kind}`);
+  }
+  return outcome;
+}
+
+const INSTRUCTION_SYNONYMS: Array<[string, FindingFeedbackSignal]> = [
+  ["false-positive", "false_positive"],
+  ["false_positive", "false_positive"],
+  ["fp", "false_positive"],
+  ["误报", "false_positive"],
+  ["intentional", "intentional"],
+  ["wontfix", "intentional"],
+  ["expected", "intentional"],
+  ["有意为之", "intentional"],
+  ["预期如此", "intentional"],
+  ["noisy", "noisy_style"],
+  ["noise", "noisy_style"],
+  ["noisy-style", "noisy_style"],
+  ["noisy_style", "noisy_style"],
+  ["噪音", "noisy_style"],
+  ["helpful", "helpful"],
+  ["good", "helpful"],
+  ["有帮助", "helpful"],
+];
+
+describe("classifyEvent — pull_request_review_comment inline feedback", () => {
+  test("a reply mentioning the App with a known instruction yields inline_feedback", () => {
+    const outcome = classifyReviewComment(`@${APP_SLUG} 误报 fix typo`);
+    expect(outcome).toEqual({
+      kind: "inline_feedback",
+      installationId: 123,
+      owner: "test-owner",
+      repo: "test-repo",
+      prNumber: 42,
+      commentId: 2222,
+      inReplyToId: 1111,
+      senderLogin: "test-author",
+      authorAssociation: "MEMBER",
+      prAuthorLogin: "test-author",
+      repoOwnerLogin: "test-owner",
+      signal: "false_positive",
+      note: "fix typo",
+      installationAccount: "test-owner",
+      accountAuthoritative: false,
+    });
+  });
+
+  test("absent author_association and pull_request.user yield nulls", () => {
+    const outcome = expectInlineFeedback(
+      classifyReviewComment(`@${APP_SLUG} helpful`, {
+        pull_request: { number: 42, user: null },
+        comment: { author_association: null },
+      }),
+    );
+    expect(outcome.authorAssociation).toBeNull();
+    expect(outcome.prAuthorLogin).toBeNull();
+  });
+
+  test.each(["edited", "deleted"])("action %s is ignored", (action) => {
+    expect(classifyReviewComment(`@${APP_SLUG} 误报`, { action })).toEqual({
+      kind: "ignore",
+      reason: `pull_request_review_comment action ${action} is not whitelisted`,
+    });
+  });
+
+  test.each([
+    ["missing", undefined],
+    ["zero", 0],
+    ["negative", -7],
+    ["non-integer", 1.5],
+    ["string", "1111"],
+  ])("in_reply_to_id %s is ignored as a non-reply", (_label, value) => {
+    const outcome = classifyReviewComment(`@${APP_SLUG} 误报`, {
+      comment: { in_reply_to_id: value },
+    });
+    expect(outcome).toEqual({
+      kind: "ignore",
+      reason: "review comment is not a reply to another comment",
+    });
+  });
+
+  test.each([
+    ["Bot sender type", { type: "Bot", login: "someone" }],
+    ["lowercase [bot] login", { type: "User", login: `${APP_SLUG}[bot]` }],
+    ["uppercase [BOT] login", { type: "User", login: `${APP_SLUG}[BOT]` }],
+  ])("bot sender (%s) is ignored", (_label, sender) => {
+    expect(classifyReviewComment(`@${APP_SLUG} 误报`, { sender })).toEqual({
+      kind: "ignore",
+      reason: "review comment sent by a bot (self-comment loop guard)",
+    });
+  });
+
+  test("missing sender login is ignored", () => {
+    expect(classifyReviewComment(`@${APP_SLUG} 误报`, { sender: { type: "User" } })).toEqual({
+      kind: "ignore",
+      reason: "review comment sender login is missing",
+    });
+  });
+
+  test.each([
+    ["longer hyphenated login", `@${APP_SLUG}-other 误报`],
+    ["login continuation", `@${APP_SLUG}bot 误报`],
+    ["email-shaped mention", `contact name@${APP_SLUG}.host 误报`],
+    ["another App", "@other-app 误报"],
+    ["no mention", "误报"],
+  ])("standalone mention boundary ignores %s", (_label, body) => {
+    expect(classifyReviewComment(body)).toEqual({
+      kind: "ignore",
+      reason: "review comment does not carry a recognized feedback instruction",
+    });
+  });
+
+  test("mention and instruction matching is ASCII case-insensitive", () => {
+    expect(expectInlineFeedback(classifyReviewComment("@TEST-APP FALSE-POSITIVE")).signal).toBe(
+      "false_positive",
+    );
+    expect(expectInlineFeedback(classifyReviewComment(`@${APP_SLUG} WontFix`)).signal).toBe(
+      "intentional",
+    );
+  });
+
+  test.each(INSTRUCTION_SYNONYMS)(
+    "instruction synonym %s maps to %s with no note",
+    (instruction, signal) => {
+      const outcome = expectInlineFeedback(classifyReviewComment(`@${APP_SLUG} ${instruction}`));
+      expect(outcome.signal).toBe(signal);
+      expect(outcome.note).toBeNull();
+    },
+  );
+
+  test.each([
+    ["unmatched instruction", `@${APP_SLUG} please fix this`],
+    ["empty instruction", `@${APP_SLUG}`],
+    ["whitespace-only instruction", `@${APP_SLUG}    `],
+  ])("%s is ignored", (_label, body) => {
+    expect(classifyReviewComment(body)).toEqual({
+      kind: "ignore",
+      reason: "review comment does not carry a recognized feedback instruction",
+    });
+  });
+
+  test("trailing note is trimmed", () => {
+    const outcome = expectInlineFeedback(
+      classifyReviewComment(`@${APP_SLUG} noisy   trailing note  `),
+    );
+    expect(outcome.note).toBe("trailing note");
+  });
+
+  test("note truncation is surrogate-pair safe at the max length", () => {
+    const prefix = "a".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS - 1);
+    const outcome = expectInlineFeedback(
+      classifyReviewComment(`@${APP_SLUG} noisy ${prefix}\u{1F600}`),
+    );
+    expect(outcome.note).toBe(prefix);
+    expect(outcome.note?.length).toBe(FINDING_FEEDBACK_NOTE_MAX_CHARS - 1);
+    expect(/[\uD800-\uDFFF]/.test(outcome.note ?? "")).toBe(false);
+  });
+
+  test("a note exactly at the max length is preserved including a trailing emoji pair", () => {
+    const kept = "a".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS - 2) + "\u{1F600}";
+    const outcome = expectInlineFeedback(classifyReviewComment(`@${APP_SLUG} helpful ${kept}`));
+    expect(outcome.note).toBe(kept);
+  });
+
+  test("Markdown quote lines never record feedback", () => {
+    expect(classifyReviewComment(`> @${APP_SLUG} 误报`).kind).toBe("ignore");
+    expect(classifyReviewComment(`  > @${APP_SLUG} 误报`).kind).toBe("ignore");
+    expect(
+      classifyReviewComment(`> @${APP_SLUG} 误报\n> @${APP_SLUG} helpful`).kind,
+    ).toBe("ignore");
+    const outcome = expectInlineFeedback(
+      classifyReviewComment(`> quoted\n@${APP_SLUG} helpful thanks`),
+    );
+    expect(outcome.signal).toBe("helpful");
+    expect(outcome.note).toBe("thanks");
+  });
+
+  test("malformed JSON is rejected 400", () => {
+    expect(classifyEvent("pull_request_review_comment", "{not json")).toEqual({
+      kind: "reject",
+      status: 400,
+      reason: "invalid JSON body",
+    });
+  });
+
+  test("schema-invalid payloads are rejected 400", () => {
+    expect(
+      classifyEvent(
+        "pull_request_review_comment",
+        JSON.stringify({ installation: { id: 123 } }),
+      ),
+    ).toEqual({
+      kind: "reject",
+      status: 400,
+      reason: "pull_request_review_comment payload failed validation",
+    });
+  });
+
+  test.each([
+    ["installation", { installation: null }],
+    ["repository", { repository: null }],
+    ["pull_request", { pull_request: null }],
+    ["comment", { comment: null }],
+  ])("missing required %s id is rejected 400", (_what, overrides) => {
+    const outcome = classifyReviewComment(
+      `@${APP_SLUG} 误报`,
+      overrides as ReviewCommentOptions,
+    );
+    expect(outcome).toEqual({
+      kind: "reject",
+      status: 400,
+      reason: "pull_request_review_comment payload missing required fields",
+    });
+  });
+});
+
+describe("classifyWebhook — pull_request_review_comment target resolution seam", () => {
+  test("consults the resolver for the real appSlug and repo admission", async () => {
+    const body = reviewCommentPayload(`@${APP_SLUG} 误报`);
+    const signature = await makeWebhooks(SECRET).sign(body);
+    const seen: DeliveryIdentity[] = [];
+    const outcome = await classifyWebhook(
+      SECRET,
+      body,
+      signature,
+      "pull_request_review_comment",
+      undefined,
+      undefined,
+      async (delivery) => {
+        seen.push(delivery);
+        return EVERY_PUSH;
+      },
+    );
+
+    expect(seen).toEqual([
+      { installationId: 123, repository: { id: null, owner: "test-owner", name: "test-repo" } },
+    ]);
+    expect(outcome.kind).toBe("inline_feedback");
+  });
+
+  test("resolver null yields the NO_TARGET_REASON ignore", async () => {
+    const body = reviewCommentPayload(`@${APP_SLUG} 误报`);
+    const signature = await makeWebhooks(SECRET).sign(body);
+    const outcome = await classifyWebhook(
+      SECRET,
+      body,
+      signature,
+      "pull_request_review_comment",
+      undefined,
+      undefined,
+      async () => null,
+    );
+
+    expect(outcome).toEqual({ kind: "ignore", reason: NO_TARGET_REASON });
+  });
+});
+
+describe("parseInlineFeedbackInstruction", () => {
+  test("returns null without an app slug", () => {
+    expect(parseInlineFeedbackInstruction(`@${APP_SLUG} 误报`, "")).toBeNull();
+  });
+
+  test("parses ASCII case-insensitively and trims the optional note", () => {
+    expect(parseInlineFeedbackInstruction("@TEST-APP  FALSE-POSITIVE   extra  ", APP_SLUG)).toEqual({
+      signal: "false_positive",
+      note: "extra",
+    });
+    expect(parseInlineFeedbackInstruction(`@${APP_SLUG} 有意为之`, APP_SLUG)).toEqual({
+      signal: "intentional",
+      note: null,
+    });
+  });
+});
+
+describe("truncateFeedbackNote", () => {
+  test("trims, treats empty as null, and truncates without splitting a surrogate pair", () => {
+    expect(FINDING_FEEDBACK_NOTE_MAX_CHARS).toBe(500);
+    expect(truncateFeedbackNote("  hello  ")).toBe("hello");
+    expect(truncateFeedbackNote("   ")).toBeNull();
+    expect(truncateFeedbackNote(null)).toBeNull();
+    expect(truncateFeedbackNote(undefined)).toBeNull();
+
+    const exact = "b".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS);
+    expect(truncateFeedbackNote(exact)).toBe(exact);
+
+    const over = "b".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS + 5);
+    expect(truncateFeedbackNote(over)).toBe("b".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS));
+
+    const split = "c".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS - 1) + "\u{1F600}";
+    const truncated = truncateFeedbackNote(split);
+    expect(truncated).toBe("c".repeat(FINDING_FEEDBACK_NOTE_MAX_CHARS - 1));
+    expect(/[\uD800-\uDFFF]/.test(truncated ?? "")).toBe(false);
   });
 });

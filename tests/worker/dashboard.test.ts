@@ -1253,7 +1253,7 @@ describe("/dashboard manifest routes", () => {
     expect(appIdOf(manifest)).not.toContain("octocat");
     expect(manifest.redirect_url).toBe("https://worker.local/dashboard/manifest/callback");
     expect(manifest.public).toBe(false);
-    expect(manifest.default_events).toEqual(["pull_request", "issue_comment", "check_run"]);
+    expect(manifest.default_events).toEqual(["pull_request", "issue_comment", "check_run", "pull_request_review_comment"]);
     expect(manifest.default_permissions).toEqual({
       contents: "write",
       metadata: "read",

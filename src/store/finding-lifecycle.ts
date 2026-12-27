@@ -288,6 +288,61 @@ export async function countRecheckableFindings(db: D1Like, scope: Scope): Promis
     .first<{ n: number }>();
   return row?.n ?? 0;
 }
+export type ReviewThreadLookup = {
+  findingRowId: string;
+  findingId: string;
+  workspaceId: string;
+  targetId: string;
+};
+
+/**
+ * Resolve a published inline review comment to its finding and tenant by the
+ * existing `UNIQUE(app_id, installation_id, comment_id)` identity. Read-only;
+ * owner/repo compare case-insensitively and only a live target and workspace
+ * qualify.
+ */
+export async function findReviewThreadByCommentId(
+  db: D1Like,
+  input: {
+    appId: string;
+    installationId: number;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    commentId: number;
+  },
+): Promise<ReviewThreadLookup | null> {
+  return await db
+    .prepare(
+      `SELECT t.finding_row_id AS findingRowId,
+              rf.finding_id AS findingId,
+              rf.target_id AS targetId,
+              rt.workspace_id AS workspaceId
+         FROM review_threads t
+         JOIN review_findings rf ON rf.id = t.finding_row_id
+         JOIN review_targets rt ON rt.id = rf.target_id
+         JOIN workspaces w ON w.id = rt.workspace_id
+        WHERE t.app_id = ?
+          AND t.installation_id = ?
+          AND t.comment_id = ?
+          AND lower(t.owner) = lower(?)
+          AND lower(t.repo) = lower(?)
+          AND t.pr_number = ?
+          AND rt.deleted_at IS NULL
+          AND w.deleted_at IS NULL
+        LIMIT 1`,
+    )
+    .bind(
+      input.appId,
+      input.installationId,
+      input.commentId,
+      input.owner,
+      input.repo,
+      input.prNumber,
+    )
+    .first<ReviewThreadLookup>();
+}
+
 
 
 /**
