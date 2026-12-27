@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createSecretbox } from "../../src/dashboard/secretbox";
+import { deleteWorkspace } from "../../src/dashboard/workspace-store";
 import type { D1Like, D1StatementLike } from "../../src/store/types";
 import * as workspaceTokenStore from "../../src/store/workspace-mcp-tokens";
 import {
@@ -504,6 +505,29 @@ describe("workspace MCP token revocation", () => {
     const row = tokenRows(db)[0]!;
     expect(row.revoked_at).toBe(LATER);
     expect(row.revoked_by).toBe("bob");
+  });
+
+  test("retiring the workspace revokes active tokens, while the official workspace is refused", async () => {
+    const db = createMigratedTestD1();
+    const minted = await mint(db, "default", "primary", NOW);
+    if (minted.kind !== "ok") throw new Error("expected ok");
+
+    db.raw
+      .prepare(
+        "INSERT INTO review_runtime_settings (key, value, updated_at) VALUES ('platform.official_workspace_id', 'default', ?)",
+      )
+      .run(NOW);
+    expect(await deleteWorkspace(db, "default", LATER, "self-hosted")).toBe("official_workspace");
+    expect(tokenRows(db)[0]!.revoked_at).toBeNull();
+
+    db.raw.prepare("DELETE FROM review_runtime_settings WHERE key = 'platform.official_workspace_id'").run();
+    expect(await deleteWorkspace(db, "default", LATER, "self-hosted")).toBe("deleted");
+    const row = tokenRows(db)[0]!;
+    expect(row.revoked_at).toBe(LATER);
+    expect(row.revoked_by).toBe("system:workspace-retired");
+    expect(
+      db.raw.query("SELECT COUNT(*) AS n FROM workspace_mcp_tokens WHERE workspace_id = 'default' AND revoked_at IS NULL").get(),
+    ).toEqual({ n: 0 });
   });
 });
 

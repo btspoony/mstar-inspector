@@ -552,6 +552,11 @@ describe("/mcp authentication", () => {
     const db = fixture();
     const token = await mintToken(db, WORKSPACE_A);
     expect(await deleteWorkspace(db, WORKSPACE_A, new Date().toISOString(), "self-hosted")).toBe("deleted");
+    const revoked = db.raw
+      .query("SELECT revoked_at, revoked_by FROM workspace_mcp_tokens WHERE id = ?")
+      .get(token.id) as { revoked_at: string | null; revoked_by: string | null };
+    expect(revoked.revoked_at).not.toBeNull();
+    expect(revoked.revoked_by).toBe("system:workspace-retired");
     const res = await postMcp(db, token.secret, { jsonrpc: "2.0", id: 1, method: "ping" });
     expect(res.status).toBe(401);
     expect(res.headers.get("www-authenticate")).toBe("Bearer");

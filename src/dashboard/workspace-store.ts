@@ -717,10 +717,14 @@ export async function deleteWorkspace(
                              WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ?1) AS official`,
           )
           .bind(workspaceId),
+        // The stamp above already set `deleted_at`, so `retirable` would match
+        // zero rows here; guard on the official-workspace veto alone.
         db
           .prepare(
             `UPDATE workspace_mcp_tokens SET revoked_at = ?2, revoked_by = 'system:workspace-retired'
-              WHERE workspace_id = ?1 AND revoked_at IS NULL AND ${retirable}`,
+              WHERE workspace_id = ?1 AND revoked_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM review_runtime_settings s
+                                 WHERE s.key = '${OFFICIAL_WORKSPACE_KEY}' AND s.value = ?1)`,
           )
           .bind(workspaceId, deletedAt),
       ]);
