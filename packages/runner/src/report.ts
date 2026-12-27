@@ -13,6 +13,7 @@ import type { ReviewLevel } from "../../shared/src/runtime";
 import { logRunnerEvent } from "./logging";
 import { remainingOuterMs } from "./recheck";
 import type { SubagentUsageSource } from "./token-usage";
+import { reviewOutputLanguagePrompt, type ReviewOutputLanguage } from "../../shared/src/review-rules";
 
 /**
  * Strict shape schema for the report seat's structured yield: exactly the six
@@ -63,8 +64,11 @@ export function reportAssignment(input: {
   envelopeJson: string;
   revalidated: string;
   prContext: PrContext;
+  outputLanguage?: Exclude<ReviewOutputLanguage, "auto">;
 }): string {
-  return [
+  const languagePrompt =
+    input.outputLanguage === undefined ? "" : reviewOutputLanguagePrompt(input.outputLanguage);
+  const parts = [
     "You write the narrative sections of an automated PR review comment.",
     "The review's verdict, tally and findings are ALREADY settled and",
     "published from the review document below — do not re-review, re-grade,",
@@ -107,7 +111,9 @@ export function reportAssignment(input: {
     "  nothing to fix.",
     `- Stay inside the character budgets: ${REPORT_FIELD_BUDGETS}. An`,
     "  over-budget document is rejected whole.",
-  ].join("\n");
+  ];
+  if (languagePrompt !== "") parts.push("", languagePrompt);
+  return parts.join("\n");
 }
 
 function redactedError(text: string): string {
@@ -177,6 +183,7 @@ export async function runReportSeat(input: {
   prContext: PrContext;
   model: string[];
   level: ReviewLevel;
+  outputLanguage?: Exclude<ReviewOutputLanguage, "auto">;
   signal?: AbortSignal;
   usage?: SubagentUsageSource[];
   onEmpty?: (reason: ReportSeatEmptyReason) => void;
@@ -211,6 +218,7 @@ export async function runReportSeat(input: {
         envelopeJson: input.envelopeJson,
         revalidated: input.revalidated,
         prContext: input.prContext,
+        ...(input.outputLanguage === undefined ? {} : { outputLanguage: input.outputLanguage }),
       }),
       agent: "mstar-review-seat",
       model: input.model,

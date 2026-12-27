@@ -83,6 +83,29 @@ describe("reportAssignment", () => {
   });
 });
 
+describe("reportAssignment — output language", () => {
+  test("appends language guidance that preserves enum values, identifiers, paths, and symbols", () => {
+    const assignment = reportAssignment({
+      envelopeJson: '{"schema":"mstar.review/v1","verdict":"needs fixes"}',
+      revalidated: "none",
+      prContext: PR_CONTEXT,
+      outputLanguage: "zh-CN",
+    });
+    expect(assignment).toContain("Simplified Chinese");
+    expect(assignment).toContain("verdict, severity, mergeClass, category, schema");
+    expect(assignment).toContain("code identifiers, file paths, and symbol names exactly");
+  });
+
+  test("omits language guidance when outputLanguage is absent", () => {
+    const assignment = reportAssignment({
+      envelopeJson: '{"schema":"mstar.review/v1","verdict":"needs fixes"}',
+      revalidated: "none",
+      prContext: PR_CONTEXT,
+    });
+    expect(assignment).not.toContain("Write all human-readable prose");
+  });
+});
+
 describe("revalidatedNotes", () => {
   const input = {
     schema: "mstar.recheck-input/v1",

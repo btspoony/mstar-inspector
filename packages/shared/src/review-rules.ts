@@ -613,3 +613,52 @@ export function parseReviewRulesPatch(
   }
   return { ok: true, patch };
 }
+
+const POLICY_KEYS: Record<string, true> = {
+  customRules: true,
+  pathIgnoreGlobs: true,
+  outputLanguage: true,
+};
+
+export type ParseReviewPolicyInputResult =
+  | { ok: true; value: ReviewPolicyInput }
+  | { ok: false; error: string };
+
+/**
+ * Validate an optional wire review-policy object carried through the pipeline
+ * and runner input. Unknown keys, nulls, out-of-bounds values, and the `auto`
+ * output language are rejected; present fields are normalized like a patch.
+ */
+export function parseReviewPolicyInput(raw: unknown): ParseReviewPolicyInputResult {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false, error: "reviewPolicy must be a JSON object" };
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (POLICY_KEYS[key] !== true) {
+      return { ok: false, error: `unknown reviewPolicy field: ${key}` };
+    }
+  }
+  const value: ReviewPolicyInput = {};
+  if (Object.prototype.hasOwnProperty.call(record, "customRules")) {
+    const parsed = parseCustomRulesField(record.customRules, false);
+    if (!parsed.ok) return parsed;
+    if (parsed.value === null) return { ok: false, error: "customRules cannot be null" };
+    value.customRules = parsed.value;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "pathIgnoreGlobs")) {
+    const parsed = parsePathIgnoreGlobsField(record.pathIgnoreGlobs, false);
+    if (!parsed.ok) return parsed;
+    if (parsed.value === null) return { ok: false, error: "pathIgnoreGlobs cannot be null" };
+    value.pathIgnoreGlobs = parsed.value;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "outputLanguage")) {
+    const parsed = parseOutputLanguageField(record.outputLanguage, false);
+    if (!parsed.ok) return parsed;
+    if (parsed.value === null || parsed.value === "auto") {
+      return { ok: false, error: 'outputLanguage must be a non-"auto" review output language' };
+    }
+    value.outputLanguage = parsed.value;
+  }
+  return { ok: true, value };
+}

@@ -153,6 +153,7 @@ import { readInputAdmission } from "../store/review-route-store";
 import { redactReviewInputUrls, reviewInputUrlExpirySeconds, reviewInputUrlSigner } from "../store/review-input-url";
 import type { ReviewInputUrlSigner } from "../store/review-input-url";
 import type { ArtifactRef, ReviewExecutionSummary } from "./review-attempt-execution";
+import type { ReviewPolicyInput } from "../../packages/shared/src/review-rules";
 
 /**
  * The attempt token's exact bytes: literal prefix, lowercase attempt id, one
@@ -4056,11 +4057,13 @@ export type RunReviewAttemptInput = {
   prContext?: PrContext;
   observedChangedLines?: number | null;
   seats?: number;
+  reviewPolicy?: ReviewPolicyInput;
   /** Legacy admissions keep the whole-document write until they are re-prepared. */
   legacy?: {
     recheckInput: RecheckInput | undefined;
     recheckAssignmentMaxBytes: number | undefined;
     prContext: PrContext | undefined;
+    reviewPolicy?: ReviewPolicyInput;
     seats: number | undefined;
   };
   /**
@@ -4125,6 +4128,7 @@ function reviewRunLegacyInput(input: RunReviewAttemptInput): RunReviewAttemptInp
           recheckInput: input.recheckInput,
           recheckAssignmentMaxBytes: input.recheckAssignmentMaxBytes,
           prContext: input.prContext,
+          reviewPolicy: input.reviewPolicy,
           seats: input.seats,
         }
       : undefined)
@@ -4386,6 +4390,7 @@ export async function launchReviewRunner(
         ? { recheckAssignmentMaxBytes: legacyInput.recheckAssignmentMaxBytes }
         : {}),
       ...(legacyInput?.prContext !== undefined ? { prContext: legacyInput.prContext } : {}),
+      ...(legacyInput?.reviewPolicy !== undefined ? { reviewPolicy: legacyInput.reviewPolicy } : {}),
       ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
     };
     runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));

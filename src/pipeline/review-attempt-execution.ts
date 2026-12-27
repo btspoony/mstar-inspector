@@ -29,6 +29,12 @@ import type { ReviewLevel } from "../../packages/shared/src/runtime";
 import { partialSeatCoverageLine } from "../../packages/shared/src/coverage-wire";
 import { REVIEW_SEATS } from "../../packages/shared/src/runtime";
 import {
+  buildReviewPolicyInput,
+  parseReviewPolicyInput,
+  type ReviewPolicyInput,
+} from "../../packages/shared/src/review-rules";
+import { readEffectiveReviewRules } from "../store/review-rules-policy";
+import {
   carriesSecretForm,
   redactExactSecrets,
   redactLedgerText,
@@ -2885,6 +2891,7 @@ export type PreparedAttempt = {
   modelChain: string | undefined;
   observedChangedLines: number | null;
   seatSelection?: AttemptSeatSelection;
+  reviewPolicy?: ReviewPolicyInput;
   reconFacts: string[];
   recheckInput: RecheckInput | undefined;
   recheckAssignmentMaxBytes: number | undefined;
@@ -5284,6 +5291,12 @@ async function preparePhase(
   // The runner configuration the document will carry beside the artifact: read
   // once here, measured into the admission below.
   const runnerConfig = requireRunnerConfig(deps, payload);
+  const effectiveReviewRules = await readEffectiveReviewRules(
+    deps.env.DB,
+    usageWorkspaceId,
+    payload.targetId,
+  );
+  const reviewPolicy = buildReviewPolicyInput(effectiveReviewRules);
   const admittedSnapshot: PreparedAttempt = {
       headSha,
       runnerDeadlineMs: anchor.execDeadlineMs,
@@ -5300,6 +5313,7 @@ async function preparePhase(
       modelChain: effectiveModelChain(runnerConfig.appCfg).chain,
       observedChangedLines,
       seatSelection,
+      ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
       reconFacts,
       recheckInput,
       recheckAssignmentMaxBytes,
@@ -5586,6 +5600,7 @@ function legacyInputOf(preparedOnly: PreparedAttempt | null) {
           recheckInput: preparedOnly.recheckInput,
           recheckAssignmentMaxBytes: preparedOnly.recheckAssignmentMaxBytes,
           prContext: preparedOnly.prContext,
+          reviewPolicy: preparedOnly.reviewPolicy,
           seats: preparedOnly.seatSelection?.seats,
         },
       };
@@ -5932,6 +5947,7 @@ export async function reviewAttempt(
               recheckInput: preparedOnly.recheckInput,
               recheckAssignmentMaxBytes: preparedOnly.recheckAssignmentMaxBytes,
               prContext: preparedOnly.prContext,
+              reviewPolicy: preparedOnly.reviewPolicy,
               seats: preparedOnly.seatSelection?.seats,
             },
           }),
@@ -9144,6 +9160,11 @@ export function decodeWorkflowInput(
   if (!Array.isArray(prepared.targets)) return null;
   if (!Array.isArray(prepared.catalogExcluded)) return null;
   if (!Array.isArray(prepared.budgetExcluded)) return null;
+  if (prepared.reviewPolicy !== undefined) {
+    const policy = parseReviewPolicyInput(prepared.reviewPolicy);
+    if (!policy.ok) return null;
+    prepared.reviewPolicy = policy.value;
+  }
   if (typeof prepared.runnerDeadlineMs !== "number") return null;
   if (typeof candidate.ref.attemptId !== "string") return null;
   if (typeof candidate.ref.payload !== "object" || candidate.ref.payload === null) return null;

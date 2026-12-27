@@ -1955,6 +1955,79 @@ describe("runner input — proxyMode validation", () => {
   });
 });
 
+describe("runner input — reviewPolicy validation", () => {
+  test("absent reviewPolicy stays absent (old input shape unchanged)", () => {
+    const input = parseRunnerInput({ capabilityHosts: [] });
+    expect("reviewPolicy" in input).toBe(false);
+  });
+
+  test("accepts and normalizes a valid reviewPolicy", () => {
+    const input = parseRunnerInput({
+      capabilityHosts: [],
+      reviewPolicy: {
+        customRules: "  Prefer small helpers. ",
+        pathIgnoreGlobs: ["./dist/**"],
+        outputLanguage: "zh-CN",
+      },
+    });
+    expect(input.reviewPolicy).toEqual({
+      customRules: "Prefer small helpers.",
+      pathIgnoreGlobs: ["dist/**"],
+      outputLanguage: "zh-CN",
+    });
+  });
+
+  test("rejects malformed reviewPolicy shapes and values", () => {
+    const invalid: unknown[] = [
+      null,
+      "rules",
+      [],
+      { unknown: true },
+      { customRules: 42 },
+      { customRules: "x".repeat(4001) },
+      { pathIgnoreGlobs: "dist/**" },
+      { pathIgnoreGlobs: Array.from({ length: 51 }, (_, index) => `dir-${index}/**`) },
+      { pathIgnoreGlobs: ["x".repeat(201)] },
+      { outputLanguage: "auto" },
+      { outputLanguage: "klingon" },
+    ];
+    for (const reviewPolicy of invalid) {
+      expect(() => parseRunnerInput({ capabilityHosts: [], reviewPolicy })).toThrow(/reviewPolicy/);
+    }
+  });
+
+  test("main forwards a valid reviewPolicy into AgentRuntimeRunInput", async () => {
+    fakeEnvelope = ENVELOPE;
+    const reviewPolicy = {
+      customRules: "Use tabs.",
+      pathIgnoreGlobs: ["dist/**"],
+      outputLanguage: "ja" as const,
+    };
+    const inputPath = writeInput({ capabilityHosts: OMP_HOSTS, worktreePath: "/workspace/clone", reviewPolicy });
+    const { code, stderr } = await runCli(["--level", "quick", "--input", inputPath]);
+    expect(code).toBe(0);
+    expect(stderr).toBe("");
+    expect(runInputs[0]!.reviewPolicy).toEqual(reviewPolicy);
+  });
+
+  test("main keeps reviewPolicy absent when the input omits it", async () => {
+    fakeEnvelope = ENVELOPE;
+    const inputPath = writeInput({ capabilityHosts: OMP_HOSTS, worktreePath: "/workspace/clone" });
+    const { code } = await runCli(["--level", "quick", "--input", inputPath]);
+    expect(code).toBe(0);
+    expect("reviewPolicy" in runInputs[0]!).toBe(false);
+  });
+
+  test("main rejects a malformed reviewPolicy input", async () => {
+    for (const reviewPolicy of [{ outputLanguage: "auto" }, { unknown: true }, "rules"]) {
+      const inputPath = writeInput({ capabilityHosts: OMP_HOSTS, reviewPolicy });
+      const { code, stdout } = await runCli(["--level", "quick", "--input", inputPath]);
+      expect(code).toBe(1);
+      expect(stdout).toBe("");
+    }
+  });
+});
+
 describe("runner input — poolManifest validation", () => {
   const base = { capabilityHosts: [] };
 
