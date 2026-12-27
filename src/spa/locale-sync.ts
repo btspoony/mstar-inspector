@@ -1,0 +1,68 @@
+import type { Locale } from "../i18n";
+import type { SpaBoot } from "./boot";
+
+export const LOCALE_STORAGE_KEY = "mstar-locale";
+export const LOCALE_SYNC_SESSION_KEY = "mstar.locale.synced";
+
+type StoredLocale = "zh" | "en";
+
+const STORED_TO_LOCALE: Record<StoredLocale, Locale> = { zh: "zh_CN", en: "en" };
+
+function localStore(): Storage | undefined {
+  const scope = globalThis as { localStorage?: Storage; window?: { localStorage?: Storage } };
+  return scope.localStorage ?? scope.window?.localStorage;
+}
+
+function writeStoredLocale(value: StoredLocale): void {
+  try {
+    localStore()?.setItem(LOCALE_STORAGE_KEY, value);
+  } catch {
+    // Storage can be unavailable; the server cookie stays the source of truth.
+  }
+}
+
+export function rememberLocaleChoice(locale: Locale): void {
+  writeStoredLocale(locale === "zh_CN" ? "zh" : "en");
+}
+
+export async function syncLocalePreference(
+  boot: Pick<SpaBoot, "locale" | "localeExplicit">,
+): Promise<void> {
+  if (boot.localeExplicit === true) {
+    rememberLocaleChoice(boot.locale);
+    return;
+  }
+
+  let desired: Locale | null = null;
+  try {
+    const raw = localStore()?.getItem(LOCALE_STORAGE_KEY) ?? null;
+    if (raw === "zh" || raw === "en") desired = STORED_TO_LOCALE[raw];
+  } catch {
+    return;
+  }
+  if (desired === null || desired === boot.locale) return;
+
+  let session: Storage | undefined;
+  try {
+    const scope = globalThis as { sessionStorage?: Storage; window?: { sessionStorage?: Storage } };
+    session = scope.sessionStorage ?? scope.window?.sessionStorage;
+    if (session === undefined) return;
+    if (session.getItem(LOCALE_SYNC_SESSION_KEY) === desired) return;
+    session.setItem(LOCALE_SYNC_SESSION_KEY, desired);
+  } catch {
+    return;
+  }
+
+  try {
+    await fetch("/dashboard/locale", {
+      method: "POST",
+      credentials: "same-origin",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ locale: desired }),
+    });
+  } catch {
+    // Reload once even if the POST failed; the server keeps the current locale.
+  }
+  window.location.reload();
+}

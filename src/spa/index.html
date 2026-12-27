@@ -16,8 +16,9 @@
       // before first paint. Whitelist — unreadable or invalid values stay
       // unset and render dark (deterministic default).
       try {
-        const t = localStorage.getItem("mstar.dashboard.theme");
-        if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+        const primary = localStorage.getItem("mstar-theme");
+        const theme = primary === "light" || primary === "dark" ? primary : localStorage.getItem("mstar.dashboard.theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
       } catch {}
     </script>
     <link rel="icon" type="image/png" href="./icon.png" />

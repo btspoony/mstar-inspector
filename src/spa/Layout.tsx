@@ -13,6 +13,8 @@ import { documentFaceOf, pageDocumentTitle } from "./document-title";
 import { matchSpaRoute, workspaceRefOf } from "./routes";
 import { clearQueryCache } from "./query-cache";
 import { buildNavbarModel, buildSidebarModel, buildWorkspaceSwitcherModel } from "./shell";
+import { rememberLocaleChoice } from "./locale-sync";
+import { effectiveTheme, persistTheme, type Theme } from "./theme";
 import { WorkspaceBillingProvider } from "./workspace-billing";
 import { useLiveMemberships, WorkspaceMembershipsProvider } from "./workspace-memberships";
 
@@ -30,23 +32,6 @@ const FLASH_NOTICE: Record<
   workspaceDeleted: { kind: "success", key: "notice.success.workspaceDeleted" },
   workspaceUnavailable: { kind: "warn", key: "notice.warn.workspaceUnavailable" },
 };
-
-type Theme = "light" | "dark";
-
-const THEME_STORAGE_KEY = "mstar.dashboard.theme";
-
-function storedTheme(): Theme | null {
-  try {
-    const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    return stored === "light" || stored === "dark" ? stored : null;
-  } catch {
-    return null;
-  }
-}
-
-function effectiveTheme(): Theme {
-  return storedTheme() ?? "dark";
-}
 
 function LoginChrome({ children }: { children: ReactNode }) {
   return <div className="min-h-svh bg-(--surface-page) text-(--text-primary) font-sans">{children}</div>;
@@ -90,10 +75,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     const next: Theme = theme === "dark" ? "light" : "dark";
     setTheme(next);
     document.documentElement.dataset.theme = next;
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch {
-    }
+    persistTheme(next);
   }
 
   return (
@@ -146,7 +128,12 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                 <Button type="button" variant="ghost" size="sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
-                <form className="m-0" method="post" action="/dashboard/locale">
+                <form
+                  className="m-0"
+                  method="post"
+                  action="/dashboard/locale"
+                  onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
+                >
                   <input type="hidden" name="locale" value={navbar.languageTarget} />
                   <Button type="submit" variant="ghost" size="sm">
                     {navbar.languageLabel}

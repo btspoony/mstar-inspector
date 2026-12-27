@@ -5,33 +5,18 @@ import { t } from "../../i18n";
 import type { SpaBoot } from "../boot";
 import { Logo } from "../components/AppSidebar";
 import { otherLocale } from "../shell";
-
-type Theme = "light" | "dark";
-
-const THEME_STORAGE_KEY = "mstar.dashboard.theme";
-
-function storedTheme(): Theme {
-  try {
-    const value = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return value === "light" || value === "dark" ? value : "dark";
-  } catch {
-    return "dark";
-  }
-}
+import { rememberLocaleChoice } from "../locale-sync";
+import { effectiveTheme, persistTheme, type Theme } from "../theme";
 
 export function HomePage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
-  const [theme, setTheme] = useState<Theme>(storedTheme);
+  const [theme, setTheme] = useState<Theme>(() => effectiveTheme());
 
   function toggleTheme(): void {
     const next: Theme = theme === "dark" ? "light" : "dark";
     setTheme(next);
     document.documentElement.dataset.theme = next;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch {
-      // Storage can be unavailable in private contexts; the toggle still applies.
-    }
+    persistTheme(next);
   }
 
   return (
@@ -49,7 +34,12 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
         >
           {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
         </Button>
-        <form className="m-0" method="post" action="/dashboard/locale">
+        <form
+          className="m-0"
+          method="post"
+          action="/dashboard/locale"
+          onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
+        >
           <input type="hidden" name="locale" value={otherLocale(locale)} />
           <Button type="submit" variant="ghost" size="sm">
             {t(locale, "nav.language")}

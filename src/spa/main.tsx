@@ -7,6 +7,7 @@ import { readBoot } from "./boot";
 import { bootstrapSpa } from "./bootstrap";
 import { takeFlash } from "./flash";
 import { Layout } from "./Layout";
+import { syncLocalePreference } from "./locale-sync";
 import { DashboardPage } from "./pages";
 import { Router, matchRoute, unauthenticatedRedirect, usePathname } from "./router";
 
@@ -31,15 +32,12 @@ function App() {
 
 // The active locale's copy must be registered before the first render: `t()`
 // stays synchronous for every component because this await runs first.
-void bootstrapSpa(
-  document.getElementById("root"),
-  readBoot().locale,
-  "workspace",
-  (root) => {
-    createRoot(root).render(
-      <StrictMode>
-        <App />
-      </StrictMode>,
-    );
-  },
-);
+const boot = readBoot();
+void syncLocalePreference(boot);
+void bootstrapSpa(document.getElementById("root"), boot.locale, "workspace", (root) => {
+  createRoot(root).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+});

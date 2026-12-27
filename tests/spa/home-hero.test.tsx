@@ -280,8 +280,9 @@ describe("standalone home shell and redirect behavior", () => {
     expect(unauthenticatedRedirect("octocat", matchRoute("/dashboard/acme/repos"))).toBeNull();
   });
 
-  test("theme toggle flips dark/light on documentElement and persists localStorage", async () => {
+  test("theme toggle flips dark/light on documentElement and persists both storage keys", async () => {
     const { win, cleanup } = installDom("http://localhost/");
+    win.localStorage.removeItem("mstar-theme");
     win.localStorage.removeItem("mstar.dashboard.theme");
     const host = win.document.createElement("div");
     win.document.body.appendChild(host);
@@ -301,6 +302,7 @@ describe("standalone home shell and redirect behavior", () => {
         button.click();
       });
       expect(win.document.documentElement.dataset.theme).toBe("light");
+      expect(win.localStorage.getItem("mstar-theme")).toBe("light");
       expect(win.localStorage.getItem("mstar.dashboard.theme")).toBe("light");
       expect(button.getAttribute("aria-label")).toBe(
         t("en", "nav.themeToggleAria", { mode: "light", target: "dark" }),
@@ -309,11 +311,43 @@ describe("standalone home shell and redirect behavior", () => {
         button.click();
       });
       expect(win.document.documentElement.dataset.theme).toBe("dark");
+      expect(win.localStorage.getItem("mstar-theme")).toBe("dark");
       expect(win.localStorage.getItem("mstar.dashboard.theme")).toBe("dark");
     } finally {
       await act(async () => root.unmount());
+      win.localStorage.removeItem("mstar-theme");
       win.localStorage.removeItem("mstar.dashboard.theme");
       cleanup();
+    }
+  });
+
+  test("submitting the home locale switch writes the target locale to mstar-locale", async () => {
+    for (const [locale, expected] of [
+      ["en", "zh"],
+      ["zh_CN", "en"],
+    ] as const) {
+      const { win, cleanup } = installDom("http://localhost/");
+      win.localStorage.removeItem("mstar-locale");
+      const host = win.document.createElement("div");
+      win.document.body.appendChild(host);
+      const root = createRoot(host as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(<HomePage boot={{ ...GUEST_BOOT, locale }} />);
+        });
+        const form = win.document.querySelector(
+          'form[action="/dashboard/locale"]',
+        ) as unknown as HTMLFormElement;
+        expect(form).not.toBeNull();
+        await act(async () => {
+          form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        });
+        expect(win.localStorage.getItem("mstar-locale")).toBe(expected);
+      } finally {
+        await act(async () => root.unmount());
+        win.localStorage.removeItem("mstar-locale");
+        cleanup();
+      }
     }
   });
 });

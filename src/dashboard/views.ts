@@ -549,13 +549,14 @@ export const DASHBOARD_THEME_SCRIPT = `
 // apply the stored manual theme before first paint. Whitelist — unreadable
 // or invalid values stay unset and render dark (deterministic default).
 try {
-  const theme = localStorage.getItem("mstar.dashboard.theme");
+  const primary = localStorage.getItem("mstar-theme");
+  const theme = primary === "light" || primary === "dark" ? primary : localStorage.getItem("mstar.dashboard.theme");
   if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
 } catch {}
 `;
 
 /** Base64 SHA-256 of {@link DASHBOARD_THEME_SCRIPT}; pinned by a test. */
-export const DASHBOARD_THEME_SCRIPT_SHA256 = "DZ3jdF1yvZ4Av1dMMmPZDE4Tj18+2Bvt7OPZurlz7k0=";
+export const DASHBOARD_THEME_SCRIPT_SHA256 = "Fnyu79tJo8+CBmIIEzXq4F7Ek3+dwIdOI7KLzGUWR64=";
 
 function page(title: string, body: string, locale: Locale = "en"): string {
   return `<!doctype html>

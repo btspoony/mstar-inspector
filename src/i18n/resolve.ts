@@ -54,6 +54,11 @@ export function resolveLocale(request: Request): Locale {
   return "en";
 }
 
+export function hasExplicitLocaleCookie(request: Request): boolean {
+  const cookie = parseCookieHeader(request.headers.get("Cookie"))[LOCALE_COOKIE];
+  return isLocale(cookie);
+}
+
 /**
  * Set-Cookie value for the locale preference. Attribute set mirrors
  * session.ts serializeCookie (HttpOnly; Secure; SameSite=Lax) with
