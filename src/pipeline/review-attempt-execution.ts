@@ -4467,6 +4467,7 @@ export type FetchRepoBaseRulesInput = {
   env: Record<string, string>;
   secretValues: readonly string[];
   timeoutMs: (step: string) => number;
+  deadlineEpochMs: number;
 };
 
 export type FetchedRepoBaseRules = {
@@ -4489,7 +4490,11 @@ export async function fetchRepoBaseRules(
 ): Promise<FetchedRepoBaseRules | undefined> {
   try {
     const run = (command: ShellCommand, step: string) =>
-      sandbox.runCommand(command, { env: input.env, timeout: input.timeoutMs(step) });
+      sandbox.runCommand(command, {
+        env: input.env,
+        timeout: input.timeoutMs(step),
+        deadlineEpochMs: input.deadlineEpochMs,
+      });
 
     const base = await run(
       pullRequestBaseShaCommand(input.owner, input.repo, input.prNumber),
@@ -4515,9 +4520,8 @@ export async function fetchRepoBaseRules(
       );
       if (contentRun.exitCode !== 0) return undefined;
       const encoded = contentRun.stdout.replace(/\s+/g, "");
-      if (encoded.length === 0 || encoded.length > REPO_BASE_RULES_BASE64_MAX_CHARS) {
-        return undefined;
-      }
+      if (encoded.length === 0) continue;
+      if (encoded.length > REPO_BASE_RULES_BASE64_MAX_CHARS) return undefined;
       if (!REPO_BASE_RULES_BASE64_RE.test(encoded)) return undefined;
       const binary = atob(encoded);
       if (binary.length > REPO_BASE_RULES_MAX_BYTES) return undefined;
@@ -4527,9 +4531,9 @@ export async function fetchRepoBaseRules(
       const trimmed = decoded.trim();
       if (trimmed.length === 0) continue;
       const scrubbed = redactExactSecrets(redactSecrets(trimmed), input.secretValues);
-      const sanitized = sanitizeRepoBaseRulesForPrompt(scrubbed);
-      if (sanitized.length === 0) continue;
-      return { repoBaseRules: sanitized, repoBaseRulesPath: path };
+      const cleaned = sanitizeRepoBaseRulesForPrompt(scrubbed).trim();
+      if (cleaned.length === 0) continue;
+      return { repoBaseRules: cleaned, repoBaseRulesPath: path };
     }
     return undefined;
   } catch {
@@ -5414,6 +5418,7 @@ async function preparePhase(
     secretValues: [token, ...progress.secretValues],
     timeoutMs: (step) =>
       boundedStepTimeout(fetchDeadlineMs, EXEC_TIMEOUT_GIT_MS, step, "preparation"),
+    deadlineEpochMs: fetchDeadlineMs,
   });
   const diffSize = parseNumstatSize(numstat.stdout, diffFileState === "empty");
   observedChangedLines = diffSize?.changedLines ?? null;

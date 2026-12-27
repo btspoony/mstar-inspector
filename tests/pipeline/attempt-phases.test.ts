@@ -721,14 +721,23 @@ describe("prepareAttempt", () => {
     const sizeFirst = repoBaseRulesSizeCommand(TEST_OWNER, TEST_REPO, ".mstar-inspector.md", baseSha);
     const contentFirst = repoBaseRulesContentCommand(TEST_OWNER, TEST_REPO, ".mstar-inspector.md", baseSha);
     const originalRun = h.fakeSandbox.runCommand;
-    const issued: Array<{ cmd: string; timeout: number | undefined; at: number }> = [];
+    const issued: Array<{
+      cmd: string;
+      timeout: number | undefined;
+      deadlineEpochMs: number | undefined;
+      at: number;
+    }> = [];
     await withFrozenClock(async (clock) => {
       const roundStart = clock.now;
       h.fakeSandbox.runCommand = async (cmd, opts) => {
         if (cmd === baseShaCmd || cmd === sizeFirst || cmd === contentFirst) {
+          const options = opts as
+            | { timeout?: number; deadlineEpochMs?: number }
+            | undefined;
           issued.push({
             cmd,
-            timeout: (opts as { timeout?: number } | undefined)?.timeout,
+            timeout: options?.timeout,
+            deadlineEpochMs: options?.deadlineEpochMs,
             at: clock.now,
           });
         }
@@ -757,6 +766,7 @@ describe("prepareAttempt", () => {
       const aggregateDeadline = roundStart + EXEC_TIMEOUT_GIT_MS;
       for (const call of issued) {
         expect(call.at + (call.timeout ?? Number.NaN)).toBe(aggregateDeadline);
+        expect(call.deadlineEpochMs).toBe(aggregateDeadline);
       }
       expect(step.prepared.reviewPolicy).toMatchObject({
         repoBaseRules: "base rules",

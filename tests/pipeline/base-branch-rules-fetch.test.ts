@@ -8,7 +8,10 @@ import {
 } from "../../src/pipeline/gitops";
 import { fetchRepoBaseRules } from "../../src/pipeline/review-attempt-execution";
 import { REDACTED } from "../../src/pipeline/redact";
-import { REPO_BASE_RULES_MAX_CHARS } from "../../packages/shared/src/review-rules";
+import {
+  parseReviewPolicyInput,
+  REPO_BASE_RULES_MAX_CHARS,
+} from "../../packages/shared/src/review-rules";
 import type { ReviewSandbox } from "../../src/pipeline/sandbox";
 
 const OWNER = "acme";
@@ -17,6 +20,7 @@ const PR_NUMBER = 42;
 const BASE_SHA = "b".repeat(40);
 const ENV = { GH_TOKEN: "ghs_installation_token" };
 const TIMEOUT_MS = 4_321;
+const DEADLINE_EPOCH_MS = 1_900_000_000_000;
 
 const BASE_SHA_CMD = pullRequestBaseShaCommand(OWNER, REPO, PR_NUMBER);
 const SIZE_FIRST = repoBaseRulesSizeCommand(OWNER, REPO, ".mstar-inspector.md", BASE_SHA);
@@ -25,7 +29,12 @@ const SIZE_SECOND = repoBaseRulesSizeCommand(OWNER, REPO, ".github/mstar-inspect
 const CONTENT_SECOND = repoBaseRulesContentCommand(OWNER, REPO, ".github/mstar-inspector.md", BASE_SHA);
 
 type Answer = { stdout?: string; stderr?: string; exitCode?: number };
-type Call = { cmd: string; opts: { env?: Record<string, string>; timeout?: number } | undefined };
+type Call = {
+  cmd: string;
+  opts:
+    | { env?: Record<string, string>; timeout?: number; deadlineEpochMs?: number }
+    | undefined;
+};
 
 const b64 = (value: string | Uint8Array): string => Buffer.from(value).toString("base64");
 
@@ -49,6 +58,7 @@ function harness(handler: (cmd: string, index: number) => Answer | Promise<Answe
     env: ENV,
     secretValues: ["exact-secret-value-xyz"],
     timeoutMs: () => TIMEOUT_MS,
+    deadlineEpochMs: DEADLINE_EPOCH_MS,
   });
   return { calls, result };
 }
@@ -86,8 +96,74 @@ describe("fetchRepoBaseRules", () => {
     expect(calls[1]!.cmd).toContain(`ref=${BASE_SHA}`);
     expect(calls[2]!.cmd).toContain(`ref=${BASE_SHA}`);
     for (const call of calls) {
-      expect(call.opts).toEqual({ env: ENV, timeout: TIMEOUT_MS });
+      expect(call.opts).toEqual({
+        env: ENV,
+        timeout: TIMEOUT_MS,
+        deadlineEpochMs: DEADLINE_EPOCH_MS,
+      });
     }
+  });
+
+  test("falls through when the first allowlisted path is a 0-byte file with empty content", async () => {
+    const { calls, result } = harness(
+      filesHandler({
+        ".mstar-inspector.md": { size: { stdout: "0\n" }, content: { stdout: "" } },
+        ".github/mstar-inspector.md": {
+          size: { stdout: "10\n" },
+          content: { stdout: b64("second ok\n") },
+        },
+      }),
+    );
+
+    expect(await result).toEqual({
+      repoBaseRules: "second ok",
+      repoBaseRulesPath: ".github/mstar-inspector.md",
+    });
+    expect(calls.map((call) => call.cmd)).toEqual([
+      BASE_SHA_CMD,
+      SIZE_FIRST,
+      CONTENT_FIRST,
+      SIZE_SECOND,
+      CONTENT_SECOND,
+    ]);
+    for (const call of calls) {
+      expect(call.opts).toEqual({
+        env: ENV,
+        timeout: TIMEOUT_MS,
+        deadlineEpochMs: DEADLINE_EPOCH_MS,
+      });
+    }
+  });
+
+  test("skips content that sanitizes to blank and only returns parseReviewPolicyInput-valid rules", async () => {
+    const blankOnly = harness(
+      filesHandler({
+        ".mstar-inspector.md": { size: { stdout: "3\n" }, content: { stdout: b64("\x00 \x00") } },
+      }),
+    );
+    expect(await blankOnly.result).toBeUndefined();
+
+    const blankThenValid = harness(
+      filesHandler({
+        ".mstar-inspector.md": { size: { stdout: "3\n" }, content: { stdout: b64("\x00 \x00") } },
+        ".github/mstar-inspector.md": {
+          size: { stdout: "9\n" },
+          content: { stdout: b64("  next ok\n") },
+        },
+      }),
+    );
+    const fetched = await blankThenValid.result;
+    if (fetched === undefined) throw new Error("expected second path rules");
+    expect(fetched).toEqual({
+      repoBaseRules: "next ok",
+      repoBaseRulesPath: ".github/mstar-inspector.md",
+    });
+    expect(
+      parseReviewPolicyInput({
+        repoBaseRules: fetched.repoBaseRules,
+        repoBaseRulesPath: fetched.repoBaseRulesPath,
+      }),
+    ).toEqual({ ok: true, value: fetched });
   });
 
   test("tries .mstar-inspector.md then .github/mstar-inspector.md and the first non-empty path wins", async () => {
