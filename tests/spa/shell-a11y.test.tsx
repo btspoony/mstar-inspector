@@ -44,6 +44,10 @@ describe("dashboard shell accessibility", () => {
       const landmarks = win.document.querySelectorAll('[role="navigation"]');
       expect(landmarks).toHaveLength(1);
       expect(landmarks[0]?.getAttribute("aria-label")).toBe(t("en", "nav.primary"));
+      const groupLabels = [...landmarks[0]?.querySelectorAll('[data-slot="sidebar-group-label"]') ?? []].map(
+        (node) => node.textContent,
+      );
+      expect(groupLabels).toEqual(["Review", "Configure"]);
 
       const header = win.document.querySelector("header");
       expect(header?.className).toContain("h-11");
@@ -110,7 +114,7 @@ describe("dashboard shell accessibility", () => {
     }
   });
 
-  test("hovering Members warms the route chunk, never a member read", async () => {
+  test("the sidebar has no standalone Members link while the PR Queue entry prefetches no member read", async () => {
     const realFetch = globalThis.fetch;
     const requested: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -123,8 +127,13 @@ describe("dashboard shell accessibility", () => {
     const root = createRoot(container as unknown as Element);
     try {
       await act(async () => root.render(shell("/dashboard/acme/apps")));
-      const link = [...container.querySelectorAll("a")].find(
-        (anchor) => anchor.getAttribute("href") === "/dashboard/acme/members",
+      expect(
+        [...container.querySelectorAll("a")].some(
+          (anchor) => anchor.getAttribute("href") === "/dashboard/acme/members",
+        ),
+      ).toBe(false);
+      const link = [...container.querySelectorAll('[data-slot="sidebar-content"] a')].find(
+        (anchor) => anchor.getAttribute("href") === "/dashboard/acme/prs",
       );
       expect(link).toBeDefined();
       jest.useFakeTimers();
@@ -196,7 +205,18 @@ describe("dashboard shell accessibility", () => {
       expect(dialog()).not.toBeNull();
       expect(dialog()?.getAttribute("data-state")).toBe("open");
       expect(trigger()?.getAttribute("aria-expanded")).toBe("true");
-      expect(dialog()?.querySelector(`nav[aria-label="${t("en", "nav.primary")}"]`)).not.toBeNull();
+      expect(dialog()?.querySelector(`nav[aria-label="${t("en", "nav.mobileNavigation")}"]`)).not.toBeNull();
+      const navLabels = [
+        ...win.document.querySelectorAll("nav[aria-label], [role='navigation'][aria-label]"),
+      ].map((node) => node.getAttribute("aria-label"));
+      for (const label of [
+        t("en", "nav.primary"),
+        t("en", "nav.mobileNavigation"),
+        t("en", "nav.breadcrumbLabel"),
+      ]) {
+        expect(navLabels).toContain(label);
+      }
+      expect(new Set(navLabels).size).toBe(navLabels.length);
 
       const reposLink = [...(dialog()?.querySelectorAll("nav a") ?? [])].find(
         (node) => node.getAttribute("href") === "/dashboard/acme/repos",

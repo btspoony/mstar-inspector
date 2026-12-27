@@ -392,6 +392,7 @@ import {
   RESERVED_WORKSPACE_SLUGS,
   WORKSPACE_FAMILY_SEGMENTS,
   matchSpaRoute,
+  prsHomePath,
   reposHomePath,
   wantsHtml,
 } from "../spa/routes";
@@ -721,14 +722,24 @@ export async function signedInLanding(
   preferredWorkspaceId?: string | null,
 ): Promise<string> {
   const extras = boot ?? (await workspaceBoot(env, login));
-  if (extras.workspaceRef !== undefined) return reposHomePath(extras.workspaceRef);
+  if (extras.workspaceRef !== undefined) {
+    const role =
+      extras.memberships.find((m) => m.id === extras.workspaceRef)?.role ??
+      extras.access?.role ??
+      null;
+    return canManageRole(role) ? prsHomePath(extras.workspaceRef) : reposHomePath(extras.workspaceRef);
+  }
   if (extras.needsWorkspace === true) return DASHBOARD_MOUNT;
   if (preferredWorkspaceId) {
     const preferred = extras.memberships.find((m) => m.id === preferredWorkspaceId);
-    if (preferred !== undefined) return reposHomePath(preferred.id);
+    if (preferred !== undefined) {
+      return canManageRole(preferred.role) ? prsHomePath(preferred.id) : reposHomePath(preferred.id);
+    }
   }
   const first = extras.memberships[0];
-  if (first !== undefined) return reposHomePath(first.id);
+  if (first !== undefined) {
+    return canManageRole(first.role) ? prsHomePath(first.id) : reposHomePath(first.id);
+  }
   console.warn(JSON.stringify({ event: "dashboard_landing", reason: "no_sole_workspace" }));
   return DASHBOARD_MOUNT;
 }

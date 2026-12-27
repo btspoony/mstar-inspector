@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { Menu, Moon, Sun } from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Sun } from "lucide-react";
 import { Button, Sheet, SheetTrigger, SidebarInset, SidebarProvider } from "@design-system";
 import { t } from "../i18n";
 import type { SpaBoot } from "./boot";
@@ -9,10 +9,23 @@ import { SupportNotice } from "./components/SupportNotice";
 import { TopUpCreditsModal } from "./components/TopUpCreditsModal";
 import type { FlashKind } from "./flash";
 import { PageNotice } from "./pages/PageNotice";
+import { parsePullRequestList, scopedPullRequestsUrl } from "./pages/data";
 import { documentFaceOf, pageDocumentTitle } from "./document-title";
 import { matchSpaRoute, workspaceRefOf } from "./routes";
-import { clearQueryCache } from "./query-cache";
-import { buildNavbarModel, buildSidebarModel, buildWorkspaceSwitcherModel } from "./shell";
+import { cachedApiJson, clearQueryCache } from "./query-cache";
+import {
+  buildBreadcrumbModel,
+  buildNavbarModel,
+  buildSidebarModel,
+  buildWorkspaceSwitcherModel,
+  countLiveReviewing,
+  LOCATION_UPDATED_EVENT,
+  PULL_REQUESTS_UPDATED_EVENT,
+  workspaceMembershipForRef,
+} from "./shell";
+import { isShortcutSuppressed } from "./shortcuts";
+import { spaClick } from "./spa-click";
+import { apiBase } from "./workspace-base";
 import { rememberLocaleChoice } from "./locale-sync";
 import { effectiveTheme, persistTheme, type Theme } from "./theme";
 import { WorkspaceBillingProvider } from "./workspace-billing";
@@ -47,7 +60,84 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const flashNotice = flash === null ? null : FLASH_NOTICE[flash];
   const [theme, setTheme] = useState<Theme>(effectiveTheme);
   const [navOpen, setNavOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [search, setSearch] = useState(() => (typeof window === "undefined" ? "" : window.location.search));
+  const [reviewingCount, setReviewingCount] = useState(0);
   const openedPathname = useRef(pathname);
+
+  const workspaceRef = workspaceRefOf(pathname);
+  const membership = workspaceMembershipForRef(
+    { ...boot, memberships },
+    workspaceRef ?? boot.workspaceRef ?? null,
+  );
+  const canManage = membership?.role === "owner" || membership?.role === "admin";
+  const listUrl = scopedPullRequestsUrl(apiBase(pathname), { kind: "workspace" });
+  const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search);
+  const collapseLabel = t(
+    boot.locale,
+    sidebarCollapsed ? "nav.expandSidebar" : "nav.collapseSidebar",
+  );
+
+  useEffect(() => {
+    const onLocationChange = () => setSearch(window.location.search);
+    setSearch(window.location.search);
+    window.addEventListener("popstate", onLocationChange);
+    window.addEventListener(LOCATION_UPDATED_EVENT, onLocationChange);
+    return () => {
+      window.removeEventListener("popstate", onLocationChange);
+      window.removeEventListener(LOCATION_UPDATED_EVENT, onLocationChange);
+    };
+  }, [pathname]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "[" ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isShortcutSuppressed(event.target)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setSidebarCollapsed((collapsed) => !collapsed);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    setReviewingCount(0);
+    if (!canManage) return;
+    let active = true;
+    let stamp = 0;
+    const read = (force: boolean) => {
+      const mine = ++stamp;
+      const url = scopedPullRequestsUrl(apiBase(), { kind: "workspace" });
+      cachedApiJson<unknown>(url, force ? { force: true } : {}).promise.then(
+        (data) => {
+          if (!active || mine !== stamp) return;
+          const parsed = parsePullRequestList(data);
+          if (parsed !== null) setReviewingCount(countLiveReviewing(parsed.rows));
+        },
+        () => {
+          // A transient failure or 403 never zeroes a live indicator; only
+          // workspace change or losing canManage (effect re-run) resets it.
+        },
+      );
+    };
+    read(false);
+    const onRefresh = () => read(true);
+    window.addEventListener(PULL_REQUESTS_UPDATED_EVENT, onRefresh);
+    window.addEventListener("popstate", onRefresh);
+    return () => {
+      active = false;
+      stamp += 1;
+      window.removeEventListener(PULL_REQUESTS_UPDATED_EVENT, onRefresh);
+      window.removeEventListener("popstate", onRefresh);
+    };
+  }, [canManage, listUrl]);
 
   function onNavOpenChange(open: boolean): void {
     if (open) openedPathname.current = window.location.pathname;
@@ -92,9 +182,9 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           >
             {t(boot.locale, "nav.skipToContent")}
           </a>
-          <AppSidebar model={sidebar} />
+          <AppSidebar model={{ ...sidebar, reviewingCount }} collapsed={sidebarCollapsed} />
           <AppSidebarSheet
-            model={sidebar}
+            model={{ ...sidebar, reviewingCount }}
             onNavigate={() => setNavOpen(false)}
             onCloseAutoFocus={(event) => {
               if (openedPathname.current === window.location.pathname) return;
@@ -109,23 +199,87 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
             tabIndex={-1}
             className="h-svh overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset print:h-auto print:overflow-visible"
           >
-            <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-(--border-subtle) bg-(--surface-shell) px-4">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+            <header className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-(--border-subtle) bg-(--surface-shell) px-2 sm:gap-2 sm:px-4">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
                 <SheetTrigger asChild>
                   <Button
                     type="button"
                     variant="ghost"
-                    size="icon"
-                    className="md:hidden"
+                    size="icon-sm"
+                    className="shrink-0 md:hidden"
                     aria-label={t(boot.locale, "nav.menuTrigger")}
                   >
                     <Menu aria-hidden="true" />
                   </Button>
                 </SheetTrigger>
-                <WorkspaceSwitcher model={switcher} boot={boot} />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  data-slot="sidebar-collapse-toggle"
+                  className="hidden shrink-0 md:inline-flex"
+                  aria-label={collapseLabel}
+                  aria-expanded={!sidebarCollapsed}
+                  title={`${collapseLabel} ([)`}
+                  onClick={() => setSidebarCollapsed((open) => !open)}
+                >
+                  {sidebarCollapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
+                </Button>
+                <div className="w-20 min-w-0 shrink sm:w-32 md:w-28 lg:w-48 xl:w-64 [&_button]:w-full [&_button]:max-w-full">
+                  <WorkspaceSwitcher model={switcher} boot={boot} />
+                </div>
+                <nav
+                  data-slot="topbar-breadcrumb"
+                  aria-label={t(boot.locale, "nav.breadcrumbLabel")}
+                  className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm"
+                >
+                  {breadcrumb.map((segment, index) => (
+                    <Fragment key={`${segment.label}-${index}`}>
+                      {index > 0 ? (
+                        <span aria-hidden="true" className="shrink-0 text-(--text-faint)">
+                          /
+                        </span>
+                      ) : null}
+                      {segment.href ? (
+                        <a
+                          href={segment.href}
+                          onClick={(event) => spaClick(segment.href ?? "", event)}
+                          className="min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+                        >
+                          {segment.label}
+                        </a>
+                      ) : (
+                        <span
+                          aria-current={segment.current ? "page" : undefined}
+                          className="min-w-0 truncate font-medium text-(--text-primary)"
+                        >
+                          {segment.label}
+                        </span>
+                      )}
+                    </Fragment>
+                  ))}
+                </nav>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <Button type="button" variant="ghost" size="sm" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
+              <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
+                {canManage && reviewingCount > 0 ? (
+                  <span
+                    data-slot="reviewing-pulse"
+                    title={t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
+                    className="inline-flex max-w-24 shrink-0 items-center gap-1 text-xs text-(--tone-accent-fg) sm:max-w-none sm:gap-1.5"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-accent-solid) motion-reduce:animate-none"
+                    />
+                    <span className="truncate tabular-nums sm:hidden">
+                      {t(boot.locale, "nav.reviewingShort", { count: reviewingCount })}
+                    </span>
+                    <span className="hidden truncate tabular-nums sm:inline">
+                      {t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
+                    </span>
+                  </span>
+                ) : null}
+                <Button type="button" variant="ghost" size="sm" className="px-1.5 has-[>svg]:px-1.5 sm:px-3 sm:has-[>svg]:px-2.5" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
                 <form
@@ -135,17 +289,18 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
                 >
                   <input type="hidden" name="locale" value={navbar.languageTarget} />
-                  <Button type="submit" variant="ghost" size="sm">
+                  <Button type="submit" variant="ghost" size="sm" className="px-1.5 text-xs sm:px-3 sm:text-sm">
                     {navbar.languageLabel}
                   </Button>
                 </form>
                 {navbar.accountLabel ? (
-                  <span className="hidden max-w-48 truncate text-sm text-muted-foreground sm:inline">{navbar.accountLabel}</span>
+                  <span className="hidden max-w-48 truncate text-sm text-muted-foreground xl:inline">{navbar.accountLabel}</span>
                 ) : null}
                 {boot.login ? (
-                  <Button asChild variant="ghost" size="sm">
-                    <a href="/dashboard/logout" onClick={() => clearQueryCache()}>
-                      {navbar.logoutLabel}
+                  <Button asChild variant="ghost" size="sm" className="px-1.5 has-[>svg]:px-1.5 sm:px-3 sm:has-[>svg]:px-2.5">
+                    <a href="/dashboard/logout" aria-label={navbar.logoutLabel} onClick={() => clearQueryCache()}>
+                      <LogOut aria-hidden="true" className="sm:hidden" />
+                      <span className="hidden sm:inline">{navbar.logoutLabel}</span>
                     </a>
                   </Button>
                 ) : null}
@@ -156,7 +311,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
               <div
                 id="content"
                 tabIndex={-1}
-                className={`mx-auto w-full outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset ${!proseFace && (page === "repos" || page === "apps" || page === "members" || page === "bots") ? "max-w-[1200px]" : "max-w-[960px]"}`}
+                className={`mx-auto w-full outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) focus-visible:ring-inset ${!proseFace && (page === "repos" || page === "apps" || page === "members" || page === "bots" || page === "prs" || page === "insights") ? "max-w-[1200px]" : "max-w-[960px]"}`}
               >
                 <SupportNotice boot={boot} pathname={pathname} />
                 {flashNotice ? (

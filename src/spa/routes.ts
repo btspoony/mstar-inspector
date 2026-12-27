@@ -21,6 +21,8 @@ export const SPA_PAGES = [
   "bot-detail",
   "bots",
   "onboarding",
+  "prs",
+  "insights",
 ] as const;
 export type SpaPageId = (typeof SPA_PAGES)[number];
 /**
@@ -31,6 +33,8 @@ export type SpaPageId = (typeof SPA_PAGES)[number];
 export type SpaRoute =
   | { page: "home"; pathname: string }
   | { page: "repos"; pathname: string; workspaceRef: string; targetId?: string }
+  | { page: "prs"; pathname: string; workspaceRef: string }
+  | { page: "insights"; pathname: string; workspaceRef: string }
   | { page: "apps"; pathname: string; workspaceRef: string }
   | { page: "members"; pathname: string; workspaceRef: string }
   | { page: "settings"; pathname: string; workspaceRef: string }
@@ -71,6 +75,8 @@ export const WORKSPACE_FAMILY_SEGMENTS = [
   "review-bots",
   "bots",
   "onboarding",
+  "prs",
+  "insights",
 ] as const;
 const WORKSPACE_REF_PATH = new RegExp(
   `^/dashboard/([^/]+)/(?:${WORKSPACE_FAMILY_SEGMENTS.join("|")})(?:/|$)`,
@@ -95,6 +101,8 @@ export function replaceWorkspaceRef(pathname: string, nextRef: string): string |
 }
 const APP_DETAIL_PATH = /^\/dashboard\/apps\/([^/]+)$/;
 const WORKSPACE_REPOS_PATH = /^\/dashboard\/([^/]+)\/repos$/;
+const WORKSPACE_PRS_PATH = /^\/dashboard\/([^/]+)\/prs$/;
+const WORKSPACE_INSIGHTS_PATH = /^\/dashboard\/([^/]+)\/insights$/;
 const WORKSPACE_REPOS_DETAIL_PATH = /^\/dashboard\/([^/]+)\/repos\/([^/]+)$/;
 const WORKSPACE_APPS_PATH = /^\/dashboard\/([^/]+)\/apps$/;
 const WORKSPACE_BOTS_PATH = /^\/dashboard\/([^/]+)\/bots$/;
@@ -115,9 +123,13 @@ const WORKSPACE_APP_BOT_PATH = /^\/dashboard\/([^/]+)\/apps\/([^/]+)\/bot$/;
  * could decide.
  */
 export const DASHBOARD_ROOT_PATHS: ReadonlySet<string> = new Set(["/dashboard", "/dashboard/apps"]);
-/** The repository overview of `ref` — the landing every root request resolves to. */
+/** The repository overview of `ref` — `reposHomePath` stays the plain-member landing. */
 export function reposHomePath(ref: string): string {
   return `/dashboard/${ref}/repos`;
+}
+/** The workspace PR queue of `ref` — the manager landing. */
+export function prsHomePath(ref: string): string {
+  return `/dashboard/${ref}/prs`;
 }
 const RETIRED_TARGETS_LIST_PATH = /^\/dashboard\/([^/]+)\/targets$/;
 const RETIRED_TARGETS_DETAIL_PATH = /^\/dashboard\/([^/]+)\/targets\/([^/]+)$/;
@@ -189,6 +201,8 @@ export function matchSpaRoute(pathname: string): SpaRoute | null {
   const workspaceRef = workspaceRefOf(pathname);
   if (workspaceRef !== null) {
     if (WORKSPACE_REPOS_PATH.test(pathname)) return { page: "repos", pathname, workspaceRef };
+    if (WORKSPACE_PRS_PATH.test(pathname)) return { page: "prs", pathname, workspaceRef };
+    if (WORKSPACE_INSIGHTS_PATH.test(pathname)) return { page: "insights", pathname, workspaceRef };
     if (WORKSPACE_APPS_PATH.test(pathname)) return { page: "apps", pathname, workspaceRef };
     if (WORKSPACE_BOTS_PATH.test(pathname)) return { page: "bots", pathname, workspaceRef };
     if (WORKSPACE_MEMBERS_PATH.test(pathname)) return { page: "members", pathname, workspaceRef };

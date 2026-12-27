@@ -8,7 +8,7 @@ import { SettingsRow } from "../components/SettingsRow";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
 import { matchSpaRoute, workspaceRefOf } from "../routes";
-import { workspaceMembershipForRef } from "../shell";
+import { LOCATION_UPDATED_EVENT, workspaceMembershipForRef } from "../shell";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { useLiveMemberships } from "../workspace-memberships";
@@ -18,8 +18,9 @@ import { WorkspaceNameCard } from "./SettingsPage";
 import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 import { WorkspaceMcpTokensRow } from "./WorkspaceMcpTokensRow";
 import { WorkspaceRerunBadgeRow } from "./WorkspaceRerunBadgeRow";
+import { MembersPage } from "./MembersPage";
 
-export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration";
+export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration" | "members";
 
 // Mirror pure validation bounds/rules from src/store/workspace-bot-pr-policy.ts
 // to avoid importing the store module into tsconfig.spa.json.
@@ -389,6 +390,7 @@ function canonicalizeTabSearch(activeTab: WorkspaceSettingsTab): void {
     "",
     `${window.location.pathname}?${params.toString()}${window.location.hash}`,
   );
+  window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
 }
 
 export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
@@ -399,8 +401,8 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   const canManage = isOwner || membership?.role === "admin";
   const allowedTabs: readonly WorkspaceSettingsTab[] =
     boot.deploymentMode !== "self-hosted" && membership !== null && membership.planId !== "unlimited"
-      ? ["plan-usage", "billing", "configuration"]
-      : ["plan-usage", "configuration"];
+      ? ["plan-usage", "billing", "configuration", "members"]
+      : ["plan-usage", "configuration", "members"];
   const allowedRef = useRef(allowedTabs);
   allowedRef.current = allowedTabs;
   const [tab, setTab] = useState<WorkspaceSettingsTab>(() =>
@@ -440,6 +442,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
         "",
         `${window.location.pathname}${nextSearch}${window.location.hash}`,
       );
+      window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
     }
     setTab(nextTab);
   }
@@ -450,7 +453,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
       <Tabs value={activeTab} onValueChange={selectTab} className="gap-(--spacing-4)">
         <TabsList
           variant="line"
-          className="group-data-[orientation=horizontal]/tabs:h-10 w-full justify-start gap-4 border-b border-(--border-subtle) p-0"
+          className="group-data-[orientation=horizontal]/tabs:h-auto sm:group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 flex-wrap justify-start gap-2 overflow-x-auto border-b border-(--border-subtle) p-0 sm:flex-nowrap sm:gap-4"
         >
           <TabsTrigger value="plan-usage">
             {t(boot.locale, boot.deploymentMode === "self-hosted" ? "workspace.usageHeading" : "workspace.tabPlanUsage")}
@@ -459,6 +462,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
             <TabsTrigger value="billing">{t(boot.locale, "workspace.tabBilling")}</TabsTrigger>
           ) : null}
           <TabsTrigger value="configuration">{t(boot.locale, "workspace.tabConfiguration")}</TabsTrigger>
+          <TabsTrigger value="members">{t(boot.locale, "workspace.tabMembers")}</TabsTrigger>
         </TabsList>
         <TabsContent value="plan-usage" forceMount>
           {isActivated("plan-usage") ? (
@@ -542,6 +546,9 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
               )}
             </div>
           ) : null}
+        </TabsContent>
+        <TabsContent value="members" forceMount>
+          {isActivated("members") ? <MembersPage key={ref ?? ""} boot={boot} embedded /> : null}
         </TabsContent>
       </Tabs>
     </div>

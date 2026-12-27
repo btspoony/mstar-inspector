@@ -47,6 +47,12 @@ const WorkspaceSettingsPage = lazy(() =>
     default: module.WorkspaceSettingsPage,
   })),
 );
+const PrQueuePage = lazy(() =>
+  import("./pages/PrQueuePage").then((module) => ({ default: module.PrQueuePage })),
+);
+const InsightsPage = lazy(() =>
+  import("./pages/InsightsPage").then((module) => ({ default: module.InsightsPage })),
+);
 
 export function DashboardPage({ route, boot }: { route: ClientRoute; boot: SpaBoot }) {
   return (
@@ -72,6 +78,10 @@ function Page({ route, boot }: { route: ClientRoute; boot: SpaBoot }) {
       ) : (
         <TargetsPage boot={boot} />
       );
+    case "prs":
+      return <PrQueuePage boot={boot} />;
+    case "insights":
+      return <InsightsPage boot={boot} />;
     case "apps":
       return <AppsPage boot={boot} />;
     case "members":

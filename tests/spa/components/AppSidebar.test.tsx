@@ -11,7 +11,13 @@ import { t } from "../../../src/i18n";
 import type { SpaBoot } from "../../../src/spa/boot";
 import { installDom } from "../dom";
 
-const model: SidebarModel = { brand: "Brand", brandHref: "/dashboard", navLabel: "Nav", items: [] };
+const model: SidebarModel = {
+  brand: "Brand",
+  brandHref: "/dashboard",
+  navLabel: "Nav",
+  mobileNavLabel: "Mobile nav",
+  items: [],
+};
 
 const render = (sidebar: SidebarModel) =>
   renderToStaticMarkup(
@@ -100,20 +106,25 @@ describe("AppSidebar platform-operations entry", () => {
 });
 
 describe("product nav containment (I-000253)", () => {
-  test("the nav is the five product items, with no group label of any kind", async () => {
+  test("the nav is the grouped product items in Review and Configure order, with no standalone Members", async () => {
     const { container, cleanup } = await mountSidebar(operatorModel);
     try {
       const labels = [...container.querySelectorAll('[data-slot="sidebar-content"] [data-slot="sidebar-menu-button"]')].map(
         (button) => button.textContent,
       );
       expect(labels).toEqual([
+        t("en", "nav.prs"),
+        t("en", "nav.insights"),
         t("en", "nav.targets"),
-        t("en", "nav.apps"),
         t("en", "nav.bots"),
-        t("en", "nav.members"),
+        t("en", "nav.apps"),
         t("en", "nav.settings"),
       ]);
-      expect(container.querySelectorAll('[data-slot="sidebar-group-label"]')).toHaveLength(0);
+      expect(labels).toEqual(["PR Queue", "Insights", "Repositories", "Bots", "Apps", "Settings"]);
+      const groupLabels = [...container.querySelectorAll('[data-slot="sidebar-group-label"]')].map(
+        (label) => label.textContent,
+      );
+      expect(groupLabels).toEqual(["Review", "Configure"]);
     } finally {
       await cleanup();
     }

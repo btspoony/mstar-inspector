@@ -1,5 +1,5 @@
 import type { MouseEvent } from "react";
-import { Bot, FolderGit2, LayoutGrid, Settings, ShieldCheck, Users } from "lucide-react";
+import { Bot, ChartLine, FolderGit2, GitPullRequest, LayoutGrid, Settings, ShieldCheck } from "lucide-react";
 import { t } from "../../i18n";
 import { formatCreditMicros } from "../pages/data";
 import { deriveAllowanceSummary } from "../pages/workspace-plan-usage-model";
@@ -15,6 +15,7 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
+  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
@@ -25,7 +26,14 @@ import { prefetchApiJson } from "../query-cache";
 import { spaClick } from "../spa-click";
 import styles from "./logo.module.css";
 
-const NAV_ICONS = { repos: FolderGit2, apps: LayoutGrid, bots: Bot, members: Users, settings: Settings } as const;
+const NAV_ICONS = {
+  prs: GitPullRequest,
+  insights: ChartLine,
+  repos: FolderGit2,
+  apps: LayoutGrid,
+  bots: Bot,
+  settings: Settings,
+} as const;
 
 /** The reads each nav destination opens with; hover warms only reads that resolve through the cache. */
 const NAV_DATA: Record<string, readonly string[]> = {
@@ -35,10 +43,11 @@ const NAV_DATA: Record<string, readonly string[]> = {
 };
 
 const PAGE_CHUNKS: Record<string, () => Promise<unknown>> = {
+  prs: () => import("../pages/AppPullRequestsTab"),
+  insights: () => import("../pages/AppInsightsTab"),
   repos: () => import("../pages/TargetsPage"),
   apps: () => import("../pages/AppsPage"),
   bots: () => import("../pages/BotsPage"),
-  members: () => import("../pages/MembersPage"),
   settings: () => import("../pages/WorkspaceSettingsPage"),
 };
 
@@ -171,14 +180,25 @@ export function MobileTopUpStrip() {
   );
 }
 
-function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate?: () => void }) {
+function SidebarNavBody({
+  model,
+  onNavigate,
+  collapsed = false,
+}: {
+  model: SidebarModel;
+  onNavigate?: () => void;
+  collapsed?: boolean;
+}) {
   const pillModel = useTopUpPillModel(onNavigate);
+  const groups: Array<{ id: string; label: string | null; items: SidebarModel["items"] }> =
+    model.groups ?? [{ id: "all", label: null, items: model.items }];
   return (
     <>
-      <SidebarHeader className="border-b border-sidebar-border p-3">
+      <SidebarHeader className={`border-b border-sidebar-border ${collapsed ? "p-2" : "p-3"}`}>
         <a
-          className="flex items-center gap-2 rounded-sm px-2 py-1 text-sidebar-foreground no-underline outline-none transition-[color,background-color] duration-(--duration-base) ease-(--ease-in-out) hover:bg-sidebar-accent/40 hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+          className={`flex items-center gap-2 rounded-sm px-2 py-1 text-sidebar-foreground no-underline outline-none transition-[color,background-color] duration-(--duration-base) ease-(--ease-in-out) hover:bg-sidebar-accent/40 hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring ${collapsed ? "justify-center px-0" : ""}`}
           href={model.brandHref}
+          title={collapsed ? model.brand : undefined}
           onClick={(event) => {
             closeOnNavigate(event, onNavigate);
             spaClick(model.brandHref, event);
@@ -187,46 +207,69 @@ function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate
           onFocus={() => prefetchDestination(model.brandHref)}
         >
           <Logo />
-          <span className="truncate text-sm font-semibold tracking-tight">{model.brand}</span>
+          <span className={collapsed ? "sr-only tracking-tight" : "truncate text-sm font-semibold tracking-tight"}>
+            {model.brand}
+          </span>
         </a>
       </SidebarHeader>
       <SidebarContent>
-        <SidebarGroup className="p-3">
-          <SidebarGroupContent>
-            <SidebarMenu>
-              {model.items.map((item) => {
-                const Icon = NAV_ICONS[item.href.split("/").pop() as keyof typeof NAV_ICONS];
-                return (
-                  <SidebarMenuItem key={item.href}>
-                    <SidebarMenuButton
-                      asChild
-                      isActive={item.current}
-                      tooltip={item.label}
-                      className="relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-fg) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--tone-accent-fg)"
-                    >
-                      <a
-                        href={item.href}
-                        aria-current={item.current ? "page" : undefined}
-                        onClick={(event) => {
-                          closeOnNavigate(event, onNavigate);
-                          spaClick(item.href, event);
-                        }}
-                        onMouseEnter={() => prefetchDestination(item.href)}
-                        onFocus={() => prefetchDestination(item.href)}
+        {groups.map((group) => (
+          <SidebarGroup key={group.id} className={collapsed ? "px-1 py-2" : "p-2"}>
+            {group.label !== null ? (
+              <SidebarGroupLabel className={collapsed ? "sr-only" : "text-xs text-(--text-muted)"}>
+                {group.label}
+              </SidebarGroupLabel>
+            ) : null}
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {group.items.map((item) => {
+                  const Icon = NAV_ICONS[item.href.split("/").pop() as keyof typeof NAV_ICONS];
+                  const reviewingCount = model.reviewingCount ?? 0;
+                  const showReviewingCount = item.href.endsWith("/prs") && reviewingCount > 0;
+                  return (
+                    <SidebarMenuItem key={item.href}>
+                      <SidebarMenuButton
+                        asChild
+                        isActive={item.current}
+                        tooltip={item.label}
+                        className={`relative data-[active=true]:before:absolute data-[active=true]:before:left-0 data-[active=true]:before:top-1.5 data-[active=true]:before:bottom-1.5 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-(--tone-accent-fg) data-[active=true]:bg-(--surface-raised) data-[active=true]:text-(--tone-accent-fg) ${collapsed ? "justify-center" : ""}`}
                       >
-                        {Icon ? <Icon /> : null}
-                        <span>{item.label}</span>
-                      </a>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                );
-              })}
-            </SidebarMenu>
-          </SidebarGroupContent>
-        </SidebarGroup>
+                        <a
+                          href={item.href}
+                          aria-current={item.current ? "page" : undefined}
+                          onClick={(event) => {
+                            closeOnNavigate(event, onNavigate);
+                            spaClick(item.href, event);
+                          }}
+                          onMouseEnter={() => prefetchDestination(item.href)}
+                          onFocus={() => prefetchDestination(item.href)}
+                        >
+                          {Icon ? <Icon /> : null}
+                          <span className={collapsed ? "sr-only" : undefined}>{item.label}</span>
+                          {showReviewingCount ? (
+                            <span
+                              data-slot="nav-reviewing-count"
+                              className={
+                                collapsed
+                                  ? "absolute top-0.5 right-0.5 inline-flex min-w-4 items-center justify-center rounded-(--radius-pill) bg-(--tone-accent-solid) px-1 font-mono text-xs leading-tight text-(--on-brand) tabular-nums"
+                                  : "ml-auto text-xs tabular-nums text-(--tone-accent-fg)"
+                              }
+                            >
+                              {reviewingCount}
+                            </span>
+                          ) : null}
+                        </a>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  );
+                })}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        ))}
       </SidebarContent>
       {pillModel !== null || model.operatorLink ? (
-        <SidebarFooter className="border-t border-sidebar-border p-3">
+        <SidebarFooter className={`border-t border-sidebar-border ${collapsed ? "p-2" : "p-3"}`}>
           {pillModel !== null ? (
             <button
               type="button"
@@ -238,21 +281,29 @@ function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate
                   : pillModel.label
               }
               onClick={pillModel.onActivate}
-              className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-2 text-left text-(length:--typo-label-12-size) font-medium outline-none transition-colors duration-(--duration-fast) ease-(--ease-in-out) focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${PILL_TONE[pillModel.tier].box}`}
+              className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-2 text-left text-(length:--typo-label-12-size) font-medium outline-none transition-colors duration-(--duration-fast) ease-(--ease-in-out) focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${collapsed ? "justify-center px-0" : ""} ${PILL_TONE[pillModel.tier].box}`}
             >
-              <TopUpPillInner model={pillModel} />
+              {collapsed ? (
+                <span aria-hidden="true" className={`size-2 shrink-0 rounded-(--radius-pill) ${PILL_TONE[pillModel.tier].dot}`} />
+              ) : (
+                <TopUpPillInner model={pillModel} />
+              )}
             </button>
           ) : null}
           {model.operatorLink ? (
             <SidebarMenu>
               <SidebarMenuItem>
-                <SidebarMenuButton asChild tooltip={model.operatorLink.label}>
+                <SidebarMenuButton
+                  asChild
+                  tooltip={model.operatorLink.label}
+                  className={collapsed ? "justify-center" : undefined}
+                >
                   <a
                     href={model.operatorLink.href}
                     onClick={(event) => closeOnNavigate(event, onNavigate)}
                   >
                     <ShieldCheck />
-                    <span>{model.operatorLink.label}</span>
+                    <span className={collapsed ? "sr-only" : undefined}>{model.operatorLink.label}</span>
                   </a>
                 </SidebarMenuButton>
               </SidebarMenuItem>
@@ -264,15 +315,17 @@ function SidebarNavBody({ model, onNavigate }: { model: SidebarModel; onNavigate
   );
 }
 
-export function AppSidebar({ model }: { model: SidebarModel }) {
+export function AppSidebar({ model, collapsed = false }: { model: SidebarModel; collapsed?: boolean }) {
   return (
     <Sidebar
       collapsible="none"
-      className="h-full max-md:hidden"
+      data-collapsed={collapsed ? "true" : "false"}
+      data-state={collapsed ? "collapsed" : "expanded"}
+      className={`h-full max-md:hidden shrink-0 overflow-hidden transition-[width] duration-(--duration-base) ease-(--ease-in-out) ${collapsed ? "w-14" : "w-56"}`}
       role="navigation"
       aria-label={model.navLabel}
     >
-      <SidebarNavBody model={model} />
+      <SidebarNavBody model={model} collapsed={collapsed} />
     </Sidebar>
   );
 }
@@ -300,7 +353,7 @@ export function AppSidebarSheet({
         <SheetTitle>{model.brand}</SheetTitle>
         <SheetDescription>{model.navLabel}</SheetDescription>
       </SheetHeader>
-      <nav className="flex h-full min-h-0 flex-col" aria-label={model.navLabel}>
+      <nav className="flex h-full min-h-0 flex-col" aria-label={model.mobileNavLabel}>
         <SidebarNavBody model={model} onNavigate={onNavigate} />
       </nav>
     </SheetContent>

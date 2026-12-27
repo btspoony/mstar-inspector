@@ -9,7 +9,7 @@ import {
   SESSION_COOKIE,
   createSessionValue,
 } from "../../src/dashboard/session";
-import { LOCALE_COOKIE } from "../../src/i18n";
+import { LOCALE_COOKIE, t } from "../../src/i18n";
 import { SPA_BOOT_MARKER, type SpaBoot } from "../../src/spa/boot";
 import type { D1BatchResult, D1StatementLike } from "../../src/store/types";
 import { createMigratedTestD1, seedWorkspaceMember, type TestD1 } from "../store/helpers";
@@ -181,6 +181,33 @@ describe("SPA dispatch", () => {
       );
       expect(res.status, path).toBe(200);
       expect(calls, path).toEqual([{ method: "GET", pathname: "/index.html" }]);
+    }
+  });
+
+  test("workspace prs and insights GETs dispatch the SPA shell with localized titles for members", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, "ws-acme", "acme");
+    seedWorkspaceMember(db, "ws-acme", "octocat", "owner");
+    const session = await createSessionValue("octocat", null, SESSION_SECRET);
+    for (const [segment, page] of [
+      ["prs", "prs"],
+      ["insights", "insights"],
+    ] as const) {
+      const { env, calls } = makeEnv({ DB: db as unknown as Env["DB"] });
+      const path = `/dashboard/acme/${segment}`;
+      const res = await worker.fetch(
+        htmlGetRequest(path, { Cookie: `${SESSION_COOKIE}=${session}` }),
+        env,
+      );
+      expect(res.status, path).toBe(200);
+      expect(calls, path).toEqual([{ method: "GET", pathname: "/index.html" }]);
+      const body = await res.text();
+      expect(body, path).toContain("window.__BOOT__=");
+      const title = t("en", "common.pageTitle", {
+        page: t("en", page === "prs" ? "nav.prs" : "nav.insights"),
+        brand: t("en", "nav.brand"),
+      });
+      expect(body, path).toContain(`<title>${title}</title>`);
     }
   });
 
@@ -361,7 +388,7 @@ describe("SPA dispatch", () => {
       env,
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/prs");
     expectBaseSecurityHeaders(res.headers, "root authed landing");
     expect(calls).toEqual([]);
   });
@@ -564,6 +591,8 @@ describe("SPA dispatch", () => {
       "/dashboard/acme/members",
       "/dashboard/acme/apps/12345",
       "/dashboard/acme/repos/12345",
+      "/dashboard/acme/prs",
+      "/dashboard/acme/insights",
     ];
     for (const path of deepLinks) {
       const { env, calls } = makeEnv();

@@ -3,10 +3,13 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { SidebarProvider } from "@design-system";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
+import { AppSidebar } from "../../src/spa/components/AppSidebar";
 import { WorkspaceSwitcher } from "../../src/spa/components/WorkspaceSwitcher";
-import { buildWorkspaceSwitcherModel } from "../../src/spa/shell";
+import { buildSidebarModel, buildWorkspaceSwitcherModel } from "../../src/spa/shell";
 import { installDom } from "./dom";
 
 const primitivesDir = join(import.meta.dir, "../../src/design-system/primitives");
@@ -141,6 +144,55 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(sidebar).not.toMatch(/before:bg-\(--brand-/);
   });
 
+  test("desktop sidebar collapse state switches width and label visibility on the motion-token clock", () => {
+    const model = buildSidebarModel(
+      { locale: "en", login: "dana", name: "Dana", workspaceRef: "acme" },
+      "/dashboard/acme/prs",
+    );
+    const markup = (collapsed: boolean) =>
+      renderToStaticMarkup(
+        createElement(
+          SidebarProvider,
+          { defaultOpen: true },
+          createElement(AppSidebar, { model, collapsed }),
+        ),
+      );
+    const expandedHtml = markup(false);
+    const collapsedHtml = markup(true);
+    expect(expandedHtml).toContain('data-collapsed="false"');
+    expect(collapsedHtml).toContain('data-collapsed="true"');
+    const sidebarTag = (html: string) => html.match(/<div[^>]*data-slot="sidebar"[^>]*>/)?.[0] ?? "";
+    expect(sidebarTag(expandedHtml)).toContain("w-56");
+    expect(sidebarTag(collapsedHtml)).not.toContain("w-56");
+    expect(sidebarTag(collapsedHtml)).toContain("w-14");
+    for (const tag of [sidebarTag(expandedHtml), sidebarTag(collapsedHtml)]) {
+      expect(tag).toContain("transition-[width]");
+      expect(tag).toMatch(/duration-\(--duration-[\w-]+\)/);
+      expect(tag).toMatch(/ease-\(--ease-[\w-]+\)/);
+    }
+  });
+
+  test("collapsed sidebar centers icons and keeps a visible reviewing count badge", () => {
+    const model = buildSidebarModel(
+      { locale: "en", login: "dana", name: "Dana", workspaceRef: "acme" },
+      "/dashboard/acme/prs",
+    );
+    const renderCollapsed = (reviewingCount: number) =>
+      renderToStaticMarkup(
+        createElement(
+          SidebarProvider,
+          { defaultOpen: true },
+          createElement(AppSidebar, { model: { ...model, reviewingCount }, collapsed: true }),
+        ),
+      );
+    const withCount = renderCollapsed(3);
+    const countTag = withCount.match(/<span[^>]*data-slot="nav-reviewing-count"[^>]*>/)?.[0] ?? "";
+    expect(countTag).not.toBe("");
+    expect(countTag).not.toContain("sr-only");
+    expect(withCount).toContain('data-slot="nav-reviewing-count"');
+    expect(withCount).toContain("justify-center");
+    expect(renderCollapsed(0)).not.toContain("data-slot=\"nav-reviewing-count\"");
+  });
   test("navbar is a 44px quiet shell bar on hairline and shell surface tokens, zero raw hex", () => {
     const headerTag = layout.match(/<header[^>]*>/)?.[0] ?? "";
     expect(headerTag).toContain("h-11");

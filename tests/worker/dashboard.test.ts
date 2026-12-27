@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import worker from "../../src/worker/index";
+import { signedInLanding, type WorkspaceBoot } from "../../src/dashboard/index";
 import { APP_VERSION } from "../../src/version";
 import { exchangeCodeForToken, fetchGitHubUser } from "../../src/dashboard/oauth";
 import type { Env } from "../../src/worker/env";
@@ -487,14 +488,14 @@ describe("/dashboard routes", () => {
     expect(res.headers.get("Location")).toBe("/dashboard/login");
   });
 
-  test("GET /dashboard with a valid session cookie → the sole workspace's Apps shell", async () => {
+  test("GET /dashboard with a valid session cookie → the sole workspace's PR queue landing", async () => {
     const session = await createSessionValue("octocat", null, SESSION_SECRET);
     const res = await worker.fetch(
       dashboardRequest("/dashboard", `${SESSION_COOKIE}=${session}`),
       withSpaAssets(makeEnv()),
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/default/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/default/prs");
 
     const shell = await worker.fetch(
       htmlDashboardRequest("/dashboard/default/apps", `${SESSION_COOKIE}=${session}`),
@@ -596,7 +597,7 @@ describe("/dashboard routes", () => {
       makeEnv(),
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/default/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/default/prs");
   });
 
   test("callback without state cookie → 400 and no session cookie (fail-closed)", async () => {
@@ -3810,7 +3811,7 @@ describe("/dashboard/oauth/callback sign-in", () => {
     expect(res.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))).toBe(true);
   });
 
-  test("a workspace MEMBER lands on that workspace's Apps page", async () => {
+  test("a workspace owner lands on that workspace's PR queue after OAuth", async () => {
     const db = createDashboardTestD1();
     const user = await createUser(db, { login: "octocat", role: "member" });
     db.raw
@@ -3819,7 +3820,27 @@ describe("/dashboard/oauth/callback sign-in", () => {
     stubGitHubIdentity("octocat");
     const res = await oauthCallback("octocat", makeDbEnv(db));
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/default/repos");
+    expect(res.headers.get("Location")).toBe("/dashboard/default/prs");
+  });
+
+  test("a plain workspace member lands on that workspace's repositories after OAuth and login bounce", async () => {
+    const db = createDashboardTestD1();
+    const user = await createUser(db, { login: "mallory", role: "member" });
+    db.raw
+      .prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ('default', ?, 'member', ?)")
+      .run(user.id, new Date().toISOString());
+    stubGitHubIdentity("mallory");
+    const oauthRes = await oauthCallback("mallory", makeDbEnv(db));
+    expect(oauthRes.status).toBe(302);
+    expect(oauthRes.headers.get("Location")).toBe("/dashboard/default/repos");
+
+    const session = await createSessionValue("mallory", null, SESSION_SECRET);
+    const bounce = await worker.fetch(
+      dashboardRequest("/dashboard/login", `${SESSION_COOKIE}=${session}`),
+      makeDbEnv(db),
+    );
+    expect(bounce.status).toBe(302);
+    expect(bounce.headers.get("Location")).toBe("/dashboard/default/repos");
   });
 
   test("existing member row → 302 with no second row (row-hit precedence)", async () => {
@@ -4413,7 +4434,7 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
       env,
     );
     expect(bounce.status).toBe(302);
-    expect(bounce.headers.get("Location")).toBe("/dashboard/default/repos");
+    expect(bounce.headers.get("Location")).toBe("/dashboard/default/prs");
 
     // Cross-user cookie on /dashboard/login is ignored and falls back to alphabetical-first membership (ws_beta)
     const bounceCrossUser = await worker.fetch(
@@ -4424,7 +4445,7 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
       env,
     );
     expect(bounceCrossUser.status).toBe(302);
-    expect(bounceCrossUser.headers.get("Location")).toBe("/dashboard/ws_beta/repos");
+    expect(bounceCrossUser.headers.get("Location")).toBe("/dashboard/ws_beta/prs");
 
     // OAuth callback honors valid cookie for octocat (choosing "default" even though "Beta" sorts first alphabetically)
     const state = await createStateValue(SESSION_SECRET, null);
@@ -4452,7 +4473,7 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
         env,
       );
       expect(cbWithDefault.status).toBe(302);
-      expect(cbWithDefault.headers.get("Location")).toBe("/dashboard/default/repos");
+      expect(cbWithDefault.headers.get("Location")).toBe("/dashboard/default/prs");
 
       const cbWithCrossUser = await worker.fetch(
         dashboardRequest(
@@ -4463,7 +4484,7 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
       );
       expect(cbWithCrossUser.status).toBe(302);
       // Cross-user cookie ignored -> falls back to alphabetical first ("Beta" -> ws_beta)
-      expect(cbWithCrossUser.headers.get("Location")).toBe("/dashboard/ws_beta/repos");
+      expect(cbWithCrossUser.headers.get("Location")).toBe("/dashboard/ws_beta/prs");
 
       // Explicit returnTo in OAuth state is never overridden by the cookie
       const returnState = await createStateValue(SESSION_SECRET, "/setup/12345");
@@ -4479,5 +4500,57 @@ describe("workspace switch leaves the session untouched (workspace URL identifie
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe("signedInLanding role policy", () => {
+  const env = {} as Env;
+  const membership = (id: string, role: "owner" | "admin" | "member") => ({
+    id,
+    slug: id,
+    name: id,
+    role,
+  });
+  const landingBoot = (role: "owner" | "admin" | "member"): WorkspaceBoot => ({
+    access: { id: "ws_sole", slug: "sole", role, user: { id: "u1", github_login: "octocat" } },
+    workspaceRef: "ws_sole",
+    memberships: [membership("ws_first", role), membership("ws_pref", role), membership("ws_sole", role)],
+  });
+
+  test("owner and admin memberships land on /prs and plain member on /repos across every branch", async () => {
+    for (const role of ["owner", "admin"] as const) {
+      const boot = landingBoot(role);
+      expect(await signedInLanding(env, "octocat", boot)).toBe("/dashboard/ws_sole/prs");
+      expect(await signedInLanding(env, "octocat", { ...boot, workspaceRef: undefined, access: null }, "ws_pref")).toBe(
+        "/dashboard/ws_pref/prs",
+      );
+      expect(await signedInLanding(env, "octocat", { ...boot, workspaceRef: undefined, access: null })).toBe(
+        "/dashboard/ws_first/prs",
+      );
+    }
+
+    const memberBoot = landingBoot("member");
+    expect(await signedInLanding(env, "octocat", memberBoot)).toBe("/dashboard/ws_sole/repos");
+    expect(
+      await signedInLanding(
+        env,
+        "octocat",
+        { ...memberBoot, workspaceRef: undefined, access: null },
+        "ws_pref",
+      ),
+    ).toBe("/dashboard/ws_pref/repos");
+    expect(
+      await signedInLanding(env, "octocat", { ...memberBoot, workspaceRef: undefined, access: null }),
+    ).toBe("/dashboard/ws_first/repos");
+  });
+
+  test("a login without memberships still lands on workspace creation", async () => {
+    expect(
+      await signedInLanding(env, "newcomer", {
+        access: null,
+        needsWorkspace: true,
+        memberships: [],
+      }),
+    ).toBe("/dashboard");
   });
 });

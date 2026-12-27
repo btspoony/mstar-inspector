@@ -289,7 +289,7 @@ export function MembersList({
   );
 }
 
-export function MembersPage({ boot }: { boot: SpaBoot }) {
+export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedded?: boolean }) {
   const locale = boot.locale;
   const base = apiBase();
   const addressedRef = base === "/dashboard" ? null : base.slice("/dashboard/".length);
@@ -465,22 +465,24 @@ export function MembersPage({ boot }: { boot: SpaBoot }) {
 
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader
-        title={
-          <span className="inline-flex flex-wrap items-center gap-(--spacing-3)">
-            {t(locale, "members.heading")}
-            {state === "ok" && members && workspace ? (
-              <SeatChip
-                locale={locale}
-                memberCount={members.length}
-                memberLimit={workspace.memberLimit}
-                deploymentMode={boot.deploymentMode}
-              />
-            ) : null}
-          </span>
-        }
-        description={t(locale, "members.visibleToMembers")}
-      />
+      {embedded ? null : (
+        <PageHeader
+          title={
+            <span className="inline-flex flex-wrap items-center gap-(--spacing-3)">
+              {t(locale, "members.heading")}
+              {state === "ok" && members && workspace ? (
+                <SeatChip
+                  locale={locale}
+                  memberCount={members.length}
+                  memberLimit={workspace.memberLimit}
+                  deploymentMode={boot.deploymentMode}
+                />
+              ) : null}
+            </span>
+          }
+          description={t(locale, "members.visibleToMembers")}
+        />
+      )}
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       {/* The header is the page's first paint: loading swaps only the body. */}
       {state === "loading" ? <PageSkeleton locale={locale} kind="table" /> : null}

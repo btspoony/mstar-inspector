@@ -1694,8 +1694,19 @@ export type PullRequestHead = {
   last_seen_at: string;
   reviewing: PullRequestReviewing;
 };
+export type PullRequestRowSeverityCounts = {
+  must_fix?: number;
+  should_fix?: number;
+  may_fix?: number;
+  nit?: number;
+};
 export type PullRequestRow = PullRequestHead & {
-  latest_review: { verdict: string; reviewed_at: string } | null;
+  latest_review: {
+    verdict: string;
+    reviewed_at: string;
+    round?: number | null;
+    severity_counts?: PullRequestRowSeverityCounts | null;
+  } | null;
   failure_count: number;
 };
 export type PullRequestReview = {
@@ -1917,11 +1928,32 @@ function parsePullRequestRow(value: unknown): PullRequestRow | null {
     failure_count: value.failure_count,
   };
 }
-function parseRowLatestReview(value: unknown): { verdict: string; reviewed_at: string } | null {
+function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
   if (!isRecord(value) || typeof value.reviewed_at !== "string") return null;
+  const round = positiveInteger(value.round);
+  const severityCounts: PullRequestRowSeverityCounts = {};
+  if (isRecord(value.severity_counts)) {
+    for (const [key, wireKeys] of [
+      ["must_fix", ["must-fix", "must_fix"]],
+      ["should_fix", ["should-fix", "should_fix"]],
+      ["may_fix", ["may-fix", "may_fix"]],
+      ["nit", ["nit"]],
+    ] as const) {
+      for (const wireKey of wireKeys) {
+        const count = nonNegativeInteger(value.severity_counts[wireKey]);
+        if (count !== null) {
+          severityCounts[key] = count;
+          break;
+        }
+      }
+    }
+  }
+  const hasCounts = Object.keys(severityCounts).length > 0;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     reviewed_at: value.reviewed_at,
+    ...(round !== null ? { round } : {}),
+    ...(isRecord(value.severity_counts) && hasCounts ? { severity_counts: severityCounts } : {}),
   };
 }
 function positiveInteger(value: unknown): number | null {

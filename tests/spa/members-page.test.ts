@@ -220,6 +220,21 @@ describe("members page shadcn rebuild", () => {
     expect(markup).toContain(t("en", "common.loading"));
   });
 
+  test("embedded suppresses the page header while default still renders it", () => {
+    const boot = { locale: "en" as const, login: "octocat", name: null };
+    const standalone = withLocation("/dashboard/acme/members", () =>
+      renderToStaticMarkup(createElement(MembersPage, { boot })),
+    );
+    const embedded = withLocation("/dashboard/acme/members", () =>
+      renderToStaticMarkup(createElement(MembersPage, { boot, embedded: true })),
+    );
+    expect(standalone).toContain('data-slot="page-header"');
+    expect(standalone).toContain(t("en", "members.visibleToMembers"));
+    expect(embedded).not.toContain('data-slot="page-header"');
+    expect(embedded).not.toContain(t("en", "members.visibleToMembers"));
+    expect(embedded).toContain('data-slot="page-skeleton"');
+  });
+
   test("the pending table is a manager-only, non-empty affordance", () => {
     expect(showsPendingInvites("owner", [invite()])).toBe(true);
     expect(showsPendingInvites("admin", [invite()])).toBe(true);
@@ -312,6 +327,96 @@ describe("members list (rendered)", () => {
     expect(html).toContain(t("en", `members.role.${ROW.role}`));
     expect(html).toContain(`title="${ROW.created_at}"`);
     expect(html).toContain(`${t("en", "members.tableJoined")} · ${relative}`);
+
+    const rowTag = html.match(/<div[^>]*data-slot="list-row"[^>]*>/)?.[0] ?? "";
+    const metaTag = html.match(/<span[^>]*data-slot="list-row-meta"[^>]*>/)?.[0] ?? "";
+    const rowClasses = rowTag.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
+    expect(rowClasses).toContain("flex-wrap");
+    expect(rowClasses).toContain("h-(--row-h-compact)");
+    expect(rowClasses).toContain("max-md:h-auto");
+    expect(rowClasses).not.toContain("min-h-(--row-h-compact)");
+    expect(metaTag).toContain("max-md:basis-full");
+    expect(metaTag).toContain("truncate");
+  });
+
+  test("mounted MembersPage role matrix keeps plain member read-only without invites requests", async () => {
+    for (const role of ["owner", "admin", "member"] as const) {
+      const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/members");
+      const calls: string[] = [];
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.endsWith("/api/members/invites")) {
+          return new Response(JSON.stringify({ invites: [invite()] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/members")) {
+          return new Response(
+            JSON.stringify({
+              viewer: { role },
+              workspace: WORKSPACE,
+              members: [
+                { id: "u-owner", github_login: "owner-gh", role: "owner", created_at: "2026-01-01T00:00:00Z" },
+                { id: "u-peer", github_login: "peer-gh", role: "member", created_at: "2026-01-02T00:00:00Z" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () =>
+          root.render(
+            createElement(MembersPage, {
+              embedded: true,
+              boot: {
+                locale: "en",
+                login: "owner-gh",
+                name: null,
+                workspaceRef: "ws_acme",
+                memberships: [
+                  { id: "ws_acme", slug: "ws_acme", name: "Acme", role, plan: "Free", planId: "free" },
+                ],
+              },
+            }),
+          ),
+        );
+        for (let tick = 0; tick < 8; tick += 1) await act(async () => {});
+
+        expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
+        expect(container.querySelectorAll('[data-slot="list-row"]').length).toBe(2);
+        const invitesReads = calls.filter((url) => url.endsWith("/api/members/invites"));
+        const inviteInput = container.querySelector("#member-invite-login");
+        const hasRemoveOrRoleMenu = [...container.querySelectorAll("button")].some((button) =>
+          (button.getAttribute("aria-label") ?? "").startsWith(
+            t("en", "members.actionsMenuLabel", { login: "" }),
+          ),
+        );
+        if (role === "member") {
+          expect(invitesReads).toEqual([]);
+          expect(inviteInput).toBeNull();
+          expect(hasRemoveOrRoleMenu).toBe(false);
+          expect(container.textContent).not.toContain("hubot");
+        } else {
+          expect(invitesReads.length).toBeGreaterThan(0);
+          expect(inviteInput).not.toBeNull();
+          expect(hasRemoveOrRoleMenu).toBe(true);
+          expect(container.textContent).toContain("hubot");
+        }
+      } finally {
+        await act(async () => root.unmount());
+        globalThis.fetch = realFetch;
+        cleanup();
+      }
+    }
   });
 
   test("the viewer's own row renders no actions menu", () => {
