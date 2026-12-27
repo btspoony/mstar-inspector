@@ -491,9 +491,13 @@ export async function stagePublication(
     }
     // A prior applied publication blocks every ordinary trigger; only a manual
     // rerun (allowSupersedeApplied) may retire it and stage Round N+1 beside it.
+    // The guarded UPDATE and the replacement INSERT commit in ONE D1 batch
+    // (transactional), and the UPDATE repeats the INSERT's settlement and
+    // adoption-fence predicates, so a fault can never leave the prior journal
+    // `superseded` without a replacement row.
     if (existing.phase === "applied" && input.allowSupersedeApplied === true) {
       if (existing.lease_until_ms === null || existing.lease_until_ms <= input.nowMs) {
-        await db
+        const supersede = db
           .prepare(
             `UPDATE review_publications
                 SET phase = 'superseded', recovery_state = 'done',
@@ -507,15 +511,53 @@ export async function stagePublication(
                            json_extract(review_publications.payload_json, '$.attemptId')
                          )
                      AND ${settlementOpenSql("h")}
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_attempt_handoffs h3
+                   WHERE h3.attempt_id = ?
+                     AND (
+                       h3.settle_attempt_ms IS NOT NULL
+                       OR h3.settled_ms IS NOT NULL
+                       OR h3.settlement_dead_letter IS NOT NULL
+                     )
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_attempt_handoffs h4
+                   WHERE h4.attempt_id = ?
+                     AND h4.adoption_fence IS NOT NULL
+                     AND (
+                       json_extract(h4.adoption_fence, '$.owner') <> ?
+                       OR COALESCE(json_extract(h4.adoption_fence, '$.until'), 0) <> COALESCE(?, 0)
+                     )
                 )`,
           )
-          .bind(input.nowMs, existing.id, input.nowMs)
-          .run();
+          .bind(
+            input.nowMs,
+            existing.id,
+            input.nowMs,
+            attemptId,
+            attemptId,
+            input.adoptionToken?.owner ?? "",
+            input.adoptionToken?.untilMs ?? null,
+          );
+        const [updated, inserted] = await db.batch([supersede, insertStatement()]);
+        if ((inserted?.meta.changes ?? 0) === 1) {
+          const row = await db
+            .prepare(`SELECT * FROM review_publications WHERE id = ?`)
+            .bind(input.id)
+            .first<ReviewPublicationRow>();
+          if (row === null) throw new Error("finding-lifecycle: staged publication row disappeared immediately after insert");
+          return publicationRowOf(row);
+        }
+        if (await ownershipRefuses()) return null;
+        if ((updated?.meta.changes ?? 0) === 1) {
+          const owner = await readKeyed();
+          if (owner !== null) return publicationRowOf(owner);
+        }
         const current = await db
           .prepare(`SELECT * FROM review_publications WHERE id = ?`)
           .bind(existing.id)
           .first<ReviewPublicationRow>();
-        if (current?.phase === "superseded") return await retryOrExisting();
         return publicationRowOf(current ?? existing);
       }
       return publicationRowOf(existing);

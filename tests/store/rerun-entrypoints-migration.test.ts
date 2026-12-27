@@ -293,6 +293,13 @@ describe(`migrations/${MIGRATION}`, () => {
     expect(reviewsAfter[0]!.rerun_request_id).toBeNull();
     expect(db.raw.query("SELECT * FROM findings ORDER BY id").all()).toEqual(findingsBefore);
     expect(db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(
+      db.raw
+        .query(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('reviews_staging', 'findings_staging')",
+        )
+        .all(),
+    ).toEqual([]);
 
     expect(() =>
       db.raw
@@ -321,6 +328,38 @@ describe(`migrations/${MIGRATION}`, () => {
         )
         .run(HEAD_SHA),
     ).toThrow(/FOREIGN KEY constraint failed/);
+  });
+
+  test("preserves findings under D1's implicit transaction and leaves no staging tables", () => {
+    const db = preMigrationDb();
+    const targetId = seedTarget(db, "app-1", { id: "target-1" });
+    seedReviewRow(db, targetId);
+    db.raw
+      .prepare(
+        `INSERT INTO findings
+           (id, review_id, severity, category, file_path, line_start, line_end, title, body, fingerprint, status)
+         VALUES ('finding-1', 'rev-1', 'must-fix', 'bug', 'src/a.ts', 1, 2, 'title', 'body', 'fp-1', 'open')`,
+      )
+      .run();
+    const findingsBefore = db.raw.query("SELECT * FROM findings ORDER BY id").all();
+
+    // D1 runs a migration file inside one transaction, where PRAGMA
+    // foreign_keys = OFF is inert: DROP TABLE reviews fires findings' cascade.
+    db.raw.run("PRAGMA foreign_keys = ON;");
+    db.raw.transaction(() => {
+      db.raw.run(migrationScript());
+    })();
+
+    expect(db.raw.query("SELECT * FROM findings ORDER BY id").all()).toEqual(findingsBefore);
+    expect(db.raw.query("SELECT * FROM reviews ORDER BY id").all()).toHaveLength(1);
+    expect(db.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(
+      db.raw
+        .query(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('reviews_staging', 'findings_staging')",
+        )
+        .all(),
+    ).toEqual([]);
   });
 
   test("auto rows stay unique per head while manual rerun rounds coexist on the same head", () => {

@@ -8,7 +8,7 @@ import {
   type ArtifactRef,
   type ArtifactStore,
 } from "@mstar-harness/engine/workflow";
-import type { IdempotencyKey } from "../contracts/idem";
+import { manualRerunIdemKey, type IdempotencyKey } from "../contracts/idem";
 import { OMP_SANDBOX_IMAGE_PINS } from "../contracts/sandbox-images";
 import type { D1Like, ReviewRow } from "./types";
 import { computeFindingFingerprint } from "./fingerprint";
@@ -191,7 +191,10 @@ export function createArtifactStore(db: D1Like): D1ArtifactStore {
     assertTargetAgrees(key, payload);
 
     const manualRerun = doc.rerunRequestId !== undefined;
-    const reviewId = manualRerun ? `${doc.key}:manual:${doc.rerunRequestId}` : doc.key;
+    // Same shared formula as `reviewIdForPayload`, so billing and `reviews.id`
+    // cannot drift.
+    const reviewId =
+      doc.rerunRequestId !== undefined ? manualRerunIdemKey(key, doc.rerunRequestId) : doc.key;
     const appId = doc.appId;
     const targetIdSql = options?.targetIdExpression?.sql ?? "?";
     const targetIdBinds: readonly unknown[] =
@@ -242,7 +245,8 @@ export function createArtifactStore(db: D1Like): D1ArtifactStore {
              ON CONFLICT (id) DO NOTHING`
         : `INSERT INTO findings (id, review_id, severity, category, file_path, line_start, line_end, title, body, fingerprint)
              SELECT ?, COALESCE((SELECT id FROM reviews
-                                  WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?), ?),
+                                  WHERE installation_id = ? AND owner = ? AND repo = ? AND pr_number = ? AND head_sha = ?
+                                    AND rerun_request_id IS NULL), ?),
                     ?, ?, ?, ?, ?, ?, ?, ?
                 ${options?.guard === undefined ? "WHERE 1" : `WHERE ${options.guard.sql}`}
              ON CONFLICT (id) DO NOTHING`,

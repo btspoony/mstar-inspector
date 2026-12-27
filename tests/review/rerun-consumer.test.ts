@@ -28,7 +28,9 @@ import {
   findReviewRerunClaim,
   type ManualRerunClaimInput,
 } from "../../src/store/review-rerun-claims";
+import { acquireInflight } from "../../src/store/inflight-store";
 import { deliveryKeyOf } from "../../src/store/review-route-store";
+import type { D1Like, D1StatementLike } from "../../src/store/types";
 import { checkKeyOf } from "../../src/pipeline/review-attempt";
 import {
   isExplicitTrigger,
@@ -129,6 +131,80 @@ function reviewIds(db: TestD1): string[] {
 
 function claimState(db: TestD1, id: string): Promise<string | undefined> {
   return findReviewRerunClaim(db, id).then((row) => row?.state);
+}
+
+/** A paid SaaS period with a funded Credit lot on the default workspace. */
+function seedSaasFundedWorkspace(db: TestD1): void {
+  const at = new Date(Date.now() - 1000).toISOString();
+  const periodStart = new Date(Date.now() - 86_400_000).toISOString();
+  const periodEnd = new Date(Date.now() + 86_400_000).toISOString();
+  db.raw
+    .prepare(
+      `INSERT INTO quota_profiles (
+         id, version, effective_from, base_quick, base_standard, base_deep,
+         rp_per_credit, byok_rate_bps, notes, created_at, created_by
+       ) VALUES (
+         'quota-large-base', (SELECT COALESCE(MAX(version), 0) + 1 FROM quota_profiles),
+         ?, 10, 20, 60, 20, 500, 'fixture', ?, 'test')`,
+    )
+    .run(at, at);
+  db.raw
+    .prepare(
+      `INSERT INTO quota_profile_plans (profile_id, plan_id, monthly_rp) VALUES
+         ('quota-large-base', 'free', 2000),
+         ('quota-large-base', 'pro', 20000),
+         ('quota-large-base', 'unlimited', NULL)`,
+    )
+    .run();
+  db.raw
+    .prepare(
+      `INSERT INTO billing_catalog_versions (
+         id, plan_id, effective_from, price_cents, included_members, apps_per_workspace,
+         shared_bot_allowed, included_credit_micros, credits_unlimited, rp_per_credit,
+         byok_rate_bps, created_at
+       ) VALUES ('cat-pro', 'pro', ?, 0, 5, 0, 0, 1, 0, 20, 500, ?)`,
+    )
+    .run(periodStart, at);
+  db.raw
+    .prepare(
+      `INSERT INTO workspace_subscriptions (
+         workspace_id, plan_id, status, created_at, updated_at,
+         catalog_version_id, current_period_start, current_period_end
+       ) VALUES ('default', 'pro', 'active', ?, ?, 'cat-pro', ?, ?)`,
+    )
+    .run(at, at, periodStart, periodEnd);
+  db.raw
+    .prepare(
+      `INSERT INTO billing_credit_lots
+         (id, workspace_id, source, granted_micros, remaining_micros, expires_at, sequence,
+          catalog_version_id, source_ref, created_at)
+       VALUES ('lot-funded', 'default', 'comp', 100000000, 100000000, NULL, 1, NULL, NULL, ?)`,
+    )
+    .run(at);
+}
+
+/** A D1 whose replacement-publication INSERT fails only inside `batch()`. */
+function failReplacementInBatch(db: TestD1): D1Like {
+  let inBatch = false;
+  return {
+    prepare: (sql) => {
+      const real = db.prepare(sql);
+      if (!sql.includes("INSERT INTO review_publications")) return real;
+      const wrap = (bound: D1StatementLike): D1StatementLike => ({
+        bind: (...values: unknown[]) => wrap(bound.bind(...values)),
+        first: () => bound.first(),
+        all: () => bound.all(),
+        run: () => (inBatch ? Promise.reject(new Error("injected replacement staging fault")) : bound.run()),
+      });
+      return wrap(real);
+    },
+    batch: (statements) => {
+      inBatch = true;
+      return db.batch(statements).finally(() => {
+        inBatch = false;
+      });
+    },
+  };
 }
 
 function enginePayload(): MstarReviewV1 {
@@ -344,6 +420,36 @@ describe("multi-round artifact persistence", () => {
     expect(reviewIds(db)).toEqual([`${KEY}:manual:req-1`]);
     expect((db.raw.query("SELECT COUNT(*) AS n FROM findings").get() as { n: number }).n).toBe(1);
   });
+
+  test("non-manual findings attach to the automatic row even when manual rounds share the head", async () => {
+    const db = await createSeededTestD1();
+    const store = createArtifactStore(db);
+    await store.put(reviewArtifactDoc());
+    await store.put(reviewArtifactDoc({ rerunRequestId: "req-1", round: 2 }));
+    const base = enginePayload();
+    const twoFindings: MstarReviewV1 = {
+      ...base,
+      findings: [
+        ...base.findings,
+        {
+          mergeClass: "must-fix",
+          category: "security",
+          file_path: "src/b.ts",
+          line_start: 3,
+          line_end: 4,
+          title: "Second finding",
+          body: "body",
+          fingerprint_hint: "fp-2",
+        } satisfies MstarReviewFinding,
+      ],
+    };
+    await store.put(reviewArtifactDoc({ payload: twoFindings }));
+
+    const second = db.raw
+      .query("SELECT id, review_id FROM findings WHERE id = ?")
+      .get(`${KEY}#1`) as { id: string; review_id: string } | null;
+    expect(second).toEqual({ id: `${KEY}#1`, review_id: KEY });
+  });
 });
 
 describe("stagePublication allowSupersedeApplied", () => {
@@ -389,6 +495,66 @@ describe("stagePublication allowSupersedeApplied", () => {
       { id: "pub-1", phase: "superseded", recovery_state: "done", holder: null, lease_until_ms: null },
       { id: "pub-2", phase: "prepared", recovery_state: "pending", holder: null, lease_until_ms: null },
     ]);
+  });
+
+  test("supersede and replacement staging commit in one D1 batch", async () => {
+    const db = await seededPublicationDb();
+    await seedAppliedPublication(db, "pub-1", 1000);
+    const pay2 = publicationPayload({ body: "second body", round: 2 });
+    const batches: string[][] = [];
+    const sqlOf = new WeakMap<D1StatementLike, string>();
+    const spy: D1Like = {
+      prepare: (sql) => {
+        const wrap = (bound: D1StatementLike): D1StatementLike => {
+          const wrapped: D1StatementLike = {
+            bind: (...values: unknown[]) => wrap(bound.bind(...values)),
+            first: () => bound.first(),
+            all: () => bound.all(),
+            run: () => bound.run(),
+          };
+          sqlOf.set(wrapped, sql);
+          return wrapped;
+        };
+        return wrap(db.prepare(sql));
+      },
+      batch: (statements) => {
+        batches.push(statements.map((statement) => sqlOf.get(statement) ?? ""));
+        return db.batch(statements);
+      },
+    };
+
+    const staged = await stagePublication(spy, {
+      id: "pub-2",
+      payload: pay2,
+      nowMs: 5000,
+      allowSupersedeApplied: true,
+    });
+
+    expect(staged?.id).toBe("pub-2");
+    expect(staged?.phase).toBe("prepared");
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(2);
+    expect(batches[0]![0]).toContain("UPDATE review_publications");
+    expect(batches[0]![0]).toContain("phase = 'superseded'");
+    expect(batches[0]![1]).toContain("INSERT INTO review_publications");
+  });
+
+  test("a replacement staging fault rolls back the supersede so the prior row stays applied", async () => {
+    const db = await seededPublicationDb();
+    await seedAppliedPublication(db, "pub-1", 1000);
+    const pay2 = publicationPayload({ body: "second body", round: 2 });
+
+    await expect(
+      stagePublication(failReplacementInBatch(db), {
+        id: "pub-2",
+        payload: pay2,
+        nowMs: 5000,
+        allowSupersedeApplied: true,
+      }),
+    ).rejects.toThrow(/injected replacement staging fault/);
+
+    const rows = db.raw.query("SELECT id, phase FROM review_publications ORDER BY id").all();
+    expect(rows).toEqual([{ id: "pub-1", phase: "applied" }]);
   });
 });
 
@@ -706,6 +872,88 @@ describe("consumer manual rerun flow", () => {
     expect(await claimState(db, "req-1")).toBe("superseded");
     expect(h.sandbox.calls.some((call) => call.cmd.includes("--input"))).toBe(false);
     expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+  });
+
+  test("benign-duplicate guard-held drop releases the manual rerun claim so the head can be claimed again", async () => {
+    const db = await createSeededTestD1();
+    await seedActiveClaim(db, "req-1");
+    const acquired = await acquireInflight(
+      db as never,
+      {
+        installation_id: TEST_INSTALLATION_ID,
+        owner: TEST_OWNER,
+        repo: TEST_REPO,
+        pr_number: TEST_PR_NUMBER,
+        workspace_id: "default",
+      },
+      {
+        systemCap: 32,
+        workspaceCap: 16,
+        attemptId: "holder-attempt",
+        ttlSeconds: 1_320,
+        headSha: SHA,
+        now: new Date().toISOString(),
+      },
+    );
+    expect(acquired).toEqual({ ok: true });
+    h.queueState.attempts = QUEUE_MAX_ATTEMPTS;
+    const consumer = createReviewConsumer(await h.makeEnv({ DB: db as never }), h.testLog, h.overrides);
+
+    await consumer(h.makeBatch(manualPayload("req-1")));
+
+    expect(h.messageAckCalls).toHaveLength(1);
+    expect(h.sandbox.calls.some((call) => call.cmd.includes("--input"))).toBe(false);
+    expect(await claimState(db, "req-1")).toBe("superseded");
+
+    db.raw.prepare("DELETE FROM review_inflight").run();
+    const next: ManualRerunClaimInput = {
+      id: "req-2",
+      appId: TEST_APP_ID,
+      targetId: TARGET_ID,
+      workspaceId: "default",
+      installationId: TEST_INSTALLATION_ID,
+      owner: TEST_OWNER,
+      repo: TEST_REPO,
+      prNumber: TEST_PR_NUMBER,
+      headSha: SHA,
+      requestedBy: "user-1",
+      nowMs: Date.now(),
+      claimTtlMs: 60_000,
+    };
+    expect(await claimManualRerun(db, next)).toEqual({ kind: "claimed", id: "req-2" });
+  });
+
+  test("manual rerun billing holds, usage and Credit entries bind to the manual reviews.id", async () => {
+    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    const db = await createSeededTestD1();
+    seedSaasFundedWorkspace(db);
+    await seedActiveClaim(db, "req-1");
+    const consumer = createReviewConsumer(
+      await h.makeEnv({ DB: db as never, DEPLOYMENT_MODE: "saas" }),
+      h.testLog,
+      h.overrides,
+    );
+
+    await consumer(h.makeBatch(manualPayload("req-1")));
+
+    const manualReviewId = `${KEY}:manual:req-1`;
+    expect(reviewIds(db)).toEqual([manualReviewId]);
+    const holds = db.raw
+      .query("SELECT review_id, status FROM billing_credit_holds WHERE execution_token LIKE 'usage-attempt:%'")
+      .all() as Array<{ review_id: string; status: string }>;
+    expect(holds).toEqual([{ review_id: manualReviewId, status: "consumed" }]);
+    const usage = db.raw
+      .query("SELECT review_id FROM usage_events WHERE execution_token LIKE 'usage-attempt:%'")
+      .all() as Array<{ review_id: string }>;
+    expect(usage).toEqual([{ review_id: manualReviewId }]);
+    const entries = db.raw
+      .query(
+        "SELECT review_id FROM billing_credit_entries WHERE execution_token LIKE 'usage-attempt:%' AND kind = 'consume'",
+      )
+      .all() as Array<{ review_id: string }>;
+    expect(entries.length).toBeGreaterThanOrEqual(1);
+    expect(entries.every((entry) => entry.review_id === manualReviewId)).toBe(true);
+    expect(await claimState(db, "req-1")).toBe("completed");
   });
 
   test("runner failure settles the attempt and releases the claim failed", async () => {

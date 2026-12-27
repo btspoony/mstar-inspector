@@ -195,6 +195,7 @@ import {
   isExplicitTrigger,
   kvDoneHit,
   payloadIdentityFields,
+  releaseManualRerunClaimForPayload,
   settleSkippedRow,
   toBaseFields,
   type AdmissionRefusalFields,
@@ -533,6 +534,9 @@ async function handleGuardHeld(
         });
       });
     }
+    // A manual rerun dropped as a benign duplicate still owns the active claim
+    // `handleReviewJob` took; release it before the ACK (no-op for other triggers).
+    await releaseManualRerunClaimForPayload(deps.env.DB, message.body, "superseded", deps.log);
     message.ack();
     queueAttemptEvents(deps, [
       {

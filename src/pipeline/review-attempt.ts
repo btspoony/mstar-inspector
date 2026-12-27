@@ -20,7 +20,7 @@ import type { DashboardD1 } from "../dashboard/users";
 import { getSandboxImage } from "../contracts/sandbox-images";
 import { createSecretbox } from "../dashboard/secretbox";
 import { hasUsageEventForAttempt } from "../store/usage-store";
-import { idemKey } from "../contracts/idem";
+import { idemKey, manualRerunIdemKey } from "../contracts/idem";
 import type { GitOpsCommands } from "./gitops";
 import { catalogLimitsFor } from "../contracts/provider-catalog-limits";
 import { resolveModelSize } from "../contracts/provider-models";
@@ -3788,13 +3788,16 @@ export class MovedHeadError extends Error {
 
 /** The review id every usage row, hold and capability record binds to. */
 export function reviewIdForPayload(payload: ReviewJobPayload): string {
-  return idemKey({
+  const key = {
     installation_id: payload.installation_id,
     owner: payload.owner,
     repo: payload.repo,
     pr_number: payload.pr_number,
     head_sha: payload.head_sha || "no-sha",
-  });
+  };
+  return payload.rerun_request_id !== undefined
+    ? manualRerunIdemKey(key, payload.rerun_request_id)
+    : idemKey(key);
 }
 
 /**

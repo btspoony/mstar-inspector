@@ -564,8 +564,9 @@ export type AdmissionRefusalFields = Required<Pick<ConsumerLogFields, "system_ca
  * Release the `review_rerun_claims` row a manual rerun took before enqueue.
  * Terminal-state mapping for every terminal exit of a manual rerun:
  * - `completed`: publication applied (publishPhase) or degraded notice confirmed;
- * - `superseded`: skip/drop/paused, publication handoff, moved-head;
- * - `failed`: gate refusal, attempt failure, rejected/degraded publication failure.
+ * - `superseded`: skip/drop/paused (including every `settleSkippedRow` call),
+ *   publication handoff, moved-head;
+ * - `failed`: attempt failure, rejected/degraded publication failure.
  * Best-effort: a release fault is logged and never masks settlement. A non-manual
  * payload is a no-op.
  */
@@ -620,7 +621,7 @@ export async function settleSkippedRow(
     announceNoOp?: boolean;
     paused?: boolean;
     attemptId?: string;
-    /** Manual rerun claim state for this skip event; gate refusals pass `failed`. */
+    /** Manual rerun claim state for this skip event; omitted maps to `"superseded"`. */
     claimState?: "superseded" | "failed";
   } = {},
 ): Promise<void> {

@@ -28,12 +28,41 @@
 --         dropped idx_reviews_target_id
 -- Every live column, CHECK, FK and index is preserved verbatim; the dropped
 -- idx_reviews_bot_id and idx_reviews_target_id are NOT re-created.
--- `findings.review_id` keeps its ON DELETE CASCADE foreign key onto the
--- re-created table.
+-- `findings` is the only child table referencing `reviews`
+-- (`findings.review_id REFERENCES reviews(id) ON DELETE CASCADE`). D1 runs a
+-- migration file inside one transaction, where `PRAGMA foreign_keys = OFF` is
+-- inert: `DROP TABLE reviews` fires that cascade and empties `findings`.
+-- `findings_staging` holds the rows (no FK) across the rebuild and restores
+-- them after the re-created `reviews` carries the same ids; `INSERT OR IGNORE`
+-- keeps the autocommit path (where the cascade did not fire) idempotent.
 
 PRAGMA foreign_keys = OFF;
 PRAGMA defer_foreign_keys = true;
 
+DROP TABLE IF EXISTS findings_staging;
+CREATE TABLE findings_staging (
+  id          TEXT PRIMARY KEY,
+  review_id   TEXT NOT NULL,
+  severity    TEXT NOT NULL,
+  category    TEXT,
+  file_path   TEXT,
+  line_start  INTEGER,
+  line_end    INTEGER,
+  title       TEXT NOT NULL,
+  body        TEXT,
+  fingerprint TEXT,
+  status      TEXT DEFAULT 'open'
+);
+INSERT INTO findings_staging (
+  id, review_id, severity, category, file_path, line_start, line_end,
+  title, body, fingerprint, status
+)
+SELECT
+  id, review_id, severity, category, file_path, line_start, line_end,
+  title, body, fingerprint, status
+FROM findings;
+
+DROP TABLE IF EXISTS reviews_staging;
 CREATE TABLE reviews_staging (
   id                TEXT PRIMARY KEY,
   installation_id   INTEGER NOT NULL,
@@ -111,6 +140,18 @@ SELECT
 FROM reviews_staging;
 
 DROP TABLE reviews_staging;
+
+-- Restore the child rows emptied by the cascade in D1's transaction (a no-op
+-- when the autocommit path left them in place).
+INSERT OR IGNORE INTO findings (
+  id, review_id, severity, category, file_path, line_start, line_end,
+  title, body, fingerprint, status
+)
+SELECT
+  id, review_id, severity, category, file_path, line_start, line_end,
+  title, body, fingerprint, status
+FROM findings_staging;
+DROP TABLE findings_staging;
 
 -- The six live indexes audited through 0182, re-created verbatim.
 CREATE INDEX idx_reviews_repo ON reviews (owner, repo);

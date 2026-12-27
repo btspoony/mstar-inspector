@@ -502,6 +502,10 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,
+      publicOrigin: {
+        value: "https://inspector.mstar.page",
+        default: "https://inspector.mstar.page",
+      },
       maintenance: DEFAULT_MAINTENANCE,
     });
     await runtimeApi(db, { method: "PATCH", body: JSON.stringify({ concurrency: 5 }) });
@@ -540,6 +544,10 @@ describe("GET/PATCH /_internal_admin/api/runtime", () => {
       admissionDrops24h: DEFAULT_ADMISSION_DROPS,
       githubRateLimited24h: 0,
       queue: DEFAULT_QUEUE,
+      publicOrigin: {
+        value: "https://inspector.mstar.page",
+        default: "https://inspector.mstar.page",
+      },
       maintenance: DEFAULT_MAINTENANCE,
     });
   });
