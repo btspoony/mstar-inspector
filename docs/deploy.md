@@ -115,10 +115,14 @@ account (`<CLOUDFLARE_ACCOUNT_ID>`):
 | Deploy trigger | every push to `main` — [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) | the Release workflow **dispatches** [`.github/workflows/deploy-prod.yml`](../.github/workflows/deploy-prod.yml) on a **non-prerelease** tag; a human-published non-prerelease Release triggers it directly, and `workflow_dispatch` on a **tag** ref serves bring-up / rollback — approval follows the test shards (§ Production approval gate and the tag gate) |
 | GitHub environment | `staging` | `production` |
 | Config block | top level of `wrangler.jsonc` | `env.production` (`wrangler deploy --env production`) |
-| D1 (`DB`) | `mstar-inspector-db` (`7a737173-e202-430f-8b47-e087d5e885c4`) | `mstar-inspector-prod-db` (`7c06fce1-6126-49e9-aeac-e92d527ff1c4`) |
-| KV (`IDEMPOTENCY_KV`) | `554c5cd446e4401fa878570ac66bbba4` | `7bd2996bf0a44704950371ed75a35ecc` |
+| D1 (`DB`) | `mstar-inspector-db` (`<staging-d1-id>`) | `mstar-inspector-prod-db` (`<prod-d1-id>`) |
+| KV (`IDEMPOTENCY_KV`) | `<staging-kv-id>` | `<prod-kv-id>` |
 | Queues | `review-queue` / `review-dlq`; signal `review-signal-queue` | `review-queue-prod` / `review-dlq-prod`; signal `review-signal-queue-production` |
 | Container application | `mstar-inspector-sandbox-v2` | `mstar-inspector-production-sandboxv1-sandbox` |
+
+The D1 and KV identifiers shown as placeholders above are declared in
+[`wrangler.jsonc`](../wrangler.jsonc) — top level for staging, `env.production`
+for production; that file is the source of truth for the live resource IDs.
 
 The two Workers share **no** resource: separate D1, KV namespace, queue pair,
 Durable Object namespaces, and container application. Production D1 starts
@@ -230,7 +234,7 @@ the approval gate decides **who authorizes** a run, the tag gate decides
 **which ref shape** may be admitted.
 
 **The approval gate (applied).** The `production` environment carries a
-**required reviewers** protection rule with the owner (`btspoony`) as
+**required reviewers** protection rule with the owner (`<repo-owner>`) as
 reviewer (`prevent_self_review: false`), alongside its `v*` **tag**
 deployment policy (both applied through the environments API). Every
 production run — including the one the release chain dispatches
@@ -289,7 +293,7 @@ shared one once production has its own. Read the account token as production
 authority regardless of how the approval gate is configured.
 
 **Current exposure and the remaining alternative.** Exactly two accounts have
-write access — the owner (`btspoony`, a User account) and one automation
+write access — the owner (`<repo-owner>`, a User account) and one automation
 account (`auto-wood`). The `default` branch ruleset protects the default
 branch (`non_fast_forward`, no deletion, pull request with **0** required
 approvals); tags are unprotected. **Trimming write access** for accounts that
@@ -336,7 +340,7 @@ plan, and both rejected for now in favour of the applied approval gate.
 2. **GitHub environment `production`** — Settings → Environments. On this
    repo the environment is **already configured with a deployment policy that
    allows `v*` tags only** (no branch policies) **and a required reviewers
-   protection rule** (reviewer: the owner `btspoony`,
+   protection rule** (reviewer: the owner `<repo-owner>`,
    `prevent_self_review: false`), both applied through the environments API.
    That is what the production
    workflow needs: a branch-only policy (staging's `main` policy is the
@@ -1058,8 +1062,8 @@ Each deploy run performs, in order:
 All bindings are declared in `wrangler.jsonc`; the backing resources must
 exist before the first deploy:
 
-- KV namespace `IDEMPOTENCY_KV` (id `554c5cd446e4401fa878570ac66bbba4`,
-  already in `wrangler.jsonc`).
+- KV namespace `IDEMPOTENCY_KV` (id `<staging-kv-id>`, already in
+  `wrangler.jsonc`).
 - Queues — create the pair and the review-signal queue before deploy (the
   consumer config references the DLQ by name; the optional review-signal queue
   backs the `REVIEW_SIGNAL_QUEUE` producer, and a self-hosted deployment may
@@ -1070,7 +1074,7 @@ exist before the first deploy:
   wrangler queues create review-signal-queue
   ```
 - D1 database `mstar-inspector-db` (id
-  `7a737173-e202-430f-8b47-e087d5e885c4`, already in `wrangler.jsonc`) with
+  `<staging-d1-id>`, already in `wrangler.jsonc`) with
   migrations applied — see below.
 - Containers: no separate setup — the `SandboxV1` DO class (NEW class + namespace +
   `v2` `new_sqlite_classes` tag; a container application cannot change scheduling policy in

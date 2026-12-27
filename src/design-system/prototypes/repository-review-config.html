@@ -21,7 +21,7 @@
   `data-theme="light"` on `<html>`. Optional `?scenario=<id>&theme=light|dark`
   query params seed the initial review state for deterministic screenshots.
 -->
-<title>仓库评审配置原型 — mstar-inspector</title>
+<title>仓库评审配置原型 — Acme Inspector</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -336,7 +336,7 @@
 
     <header class="page-head">
       <div>
-        <h1>octo-owner/mstar-policy-service</h1>
+        <h1>octo-owner/example-repo</h1>
         <p class="page-sub">这里显示的是此仓库当前实际生效的评审配置。直接修改某项即可覆盖工作区默认值，其余项继续跟随共享配置。</p>
       </div>
       <div class="head-status">
@@ -354,7 +354,7 @@
     <div class="context-strip">
       <div class="context-copy">
         <span class="pill pill-accent" id="context-badge">部分覆盖</span>
-        <span class="context-text" id="context-text">此仓库继承 Wood's Inspector 工作区的共享配置</span>
+        <span class="context-text" id="context-text">此仓库继承 Acme Inspector 工作区的共享配置</span>
       </div>
       <button class="btn-link" type="button" id="manage-shared-btn">管理共享配置 →</button>
     </div>
@@ -638,15 +638,15 @@
     if (count === 0) {
       contextBadge.textContent = "全部继承";
       contextBadge.className = "pill pill-success";
-      contextText.textContent = "此仓库继承 Wood's Inspector 工作区的共享配置（当前 5 项全部跟随工作区默认值）";
+      contextText.textContent = "此仓库继承 Acme Inspector 工作区的共享配置（当前 5 项全部跟随工作区默认值）";
     } else if (count === 5) {
       contextBadge.textContent = "全部覆盖";
       contextBadge.className = "pill pill-warn";
-      contextText.textContent = "此仓库已覆盖全部 5 项配置，不再随 Wood's Inspector 工作区共享配置自动更新";
+      contextText.textContent = "此仓库已覆盖全部 5 项配置，不再随 Acme Inspector 工作区共享配置自动更新";
     } else {
       contextBadge.textContent = "部分覆盖";
       contextBadge.className = "pill pill-accent";
-      contextText.textContent = `此仓库继承 Wood's Inspector 工作区的共享配置（${inheritedCount} 项继承中，${count} 项由此仓库覆盖）`;
+      contextText.textContent = `此仓库继承 Acme Inspector 工作区的共享配置（${inheritedCount} 项继承中，${count} 项由此仓库覆盖）`;
     }
 
     rowsEl.innerHTML = [

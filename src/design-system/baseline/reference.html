@@ -493,7 +493,7 @@
   <div class="warn-note">
     <b>数据模型更正：</b>本系统的单位是 <b>App（GitHub App）</b>。
     一个 App 通过 <code>bot_installations</code> 被安装到多个账号，每个安装覆盖该账号下的多个仓库。
-    r1 把 <code>octo-owner/mstar-inspector</code> 当成行身份，是错的。
+    r1 把 <code>octo-owner/example-repo</code> 当成行身份，是错的。
     <br /><br />
     <b>但列表载荷证明不了数量：</b><code>AppsPayload</code> 只有 App 身份、状态、最近投递与
     <code>rejected24h</code>，<b>没有安装数，也没有仓库数</b>。所以 r3 的列表只展示它能证明的字段 ——
@@ -508,7 +508,7 @@
         <div class="old-shell">
           <div class="old-card">
             <div class="old-row">
-              <div><div class="old-t">mstar-inspector</div><div class="old-s">App 4110001</div></div>
+              <div><div class="old-t">Acme Inspector</div><div class="old-s">App 4110001</div></div>
               <div><span class="old-badge ok">● 已启用</span></div>
             </div>
             <div class="old-meta">最近事件 pull_request · 6 分钟前 · 24h 拒收 0</div>
@@ -516,7 +516,7 @@
           </div>
           <div class="old-card">
             <div class="old-row">
-              <div><div class="old-t">mstar-reviewer</div><div class="old-s">App 4110002</div></div>
+              <div><div class="old-t">Acme Reviewer</div><div class="old-s">App 4110002</div></div>
               <div><span class="old-badge">● 已停用</span></div>
             </div>
             <div class="old-meta">最近事件 installation · 2 小时前 · 24h 拒收 0</div>
@@ -560,15 +560,15 @@
                   <span></span><span>应用</span><span>状态</span><span>最近投递</span><span style="text-align:right">24h 拒收</span>
                 </div>
                 <div class="lrow apps">
-                  <div class="applogo">M</div>
-                  <div><div class="name">mstar-inspector</div><div class="id">app 4110001</div></div>
+                  <div class="applogo">A</div>
+                  <div><div class="name">Acme Inspector</div><div class="id">app 4110001</div></div>
                   <div><span class="pill t-success"><i class="dot"></i>已启用</span></div>
                   <div class="when">pull_request · 6 分钟前</div>
                   <div class="when">0</div>
                 </div>
                 <div class="lrow apps">
                   <div class="applogo">R</div>
-                  <div><div class="name">mstar-reviewer</div><div class="id">app 4110002</div></div>
+                  <div><div class="name">Acme Reviewer</div><div class="id">app 4110002</div></div>
                   <div><span class="pill t-neutral"><i class="dot"></i>已停用</span></div>
                   <div class="when">installation · 2 小时前</div>
                   <div class="when">0</div>
@@ -633,7 +633,7 @@
           <div class="page-head" style="padding-bottom:0">
             <div class="row1">
               <div>
-                <div class="title">mstar-inspector</div>
+                <div class="title">Acme Inspector</div>
                 <div class="sub">app 4110001 · 由 octo-owner 创建</div>
               </div>
               <div style="display:flex; gap:8px; align-items:center">
@@ -652,7 +652,7 @@
                 <div class="sect-h"><span class="t">应用信息</span><span class="s">GitHub 侧身份缓存，24h 同步</span></div>
                 <dl class="kv">
                   <dt>GitHub App ID</dt><dd>4110001</dd>
-                  <dt>Slug</dt><dd>mstar-inspector</dd>
+                  <dt>Slug</dt><dd>acme-inspector</dd>
                   <dt>创建者</dt><dd class="plain">octo-owner</dd>
                 </dl>
               </div>
@@ -717,7 +717,7 @@
       <div class="pane-b" style="padding:0">
         <div class="app">
           <div class="side">
-            <div class="ws"><div class="av">M</div><div class="n">mstar-inspector</div></div>
+            <div class="ws"><div class="av">A</div><div class="n">Acme Inspector</div></div>
             <div class="grp">工作区</div>
             <a href="#" class="on">应用</a>
             <a href="#">成员</a>
@@ -800,14 +800,14 @@
         <div class="page-body" style="padding: 14px 18px 18px">
           <div class="list">
             <div class="lrow apps" style="grid-template-columns: 26px 1fr auto auto; height: 40px">
-              <div class="applogo">M</div>
-              <div><div class="name">mstar-inspector</div></div>
+              <div class="applogo">A</div>
+              <div><div class="name">Acme Inspector</div></div>
               <div><span class="pill t-success"><i class="dot"></i>已启用</span></div>
               <div class="when">6 分钟前</div>
             </div>
             <div class="lrow apps" style="grid-template-columns: 26px 1fr auto auto; height: 40px; border-bottom:0">
               <div class="applogo">R</div>
-              <div><div class="name">mstar-reviewer</div></div>
+              <div><div class="name">Acme Reviewer</div></div>
               <div><span class="pill t-neutral"><i class="dot"></i>已停用</span></div>
               <div class="when">2 小时前</div>
             </div>
@@ -834,14 +834,14 @@
         <div class="page-body" style="padding: 14px 18px 18px">
           <div class="list">
             <div class="lrow apps" style="grid-template-columns: 26px 1fr auto auto; height: 40px">
-              <div class="applogo">M</div>
-              <div><div class="name">mstar-inspector</div></div>
+              <div class="applogo">A</div>
+              <div><div class="name">Acme Inspector</div></div>
               <div><span class="pill t-success"><i class="dot"></i>已启用</span></div>
               <div class="when">6 分钟前</div>
             </div>
             <div class="lrow apps" style="grid-template-columns: 26px 1fr auto auto; height: 40px; border-bottom:0">
               <div class="applogo">R</div>
-              <div><div class="name">mstar-reviewer</div></div>
+              <div><div class="name">Acme Reviewer</div></div>
               <div><span class="pill t-neutral"><i class="dot"></i>已停用</span></div>
               <div class="when">2 小时前</div>
             </div>

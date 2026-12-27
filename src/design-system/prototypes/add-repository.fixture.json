@@ -47,10 +47,10 @@
       ],
       "apps": [
         {
-          "id": "bot-woods-inspector",
+          "id": "bot-acme-inspector",
           "github_app_id": 4110001,
-          "name": "Wood's Inspector",
-          "slug": "woods-inspector",
+          "name": "Acme Inspector",
+          "slug": "acme-inspector",
           "avatar_url": null,
           "description": "Workspace owned review app",
           "owner_workspace_name": "Default",
@@ -446,10 +446,10 @@
           "expectedInstallRoute": "/apps?install=4110002"
         },
         {
-          "id": "bot-woods-inspector",
+          "id": "bot-acme-inspector",
           "github_app_id": 4110003,
-          "name": "Wood's Inspector",
-          "slug": "woods-inspector",
+          "name": "Acme Inspector",
+          "slug": "acme-inspector",
           "avatar_url": null,
           "description": "Pending setup",
           "owner_workspace_name": "Default",

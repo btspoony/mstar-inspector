@@ -24,7 +24,13 @@ later analysis.
 - **Isolated execution** — every review runs in a one-shot Cloudflare Sandbox container (clone → review → destroy), with no secrets baked into the image
 - **Structured results** — reviews emit a `mstar.review/v1` envelope (verdict + classified findings) stored in D1, so dedup, recurrence, and health analytics are possible later
 - **Retained finding lifecycle** — unresolved findings survive across rounds: each round re-verifies them against the current code and discussion, reports the outcome in the same overall comment, and automatically resolves only the Inspector-owned review threads it can prove are its own and positively fixed (a finding's *addressed* disposition is never equated with a *resolved* GitHub thread)
-- **Per-repository trigger modes** — set **Review trigger** on the repository's **Review settings** tab, or on **All repositories** for the workspace default: `open` (`opened` and `ready_for_review`), `every_push` (default — those plus `synchronize` and `reopened`) or `manual` (never auto); in every mode a PR comment that @mentions the App's bot (`@your-app-slug`) from the PR author or the repo owner (re-)starts a review; a PR opened by a bot account — any login ending in `[bot]` — is never reviewed on either face
+- **Per-repository trigger modes** — set **Review trigger** on the repository's **Review configuration** tab, or on **All repositories** for the workspace default: `open` (`opened` and `ready_for_review`), `every_push` (default — those plus `synchronize` and `reopened`) or `manual` (never auto); in every mode a PR comment that @mentions the App's bot (`@your-app-slug`) from the PR author or the repo owner (re-)starts a review; a PR opened by a bot account — any login ending in `[bot]` — follows the workspace **Bot PR mode** under **Workspace Settings → Configuration**: `ignore` (default), `allow_list` (only listed external bot logins), or `all` (all external bot PRs), while this App's own bot account and bot comments are always excluded
+- **Review rules and scope** — custom review rules, ignored path globs, target-branch filters, and review output language, with workspace defaults and per-repository overrides; when every changed file is ignored and no recheck is pending, the review short-circuits with zero model calls
+- **Protected in-repo instructions** — `.mstar-inspector.md` or `.github/mstar-inspector.md` is loaded strictly from the PR base commit SHA (never the PR head or worktree), bounded and secret-redacted, and fails open when absent or unreadable
+- **Actionable review output** — PR comments include a collapsible **Fix prompt for AI coding agents** section, and finding feedback (`helpful` / `false_positive` / `intentional` / `noisy_style`) can be promoted into workspace or repository rules; **Quality Insights** reports truthful lifecycle, recheck, cost, category, hotspot, per-bot, and feedback precision metrics
+- **Rerun entries and static badge** — workspace App managers can rerun the current PR head in one click from the PR detail page, and review comments carry a static `[Rerun review]` link to the same confirmation page
+- **Remote MCP** — a stateless `/mcp` server for MCP clients with OAuth 2.1 PKCE browser connect or workspace bearer tokens and ten workspace-scoped tools; Pro-gated on SaaS and fully open on self-hosted
+- **Plans** — on SaaS, Free workspaces are capped at five members, Pro workspaces have unlimited members, and Remote MCP requires Pro; self-hosted deployments run on the uncapped `unlimited` plan
 - **Fail-closed by design** — a paused App blocks new reviews (including their model runs), publications and line-comment creation; only the bounded [recovery exceptions](docs/deploy.md#lifecycle-recovery-7111) may still finish already-authorized work, and only for an otherwise active App. Every App must bring its own provider keys and model chain: a misconfigured App's reviews fail loudly, never on someone else's credentials
 
 ## Architecture
@@ -76,6 +82,7 @@ Deploy a pinned release to your own Cloudflare account:
    wrangler queues create review-dlq
    wrangler kv namespace create IDEMPOTENCY_KV   # new id → wrangler.jsonc kv_namespaces
    wrangler d1 create mstar-inspector-db         # new id → wrangler.jsonc d1_databases
+   wrangler r2 bucket create mstar-inspector-review-input   # private R2 bucket → wrangler.jsonc r2_buckets
    ```
 
 3. **Apply D1 migrations**:
@@ -84,13 +91,15 @@ Deploy a pinned release to your own Cloudflare account:
    wrangler d1 migrations apply mstar-inspector-db --remote
    ```
 
-4. **Set the four Worker secrets** (Worker-level names, direct — no GitHub Secrets involved; values: two `openssl rand -base64 32`, plus a GitHub **OAuth App** whose callback is `{origin}/dashboard/oauth/callback`). The review GitHub App is NOT a Worker secret — it gets registered per-App through the dashboard later:
+4. **Set the Worker secrets and R2 review-input configuration** (Worker-level names, direct — no GitHub Secrets involved; values: two `openssl rand -base64 32`, plus a GitHub **OAuth App** whose callback is `{origin}/dashboard/oauth/callback`). The review GitHub App is NOT a Worker secret — it gets registered per-App through the dashboard later. Admission signing also requires the private R2 bucket from step 2: set the two R2 presign Worker secrets below, and fill the `REVIEW_INPUT_ACCOUNT_ID` and `REVIEW_INPUT_BUCKET_NAME` `vars` in `wrangler.jsonc` (`REVIEW_INPUT_ACCOUNT_ID` is blank in the committed top-level `vars`; `REVIEW_INPUT_BUCKET_NAME` already names the bucket) — see [`docs/deploy.md` § R2 review-input bucket prerequisite](docs/deploy.md#r2-review-input-bucket-prerequisite):
 
    ```bash
    wrangler secret put GITHUB_OAUTH_CLIENT_ID
    wrangler secret put GITHUB_OAUTH_CLIENT_SECRET
    wrangler secret put DASHBOARD_SESSION_SECRET
    wrangler secret put DASHBOARD_ENCRYPTION_KEY
+   wrangler secret put R2_PRESIGN_ACCESS_KEY_ID
+   wrangler secret put R2_PRESIGN_SECRET_ACCESS_KEY
    ```
 
 5. **Build, deploy, verify** — `/healthz` reports the deployed version, so you can confirm the tag you pinned is what's running:
@@ -115,13 +124,14 @@ Deploy a pinned release to your own Cloudflare account:
 
 8. **Add a repository** — open **Repositories** and choose **Add repository**. Pick the App, confirm its installation, and add the repository to review. A new repository inherits the current **All repositories** defaults (a fresh workspace starts with reviews on and trigger mode `every_push`). A pull request in a repository you have not added is answered `200` and starts no review: nothing is enqueued and no pull-request ledger row is written.
 
-9. **Open a PR** — open or update a pull request in that repository. Change **Review trigger** on that repository's **Review settings** tab, or on **All repositories** for the workspace default. On `manual` the pull request alone starts nothing; a comment by the pull-request author or a repository owner that @mentions the App still does.
+9. **Open a PR** — open or update a pull request in that repository. Change **Review trigger** on that repository's **Review configuration** tab, or on **All repositories** for the workspace default. On `manual` the pull request alone starts nothing; a comment by the pull-request author or a repository owner that @mentions the App still does.
 
    The review runs in a sandbox container and its result appears as one comment on the PR (upserted — no comment spam across force-pushes).
 
 ## How reviews work
 
 - **Per-App routing**: GitHub delivers webhooks to `POST /webhook/:webhookPath`. The Worker resolves the webhook path, verifies the signature with that App's own decrypted secret, and enqueues a review job tagged with the App's identity. There is no other review entry point.
+- **Bot-PR policy**: bot-authored PRs are classified against the workspace policy read live alongside target settings: `ignore` (default) skips all `[bot]`-authored PRs, `allow_list` admits only external `[bot]` logins on the workspace allowlist (up to 50 entries), and `all` admits all external bot PRs. This App's own bot login (`<appSlug>[bot]`) is always excluded, bot senders are always ignored on comments, and an unsynced App slug fails closed under `allow_list` or `all`. The policy applies to both PR auto-triggers and human-authored bot-mention comment triggers on bot-opened PRs.
 - **Owner allowlist**: retired. `0057` moved it onto the target and `0067` dropped `allowlist_enabled` and `target_owner_allowlist`. A delivery is not refused because of its repository owner. See [`docs/deploy.md` § Check gate, and the retired owner allowlist](docs/deploy.md#check-gate-and-the-retired-owner-allowlist).
 - **GitHub App visibility**: an App's public/private state has no API field, so the metadata refresh probes it anonymously (`GET /apps/{slug}`: `200` public, `404` private; any other answer keeps the stored value; an App never probed reads `unknown`) and caches the answer as `github_visibility`. A `404` also answers for a missing or renamed slug, so `private` is a UI hint. Admission never reads the cache.
 - **Queue → Sandbox**: a Cloudflare Queue consumer clones the PR inside a one-shot Sandbox container and runs a multi-seat agent session — see [Agent runtimes](#agent-runtimes).
@@ -133,6 +143,33 @@ Deploy a pinned release to your own Cloudflare account:
 - **Crash-safe publication**: the complete publication payload is staged privately in D1 before any GitHub mutation. If a crash or API failure interrupts the send or the subsequent database apply, the 15-minute cron reconciler completes it from that journal — or retries an already-authorized thread resolution — without re-running the paid review, with bounded retries and a visible terminal give-up state. Contract: [`docs/specs/feature/review-lifecycle.md`](docs/specs/feature/review-lifecycle.md) §7.
 
 > The lifecycle, credential and recovery behavior above is covered by the implementation's scoped behavioral tests and static checks. Live GitHub / GitHub App behavior — the returned installation grant and remote thread resolution in particular — is **not** verified in this repository: no live scoped run was authorized (spec §7.13).
+
+## Review rules, scope and in-repo instructions
+
+Each review target resolves four fields independently — the workspace holds defaults under **All repositories** → **Review configuration** (**Review rules and scope**), and each repository's **Review configuration** tab can override or restore inheritance per field:
+
+- **Custom review rules** — free-form review instructions injected into the review prompt (up to 4,000 characters).
+- **Ignored path globs** — diff blocks and findings matching a glob (`*`, `**`, `?`; linear-time matching) are filtered out; when every changed file is ignored and no recheck is pending, the review short-circuits with zero model calls.
+- **Target-branch filter** — a non-empty list of branch patterns restricts `pull_request` auto-triggers to matching base branches (`*`, `**`, `?` globs); an empty list admits every branch. Comment mentions and Check rerun requests are unaffected.
+- **Review output language** — `auto` (default), `en`, `zh-CN`, `ja`, `ko`, `es`, `fr`, or `de`.
+
+**Protected base-branch in-repo instructions:** `.mstar-inspector.md` or `.github/mstar-inspector.md` is read strictly from the PR **base commit SHA** — never the PR head branch or worktree — with allowlisted paths, bounded size, surrogate-safe truncation, and secret redaction. The file is injected as a fenced `<repo_base_review_rules>` block subordinate to workspace rules and the output schema, and is fail-open when absent or unreadable.
+
+## Feedback, Fix Prompt and reruns
+
+- **Fix Prompt in PR comments** — actionable findings render a deterministic, secret-redacted, fence-safe, size-bounded collapsible **Fix prompt for AI coding agents** section inside the overall review comment, ordered `must-fix` → `should-fix` → `may-fix` (`nit` excluded by default; omitted when no actionable findings exist), with file/line location, title, body excerpt, and verification instructions.
+- **Dashboard Copy Fix Prompt** — the PR detail page builds an agent fix prompt from the PR's findings and copies it to the clipboard, with honest copied/failed feedback.
+- **Finding feedback** — record or clear one signal per finding: `helpful`, `false_positive`, `intentional`, or `noisy_style`. Feedback is open to all tiers; writing requires a workspace manager, and non-managers see a read-only badge.
+- **Dismissal-to-rule promotion** — dismissal signals (`false_positive`, `intentional`, `noisy_style`) become deterministic promotion candidates, and the inline **Promote to rule** panel promotes them into a workspace-default or repository-scoped custom rule or path-ignore glob.
+- **One-click rerun** — workspace App managers (`canManageApp`, enforced server-side) can rerun the current PR head from the PR detail page; the `?rerun=1` link opens a confirmation banner and never auto-submits.
+- **Static rerun badge** — review comments append a plain `[Rerun review](...)` link (never in the PR description, carrying no token or execution state) that opens the same confirmation page. It is omitted when the operator setting `dashboard.public_origin` resolves to null — on self-hosted an unset value resolves to null (badge omitted), on SaaS an unset value defaults to `https://inspector.mstar.page` while an explicit disable hides it — and the workspace setting **Suppress the rerun badge on public repositories** hides it on public repositories.
+
+## Quality Insights and Remote MCP
+
+- **Quality Insights** — the dashboard **Insights** tab surfaces truthful review metrics over a selected window: lifecycle outcomes (addressed rate, dismissal / noise rate), per-merge-class breakdowns, recheck truthfulness, top recurring categories, hotspot files, Credits spend, cost per addressed finding, and per-bot efficiency. When finding feedback exists, it adds a **Precision** KPI with signal counts (`—` when there is no denominator) and a **Top false-positive categories** table; payloads without feedback render unchanged.
+- **Remote MCP at `/mcp`** — a stateless Streamable HTTP MCP server (protocol `2025-03-26`) reachable in both SaaS and self-hosted deployments. MCP clients connect either through an **OAuth 2.1 Authorization Code + PKCE (S256)** browser flow (RFC 9728 protected-resource and RFC 8414 authorization-server discovery, RFC 7591 dynamic client registration) or with a workspace bearer token (`msm_...`) minted under **Workspace Settings → Configuration**. Owners and admins can mint, inspect, and revoke up to 10 active tokens; the plaintext secret is shown once and revocation takes effect on the token's next request.
+- **MCP tool set** — ten workspace-scoped tools: eight read-only (`list_repositories`, `list_pull_requests`, `get_pr_review`, `list_open_findings`, `get_fix_prompt`, `get_quality_insights`, `get_review_rules`, `list_feedback_candidates`) and two state-changing (`record_finding_feedback`, `trigger_rerun`). Tokens are scoped to a single workspace; `/mcp` returns `401` with `WWW-Authenticate: Bearer` for missing, invalid, or revoked tokens, and `405` for non-`POST` methods.
+- **MCP entitlement** — on SaaS, minting a token and every `/mcp` request require a paid plan (`pro` or `unlimited`); Free workspaces receive `403 { "error": "mcp_requires_pro" }` and the settings page shows a Pro lock instead of the mint form. On self-hosted deployments Remote MCP is fully open (self-hosted resolves to the uncapped `unlimited` plan).
 
 ## Agent runtimes
 
@@ -151,7 +188,7 @@ plugin; which coding agent executes them is pluggable:
 Everything a review needs is configured **per App** on the dashboard Settings page (`/dashboard/apps/<appId>/settings`, the numeric GitHub App ID) — there are no deployment-level provider keys or model-chain knobs to leak between Apps.
 
 - **Provider keys (BYOK)** — encrypted in D1, injected into the review container only from the App's own config, through a fixed provider allowlist (Anthropic, OpenAI, Gemini, Ark, OpenRouter, Groq, and more — the dashboard shows the full list). Custom providers can be declared on the same page.
-- **Model chain** — comma-separated model selectors, first = primary, rest = fallback. This is the only chain source.
+- **Model chain** — comma-separated model selectors, first = primary, rest = fallback; an App has a default chain plus optional named chains and per-seat assignments (seats fall back to the default chain). The runner uses the chain as primary/fallback failover — it starts with the primary and switches to the next selector only after a failure, never running models in parallel.
 - **Fail-closed** — a chain-less App, or one whose chain references a provider without a configured key, fails its reviews closed with a structured error (visible on the settings page + `review_failures` table) before any sandbox or token work happens. Configure every App before enabling reviews for it.
 
 ## Operations
