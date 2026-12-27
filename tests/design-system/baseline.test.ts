@@ -69,6 +69,11 @@ describe("design assets name synthetic operators only", () => {
     "81504921",
     "81504933",
     "170871484",
+    "mstar-inspector",
+    "mstar-reviewer",
+    "mstar-harness",
+    "mstar-factory",
+    "mstar-policy-service",
   ];
 
   test("the scan covers every tracked asset, not only the listed ones", () => {
