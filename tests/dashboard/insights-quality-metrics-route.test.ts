@@ -37,6 +37,15 @@ const EMPTY_QUALITY_METRICS: QualityMetrics = {
   total_credit_micros: 0,
   cost_per_addressed_finding_micros: null,
   by_bot: [],
+  feedback_summary: {
+    total_feedback: 0,
+    helpful_count: 0,
+    false_positive_count: 0,
+    intentional_count: 0,
+    noisy_style_count: 0,
+    precision_rate: null,
+    top_false_positive_categories: [],
+  },
 };
 
 const INSIGHTS_KEYS = [
@@ -568,6 +577,15 @@ describe("GET /dashboard/<ref>/api/insights/summary quality_metrics (workspace s
           cost_per_addressed_finding_micros: null,
         },
       ],
+      feedback_summary: {
+        total_feedback: 0,
+        helpful_count: 0,
+        false_positive_count: 0,
+        intentional_count: 0,
+        noisy_style_count: 0,
+        precision_rate: null,
+        top_false_positive_categories: [],
+      },
     });
   });
 
@@ -609,6 +627,15 @@ describe("GET /dashboard/<ref>/api/insights/summary quality_metrics (workspace s
           cost_per_addressed_finding_micros: null,
         },
       ],
+      feedback_summary: {
+        total_feedback: 0,
+        helpful_count: 0,
+        false_positive_count: 0,
+        intentional_count: 0,
+        noisy_style_count: 0,
+        precision_rate: null,
+        top_false_positive_categories: [],
+      },
     });
   });
 
@@ -674,6 +701,15 @@ describe("GET /dashboard/<ref>/api/targets/:targetId/insights/summary quality_me
           cost_per_addressed_finding_micros: 600_000,
         },
       ],
+      feedback_summary: {
+        total_feedback: 0,
+        helpful_count: 0,
+        false_positive_count: 0,
+        intentional_count: 0,
+        noisy_style_count: 0,
+        precision_rate: null,
+        top_false_positive_categories: [],
+      },
     });
   });
 
@@ -744,6 +780,15 @@ describe("insights summary quality_metrics wire hygiene", () => {
           cost_per_addressed_finding_micros: 900_000,
         },
       ],
+      feedback_summary: {
+        total_feedback: 0,
+        helpful_count: 0,
+        false_positive_count: 0,
+        intentional_count: 0,
+        noisy_style_count: 0,
+        precision_rate: null,
+        top_false_positive_categories: [],
+      },
     });
   });
 
