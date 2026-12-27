@@ -139,7 +139,7 @@
   --surface-card: var(--background-200);
   --surface-inset: var(--gray-200);
   --surface-overlay: var(--background-300);
-  --surface-scrim: #081322ad;
+  --surface-scrim: #0b1524ad;
   --border-subtle: #f5f1e814;
   --border-default: var(--gray-alpha-400);
   --border-strong: var(--gray-alpha-500);
@@ -263,7 +263,7 @@
 
   /* semantic · light (only the names whose declaration differs) */
   --surface-shell: #ece7dc;
-  --surface-scrim: #10243f52;
+  --surface-scrim: #13233a52;
   --border-subtle: #13233a0f;
   --tone-neutral-fg: var(--gray-700);
   --tone-neutral-solid: var(--gray-600);

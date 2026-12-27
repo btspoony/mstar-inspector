@@ -270,7 +270,7 @@ function UsageCell({
       {remainingPct !== null ? (
         <div data-slot="usage-bar" className="h-1.5 w-full overflow-hidden rounded-full bg-(--surface-inset)">
           <div
-            className="h-full rounded-full bg-(--tone-accent-solid)"
+            className="h-full rounded-full bg-(--tone-accent-fg)"
             style={{ width: `${remainingPct}%` }}
           />
         </div>

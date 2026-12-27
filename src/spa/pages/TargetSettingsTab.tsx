@@ -179,7 +179,7 @@ const SETTING_DESC_KEYS: Record<RepositorySettingKey, DictionaryKey> = {
   drafts: "targets.settings.draftsDesc",
   paused: "targets.settings.pausedDesc",
 };
-const SWITCH_CLASS = "size-4 accent-(--tone-accent-solid)";
+const SWITCH_CLASS = "size-4 accent-(--tone-accent-fg)";
 type ReviewSettingsPresentation = "repository" | "shared";
 function RepositorySettingRow({
   locale,
@@ -819,7 +819,7 @@ export function TargetSettingsTab({
         <a
           href={defaultsHref}
           onClick={(event) => spaClick(defaultsHref, event)}
-          className="text-xs font-medium text-(--tone-accent-fg) hover:underline"
+          className="text-xs font-medium text-(--focus-ring) hover:underline"
         >
           {t(locale, "targets.settings.manageShared")}
         </a>

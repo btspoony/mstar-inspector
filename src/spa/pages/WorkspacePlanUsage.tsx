@@ -822,7 +822,7 @@ function AllowanceCard({
           >
             {allowance.usedFraction > 0 ? (
               <span
-                className="h-full bg-(--tone-accent-solid)"
+                className="h-full bg-(--tone-accent-fg)"
                 style={{ width: `${Math.round(allowance.usedFraction * 100)}%` }}
               />
             ) : null}

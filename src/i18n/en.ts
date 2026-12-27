@@ -134,7 +134,6 @@ export const en = {
   },
   home: {
     documentTitle: "Home",
-    artworkAlt: "Isometric optical review chamber illustration in deep navy and gold",
     subtitle:
       "Multi-seat code review in isolated sandboxes, re-verified on every push — with findings ready to hand to your agent.",
     enterDashboard: "Enter Dashboard →",

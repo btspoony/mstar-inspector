@@ -292,7 +292,7 @@ export function ProviderModelsDialog({
                   <label className="flex items-center gap-2 font-mono text-xs">
                     <input
                       type="checkbox"
-                      className="size-4 accent-(--tone-accent-solid)"
+                      className="size-4 accent-(--tone-accent-fg)"
                       checked={checked}
                       disabled={!checked && atCap}
                       onChange={() => toggle(id)}

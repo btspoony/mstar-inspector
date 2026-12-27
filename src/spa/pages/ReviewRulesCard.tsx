@@ -653,7 +653,7 @@ export function ReviewRulesCard({
                 setCustomRulesText(event.target.value);
                 clearFeedback();
               }}
-              className="min-h-24 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-24 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
             />
             <p className="text-xs text-(--text-muted)">
               {t(locale, "reviewRules.customRulesHint", { max: CUSTOM_RULES_MAX_CHARS })}
@@ -694,7 +694,7 @@ export function ReviewRulesCard({
                 setGlobsText(event.target.value);
                 clearFeedback();
               }}
-              className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
             />
             <p className="text-xs text-(--text-muted)">
               {t(locale, "reviewRules.pathIgnoreGlobsHint", {
@@ -740,7 +740,7 @@ export function ReviewRulesCard({
                 setBranchesText(event.target.value);
                 clearFeedback();
               }}
-              className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
             />
             <p className="text-xs text-(--text-muted)">
               {t(locale, "reviewRules.targetBranchesHint", {
@@ -784,7 +784,7 @@ export function ReviewRulesCard({
                 }
                 clearFeedback();
               }}
-              className="h-(--control-h-md) w-full max-w-xs rounded-sm border border-(--border-default) bg-(--surface-card) px-3 text-xs text-(--text-primary) outline-none focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"
+              className="h-(--control-h-md) w-full max-w-xs rounded-sm border border-(--border-default) bg-(--surface-card) px-3 text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
             >
               {REVIEW_OUTPUT_LANGUAGES.map((code) => (
                 <option key={code} value={code}>

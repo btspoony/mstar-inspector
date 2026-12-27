@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -12,6 +13,28 @@ import { clearQueryCache } from "../../src/spa/query-cache";
 import { matchRoute, unauthenticatedRedirect } from "../../src/spa/router";
 import { DASHBOARD_ROOT_PATHS, SPA_PAGES, matchSpaRoute } from "../../src/spa/routes";
 import { installDom, withMarkup } from "./dom";
+
+const FIXTURE = JSON.parse(
+  readFileSync(new URL("../../src/design-system/fixture.json", import.meta.url), "utf8"),
+) as { themes: Record<"dark" | "light", { semantic: Record<string, string> }> };
+
+function relativeLuminance(hex: string): number {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) throw new Error(`Expected #rrggbb token value, got "${hex}"`);
+  const channels = hex
+    .slice(1)
+    .match(/.{2}/g)!
+    .map((pair) => {
+      const value = Number.parseInt(pair, 16) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+  return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const fgLum = relativeLuminance(foreground);
+  const bgLum = relativeLuminance(background);
+  return (Math.max(fgLum, bgLum) + 0.05) / (Math.min(fgLum, bgLum) + 0.05);
+}
 
 const GUEST_BOOT: SpaBoot = { locale: "en", login: null, name: null };
 const EN_MEMBER: SpaBoot = {
@@ -77,15 +100,16 @@ describe("home route and document title", () => {
 
 describe("HomePage markup", () => {
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`renders artwork, wordmark, subtitle and ${locale} CTA`, async () => {
+    test(`renders Dawn Brass hero preview, wordmark, subtitle and ${locale} CTA`, async () => {
       const markup = renderToStaticMarkup(<HomePage boot={{ ...GUEST_BOOT, locale }} />);
       await withMarkup(markup, (container) => {
         const hero = container.querySelector('[data-slot="home-hero"]');
         expect(hero).not.toBeNull();
-        const img = hero!.querySelector("img");
-        expect(img?.getAttribute("src")).toContain("hero-navy-gold");
-        expect(img?.getAttribute("src")?.endsWith(".webp")).toBe(true);
-        expect(img?.getAttribute("alt")).toBe(t(locale, "home.artworkAlt"));
+        const preview = hero!.querySelector('[data-slot="home-hero-preview"]');
+        expect(preview).not.toBeNull();
+        expect(hero!.querySelector("img")).toBeNull();
+        expect(preview?.getAttribute("aria-hidden")).toBe("true");
+        expect(preview?.querySelector('[data-slot="home-hero-score"]')?.textContent).toBe("94");
         expect(hero!.textContent).toContain(t(locale, "nav.brand"));
         expect(hero!.textContent).toContain(t(locale, "home.subtitle"));
         const cta = hero!.querySelector('a[href="/dashboard"]');
@@ -94,6 +118,15 @@ describe("HomePage markup", () => {
       });
     });
   }
+
+  test("hero preview accent and primary text tokens clear 4.5:1 on card surface in both themes", () => {
+    for (const theme of ["dark", "light"] as const) {
+      const semantic = FIXTURE.themes[theme]?.semantic ?? {};
+      const card = semantic["surface-card"] ?? "";
+      expect(contrastRatio(semantic["tone-accent-fg"] ?? "", card)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(semantic["text-primary"] ?? "", card)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
 
   test("renders Dark/Light and ZH/EN controls posting to /dashboard/locale", async () => {
     for (const [locale, target, label] of [

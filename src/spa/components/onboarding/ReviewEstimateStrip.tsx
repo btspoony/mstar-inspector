@@ -25,13 +25,13 @@ export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripPr
     <div
       data-slot="review-estimate-strip"
       data-variant="full"
-      className="flex flex-col gap-4 rounded-xl border border-(--border-subtle) bg-card p-4 text-card-foreground"
+      className="flex flex-col gap-4 text-card-foreground"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{t(locale, "onboarding.compareStandardTitle")}</h3>
       </div>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div className="rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3">
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="border-b border-(--border-subtle) pb-4 sm:border-b-0 sm:border-r sm:pr-4">
           <div className="text-xs font-medium text-muted-foreground">{t(locale, "onboarding.sharedColumn")}</div>
           <div className="mt-1 text-lg font-semibold">
             {t(locale, "onboarding.standardReviewsSummary", { count: estimates.shared.standard.reviews })}
@@ -42,7 +42,7 @@ export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripPr
             })}
           </div>
         </div>
-        <div className="rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) p-3">
+        <div className="sm:pl-4">
           <div className="text-xs font-medium text-(--tone-accent-fg)">
             {t(locale, "onboarding.byokColumnWithRate", { rate })}
           </div>

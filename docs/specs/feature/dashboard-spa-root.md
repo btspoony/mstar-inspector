@@ -2,7 +2,7 @@
 
 ## Summary
 
-The Inspector SPA serves a minimal Atelier Navy + Gold Hero landing page on the bare root spellings `/` and `/index.html`. It sits outside the Dashboard sidebar shell and gives visitors one clear entry into `/dashboard`.
+The Inspector SPA serves a minimal Dawn Brass Atelier Hero landing page on the bare root spellings `/` and `/index.html`. It sits outside the Dashboard sidebar shell and gives visitors one clear entry into `/dashboard`.
 
 ## Route contract
 
@@ -16,7 +16,7 @@ The Inspector SPA serves a minimal Atelier Navy + Gold Hero landing page on the 
 - `pages.tsx` exempts `home` from the `needsWorkspace` and `supportOnly` early returns (same as `login`), so workspace setup and support-grant faces never replace the Hero.
 - `HomePage` (`src/spa/pages/HomePage.tsx`) renders:
   - `data-slot="home-hero"` on its root element;
-  - the bundled `src/spa/assets/hero-navy-gold.webp` artwork via a Vite asset import (emitted under `/app-assets/` with an immutable cache header), with localized `alt` text;
+  - a decorative Dawn Brass Atelier Hero preview (`data-slot="home-hero-preview"`, `aria-hidden="true"`): a semantic-token optical delivery-score card combining card and shell surfaces, hairline borders, a `tone-accent-fg` score track, a `brand-mark-gold` accent star, and status-tone badges, rendered entirely in Tailwind utilities and inline SVG with no raster artwork asset;
   - the brand `Logo` plus the `nav.brand` wordmark;
   - one concise localized subtitle (`home.subtitle`, English and Chinese variants);
   - one primary CTA `<a href="/dashboard">` labeled `Enter Dashboard →` (`en`) or `进入 Dashboard →` (`zh_CN`);

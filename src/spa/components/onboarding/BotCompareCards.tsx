@@ -114,7 +114,7 @@ function CardEstimateBox({
     <div
       data-slot="review-estimate-strip"
       data-variant="card"
-      className="flex flex-col gap-2 rounded-sm border border-(--border-subtle) bg-(--surface-inset) p-3 text-sm"
+      className="flex flex-col gap-2 border-t border-(--border-subtle) pt-3 text-sm"
     >
       <strong className="text-lg font-semibold text-foreground">
         {t(locale, "onboarding.standardReviewsSummary", { count: standard.reviews })}
@@ -148,9 +148,9 @@ function CardEstimateBox({
 
 function cardClass(active: boolean, disabled: boolean): string {
   return cn(
-    "flex flex-col gap-3 rounded-xl p-4 transition-colors outline-none focus-visible:border-(--tone-accent-solid)",
+    "flex flex-col gap-3 rounded-xl p-4 transition-colors outline-none",
     active
-      ? "border border-(--tone-accent-solid) bg-(--tone-accent-bg)"
+      ? "border border-(--tone-accent-fg) bg-(--tone-accent-bg)"
       : "border border-(--border-subtle) bg-card",
     disabled ? "cursor-not-allowed" : "cursor-pointer",
   );

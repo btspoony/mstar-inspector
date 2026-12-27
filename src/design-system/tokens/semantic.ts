@@ -102,7 +102,7 @@ const darkSemantics = {
   "surface-inset": v("gray-200"),
   "surface-overlay": v("background-300"),
 
-  "surface-scrim": "#081322ad",
+  "surface-scrim": "#0b1524ad",
 
   "border-subtle": "#f5f1e814",
   "border-default": v("gray-alpha-400"),
@@ -167,7 +167,7 @@ const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
   "surface-card": v("background-200"),
   "surface-inset": v("gray-200"),
   "surface-overlay": v("background-300"),
-  "surface-scrim": "#10243f52",
+  "surface-scrim": "#13233a52",
 
   "border-subtle": "#13233a0f",
   "border-default": v("gray-alpha-400"),

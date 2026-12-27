@@ -94,14 +94,14 @@ function PackPicker({
             onClick={() => onSelect(pack.id)}
             className={
               selected
-                ? "flex w-full flex-wrap items-center justify-between gap-(--spacing-3) rounded-(--radius-control) border border-(--tone-accent-solid) bg-(--tone-accent-bg) p-(--spacing-3) text-left"
+                ? "flex w-full flex-wrap items-center justify-between gap-(--spacing-3) rounded-(--radius-control) border border-(--tone-accent-fg) bg-(--tone-accent-bg) p-(--spacing-3) text-left"
                 : "flex w-full flex-wrap items-center justify-between gap-(--spacing-3) rounded-(--radius-control) border border-(--border-default) bg-(--surface-card) p-(--spacing-3) text-left"
             }
           >
             <span className="flex min-w-0 flex-col gap-(--spacing-1)">
               <span className="flex flex-wrap items-center gap-(--spacing-2)">
                 <strong className="text-sm font-medium text-(--text-primary)">{pack.name}</strong>
-                <span className="text-(length:--typo-label-12-size) text-(--text-muted)">
+                <span className="tabular-nums text-(length:--typo-label-12-size) text-(--text-muted)">
                   {formatCreditMicros(pack.creditMicros)}
                 </span>
                 {savings !== null ? (

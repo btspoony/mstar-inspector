@@ -118,11 +118,13 @@ export function reviewClassCounts(
 }
 
 /** A tone the timeline and the verdict surfaces can wear. */
-export type ActivityTone = "danger" | "success" | "neutral";
+export type ActivityTone = "danger" | "warn" | "success" | "neutral";
 
 const VERDICT_TONES: Record<string, ActivityTone> = {
   "ship it": "success",
   approve: "success",
+  pass: "success",
+  "fix prompt": "warn",
   "needs fixes": "danger",
   request_changes: "danger",
   blocked: "danger",
@@ -131,8 +133,33 @@ const VERDICT_TONES: Record<string, ActivityTone> = {
   info: "neutral",
 };
 
+/* Scored labels that override score bands; `fix prompt` intentionally uses the score bands. */
+const SCORED_LABEL_TONES: Record<string, ActivityTone> = {
+  "ship it": "success",
+  approve: "success",
+  pass: "success",
+  "needs fixes": "danger",
+  request_changes: "danger",
+  blocked: "danger",
+  incomplete: "danger",
+  comment: "neutral",
+  info: "neutral",
+};
+
+const SCORED_VERDICT_PATTERN = /^(\d+)\s*[·•]\s*(.+)$/;
+
 export function verdictTone(verdict: string): ActivityTone {
-  return VERDICT_TONES[verdict] ?? "neutral";
+  const normalized = verdict.trim().toLowerCase();
+  const scored = SCORED_VERDICT_PATTERN.exec(normalized);
+  if (scored !== null) {
+    const labelTone = SCORED_LABEL_TONES[(scored[2] ?? "").trim()];
+    if (labelTone !== undefined) return labelTone;
+    const score = Number(scored[1]);
+    if (score < 60) return "danger";
+    if (score < 80) return "warn";
+    return "success";
+  }
+  return VERDICT_TONES[normalized] ?? "neutral";
 }
 
 /**

@@ -81,7 +81,7 @@ describe("TrendChart render (recharts face)", () => {
     { week: "2026-08-24", reviews: 3, findings: 4 },
   ];
 
-  test("renders an svg role=img with the aria-label, the dual-series legend, and both faces of each slot", async () => {
+  test("renders an svg role=img with the aria-label, the dual-series legend, and swatches matching bar fills", async () => {
     const html = await trendChart(weeks);
     expect(html).toContain('role="img"');
     expect(html).toContain('aria-label="Weekly trend"');
@@ -96,12 +96,12 @@ describe("TrendChart render (recharts face)", () => {
     expect(firstSwatch).toBeLessThan(reviews);
     expect(reviews).toBeLessThan(secondSwatch);
     expect(secondSwatch).toBeLessThan(findings);
-    expect(resolveDeclared(swatches[0]!, "background-color")).toBe("var(--chart-5-mark)");
-    expect(resolveDeclared(swatches[1]!, "background-color")).toBe("var(--chart-3-mark)");
+    expect(resolveDeclared(swatches[0]!, "background-color")).toBe("var(--chart-5)");
+    expect(resolveDeclared(swatches[1]!, "background-color")).toBe("var(--chart-3)");
     const fills = new Set(seriesClasses(html).map((classes) => resolveDeclared(classes, "fill")));
     expect(fills).toEqual(new Set(["var(--chart-5)", "var(--chart-3)"]));
     for (const [swatch, slot] of [[swatches[0]!, 5], [swatches[1]!, 3]] as const) {
-      expect(resolveDeclared(swatch, "background-color")).not.toBe(
+      expect(resolveDeclared(swatch, "background-color")).toBe(
         resolveDeclared(chartClasses(slot).fill, "fill"),
       );
     }
@@ -206,7 +206,7 @@ describe("StackedBarChart render (stacked face)", () => {
       expect(swatchAt, label).toBeLessThan(labelAt);
       cursor = labelAt;
       expect(resolveDeclared(swatches[index]!, "background-color"), label).toBe(
-        `var(--chart-${severitySeries[index]!.slot}-mark)`,
+        `var(--chart-${severitySeries[index]!.slot})`,
       );
     }
   });
@@ -476,13 +476,13 @@ describe("chart sources keep the no-raw-hex token discipline (global constraint)
   });
 });
 
-describe("the closed chart vocabulary has two faces per slot (D14)", () => {
-  test("every slot's fill reads --chart-{n} and its swatch reads --chart-{n}-mark", () => {
+describe("the closed chart vocabulary shares one fill token per slot (D14)", () => {
+  test("every slot's fill and legend swatch both read --chart-{n}", () => {
     for (const slot of CHART_SLOTS) {
       const { fill, swatch } = chartClasses(slot);
       expect(resolveDeclared(fill, "fill"), fill).toBe(`var(--chart-${slot})`);
-      expect(resolveDeclared(swatch, "background-color"), swatch).toBe(`var(--chart-${slot}-mark)`);
-      expect(resolveDeclared(swatch, "background-color")).not.toBe(resolveDeclared(fill, "fill"));
+      expect(resolveDeclared(swatch, "background-color"), swatch).toBe(`var(--chart-${slot})`);
+      expect(resolveDeclared(swatch, "background-color")).toBe(resolveDeclared(fill, "fill"));
     }
     expect(CHARTS_CSS).toContain("font-variant-numeric: tabular-nums");
     expect(CHARTS_CSS).toContain("font-weight: 500");

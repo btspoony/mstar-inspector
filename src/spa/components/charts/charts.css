@@ -19,14 +19,15 @@
  * must re-verify the chart pins (the probe pins render shape, not
  * these class names).
  *
- * Series colours — the closed six-slot vocabulary (D14), two faces per slot:
+ * Series colours — the closed six-slot vocabulary (D14), one color source per slot:
  *
- *   .chart-fill-{n}    fill: var(--chart-{n});        the bar face
- *   .chart-swatch-{n}  background-color: var(--chart-{n}-mark);   the mark face
+ *   .chart-fill-{n}    fill: var(--chart-{n});               the bar face
+ *   .chart-swatch-{n}  background-color: var(--chart-{n});   the legend swatch face
  *
- * The fill is the quiet 600-step value and the mark the family 700 step: a
- * whole stacked bar in the mark's step reads as a warning light, so large
- * areas sit one step quieter than the small legend swatch beside them.
+ * Bar fills and legend swatches read the same `--chart-{n}` token so every
+ * legend swatch matches its bar fill in both themes. `--chart-{n}-mark` stays
+ * declared in the token layer for future emphasis faces; the legend does not
+ * read it.
  *
  * The page maps semantics onto a slot (`ChartSlot`, chartSlots.ts) and the
  * component derives both class names; a token with no rule here cannot be
@@ -40,21 +41,23 @@
 .chart-fill-5 { fill: var(--chart-5); }
 .chart-fill-6 { fill: var(--chart-6); }
 
-.chart-swatch-1 { background-color: var(--chart-1-mark); }
-.chart-swatch-2 { background-color: var(--chart-2-mark); }
-.chart-swatch-3 { background-color: var(--chart-3-mark); }
-.chart-swatch-4 { background-color: var(--chart-4-mark); }
-.chart-swatch-5 { background-color: var(--chart-5-mark); }
-.chart-swatch-6 { background-color: var(--chart-6-mark); }
+.chart-swatch-1 { background-color: var(--chart-1); }
+.chart-swatch-2 { background-color: var(--chart-2); }
+.chart-swatch-3 { background-color: var(--chart-3); }
+.chart-swatch-4 { background-color: var(--chart-4); }
+.chart-swatch-5 { background-color: var(--chart-5); }
+.chart-swatch-6 { background-color: var(--chart-6); }
 
 /*
  * Axis chrome on tokens: hairline strokes and tick text replace the
  * recharts presentation-attribute defaults. Tick numerals render tabular
- * figures per the DESIGN.md numerals rule.
+ * figures per the DESIGN.md numerals rule. The tick fill carries !important
+ * because recharts stamps the axis stroke as an inline fill style on tick
+ * <text> nodes, which an unguarded class declaration cannot override.
  */
 .chart-frame .recharts-cartesian-axis-line { stroke: var(--border-default); }
 .chart-frame .recharts-cartesian-axis-tick-value {
-  fill: var(--text-secondary);
+  fill: var(--text-secondary) !important;
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }

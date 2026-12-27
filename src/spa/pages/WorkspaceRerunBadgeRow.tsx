@@ -125,7 +125,7 @@ export function WorkspaceRerunBadgeRow({
             <input
               id={inputId}
               type="checkbox"
-              className="size-4 accent-(--tone-accent-solid)"
+              className="size-4 accent-(--tone-accent-fg)"
               checked={suppress}
               disabled={loading || saving}
               onChange={(event) => {

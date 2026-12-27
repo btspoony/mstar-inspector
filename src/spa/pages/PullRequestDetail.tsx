@@ -368,7 +368,7 @@ function FindingFeedbackPromotePanel({
             value={value}
             data-slot="finding-feedback-promote-value"
             onChange={(event) => setValue(event.target.value)}
-            className="w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--tone-accent-fg)"
+            className="w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
           />
         ) : (
           <Input
@@ -951,6 +951,7 @@ const SEVERITY_RULE: Record<SeverityTone, string> = {
 };
 const TIMELINE_DOT: Record<ActivityTone, string> = {
   danger: "bg-(--tone-danger-fg)",
+  warn: "bg-(--tone-warn-fg)",
   success: "bg-(--tone-success-fg)",
   neutral: "bg-(--border-strong)",
 };

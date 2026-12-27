@@ -110,7 +110,6 @@ export const zhCN: WorkspaceDictionary = {
   },
   home: {
     documentTitle: "首页",
-    artworkAlt: "深海军蓝与金色等轴测光学审查舱插画",
     subtitle: "在隔离沙箱中运行多席位代码审查，每次推送持续复验，审查结果可直接交给 Agent 修复。",
     enterDashboard: "进入 Dashboard →",
   },

@@ -125,9 +125,9 @@ describe("shell brand surfaces (A1/A2)", () => {
     expect(sidebar).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  test("active nav carries a 2px gold left bar on semantic tokens without touching hover /40 or motion rules", () => {
+  test("active nav carries a 2px accent left bar on semantic tokens without touching hover /40 or motion rules", () => {
     expect(sidebar).toContain("data-[active=true]:before:w-0.5");
-    expect(sidebar).toContain("data-[active=true]:before:bg-(--tone-accent-solid)");
+    expect(sidebar).toContain("data-[active=true]:before:bg-(--tone-accent-fg)");
     expect(sidebar).not.toMatch(/before:bg-\(--brand-/);
   });
 

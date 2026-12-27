@@ -333,7 +333,7 @@ export function QuickSetupPanel({ locale, base, readOnly, onReady, onAdvanced }:
               onAdvanced();
             }
           }}
-          className="text-xs font-medium text-(--tone-accent-fg) underline-offset-4 hover:underline"
+          className="text-xs font-medium text-(--focus-ring) underline-offset-4 hover:underline"
         >
           {t(locale, "onboarding.advancedSetup")} →
         </a>

@@ -331,7 +331,7 @@ export function PullRequestsListView({
     {
       header: t(locale, "pullRequests.columnPr"),
       cell: (row) => (
-        <div className="flex max-w-64 items-baseline gap-2">
+        <div className="flex max-w-40 sm:max-w-64 items-baseline gap-2">
           <span className="shrink-0 font-mono text-xs text-(--text-faint) tabular-nums">#{row.number}</span>
           <button
             type="button"
@@ -349,6 +349,7 @@ export function PullRequestsListView({
     },
     {
       header: t(locale, "pullRequests.columnState"),
+      className: "hidden sm:table-cell",
       cell: (row) => {
         const pill = pullRequestStatePill(locale, row.state);
         return (
@@ -379,7 +380,9 @@ export function PullRequestsListView({
                 ? "text-(--tone-success-fg)"
                 : tone === "danger"
                   ? "text-(--tone-danger-fg)"
-                  : "text-(--text-secondary)",
+                  : tone === "warn"
+                    ? "text-(--tone-warn-fg)"
+                    : "text-(--text-secondary)",
             )}
           >
             {verdict}
@@ -389,6 +392,7 @@ export function PullRequestsListView({
     },
     {
       header: t(locale, "pullRequests.columnLastSeen"),
+      className: "hidden sm:table-cell",
       cell: (row) => (
         <span className="font-mono text-xs text-(--text-muted) tabular-nums" title={row.last_seen_at}>
           {formatRelativeTime(row.last_seen_at, locale)}
@@ -398,6 +402,7 @@ export function PullRequestsListView({
     {
       header: t(locale, "pullRequests.columnFailures"),
       align: "right",
+      className: "hidden sm:table-cell",
       cell: (row) => (
         <span
           className={cn(

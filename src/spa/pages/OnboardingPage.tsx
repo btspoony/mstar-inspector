@@ -126,7 +126,7 @@ export function OnboardingPage({ boot }: { boot: SpaBoot }) {
     <a
       href={backHref}
       onClick={(event) => spaClick(backHref, event)}
-      className="text-sm font-medium text-(--tone-accent-fg) underline-offset-4 hover:underline"
+      className="text-sm font-medium text-(--focus-ring) underline-offset-4 hover:underline"
     >
       ← {t(boot.locale, "onboarding.page.backToRepos")}
     </a>
@@ -552,7 +552,7 @@ function OnboardingView({
             <a
               href={`${base}/apps?install=${app}`}
               data-slot="onboarding-fallback-link"
-              className="text-sm font-medium text-(--tone-accent-fg) underline underline-offset-4"
+              className="text-sm font-medium text-(--focus-ring) underline underline-offset-4"
             >
               {t(locale, "onboarding.page.fallbackAction")}
             </a>
@@ -636,7 +636,7 @@ function OnboardingView({
                         }}
                         aria-label={repoFullName(repo)}
                         data-repo-id={repo.repo_id}
-                        className="size-4 shrink-0 accent-(--tone-accent-solid)"
+                        className="size-4 shrink-0 accent-(--tone-accent-fg)"
                       />
                       <span className="truncate font-medium text-(--text-primary)">
                         {repoFullName(repo)}
