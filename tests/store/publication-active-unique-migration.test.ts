@@ -8,6 +8,7 @@ import {
   migrationNumber,
   migrationsAfter,
   seedBot,
+  splitSqlStatements,
   type TestD1,
 } from "./helpers";
 
@@ -228,6 +229,27 @@ function indexSql(db: TestD1, name: string): string {
     .query("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")
     .get(name) as { sql: string } | null;
   return row?.sql ?? "";
+}
+
+function assertLightweightStagingTable(db: TestD1, table: string): void {
+  const columns = db.raw.query(`PRAGMA table_info(${table})`).all() as Array<{ pk: number }>;
+  expect(columns.length).toBeGreaterThan(0);
+  expect(columns.every((column) => column.pk === 0), `${table} pk`).toBe(true);
+  expect(db.raw.query(`PRAGMA foreign_key_list(${table})`).all(), `${table} fk`).toEqual([]);
+  const indexes = db.raw.query(`PRAGMA index_list(${table})`).all() as Array<{
+    unique: number;
+  }>;
+  expect(indexes.filter((index) => index.unique === 1), `${table} unique`).toEqual([]);
+  const sql =
+    (
+      db.raw
+        .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(table) as { sql: string } | null
+    )?.sql ?? "";
+  expect(sql).not.toMatch(/\bPRIMARY\s+KEY\b/i);
+  expect(sql).not.toMatch(/\bREFERENCES\b/i);
+  expect(sql).not.toMatch(/\bUNIQUE\b/i);
+  expect(sql).not.toMatch(/\bCHECK\b/i);
 }
 
 describe("0179 publication active-key unique migration", () => {
@@ -504,5 +526,136 @@ describe("0179 publication active-key unique migration", () => {
         table,
       ).toThrow(/FOREIGN KEY constraint failed/);
     }
+  });
+
+  test("index-covers every child FK column onto review_publications at DROP TABLE time", () => {
+    const db = preMigrationDb();
+    insertPublication(db, { id: "pub-parent", headSha: "4".repeat(40), phase: "prepared" });
+    for (const table of CHILD_TABLES) {
+      seedChildRow(db, table, "pub-parent", "ok");
+    }
+
+    const dropPattern =
+      /^\s*DROP\s+TABLE\s+(?:"|`|\[)?review_publications(?:"|`|\[)?\s*$/i;
+    const stagingCreatePattern =
+      /^\s*CREATE\s+TABLE\s+(?:"|`|\[)?review_publications_staging(?:"|`|\[)?\s*\(/i;
+    const copyBackPattern =
+      /^\s*INSERT\s+INTO\s+(?:"|`|\[)?review_publications(?:"|`|\[)?\s*\([\s\S]*\bFROM\s+(?:"|`|\[)?review_publications_staging(?:"|`|\[)?\s*$/i;
+    const stagingDropPattern =
+      /^\s*DROP\s+TABLE\s+(?:"|`|\[)?review_publications_staging(?:"|`|\[)?\s*$/i;
+    const tempIndexDropPattern =
+      /^\s*DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?(?:"|`|\[)?(_mig0179_[A-Za-z0-9_]+)(?:"|`|\[)?/i;
+    const expectedTempIndexes = [
+      "_mig0179_review_findings_first_pub",
+      "_mig0179_review_findings_last_pub",
+      "_mig0179_review_finding_rounds_pub",
+      "_mig0179_review_checks_pub",
+      "_mig0179_check_recovery_owed_pub",
+    ].sort();
+    const tempIndexes = (): string[] =>
+      (
+        db.raw
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig0179_*' ORDER BY name",
+          )
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name);
+    const expectTempIndexes = (context: string): void => {
+      expect(tempIndexes(), context).toEqual(expectedTempIndexes);
+    };
+
+    const statements = splitSqlStatements(migrationScript());
+    const sqlStatements = statements.map((statement) =>
+      statement.replace(/^(?:\s*--[^\n]*(?:\n|$))+/g, "").trimStart(),
+    );
+    expect(sqlStatements.filter((sql) => dropPattern.test(sql))).toHaveLength(1);
+    expect(sqlStatements.filter((sql) => stagingCreatePattern.test(sql))).toHaveLength(1);
+    expect(sqlStatements.filter((sql) => copyBackPattern.test(sql))).toHaveLength(1);
+    expect(sqlStatements.filter((sql) => stagingDropPattern.test(sql))).toHaveLength(1);
+
+    db.raw.run("PRAGMA foreign_keys = ON");
+    db.raw.run("BEGIN");
+    let dropsObserved = 0;
+    let stagingCreateSeen = 0;
+    let copyBackSeen = 0;
+    let stagingDropSeen = 0;
+    const droppedTempIndexes: string[] = [];
+    for (let index = 0; index < statements.length; index += 1) {
+      const statement = statements[index]!;
+      const sql = sqlStatements[index]!;
+      const isStagingCreate = stagingCreatePattern.test(sql);
+      const isCopyBack = copyBackPattern.test(sql);
+      const isStagingDrop = stagingDropPattern.test(sql);
+      const tempDrop = tempIndexDropPattern.exec(sql);
+      if (isCopyBack) {
+        expectTempIndexes("immediately before review_publications copy-back");
+      }
+      if (isStagingDrop) {
+        expectTempIndexes("immediately before DROP TABLE review_publications_staging");
+      }
+      if (tempDrop) {
+        expect(
+          stagingDropSeen,
+          `DROP INDEX ${tempDrop[1]} before DROP TABLE review_publications_staging`,
+        ).toBe(1);
+      }
+      if (dropPattern.test(sql)) {
+        dropsObserved += 1;
+        const tables = db.raw
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+          )
+          .all() as Array<{ name: string }>;
+        const checkedTables = new Set<string>();
+        for (const { name } of tables) {
+          const foreignKeys = db.raw
+            .query(`PRAGMA foreign_key_list(${name})`)
+            .all() as Array<{ table: string; from: string }>;
+          for (const fk of foreignKeys) {
+            if (fk.table !== "review_publications") continue;
+            checkedTables.add(name);
+            const indexes = db.raw
+              .query(`PRAGMA index_list(${name})`)
+              .all() as Array<{ name: string; partial: number }>;
+            const covered = indexes.some((index) => {
+              if (index.partial !== 0) return false;
+              const columns = db.raw
+                .query(`PRAGMA index_info(${index.name})`)
+                .all() as Array<{ seqno: number; name: string | null }>;
+              return columns.some((column) => column.seqno === 0 && column.name === fk.from);
+            });
+            expect(covered, `${name}.${fk.from} at DROP TABLE review_publications`).toBe(true);
+          }
+        }
+        expect([...checkedTables].sort()).toEqual([...CHILD_TABLES].sort());
+      }
+      db.raw.run(statement);
+      if (isStagingCreate) {
+        stagingCreateSeen += 1;
+        assertLightweightStagingTable(db, "review_publications_staging");
+      }
+      if (isCopyBack) {
+        copyBackSeen += 1;
+        expectTempIndexes("immediately after review_publications copy-back");
+      }
+      if (isStagingDrop) {
+        stagingDropSeen += 1;
+        expectTempIndexes("immediately after DROP TABLE review_publications_staging");
+      }
+      if (tempDrop) {
+        droppedTempIndexes.push(tempDrop[1]!);
+      }
+    }
+    db.raw.run("COMMIT");
+    expect(dropsObserved).toBe(1);
+    expect(stagingCreateSeen).toBe(1);
+    expect(copyBackSeen).toBe(1);
+    expect(stagingDropSeen).toBe(1);
+    expect(droppedTempIndexes.sort()).toEqual(expectedTempIndexes);
+
+    const leftovers = db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name GLOB '_mig0179_*'")
+      .all();
+    expect(leftovers).toEqual([]);
   });
 });
