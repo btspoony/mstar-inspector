@@ -835,10 +835,10 @@ shadow token is needed for it.
 
 ### The chart split (fill vs mark)
 
-`chart-{1..6}` is the **fill** face — the large-area bar/area paint.
-`chart-{1..6}-mark` is the **legend-swatch / stroke** face — the family 700
-step. Large fills are tuned separately from marks so stacked areas read calmly
-while small strokes and swatches stay vivid.
+`chart-{1..6}` is the **fill** face — used by both the large-area bar/area
+paint and the legend swatch so the legend always matches the bars.
+`chart-{1..6}-mark` is the family 700 **mark** face declared in the token
+layer for future emphasis or stroke faces, not the current legend swatch.
 
 In v0.7 only `chart-4` (`#e63946`) is theme-fixed across dark and light. Dark
 `chart-1` follows `brand-600` (`#c9ced8`), while light `chart-1` is the

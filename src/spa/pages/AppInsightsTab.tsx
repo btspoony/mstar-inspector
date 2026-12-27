@@ -529,7 +529,7 @@ function seriesWithFindings(
  * so tests can static-render it (the AppInfoSection idiom). One content plane
  * divided by hairlines: the window's review health, the severity chart and
  * the trend. The chart series stay the closed six-slot vocabulary (fill =
- * `--chart-{n}`, legend swatch = `--chart-{n}-mark`).
+ * `--chart-{n}`, legend swatch = `--chart-{n}`).
  */
 export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"]; data: InsightsSummary }) {
   const windowLabel = t(locale, data.window_days === 1 ? "insights.lastDay" : "insights.lastDays", {
