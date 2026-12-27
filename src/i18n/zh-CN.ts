@@ -122,6 +122,25 @@ export const zhCN: WorkspaceDictionary = {
     documentTitle: "首页",
     subtitle: "在隔离沙箱中运行多席位代码审查，每次推送持续复验，审查结果可直接交给 Agent 修复。",
     enterDashboard: "进入 Dashboard →",
+    summary: {
+      title: "从代码审查到修复闭环",
+      description:
+        "Morning Star Inspector 在隔离沙箱中审查每次推送，将审查发现整理为团队与编码 Agent 可直接执行的下一步。",
+      items: {
+        review: {
+          title: "每次推送都在隔离沙箱中审查",
+          body: "多席位审查在干净沙箱中检查变更，并随新提交持续复验审查发现。",
+        },
+        fixPrompt: {
+          title: "可直接交给 Agent 的修复提示",
+          body: "根据审查发现生成带文件上下文、严重级别与输出格式选项的可复制提示词。",
+        },
+        insights: {
+          title: "集中查看处理结果与 Credits",
+          body: "在 Insights 中跟踪工作区的审查发现处理结果、复验情况与 Credits 用量。",
+        },
+      },
+    },
   },
   notice: {
     success: {

@@ -17,9 +17,10 @@ import {
 } from "./atelier-u2-visual";
 
 describe("atelier-u2 visual scenario table and measure contract", () => {
-  test("scenario table covers pr-detail and fix-prompt-drawer across theme, locale, and viewport exactly once", () => {
+  test("scenario table covers pr-detail, fix-prompt-drawer and home across theme, locale, and viewport exactly once", () => {
     expect(ATELIER_U2_VIEWS).toContain("pr-detail");
     expect(ATELIER_U2_VIEWS).toContain("fix-prompt-drawer");
+    expect(ATELIER_U2_VIEWS).toContain("home");
     expect(ATELIER_U2_THEMES).toEqual(["dark", "light"]);
     expect(ATELIER_U2_LOCALES).toEqual(["en", "zh_CN"]);
     expect(ATELIER_U2_VIEWPORTS).toEqual(["1440x900", "375x812"]);
@@ -72,6 +73,12 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
       ATELIER_U2_SCENARIO_TABLE.find(
         (entry) => entry.view === "fix-prompt-drawer" && entry.locale === "zh_CN" && entry.theme === "light",
       )!,
+      ATELIER_U2_SCENARIO_TABLE.find(
+        (entry) => entry.view === "home" && entry.locale === "en" && entry.theme === "dark",
+      )!,
+      ATELIER_U2_SCENARIO_TABLE.find(
+        (entry) => entry.view === "home" && entry.locale === "zh_CN" && entry.theme === "light" && entry.viewport === "375x812",
+      )!,
     ];
 
     for (const entry of sample) {
@@ -102,6 +109,10 @@ describe("atelier-u2 visual scenario table and measure contract", () => {
           expect(host.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
           expect(host.querySelector('[data-slot="metric-band"]')).not.toBeNull();
           expect(host.querySelector('[data-slot="severity-group"]')).not.toBeNull();
+        } else if (entry.view === "home") {
+          expect(host.querySelector('[data-slot="home-hero"]')).not.toBeNull();
+          expect(host.querySelector('[data-slot="home-summary-card"]')).not.toBeNull();
+          expect(host.querySelector('[data-slot="home-hero-score"]')).toBeNull();
         } else {
           expect(doc.querySelector('[data-slot="fix-prompt-drawer"]')).not.toBeNull();
           const textarea = doc.querySelector<HTMLTextAreaElement>(

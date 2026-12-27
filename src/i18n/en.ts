@@ -147,6 +147,25 @@ export const en = {
     subtitle:
       "Multi-seat code review in isolated sandboxes, re-verified on every push — with findings ready to hand to your agent.",
     enterDashboard: "Enter Dashboard →",
+    summary: {
+      title: "From review to verified fix",
+      description:
+        "Morning Star Inspector reviews every push in isolated sandboxes and turns findings into clear next steps for your team and coding agents.",
+      items: {
+        review: {
+          title: "Isolated review on every push",
+          body: "Multi-seat review checks each change in a clean sandbox and re-verifies findings as new commits arrive.",
+        },
+        fixPrompt: {
+          title: "Fix prompts ready for agents",
+          body: "Build scoped, copyable prompts from review findings with file context, severity and output format options.",
+        },
+        insights: {
+          title: "Outcomes and credits in one view",
+          body: "Track finding outcomes, recheck results and credit usage across your workspace from Insights.",
+        },
+      },
+    },
   },
   notice: {
     success: {

@@ -100,16 +100,28 @@ describe("home route and document title", () => {
 
 describe("HomePage markup", () => {
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`renders Dawn Brass hero preview, wordmark, subtitle and ${locale} CTA`, async () => {
+    test(`renders Dawn Brass delivery summary card, wordmark, subtitle and ${locale} CTA`, async () => {
       const markup = renderToStaticMarkup(<HomePage boot={{ ...GUEST_BOOT, locale }} />);
+      expect(markup).not.toContain("home-hero-score");
+      expect(markup).not.toContain(">94<");
+      expect(markup).not.toContain("bg-(--surface-inset)");
+      expect(markup).not.toContain("bg-(--border-strong)");
+      expect(markup).not.toContain("w-11/12");
       await withMarkup(markup, (container) => {
         const hero = container.querySelector('[data-slot="home-hero"]');
         expect(hero).not.toBeNull();
-        const preview = hero!.querySelector('[data-slot="home-hero-preview"]');
-        expect(preview).not.toBeNull();
+        expect(hero!.querySelector('[data-slot="home-hero-score"]')).toBeNull();
+        const card = hero!.querySelector('[data-slot="home-summary-card"]');
+        expect(card).not.toBeNull();
+        expect(card?.getAttribute("aria-hidden")).toBeNull();
+        expect(card?.querySelector("svg")).not.toBeNull();
         expect(hero!.querySelector("img")).toBeNull();
-        expect(preview?.getAttribute("aria-hidden")).toBe("true");
-        expect(preview?.querySelector('[data-slot="home-hero-score"]')?.textContent).toBe("94");
+        expect(card?.textContent).toContain(t(locale, "home.summary.title"));
+        expect(card?.textContent).toContain(t(locale, "home.summary.description"));
+        for (const item of ["review", "fixPrompt", "insights"] as const) {
+          expect(card?.textContent).toContain(t(locale, `home.summary.items.${item}.title`));
+          expect(card?.textContent).toContain(t(locale, `home.summary.items.${item}.body`));
+        }
         expect(hero!.textContent).toContain(t(locale, "nav.brand"));
         expect(hero!.textContent).toContain(t(locale, "home.subtitle"));
         const cta = hero!.querySelector('a[href="/dashboard"]');
@@ -119,12 +131,12 @@ describe("HomePage markup", () => {
     });
   }
 
-  test("hero preview accent and primary text tokens clear 4.5:1 on card surface in both themes", () => {
+  test("summary text-primary and text-secondary tokens clear 4.5:1 on surface-card in both themes", () => {
     for (const theme of ["dark", "light"] as const) {
       const semantic = FIXTURE.themes[theme]?.semantic ?? {};
       const card = semantic["surface-card"] ?? "";
-      expect(contrastRatio(semantic["tone-accent-fg"] ?? "", card)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(semantic["text-primary"] ?? "", card)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(semantic["text-secondary"] ?? "", card)).toBeGreaterThanOrEqual(4.5);
     }
   });
 

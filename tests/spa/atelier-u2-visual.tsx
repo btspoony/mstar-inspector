@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { initLocaleMessages, type Locale } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { FixPromptDrawer } from "../../src/spa/components/FixPromptDrawer";
+import { HomePage } from "../../src/spa/pages/HomePage";
 import { PullRequestDetail, PullRequestDetailView, type RecordSections } from "../../src/spa/pages/PullRequestDetail";
 import type {
   PullRequestDetail as PullRequestDetailPayload,
@@ -14,7 +15,7 @@ import type {
 } from "../../src/spa/pages/data";
 import { clearQueryCache } from "../../src/spa/query-cache";
 
-export const ATELIER_U2_VIEWS = ["pr-detail", "fix-prompt-drawer"] as const;
+export const ATELIER_U2_VIEWS = ["pr-detail", "fix-prompt-drawer", "home"] as const;
 export type AtelierU2View = (typeof ATELIER_U2_VIEWS)[number];
 
 export const ATELIER_U2_THEMES = ["dark", "light"] as const;
@@ -241,7 +242,9 @@ export function installAtelierU2Environment(search: string): AtelierU2Environmen
   window.history.replaceState(
     null,
     "",
-    `/dashboard/${WORKSPACE_REF}/prs?pr=${encodeURIComponent(PR_KEY)}`,
+    config.view === "home"
+      ? "/"
+      : `/dashboard/${WORKSPACE_REF}/prs?pr=${encodeURIComponent(PR_KEY)}`,
   );
   const bootWindow = window as unknown as { __BOOT__?: SpaBoot };
   bootWindow.__BOOT__ = boot;
@@ -324,6 +327,14 @@ function DrawerViewFixture({ config }: { config: AtelierU2Config }) {
 }
 
 export function AtelierU2HarnessApp({ boot, config }: { boot: SpaBoot; config: AtelierU2Config }) {
+  if (config.view === "home") {
+    return (
+      <div data-overflow-probe="home-page" className="min-w-0">
+        <HomePage boot={boot} />
+      </div>
+    );
+  }
+
   let body: ReactNode;
   switch (config.view) {
     case "pr-detail":
