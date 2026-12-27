@@ -22,7 +22,13 @@ findings 落入 D1 供后续分析。
 - **隔离执行** —— 每次审查运行在一次性 Cloudflare Sandbox 容器中（clone → review → 销毁），镜像内零密钥
 - **结构化结果** —— 审查产出 `mstar.review/v1` envelope（verdict + 分级 findings）持久化到 D1，为后续去重、复现统计和健康分析提供数据层
 - **findings 生命周期跨轮保留** —— 未解决的 findings 跨轮存续：每轮将它们对照当前代码与讨论重新验证，结果呈现在同一条总体评论中，且只自动 resolve 那些 Inspector 能证明属于自己、且被积极修复的 review thread（finding 的 *addressed* 处置从不等同于 *resolved* 的 GitHub thread）
-- **按仓库的触发模式** —— 在仓库的 **评审配置** 页设置 **审查触发**，工作区默认在 **所有仓库**：`open`（`opened` 与 `ready_for_review`）、`every_push`（默认——再加上 `synchronize` 与 `reopened`）或 `manual`（从不自动审查）；任何模式下，PR 作者或仓库所有者在 PR 评论中 @提及 App 的 bot（`@your-app-slug`）即可（重新）启动一次审查；由 bot 账号（登录名以 `[bot]` 结尾）创建的 PR 两种触发面都不会审查
+- **按仓库的触发模式** —— 在仓库的 **评审配置** 页设置 **审查触发**，工作区默认在 **所有仓库**：`open`（`opened` 与 `ready_for_review`）、`every_push`（默认——再加上 `synchronize` 与 `reopened`）或 `manual`（从不自动审查）；任何模式下，PR 作者或仓库所有者在 PR 评论中 @提及 App 的 bot（`@your-app-slug`）即可（重新）启动一次审查；由 bot 账号（登录名以 `[bot]` 结尾）创建的 PR 遵循工作区级 **Bot PR 模式**（位于 **工作区设置 → 配置**）：`ignore`（默认）、`allow_list`（仅白名单中的外部 bot 登录名）或 `all`（所有外部 bot PR），且本 App 自身的 bot 账号与 bot 评论始终排除
+- **审查规则与范围** —— 自定义审查规则、忽略路径 glob、目标分支过滤与审查输出语言，支持工作区默认值与按仓库覆盖；当全部变更文件都被忽略时，审查以零模型调用短路返回
+- **受保护的仓库内指令** —— 严格从 PR 基提交 SHA（绝不从 PR head 或工作树）读取 `.mstar-inspector.md` 或 `.github/mstar-inspector.md`，有界且脱敏，文件缺失或不可读时 fail-open
+- **可执行的审查产出** —— PR 评论内嵌可折叠的 **Fix prompt for AI coding agents** 区块；发现项反馈（`helpful` / `false_positive` / `intentional` / `noisy_style`）可晋升为工作区或仓库规则；**质量洞察** 提供真实可信的生命周期、复核、成本、分类、热点、按 Bot 及反馈准确率指标
+- **重新审查入口与静态徽标** —— 工作区 App 管理员可在 PR 详情页一键重新审查当前 head，审查评论附静态 `[Rerun review]` 链接指向同一确认页
+- **Remote MCP** —— 无状态 `/mcp` 服务，支持 MCP 客户端通过 OAuth 2.1 PKCE 浏览器连接或工作区 bearer token 访问 10 个工作区级工具；SaaS 上需要 Pro 套餐，自托管完全开放
+- **套餐** —— 在 SaaS 上，Free 工作区成员上限为 5 人，Pro 工作区拥有无限成员，Remote MCP 需要 Pro；自托管部署运行在无成员上限的 `unlimited` 套餐上
 - **设计上 fail-closed** —— 暂停的 App 不再启动新的审查（包括其模型运行）、发布与行内评论创建；只有有界的[恢复例外](docs/deploy.md#lifecycle-recovery-7111)可以完成已授权的工作，且仅限仍处于活跃状态的 App。每个 App 必须自带 provider key 与模型链：配置缺失的 App 审查会大声失败，绝不动用别人的凭据
 
 ## 架构
@@ -120,6 +126,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
 - **Per-App 路由**：GitHub 把 webhook 送到 `POST /webhook/:webhookPath`。Worker 解析该 webhook 路径、用该 App
   解密出的 secret 验签，入队一条带 App 身份的审查任务。审查没有其他入口。
+- **Bot PR 策略**：由 bot 创建的 PR 按工作区策略判定（与目标设置在同一路径实时读取）：`ignore`（默认）跳过所有 `[bot]` 创建的 PR，`allow_list` 仅放行工作区白名单中的外部 `[bot]` 登录名（最多 50 项），`all` 放行所有外部 bot PR。本 App 自身的 bot 登录名（`<appSlug>[bot]`）始终排除，评论中的 bot 发送方始终忽略，App slug 未同步时 `allow_list` 与 `all` 均 fail-closed。该策略同时适用于 PR 自动触发与由人工 @提及机器人触发的 bot 创建 PR 评论。
 - **所有者允许名单**：已退役。`0057` 把它挪到目标上，`0067` 删除了 `allowlist_enabled` 与 `target_owner_allowlist`。投递不再因仓库所有者被拒绝。见 [`docs/deploy.md` § Check gate, and the retired owner allowlist](docs/deploy.md#check-gate-and-the-retired-owner-allowlist)。
 - **GitHub App 可见性（visibility）**：App 是公开还是私有并没有 API 字段，因此元数据刷新以匿名方式探测（`GET /apps/{slug}`：`200` 为公开，`404` 为私有；其它响应保留已存值；从未探测过的 App 读作 `unknown`），并把结果缓存为 `github_visibility`。`404` 也可能是 slug 缺失或改名所致，因此 `private` 只是界面提示。准入从不读取该缓存。
 - **Queue → Sandbox**：Cloudflare Queue consumer 在一次性 Sandbox 容器里 clone PR 并运行多席位 agent 会话——见 [Agent 运行时](#agent-运行时)。
@@ -161,6 +168,33 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 > ——尤其是返回的 installation grant 与远端 thread resolution——**未在本仓库验证**：未授权任何线上
 > 范围化运行（spec §7.13）。
 
+## 审查规则、范围与仓库内指令
+
+每个审查目标独立解析四个字段——工作区持有默认值（位于 **所有仓库** → **评审配置** 的 **审查规则与范围**），每个仓库的 **评审配置** 页可按字段覆盖或恢复继承：
+
+- **自定义审查规则** —— 注入审查提示词的自由文本审查指令（最多 4,000 字符）。
+- **忽略路径 glob** —— 路径匹配 glob（`*`、`**`、`?`；线性时间匹配）的 diff 块与发现项会被过滤；当全部变更文件都被忽略时，审查以零模型调用短路返回。
+- **目标分支过滤** —— 非空分支模式列表只放行基分支匹配的 `pull_request` 自动触发（支持 `*`、`**`、`?` glob）；空列表放行所有分支。评论 @提及 与 Check 重跑请求不受影响。
+- **审查输出语言** —— `auto`（默认）、`en`、`zh-CN`、`ja`、`ko`、`es`、`fr` 或 `de`。
+
+**受保护的基分支仓库内指令：** `.mstar-inspector.md` 或 `.github/mstar-inspector.md` 严格从 PR **基提交 SHA** 读取——绝不从 PR head 分支或工作树——并限制白名单路径、有界大小、不拆分代理对的截断与密钥脱敏。文件以 `<repo_base_review_rules>` 围栏块注入，从属于工作区规则与输出 schema，文件缺失或不可读时 fail-open。
+
+## 反馈、Fix Prompt 与重新审查
+
+- **PR 评论中的 Fix Prompt** —— 可执行的发现项在整体审查评论内渲染确定、已脱敏、围栏安全且受长度预算约束的可折叠 **Fix prompt for AI coding agents** 区块，按 `must-fix` → `should-fix` → `may-fix` 排序（默认排除 `nit`；无可执行发现项时省略），包含文件/行号、标题、正文摘要与验证说明。
+- **Dashboard 复制 Fix Prompt** —— PR 详情页从该 PR 的发现项构建 agent 修复提示词并复制到剪贴板，复制成功或失败均给出诚实反馈。
+- **发现项反馈** —— 可为每条发现项记录或清除一个信号：`helpful`、`false_positive`、`intentional` 或 `noisy_style`。反馈对所有套餐开放；写入需要工作区管理员，非管理员看到只读标识。
+- **驳回转规则** —— 驳回类信号（`false_positive`、`intentional`、`noisy_style`）生成确定性的晋升候选，内联 **提升为规则** 面板可将其晋升为工作区默认或仓库级自定义规则或路径忽略 glob。
+- **一键重新审查** —— 工作区 App 管理员（服务端强制校验 `canManageApp`）可在 PR 详情页重新审查当前 PR head；`?rerun=1` 链接打开确认横幅，页面加载时绝不自动提交。
+- **静态重跑徽标** —— 审查评论附加一个纯 `[Rerun review](...)` 链接（绝不写入 PR 描述，不含 token 或执行状态），点击进入同一确认页。未配置运营设置 `dashboard.public_origin` 时不显示；工作区设置 **在公开仓库上隐藏重跑徽标** 可在公开仓库中隐藏。
+
+## 质量洞察与 Remote MCP
+
+- **质量洞察（Insights）** —— dashboard 的 **Insights** 页在所选窗口内提供真实可信的审查指标：生命周期结果（已解决率、驳回/噪声率）、按合并级别细分、复核真实性、高频问题分类、热点文件、积分消耗、每个已解决发现项的成本与按 Bot 效率。存在发现项反馈时，新增 **准确率** 指标（附各信号计数，无分母时显示 `—`）与 **主要误报类别** 表格；不含反馈摘要的数据渲染保持不变。
+- **Remote MCP（`/mcp`）** —— 无状态 Streamable HTTP MCP 服务（协议 `2025-03-26`），SaaS 与自托管部署均可用。MCP 客户端可通过 **OAuth 2.1 授权码 + PKCE（S256）** 浏览器流程连接（RFC 9728 受保护资源与 RFC 8414 授权服务器发现、RFC 7591 动态客户端注册），或使用在 **工作区设置 → 配置** 铸造的工作区 bearer token（`msm_...`）。所有者与管理员最多可铸造、查看并撤销 10 个有效 token；明文密钥仅展示一次，撤销后该 token 的下一次请求立即失败。
+- **MCP 工具集** —— 10 个工作区级工具：8 个只读工具（`list_repositories`、`list_pull_requests`、`get_pr_review`、`list_open_findings`、`get_fix_prompt`、`get_quality_insights`、`get_review_rules`、`list_feedback_candidates`）和 2 个状态变更工具（`record_finding_feedback`、`trigger_rerun`）。Token 严格限定在单个工作区；`/mcp` 对缺失、无效或已撤销的 token 返回带 `WWW-Authenticate: Bearer` 的 `401`，对非 `POST` 请求返回 `405`。
+- **MCP 权益** —— 在 SaaS 上，铸造 token 以及每次 `/mcp` 请求都要求付费套餐（`pro` 或 `unlimited`）；Free 工作区收到 `403 { "error": "mcp_requires_pro" }`，设置页显示 Pro 锁定提示而非铸造表单。自托管部署上 Remote MCP 完全开放（自托管解析为无上限的 `unlimited` 套餐）。
+
 ## Agent 运行时
 
 审查 runtime 是一个极小的端口（`AgentRuntime.runReview()`——单方法，输入进、`mstar.review/v1`
@@ -180,7 +214,7 @@ Sandbox 容器中逐个运行，每个结果都以结构化形式（`mstar.revie
 
 - **Provider key（BYOK）**—— 加密存 D1，只从该 App 自己的配置注入审查容器，经固定 provider
   白名单（Anthropic、OpenAI、Gemini、Ark、OpenRouter、Groq 等——dashboard 展示完整列表）。同一页面可声明自定义 provider。
-- **模型链**——逗号分隔的模型选择器，首个 = 主模型，其余 = 回退链。这是唯一的链来源。
+- **模型链**——逗号分隔的模型选择器，首个 = 主模型，其余 = 回退链；App 拥有默认链以及可选命名链与按席位分配（席位未指定时回退到默认链）。运行器按主/回退故障转移使用模型链——先用主模型，只有失败后才切换到下一个选择器，绝不并行运行多个模型。
 - **Fail-closed**——没有链的 App，或链引用了未配 key 的 provider 的 App，审查将以结构化错误 fail-closed（settings 页可见 + `review_failures` 表），且发生在任何 sandbox / token 工作之前。为 App 开启审查前先配齐。
 
 ## 运维
