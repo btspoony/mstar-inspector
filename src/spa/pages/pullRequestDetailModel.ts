@@ -118,11 +118,13 @@ export function reviewClassCounts(
 }
 
 /** A tone the timeline and the verdict surfaces can wear. */
-export type ActivityTone = "danger" | "success" | "neutral";
+export type ActivityTone = "danger" | "warn" | "success" | "neutral";
 
 const VERDICT_TONES: Record<string, ActivityTone> = {
   "ship it": "success",
   approve: "success",
+  pass: "success",
+  "fix prompt": "warn",
   "needs fixes": "danger",
   request_changes: "danger",
   blocked: "danger",
@@ -132,7 +134,7 @@ const VERDICT_TONES: Record<string, ActivityTone> = {
 };
 
 export function verdictTone(verdict: string): ActivityTone {
-  return VERDICT_TONES[verdict] ?? "neutral";
+  return VERDICT_TONES[verdict.trim().toLowerCase()] ?? "neutral";
 }
 
 /**

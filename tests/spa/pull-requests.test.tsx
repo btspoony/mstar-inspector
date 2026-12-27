@@ -14,6 +14,7 @@ import {
   type SettingsPayload,
 } from "../../src/spa/pages/data";
 import { AppDetailView } from "../../src/spa/pages/AppDetailPage";
+import { verdictTone } from "../../src/spa/pages/pullRequestDetailModel";
 import {
   AppPullRequestsTab,
   PullRequestsListView,
@@ -152,6 +153,62 @@ describe("pull requests list face (static SSR)", () => {
     expect(markup).toContain("ship it");
     expect(markup).toContain("Revert the cache change");
     expect(markup).toContain(t("en", "pullRequests.columnFailures"));
+  });
+
+  test("display verdict strings map to their semantic tones and render tone classes in the verdict cell", async () => {
+    expect(verdictTone("Ship It")).toBe("success");
+    expect(verdictTone("Approve")).toBe("success");
+    expect(verdictTone("Pass")).toBe("success");
+    expect(verdictTone("Fix Prompt")).toBe("warn");
+    expect(verdictTone("  Fix Prompt  ")).toBe("warn");
+    expect(verdictTone("Needs Fixes")).toBe("danger");
+    expect(verdictTone("request_changes")).toBe("danger");
+    expect(verdictTone("Blocked")).toBe("danger");
+    expect(verdictTone("Incomplete")).toBe("danger");
+    expect(verdictTone("Comment")).toBe("neutral");
+    expect(verdictTone("looks fine")).toBe("neutral");
+
+    const expectedClasses: readonly (readonly [string, string])[] = [
+      ["Ship It", "text-(--tone-success-fg)"],
+      ["Pass", "text-(--tone-success-fg)"],
+      ["Fix Prompt", "text-(--tone-warn-fg)"],
+      ["Needs Fixes", "text-(--tone-danger-fg)"],
+      ["Comment", "text-(--text-secondary)"],
+    ];
+    const rows = expectedClasses.map(([verdict], index) => ({
+      ...ROW_OPEN,
+      number: 100 + index,
+      title: `Row for ${verdict}`,
+      latest_review: { verdict, reviewed_at: ROW_OPEN.last_seen_at },
+    }));
+    const markup = renderToStaticMarkup(
+      createElement(PullRequestsListView, { locale: "en", rows, onOpen: noSearch }),
+    );
+    await withMarkup(markup, (container) => {
+      const headers = [...container.querySelectorAll("thead th")];
+      const headerText = headers.map((th) => th.textContent ?? "");
+      const verdictAt = headerText.indexOf(t("en", "pullRequests.columnVerdict"));
+      const lastSeenAt = headerText.indexOf(t("en", "pullRequests.columnLastSeen"));
+      const failuresAt = headerText.indexOf(t("en", "pullRequests.columnFailures"));
+      expect(verdictAt).toBeGreaterThan(-1);
+      for (const responsiveIndex of [lastSeenAt, failuresAt]) {
+        expect(responsiveIndex).toBeGreaterThan(-1);
+        expect(headers[responsiveIndex]?.className).toContain("hidden sm:table-cell");
+      }
+      for (const index of [0, 1, verdictAt]) {
+        expect(headers[index]?.className).not.toContain("hidden");
+      }
+
+      for (const [verdict, toneClass] of expectedClasses) {
+        const row = [...container.querySelectorAll("tbody tr")].find((tr) =>
+          (tr.textContent ?? "").includes(`Row for ${verdict}`),
+        );
+        const cells = [...(row?.querySelectorAll("td") ?? [])];
+        expect(cells[verdictAt]?.querySelector("span")?.className).toContain(toneClass);
+        expect(cells[lastSeenAt]?.className).toContain("hidden sm:table-cell");
+        expect(cells[failuresAt]?.className).toContain("hidden sm:table-cell");
+      }
+    });
   });
 
   test("the empty state renders when the scope has seen no PR yet", () => {

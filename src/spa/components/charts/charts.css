@@ -50,11 +50,13 @@
 /*
  * Axis chrome on tokens: hairline strokes and tick text replace the
  * recharts presentation-attribute defaults. Tick numerals render tabular
- * figures per the DESIGN.md numerals rule.
+ * figures per the DESIGN.md numerals rule. The tick fill carries !important
+ * because recharts stamps the axis stroke as an inline fill style on tick
+ * <text> nodes, which an unguarded class declaration cannot override.
  */
 .chart-frame .recharts-cartesian-axis-line { stroke: var(--border-default); }
 .chart-frame .recharts-cartesian-axis-tick-value {
-  fill: var(--text-secondary);
+  fill: var(--text-secondary) !important;
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }

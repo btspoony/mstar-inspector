@@ -6,6 +6,7 @@ export type DataTableColumn<T> = {
   cell: (row: T) => ReactNode;
   meta?: (row: T) => ReactNode;
   align?: "right";
+  className?: string;
 };
 
 export function DataTable<T>({
@@ -40,6 +41,7 @@ export function DataTable<T>({
                 className={cn(
                   "h-full text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-muted)",
                   column.align === "right" && "text-right",
+                  column.className,
                 )}
               >
                 {column.header}
@@ -58,7 +60,7 @@ export function DataTable<T>({
                   {columns.map((column, index) => (
                     <TableCell
                       key={index}
-                      className={cn(column.align === "right" && "text-right tabular-nums")}
+                      className={cn(column.align === "right" && "text-right tabular-nums", column.className)}
                     >
                       {column.meta === undefined ? (
                         column.cell(row)

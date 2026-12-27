@@ -951,6 +951,7 @@ const SEVERITY_RULE: Record<SeverityTone, string> = {
 };
 const TIMELINE_DOT: Record<ActivityTone, string> = {
   danger: "bg-(--tone-danger-fg)",
+  warn: "bg-(--tone-warn-fg)",
   success: "bg-(--tone-success-fg)",
   neutral: "bg-(--border-strong)",
 };

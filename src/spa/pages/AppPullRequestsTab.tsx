@@ -379,7 +379,9 @@ export function PullRequestsListView({
                 ? "text-(--tone-success-fg)"
                 : tone === "danger"
                   ? "text-(--tone-danger-fg)"
-                  : "text-(--text-secondary)",
+                  : tone === "warn"
+                    ? "text-(--tone-warn-fg)"
+                    : "text-(--text-secondary)",
             )}
           >
             {verdict}
@@ -389,6 +391,7 @@ export function PullRequestsListView({
     },
     {
       header: t(locale, "pullRequests.columnLastSeen"),
+      className: "hidden sm:table-cell",
       cell: (row) => (
         <span className="font-mono text-xs text-(--text-muted) tabular-nums" title={row.last_seen_at}>
           {formatRelativeTime(row.last_seen_at, locale)}
@@ -398,6 +401,7 @@ export function PullRequestsListView({
     {
       header: t(locale, "pullRequests.columnFailures"),
       align: "right",
+      className: "hidden sm:table-cell",
       cell: (row) => (
         <span
           className={cn(
