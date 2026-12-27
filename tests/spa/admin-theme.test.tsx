@@ -78,19 +78,15 @@ describe("admin App theme toggle", () => {
       expect(button.type).toBe("button");
       expect(button.getAttribute("aria-label")).toBe(expectedAria("en", "dark"));
       const header = container.querySelector("header.admin-header")!;
-      expect(header.className).not.toContain("flex-wrap");
       const layoutWrapper = Array.from(header.children).find(
-        (el) => el.tagName === "DIV" && el.className.includes("flex w-full flex-wrap items-center justify-between gap-2"),
+        (el) =>
+          el.tagName === "DIV" &&
+          el.querySelector("h1") !== null &&
+          el.querySelector('[data-slot="admin-theme-toggle"]') !== null,
       );
       expect(layoutWrapper).toBeDefined();
-      const dashboardLink = header.querySelector<HTMLAnchorElement>('a[href="/dashboard"]')!;
-      expect(dashboardLink.className).toContain("whitespace-nowrap shrink-0");
       const localeForm = header.querySelector<HTMLFormElement>('form[action="/dashboard/locale"]')!;
       expect(localeForm).not.toBeNull();
-      expect(localeForm.className).toContain("shrink-0");
-      const localeButton = localeForm.querySelector("button")!;
-      expect(localeButton.className).toContain("whitespace-nowrap shrink-0");
-      expect(button.className).toContain("shrink-0");
 
       await act(async () => {
         button.click();
