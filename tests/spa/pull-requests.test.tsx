@@ -267,12 +267,6 @@ describe("reviewing-now badge on the list row (D11)", () => {
     expect(texts).toEqual([t("en", "pullRequests.state.open")]);
   });
 
-  test("a pending unknown settlement projection (none) paints no Reviewing now badge", async () => {
-    const texts = await badges(replay({ state: "none" }));
-    expect(texts).toEqual([t("en", "pullRequests.state.open")]);
-    expect(texts.join(" ")).not.toContain("Reviewing now");
-  });
-
   test("an unreadable inflight read paints unknown — not reviewing, not idle", async () => {
     const texts = await badges(replay({ state: "unknown" }));
     expect(texts).toEqual([

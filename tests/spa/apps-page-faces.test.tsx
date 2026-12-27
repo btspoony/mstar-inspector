@@ -327,6 +327,41 @@ describe("the honest unavailable faces", () => {
     expect(html).not.toContain(t("en", "apps.availableEmpty"));
   });
 
+  test("Apps list 503 load failures render distinct server key copy in EN and ZH, with fallback for non-keyed errors", async () => {
+    async function mountFailed(body: string, locale: SpaBoot["locale"]): Promise<string> {
+      const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(body, { status: 503, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
+      const container = win.document.createElement("div");
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => root.render(createElement(AppsPage, { boot: { ...BOOT, locale } })));
+        await act(async () => {});
+        return win.document.querySelector('[data-slot="error-state"]')?.textContent ?? "";
+      } finally {
+        globalThis.fetch = realFetch;
+        await act(async () => root.unmount());
+        cleanup();
+      }
+    }
+
+    for (const locale of ["en", "zh_CN"] as const) {
+      const texts: string[] = [];
+      for (const key of ["apps.installation.readFailed", "apps.loadFailed"] as const) {
+        const text = await mountFailed(JSON.stringify({ key, message: "server prose" }), locale);
+        expect(text).toContain(t(locale, key));
+        expect(text).not.toContain(t(locale, "common.errorServer"));
+        texts.push(text);
+      }
+      expect(texts[0]).not.toBe(texts[1]);
+      expect(await mountFailed(JSON.stringify({ message: "no key" }), locale)).toContain(
+        t(locale, "common.errorServer"),
+      );
+    }
+  });
+
   test("a failed read is an error face with retry, never an empty catalog", () => {
     const html = withLocation("/dashboard/acme/apps", () =>
       renderToStaticMarkup(

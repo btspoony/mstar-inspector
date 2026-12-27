@@ -116,6 +116,18 @@ export function cachedUsableBots(base: string): UsableBotsPayload | null {
 function cachedApps(base: string): AppsPayload | null {
   return parseApps(cachedApiJson<unknown>(`${base}/api/apps`).snapshot);
 }
+/** Server list-load refusal keys resolve to their localized copy; other errors keep their classified cause copy. */
+function appsLoadErrorMessage(locale: SpaBoot["locale"], err: unknown): string {
+  const fallback = errorStateMessage(locale, undefined, err);
+  if (!(err instanceof ApiError) || err.body === "") return fallback;
+  try {
+    const key = (JSON.parse(err.body) as { key?: unknown } | null)?.key;
+    if (key === "apps.installation.readFailed" || key === "apps.loadFailed") return t(locale, key);
+  } catch {
+    // Non-JSON body keeps the classified fallback copy.
+  }
+  return fallback;
+}
 /**
  * The write's re-resolved `default_app` block — the same shape the read
  * carries, so the selector renders the server's value (fallback included) with
@@ -341,11 +353,12 @@ export function AppsPage({ boot }: { boot: SpaBoot }) {
         setLoadNotice(null);
       } catch (err) {
         if (appsRequestRef.current !== request || apiBase() !== addressed) return;
+        const message = appsLoadErrorMessage(locale, err);
         // A background failure rides the page notice; the loaded tree stays.
         if (background || snapshot !== null) {
-          setLoadNotice({ kind: "error", message: errorStateMessage(locale, undefined, err) });
+          setLoadNotice({ kind: "error", message });
         } else {
-          setApps({ kind: "error", error: err });
+          setApps({ kind: "error", message, error: err });
         }
       }
     },

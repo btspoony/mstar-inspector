@@ -12,7 +12,7 @@ category: Fixed
 - **Reviewing badge during pending settlement:** a pull request head no longer shows a live reviewing badge while a pending unknown settlement is holding capacity.
 - **Credit-lots filter without false empty frames:** switching the credit lots filter between All, Active, and Inactive moves straight to the loading state without flashing a false empty result or stale error, keeping the selected filter and previously loaded rows intact.
 - **Keyboard toggle for onboarding estimate breakdowns:** pressing Enter or Space on the estimate breakdown summary inside an onboarding Bot card now expands or collapses the breakdown instead of triggering the outer card's radio selection.
-- **Mobile tab strip scroll cue:** at 375px width, the pull-request and repository/App/PR detail tab strips scroll horizontally with a clear right-edge fade cue built from semantic theme tokens, while the desktop layout stays unchanged.
+- **Mobile tab strip scroll cue:** at 375px width, the pull-request queue, repository-detail, and App-detail line tab strips scroll horizontally with a right-edge fade cue built from semantic theme tokens, while PR record tabs are horizontally scrollable and the desktop layout stays unchanged.
 
 <!-- CN -->
 - **仓库列表中的受阻状态：** 当仓库的 Bot 共享不再可用时，仓库列表现在显示危险色调的「已受阻」状态徽章而不是「可审查」，与仓库详情页和审查流水线保持一致，并提供中英文双语界面。
@@ -25,4 +25,4 @@ category: Fixed
 - **待结算期间不显示审查中徽章：** 当存在挂起的未知结算并占用容量时，PR 头部不再显示正在实时审查的徽章。
 - **额度批次筛选不再闪空：** 在「全部 / 生效中 / 未生效」之间切换额度批次筛选时，界面直接进入加载状态，不再闪现假空列表或过期错误，并保留当前选中的筛选项和已加载数据。
 - **新手引导估算明细的键盘展开：** 在引导 Bot 卡片内的估算明细摘要上按 Enter 或 Space 键，现在会正常展开或收起明细，而不会误触发外层卡片的单选切换。
-- **窄屏标签栏横向滚动提示：** 在 375px 宽度下，PR 队列及仓库/App/PR 详情页的标签栏支持横向滚动，并使用语义主题色令牌提供清晰的右侧渐隐提示，桌面端布局保持不变。
+- **窄屏标签栏横向滚动提示：** 在 375px 宽度下，PR 队列、仓库详情和 App 详情的标签栏支持横向滚动，并使用语义主题色令牌提供右侧渐隐提示；PR 记录标签页支持横向滚动，桌面端布局保持不变。
