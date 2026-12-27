@@ -363,6 +363,7 @@ export function ReviewRulesCard({
   } | null>(null);
   const [savedCopy, setSavedCopy] = useState<"saved" | "restored" | null>(null);
   const aliveRef = useRef(true);
+  const draftRevisionRef = useRef(0);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -384,6 +385,7 @@ export function ReviewRulesCard({
   }
 
   useEffect(() => {
+    if (!canManage) return;
     let alive = true;
     setPhase("loading");
     setBaseline(null);
@@ -425,7 +427,7 @@ export function ReviewRulesCard({
     return () => {
       alive = false;
     };
-  }, [url, reloadTick, mode]);
+  }, [url, reloadTick, mode, canManage]);
 
   const parsedDraft = parseDraft(customRulesText, globsText, branchesText, language);
   const draftValues = parsedDraft.issues.length === 0 ? parsedDraft.values : null;
@@ -482,6 +484,7 @@ export function ReviewRulesCard({
       }
       if (Object.keys(body).length === 0) return;
     }
+    const requestRevision = draftRevisionRef.current;
     setSaving(true);
     setMutationError(null);
     setSavedCopy(null);
@@ -500,7 +503,7 @@ export function ReviewRulesCard({
           return;
         }
         setBaseline(parsed);
-        applyDraft(parsed);
+        if (draftRevisionRef.current === requestRevision) applyDraft(parsed);
       } else {
         const parsed = parseRepositoryPayload(responseBody);
         if (parsed === null) {
@@ -509,7 +512,7 @@ export function ReviewRulesCard({
         }
         setBaseline(parsed.effective);
         setOverrides(parsed.overrides);
-        applyDraft(parsed.effective);
+        if (draftRevisionRef.current === requestRevision) applyDraft(parsed.effective);
       }
       setSavedCopy("saved");
       if (mode === "workspace" && onReload !== undefined) {
@@ -526,6 +529,7 @@ export function ReviewRulesCard({
   async function handleRestore(field: ReviewRuleField): Promise<void> {
     if (mode !== "repository" || !canManage || busy || phase !== "ready") return;
     if (overrides === null || !overrides[field]) return;
+    const requestRevision = draftRevisionRef.current;
     setRestoring(field);
     setMutationError(null);
     setSavedCopy(null);
@@ -544,7 +548,9 @@ export function ReviewRulesCard({
       }
       setBaseline(parsed.effective);
       setOverrides(parsed.overrides);
-      applyRestoredField(field, parsed.effective);
+      if (draftRevisionRef.current === requestRevision) {
+        applyRestoredField(field, parsed.effective);
+      }
       setSavedCopy("restored");
     } catch (err) {
       if (!aliveRef.current || isRedirectApiError(err)) return;
@@ -594,7 +600,7 @@ export function ReviewRulesCard({
           {t(locale, "reviewRules.readOnlyNotice")}
         </p>
       ) : null}
-      {phase === "loading" ? (
+      {!canManage ? null : phase === "loading" ? (
         <p role="status" className="text-xs text-(--text-muted)">
           {t(locale, "reviewRules.loading")}
         </p>
@@ -643,6 +649,7 @@ export function ReviewRulesCard({
               }
               placeholder={t(locale, "reviewRules.customRulesPlaceholder")}
               onChange={(event) => {
+                draftRevisionRef.current += 1;
                 setCustomRulesText(event.target.value);
                 clearFeedback();
               }}
@@ -683,6 +690,7 @@ export function ReviewRulesCard({
               aria-describedby={globsError !== null ? `${idPrefix}-path-ignore-globs-error` : undefined}
               placeholder={t(locale, "reviewRules.pathIgnoreGlobsPlaceholder")}
               onChange={(event) => {
+                draftRevisionRef.current += 1;
                 setGlobsText(event.target.value);
                 clearFeedback();
               }}
@@ -728,6 +736,7 @@ export function ReviewRulesCard({
               }
               placeholder={t(locale, "reviewRules.targetBranchesPlaceholder")}
               onChange={(event) => {
+                draftRevisionRef.current += 1;
                 setBranchesText(event.target.value);
                 clearFeedback();
               }}
@@ -769,7 +778,10 @@ export function ReviewRulesCard({
               disabled={inputsDisabled}
               onChange={(event) => {
                 const next = event.target.value;
-                if (isOutputLanguage(next)) setLanguage(next);
+                if (isOutputLanguage(next)) {
+                  draftRevisionRef.current += 1;
+                  setLanguage(next);
+                }
                 clearFeedback();
               }}
               className="h-(--control-h-md) w-full max-w-xs rounded-sm border border-(--border-default) bg-(--surface-card) px-3 text-xs text-(--text-primary) outline-none focus-visible:border-(--tone-accent-fg) disabled:cursor-not-allowed disabled:opacity-50"

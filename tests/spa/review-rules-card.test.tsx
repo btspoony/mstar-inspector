@@ -404,6 +404,60 @@ describe("ReviewRulesCard", () => {
     }
   });
 
+  test("repository save preserves newer draft edits made while busy and keeps inputs disabled", async () => {
+    const initial = targetRules({
+      effective: { customRules: "Repo rules", pathIgnoreGlobs: ["generated/**"] },
+      defaults: { customRules: "Workspace rules" },
+      overrides: { customRules: true },
+    });
+    const saved = targetRules({
+      effective: { customRules: "Saved rules", pathIgnoreGlobs: ["generated/**"] },
+      defaults: initial.defaults,
+      overrides: { customRules: true },
+    });
+    const { promise: putResponse, resolve: resolvePut } = Promise.withResolvers<Response>();
+    const fetchStub = stubFetch((call) => {
+      if (call.url === TARGET_URL && call.method === "GET") return json(initial);
+      if (call.url === TARGET_URL && call.method === "PUT") return putResponse;
+      return undefined;
+    });
+    const page = await mountCard({ mode: "repository", targetId: "tgt_1" });
+    try {
+      const customRules = control(page.container, "repository", "custom-rules") as HTMLTextAreaElement;
+      const globs = control(page.container, "repository", "path-ignore-globs") as HTMLTextAreaElement;
+      await typeTextarea(page.win, customRules, "Saved rules");
+      await submit(page.win, page.container.querySelector("form"));
+      expect(fetchStub.calls.filter((call) => call.method === "PUT")).toEqual([
+        { url: TARGET_URL, method: "PUT", body: JSON.stringify({ customRules: "Saved rules" }) },
+      ]);
+      expect(customRules.disabled).toBe(true);
+      expect(globs.disabled).toBe(true);
+
+      await typeTextarea(page.win, globs, "docs/**");
+      expect(globs.value).toBe("docs/**");
+
+      await act(async () => {
+        resolvePut(json(saved));
+      });
+      await flush();
+
+      expect(
+        (control(page.container, "repository", "path-ignore-globs") as HTMLTextAreaElement).value,
+      ).toBe("docs/**");
+      expect(
+        (control(page.container, "repository", "custom-rules") as HTMLTextAreaElement).value,
+      ).toBe("Saved rules");
+      expect(globs.disabled).toBe(false);
+      expect(saveButton(page.container)?.disabled).toBe(false);
+      expect(page.container.querySelector('[role="status"]')?.textContent).toBe(
+        t("en", "reviewRules.saved"),
+      );
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
   test("per-field restore sends null, reports errors, and returns the field to inherited", async () => {
     const initial = targetRules({
       effective: {
@@ -594,38 +648,28 @@ describe("ReviewRulesCard", () => {
     }
   });
 
-  test("read-only members see the notice and disabled controls in both modes", async () => {
-    const fetchStub = stubFetch((call) => {
-      if (call.url === WORKSPACE_URL && call.method === "GET") return json(workspaceRules());
-      if (call.url === TARGET_URL && call.method === "GET") {
-        return json(
-          targetRules({
-            effective: { customRules: "Repository rules", targetBranches: ["main"] },
-            overrides: { customRules: true, targetBranches: true },
-          }),
-        );
-      }
-      return undefined;
-    });
+  test("read-only members issue no fetch and see only the read-only notice in both modes", async () => {
+    const fetchStub = stubFetch(
+      () => json({ error: "forbidden" }, 403),
+    );
+    const expectReadOnlyNoticeOnly = (container: Element, mode: "workspace" | "repository"): void => {
+      expect(
+        container.querySelector('[data-slot="review-rules-card"]')?.getAttribute("data-mode"),
+      ).toBe(mode);
+      expect(container.textContent).toContain(t("en", "reviewRules.readOnlyNotice"));
+      expect(container.textContent).not.toContain(t("en", "reviewRules.loading"));
+      expect(container.textContent).not.toContain(t("en", "reviewRules.loadFailed"));
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        [...container.querySelectorAll("button")].some(
+          (node) => node.textContent?.trim() === t("en", "reviewRules.retry"),
+        ),
+      ).toBe(false);
+    };
+
     const workspacePage = await mountCard({ mode: "workspace", canManage: false });
     try {
-      expect(workspacePage.container.textContent).toContain(
-        t("en", "reviewRules.readOnlyNotice"),
-      );
-      const customRules = control(
-        workspacePage.container,
-        "workspace",
-        "custom-rules",
-      ) as HTMLTextAreaElement;
-      const language = control(
-        workspacePage.container,
-        "workspace",
-        "output-language",
-      ) as HTMLSelectElement;
-      expect(customRules.disabled).toBe(true);
-      expect(language.disabled).toBe(true);
-      expect(saveButton(workspacePage.container)?.disabled).toBe(true);
-      expect(restoreButton(workspacePage.container, "customRules")).toBeNull();
+      expectReadOnlyNoticeOnly(workspacePage.container, "workspace");
     } finally {
       await workspacePage.close();
     }
@@ -636,23 +680,12 @@ describe("ReviewRulesCard", () => {
       canManage: false,
     });
     try {
-      expect(repositoryPage.container.textContent).toContain(
-        t("en", "reviewRules.readOnlyNotice"),
-      );
-      const customRules = control(
-        repositoryPage.container,
-        "repository",
-        "custom-rules",
-      ) as HTMLTextAreaElement;
-      expect(customRules.disabled).toBe(true);
-      expect(saveButton(repositoryPage.container)?.disabled).toBe(true);
-      const restore = restoreButton(repositoryPage.container, "customRules");
-      expect(restore).not.toBeNull();
-      expect(restore?.disabled).toBe(true);
+      expectReadOnlyNoticeOnly(repositoryPage.container, "repository");
     } finally {
       await repositoryPage.close();
       fetchStub.restore();
     }
+    expect(fetchStub.calls).toEqual([]);
   });
 
   test("renders localized EN and ZH copy and keeps the draft when the locale changes", async () => {
