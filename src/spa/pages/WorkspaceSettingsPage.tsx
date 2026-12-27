@@ -8,7 +8,7 @@ import { SettingsRow } from "../components/SettingsRow";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
 import { matchSpaRoute, workspaceRefOf } from "../routes";
-import { workspaceMembershipForRef } from "../shell";
+import { LOCATION_UPDATED_EVENT, workspaceMembershipForRef } from "../shell";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { useLiveMemberships } from "../workspace-memberships";
@@ -390,6 +390,7 @@ function canonicalizeTabSearch(activeTab: WorkspaceSettingsTab): void {
     "",
     `${window.location.pathname}?${params.toString()}${window.location.hash}`,
   );
+  window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
 }
 
 export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
@@ -441,6 +442,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
         "",
         `${window.location.pathname}${nextSearch}${window.location.hash}`,
       );
+      window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
     }
     setTab(nextTab);
   }

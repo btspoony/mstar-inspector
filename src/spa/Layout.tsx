@@ -19,6 +19,7 @@ import {
   buildSidebarModel,
   buildWorkspaceSwitcherModel,
   countLiveReviewing,
+  LOCATION_UPDATED_EVENT,
   PULL_REQUESTS_UPDATED_EVENT,
   workspaceMembershipForRef,
 } from "./shell";
@@ -93,10 +94,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   );
 
   useEffect(() => {
-    const onPopState = () => setSearch(window.location.search);
+    const onLocationChange = () => setSearch(window.location.search);
     setSearch(window.location.search);
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    window.addEventListener("popstate", onLocationChange);
+    window.addEventListener(LOCATION_UPDATED_EVENT, onLocationChange);
+    return () => {
+      window.removeEventListener("popstate", onLocationChange);
+      window.removeEventListener(LOCATION_UPDATED_EVENT, onLocationChange);
+    };
   }, [pathname]);
 
   useEffect(() => {
@@ -118,21 +123,21 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   }, []);
 
   useEffect(() => {
-    if (!canManage) {
-      setReviewingCount(0);
-      return;
-    }
+    setReviewingCount(0);
+    if (!canManage) return;
     let active = true;
+    let stamp = 0;
     const read = (force: boolean) => {
+      const mine = ++stamp;
       const url = `${apiBase()}/api/pull-requests`;
       cachedApiJson<unknown>(url, force ? { force: true } : {}).promise.then(
         (data) => {
-          if (!active) return;
+          if (!active || mine !== stamp) return;
           const parsed = parsePullRequestList(data);
           setReviewingCount(parsed === null ? 0 : countLiveReviewing(parsed.rows));
         },
         () => {
-          if (active) setReviewingCount(0);
+          if (active && mine === stamp) setReviewingCount(0);
         },
       );
     };
@@ -142,6 +147,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     window.addEventListener("popstate", onRefresh);
     return () => {
       active = false;
+      stamp += 1;
       window.removeEventListener(PULL_REQUESTS_UPDATED_EVENT, onRefresh);
       window.removeEventListener("popstate", onRefresh);
     };

@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { Window } from "happy-dom";
 import { t, type Locale } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
+import { PrQueuePage } from "../../src/spa/pages/PrQueuePage";
+import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
 import { clearQueryCache } from "../../src/spa/query-cache";
 import { PULL_REQUESTS_UPDATED_EVENT } from "../../src/spa/shell";
 import type { PullRequestRow } from "../../src/spa/pages/data";
+import { press, scene } from "./pull-request-fixtures";
 import { installDom } from "./dom";
 
 const prRow = (number: number, state: "live" | "none"): PullRequestRow => ({
@@ -34,13 +37,17 @@ type MountOptions = {
   url: string;
   role?: "owner" | "admin" | "member";
   locale?: Locale;
+  memberships?: SpaBoot["memberships"];
+  children?: (boot: SpaBoot) => ReactNode;
+  pullRequestHandler?: (url: string) => Response | Promise<Response>;
+  onFetch?: (url: string) => Response | undefined;
 };
 
 type MountedShell = {
   win: Window;
   container: Element;
   requested: string[];
-  setPullRequestResponse: (response: () => Response) => void;
+  setPullRequestResponse: (response: (url: string) => Response | Promise<Response>) => void;
   goTo: (pathAndSearch: string) => Promise<void>;
   settle: () => Promise<void>;
   unmount: () => Promise<void>;
@@ -52,7 +59,8 @@ afterEach(async () => {
   while (mounted.length > 0) await mounted.pop()!.unmount();
 });
 
-async function mountShell({ url, role = "owner", locale = "zh_CN" }: MountOptions): Promise<MountedShell> {
+async function mountShell(options: MountOptions): Promise<MountedShell> {
+  const { url, role = "owner", locale = "zh_CN" } = options;
   clearQueryCache();
   const { win, cleanup } = installDom(url);
   const realFetch = globalThis.fetch;
@@ -61,11 +69,14 @@ async function mountShell({ url, role = "owner", locale = "zh_CN" }: MountOption
   scope.PopStateEvent = win.PopStateEvent;
 
   const requested: string[] = [];
-  let pullRequestResponse = () => json({ pull_requests: [], repos: [] });
+  let pullRequestResponse: (url: string) => Response | Promise<Response> =
+    options.pullRequestHandler ?? (() => json({ pull_requests: [], repos: [] }));
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     requested.push(url);
-    if (url.includes("/api/pull-requests")) return pullRequestResponse();
+    const custom = options.onFetch?.(url);
+    if (custom !== undefined) return custom;
+    if (url.includes("/api/pull-requests")) return Promise.resolve(pullRequestResponse(url));
     return json({});
   }) as typeof fetch;
 
@@ -75,20 +86,24 @@ async function mountShell({ url, role = "owner", locale = "zh_CN" }: MountOption
     name: "Dana",
     workspaceRef: "acme",
     deploymentMode: "self-hosted",
-    memberships: [{ id: "acme", slug: "acme", name: "Acme", role, plan: "Free", planId: "free" }],
+    memberships: options.memberships ?? [
+      { id: "acme", slug: "acme", name: "Acme", role, plan: "Free", planId: "free" },
+    ],
   };
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root: Root = createRoot(container as unknown as Element);
-  const children = createElement(
-    "div",
-    null,
-    createElement("input", { "data-testid": "field-input" }),
-    createElement("textarea", { "data-testid": "field-textarea" }),
-    createElement("select", { "data-testid": "field-select" }),
-    createElement("div", { contentEditable: true, suppressContentEditableWarning: true, "data-testid": "field-editable" }),
-    createElement("p", null, "Page"),
-  );
+  const renderChildren = () =>
+    options.children?.(boot) ??
+    createElement(
+      "div",
+      null,
+      createElement("input", { "data-testid": "field-input" }),
+      createElement("textarea", { "data-testid": "field-textarea" }),
+      createElement("select", { "data-testid": "field-select" }),
+      createElement("div", { contentEditable: true, suppressContentEditableWarning: true, "data-testid": "field-editable" }),
+      createElement("p", null, "Page"),
+    );
 
   const settle = async () => {
     for (let tick = 0; tick < 3; tick += 1) {
@@ -97,7 +112,14 @@ async function mountShell({ url, role = "owner", locale = "zh_CN" }: MountOption
   };
 
   await act(async () => {
-    root.render(createElement(Layout, { boot, pathname: new URL(url).pathname, flash: null, children }));
+    root.render(
+      createElement(Layout, {
+        boot,
+        pathname: new URL(url).pathname,
+        flash: null,
+        children: renderChildren(),
+      }),
+    );
   });
   await settle();
 
@@ -112,7 +134,14 @@ async function mountShell({ url, role = "owner", locale = "zh_CN" }: MountOption
       const next = new URL(pathAndSearch, "http://localhost");
       win.history.pushState(null, "", next.pathname + next.search);
       await act(async () => {
-        root.render(createElement(Layout, { boot, pathname: next.pathname, flash: null, children }));
+        root.render(
+          createElement(Layout, {
+            boot,
+            pathname: next.pathname,
+            flash: null,
+            children: renderChildren(),
+          }),
+        );
         win.dispatchEvent(new win.PopStateEvent("popstate"));
       });
       await settle();
@@ -313,5 +342,143 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(shell.container.querySelector('[data-slot="reviewing-pulse"]')).toBeNull();
     expect(shell.container.querySelector('[data-slot="nav-reviewing-count"]')).toBeNull();
     expect(shell.requested.some((url) => url.includes("/api/pull-requests"))).toBe(false);
+  });
+
+  test("breadcrumb tracks PrQueuePage replaceState on row open and Back to list without popstate", async () => {
+    const shell = await mountShell({
+      url: "http://localhost/dashboard/acme/prs",
+      pullRequestHandler: () =>
+        json({ pull_requests: [prRow(418, "none")], repos: ["acme/api"] }),
+      onFetch: (raw) => {
+        const pathname = new URL(raw, "http://localhost").pathname;
+        if (pathname.endsWith("/pull-requests/acme/api/418")) {
+          return json(
+            scene({}, { owner: "acme", repo: "api", number: 418, title: "Change 418" }, null).detail,
+          );
+        }
+        if (/\/pull-requests\/acme\/api\/418\/(findings|reviews|failures)$/.test(pathname)) {
+          return json({ items: [], total: 0 });
+        }
+        if (pathname.endsWith("/feedback")) return json({ items: [] });
+        return undefined;
+      },
+      children: (boot) => createElement(PrQueuePage, { boot }),
+    });
+
+    expect(breadcrumbOf(shell)?.textContent).toContain("PR 队列");
+    expect(breadcrumbOf(shell)?.textContent).not.toContain("#418");
+
+    const titleButton = [...shell.container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Change 418",
+    );
+    expect(titleButton).toBeDefined();
+    await press(shell.win, titleButton);
+    await shell.settle();
+
+    expect(shell.win.location.search).toContain("pr=acme");
+    expect(breadcrumbOf(shell)?.textContent).toContain("#418");
+    expect(
+      breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent,
+    ).toBe("#418");
+
+    const backButton = [...shell.container.querySelectorAll("button")].find(
+      (button) => button.textContent === t("zh_CN", "pullRequests.backToList"),
+    );
+    expect(backButton).toBeDefined();
+    await press(shell.win, backButton);
+    await shell.settle();
+
+    expect(new URLSearchParams(shell.win.location.search).get("pr")).toBeNull();
+    expect(breadcrumbOf(shell)?.textContent).toContain("PR 队列");
+    expect(breadcrumbOf(shell)?.textContent).not.toContain("#418");
+  });
+
+  test("breadcrumb tracks WorkspaceSettingsPage tab replaceState without popstate", async () => {
+    const shell = await mountShell({
+      url: "http://localhost/dashboard/acme/settings",
+      children: (boot) => createElement(WorkspaceSettingsPage, { boot }),
+    });
+
+    const breadcrumbText = () => breadcrumbOf(shell)?.textContent ?? "";
+    expect(breadcrumbText()).toContain(t("zh_CN", "nav.settings"));
+    expect(breadcrumbText()).not.toContain(t("zh_CN", "nav.members"));
+
+    const tabs = () => [...shell.container.querySelectorAll('[role="tab"]')];
+    const membersTab = tabs().find(
+      (node) => node.textContent === t("zh_CN", "workspace.tabMembers"),
+    );
+    expect(membersTab).toBeDefined();
+    await press(shell.win, membersTab);
+    await shell.settle();
+
+    expect(new URLSearchParams(shell.win.location.search).get("tab")).toBe("members");
+    expect(breadcrumbText()).toContain(t("zh_CN", "nav.members"));
+    expect(
+      breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent,
+    ).toBe(t("zh_CN", "nav.members"));
+
+    const usageTab = tabs().find(
+      (node) => node.textContent === t("zh_CN", "workspace.usageHeading"),
+    );
+    expect(usageTab).toBeDefined();
+    await press(shell.win, usageTab);
+    await shell.settle();
+
+    expect(new URLSearchParams(shell.win.location.search).get("tab")).toBe("plan-usage");
+    expect(breadcrumbText()).not.toContain(t("zh_CN", "nav.members"));
+    expect(breadcrumbOf(shell)?.querySelectorAll("a")).toHaveLength(0);
+  });
+
+  test("reviewing count resets on workspace switch and ignores a late previous-workspace response", async () => {
+    const gates: Array<{ url: string; resolve: (response: Response) => void }> = [];
+    const shell = await mountShell({
+      url: "http://localhost/dashboard/acme/prs",
+      memberships: [
+        { id: "acme", slug: "acme", name: "Acme", role: "owner", plan: "Free", planId: "free" },
+        { id: "beta", slug: "beta", name: "Beta", role: "owner", plan: "Free", planId: "free" },
+      ],
+      pullRequestHandler: (url) => {
+        const gate = Promise.withResolvers<Response>();
+        gates.push({ url, resolve: gate.resolve });
+        return gate.promise;
+      },
+    });
+
+    const pulse = () => shell.container.querySelector('[data-slot="reviewing-pulse"]');
+    const aGates = gates.filter((gate) =>
+      gate.url.includes("/dashboard/acme/api/pull-requests"),
+    );
+    expect(aGates.length).toBeGreaterThan(0);
+
+    await shell.goTo("/dashboard/beta/prs");
+    expect(pulse()).toBeNull();
+
+    const bGates = gates.filter((gate) =>
+      gate.url.includes("/dashboard/beta/api/pull-requests"),
+    );
+    expect(bGates.length).toBeGreaterThan(0);
+    await act(async () => {
+      for (const gate of bGates) {
+        gate.resolve(
+          json({
+            pull_requests: [prRow(11, "live"), prRow(12, "live")],
+            repos: ["acme/api"],
+          }),
+        );
+      }
+      await Bun.sleep(0);
+    });
+    await shell.settle();
+    expect(pulse()?.textContent).toContain(t("zh_CN", "nav.reviewingCount", { count: 2 }));
+
+    await act(async () => {
+      for (const gate of aGates) {
+        gate.resolve(json({ pull_requests: [prRow(13, "live")], repos: ["acme/api"] }));
+      }
+      await Bun.sleep(0);
+    });
+    await shell.settle();
+    expect(pulse()?.textContent).toContain(t("zh_CN", "nav.reviewingCount", { count: 2 }));
+    expect(shell.container.querySelector('[data-slot="nav-reviewing-count"]')?.textContent).toBe("2");
   });
 });

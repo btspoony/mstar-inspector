@@ -345,7 +345,7 @@ export function AppSidebarSheet({
         <SheetTitle>{model.brand}</SheetTitle>
         <SheetDescription>{model.navLabel}</SheetDescription>
       </SheetHeader>
-      <nav className="flex h-full min-h-0 flex-col" aria-label={model.navLabel}>
+      <nav className="flex h-full min-h-0 flex-col" aria-label={model.mobileNavLabel}>
         <SidebarNavBody model={model} onNavigate={onNavigate} />
       </nav>
     </SheetContent>

@@ -24,6 +24,7 @@ export const en = {
   nav: {
     brand: "Morning Star Inspector",
     primary: "Primary navigation",
+    mobileNavigation: "Mobile navigation",
     apps: "Apps",
     targets: "Repositories",
     prs: "PR Queue",

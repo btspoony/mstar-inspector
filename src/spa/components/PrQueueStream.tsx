@@ -111,6 +111,7 @@ export function PrQueueStream({
   onRefresh,
   refreshing,
   loading,
+  suppressResults = false,
 }: {
   locale: Locale;
   rows: readonly PullRequestRow[];
@@ -118,9 +119,10 @@ export function PrQueueStream({
   repoFilter: string;
   onRepoFilterChange: (repo: string) => void;
   onOpen: (row: PullRequestRow) => void;
-  onRefresh: () => void;
+  onRefresh?: () => void;
   refreshing: boolean;
   loading: boolean;
+  suppressResults?: boolean;
 }) {
   const [stateFilter, setStateFilter] = useState<PrQueueStateFilter>("all");
   const [query, setQuery] = useState("");
@@ -188,42 +190,48 @@ export function PrQueueStream({
   return (
     <div data-slot="pr-queue-stream" data-overflow-probe className="flex min-w-0 flex-col gap-4">
       <div data-overflow-probe className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          role="group"
-          aria-label={t(locale, "pullRequests.columnState")}
-          className="flex flex-wrap items-center gap-1.5"
-        >
-          {STATE_FILTERS.map((id) => (
-            <button
-              key={id}
-              type="button"
-              data-filter={id}
-              aria-pressed={stateFilter === id}
-              onClick={() => setStateFilter(id)}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-full border border-transparent px-2.5 py-1 text-xs transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:text-(--text-primary)",
-                stateFilter === id
-                  ? "border-(--border-default) bg-(--surface-raised) font-medium text-(--text-primary)"
-                  : "text-(--text-muted)",
-              )}
-            >
-              <span>{t(locale, FILTER_LABEL_KEY[id])}</span>
-              <span className="font-mono text-xs text-(--text-faint) tabular-nums">{counts[id]}</span>
-            </button>
-          ))}
-        </div>
+        {suppressResults ? null : (
+          <div
+            role="group"
+            aria-label={t(locale, "pullRequests.columnState")}
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {STATE_FILTERS.map((id) => (
+              <button
+                key={id}
+                type="button"
+                data-filter={id}
+                aria-pressed={stateFilter === id}
+                onClick={() => setStateFilter(id)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border border-transparent px-2.5 py-1 text-xs transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:text-(--text-primary)",
+                  stateFilter === id
+                    ? "border-(--border-default) bg-(--surface-raised) font-medium text-(--text-primary)"
+                    : "text-(--text-muted)",
+                )}
+              >
+                <span>{t(locale, FILTER_LABEL_KEY[id])}</span>
+                <span className="font-mono text-xs text-(--text-faint) tabular-nums">{counts[id]}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2">
-          <span className="hidden text-xs text-(--text-faint) xl:inline">
-            {t(locale, "pullRequests.kbdHint")}
-          </span>
-          <Input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t(locale, "pullRequests.searchPlaceholder")}
-            aria-label={t(locale, "pullRequests.searchPlaceholder")}
-            className="w-56 max-w-full"
-          />
+          {suppressResults ? null : (
+            <>
+              <span className="hidden text-xs text-(--text-faint) xl:inline">
+                {t(locale, "pullRequests.kbdHint")}
+              </span>
+              <Input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder={t(locale, "pullRequests.searchPlaceholder")}
+                aria-label={t(locale, "pullRequests.searchPlaceholder")}
+                className="w-56 max-w-full"
+              />
+            </>
+          )}
           <Select
             value={insightsRepoSelectValue(repoFilter)}
             onValueChange={(next) => onRepoFilterChange(insightsRepoFromSelect(next))}
@@ -246,19 +254,23 @@ export function PrQueueStream({
               ))}
             </SelectContent>
           </Select>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label={t(locale, "pullRequests.refreshAria")}
-            disabled={loading || refreshing}
-            onClick={onRefresh}
-          >
-            <RefreshCw aria-hidden="true" />
-          </Button>
+          {onRefresh === undefined ? null : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label={t(locale, "pullRequests.refreshAria")}
+              disabled={loading || refreshing}
+              onClick={onRefresh}
+            >
+              <RefreshCw aria-hidden="true" />
+            </Button>
+          )}
         </div>
       </div>
 
+      {suppressResults ? null : (
+        <>
       <div
         aria-hidden="true"
         className="hidden items-center gap-3 px-2 text-xs text-(--text-faint) md:flex"
@@ -462,6 +474,8 @@ export function PrQueueStream({
             </section>
           );
         })
+      )}
+        </>
       )}
     </div>
   );

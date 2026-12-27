@@ -11,7 +11,13 @@ import { t } from "../../../src/i18n";
 import type { SpaBoot } from "../../../src/spa/boot";
 import { installDom } from "../dom";
 
-const model: SidebarModel = { brand: "Brand", brandHref: "/dashboard", navLabel: "Nav", items: [] };
+const model: SidebarModel = {
+  brand: "Brand",
+  brandHref: "/dashboard",
+  navLabel: "Nav",
+  mobileNavLabel: "Mobile nav",
+  items: [],
+};
 
 const render = (sidebar: SidebarModel) =>
   renderToStaticMarkup(

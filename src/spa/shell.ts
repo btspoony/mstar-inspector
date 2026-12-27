@@ -12,6 +12,7 @@ export type SidebarModel = {
   brand: string;
   brandHref: string;
   navLabel: string;
+  mobileNavLabel: string;
   items: ShellNavItem[];
   groups?: SidebarNavGroup[];
   reviewingCount?: number;
@@ -85,6 +86,7 @@ export function buildSidebarModel(boot: SpaBoot, pathname: string): SidebarModel
     brand: t(boot.locale, "nav.brand"),
     brandHref: workspaceRef === null ? "/dashboard" : `/dashboard/${workspaceRef}/repos`,
     navLabel: t(boot.locale, "nav.primary"),
+    mobileNavLabel: t(boot.locale, "nav.mobileNavigation"),
     items,
     groups,
     reviewingCount: 0,
@@ -95,6 +97,7 @@ export function buildSidebarModel(boot: SpaBoot, pathname: string): SidebarModel
 }
 
 export const PULL_REQUESTS_UPDATED_EVENT = "mstar:pull-requests-updated";
+export const LOCATION_UPDATED_EVENT = "mstar:location-updated";
 
 export function countLiveReviewing(rows: readonly Pick<PullRequestRow, "reviewing">[]): number {
   return rows.filter((row) => row.reviewing.state === "live").length;

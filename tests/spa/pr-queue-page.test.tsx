@@ -6,6 +6,7 @@ import { matchRoute } from "../../src/spa/router";
 import { DashboardPage } from "../../src/spa/pages";
 import { PrQueuePage } from "../../src/spa/pages/PrQueuePage";
 import { InsightsPage } from "../../src/spa/pages/InsightsPage";
+import { clearQueryCache } from "../../src/spa/query-cache";
 import { jsonResponse, mountView, press, scene } from "./pull-request-fixtures";
 import type { PullRequestRow } from "../../src/spa/pages/data";
 
@@ -110,6 +111,43 @@ describe("PrQueuePage", () => {
     } finally {
       await unmount();
     }
+  });
+
+  test("passes addressed workspace membership canManage/planId to detail (member rerun refusal vs owner)", async () => {
+    for (const role of ["member", "owner"] as const) {
+      clearQueryCache();
+      const calls: string[] = [];
+      const boot: SpaBoot = {
+        locale: "en",
+        login: "dana",
+        name: "Dana",
+        workspaceRef: "acme",
+        deploymentMode: "self-hosted",
+        memberships: [{ id: "acme", slug: "acme", name: "Acme", role, plan: "Free", planId: "free" }],
+      };
+      const { container, unmount } = await mountView(
+        createElement(PrQueuePage, { boot }),
+        {
+          fetch: workspaceFetch(calls),
+          url: "http://localhost/dashboard/acme/prs?pr=acme%2Fapi%2F418&rerun=1",
+        },
+      );
+      try {
+        for (let i = 0; i < 20 && container.querySelector('[data-slot="rerun-head-sha"]') === null; i += 1) {
+          await act(async () => Bun.sleep(0));
+        }
+        expect(container.textContent ?? "").toContain("Deep linked PR");
+        expect(container.querySelector('[data-slot="rerun-refusal-banner"]') !== null).toBe(
+          role === "member",
+        );
+        expect(container.querySelector('[data-slot="rerun-confirmation-banner"]') !== null).toBe(
+          role === "owner",
+        );
+      } finally {
+        await unmount();
+      }
+    }
+    clearQueryCache();
   });
 
   test("DashboardPage dispatches prs and insights routes to the new pages", async () => {

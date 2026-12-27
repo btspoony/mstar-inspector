@@ -878,6 +878,7 @@ describe("both-theme acceptance pass", () => {
             brand: t("en", "nav.brand"),
             brandHref: "/dashboard",
             navLabel: t("en", "nav.apps"),
+            mobileNavLabel: t("en", "nav.mobileNavigation"),
             items: [{ href: "/dashboard/apps", label: t("en", "nav.apps"), current: true }],
           },
         }),

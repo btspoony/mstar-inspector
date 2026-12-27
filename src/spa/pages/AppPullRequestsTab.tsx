@@ -256,6 +256,7 @@ export function AppPullRequestsTab({
         }}
         refreshing={refreshing}
         loading={current.kind === "loading"}
+        suppressResults={current.kind === "error"}
       />
     </div>
   );
@@ -273,15 +274,16 @@ export function PullRequestsListView({
   onOpen: (row: PullRequestRow) => void;
 }) {
   const [repoFilter, setRepoFilter] = useState("");
+  const visibleRows =
+    repoFilter === "" ? rows : rows.filter((row) => `${row.owner}/${row.repo}` === repoFilter);
   return (
     <PrQueueStream
       locale={locale}
-      rows={rows}
-      repos={[]}
+      rows={visibleRows}
+      repos={rows.map((row) => `${row.owner}/${row.repo}`)}
       repoFilter={repoFilter}
       onRepoFilterChange={setRepoFilter}
       onOpen={onOpen}
-      onRefresh={() => {}}
       refreshing={false}
       loading={false}
     />

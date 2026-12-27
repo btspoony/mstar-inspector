@@ -4,6 +4,7 @@ export const zhCN: WorkspaceDictionary = {
   nav: {
     brand: "Morning Star Inspector",
     primary: "主导航",
+    mobileNavigation: "移动端导航",
     apps: "应用",
     targets: "仓库",
     prs: "PR 队列",

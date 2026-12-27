@@ -205,7 +205,18 @@ describe("dashboard shell accessibility", () => {
       expect(dialog()).not.toBeNull();
       expect(dialog()?.getAttribute("data-state")).toBe("open");
       expect(trigger()?.getAttribute("aria-expanded")).toBe("true");
-      expect(dialog()?.querySelector(`nav[aria-label="${t("en", "nav.primary")}"]`)).not.toBeNull();
+      expect(dialog()?.querySelector(`nav[aria-label="${t("en", "nav.mobileNavigation")}"]`)).not.toBeNull();
+      const navLabels = [
+        ...win.document.querySelectorAll("nav[aria-label], [role='navigation'][aria-label]"),
+      ].map((node) => node.getAttribute("aria-label"));
+      for (const label of [
+        t("en", "nav.primary"),
+        t("en", "nav.mobileNavigation"),
+        t("en", "nav.breadcrumbLabel"),
+      ]) {
+        expect(navLabels).toContain(label);
+      }
+      expect(new Set(navLabels).size).toBe(navLabels.length);
 
       const reposLink = [...(dialog()?.querySelectorAll("nav a") ?? [])].find(
         (node) => node.getAttribute("href") === "/dashboard/acme/repos",

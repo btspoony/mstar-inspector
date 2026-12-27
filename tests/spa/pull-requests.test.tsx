@@ -703,7 +703,63 @@ describe("pull requests tab (mounted)", () => {
 
       expect(text()).toContain(t("en", "common.loadFailed"));
       expect(text()).not.toContain("Add the export button");
+      expect(text()).not.toContain(t("en", "pullRequests.emptyTitle"));
+      expect(container.querySelectorAll("[data-row-key]")).toHaveLength(0);
       expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a cold list read failure shows ErrorState with retry and never the empty queue or rows", async () => {
+    const { container, text, resolve, unmount } = await mountTabWithGatedFetch("");
+    try {
+      await act(async () => resolve("/pull-requests", new Response("boom", { status: 500 })));
+      await act(async () => {});
+      expect(container.querySelector('[data-slot="error-state"]')).not.toBeNull();
+      expect(container.querySelector('[role="alert"]')).not.toBeNull();
+      expect(text()).toContain(t("en", "common.loadFailed"));
+      expect(text()).not.toContain(t("en", "pullRequests.emptyTitle"));
+      expect(container.querySelectorAll("[data-row-key]")).toHaveLength(0);
+      expect(
+        [...container.querySelectorAll("button")].some(
+          (button) => button.textContent === t("en", "common.retry"),
+        ),
+      ).toBe(true);
+      expect(container.querySelector('[role="combobox"]')).not.toBeNull();
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("PullRequestsListView filters rows by its repo Select and omits a no-op refresh button", async () => {
+    const { container, win, unmount } = await mountView(
+      createElement(PullRequestsListView, {
+        locale: "en",
+        rows: [ROW_OPEN, ROW_CLOSED],
+        onOpen: noSearch,
+      }),
+    );
+    try {
+      expect(
+        [...container.querySelectorAll("button")].some(
+          (button) => button.getAttribute("aria-label") === t("en", "pullRequests.refreshAria"),
+        ),
+      ).toBe(false);
+      expect(container.querySelectorAll("[data-row-key]")).toHaveLength(2);
+
+      await press(win, container.querySelector('[role="combobox"]'));
+      const option = [...win.document.querySelectorAll('[role="option"]')].find(
+        (row) => row.textContent === "acme/api",
+      );
+      await press(win, option as unknown as Element);
+
+      const keys = [...container.querySelectorAll("[data-row-key]")].map((el) =>
+        el.getAttribute("data-row-key"),
+      );
+      expect(keys).toEqual(["acme/api/7"]);
+      expect(container.textContent ?? "").toContain("Revert the cache change");
+      expect(container.textContent ?? "").not.toContain("Add the export button");
     } finally {
       await unmount();
     }
