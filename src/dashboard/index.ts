@@ -120,7 +120,6 @@ import {
   effectiveTargetSettings,
   getWorkspaceReviewDefaults,
   parseWorkspaceDefaults,
-  readEffectiveTargetSettings,
   reviewConfigOverrides,
   reviewConfigTouchesGate,
   REVIEW_CONFIG_OVERRIDE_BITS,
@@ -191,16 +190,12 @@ import {
   readWorkspaceRerunBadgeSettings,
   setWorkspaceRerunBadgeSettings,
 } from "../store/workspace-rerun-badge";
+import { deliveryRefusalReason } from "../worker/handlers";
 import {
-  defaultLog,
-  deliveryRefusalReason,
-  handleReviewJob,
-  type DeliveryRefusal,
-  type HandlerDeps,
-} from "../worker/handlers";
-import { selectReviewBot, type RelayRefusal } from "../worker/select-review-bot";
-import { createDiagnosticQueue } from "../pipeline/review-attempt-execution";
-import type { ReviewJobPayload } from "../contracts/review-job";
+  dispatchManualRerun,
+  prepareManualRerun,
+  rerunLedgerRow,
+} from "../worker/manual-rerun";
 import {
   ACCEPT_MEMBER_CAP_REFUSAL,
   FREE_SLOT_REFUSAL,
@@ -379,7 +374,6 @@ import {
   officialWorkspaceIdStatement,
   parseDefaultReviewLevelRows,
   parseMaintenanceModeRows,
-  readDefaultReviewLevel,
   type DegradedReason,
   type MaintenanceMode,
 } from "./runtime-config-store";
@@ -2677,93 +2671,6 @@ function canUseCommentTrigger(
   return owner !== "" && owner === viewer;
 }
 
-type RerunLedgerRow = {
-  targetId: string;
-  headSha: string | null;
-  authorLogin: string | null;
-};
-
-/**
- * The PR ledger row a rerun request names, scoped to live targets of the
- * workspace. `null` when absent; `"ambiguous"` when more than one live target
- * holds the same repository PR and the request names no target.
- */
-async function rerunLedgerRow(
-  db: DashboardD1,
-  workspaceId: string,
-  targetId: string | null,
-  owner: string,
-  repo: string,
-  prNumber: number,
-): Promise<RerunLedgerRow | "ambiguous" | null> {
-  const selectSql = `SELECT p.target_id, p.head_sha, p.author_login
-                       FROM pull_requests p
-                       JOIN review_targets t
-                         ON t.id = p.target_id AND t.workspace_id = ? AND t.deleted_at IS NULL`;
-  type Row = { target_id: string; head_sha: string | null; author_login: string | null };
-  const toRow = (row: Row): RerunLedgerRow => ({
-    targetId: row.target_id,
-    headSha: row.head_sha,
-    authorLogin: row.author_login,
-  });
-  if (targetId !== null) {
-    const row = await db
-      .prepare(`${selectSql} WHERE p.target_id = ? AND p.owner = ? AND p.repo = ? AND p.pr_number = ?`)
-      .bind(workspaceId, targetId, owner, repo, prNumber)
-      .first<Row>();
-    return row === null ? null : toRow(row);
-  }
-  const rows = await db
-    .prepare(`${selectSql} WHERE p.owner = ? AND p.repo = ? AND p.pr_number = ?`)
-    .bind(workspaceId, owner, repo, prNumber)
-    .all<Row>();
-  if (rows.results.length === 0) return null;
-  if (rows.results.length > 1) return "ambiguous";
-  return toRow(rows.results[0]!);
-}
-
-function rerunRelayRefusal(refusal: RelayRefusal, planId: string): DeliveryRefusal {
-  switch (refusal.kind) {
-    case "quota-plan":
-      return { kind: "quota-plan" };
-    case "quota-bot":
-      return { kind: "quota-bot", botId: refusal.botId };
-    case "no-review-bot":
-      return { kind: "no-review-bot" };
-    case "shared-bot-not-included":
-      return { kind: "shared-bot-not-included", planId };
-    case "entitlement-unreadable":
-      return { kind: "entitlement-unreadable" };
-  }
-}
-
-/** The installation this workspace can act on for the target's App and repo owner. */
-async function resolveRerunInstallationId(
-  apps: ReturnType<typeof createReviewBotsStore>,
-  app: Pick<GithubAppRow, "id"> & { workspace_id?: string },
-  workspaceId: string,
-  owner: string,
-): Promise<number | null> {
-  const ownerLower = owner.toLowerCase();
-  const visible = (await apps.listWorkspaceInstallations(app.id, workspaceId)).filter(
-    (row) => row.removed_at === null,
-  );
-  const matched = visible.find(
-    (row) => row.account_login !== null && row.account_login.toLowerCase() === ownerLower,
-  );
-  if (matched !== undefined) return matched.installation_id;
-  if (visible.length === 1) return visible[0]!.installation_id;
-  if (app.workspace_id === workspaceId) {
-    const owned = await apps.listInstallations(app.id);
-    const ownerMatch = owned.find(
-      (row) => row.account_login !== null && row.account_login.toLowerCase() === ownerLower,
-    );
-    if (ownerMatch !== undefined) return ownerMatch.installation_id;
-    if (owned.length === 1) return owned[0]!.installation_id;
-  }
-  return null;
-}
-
 async function handleRerunRequest(
   c: DashboardContext,
   targetIdParam: string | null,
@@ -2803,72 +2710,27 @@ async function handleRerunRequest(
     if (target === null) return c.json({ error: "unknown target" }, 404);
   }
 
-  const headSha = ledger.headSha;
-  if (headSha === null || headSha.trim() === "") {
-    return c.json({ error: "no_head" }, 409);
-  }
-
-  const apps = createReviewBotsStore(member.db);
-  const app = await apps.getAppById(target.app_id);
-  if (app === null || app.deleted_at !== null) {
-    return c.json({ error: "unknown app" }, 404);
-  }
-  const installationId = await resolveRerunInstallationId(apps, app, workspaceId, owner);
-  if (installationId === null) {
-    return c.json({ error: "no_installation" }, 409);
-  }
-
-  if (app.review_enabled === 0) {
-    return c.json({ status: "refused", reason: "operational_paused" }, 409);
-  }
-  const effective = await readEffectiveTargetSettings(member.db, target);
-  if (!effective.reviewEnabled) {
-    return c.json({ status: "refused", reason: "business_paused" }, 409);
-  }
-  let reviewGlobal = true;
-  try {
-    reviewGlobal = await isFlagEnabled(member.db, "review_global");
-  } catch {
-    reviewGlobal = false;
-  }
-  if (!reviewGlobal) {
-    return c.json({ status: "refused", reason: "review_global_off" }, 409);
-  }
-
-  const mode = deploymentModeOf(c.env.DEPLOYMENT_MODE);
-  let refusal: DeliveryRefusal | null = null;
-  let selectedBotId: string | null = null;
-  try {
-    const level = effective.level ?? (await readDefaultReviewLevel(member.db)).value;
-    const relay = await selectReviewBot({
-      db: member.db,
-      mode,
-      target,
-      now: new Date(),
-      level,
-    });
-    if (relay.kind === "selected") {
-      selectedBotId = relay.botId;
-    } else {
-      refusal = rerunRelayRefusal(relay.refusal, app.id);
-    }
-  } catch {
-    refusal = { kind: "entitlement-unreadable" };
-  }
-
-  const rerunRequestId = crypto.randomUUID();
-  const payload: ReviewJobPayload = {
-    installation_id: installationId,
+  const prepared = await prepareManualRerun({
+    db: member.db,
+    workspaceId,
+    target,
     owner,
-    repo,
-    pr_number: number,
-    head_sha: headSha,
-    action: "manual_rerun",
-    triggered_by: "manual_rerun",
-    rerun_request_id: rerunRequestId,
-    botRef: { appId: app.id, botId: selectedBotId ?? app.id },
-    targetId: target.id,
-  };
+    headSha: ledger.headSha,
+    deploymentMode: c.env.DEPLOYMENT_MODE,
+  });
+  if (!prepared.ok) {
+    switch (prepared.reason) {
+      case "no_head":
+        return c.json({ error: "no_head" }, 409);
+      case "no_app":
+        return c.json({ error: "unknown app" }, 404);
+      case "no_installation":
+        return c.json({ error: "no_installation" }, 409);
+      default:
+        return c.json({ status: "refused", reason: prepared.reason }, 409);
+    }
+  }
+
   let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
   try {
     const ctx = c.executionCtx;
@@ -2876,23 +2738,29 @@ async function handleRerunRequest(
   } catch {
     waitUntil = undefined;
   }
-  const deps: HandlerDeps = {
+  const outcome = await dispatchManualRerun({
+    db: member.db,
+    prepared: prepared.prepared,
+    owner,
+    repo,
+    prNumber: number,
     env: {
       IDEMPOTENCY_KV: c.env.IDEMPOTENCY_KV,
       REVIEW_QUEUE: c.env.REVIEW_QUEUE,
       PR_COORDINATOR: c.env.PR_COORDINATOR,
-      DB: member.db as unknown as D1Database,
     },
-    log: defaultLog,
     waitUntil,
-    events: createDiagnosticQueue(),
-    manualRerunRequestedBy: member.session.login,
-  };
-
-  const outcome = await handleReviewJob(payload, deps, refusal).catch(() => null);
-  if (outcome === null) return c.json({ status: "retry" }, 503);
+    requestedBy: member.session.login,
+  });
   if (outcome.kind === "enqueued") {
-    return c.json({ status: "starting", rerun_request_id: rerunRequestId, head_sha: headSha }, 202);
+    return c.json(
+      {
+        status: "starting",
+        rerun_request_id: outcome.rerunRequestId,
+        head_sha: prepared.prepared.headSha,
+      },
+      202,
+    );
   }
   if (outcome.kind === "already_running") {
     return c.json({ status: "already_running" }, 409);
@@ -2901,7 +2769,7 @@ async function handleRerunRequest(
     return c.json(
       {
         status: "refused",
-        reason: refusal !== null ? deliveryRefusalReason(refusal) : "duplicate",
+        reason: outcome.refusal !== null ? deliveryRefusalReason(outcome.refusal) : "duplicate",
       },
       409,
     );
