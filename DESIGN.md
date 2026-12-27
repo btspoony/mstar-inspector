@@ -1,7 +1,7 @@
 ---
-version: "0.6"
+version: "0.7"
 name: mstar-inspector Console
-description: "Deep Navy + Gold design system for the mstar-inspector developer dashboard. Calm, authoritative, state through color + copy; one confident gold accent on deep navy surfaces with blue reserved for focus and links. v0.6 migrates the palette and semantic tokens to Deep Navy + Gold on the generated fixture: the D14 band-rule palette (the 26 surviving steps, recolored), a 130-token semantic layer (51 color tokens including theme-fixed brand-mark-navy / brand-mark-gold) that component and page code consume exclusively, and a component layer composed from it. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
+description: "Dawn Brass dual-theme design system for the mstar-inspector developer dashboard. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.7 migrates the palette and semantic tokens to Dawn Brass on the generated fixture: the D14 band-rule palette (the 26 surviving steps, recolored from the 17-role dual-theme table), a 130-token semantic layer (51 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively, and a component layer composed from it. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
 
 # Runtime default = dark. Top-level colors: mirrors themes.dark.colors so
 # {colors.X} component refs resolve to the console default. Light values
@@ -10,85 +10,85 @@ defaultTheme: dark
 themeMechanism: "manual data-theme override (navbar toggle); unset = dark default"
 
 colors:
-  # survivor — surface planes (deep navy solids ladder)
-  background-100: "#0c1b2e"
-  background-200: "#11243e"
-  background-300: "#172f4c"
-  gray-200: "#152b47"
-  gray-600: "#7d95b0"
-  gray-700: "#8ca2bc"
-  gray-900: "#c0ccda"
-  gray-1000: "#f1f5fa"
-  gray-alpha-400: "#ffffff24"
-  gray-alpha-500: "#ffffff36"
-  brand-600: "#dca73e"
-  brand-700: "#e6b450"
-  blue-700: "#4ea1ff"
-  red-100: "#2a1215"
-  red-400: "#7f1d1d"
-  red-700: "#f87171"
-  amber-100: "#27190a"
-  amber-400: "#78350f"
-  amber-600: "#d97706"
-  amber-700: "#fbbf24"
-  green-100: "#052e16"
-  green-300: "#14532d"
-  green-400: "#166534"
-  green-700: "#4ade80"
-  green-800: "#86efac"
-  purple-700: "#c084fc"
+  # survivor — surface planes (Dawn Brass midnight solids ladder)
+  background-100: "#0b1524"
+  background-200: "#17263b"
+  background-300: "#20324b"
+  gray-200: "#1e2e45"
+  gray-600: "#a3aec0"
+  gray-700: "#a3aec0"
+  gray-900: "#c9ced8"
+  gray-1000: "#f5f1e8"
+  gray-alpha-400: "#f5f1e824"
+  gray-alpha-500: "#f5f1e836"
+  brand-600: "#c9ced8"
+  brand-700: "#bdb6ee"
+  blue-700: "#ada3f5"
+  red-100: "#3a1a21"
+  red-400: "#7a3a45"
+  red-700: "#ff8f9c"
+  amber-100: "#3a260f"
+  amber-400: "#7a5320"
+  amber-600: "#ffb86a"
+  amber-700: "#ffb86a"
+  green-100: "#0f332c"
+  green-300: "#1e6b57"
+  green-400: "#1e6b57"
+  green-700: "#6fddb4"
+  green-800: "#6fddb4"
+  purple-700: "#c4b5fd"
   # semantic — surfaces
-  surface-page: "#0c1b2e"
-  surface-shell: "#10243f"
-  surface-raised: "#11243e"
-  surface-card: "#11243e"
-  surface-inset: "#152b47"
-  surface-overlay: "#172f4c"
+  surface-page: "#0b1524"
+  surface-shell: "#111d2f"
+  surface-raised: "#17263b"
+  surface-card: "#17263b"
+  surface-inset: "#1e2e45"
+  surface-overlay: "#20324b"
   surface-scrim: "#081322ad"
-  border-subtle: "#ffffff14"
-  border-default: "#ffffff24"
-  border-strong: "#ffffff36"
-  text-primary: "#f1f5fa"
-  text-secondary: "#c0ccda"
-  text-muted: "#8ca2bc"
-  text-faint: "#7d95b0"
-  tone-neutral-bg: "#152b47"
-  tone-neutral-border: "#ffffff24"
-  tone-neutral-fg: "#c0ccda"
-  tone-neutral-solid: "#8ca2bc"
-  tone-accent-bg: "#29251d"
-  tone-accent-border: "#6e5422"
-  tone-accent-fg: "#e6b450"
-  tone-accent-solid: "#e6b450"
-  tone-success-bg: "#052e16"
-  tone-success-border: "#166534"
-  tone-success-fg: "#4ade80"
-  tone-success-solid: "#4ade80"
-  tone-warn-bg: "#27190a"
-  tone-warn-border: "#78350f"
-  tone-warn-fg: "#fbbf24"
-  tone-warn-solid: "#fbbf24"
-  tone-danger-bg: "#2a1215"
-  tone-danger-border: "#7f1d1d"
-  tone-danger-fg: "#f87171"
-  tone-danger-solid: "#f87171"
-  chart-1: "#dca73e"
+  border-subtle: "#f5f1e814"
+  border-default: "#f5f1e824"
+  border-strong: "#f5f1e836"
+  text-primary: "#f5f1e8"
+  text-secondary: "#c9ced8"
+  text-muted: "#a3aec0"
+  text-faint: "#a3aec0"
+  tone-neutral-bg: "#1e2e45"
+  tone-neutral-border: "#f5f1e824"
+  tone-neutral-fg: "#c9ced8"
+  tone-neutral-solid: "#a3aec0"
+  tone-accent-bg: "#24213f"
+  tone-accent-border: "#5a548c"
+  tone-accent-fg: "#bdb6ee"
+  tone-accent-solid: "#ede5d3"
+  tone-success-bg: "#0f332c"
+  tone-success-border: "#1e6b57"
+  tone-success-fg: "#6fddb4"
+  tone-success-solid: "#6fddb4"
+  tone-warn-bg: "#3a260f"
+  tone-warn-border: "#7a5320"
+  tone-warn-fg: "#ffb86a"
+  tone-warn-solid: "#ffb86a"
+  tone-danger-bg: "#3a1a21"
+  tone-danger-border: "#7a3a45"
+  tone-danger-fg: "#ff8f9c"
+  tone-danger-solid: "#ff8f9c"
+  chart-1: "#c9ced8"
   chart-2: "#16a34a"
   chart-3: "#d97706"
-  chart-4: "#e5484d"
+  chart-4: "#e63946"
   chart-5: "#4a8fd4"
   chart-6: "#a855f7"
-  chart-1-mark: "#e6b450"
-  chart-2-mark: "#4ade80"
-  chart-3-mark: "#fbbf24"
-  chart-4-mark: "#f87171"
-  chart-5-mark: "#4ea1ff"
-  chart-6-mark: "#c084fc"
-  brand-mark-navy: "#10243f"
-  brand-mark-gold: "#e6b450"
-  on-brand: "#10243f"
-  on-danger-solid: "#10243f"
-  focus-ring: "#4ea1ff"
+  chart-1-mark: "#bdb6ee"
+  chart-2-mark: "#6fddb4"
+  chart-3-mark: "#ffb86a"
+  chart-4-mark: "#ff8f9c"
+  chart-5-mark: "#ada3f5"
+  chart-6-mark: "#c4b5fd"
+  brand-mark-navy: "#111d2f"
+  brand-mark-gold: "#ebcb84"
+  on-brand: "#0b1524"
+  on-danger-solid: "#0b1524"
+  focus-ring: "#ada3f5"
 
 themes:
   default: dark
@@ -99,166 +99,166 @@ themes:
   # fallback, deterministic across browsers (v0.3.4, 2026-09-16).
   dark:
     colors:
-      # survivor — surface planes (deep navy solids ladder)
-      background-100: "#0c1b2e"
-      background-200: "#11243e"
-      background-300: "#172f4c"
-      gray-200: "#152b47"
-      gray-600: "#7d95b0"
-      gray-700: "#8ca2bc"
-      gray-900: "#c0ccda"
-      gray-1000: "#f1f5fa"
-      gray-alpha-400: "#ffffff24"
-      gray-alpha-500: "#ffffff36"
-      brand-600: "#dca73e"
-      brand-700: "#e6b450"
-      blue-700: "#4ea1ff"
-      red-100: "#2a1215"
-      red-400: "#7f1d1d"
-      red-700: "#f87171"
-      amber-100: "#27190a"
-      amber-400: "#78350f"
-      amber-600: "#d97706"
-      amber-700: "#fbbf24"
-      green-100: "#052e16"
-      green-300: "#14532d"
-      green-400: "#166534"
-      green-700: "#4ade80"
-      green-800: "#86efac"
-      purple-700: "#c084fc"
+      # survivor — surface planes (Dawn Brass midnight solids ladder)
+      background-100: "#0b1524"
+      background-200: "#17263b"
+      background-300: "#20324b"
+      gray-200: "#1e2e45"
+      gray-600: "#a3aec0"
+      gray-700: "#a3aec0"
+      gray-900: "#c9ced8"
+      gray-1000: "#f5f1e8"
+      gray-alpha-400: "#f5f1e824"
+      gray-alpha-500: "#f5f1e836"
+      brand-600: "#c9ced8"
+      brand-700: "#bdb6ee"
+      blue-700: "#ada3f5"
+      red-100: "#3a1a21"
+      red-400: "#7a3a45"
+      red-700: "#ff8f9c"
+      amber-100: "#3a260f"
+      amber-400: "#7a5320"
+      amber-600: "#ffb86a"
+      amber-700: "#ffb86a"
+      green-100: "#0f332c"
+      green-300: "#1e6b57"
+      green-400: "#1e6b57"
+      green-700: "#6fddb4"
+      green-800: "#6fddb4"
+      purple-700: "#c4b5fd"
       # semantic — surfaces
-      surface-page: "#0c1b2e"
-      surface-shell: "#10243f"
-      surface-raised: "#11243e"
-      surface-card: "#11243e"
-      surface-inset: "#152b47"
-      surface-overlay: "#172f4c"
+      surface-page: "#0b1524"
+      surface-shell: "#111d2f"
+      surface-raised: "#17263b"
+      surface-card: "#17263b"
+      surface-inset: "#1e2e45"
+      surface-overlay: "#20324b"
       surface-scrim: "#081322ad"
-      border-subtle: "#ffffff14"
-      border-default: "#ffffff24"
-      border-strong: "#ffffff36"
-      text-primary: "#f1f5fa"
-      text-secondary: "#c0ccda"
-      text-muted: "#8ca2bc"
-      text-faint: "#7d95b0"
-      tone-neutral-bg: "#152b47"
-      tone-neutral-border: "#ffffff24"
-      tone-neutral-fg: "#c0ccda"
-      tone-neutral-solid: "#8ca2bc"
-      tone-accent-bg: "#29251d"
-      tone-accent-border: "#6e5422"
-      tone-accent-fg: "#e6b450"
-      tone-accent-solid: "#e6b450"
-      tone-success-bg: "#052e16"
-      tone-success-border: "#166534"
-      tone-success-fg: "#4ade80"
-      tone-success-solid: "#4ade80"
-      tone-warn-bg: "#27190a"
-      tone-warn-border: "#78350f"
-      tone-warn-fg: "#fbbf24"
-      tone-warn-solid: "#fbbf24"
-      tone-danger-bg: "#2a1215"
-      tone-danger-border: "#7f1d1d"
-      tone-danger-fg: "#f87171"
-      tone-danger-solid: "#f87171"
-      chart-1: "#dca73e"
+      border-subtle: "#f5f1e814"
+      border-default: "#f5f1e824"
+      border-strong: "#f5f1e836"
+      text-primary: "#f5f1e8"
+      text-secondary: "#c9ced8"
+      text-muted: "#a3aec0"
+      text-faint: "#a3aec0"
+      tone-neutral-bg: "#1e2e45"
+      tone-neutral-border: "#f5f1e824"
+      tone-neutral-fg: "#c9ced8"
+      tone-neutral-solid: "#a3aec0"
+      tone-accent-bg: "#24213f"
+      tone-accent-border: "#5a548c"
+      tone-accent-fg: "#bdb6ee"
+      tone-accent-solid: "#ede5d3"
+      tone-success-bg: "#0f332c"
+      tone-success-border: "#1e6b57"
+      tone-success-fg: "#6fddb4"
+      tone-success-solid: "#6fddb4"
+      tone-warn-bg: "#3a260f"
+      tone-warn-border: "#7a5320"
+      tone-warn-fg: "#ffb86a"
+      tone-warn-solid: "#ffb86a"
+      tone-danger-bg: "#3a1a21"
+      tone-danger-border: "#7a3a45"
+      tone-danger-fg: "#ff8f9c"
+      tone-danger-solid: "#ff8f9c"
+      chart-1: "#c9ced8"
       chart-2: "#16a34a"
       chart-3: "#d97706"
-      chart-4: "#e5484d"
+      chart-4: "#e63946"
       chart-5: "#4a8fd4"
       chart-6: "#a855f7"
-      chart-1-mark: "#e6b450"
-      chart-2-mark: "#4ade80"
-      chart-3-mark: "#fbbf24"
-      chart-4-mark: "#f87171"
-      chart-5-mark: "#4ea1ff"
-      chart-6-mark: "#c084fc"
-      brand-mark-navy: "#10243f"
-      brand-mark-gold: "#e6b450"
-      on-brand: "#10243f"
-      on-danger-solid: "#10243f"
-      focus-ring: "#4ea1ff"
+      chart-1-mark: "#bdb6ee"
+      chart-2-mark: "#6fddb4"
+      chart-3-mark: "#ffb86a"
+      chart-4-mark: "#ff8f9c"
+      chart-5-mark: "#ada3f5"
+      chart-6-mark: "#c4b5fd"
+      brand-mark-navy: "#111d2f"
+      brand-mark-gold: "#ebcb84"
+      on-brand: "#0b1524"
+      on-danger-solid: "#0b1524"
+      focus-ring: "#ada3f5"
   light:
     colors:
-      # survivor — surface planes (cool mist solids ladder)
-      background-100: "#ffffff"
-      background-200: "#f6f8fb"
-      background-300: "#e0e7f0"
-      gray-200: "#edf1f6"
-      gray-600: "#586c84"
-      gray-700: "#556982"
-      gray-900: "#43566f"
-      gray-1000: "#10243f"
-      gray-alpha-400: "#10192824"
-      gray-alpha-500: "#10192836"
-      brand-600: "#dca73e"
-      brand-700: "#785000"
-      blue-700: "#0066cc"
-      red-100: "#fef2f2"
-      red-400: "#fca5a5"
-      red-700: "#b91c1c"
-      amber-100: "#fffbeb"
-      amber-400: "#fcd34d"
-      amber-600: "#d97706"
-      amber-700: "#b45309"
-      green-100: "#f0fdf4"
-      green-300: "#bbf7d0"
-      green-400: "#86efac"
-      green-700: "#16a34a"
-      green-800: "#15803d"
-      purple-700: "#9333ea"
+      # survivor — surface planes (Dawn Brass alabaster ladder)
+      background-100: "#f6f3ec"
+      background-200: "#fffdf8"
+      background-300: "#f2ede3"
+      gray-200: "#e3ddd0"
+      gray-600: "#4a5463"
+      gray-700: "#4a5463"
+      gray-900: "#34445a"
+      gray-1000: "#13233a"
+      gray-alpha-400: "#13233a24"
+      gray-alpha-500: "#13233a36"
+      brand-600: "#34445a"
+      brand-700: "#474889"
+      blue-700: "#4f4fa8"
+      red-100: "#fbe7ea"
+      red-400: "#e3a6b0"
+      red-700: "#a82239"
+      amber-100: "#fdf0dc"
+      amber-400: "#e7c58a"
+      amber-600: "#764e00"
+      amber-700: "#764e00"
+      green-100: "#e0f5ec"
+      green-300: "#9adbc4"
+      green-400: "#9adbc4"
+      green-700: "#00654a"
+      green-800: "#00654a"
+      purple-700: "#6d4fa8"
       # semantic — surfaces
-      surface-page: "#ffffff"
-      surface-shell: "#edf1f6"
-      surface-raised: "#f6f8fb"
-      surface-card: "#ffffff"
-      surface-inset: "#f6f8fb"
-      surface-overlay: "#e0e7f0"
+      surface-page: "#f6f3ec"
+      surface-shell: "#ece7dc"
+      surface-raised: "#fffdf8"
+      surface-card: "#fffdf8"
+      surface-inset: "#e3ddd0"
+      surface-overlay: "#f2ede3"
       surface-scrim: "#10243f52"
-      border-subtle: "#1019280f"
-      border-default: "#10192824"
-      border-strong: "#10192836"
-      text-primary: "#10243f"
-      text-secondary: "#43566f"
-      text-muted: "#556982"
-      text-faint: "#586c84"
-      tone-neutral-bg: "#edf1f6"
-      tone-neutral-border: "#10192824"
-      tone-neutral-fg: "#556982"
-      tone-neutral-solid: "#586c84"
-      tone-accent-bg: "#faf3e3"
-      tone-accent-border: "#d9b45c"
-      tone-accent-fg: "#785000"
-      tone-accent-solid: "#e6b450"
-      tone-success-bg: "#f0fdf4"
-      tone-success-border: "#bbf7d0"
-      tone-success-fg: "#15803d"
-      tone-success-solid: "#16a34a"
-      tone-warn-bg: "#fffbeb"
-      tone-warn-border: "#fde68a"
-      tone-warn-fg: "#b45309"
-      tone-warn-solid: "#d97706"
-      tone-danger-bg: "#fef2f2"
-      tone-danger-border: "#fecaca"
-      tone-danger-fg: "#b91c1c"
-      tone-danger-solid: "#dc2626"
-      chart-1: "#a87400"
+      border-subtle: "#13233a0f"
+      border-default: "#13233a24"
+      border-strong: "#13233a36"
+      text-primary: "#13233a"
+      text-secondary: "#34445a"
+      text-muted: "#4a5463"
+      text-faint: "#4a5463"
+      tone-neutral-bg: "#e3ddd0"
+      tone-neutral-border: "#13233a24"
+      tone-neutral-fg: "#4a5463"
+      tone-neutral-solid: "#4a5463"
+      tone-accent-bg: "#ecebf7"
+      tone-accent-border: "#b9b6e0"
+      tone-accent-fg: "#474889"
+      tone-accent-solid: "#13233a"
+      tone-success-bg: "#e0f5ec"
+      tone-success-border: "#9adbc4"
+      tone-success-fg: "#00654a"
+      tone-success-solid: "#00654a"
+      tone-warn-bg: "#fdf0dc"
+      tone-warn-border: "#e7c58a"
+      tone-warn-fg: "#764e00"
+      tone-warn-solid: "#764e00"
+      tone-danger-bg: "#fbe7ea"
+      tone-danger-border: "#e3a6b0"
+      tone-danger-fg: "#a82239"
+      tone-danger-solid: "#a82239"
+      chart-1: "#34445a"
       chart-2: "#15803d"
-      chart-3: "#c26a00"
-      chart-4: "#e5484d"
+      chart-3: "#b45309"
+      chart-4: "#e63946"
       chart-5: "#2563a8"
       chart-6: "#9333ea"
-      chart-1-mark: "#785000"
-      chart-2-mark: "#16a34a"
-      chart-3-mark: "#b45309"
-      chart-4-mark: "#b91c1c"
-      chart-5-mark: "#0066cc"
-      chart-6-mark: "#9333ea"
-      brand-mark-navy: "#10243f"
-      brand-mark-gold: "#e6b450"
-      on-brand: "#10243f"
-      on-danger-solid: "#ffffff"
-      focus-ring: "#0066cc"
+      chart-1-mark: "#474889"
+      chart-2-mark: "#00654a"
+      chart-3-mark: "#764e00"
+      chart-4-mark: "#a82239"
+      chart-5-mark: "#4f4fa8"
+      chart-6-mark: "#6d4fa8"
+      brand-mark-navy: "#0b1524"
+      brand-mark-gold: "#946a1c"
+      on-brand: "#faf7f0"
+      on-danger-solid: "#faf7f0"
+      focus-ring: "#4f4fa8"
 
 typography:
   heading-32:
@@ -482,20 +482,21 @@ components:
 # mstar-inspector Console
 
 mstar-inspector Console is the design system for the developer dashboard
-(`/dashboard`): one decisive gold accent on a deep navy surface base (light
-renders on cool mist whites with the same navy ink), dense data surfaces with
-quiet hairline separation, and motion that clarifies change without decorating.
-Boldness is carried by the navy-and-gold contrast, the brand accent, and the
-two-tier radius — never by sacrificing density, scannability, or dual-theme
-legibility. The audience is the operator who deployed the inspector — not a
-marketing surface.
+(`/dashboard`): Dawn Brass — a midnight navy surface ladder in dark (warm
+alabaster in light) carrying a twilight lavender accent, a pure monochrome
+primary CTA, and brass reserved for the brand star mark; dense data surfaces
+with quiet hairline separation, and motion that clarifies change without
+decorating. Boldness is carried by the midnight-to-brass contrast, the brand
+accent, and the two-tier radius — never by sacrificing density, scannability,
+or dual-theme legibility. The audience is the operator who deployed the
+inspector — not a marketing surface.
 
-**v0.6** migrates this document and the token source from Signal Cyan to
-Deep Navy + Gold onto the generated fixture. The palette keeps the D14
-band-rule reduction's 26 surviving step names (recolored), the semantic layer
-is the vocabulary every component consumes, and this file states what the
-machine truth already holds: where the two disagree, the fixture wins and this
-document is wrong.
+**v0.7** migrates this document and the token source from Deep Navy + Gold to
+Dawn Brass onto the generated fixture. The palette keeps the D14 band-rule
+reduction's 26 surviving step names (recolored from the 17-role dual-theme
+table), the semantic layer is the vocabulary every component consumes, and this
+file states what the machine truth already holds: where the two disagree, the
+fixture wins and this document is wrong.
 
 ## Upstream direction — baseline → tokens → fixture → this document
 
@@ -632,7 +633,7 @@ one file under `themes:`.
 |-------|-------|----------|---------------|
 | primitive | 32 | 26 palette steps, 2 font stacks, 4 breakpoints | nothing — raw values only |
 | semantic | 130 | 51 colour tokens, 5 control/row heights, 3 radii, 9 spacing steps, 55 typography properties, 5 motion values, 2 shadows | the primitive layer |
-| component | 33 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the deeper gold step `#dca73e` in both themes, distinct from the `#e6b450` gold fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md`, `field-padding`) are literals, not tokens |
+| component | 33 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the monochrome solid hover step: `#c9ced8` in dark, `#34445a` in light, distinct from the ivory/midnight `tone-accent-solid` fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md`, `field-padding`) are literals, not tokens |
 
 The boundary rule is a **fact** of the tree as of 2026-11-01 (the console
 migration): component and page
@@ -675,9 +676,9 @@ survivors; survivors decide the palette:
 | Hairlines | `gray-alpha-400/500` plus the literal subtle edge `border-subtle` |
 | Tone background | the family 100 step |
 | Tone border | the family 300–400 band |
-| Tone foreground | family 700 in dark; 700–800 in light where 700 fails 4.5:1 on the tone background — `green-800` is the one survivor kept for exactly this pair |
-| Tone solid | family 700; light may take the 600 step (`amber-600`) |
-| Chart slot | a closed pair: fill = the large-area fill (`chart-4` is the theme-fixed literal `#e5484d`; dark `chart-1` references `brand-600`, light `chart-1` is an accessible gold literal, and the remaining fills carry per-theme literals that clear 3:1 on page, card and inset), mark = the family 700 step |
+| Tone foreground | family 700 in dark; 700–800 in light where 700 fails 4.5:1 on the tone background — `green-800` is the one survivor kept for exactly this pair (in Dawn Brass it carries the same `#00654a` as light `green-700`) |
+| Tone solid | family 700; light may take the 600 step (`amber-600`) — except the monochrome accent solid (`#ede5d3` / `#13233a`), which is the approved literal CTA fill |
+| Chart slot | a closed pair: fill = the large-area fill (`chart-4` is the theme-fixed literal `#e63946`; dark `chart-1` references `brand-600` `#c9ced8`, light `chart-1` is the accessible slate literal `#34445a`, and the remaining fills carry per-theme literals that clear 3:1 on page, card and inset), mark = the family 700 step |
 
 **Survivors (26):** `background-100/200/300`; `gray-200/600/700/900/1000`;
 `gray-alpha-400/500`; `brand-600/700`; `blue-700`; `red-100/400/700`;
@@ -686,9 +687,12 @@ and pink families are gone entirely: their last two steps left with the
 chart-vocabulary closure (2026-10-31), which moved
 `src/spa/components/charts/charts.css` onto the six closed chart slots (see
 the chart split below — so no palette step answers a chart family any more).
-In v0.6 `brand-600` / `brand-700` carry gold (`#dca73e` / `#e6b450` in dark;
-`#dca73e` / `#785000` in light) and the neutral ladder carries deep navy in
-dark and cool mist in light; `blue-700` stays blue for links and focus.
+In v0.7 `brand-600` carries the monochrome solid hover step (`#c9ced8` dark /
+`#34445a` light) and `brand-700` carries the twilight lavender accent
+(`#bdb6ee` / `#474889`); the neutral ladder carries midnight navy in dark and
+warm alabaster in light; `blue-700` carries the focus role (`#ada3f5` /
+`#4f4fa8`), and the brass `star` role lives in `brand-mark-gold` (`#ebcb84` /
+`#946a1c`) alone.
 
 Every removed step recorded the D14 zero-reference search before it left
 (`grep -rnF "(--<step>)" src tests scripts` and the declaration-site search
@@ -735,73 +739,96 @@ loophole.
 
 A semantic colour references a primitive step when its value equals that step
 in that theme; otherwise it carries the **approved literal** — never a nearby
-step re-snapped to fit. The literals include `surface-shell`, dark
-`surface-raised`, `surface-scrim`, `border-subtle`, the accent tone faces,
-most chart fills, light `tone-accent-solid`, light `tone-danger-solid` and
-the brand-mark tokens. Carve-outs keep the rule honest:
+step re-snapped to fit. The literals include `surface-shell`, `surface-scrim`,
+`border-subtle`, the accent tone faces (`tone-accent-bg`, `tone-accent-border`
+and the monochrome `tone-accent-solid`), most chart fills and the brand-mark
+tokens. Carve-outs keep the rule honest:
 
 - **Chart fills mix links and literals by slot.** Dark `chart-1` links to
-  `brand-600`; light `chart-1` and the calibrated slot fills are literals —
-  see the chart split section below.
-- **`on-brand` is a fixed label face**, not a palette reference: deep navy ink
-  `#10243f` in both themes on the gold accent solid. Its sibling
-  `on-danger-solid` is the label on `tone-danger-solid` — `#10243f` in dark
-  (on light red `#f87171`) and `#ffffff` in light (on deep red `#dc2626`).
-- **`brand-mark-navy` and `brand-mark-gold` are theme-fixed brand assets**:
-  `#10243f` and `#e6b450` in both themes, so the brand mark keeps the canonical
-  Morning Star navy-and-gold identity without a literal hex in component code.
+  `brand-600` (`#c9ced8`); light `chart-1` (`#34445a`) and the calibrated slot
+  fills are literals — see the chart split section below.
+- **`on-brand` is a per-theme label face**, not a palette reference: midnight
+  ink `#0b1524` on the ivory dark `tone-accent-solid` (`#ede5d3`) and warm
+  white `#faf7f0` on the midnight light `tone-accent-solid` (`#13233a`). Its
+  sibling `on-danger-solid` is the label on `tone-danger-solid` — `#0b1524` in
+  dark (on light red `#ff8f9c`) and `#faf7f0` in light (on deep red `#a82239`).
+- **`brand-mark-navy` and `brand-mark-gold` are per-theme brand assets**:
+  `#111d2f` and `#ebcb84` in dark, `#0b1524` and `#946a1c` in light, so the
+  brand mark keeps its navy-and-brass identity without a literal hex in
+  component code. Brass is confined to this mark: `brand-mark-gold` is never
+  general warn or accent UI text.
+- **The primary CTA is a pure monochrome solid**: `tone-accent-solid` carries
+  `#ede5d3` (ivory) in dark and `#13233a` (midnight) in light with no brass
+  border (`button-primary-border` equals the fill), while `tone-accent-fg` /
+  `tone-accent-border` / `tone-accent-bg` carry the twilight lavender accent
+  (`#bdb6ee` / `#5a548c` / `#24213f` dark, `#474889` / `#b9b6e0` / `#ecebf7`
+  light).
 
 ## The semantic vocabulary
 
 ### Surfaces
 
 `surface-page` (the canvas) → `surface-shell` (the nav band) →
-`surface-raised` (one plane up) → `surface-card` (resting cards) →
-`surface-inset` (wells, inputs-in-card, quiet rows) → `surface-overlay`
-(pressed/selected planes, overlays). Dark steps the planes apart with light;
-light steps them with gray. Light `surface-card` is the page white itself —
-a card reads by its hairline and radius there, not by fill or elevation.
+`surface-raised` / `surface-card` (dark `#17263b`, light `#fffdf8`) →
+`surface-overlay` (a derived elevation and hover step: dark `#20324b`, light
+`#f2ede3`, kept distinct from `surface-raised` so secondary-button hover and
+overlay states remain visible) → `surface-inset` (wells, inputs-in-card, quiet
+rows: dark `#1e2e45`, light `#e3ddd0`). Dark steps the planes apart with
+midnight navy (`#0b1524` → `#111d2f` → `#17263b` → `#20324b` → `#1e2e45`);
+light steps them with warm alabaster (`#f6f3ec` → `#ece7dc` → `#fffdf8` →
+`#f2ede3` → `#e3ddd0`), where the raised plane is brighter than the page — a
+card reads by its hairline, radius and brighter fill, not by elevation.
 
 `surface-scrim` is not a plane but the veil under an overlay: a deep navy veil
 (`#081322ad`) in dark and a navy-tinted veil (`#10243f52`) in light. It is one
 of the few tokens that darkens in both themes, because a scrim must darken what
-sits behind it — a white veil would erase light's hairline-drawn cards and give
-the equally white card above it no separation. One name, two values; overlays
-read it, never a literal.
+sits behind it — a light veil would erase light's hairline-drawn cards and give
+the raised card above it no separation. One name, two values; overlays read it,
+never a literal.
 
 ### Borders
 
 `border-subtle` (dividers inside a surface) → `border-default` (the standard
 hairline) → `border-strong` (emphasis edges, secondary-button outline). Dark
-wears the white alpha ladder; light tints the same alphas with the cool
-`#101928` base so hairlines sit quietly inside the palette.
+wears the ivory alpha ladder (`#f5f1e8`: `#f5f1e814`, `#f5f1e824`,
+`#f5f1e836`); light tints the alphas with the midnight `#13233a` base
+(`#13233a0f`, `#13233a24`, `#13233a36`) so hairlines sit quietly inside the
+palette.
 
 ### Text ladder
 
 `text-primary` → `text-secondary` → `text-muted` → `text-faint`. Faint is the
 quietest step of the ladder (timestamps, placeholders, disabled labels) and
-meets WCAG AA ≥4.5:1 in both themes on `surface-card` (5.05 dark, 5.39 light),
-`surface-page` (5.61 / 5.39) and `surface-inset` (4.63 / 5.07) — see Appendix A.
-Body copy remains primary or secondary by hierarchy, not by contrast rescue.
+meets WCAG AA ≥4.5:1 in both themes on `surface-card` (6.81 dark, 7.54 light),
+`surface-page` (8.17 / 6.92) and `surface-inset` (6.12 / 5.67) — see Appendix A.
+In Dawn Brass `text-muted` and `text-faint` resolve to the same role in both
+themes, so the last two steps are equal by value and distinguished by hierarchy
+alone. Body copy remains primary or secondary by hierarchy, not by contrast
+rescue.
 
 ### Tone × strength
 
 State is a tone, not a component: `tone-{neutral,accent,success,warn,danger}`
 in three strengths — **quiet** (tint withheld; edge and label carry the
 meaning), **soft** (the tinted pill: `-{bg}` fill, `-{border}` edge, `-{fg}`
-label), **solid** (the `-{solid}` fill with a `surface-page` label). The
-label on a solid is the page ink because a tone fg is chosen to sit on its
-tint, not on its own solid step. There is deliberately **no second badge or
-notice component set** beside the tone system — a notice is the soft strength
-of its tone at `copy-14`; a status pill is the tone system at `label-12` on
-the pill radius. The accent tone doubles as the brand surface: its solid is
-the primary-action fill and its label there is `on-brand`.
+label), **solid** (the `-{solid}` fill with a `surface-page` label; the accent
+solid's real label is `on-brand`). The label on a solid is the page ink
+because a tone fg is chosen to sit on its tint, not on its own solid step.
+There is deliberately **no second badge or notice component set** beside the
+tone system — a notice is the soft strength of its tone at `copy-14`; a status
+pill is the tone system at `label-12` on the pill radius. The accent tone
+doubles as the brand surface: its `-fg` / `-border` / `-bg` carry the twilight
+lavender accent (`#bdb6ee` / `#5a548c` / `#24213f` dark, `#474889` / `#b9b6e0` /
+`#ecebf7` light), while its `-solid` is the **monochrome primary-action fill**
+— ivory `#ede5d3` in dark, midnight `#13233a` in light — labelled with
+`on-brand` and carrying no brass edge.
 
 ### focus-ring
 
 Links and keyboard focus resolve to `focus-ring` = `blue-700` in **both**
-themes. The standing repo contract keeps the gold brand accent off every focus
-face; blue stays dedicated to links and focus.
+themes — `#ada3f5` in dark and `#4f4fa8` in light, a twilight periwinkle on the
+`blue-700` channel. The standing repo contract keeps the brand accent off every
+focus face; `focus-ring` stays dedicated to links and keyboard focus.
 The two-layer focus halo is composed from `focus-ring` + the surface the
 control sits on (`0 0 0 2px <surface>, 0 0 0 4px var(--focus-ring)`), so no
 shadow token is needed for it.
@@ -813,28 +840,27 @@ shadow token is needed for it.
 step. Large fills are tuned separately from marks so stacked areas read calmly
 while small strokes and swatches stay vivid.
 
-In v0.6 only `chart-4` (`#e5484d`) is theme-fixed across dark and light. Dark
-`chart-1` follows the brand through `brand-600` (`#dca73e`), while light
-`chart-1` is the accessible gold literal `#a87400` (the bright `#dca73e` fill
-would not clear 3:1 on light's white planes). Dark and light `chart-5` also
-split (`#4a8fd4` vs `#2563a8`), as do light `chart-2` (`#15803d`) and
-`chart-3` (`#c26a00`), so every fill clears the non-text bar on every backdrop.
+In v0.7 only `chart-4` (`#e63946`) is theme-fixed across dark and light. Dark
+`chart-1` follows `brand-600` (`#c9ced8`), while light `chart-1` is the
+accessible slate literal `#34445a` (the light `#c9ced8` fill would not clear
+3:1 on light's pale planes). Dark and light `chart-5` also split (`#4a8fd4` vs
+`#2563a8`), as do dark `chart-2` (`#16a34a`) / `chart-3` (`#d97706`) against
+their lighter counterparts (`#15803d` / `#b45309`), so every fill clears the
+non-text bar on every backdrop.
 
-Documented same-face pair, not an oversight: in the light theme only
-`chart-6` coincides with its mark — `chart-6` `#9333ea` equals `purple-700`
-light, so `chart-6` and `chart-6-mark` share one colour there. Dark has no
-same-face slot, and light `chart-2` (`#15803d`) now differs from `chart-2-mark`
-(`green-700` `#16a34a`). The literal fills are not linked to palette steps — a
-later change to `purple-700` must not move a chart slot.
+No chart slot shares a fill with its mark in either theme: every
+`chart-{1..6}` differs from its `chart-{1..6}-mark` in both themes. The
+literal fills are not linked to palette steps — a later change to a palette
+step must not move a chart slot.
 
 Dark `chart-5` is `#4a8fd4`, lifted above the shared `#2563a8` so blue clears
-the 3:1 bar with margin on the dark navy raised planes (5.092:1 on page,
-4.585:1 on card, 4.202:1 on inset); light keeps `#2563a8` (6.125:1 on page and
-card, 5.757:1 on inset). The gate's `fills → surfaces` link (`CHART_PAIRS`)
-measures every one of the six fills on `surface-page`, `surface-card` and
-`surface-inset` in **both** themes (36 pairings), so a retune that erodes a
-margin below 3:1 on any declared plane fails the gate instead of passing
-silently.
+the 3:1 bar with margin on the dark navy raised planes (5.380:1 on page,
+4.482:1 on card, 4.028:1 on inset); light keeps `#2563a8` (5.527:1 on page,
+6.025:1 on card, 4.526:1 on inset). The gate's `fills → surfaces` link
+(`CHART_PAIRS`) measures every one of the six fills on `surface-page`,
+`surface-card` and `surface-inset` in **both** themes (36 pairings), so a
+retune that erodes a margin below 3:1 on any declared plane fails the gate
+instead of passing silently.
 
 ## The ops surface variant (D15)
 
@@ -849,7 +875,7 @@ inherit it) re-maps a closed set of tokens to neutral emphasis:
 | `button-primary-bg` | `tone-neutral-bg` |
 | `button-primary-fg` | `text-primary` |
 | `button-primary-border` | `border-strong` |
-| `button-primary-hover-bg` | `surface-overlay` (one plane up the neutral ladder, so no accent leaks back through the hover) |
+| `button-primary-hover-bg` | `surface-overlay` (a derived neutral step distinct from card and inset, so no accent leaks back through the hover) |
 
 Every value is a reference to a token that already exists — a literal here
 would be a new colour, which D15 forbids. The whole accent tone is withheld,
@@ -880,24 +906,32 @@ documented exceptions inside controls.
 Light gets its own acceptance pass (compass D8), and it earns it — the faces
 that differ by more than value:
 
-- **The primary label stays navy ink**: `on-brand` is `#10243f` in both themes
-  on `tone-accent-solid` (`#e6b450` gold in both themes, declared via
-  `brand-700` in dark and literal in light) — 8.18:1. What changes in light is
-  the ink and page planes around it, not the button label colour.
-- **`tone-accent-fg` deepens to `brand-700` light `#785000`** on the warm
-  `#faf3e3` tint (6.45:1), while light `brand-600` stays `#dca73e` for hover.
-- **`tone-success-fg` takes `green-800`** — the one step kept for this pair,
-  because light `green-700` on the success tint is ≈2.9:1.
-- **`tone-warn-solid` takes `amber-600`** and light `tone-danger-solid`
-  carries the literal `#dc2626` (no `red-600` step exists; D14 names
-  `amber-600` only). Light `tone-accent-solid` is gold and is labelled with
-  `on-brand`, never `surface-page` white (see Appendix A).
-- **`surface-card` is the page white**: with no surface step to separate it,
-  a card in light is drawn by its hairline alone; `surface-shell` is `#edf1f6`
-  and `surface-inset` / `surface-raised` are `#f6f8fb`.
-- **Charts**: only `chart-4` is theme-fixed; light `chart-1` (`#a87400`),
-  `chart-2` (`#15803d`) and `chart-3` (`#c26a00`) carry calibrated literals,
-  and only `chart-6` shares a fill with its mark (see the chart split above).
+- **The primary CTA inverts to midnight navy**: `tone-accent-solid` is
+  `#13233a` in light (a literal, not the dark ivory) with the `on-brand` label
+  `#faf7f0` — 14.77:1. In dark the same pair is ivory `#ede5d3` with midnight
+  ink `#0b1524` — 14.60:1. `button-primary-border` duplicates the fill in both
+  themes, so no brass edge appears.
+- **`tone-accent-fg` deepens to `brand-700` light `#474889`** on the lavender
+  `#ecebf7` tint (6.96:1), while light `brand-600` is `#34445a` for the
+  primary hover step.
+- **`tone-success-fg` takes `green-800`** (`#00654a`, the same value as light
+  `green-700` in Dawn Brass) on the `#e0f5ec` success tint (6.23:1).
+- **`tone-warn-solid` takes `amber-600`** (`#764e00`, the same value as light
+  `amber-700`) and light `tone-danger-solid` is `red-700` `#a82239`; every
+  tone solid clears 4.5:1 against `surface-page` in both themes, and the
+  accent solid is labelled with `on-brand` (see Appendix A).
+- **`surface-card` lifts off the page**: light `surface-page` is warm alabaster
+  `#f6f3ec`, `surface-card` / `surface-raised` are `#fffdf8`, `surface-overlay`
+  is the derived elevation/hover step `#f2ede3`, `surface-shell` is `#ece7dc`,
+  and `surface-inset` is `#e3ddd0`. A card reads by its hairline, radius and
+  brighter fill rather than by elevation.
+- **Brand mark tokens follow the theme**: `brand-mark-navy` is `#0b1524` and
+  `brand-mark-gold` is `#946a1c` in light (dark `#111d2f` / `#ebcb84`),
+  keeping brass confined to the star mark.
+- **Charts**: only `chart-4` (`#e63946`) is theme-fixed; light `chart-1`
+  (`#34445a`), `chart-2` (`#15803d`) and `chart-3` (`#b45309`) carry calibrated
+  literals, and no fill shares a colour with its mark (see the chart split
+  above).
 
 ## Typography
 
@@ -1025,10 +1059,11 @@ variant shape this file's schema uses.
 
 ### Button
 
-Variants: `button-primary` (accent solid + `on-brand` label; hover is the
-`brand-600` step `#dca73e` — the deeper gold step in both themes —
-and `border` duplicates the fill so the ops variant can change the edge
-alone), `button-secondary` (card surface + strong edge), `button-ghost`
+Variants: `button-primary` (monochrome solid `tone-accent-solid` + `on-brand`
+label — ivory `#ede5d3` on `#0b1524` in dark, midnight `#13233a` on `#faf7f0`
+in light; hover is the `brand-600` step `#c9ced8` dark / `#34445a` light — and
+`border` duplicates the fill so the ops variant can change the edge alone),
+`button-secondary` (card surface + strong edge), `button-ghost`
 (muted label, no fill), `button-danger` (the danger tone's soft faces),
 `button-disabled` (inset fill + faint label + `not-allowed`; a disabled
 placeholder must never look like a clickable primary). Sizes ride the height
@@ -1473,10 +1508,10 @@ palette step:
 | `--secondary` / `--secondary-hover` | `--surface-card` / `--surface-overlay` |
 | `--muted` / `--muted-foreground` | `--surface-inset` / `--text-secondary` |
 | `--accent` / `--accent-foreground` | `--surface-overlay` / `--text-primary` |
-| `--destructive` / `--destructive-foreground` | `--tone-danger-solid` / `--on-brand` |
+| `--destructive` / `--destructive-foreground` | `--tone-danger-solid` / `--on-danger-solid` |
 | `--destructive-hover` | derived: `color-mix` of the solid with 12% `text-primary` (fallback = the solid) — the reduction removed the step the old hover named |
 | `--border` / `--input` | `--border-default` |
-| `--ring` / `--sidebar-ring` | `--focus-ring` (focus duty stays blue app-wide) |
+| `--ring` / `--sidebar-ring` | `--focus-ring` (focus duty stays on the `blue-700` channel app-wide) |
 | `--radius` | `--radius-control` |
 | `--sidebar` | `--surface-shell` |
 | `--sidebar-primary` | `--tone-accent-solid` (the active-row tint derives through this key) |
@@ -1515,7 +1550,7 @@ on. Pairs below their bar are **listed with their disposition, not buried**.
 
 | Pair | Dark | Light | Disposition |
 |------|------|-------|-------------|
-| `on-brand` on `tone-accent-solid` | 8.18 | 8.18 | passes both themes — navy ink `#10243f` on gold `#e6b450` |
+| `on-brand` on `tone-accent-solid` | 14.60 | 14.77 | passes both themes — midnight ink `#0b1524` on ivory `#ede5d3` (dark), warm white `#faf7f0` on midnight `#13233a` (light) |
 
 ### destructive (the label the filled danger button paints)
 
@@ -1526,15 +1561,15 @@ The `destructive` Button variant paints `text-destructive-foreground` on
 
 | Pair | Dark | Light | Disposition |
 |------|------|-------|-------------|
-| `destructive-foreground` on `tone-danger-solid` | 5.64 | 4.83 | passes both themes |
-| `destructive-foreground` on the derived hover face (`#f78181` / `#c42629`) | 6.25 | 5.74 | passes both themes |
+| `destructive-foreground` on `tone-danger-solid` | 8.42 | 6.65 | passes both themes |
+| `destructive-foreground` on the derived hover face (`#fe9ba5` / `#962239`) | 9.11 | 7.59 | passes both themes |
 
-`on-danger-solid` is a dedicated theme-varying label token (`#10243f` in dark,
-`#ffffff` in light), separate from the theme-fixed `on-brand` accent label:
-dark `tone-danger-solid` (`#f87171`) needs dark ink while light
-`tone-danger-solid` (`#dc2626`) needs white ink. Pointing the bridge at
+`on-danger-solid` is a dedicated theme-varying label token (`#0b1524` in dark,
+`#faf7f0` in light), separate from the per-theme `on-brand` CTA label: dark
+`tone-danger-solid` (`#ff8f9c`) needs dark ink while light
+`tone-danger-solid` (`#a82239`) needs light ink. Pointing the bridge at
 `on-danger-solid` keeps the filled danger button ≥4.5:1 on both rest and hover
-in both themes without coupling danger labels to the gold accent's label face.
+in both themes without coupling danger labels to the monochrome CTA label face.
 
 The destructive variant keeps its single token chain without an authored
 `dark:` fill split: the token cascade is the one sanctioned theme mechanism.
@@ -1545,41 +1580,40 @@ measures that class, so a raw colour fails the test instead of passing it.
 
 | Tone | Dark | Light | Disposition |
 |------|------|-------|-------------|
-| neutral | 8.78 | 4.96 | passes |
-| accent | 8.00 | 6.45 | passes |
-| success | 8.55 | 4.79 | passes |
-| warn | 10.23 | 4.84 | passes |
-| danger | 6.35 | 5.91 | passes |
+| neutral | 8.68 | 5.67 | passes |
+| accent | 8.13 | 6.96 | passes |
+| success | 8.28 | 6.23 | passes |
+| warn | 8.41 | 6.53 | passes |
+| danger | 7.16 | 6.00 | passes |
 
 ### Tone solid pairs
 
 Dark and light non-accent solids below use `surface-page` as the label face;
-the accent solid's real label is `on-brand` (white `surface-page` on light gold
-would be 1.91:1 and is never used for the accent button label):
+the accent solid's real label is `on-brand` (its `surface-page` ratio is listed
+for completeness, but the accent button label is always `on-brand`):
 
 | Tone | Dark (`surface-page` label) | Light (`surface-page` label) | Disposition |
 |------|------|-------|-------------|
-| neutral | 6.61 | 5.39 | passes both themes |
-| accent | 9.08 (and `on-brand` label 8.18) | 1.91 with white — not a label pairing; `on-brand` label = **8.18** | passes with its `on-brand` label in both themes |
-| success | 9.94 | **3.30** | below 4.5 in light — approved exception; short status words at `label-12` only, never running text |
-| warn | 10.38 | **3.19** | below 4.5 in light — approved exception; same constraint |
-| danger | 6.26 | 4.83 | passes against `surface-page`; the filled button uses `on-danger-solid` (see the destructive section above) |
+| neutral | 8.17 | 6.92 | passes both themes |
+| accent | 14.60 (and `on-brand` label 14.60) | 14.26 with `surface-page`; `on-brand` label = **14.77** | passes with its `on-brand` label in both themes |
+| success | 11.05 | 6.40 | passes both themes |
+| warn | 10.74 | 6.63 | passes both themes |
+| danger | 8.42 | 6.42 | passes against `surface-page`; the filled button uses `on-danger-solid` (see the destructive section above) |
 
-Only two light `surface-page` solids remain below 4.5 (`success` 3.30 and
-`warn` 3.19): the solid strength is a badge-scale face and the soft strength
-(all ≥4.79) is the reading face. Light accent and neutral solids are no longer
-below-4.5 exceptions.
+Every tone solid clears 4.5:1 against `surface-page` in both themes; no
+below-4.5 exception remains in either theme. The soft strength is the reading
+face (all tone fg pairs ≥5.67), and the accent solid's real label is `on-brand`.
 
 ### Chart marks vs `surface-card` (non-text bar)
 
 | Mark | Dark | Light | Disposition |
 |------|------|-------|-------------|
-| `chart-1-mark` | 8.18 | 7.13 | passes |
-| `chart-2-mark` | 8.96 | 3.30 | passes the 3:1 bar |
-| `chart-3-mark` | 9.35 | 5.02 | passes |
-| `chart-4-mark` | 5.64 | 6.47 | passes |
-| `chart-5-mark` | 5.85 | 5.57 | passes |
-| `chart-6-mark` | 5.91 | 5.38 | passes |
+| `chart-1-mark` | 8.05 | 8.08 | passes |
+| `chart-2-mark` | 9.21 | 6.98 | passes |
+| `chart-3-mark` | 8.95 | 7.22 | passes |
+| `chart-4-mark` | 7.02 | 7.00 | passes |
+| `chart-5-mark` | 6.78 | 6.85 | passes |
+| `chart-6-mark` | 8.26 | 6.20 | passes |
 
 ### Chart fills vs surfaces (page / card / inset, non-text bar ≥ 3:1)
 
@@ -1588,35 +1622,38 @@ fill clears 3:1 on every plane in both themes:
 
 | Fill | Dark page / card / inset | Light page / card / inset |
 |------|--------------------------|---------------------------|
-| `chart-1` | 7.955 / 7.163 / 6.565 | 4.067 / 4.067 / 3.823 |
-| `chart-2` | 5.258 / 4.735 / 4.339 | 5.016 / 5.016 / 4.714 |
-| `chart-3` | 5.439 / 4.898 / 4.489 | 3.921 / 3.921 / 3.686 |
-| `chart-4` | 4.428 / 3.987 / 3.654 | 3.914 / 3.914 / 3.679 |
-| `chart-5` | 5.092 / 4.585 / 4.202 | 6.125 / 6.125 / 5.757 |
-| `chart-6` | 4.380 / 3.944 / 3.614 | 5.382 / 5.382 / 5.058 |
+| `chart-1` | 11.599 / 9.662 / 8.684 | 8.937 / 9.742 / 7.319 |
+| `chart-2` | 5.555 / 4.628 / 4.159 | 4.526 / 4.934 / 3.707 |
+| `chart-3` | 5.747 / 4.788 / 4.303 | 4.531 / 4.940 / 3.711 |
+| `chart-4` | 4.393 / 3.659 / 3.289 | 3.761 / 4.100 / 3.080 |
+| `chart-5` | 5.380 / 4.482 / 4.028 | 5.527 / 6.025 / 4.526 |
+| `chart-6` | 4.627 / 3.855 / 3.465 | 4.856 / 5.294 / 3.977 |
 
 ### Text ladder vs `surface-card` (page in parentheses; text bar)
 
 | Token | Dark | Light | Disposition |
 |-------|------|-------|-------------|
-| `text-primary` | 14.25 (15.83) | 15.60 | passes |
-| `text-secondary` | 9.58 (10.64) | 7.50 | passes |
-| `text-muted` | 5.95 (6.61) | 5.63 | passes |
-| `text-faint` | 5.05 (5.61) | 5.39 | passes AA in both themes — also 4.63 on dark inset and 5.07 on light inset; tertiary marks by hierarchy, no longer a contrast exception |
+| `text-primary` | 13.53 (16.24) | 15.54 (14.26) | passes |
+| `text-secondary` | 9.66 (11.60) | 9.74 (8.94) | passes |
+| `text-muted` | 6.81 (8.17) | 7.54 (6.92) | passes |
+| `text-faint` | 6.81 (8.17) | 7.54 (6.92) | passes AA in both themes — also 6.12 on dark inset and 5.67 on light inset; tertiary marks by hierarchy, no longer a contrast exception |
 
-Light `surface-card` and `surface-page` are both `#ffffff`, so every light
-ladder ratio is the same on either face.
+In Dawn Brass `text-muted` and `text-faint` resolve to the same role in both
+themes, so their ratios match. Light `surface-card` is `#fffdf8` and
+`surface-page` is `#f6f3ec`, so the light card ratio is slightly higher than the
+page ratio for every ladder step; in dark the card plane is lighter than the
+page, so the page ratio is higher.
 
 ## Appendix B — Historical Signal Cyan palette candidates (superseded in v0.6)
 
 Recorded for provenance only: these three Signal Cyan calibration candidates
-belonged to the pre-v0.6 direction (AD-571). v0.6 adopts Deep Navy + Gold and
-retires cyan `brand-600` / `brand-700` values; the table below is history, not
-the active palette.
+belonged to the pre-v0.6 direction (AD-571). v0.6 replaced them with Deep Navy
++ Gold, which v0.7 then replaced with Dawn Brass; the cyan `brand-600` /
+`brand-700` values are history, not the active palette.
 
 | Candidate | Dark 700 | Light 700 | Verdict |
 |-----------|----------|-----------|---------|
-| **A — Tailwind cyan anchors (pre-v0.6 choice)** | `#22d3ee` | `#0e7490` | Historical pre-v0.6 choice; superseded by Deep Navy + Gold in v0.6. |
+| **A — Tailwind cyan anchors (pre-v0.6 choice)** | `#22d3ee` | `#0e7490` | Historical pre-v0.6 choice; superseded by Deep Navy + Gold in v0.6 and Dawn Brass in v0.7. |
 | B — teal-leaning cyan | `#2dd4bf` | `#0d9488` | Rejected: ΔE vs green-700 collapses to 39–44 (Δhue ~31–33°) — too close to the success scale; light on-card contrast fails the text bar. |
 | C — blue-leaning cyan (sky) | `#38bdf8` | `#0369a1` | Rejected: hue 198–210° sits in blue-700's link/focus territory — blurs the brand-vs-link distinction AD-571 keeps separate. |
 
@@ -1624,4 +1661,4 @@ the active palette.
 <!-- LEVEL3_PLACEHOLDER: DESIGN.dark.md dual-file parity remains the only
 unimplemented Level 3 item (intentionally deferred — themes live in one
 file). Elevation, Motion, Shapes, and Voice & Content are in place as of
-v0.6. See mstar-design-md completeness-checklist § Level 3. -->
+v0.7. See mstar-design-md completeness-checklist § Level 3. -->

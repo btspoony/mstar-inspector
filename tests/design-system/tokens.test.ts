@@ -12,6 +12,18 @@ import {
   tokenNames,
 } from "../../src/design-system/tokens";
 
+const luminance = (hex: string): number => {
+  const [r, g, b] = [1, 3, 5]
+    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)) as [number, number, number];
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+
+const contrast = (a: string, b: string): number => {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
+  return (hi + 0.05) / (lo + 0.05);
+};
+
 const D14_SURVIVORS = [
   "background-100",
   "background-200",
@@ -107,13 +119,20 @@ describe("theme parity", () => {
 
   test("surfaces, text and controls differ between themes where they must", () => {
     const varying = new Set(themeVaryingSemantics());
-    for (const name of ["surface-page", "surface-card", "text-primary", "text-secondary", "tone-success-bg"]) {
+    for (const name of [
+      "surface-page",
+      "surface-card",
+      "text-primary",
+      "text-secondary",
+      "tone-success-bg",
+      "on-brand",
+    ]) {
       expect(varying, `--${name} should differ per theme`).toContain(name);
     }
-    for (const name of ["control-h-md", "radius-control", "typo-copy-14-size", "row-h-comfort", "on-brand"]) {
+    for (const name of ["control-h-md", "radius-control", "typo-copy-14-size", "row-h-comfort"]) {
       expect(varying, `--${name} must be theme-invariant`).not.toContain(name);
     }
-    expect(resolveTheme("dark").semantic["on-brand"]).toBe(resolveTheme("light").semantic["on-brand"]);
+    expect(resolveTheme("dark").semantic["on-brand"]).not.toBe(resolveTheme("light").semantic["on-brand"]);
   });
 });
 
@@ -173,10 +192,54 @@ describe("resolution", () => {
       );
     }
   });
+
+  test("Dawn Brass roles resolve to the locked dual-theme values", () => {
+    const dark = resolveTheme("dark");
+    const light = resolveTheme("light");
+    expect(dark.component["button-primary-bg"]).toBe("#ede5d3");
+    expect(dark.component["button-primary-fg"]).toBe("#0b1524");
+    expect(light.component["button-primary-bg"]).toBe("#13233a");
+    expect(light.component["button-primary-fg"]).toBe("#faf7f0");
+    expect(dark.semantic["tone-accent-fg"]).toBe("#bdb6ee");
+    expect(light.semantic["tone-accent-fg"]).toBe("#474889");
+    expect(dark.semantic["brand-mark-gold"]).toBe("#ebcb84");
+    expect(light.semantic["brand-mark-gold"]).toBe("#946a1c");
+    expect(dark.semantic["brand-mark-navy"]).toBe("#111d2f");
+    expect(light.semantic["brand-mark-navy"]).toBe("#0b1524");
+    expect(dark.semantic["focus-ring"]).toBe("#ada3f5");
+    expect(light.semantic["focus-ring"]).toBe("#4f4fa8");
+    for (const { component, semantic } of [dark, light]) {
+      expect(component["button-primary-border"]).toBe(component["button-primary-bg"]);
+      expect(component["button-primary-hover-bg"]).not.toBe(component["button-primary-bg"]);
+      expect(component["button-primary-hover-bg"]).not.toBe(semantic["brand-mark-gold"]);
+    }
+  });
+
+  test("primary CTA label clears 4.5:1 on rest and hover in both themes", () => {
+    for (const theme of THEMES) {
+      const { component } = resolveTheme(theme);
+      const fg = component["button-primary-fg"] as string;
+      expect(contrast(fg, component["button-primary-bg"] as string), `${theme} primary fg on bg`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+      expect(
+        contrast(fg, component["button-primary-hover-bg"] as string),
+        `${theme} primary fg on hover`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(component["button-primary-hover-bg"]).not.toBe(component["button-primary-bg"]);
+    }
+  });
+
+  test("surface-overlay is distinct from surface-card so hover and overlay states remain visible", () => {
+    for (const theme of THEMES) {
+      const { semantic } = resolveTheme(theme);
+      expect(semantic["surface-overlay"], `${theme} overlay vs card`).not.toBe(semantic["surface-card"]);
+    }
+  });
 });
 
 describe("chart fill/mark split", () => {
-  const LIGHT_SAME_FACE = new Set(["chart-6"]);
+  const LIGHT_SAME_FACE: Readonly<Record<string, true>> = {};
 
   test("each slot has both faces, and they are distinct wherever the palette holds two steps", () => {
     for (const theme of THEMES) {
@@ -187,7 +250,7 @@ describe("chart fill/mark split", () => {
         const mark = resolved[`${slot}-mark`];
         expect(fill, `${theme} ${slot}`).toBeString();
         expect(mark, `${theme} ${slot}-mark`).toBeString();
-        if (theme === "light" && LIGHT_SAME_FACE.has(slot)) {
+        if (theme === "light" && LIGHT_SAME_FACE[slot] === true) {
           expect(fill, `${theme} ${slot}: documented same-face pair`).toBe(mark);
         } else {
           expect(fill, `${theme} ${slot} fill must differ from its mark`).not.toBe(mark);
@@ -202,15 +265,15 @@ describe("chart fill/mark split", () => {
     const colliding = [1, 2, 3, 4, 5, 6]
       .map((i) => `chart-${i}`)
       .filter((slot) => light[slot] === light[`${slot}-mark`]);
-    expect(colliding).toEqual([...LIGHT_SAME_FACE]);
+    expect(colliding).toEqual(Object.keys(LIGHT_SAME_FACE));
     expect([1, 2, 3, 4, 5, 6].map((i) => `chart-${i}`).filter((slot) => dark[slot] === dark[`${slot}-mark`])).toEqual([]);
   });
 
-  test("dark chart-1 follows brand-600, light chart-1 is a literal gold, and only chart-4 is theme-fixed", () => {
+  test("dark chart-1 follows brand-600, light chart-1 is a literal slate, and only chart-4 is theme-fixed", () => {
     const dark = resolveTheme("dark").semantic;
     const light = resolveTheme("light").semantic;
     expect(dark["chart-1"]?.toLowerCase()).toBe(resolveTheme("dark").primitive["brand-600"]?.toLowerCase());
-    expect(light["chart-1"]?.toLowerCase()).toBe("#a87400");
+    expect(light["chart-1"]?.toLowerCase()).toBe("#34445a");
     const themeFixed = [1, 2, 3, 4, 5, 6]
       .map((i) => `chart-${i}`)
       .filter((slot) => dark[slot] === light[slot]);
