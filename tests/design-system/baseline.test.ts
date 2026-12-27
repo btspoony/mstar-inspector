@@ -36,7 +36,7 @@ describe("baseline reference", () => {
  * The design assets are PUBLIC (tracked, served as a static baseline and read as
  * an acceptance fixture). They must therefore carry synthetic operators only:
  * a real account login, installation id or App id here is reconnaissance value,
- * not design content (I-000921).
+ * not design content.
  */
 describe("design assets name synthetic operators only", () => {
   /**
