@@ -19,6 +19,11 @@ import { createFailureStore, type FailureStage } from "../store/failure-store";
 import { appendAttemptEvents } from "../store/attempt-log-store";
 import type { AttemptEventInput, AttemptEventName } from "../contracts/log-event";
 import { claimSettlementReplacement, deliveryKeyOf, hasSettlementAbandonment } from "../store/review-route-store";
+import {
+  claimManualRerun,
+  deleteUnenqueuedManualRerunClaim,
+  type ManualRerunClaimOutcome,
+} from "../store/review-rerun-claims";
 import type { Env } from "./env";
 import { writeWorkerLog } from "../observability/workers-log";
 
@@ -69,14 +74,25 @@ export type HandlerDeps = {
    * route-gate refusal and `handleReviewJob`; it is never the isolate's.
    */
   events?: DiagnosticQueue;
+  /** Who requested a manual rerun when the payload names no actor. */
+  manualRerunRequestedBy?: string;
 };
+
+/**
+ * Manual rerun claim TTL: one hour, matching the review_inflight convention of
+ * outliving the whole round (max 900s round budget + tail). A crashed enqueue
+ * leaves an active claim that expires on the next claim for the same head.
+ */
+const MANUAL_RERUN_CLAIM_TTL_MS = 60 * 60 * 1000;
 
 type HandleOutcome =
   /** The payload the queue accepted — the delivery's FINAL admitted identity. */
   | { kind: "enqueued"; payload: ReviewJobPayload }
   | { kind: "skipped"; reason: string }
   /** A retryable admission fault: answer non-2xx, send nothing. */
-  | { kind: "retry"; reason: string };
+  | { kind: "retry"; reason: string }
+  /** A manual rerun claim already holds this head: nothing was sent or claimed. */
+  | { kind: "already_running"; reason?: string };
 
 /** Default sink: structured objects on stdout. No secrets are logged. */
 export const defaultLog: HandlerLog = {
@@ -568,6 +584,61 @@ export async function handleReviewJob(
     }
   }
 
+  let manualClaimId: string | null = null;
+  if (payload.triggered_by === "manual_rerun" && payload.rerun_request_id !== undefined) {
+    if (!payload.head_sha) {
+      deps.log.warn(fields, "manual rerun has no head_sha — no claim, no send");
+      return { kind: "retry", reason: "manual rerun target unreadable" };
+    }
+    let workspaceId: string | null = null;
+    try {
+      const target = await deps.env.DB.prepare(
+        `SELECT workspace_id FROM review_targets WHERE id = ?`,
+      )
+        .bind(payload.targetId)
+        .first<{ workspace_id: string | null }>();
+      workspaceId = target?.workspace_id ?? null;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(fields, `manual rerun target read failed — no claim, no send: ${detail}`);
+    }
+    if (workspaceId === null || workspaceId === "") {
+      deps.log.warn(fields, "manual rerun target unreadable — no claim, no send");
+      return { kind: "retry", reason: "manual rerun target unreadable" };
+    }
+    let claim: ManualRerunClaimOutcome;
+    try {
+      claim = await claimManualRerun(deps.env.DB, {
+        id: payload.rerun_request_id,
+        appId: payload.botRef.appId,
+        targetId: payload.targetId,
+        workspaceId,
+        installationId: payload.installation_id,
+        owner: payload.owner,
+        repo: payload.repo,
+        prNumber: payload.pr_number,
+        headSha: payload.head_sha,
+        requestedBy: deps.manualRerunRequestedBy ?? "manual_rerun",
+        nowMs: Date.now(),
+        claimTtlMs: MANUAL_RERUN_CLAIM_TTL_MS,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.log.warn(fields, `manual rerun claim failed — no send: ${detail}`);
+      return { kind: "retry", reason: "manual rerun claim failed" };
+    }
+    if (claim.kind === "already_running") {
+      deps.log.info(fields, "manual rerun already running for this head — skipping enqueue");
+      void emitWebhookEvent(deps, "webhook_delivery_refused", deliveryKeyOf(payload), {
+        outcome: "skipped",
+        reason: "already running",
+        gate_degraded: null,
+      });
+      return { kind: "already_running" };
+    }
+    manualClaimId = claim.id;
+  }
+
   const commentId = payload.comment_id;
   if (commentId !== undefined) {
     const nowMs = Date.now();
@@ -645,6 +716,19 @@ export async function handleReviewJob(
     // redelivery re-insert and execute. Leave it `queued`: the outbox/orphan
     // recovery lane re-sends it, and a redelivery reuses the same replacement
     // id.
+    if (manualClaimId !== null) {
+      try {
+        await deleteUnenqueuedManualRerunClaim(deps.env.DB, manualClaimId);
+      } catch (deleteErr) {
+        const detail = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
+        deps.log.warn(fields, `manual rerun claim release failed — it expires by TTL: ${detail}`);
+        void emitWebhookEvent(deps, "side_store_fault", deliveryKeyOf(outgoing), {
+          store: "review_rerun_claims",
+          op: "delete",
+          detail,
+        });
+      }
+    }
     if (commentId !== undefined && !abandonedDelivery) {
       try {
         await deps.env.DB.prepare(

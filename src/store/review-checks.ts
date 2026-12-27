@@ -289,6 +289,7 @@ export function attemptKey(input: {
   triggeredBy: string;
   action: string;
   rerunCheckRunId?: number;
+  rerunRequestId?: string;
 }): string {
   const base = JSON.stringify([
     input.appId,
@@ -300,7 +301,9 @@ export function attemptKey(input: {
     input.triggeredBy,
     input.action,
   ]);
-  return input.rerunCheckRunId === undefined ? base : `${base}#rerun:${input.rerunCheckRunId}`;
+  const withRerun =
+    input.rerunCheckRunId === undefined ? base : `${base}#rerun:${input.rerunCheckRunId}`;
+  return input.rerunRequestId === undefined ? withRerun : `${withRerun}#manual:${input.rerunRequestId}`;
 }
 
 /**

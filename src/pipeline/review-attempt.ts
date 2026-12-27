@@ -3751,6 +3751,7 @@ export function checkKeyOf(payload: ReviewJobPayload, headSha: string | null): s
     triggeredBy: payload.triggered_by,
     action: payload.action,
     rerunCheckRunId: payload.rerun_check_run_id,
+    rerunRequestId: payload.rerun_request_id,
   });
 }
 

@@ -2196,7 +2196,13 @@ async function processMessage(
         let earlyReviewed = earlyDone;
         if (!earlyReviewed) {
           try {
-            earlyReviewed = (await deps.store.findByIdempotencyKey(earlyKey)) !== null;
+            // A manual rerun dedupes on its own request id: redelivery of THIS
+            // rerun ACKs, while a new request id proceeds to Round N+1 even when
+            // the head already has an automatic or earlier manual review row.
+            earlyReviewed =
+              payload.rerun_request_id !== undefined
+                ? (await deps.store.findByRerunRequestId(payload.rerun_request_id)) !== null
+                : (await deps.store.findByIdempotencyKey(earlyKey)) !== null;
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
             deps.log.warn(

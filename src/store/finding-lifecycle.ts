@@ -320,6 +320,12 @@ export async function stagePublication(
      * An absent fence is the legacy/no-route case and stages as before.
      */
     adoptionToken?: { owner: string; untilMs: number | null };
+    /**
+     * Manual reruns only: a prior `applied` row for the same scope/head/kind is
+     * superseded (same guarded shape as the `failed` transition) so Round N+1
+     * can stage. Absent/false keeps an applied row blocking every ordinary trigger.
+     */
+    allowSupersedeApplied?: boolean;
   },
 ): Promise<PublicationRow | null> {
   const payloadJson = JSON.stringify(input.payload);
@@ -462,6 +468,37 @@ export async function stagePublication(
                 SET phase = 'superseded', recovery_state = 'done',
                     holder = NULL, lease_until_ms = NULL, updated_ms = ?
               WHERE id = ? AND phase = 'failed'
+                AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_attempt_handoffs h
+                   WHERE h.attempt_id = COALESCE(
+                           json_extract(review_publications.payload_json, '$.admittedAttemptId'),
+                           json_extract(review_publications.payload_json, '$.attemptId')
+                         )
+                     AND ${settlementOpenSql("h")}
+                )`,
+          )
+          .bind(input.nowMs, existing.id, input.nowMs)
+          .run();
+        const current = await db
+          .prepare(`SELECT * FROM review_publications WHERE id = ?`)
+          .bind(existing.id)
+          .first<ReviewPublicationRow>();
+        if (current?.phase === "superseded") return await retryOrExisting();
+        return publicationRowOf(current ?? existing);
+      }
+      return publicationRowOf(existing);
+    }
+    // A prior applied publication blocks every ordinary trigger; only a manual
+    // rerun (allowSupersedeApplied) may retire it and stage Round N+1 beside it.
+    if (existing.phase === "applied" && input.allowSupersedeApplied === true) {
+      if (existing.lease_until_ms === null || existing.lease_until_ms <= input.nowMs) {
+        await db
+          .prepare(
+            `UPDATE review_publications
+                SET phase = 'superseded', recovery_state = 'done',
+                    holder = NULL, lease_until_ms = NULL, updated_ms = ?
+              WHERE id = ? AND phase = 'applied'
                 AND (lease_until_ms IS NULL OR lease_until_ms <= ?)
                 AND NOT EXISTS (
                   SELECT 1 FROM review_attempt_handoffs h
