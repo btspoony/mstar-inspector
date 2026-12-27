@@ -6,6 +6,13 @@ import {
   type LedgerScope,
 } from "../../src/dashboard/apps-store";
 import { releaseInflight } from "../../src/store/inflight-store";
+import worker from "../../src/worker/index";
+import type { Env } from "../../src/worker/env";
+import { SESSION_COOKIE, createSessionValue } from "../../src/dashboard/session";
+import { createUser } from "../../src/dashboard/users";
+import { parsePullRequestList } from "../../src/spa/pages/data";
+
+const SESSION_SECRET = ["test", "dashboard", "session", "secret", "32-bytes!"].join("-");
 
 const APP_ID = "app-pr-ledger";
 const WORKSPACE = "default";
@@ -166,7 +173,12 @@ describe("listPullRequests", () => {
     const { rows } = await createReviewBotsStore(db).listPullRequests(SCOPE);
     expect(rows.length).toBe(2);
     const byNumber = new Map(rows.map((row) => [row.number, row]));
-    expect(byNumber.get(131)!.latest_review).toEqual({ verdict: "approve", reviewed_at: "2026-02-01 00:00:00" });
+    expect(byNumber.get(131)!.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: 2,
+      severity_counts: {},
+    });
     expect(byNumber.get(131)!.failure_count).toBe(2);
     expect(byNumber.get(132)!.latest_review).toBeNull();
     expect(byNumber.get(132)!.failure_count).toBe(0);
@@ -249,6 +261,116 @@ describe("listPullRequests", () => {
     expect(counts.failures).toBe(1);
     expect(page!.total).toBe(counts.failures);
     expect(page!.items.map((item) => item.stage)).toEqual(["runner"]);
+  });
+
+  test("latest_review carries the latest review's round ordinal and its own findings severity tally", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db);
+    const store = createReviewBotsStore(db);
+    await store.upsertPullRequest(PR);
+    await store.upsertPullRequest({ ...PR, prNumber: 132, title: "Second", headSha: "sha-b" });
+    db.raw
+      .prepare("INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at) VALUES ('i1', ?, 77, 'acme', datetime('now'))")
+      .run(APP_ID);
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict, app_id, target_id, reviewed_at, round)
+         VALUES
+           ('r1', 77, 'acme', 'widgets', 131, 'sha-0', 'approve', ?, ?, '2026-01-01 00:00:00', NULL),
+           ('r2', 77, 'acme', 'widgets', 131, 'sha-mid', 'comment', ?, ?, '2026-01-02 00:00:00', 4),
+           ('r3', 77, 'acme', 'widgets', 131, 'sha-1', 'needs fixes', ?, ?, '2026-01-03 00:00:00', NULL),
+           ('r4', 77, 'acme', 'widgets', 132, 'sha-b', 'approve', ?, ?, '2026-01-04 00:00:00', 5)`,
+      )
+      .run(APP_ID, TARGET_ID, APP_ID, TARGET_ID, APP_ID, TARGET_ID, APP_ID, TARGET_ID);
+    syncReviewBotColumn(db);
+    db.raw
+      .prepare(
+        `INSERT INTO findings (id, review_id, severity, title) VALUES
+           ('f-old-1', 'r1', 'nit', 'old nit'),
+           ('f-old-2', 'r1', 'must-fix', 'old must'),
+           ('f-new-1', 'r3', 'must-fix', 'm1'),
+           ('f-new-2', 'r3', 'must-fix', 'm2'),
+           ('f-new-3', 'r3', 'should-fix', 's1'),
+           ('f-new-4', 'r3', 'nit', 'n1')`,
+      )
+      .run();
+
+    const { rows } = await store.listPullRequests(SCOPE);
+    const byNumber = new Map(rows.map((row) => [row.number, row]));
+    expect(byNumber.get(131)!.latest_review).toEqual({
+      verdict: "needs fixes",
+      reviewed_at: "2026-01-03 00:00:00",
+      round: 3,
+      severity_counts: { "must-fix": 2, "should-fix": 1, nit: 1 },
+    });
+    expect(byNumber.get(132)!.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-01-04 00:00:00",
+      round: 5,
+      severity_counts: {},
+    });
+  });
+
+  test("GET /api/pull-requests rows pass round and severity_counts through parsePullRequestList", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db);
+    await createReviewBotsStore(db).upsertPullRequest(PR);
+    db.raw
+      .prepare("INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at) VALUES ('i1', ?, 77, 'acme', datetime('now'))")
+      .run(APP_ID);
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict, app_id, target_id, reviewed_at)
+         VALUES
+           ('r-old', 77, 'acme', 'widgets', 131, 'sha-0', 'comment', ?, ?, '2026-01-01 00:00:00'),
+           ('r-new', 77, 'acme', 'widgets', 131, 'sha-1', 'needs fixes', ?, ?, '2026-02-01 00:00:00')`,
+      )
+      .run(APP_ID, TARGET_ID, APP_ID, TARGET_ID);
+    syncReviewBotColumn(db);
+    db.raw
+      .prepare(
+        `INSERT INTO findings (id, review_id, severity, title) VALUES
+           ('f-1', 'r-new', 'must-fix', 'm1'),
+           ('f-2', 'r-new', 'must-fix', 'm2'),
+           ('f-3', 'r-new', 'should-fix', 's1')`,
+      )
+      .run();
+    const owner = await createUser(db, { login: "octocat", role: "member" });
+    db.raw
+      .prepare("INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)")
+      .run(WORKSPACE, owner.id, new Date().toISOString());
+
+    const res = await worker.fetch(
+      new Request(`https://worker.local/dashboard/${WORKSPACE}/api/pull-requests`, {
+        headers: { Cookie: `${SESSION_COOKIE}=${await createSessionValue("octocat", null, SESSION_SECRET)}` },
+      }),
+      {
+        REVIEW_QUEUE: { send: async () => {} },
+        IDEMPOTENCY_KV: { get: async () => null, put: async () => {} },
+        GITHUB_OAUTH_CLIENT_ID: "oauth-client-id",
+        GITHUB_OAUTH_CLIENT_SECRET: "oauth-client-secret",
+        DEPLOYMENT_MODE: "self-hosted",
+        DASHBOARD_SESSION_SECRET: SESSION_SECRET,
+        DASHBOARD_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
+        DB: db,
+      } as unknown as Env,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      pull_requests: Array<{ latest_review: Record<string, unknown> | null }>;
+    };
+    const wireReview = body.pull_requests[0]!.latest_review!;
+    expect(typeof wireReview.round).toBe("number");
+    expect(wireReview.severity_counts).toEqual({ "must-fix": 2, "should-fix": 1 });
+
+    const parsed = parsePullRequestList(body);
+    expect(parsed?.rows).toHaveLength(1);
+    expect(parsed!.rows[0]!.latest_review).toEqual({
+      verdict: "needs fixes",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: 2,
+      severity_counts: { must_fix: 2, should_fix: 1 },
+    });
   });
 
   test("a sibling App's reviews and failures never leak into the list", async () => {
@@ -439,7 +561,12 @@ describe("listPullRequests", () => {
     const { rows } = await createReviewBotsStore(db).listPullRequests(SCOPE);
     expect(rows.length).toBe(PULL_REQUEST_LIST_LIMIT);
     expect(rows[0]!.number).toBe(total);
-    expect(rows[0]!.latest_review).toEqual({ verdict: "approve", reviewed_at: expect.any(String) });
+    expect(rows[0]!.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: expect.any(String),
+      round: 1,
+      severity_counts: {},
+    });
     expect(rows[0]!.failure_count).toBe(1);
     expect(rows.some((row) => row.number === 1)).toBe(false);
   });
@@ -514,7 +641,12 @@ describe("listPullRequests repository filter + option set", () => {
     expect(filtered.rows.map((row) => row.number).sort()).toEqual([9001, 9002]);
     expect(filtered.repos).toEqual(["acme/behind", "acme/widgets"]);
     const newest = filtered.rows.find((row) => row.number === 9002)!;
-    expect(newest.latest_review).toEqual({ verdict: "approve", reviewed_at: "2026-02-01 00:00:00" });
+    expect(newest.latest_review).toEqual({
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: 1,
+      severity_counts: {},
+    });
     expect(newest.failure_count).toBe(1);
   });
 

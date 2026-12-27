@@ -23,6 +23,7 @@ import {
   PULL_REQUESTS_UPDATED_EVENT,
   workspaceMembershipForRef,
 } from "./shell";
+import { isShortcutSuppressed } from "./shortcuts";
 import { spaClick } from "./spa-click";
 import { apiBase } from "./workspace-base";
 import { rememberLocaleChoice } from "./locale-sync";
@@ -47,23 +48,6 @@ const FLASH_NOTICE: Record<
 
 function LoginChrome({ children }: { children: ReactNode }) {
   return <div className="min-h-svh bg-(--surface-page) text-(--text-primary) font-sans">{children}</div>;
-}
-
-function isEditingElement(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  const tag = target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  const editable = target.getAttribute("contenteditable");
-  return (
-    (target as HTMLElement).isContentEditable === true ||
-    (editable !== null && editable !== "false") ||
-    target.closest('[contenteditable]:not([contenteditable="false"])') !== null
-  );
-}
-
-function isBracketIgnored(target: EventTarget | null): boolean {
-  if (isEditingElement(target) || isEditingElement(document.activeElement)) return true;
-  return document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="sheet-content"]') !== null;
 }
 
 function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
@@ -111,7 +95,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
         event.metaKey ||
         event.ctrlKey ||
         event.altKey ||
-        isBracketIgnored(event.target)
+        isShortcutSuppressed(event.target)
       ) {
         return;
       }

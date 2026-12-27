@@ -1047,13 +1047,20 @@ describe("the post-authentication landing follows the workspace role", () => {
   });
 
   test("several live workspaces → a plain member's first membership repositories, never the retired /dashboard/apps", async () => {
-    const { db } = tenancyFixture();
+    const { db, users } = tenancyFixture();
+    // tenancyFixture seeds octocat's ws-acme membership as plain "member" (owners/admins land on /prs instead).
+    const { role } = db.raw
+      .prepare("SELECT role FROM workspace_members WHERE workspace_id = 'ws-acme' AND user_id = ?")
+      .get(users.legacyAdmin) as { role: string };
+    expect(role, "octocat's ws-acme seeded membership role").toBe("member");
+    const expectedLanding =
+      role === "owner" || role === "admin" ? "/dashboard/ws-acme/prs" : "/dashboard/ws-acme/repos";
     const res = await worker.fetch(
       await authedRequest("/dashboard", "octocat", { accept: "text/html" }),
       withSpaAssets(envFor(db)),
     );
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/dashboard/ws-acme/repos");
+    expect(res.headers.get("Location")).toBe(expectedLanding);
     expect(res.headers.get("Location")).not.toBe("/dashboard/apps");
   });
 

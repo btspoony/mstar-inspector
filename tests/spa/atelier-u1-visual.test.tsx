@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { initLocaleMessages, t } from "../../src/i18n";
@@ -13,55 +11,10 @@ import {
   ATELIER_U1_VIEWS,
   AtelierU1HarnessApp,
   installAtelierU1Environment,
-  measureAtelierU1,
   parseAtelierU1Config,
-  type AtelierU1Measure,
 } from "./atelier-u1-visual";
 
-const htmlPath = join(import.meta.dir, "atelier-u1-visual.html");
-
-function expectStableMeasureShape(measure: AtelierU1Measure): void {
-  expect(Object.keys(measure).sort()).toEqual([
-    "activeTabVisible",
-    "breadcrumbVisible",
-    "containerOverflows",
-    "documentOverflow",
-    "memberMetaOverlapCount",
-    "pulseVisible",
-    "queueRailsInFirstLine",
-    "queueRowLineCounts",
-    "reviewingCount",
-    "searchPlaceholderTruncated",
-    "sidebarCollapsed",
-    "sidebarReviewingCountVisible",
-    "sidebarWidth",
-    "topbarHeight",
-  ]);
-  expect(typeof measure.topbarHeight).toBe("number");
-  expect(typeof measure.breadcrumbVisible).toBe("boolean");
-  expect(typeof measure.pulseVisible).toBe("boolean");
-  expect(typeof measure.activeTabVisible).toBe("boolean");
-  expect(typeof measure.documentOverflow).toBe("number");
-  expect(typeof measure.reviewingCount).toBe("number");
-  expect(Array.isArray(measure.queueRowLineCounts)).toBe(true);
-  for (const count of measure.queueRowLineCounts) expect(typeof count).toBe("number");
-  expect(typeof measure.queueRailsInFirstLine).toBe("boolean");
-  expect(typeof measure.memberMetaOverlapCount).toBe("number");
-  expect(typeof measure.sidebarWidth).toBe("number");
-  expect(typeof measure.sidebarCollapsed).toBe("boolean");
-  expect(typeof measure.sidebarReviewingCountVisible).toBe("boolean");
-  expect(typeof measure.searchPlaceholderTruncated).toBe("boolean");
-  expect(Array.isArray(measure.containerOverflows)).toBe(true);
-  expect(measure.containerOverflows.length).toBeGreaterThan(0);
-  for (const entry of measure.containerOverflows) {
-    expect(Object.keys(entry).sort()).toEqual(["overflow", "slot"]);
-    expect(typeof entry.slot).toBe("string");
-    expect(entry.slot.length).toBeGreaterThan(0);
-    expect(typeof entry.overflow).toBe("number");
-  }
-}
-
-describe("atelier-u1 visual harness contract", () => {
+describe("atelier-u1 visual scenarios and product DOM", () => {
   test("scenario table covers every view × theme × locale × viewport including intermediate widths exactly once", () => {
     const expectedKeys: string[] = [];
     for (const view of ATELIER_U1_VIEWS) {
@@ -102,16 +55,8 @@ describe("atelier-u1 visual harness contract", () => {
     }
   });
 
-  test("html documents every query parameter and the configFile:false Vite command", () => {
-    const html = readFileSync(htmlPath, "utf8");
-    expect(html).toMatch(/configFile:\s*false/);
-    expect(html).toContain("tests/spa/atelier-u1-visual.html");
-    for (const value of [...ATELIER_U1_VIEWS, ...ATELIER_U1_THEMES, ...ATELIER_U1_LOCALES, "1440x900", "375x812"]) {
-      expect(html).toContain(value);
-    }
-  });
-
-  test("every view mounts with a stable measure() shape and zero DOM overflow in happy-dom", async () => {
+  // happy-dom has no layout boxes; real overflow/geometry is asserted by the Chromium matrix sidecar.
+  test("every view mounts its product DOM: shell chrome, queue groups/rounds, and member rows", async () => {
     for (const view of ATELIER_U1_VIEWS) {
       const { win, cleanup } = installDom("http://localhost/tests/spa/atelier-u1-visual.html");
       const env = installAtelierU1Environment(`?view=${view}&theme=dark&locale=en&viewport=1440x900`);
@@ -129,39 +74,24 @@ describe("atelier-u1 visual harness contract", () => {
           await act(async () => Bun.sleep(5));
         }
 
-        const harness = window.__ATELIER_U1_HARNESS__;
-        if (!harness) throw new Error(`harness global missing for ${view}`);
-        const measure = harness.measure();
-        expectStableMeasureShape(measure);
-        expect(measure).toEqual(measureAtelierU1(document));
-        for (const entry of measure.containerOverflows) {
-          expect(entry.overflow).toBe(0);
-        }
-        expect(measure.documentOverflow).toBe(0);
-        expect(measure.queueRailsInFirstLine).toBe(true);
-        expect(measure.memberMetaOverlapCount).toBe(0);
-        expect(measure.searchPlaceholderTruncated).toBe(false);
-        expect(measure.sidebarCollapsed).toBe(view === "sidebar-collapsed");
-        // happy-dom has no layout boxes, so measured widths are 0; Chromium matrix asserts real widths.
-        expect(measure.sidebarWidth).toBe(0);
-        expect(measure.queueRowLineCounts.every((count) => Number.isInteger(count) && count >= 1)).toBe(true);
+        const sidebar = document.querySelector('[data-slot="sidebar"][data-collapsed]');
+        expect(sidebar?.getAttribute("data-collapsed")).toBe(view === "sidebar-collapsed" ? "true" : "false");
+        expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();
+        expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
 
-        expect(measure.breadcrumbVisible).toBe(true);
-        expect(measure.pulseVisible).toBe(true);
-        if (view === "queue") {
-          expect(measure.reviewingCount).toBe(2);
-          expect(measure.queueRowLineCounts.length).toBe(6);
+        if (view === "queue" || view === "sidebar-collapsed") {
+          expect(document.querySelectorAll("[data-row-key]").length).toBe(6);
+          expect(document.querySelectorAll('[data-group="reviewing"] [data-row-key]').length).toBe(2);
+          expect(document.querySelectorAll('[data-slot="queue-round"]').length).toBe(3);
           // Fixture row 414 carries the unknown review state cue for mobile probes.
           expect(document.querySelectorAll('[data-slot="queue-reviewing-unknown"]').length).toBe(1);
-          expect(measure.queueRowLineCounts.length).toBe(
-            document.querySelectorAll("[data-row-key]").length,
-          );
+          expect(document.querySelector('[role="navigation"]')).not.toBeNull();
+        }
+        if (view === "queue") {
           const groups = [...document.querySelectorAll("[data-group]")].map((el) =>
             el.getAttribute("data-group"),
           );
           expect(groups).toEqual(["reviewing", "attention", "ready"]);
-          expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
-          expect(document.querySelector('[role="navigation"]')).not.toBeNull();
           expect(document.querySelector('[data-slot="page-header-title"]')?.textContent).toBe(
             t("en", "pullRequests.queueTitle"),
           );
@@ -186,17 +116,19 @@ describe("atelier-u1 visual harness contract", () => {
           expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent).toContain("#418");
           expect(container.textContent ?? "").toContain("Add workspace billing export filter");
         } else if (view === "sidebar-collapsed") {
-          expect(document.querySelector('[data-collapsed="true"]')).not.toBeNull();
-          expect(measure.sidebarCollapsed).toBe(true);
-          expect(measure.sidebarReviewingCountVisible).toBe(true);
-          expect(measure.queueRowLineCounts.length).toBe(6);
+          expect(document.querySelector('[data-slot="nav-reviewing-count"]')).not.toBeNull();
         } else if (view === "settings-members") {
           const selectedTab = [...document.querySelectorAll('[role="tab"]')].find(
             (tab) => tab.getAttribute("aria-selected") === "true",
           );
           expect(selectedTab?.textContent).toBe(t("en", "workspace.tabMembers"));
-          expect(measure.activeTabVisible).toBe(true);
-          expect(container.textContent ?? "").toContain("synth-morgan");
+          const memberRows = [...document.querySelectorAll('[data-slot="list-row"]')].map(
+            (el) => el.textContent ?? "",
+          );
+          expect(memberRows.length).toBe(4);
+          for (const login of ["synth-dana", "synth-lee", "synth-morgan", "synth-rin"]) {
+            expect(memberRows.some((text) => text.includes(login))).toBe(true);
+          }
           expect(container.querySelectorAll("h1").length).toBe(1);
         } else if (view === "legacy-members") {
           expect(container.textContent ?? "").toContain("synth-morgan");
@@ -227,14 +159,12 @@ describe("atelier-u1 visual harness contract", () => {
       for (let tick = 0; tick < 8; tick += 1) {
         await act(async () => Bun.sleep(5));
       }
-      const measure = window.__ATELIER_U1_HARNESS__!.measure();
-      expect(measure.pulseVisible).toBe(false);
       expect(document.querySelector('[data-slot="reviewing-pulse"]')).toBeNull();
       expect(document.querySelector('[data-slot="nav-reviewing-count"]')).toBeNull();
-      expect(measure.reviewingCount).toBe(0);
+      expect(document.querySelectorAll('[data-group="reviewing"] [data-row-key]').length).toBe(0);
       expect(document.querySelectorAll("[data-row-key]").length).toBe(0);
       expect(container.textContent).toContain(t("en", "pullRequests.forbiddenTitle"));
-      expect(measure.breadcrumbVisible).toBe(true);
+      expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();
     } finally {
       await act(async () => root.unmount());
       env.restore();

@@ -611,7 +611,12 @@ export type PullRequestRow = {
   head_sha: string | null;
   first_seen_at: string;
   last_seen_at: string;
-  latest_review: { verdict: string; reviewed_at: string } | null;
+  latest_review: {
+    verdict: string;
+    reviewed_at: string;
+    round?: number;
+    severity_counts?: Record<string, number>;
+  } | null;
   failure_count: number;
   reviewing: PullRequestReviewing;
 };
@@ -3667,7 +3672,21 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                  LIMIT ?
                )
                SELECT w.owner, w.repo, w.pr_number, w.title, w.state, w.head_sha, w.first_seen_at, w.last_seen_at,
-                      (SELECT json_object('verdict', r.verdict, 'reviewed_at', r.reviewed_at)
+                      (SELECT json_object(
+                                 'verdict', r.verdict,
+                                 'reviewed_at', r.reviewed_at,
+                                 'round', COALESCE(
+                                   r.round,
+                                   ROW_NUMBER() OVER (ORDER BY r.reviewed_at ASC, r.rowid ASC)
+                                 ),
+                                 'severity_counts', (
+                                   SELECT json_group_object(f.severity, f.n)
+                                   FROM (
+                                     SELECT severity, COUNT(*) AS n FROM findings
+                                     WHERE review_id = r.id GROUP BY severity
+                                   ) f
+                                 )
+                               )
                        FROM reviews r
                        WHERE ${ledgerScopeSql("r", scope)}
                          AND r.owner = w.owner AND r.repo = w.repo AND r.pr_number = w.pr_number
@@ -3705,7 +3724,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         latest_review:
           row.latest_review_json === null
             ? null
-            : (JSON.parse(row.latest_review_json) as { verdict: string; reviewed_at: string }),
+            : (JSON.parse(row.latest_review_json) as NonNullable<PullRequestRow["latest_review"]>),
         failure_count: Number(row.failure_count ?? 0),
         reviewing: reviewingOf(locks, row.owner, row.repo, row.pr_number),
       }));

@@ -595,4 +595,45 @@ describe("PullRequestRow optional latest_review fields", () => {
     expect(parsed?.rows[1]?.latest_review?.severity_counts ?? null).toBeNull();
     expect(parsed?.rows[2]?.latest_review?.severity_counts?.must_fix ?? null).toBeNull();
   });
+
+  test("wire-shaped list rows from the store producer render populated Round and severity cells", async () => {
+    // Wire shape emitted by listPullRequests latest_review_json + pullRequestWireColumns.
+    const wireRow = {
+      number: 501,
+      owner: "acme",
+      repo: "api",
+      title: "Real producer row",
+      state: "open",
+      head_sha: "sha-wire",
+      first_seen_at: NOW,
+      last_seen_at: NOW,
+      reviewing: { state: "none" },
+      failure_count: 0,
+      latest_review: {
+        verdict: "needs fixes",
+        reviewed_at: NOW,
+        round: 4,
+        severity_counts: { "must-fix": 2, "should-fix": 1, "may-fix": 3, nit: 1 },
+      },
+    };
+    const parsed = parsePullRequestList({ pull_requests: [wireRow], repos: ["acme/api"] });
+    expect(parsed).not.toBeNull();
+    const { container, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ rows: parsed!.rows, repos: parsed!.repos })),
+      { url: "http://localhost/dashboard/acme/prs" },
+    );
+    try {
+      const rowEl = container.querySelector('[data-row-key="acme/api/501"]');
+      expect(rowEl?.querySelector('[data-slot="queue-round"]')?.textContent).toBe("R4");
+      const severity = rowEl?.querySelector('[data-slot="queue-severity"]');
+      expect(severity).not.toBeNull();
+      expect([...severity!.children].map((el) => el.textContent)).toEqual([
+        "must 2",
+        "should 1",
+        "nit 1",
+      ]);
+    } finally {
+      await unmount();
+    }
+  });
 });

@@ -205,13 +205,17 @@ describe("workspace configuration", () => {
       expect(win.location.pathname).toBe(PATH);
       expect(replaces).toEqual([]);
       expect(pushes).toEqual([]);
+      // Shell topbar pulse read is covered by atelier-shell.test.tsx, not pinned in rename fetch order.
+      expect(fetchStub.calls.map((call) => call.url)).toContain("/dashboard/ws_acme/api/pull-requests");
       expect(
         fetchStub.calls
-          .filter((call) => !call.url.endsWith("/api/support/grants"))
+          .filter(
+            (call) =>
+              !call.url.endsWith("/api/support/grants") && !call.url.endsWith("/api/pull-requests"),
+          )
           .map((call) => `${call.method} ${call.url}`),
       ).toEqual([
         "GET /dashboard/ws_acme/api/settings/review-usage",
-        "GET /dashboard/ws_acme/api/pull-requests",
         "GET /dashboard/ws_acme/api/settings/bot-pr-policy",
         "GET /dashboard/ws_acme/api/settings/rerun-badge",
         "PUT /dashboard/ws_acme/api/settings/name",

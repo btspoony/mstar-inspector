@@ -17,6 +17,7 @@ import {
 import { EmptyState } from "./state/EmptyState";
 import { formatRelativeTime } from "../relative-time";
 import { ReviewingBadge } from "../pages/ReviewingBadge";
+import { isShortcutSuppressed } from "../shortcuts";
 import { verdictTone } from "../pages/pullRequestDetailModel";
 import {
   INSIGHTS_REPO_ALL,
@@ -70,23 +71,6 @@ export function groupPrQueueRows(
 
 function rowKey(row: PullRequestRow): string {
   return `${row.owner}/${row.repo}/${row.number}`;
-}
-
-function isEditingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  const tag = target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  const editable = target.getAttribute("contenteditable");
-  return (
-    (target as HTMLElement).isContentEditable === true ||
-    (editable !== null && editable !== "false") ||
-    target.closest('[contenteditable]:not([contenteditable="false"])') !== null
-  );
-}
-
-function isShortcutIgnored(target: EventTarget | null): boolean {
-  if (isEditingTarget(target) || isEditingTarget(document.activeElement)) return true;
-  return document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="sheet-content"]') !== null;
 }
 
 function isButtonTarget(target: EventTarget | null): boolean {
@@ -174,7 +158,7 @@ export function PrQueueStream({
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key !== "j" && event.key !== "k" && event.key !== "Enter") return;
-      if (isShortcutIgnored(event.target)) return;
+      if (isShortcutSuppressed(event.target)) return;
       if (flatRows.length === 0) return;
       if (event.key === "Enter") {
         if (isButtonTarget(event.target)) return;

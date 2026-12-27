@@ -1933,9 +1933,19 @@ function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
   const round = positiveInteger(value.round);
   const severityCounts: PullRequestRowSeverityCounts = {};
   if (isRecord(value.severity_counts)) {
-    for (const key of ["must_fix", "should_fix", "may_fix", "nit"] as const) {
-      const count = nonNegativeInteger(value.severity_counts[key]);
-      if (count !== null) severityCounts[key] = count;
+    for (const [key, wireKeys] of [
+      ["must_fix", ["must-fix", "must_fix"]],
+      ["should_fix", ["should-fix", "should_fix"]],
+      ["may_fix", ["may-fix", "may_fix"]],
+      ["nit", ["nit"]],
+    ] as const) {
+      for (const wireKey of wireKeys) {
+        const count = nonNegativeInteger(value.severity_counts[wireKey]);
+        if (count !== null) {
+          severityCounts[key] = count;
+          break;
+        }
+      }
     }
   }
   const hasCounts = Object.keys(severityCounts).length > 0;
