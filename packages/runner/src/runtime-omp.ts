@@ -48,6 +48,7 @@ import { RECHECK_MIN_REMAINING_MS, type RecheckDoc } from "../../shared/src/rech
 import { logRunnerEvent, runnerEventLine } from "./logging";
 import { applyFindingGrounding } from "./finding-grounding";
 import { formatPrContextFence } from "./pr-context-fence";
+import { formatPriorFindingsFence } from "../../shared/src/prior-findings-wire";
 import { filterUnifiedDiffByGlobs } from "../../shared/src/review-rules";
 import {
   customRulesBlock,
@@ -853,7 +854,7 @@ function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: MstarRevie
   });
 }
 
-function seatAssignment(
+export function seatAssignment(
   input: AgentRuntimeRunInput,
   pluginRoot: string,
   plan: SeatPlan,
@@ -875,8 +876,10 @@ function seatAssignment(
     budgetRemainingMinutes: dispatchBudgetMinutes(input.level),
   });
   const prContextFence = formatPrContextFence(input.prContext);
+  const priorFindingsFence = formatPriorFindingsFence(input.priorFindings);
   const parts = [`${prompt}\n\n${QUARANTINE_SEAT_NOTICE}`];
   if (prContextFence !== null) parts.push(prContextFence);
+  if (priorFindingsFence !== null) parts.push(priorFindingsFence);
   const rules = customRulesBlock(input.reviewPolicy?.customRules);
   if (rules !== null) parts.push(rules);
   const repoBaseRules = repoBaseRulesBlock(
@@ -1291,7 +1294,7 @@ function deepSessionOptions(opts: {
   };
 }
 
-async function deepAssignment(
+export async function deepAssignment(
   input: AgentRuntimeRunInput,
   pluginRoot: string,
   policy: ReviewPolicyRuntime = { globs: [] },
@@ -1300,6 +1303,7 @@ async function deepAssignment(
   const capMinutes = PR_REVIEW_TIER_BUDGETS[input.level].wallClockMinutes;
   const remainingMinutes = dispatchBudgetMinutes(input.level);
   const prContextFence = formatPrContextFence(input.prContext);
+  const priorFindingsFence = formatPriorFindingsFence(input.priorFindings);
   const rules = customRulesBlock(input.reviewPolicy?.customRules);
   const repoBaseRules = repoBaseRulesBlock(
     input.reviewPolicy?.repoBaseRules,
@@ -1341,6 +1345,7 @@ async function deepAssignment(
           "Do not read `/workspace/pr.diff` and do not reconstruct the unfiltered diff from Git or GitHub; ignored files are out of scope.",
         ]),
     ...(prContextFence === null ? [] : ["", prContextFence]),
+    ...(priorFindingsFence === null ? [] : ["", priorFindingsFence]),
     "",
     `The review worktree is ${input.worktreePath} (read-only clone; your cwd).`,
     "The review seat definitions (code-reviewer / fullstack-dev /",
