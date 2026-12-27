@@ -92,7 +92,7 @@ type ManifestPayload = {
   callback_urls: string[];
   setup_url: string;
   public: false;
-  default_events: ["pull_request", "issue_comment", "check_run"];
+  default_events: ["pull_request", "issue_comment", "check_run", "pull_request_review_comment"];
   default_permissions: {
     contents: "write";
     metadata: "read";
@@ -149,7 +149,7 @@ export function buildManifest(
     callback_urls: [`${origin}${APP_USER_AUTHORIZATION_CALLBACK_PATH}`],
     setup_url: `${origin}/setup/${appId}`,
     public: false,
-    default_events: ["pull_request", "issue_comment", "check_run"],
+    default_events: ["pull_request", "issue_comment", "check_run", "pull_request_review_comment"],
     default_permissions: {
       contents: "write",
       metadata: "read",
