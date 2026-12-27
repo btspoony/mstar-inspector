@@ -1,6 +1,7 @@
 import { Webhooks } from "@octokit/webhooks";
 import { z } from "zod";
 import { normalizeRfc3339 } from "../contracts/rfc3339";
+import { matchesTargetBranch } from "../../packages/shared/src/review-rules";
 import type { ReviewJobPayload } from "../contracts/review-job";
 import type { ReviewTriggerMode } from "../dashboard/targets-store";
 import {
@@ -13,6 +14,9 @@ import type { HandlerLog } from "./handlers";
 
 /** Review-triggering PR actions; `closed` classifies separately as `pr-closed`. */
 export const PULL_REQUEST_ACTIONS = ["opened", "synchronize", "reopened", "ready_for_review"] as const;
+
+/** Ignore reason when a `pull_request` auto-trigger's base branch is filtered out. */
+export const TARGET_BRANCH_IGNORED_REASON = "pull request base branch is not matched by target branch filter";
 
 /**
  * The install actions that carry the installing account's login
@@ -44,6 +48,7 @@ export type ReviewTriggerContext = {
   reviewDrafts?: boolean;
   githubAppId?: number | null;
   botPrPolicy?: BotPrPolicy;
+  targetBranches?: readonly string[];
 };
 
 const DEFAULT_TRIGGER: ReviewTriggerContext = { mode: "every_push", appSlug: "", githubAppId: null };
@@ -384,6 +389,7 @@ const pullRequestSchema = z.object({
       merged: z.boolean().nullable().optional(),
       updated_at: z.string().nullable().optional(),
       head: z.object({ sha: z.string().nullable().optional() }).optional(),
+      base: z.object({ ref: z.string().nullable().optional() }).optional(),
     })
     .nullable()
     .optional(),
@@ -573,6 +579,7 @@ function classifyParsed(
       trigger.reviewDrafts,
       trigger.botPrPolicy,
       trigger.appSlug,
+      trigger.targetBranches,
     );
   }
   if (eventName === "issue_comment") {
@@ -664,6 +671,7 @@ function classifyPullRequest(
   reviewDrafts?: boolean,
   botPrPolicy?: BotPrPolicy,
   appSlug?: string,
+  targetBranches?: readonly string[],
 ): WebhookOutcome {
   if (parsed === null) {
     return { kind: "reject", status: 400, reason: "invalid JSON body" };
@@ -690,6 +698,13 @@ function classifyPullRequest(
   const headAt = normalizeRfc3339(pull_request?.updated_at);
   if (installationId === undefined || owner === undefined || repo === undefined || prNumber === undefined) {
     return { kind: "reject", status: 400, reason: "pull_request payload missing required fields" };
+  }
+  if (
+    targetBranches &&
+    targetBranches.length > 0 &&
+    !matchesTargetBranch(targetBranches, pull_request?.base?.ref)
+  ) {
+    return { kind: "ignore", reason: TARGET_BRANCH_IGNORED_REASON };
   }
   const authorIgnore = ignoredForAuthor(
     pull_request?.user?.login,
