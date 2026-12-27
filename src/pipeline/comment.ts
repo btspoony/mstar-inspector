@@ -62,6 +62,34 @@ export const SUMMARY_MD_LIMIT = 8000;
  */
 export const REVIEW_BODY_LIMIT = 65000;
 
+/** Inputs for the static GitHub review-comment rerun link. */
+export type RerunBadge = {
+  publicOrigin: string;
+  workspaceRef: string;
+  targetId: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+};
+
+/**
+ * Dashboard PR-detail URL that opens the rerun confirmation. Carries no token,
+ * signature, or execution state.
+ */
+export function buildRerunBadgeUrl(badge: RerunBadge): string {
+  const workspaceRef = encodeURIComponent(badge.workspaceRef);
+  const targetId = encodeURIComponent(badge.targetId);
+  return (
+    `${badge.publicOrigin}/dashboard/${workspaceRef}/repos/${targetId}` +
+    `?tab=pull-requests&pr=${badge.owner}/${badge.repo}/${badge.prNumber}&rerun=1`
+  );
+}
+
+/** Restrained static markdown link appended after the review body. */
+export function buildRerunBadgeLine(badge: RerunBadge): string {
+  return `[Rerun review](${buildRerunBadgeUrl(badge)})`;
+}
+
 function openFoldCount(text: string): number {
   return (text.match(/<details>/g) ?? []).length - (text.match(/<\/details>/g) ?? []).length;
 }
@@ -186,7 +214,10 @@ export function buildReviewBody(
   limit = REVIEW_BODY_LIMIT,
   seatCoverage?: ReviewCoverage | null,
   fixPrompt?: { pr: AgentFixPromptPr; includeNit?: boolean; secretValues?: readonly string[] },
+  rerunBadge?: RerunBadge | null,
 ): string {
+  const badge = rerunBadge == null ? "" : buildRerunBadgeLine(rerunBadge);
+  const badgeReserve = badge === "" ? 0 : badge.length + 2;
   let rendered = output;
   if (output.incomplete !== undefined) {
     const bounded = boundIncomplete(output.incomplete);
@@ -220,12 +251,13 @@ export function buildReviewBody(
   if (reportParts !== undefined) {
     core = insertReportFields(core, reportParts.report);
   }
-  const reserved = closureReserve + seatReserve + footerReserve + (tail === "" ? 0 : tail.length + 2);
+  const reserved =
+    closureReserve + seatReserve + footerReserve + (tail === "" ? 0 : tail.length + 2) + badgeReserve;
   const body = [clampKeepingHead(core, limit - reserved), seatLine, closure, footer, tail]
     .filter((part) => part !== "")
     .join("\n\n");
-  if (fixPrompt === undefined) return body;
-  const remaining = limit - body.length - 2;
+  if (fixPrompt === undefined) return badge === "" ? body : `${body}\n\n${badge}`;
+  const remaining = limit - body.length - 2 - badgeReserve;
   const section = buildAgentFixPromptSection({
     pr: fixPrompt.pr,
     findings: rendered.findings,
@@ -233,7 +265,9 @@ export function buildReviewBody(
     ...(fixPrompt.secretValues === undefined ? {} : { secretValues: fixPrompt.secretValues }),
     maxChars: remaining,
   });
-  return section === null ? body : `${body}\n\n${section}`;
+  if (section === null) return badge === "" ? body : `${body}\n\n${badge}`;
+  const withSection = `${body}\n\n${section}`;
+  return badge === "" ? withSection : `${withSection}\n\n${badge}`;
 }
 
 
@@ -500,6 +534,7 @@ export function buildPreparedReviewBody(input: {
   seatCoverage?: ReviewCoverage | null;
   pr?: { owner: string; repo: string; prNumber: number };
   fixPrompt?: { includeNit?: boolean; secretValues?: readonly string[] };
+  rerunBadge?: RerunBadge | null;
 }): string {
   const roundMarker = `<!-- mstar-inspector:review:v1 round=${input.round} -->`;
   const header =
@@ -516,7 +551,15 @@ export function buildPreparedReviewBody(input: {
           ...(input.fixPrompt?.secretValues === undefined ? {} : { secretValues: input.fixPrompt.secretValues }),
         };
   const core = stripInspectorMarkerSyntax(
-    buildReviewBody(input.output, input.omittedFindings, input.reportParts, budget, input.seatCoverage, fixPromptContext),
+    buildReviewBody(
+      input.output,
+      input.omittedFindings,
+      input.reportParts,
+      budget,
+      input.seatCoverage,
+      fixPromptContext,
+      input.rerunBadge,
+    ),
   );
   return `${roundMarker}\n\n${clampKeepingHead(core, budget)}\n\n${header}\n${input.publicationMarker}`;
 }

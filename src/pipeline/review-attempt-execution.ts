@@ -267,7 +267,7 @@ import {
   RECONCILE_DEFAULTS,
   publicationTriggerBudgetOf,
 } from "../contracts/reconcile-settings";
-import { getReconcileSettings } from "../dashboard/runtime-config-store";
+import { getReconcileSettings, readPublicOrigin } from "../dashboard/runtime-config-store";
 import {
   checkRecoveryOwedId,
   readCheckRecoveryOwedById,
@@ -302,9 +302,12 @@ import {
   type ClosureRow,
   type CommenterEnv,
   type PostPreparedLineCommentsInput,
+  type RerunBadge,
   type ReviewCommenter,
   type UpsertPlan,
 } from "./comment";
+import { readWorkspaceRerunBadgeSettings } from "../store/workspace-rerun-badge";
+import { deploymentModeOf, type DeploymentMode } from "../worker/env";
 import { createTargetsStore } from "../dashboard/targets-store";
 import {
   getLlmProxyEnabled,
@@ -6257,6 +6260,55 @@ function terminalJournalFailure(headSha: string, id: string, phase: string): Pha
   };
 }
 
+/**
+ * Resolve the static GitHub review-comment rerun badge for one publication.
+ *
+ * Omits the badge when no public origin is configured, when the target cannot
+ * be read, or when the workspace suppresses public-repo badges and repository
+ * privacy is not proven private (`repo_private = 1`, fail-closed). Reads D1
+ * only — zero GitHub API calls.
+ */
+export async function resolveRerunBadge(
+  deps: ProcessDeps,
+  payload: ReviewJobPayload,
+): Promise<RerunBadge | null> {
+  try {
+    let mode: DeploymentMode;
+    try {
+      mode = deploymentModeOf(deps.env.DEPLOYMENT_MODE);
+    } catch {
+      mode = "self-hosted";
+    }
+    const publicOrigin = await readPublicOrigin(deps.env.DB, mode);
+    if (publicOrigin === null) return null;
+    const target = await deps.targets.getForExecution(payload.targetId);
+    if (target === null) return null;
+    const { suppressPublicRepoBadge } = await readWorkspaceRerunBadgeSettings(
+      deps.env.DB,
+      target.workspace_id,
+    );
+    if (suppressPublicRepoBadge) {
+      const row = await deps.env.DB.prepare(
+        `SELECT repo_private FROM pull_requests
+          WHERE target_id = ? AND owner = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND pr_number = ?`,
+      )
+        .bind(payload.targetId, payload.owner, payload.repo, payload.pr_number)
+        .first<{ repo_private: number | null }>();
+      if (row?.repo_private !== 1) return null;
+    }
+    return {
+      publicOrigin,
+      workspaceRef: target.workspace_id,
+      targetId: payload.targetId,
+      owner: payload.owner,
+      repo: payload.repo,
+      prNumber: payload.pr_number,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function collectPhase(
   deps: ProcessDeps,
   ref: AttemptRef,
@@ -6690,6 +6742,7 @@ async function collectPhase(
   const round = plan.round;
   const publicationId = crypto.randomUUID();
   const publicationMarker = buildPublicationMarker({ publicationId, headSha, kind: "review" });
+  const rerunBadge = await resolveRerunBadge(deps, payload);
   const preparedBody = buildPreparedReviewBody({
     output,
     // A recovered result was capped before it crossed the step boundary, so the
@@ -6703,6 +6756,7 @@ async function collectPhase(
     seatCoverage,
     pr: { owner: payload.owner, repo: payload.repo, prNumber: payload.pr_number },
     fixPrompt: { secretValues: progress.secretValues },
+    rerunBadge,
   });
   const bodySha256 = await sha256Hex(preparedBody);
 

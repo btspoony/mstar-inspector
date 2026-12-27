@@ -164,5 +164,6 @@ CREATE TABLE workspace_rerun_badge_settings (
 );
 
 ALTER TABLE pull_requests ADD COLUMN author_login TEXT;
+ALTER TABLE pull_requests ADD COLUMN repo_private INTEGER;
 
 PRAGMA foreign_keys = ON;

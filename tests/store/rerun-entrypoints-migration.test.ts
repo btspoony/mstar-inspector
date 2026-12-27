@@ -483,7 +483,7 @@ describe(`migrations/${MIGRATION}`, () => {
     ).toEqual({ n: 0 });
   });
 
-  test("adds nullable pull_requests.author_login without touching existing rows", () => {
+  test("adds nullable pull_requests.author_login and repo_private without touching existing rows", () => {
     const db = preMigrationDb();
     db.raw
       .prepare(
@@ -495,15 +495,22 @@ describe(`migrations/${MIGRATION}`, () => {
     execMigrationScript(db.raw, migrationScript());
 
     const columns = columnsOf(db, "pull_requests");
-    expect(columns.at(-1)).toMatchObject({ name: "author_login", type: "TEXT", notnull: 0, dflt_value: null });
-    const row = db.raw.query("SELECT author_login FROM pull_requests WHERE id = 'pr-1'").get() as {
+    expect(columns.at(-2)).toMatchObject({ name: "author_login", type: "TEXT", notnull: 0, dflt_value: null });
+    expect(columns.at(-1)).toMatchObject({ name: "repo_private", type: "INTEGER", notnull: 0, dflt_value: null });
+    const row = db.raw.query("SELECT author_login, repo_private FROM pull_requests WHERE id = 'pr-1'").get() as {
       author_login: string | null;
+      repo_private: number | null;
     };
     expect(row.author_login).toBeNull();
-    db.raw.prepare("UPDATE pull_requests SET author_login = 'octocat' WHERE id = 'pr-1'").run();
-    const updated = db.raw.query("SELECT author_login FROM pull_requests WHERE id = 'pr-1'").get() as {
+    expect(row.repo_private).toBeNull();
+    db.raw
+      .prepare("UPDATE pull_requests SET author_login = 'octocat', repo_private = 1 WHERE id = 'pr-1'")
+      .run();
+    const updated = db.raw.query("SELECT author_login, repo_private FROM pull_requests WHERE id = 'pr-1'").get() as {
       author_login: string;
+      repo_private: number;
     };
     expect(updated.author_login).toBe("octocat");
+    expect(updated.repo_private).toBe(1);
   });
 });
