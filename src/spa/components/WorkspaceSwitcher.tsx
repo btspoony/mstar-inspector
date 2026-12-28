@@ -114,7 +114,12 @@ export function WorkspaceSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="outline" size="sm" className="w-full max-w-40 min-w-0 shrink overflow-hidden sm:max-w-64">
+          <Button
+            variant="outline"
+            size="sm"
+            title={current?.name ?? model.label}
+            className="w-full max-w-full min-w-0 shrink overflow-hidden"
+          >
             <span data-slot="workspace-switcher-name" className="min-w-0 flex-1 truncate text-left">{current?.name ?? model.label}</span>
             {plan === undefined ? null : (
               <span className="hidden shrink-0 rounded-full border border-(--tone-accent-border) px-1.5 text-xs text-(--tone-accent-fg) sm:inline-flex">

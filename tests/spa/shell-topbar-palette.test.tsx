@@ -10,7 +10,7 @@ import { CommandPalette } from "../../src/spa/components/CommandPalette";
 import { cachedApiJson, clearQueryCache, retainedPayloadCount } from "../../src/spa/query-cache";
 import { apiBase } from "../../src/spa/workspace-base";
 import { botNameLabelOf, scopedPullRequestsUrl, targetRepoLabelOf } from "../../src/spa/pages/data";
-import { buildSidebarModel } from "../../src/spa/shell";
+import { BREADCRUMB_LABELS_EVENT, buildSidebarModel } from "../../src/spa/shell";
 import { installDom } from "./dom";
 
 const json = (body: unknown): Response =>
@@ -175,77 +175,55 @@ describe("Task 2 shell, breadcrumb labels and 375px switcher", () => {
     expect(fetchCalls.filter((url) => url.endsWith(botsListUrl)).length).toBe(botFetchesBefore);
   });
 
-  test("cold-load bot breadcrumb resolves Dawn Brass Primary from /bot read and never flashes opaque id", async () => {
+  test("cold-load bot breadcrumb issues zero bot API fetches, shows clean fallback, and resolves via label event", async () => {
     const pathname = "/dashboard/acme/bots/app_dash_primary";
-    const { win, cleanup } = installDom(`http://localhost${pathname}`);
-    const realFetch = globalThis.fetch;
-    clearQueryCache();
-    const { promise: botGate, resolve: releaseBot } = Promise.withResolvers<unknown>();
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const href = String(input);
-      if (href.endsWith("/api/review-bots/app_dash_primary/bot")) return json(await botGate);
-      return json({});
-    }) as typeof fetch;
+    const { win, root, fetchCalls } = await mountNode(
+      createElement(Layout, {
+        boot: baseBoot({ locale: "en" }),
+        pathname,
+        flash: null,
+        children: createElement("h1", null, "Body"),
+      }),
+      `http://localhost${pathname}`,
+    );
+    expect(fetchCalls.filter((href) => href.includes("/api/review-bots"))).toHaveLength(0);
+    const crumb = win.document.querySelector('[data-slot="topbar-breadcrumb"]');
+    expect(crumb).not.toBeNull();
+    expect(crumb?.querySelector('[aria-current="page"]')?.textContent).toBe(t("en", "nav.botDetailFallback"));
+    expect(crumb?.textContent).not.toContain("app_dash_primary");
 
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root: Root = createRoot(container as unknown as Element);
-    try {
-      await act(async () => {
-        root.render(
-          createElement(Layout, {
-            boot: baseBoot({ locale: "en" }),
-            pathname,
-            flash: null,
-            children: createElement("h1", null, "Dawn Brass Primary"),
-          }),
-        );
-      });
-      await act(async () => Bun.sleep(0));
-      const loadingText = win.document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent ?? "";
-      expect(loadingText).not.toContain("app_dash_primary");
-      expect(loadingText).not.toContain("app_");
+    await act(async () => {
+      win.dispatchEvent(
+        new win.CustomEvent(BREADCRUMB_LABELS_EVENT, {
+          detail: { botId: "app_dash_primary", botLabel: "Dawn Brass Primary" },
+        }),
+      );
+    });
+    await settle();
+    expect(crumb?.querySelector('[aria-current="page"]')?.textContent).toBe("Dawn Brass Primary");
+    expect(fetchCalls.filter((href) => href.includes("/api/review-bots"))).toHaveLength(0);
 
-      await act(async () => releaseBot?.({ app: { id: "app_dash_primary", name: "Dawn Brass Primary" } }));
-      await settle();
-      const crumb = win.document.querySelector('[data-slot="topbar-breadcrumb"]');
-      expect(crumb?.textContent).toContain("Dawn Brass Primary");
-      expect(crumb?.textContent).not.toContain("app_dash_primary");
-
-      // Failing bot read stays on the clean list-label fallback without leaking bot_* ids.
-      await act(async () => root.unmount());
-      clearQueryCache();
-      const failPath = "/dashboard/acme/bots/bot_missing_1";
-      win.history.replaceState(null, "", failPath);
-      globalThis.fetch = (async (input: RequestInfo | URL) =>
-        String(input).endsWith("/api/review-bots/bot_missing_1/bot")
-          ? new Response("not found", { status: 404 })
-          : json({})) as typeof fetch;
-      const failRoot: Root = createRoot(container as unknown as Element);
-      try {
-        await act(async () => {
-          failRoot.render(
-            createElement(Layout, {
-              boot: baseBoot({ locale: "en" }),
-              pathname: failPath,
-              flash: null,
-              children: createElement("p", null, "body"),
-            }),
-          );
-        });
-        await settle();
-        for (const node of win.document.querySelectorAll('[data-slot="topbar-breadcrumb"]')) {
-          expect(node.textContent ?? "").not.toContain("bot_missing_1");
-          expect(node.textContent ?? "").not.toContain("bot_");
-        }
-      } finally {
-        await act(async () => failRoot.unmount());
-      }
-    } finally {
-      globalThis.fetch = realFetch;
-      clearQueryCache();
-      cleanup();
-    }
+    // Opaque bot_* id on cold load likewise renders the clean current fallback, never the raw id.
+    const botPath = "/dashboard/acme/bots/bot_missing_1";
+    await act(async () => {
+      win.history.pushState(null, "", botPath);
+      root.render(
+        createElement(Layout, {
+          boot: baseBoot({ locale: "en" }),
+          pathname: botPath,
+          flash: null,
+          children: createElement("h1", null, "Body"),
+        }),
+      );
+      win.dispatchEvent(new win.PopStateEvent("popstate"));
+    });
+    await settle();
+    const fallbackCrumb = win.document.querySelector('[data-slot="topbar-breadcrumb"]');
+    expect(fallbackCrumb?.querySelector('[aria-current="page"]')?.textContent).toBe(
+      t("en", "nav.botDetailFallback"),
+    );
+    expect(fallbackCrumb?.textContent ?? "").not.toContain("bot_");
+    expect(fetchCalls.filter((href) => href.includes("/api/review-bots"))).toHaveLength(0);
   });
 
   test("375px switcher keeps the workspace name visible and hides the trigger plan chip", async () => {
@@ -266,7 +244,8 @@ describe("Task 2 shell, breadcrumb labels and 375px switcher", () => {
     expect(planChip).toBeDefined();
     expect(planChip?.className).toContain("hidden");
     expect(planChip?.className).toContain("sm:inline-flex");
-    expect(trigger?.parentElement?.className).toContain("w-32");
+    expect(trigger?.parentElement?.className).toContain("w-36");
+    expect(trigger?.parentElement?.className).toContain("min-w-0");
     expect(trigger?.parentElement?.className).not.toContain("w-20");
   });
 });
@@ -447,14 +426,26 @@ describe("CommandPalette", () => {
     expect(initialLabels.some((label) => label?.includes("PR Queue"))).toBe(true);
     expect(initialLabels.some((label) => label?.includes("#418 Fix webhook retry"))).toBe(true);
     expect(view.selectedIndex()).toBe(0);
+    const activeDescendant = () => view.input()?.getAttribute("aria-activedescendant") ?? null;
+    expect(activeDescendant()).toBe(view.options()[0]?.id ?? null);
+    const optionIds = view.options().map((node) => node.id);
+    expect(optionIds.every((id) => id.length > 0)).toBe(true);
+    expect(new Set(optionIds).size).toBe(optionIds.length);
+    const prOptionId = view.options().find((node) => node.textContent?.includes("#418"))?.id ?? "";
+
     await keydown(view.win, view.input()!, "ArrowDown");
     expect(view.selectedIndex()).toBe(1);
+    expect(activeDescendant()).toBe(view.options()[1]?.id ?? null);
+    expect(view.options()[1]?.getAttribute("aria-selected")).toBe("true");
     await keydown(view.win, view.input()!, "ArrowUp");
     expect(view.selectedIndex()).toBe(0);
+    expect(activeDescendant()).toBe(view.options()[0]?.id ?? null);
 
-    // Filter to PR #418 and press Enter to jump to the cached PR detail URL.
+    // Filter to PR #418: option id is stable across filtering and aria-activedescendant tracks it.
     await view.typeQuery("#418");
     expect(view.options()).toHaveLength(1);
+    expect(view.options()[0]?.id).toBe(prOptionId);
+    expect(activeDescendant()).toBe(prOptionId);
     await keydown(view.win, view.input()!, "Enter");
     await settle(4);
     expect(view.dialog()).toBeNull();
@@ -491,5 +482,40 @@ describe("CommandPalette", () => {
     await settle(4);
     expect(view.localeCalls).toBe(1);
     expect(view.dialog()).toBeNull();
+  });
+
+  test("cold cache renders a localized PR empty-state hint with zero new requests", async () => {
+    const view = await mountNode(
+      createElement(CommandPalette, {
+        boot: baseBoot({ locale: "en" }),
+        pathname: "/dashboard/acme/prs",
+        theme: "dark",
+        onThemeChange: () => {},
+        onSwitchLocale: () => {},
+      }),
+      "http://localhost/dashboard/acme/prs",
+    );
+    await keydown(view.win, view.win, "k", { metaKey: true });
+    await settle(4);
+    const input = view.win.document.querySelector('[role="dialog"] input') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    const hint = () => view.win.document.querySelector('[data-slot="command-palette-pr-empty"]');
+    expect(hint()?.textContent).toBe(t("en", "nav.commandPalettePrEmpty"));
+    expect(view.fetchCalls.filter((href) => href.includes("pull-requests"))).toHaveLength(0);
+
+    await act(async () => {
+      await view.root.render(
+        createElement(CommandPalette, {
+          boot: baseBoot({ locale: "zh_CN" }),
+          pathname: "/dashboard/acme/prs",
+          theme: "dark",
+          onThemeChange: () => {},
+          onSwitchLocale: () => {},
+        }),
+      );
+    });
+    await settle(2);
+    expect(hint()?.textContent).toBe(t("zh_CN", "nav.commandPalettePrEmpty"));
+    expect(view.fetchCalls.filter((href) => href.includes("pull-requests"))).toHaveLength(0);
   });
 });

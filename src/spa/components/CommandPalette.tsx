@@ -65,8 +65,8 @@ export function CommandPalette({
     setActiveIndex(0);
   }, [open]);
 
-  const items = useMemo<PaletteItem[]>(() => {
-    if (!open) return [];
+  const { items, hasCachedPrs } = useMemo<{ items: PaletteItem[]; hasCachedPrs: boolean }>(() => {
+    if (!open) return { items: [], hasCachedPrs: false };
     const navItems: PaletteItem[] = buildSidebarModel(boot, pathname).items.map((item) => ({
       id: item.href,
       label: item.label,
@@ -99,8 +99,10 @@ export function CommandPalette({
         run: onSwitchLocale,
       },
     ];
-    return [...navItems, ...prItems, ...actions];
+    return { items: [...navItems, ...prItems, ...actions], hasCachedPrs: prItems.length > 0 };
   }, [open, boot, pathname, locale, theme, onThemeChange, onSwitchLocale]);
+
+  const optionDomId = (item: PaletteItem): string => `${listId}-${encodeURIComponent(item.id)}`;
 
   const normalizedQuery = query.trim().toLowerCase();
   const visible = normalizedQuery === ""
@@ -191,7 +193,7 @@ export function CommandPalette({
               aria-expanded="true"
               aria-controls={listId}
               aria-autocomplete="list"
-              aria-activedescendant={visible.length > 0 ? `${listId}-${selectedIndex}` : undefined}
+              aria-activedescendant={visible[selectedIndex] ? optionDomId(visible[selectedIndex]) : undefined}
               value={query}
               placeholder={t(locale, "nav.commandPalettePlaceholder")}
               onChange={(event) => {
@@ -216,7 +218,7 @@ export function CommandPalette({
                 return (
                   <div
                     key={item.id}
-                    id={`${listId}-${index}`}
+                    id={optionDomId(item)}
                     role="option"
                     aria-selected={active}
                     data-active={active ? "true" : undefined}
@@ -237,6 +239,14 @@ export function CommandPalette({
               })
             )}
           </div>
+          {!hasCachedPrs ? (
+            <div
+              data-slot="command-palette-pr-empty"
+              className="border-t border-(--border-subtle) px-3 py-2 text-xs text-(--text-faint)"
+            >
+              {t(locale, "nav.commandPalettePrEmpty")}
+            </div>
+          ) : null}
         </DialogContent>
       </Dialog>
     </>

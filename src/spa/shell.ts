@@ -197,9 +197,8 @@ export function buildBreadcrumbModel(
       !isOpaqueEntityId(entityLabels.botLabel)
         ? entityLabels.botLabel
         : isOpaqueEntityId(route.botId)
-          ? null
+          ? t(locale, "nav.botDetailFallback")
           : route.botId;
-    if (botLabel === null) return [{ label: t(locale, "nav.bots"), current: true }];
     return [
       { label: t(locale, "nav.bots"), href: navHref("/dashboard/bots", wsRef), current: false },
       { label: botLabel, current: true },

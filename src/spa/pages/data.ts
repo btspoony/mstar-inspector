@@ -63,11 +63,12 @@ export type FindingsDistributionBucket = {
   by_severity: Record<string, number>;
 };
 export type InsightsCalibration = {
-  avg_score?: number;
+  /** 0–100 average delivery score, rendered directly. */
+  avg_score_pct: number | null;
+  /** 0–100 average confidence percentage; converted to a ratio via `/ 100`. */
+  avg_confidence_pct: number | null;
   /** Ratio in [0, 1]. */
-  avg_confidence?: number;
-  /** Ratio in [0, 1]. */
-  high_confidence_share?: number;
+  high_confidence_share: number | null;
 };
 export type InsightsSummary = {
   window_days: number;
@@ -1503,29 +1504,20 @@ function isDailyTrendList(
     )
   );
 }
-/** Optional Scoring V2 calibration summary; malformed or empty values yield undefined without failing the summary read. */
+/** Optional Scoring V2 calibration summary; keeps the summary when at least one metric is valid. */
 export function parseInsightsCalibration(value: unknown): InsightsCalibration | undefined {
   if (!isRecord(value)) return undefined;
-  const ratio = (raw: unknown): number | undefined => {
-    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return undefined;
-    const normalized = raw > 1 && raw <= 100 ? raw / 100 : raw;
-    return normalized <= 1 ? normalized : undefined;
-  };
-  const avgScoreRaw = value.avg_score ?? value.avg_delivery_score;
-  const avg_score =
-    typeof avgScoreRaw === "number" && Number.isFinite(avgScoreRaw) && avgScoreRaw >= 0
-      ? avgScoreRaw
-      : undefined;
-  const avg_confidence = ratio(value.avg_confidence ?? value.avg_confidence_pct);
-  const high_confidence_share = ratio(value.high_confidence_share ?? value.high_confidence_pct);
-  if (avg_score === undefined && avg_confidence === undefined && high_confidence_share === undefined) {
+  const pct = (raw: unknown): number | null =>
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 100 ? raw : null;
+  const share = (raw: unknown): number | null =>
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : null;
+  const avg_score_pct = pct(value.avg_score_pct);
+  const avg_confidence_pct = pct(value.avg_confidence_pct);
+  const high_confidence_share = share(value.high_confidence_share);
+  if (avg_score_pct === null && avg_confidence_pct === null && high_confidence_share === null) {
     return undefined;
   }
-  return {
-    ...(avg_score !== undefined ? { avg_score } : {}),
-    ...(avg_confidence !== undefined ? { avg_confidence } : {}),
-    ...(high_confidence_share !== undefined ? { high_confidence_share } : {}),
-  };
+  return { avg_score_pct, avg_confidence_pct, high_confidence_share };
 }
 export function parseInsights(data: unknown): InsightsSummary | null {
   if (!isRecord(data) || typeof data.window_days !== "number" || typeof data.reviews_total !== "number") return null;

@@ -75,6 +75,24 @@ describe("ScoreGateBar (AC-5)", () => {
     });
   });
 
+  test("out-of-range and non-finite scores never emit contradictory progressbar ARIA or >100 values", async () => {
+    for (const badScore of [120, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await withMarkup(renderBar({ ...BASE_REVIEW, score: badScore }), (container) => {
+        expect(container.querySelector('[data-slot="verdict-summary"]')).not.toBeNull();
+        expect(container.querySelector('[data-slot="score-gate-track"]')).toBeNull();
+        expect(container.querySelector('[role="progressbar"]')).toBeNull();
+        expect(container.textContent).not.toContain("120");
+      });
+    }
+    await withMarkup(renderBar({ ...BASE_REVIEW, score: 100 }), (container) => {
+      const track = container.querySelector('[role="progressbar"]');
+      expect(track?.getAttribute("aria-valuemin")).toBe("0");
+      expect(track?.getAttribute("aria-valuemax")).toBe("100");
+      expect(track?.getAttribute("aria-valuenow")).toBe("100");
+      expect(container.querySelector('[data-slot="score-gate-value"]')?.textContent).toBe("100");
+    });
+  });
+
   test("hides optional confidence and scorecard cleanly when fields are absent and toggles scorecard open state", async () => {
     const noExtras = renderBar({ ...BASE_REVIEW, score: 94 });
     await withMarkup(noExtras, (container) => {

@@ -276,7 +276,9 @@ describe("shell models", () => {
           const text = cold.map((seg) => seg.label).join(" ");
           expect(text).not.toContain(botId);
           expect(text).not.toMatch(/(?:app_|bot[-_]|tgt_|[0-9a-f]{8}-[0-9a-f]{4}-)/i);
-          expect(cold.map((seg) => seg.label)).toEqual([t(locale, "nav.bots")]);
+          expect(cold.map((seg) => seg.label)).toEqual([t(locale, "nav.bots"), t(locale, "nav.botDetailFallback")]);
+          expect(cold[0]).toMatchObject({ current: false, href: "/dashboard/acme/bots" });
+          expect(cold[1]).toMatchObject({ current: true });
         }
         const resolved = buildBreadcrumbModel(locale, `/dashboard/acme/bots/${encodeURIComponent(botId)}`, "", {
           botLabel: "Dawn Brass Primary",

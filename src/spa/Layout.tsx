@@ -97,35 +97,10 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     entityLabels = {
       botLabel:
         pushedLabels.bots[botId] ??
-        botNameLabelOf(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot, botId) ??
-        botNameLabelOf(
-          cachedApiJson<unknown>(`${base}/api/review-bots/${encodeURIComponent(botId)}/bot`).snapshot,
-          botId,
-        ),
+        botNameLabelOf(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot, botId),
     };
   }
   const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search, entityLabels);
-  const botDetailId = routeMatch?.page === "bot-detail" ? routeMatch.botId : null;
-  const botLabelResolved = entityLabels.botLabel != null && entityLabels.botLabel !== "";
-
-  useEffect(() => {
-    if (botDetailId === null || botLabelResolved) return;
-    let active = true;
-    const url = `${base}/api/review-bots/${encodeURIComponent(botDetailId)}/bot`;
-    cachedApiJson<unknown>(url).promise.then(
-      (data) => {
-        if (!active) return;
-        const label = botNameLabelOf(data, botDetailId);
-        if (label !== null) {
-          setPushedLabels((prev) => ({ ...prev, bots: { ...prev.bots, [botDetailId]: label } }));
-        }
-      },
-      () => {},
-    );
-    return () => {
-      active = false;
-    };
-  }, [base, botDetailId, botLabelResolved]);
   const collapseLabel = t(
     boot.locale,
     sidebarCollapsed ? "nav.expandSidebar" : "nav.collapseSidebar",
@@ -304,7 +279,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                 >
                   {sidebarCollapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
                 </Button>
-                <div className="w-32 min-w-0 shrink sm:w-40 md:w-40 lg:w-48 xl:w-64 [&_button]:w-full [&_button]:max-w-full">
+                <div className="w-36 min-w-0 shrink sm:w-48 md:w-52 lg:w-64 [&_button]:w-full [&_button]:max-w-full">
                   <WorkspaceSwitcher model={switcher} boot={boot} />
                 </div>
                 {breadcrumb.length > 1 ? (

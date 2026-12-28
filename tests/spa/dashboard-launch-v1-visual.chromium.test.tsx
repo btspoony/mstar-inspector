@@ -284,6 +284,23 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 if (root.lang !== expectedLang) problems.push(`lang=${root.lang} expected=${expectedLang}`);
 
                 const group = expected.group;
+                if (expected.viewport === "375x812") {
+                  const workspaceName = doc.querySelector('[data-slot="workspace-switcher-name"]');
+                  const nameRect = workspaceName?.getBoundingClientRect();
+                  const nameText = workspaceName?.textContent?.trim() ?? "";
+                  if (
+                    !workspaceName ||
+                    nameText === "" ||
+                    nameRect === undefined ||
+                    nameRect.width < 80 ||
+                    nameRect.width > window.innerWidth * 0.6 ||
+                    nameRect.height <= 0
+                  ) {
+                    problems.push(
+                      `375px workspace name illegible: text=${nameText} w=${nameRect?.width} h=${nameRect?.height}`,
+                    );
+                  }
+                }
                 if (group.startsWith("pr-detail")) {
                   const current = doc.querySelector('[data-slot="topbar-breadcrumb"] [aria-current="page"]');
                   if (expected.viewport === "375x812") {

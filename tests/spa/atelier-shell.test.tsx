@@ -270,6 +270,9 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe("acme/api");
 
     await shell.goTo("/dashboard/acme/bots/bot-7");
+    expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe(
+      t("zh_CN", "nav.botDetailFallback"),
+    );
     expect(breadcrumbOf(shell)?.textContent ?? "").not.toContain("bot-7");
 
     await shell.goTo("/dashboard/acme/apps/app-9");

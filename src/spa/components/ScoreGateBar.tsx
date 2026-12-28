@@ -82,7 +82,8 @@ export function ScoreGateBar({
   const [dimensionsOpen, setDimensionsOpen] = useState(true);
   const panelId = useId();
   const rawScore = review?.score;
-  const hasScore = typeof rawScore === "number" && Number.isFinite(rawScore);
+  const hasScore =
+    typeof rawScore === "number" && Number.isFinite(rawScore) && rawScore >= 0 && rawScore <= 100;
   const verdict = review?.verdict ?? "";
   const verdictLabel = verdict === "" ? t(locale, "pullRequests.noVerdict") : localizedVerdictLabel(locale, verdict);
 

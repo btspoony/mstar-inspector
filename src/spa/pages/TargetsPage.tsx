@@ -1906,9 +1906,11 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
     window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
   }
   function commitPullRequestSearch(next: AppDetailSearch): void {
-    const params = new URLSearchParams(window.location.search);
-    if (next.pr === "") params.delete("pr");
-    else params.set("pr", next.pr);
+    const currentParams = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams();
+    if (next.pr !== "") params.set("pr", next.pr);
+    const rerun = currentParams.get("rerun");
+    if (rerun !== null) params.set("rerun", rerun);
     const query = params.toString();
     window.history.replaceState(null, "", `${window.location.pathname}${query === "" ? "" : `?${query}`}`);
     setSearch(next);

@@ -53,6 +53,8 @@ export const en = {
     commandPaletteAria: "Command palette",
     commandPalettePlaceholder: "Jump to a page, PR, or toggle theme / language…",
     commandPaletteEmpty: "No matching results",
+    commandPalettePrEmpty: "No cached PRs yet — open PR Queue to load recent PRs",
+    botDetailFallback: "Bot details",
     commandPaletteNavGroup: "Pages",
     commandPalettePrGroup: "Recent PRs",
     commandPaletteActionGroup: "Actions",

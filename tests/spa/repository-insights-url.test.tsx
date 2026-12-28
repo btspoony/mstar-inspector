@@ -216,4 +216,94 @@ describe("SingleTargetDetailPage Insights URL state", () => {
       cleanup();
     }
   });
+
+  test("set insight filter → open PR → back and refresh never persist section/window/repo into PR URL", async () => {
+    const { win, cleanup } = installDom(
+      "http://localhost/dashboard/acme/repos/t-1?tab=insights&section=trends&window=7&repo=acme%2Fother",
+    );
+    const realFetch = globalThis.fetch;
+    const prList = {
+      pull_requests: [
+        {
+          number: 42,
+          owner: "acme",
+          repo: "web",
+          title: "Fix retry",
+          state: "open",
+          head_sha: "abc1234",
+          first_seen_at: "2026-12-28T00:00:00Z",
+          last_seen_at: "2026-12-28T01:00:00Z",
+          reviewing: { state: "none" },
+          latest_review: null,
+          failure_count: 0,
+        },
+      ],
+      repos: ["acme/web"],
+    };
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("token-usage")) return json(TOKEN_USAGE);
+      if (url.includes("/insights/summary")) return json(SUMMARY);
+      if (url.includes("pull-requests")) return json(prList);
+      if (url.includes("/api/targets/t-1")) return json(TARGET_PAYLOAD);
+      return json({});
+    }) as unknown as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const domContainer = container as unknown as DomElement;
+    const backButton = () =>
+      [...domContainer.querySelectorAll("button")].find(
+        (node) => node.textContent?.trim() === t("en", "pullRequests.backToList"),
+      );
+    const openPrRow = async () => {
+      for (let i = 0; i < 20 && domContainer.querySelector("[data-row-key]") === null; i += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+      }
+      await click(win, domContainer.querySelector("[data-row-key]"));
+    };
+    const expectCleanPrUrl = () => {
+      const params = new URLSearchParams(win.location.search);
+      expect(params.get("pr")).toBe("acme/web/42");
+      expect(params.get("section")).toBeNull();
+      expect(params.get("window")).toBeNull();
+      expect(params.get("repo")).toBeNull();
+      expect(params.get("tab")).toBeNull();
+      expect(params.get("custom")).toBeNull();
+    };
+
+    let root: Root | null = null;
+    try {
+      root = await mountDetail(domContainer);
+      await click(win, innerTab(domContainer, "quality"));
+      let params = new URLSearchParams(win.location.search);
+      expect(params.get("section")).toBe("quality");
+      expect(params.get("repo")).toBe("acme/other");
+
+      await click(win, outerTab(domContainer, t("en", "targets.tabPullRequests")));
+      await openPrRow();
+      expectCleanPrUrl();
+      expect(backButton()).toBeDefined();
+
+      await click(win, backButton());
+      expect(new URLSearchParams(win.location.search).get("pr")).toBeNull();
+      expect(backButton()).toBeUndefined();
+      expect(domContainer.querySelector("[data-row-key]")).not.toBeNull();
+
+      // Reopen from clean PR URL and simulate refresh by remounting from window.location.
+      await openPrRow();
+      expectCleanPrUrl();
+      await act(async () => root!.unmount());
+      root = null;
+      root = await mountDetail(domContainer);
+      expectCleanPrUrl();
+      expect(backButton()).toBeDefined();
+    } finally {
+      if (root !== null) await act(async () => root!.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
 });

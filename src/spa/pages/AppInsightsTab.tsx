@@ -855,17 +855,18 @@ export function CalibrationSummary({
   locale: SpaBoot["locale"];
   calibration: InsightsCalibration;
 }) {
+  const ratioPct = (ratio: number): string => `${(ratio * 100).toFixed(0)}%`;
   const cells = [
-    calibration.avg_score !== undefined
-      ? { label: t(locale, "insights.calibration.avgScore"), value: String(calibration.avg_score) }
+    calibration.avg_score_pct != null
+      ? { label: t(locale, "insights.calibration.avgScore"), value: String(calibration.avg_score_pct) }
       : null,
-    calibration.avg_confidence !== undefined
-      ? { label: t(locale, "insights.calibration.avgConfidence"), value: `${(calibration.avg_confidence * 100).toFixed(0)}%` }
+    calibration.avg_confidence_pct != null
+      ? { label: t(locale, "insights.calibration.avgConfidence"), value: ratioPct(calibration.avg_confidence_pct / 100) }
       : null,
-    calibration.high_confidence_share !== undefined
+    calibration.high_confidence_share != null
       ? {
           label: t(locale, "insights.calibration.highConfidenceShare"),
-          value: `${(calibration.high_confidence_share * 100).toFixed(0)}%`,
+          value: ratioPct(calibration.high_confidence_share),
         }
       : null,
   ].filter((cell): cell is { label: string; value: string } => cell !== null);

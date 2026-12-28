@@ -33,6 +33,8 @@ export const zhCN: WorkspaceDictionary = {
     commandPaletteAria: "命令面板",
     commandPalettePlaceholder: "跳转页面、PR 或切换主题 / 语言…",
     commandPaletteEmpty: "无匹配结果",
+    commandPalettePrEmpty: "暂无缓存的 PR — 前往 PR 队列加载最近 PR",
+    botDetailFallback: "机器人详情",
     commandPaletteNavGroup: "页面导航",
     commandPalettePrGroup: "最近访问的 PR",
     commandPaletteActionGroup: "快捷操作",

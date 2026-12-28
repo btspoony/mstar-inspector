@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { HTMLElement as DomHTMLElement } from "happy-dom";
 import {
   AppInsightsTab,
+  CalibrationSummary,
   InsightsRecordsView,
   QualityMetricsSection,
   TokenUsageCharts,
@@ -13,7 +14,7 @@ import {
 } from "../../src/spa/pages/AppInsightsTab";
 import { StackedBarChart } from "../../src/spa/components/charts/StackedBarChart";
 import { TrendChart } from "../../src/spa/components/charts/TrendChart";
-import { parseInsights, type AppDetailSearch, type InsightsSummary } from "../../src/spa/pages/data";
+import { parseInsights, parseInsightsCalibration, type AppDetailSearch, type InsightsSummary } from "../../src/spa/pages/data";
 import type { QualityMetrics } from "../../src/spa/pages/insights-quality-data";
 import { installDom, withMarkup } from "./dom";
 
@@ -274,15 +275,67 @@ describe("AC-6 Quality Insights hero polish", () => {
 
     const parsed = parseInsights({
       ...SUMMARY,
-      calibration: { avg_delivery_score: 86, avg_confidence: 84, high_confidence_share: 0.71 },
+      calibration: { avg_score_pct: 86, avg_confidence_pct: 84, high_confidence_share: 0.71 },
     });
-    expect(parsed?.calibration).toEqual({ avg_score: 86, avg_confidence: 0.84, high_confidence_share: 0.71 });
+    expect(parsed?.calibration).toEqual({ avg_score_pct: 86, avg_confidence_pct: 84, high_confidence_share: 0.71 });
 
-    for (const bad of [null, 42, "score", {}, { avg_score: "86" }, { avg_confidence: -1 }]) {
+    // Track 1 null combinations and boundary 1% / 0 values.
+    expect(parseInsightsCalibration({ avg_score_pct: 88, avg_confidence_pct: null, high_confidence_share: null })).toEqual({
+      avg_score_pct: 88,
+      avg_confidence_pct: null,
+      high_confidence_share: null,
+    });
+    expect(parseInsightsCalibration({ avg_score_pct: null, avg_confidence_pct: 1, high_confidence_share: null })).toEqual({
+      avg_score_pct: null,
+      avg_confidence_pct: 1,
+      high_confidence_share: null,
+    });
+    expect(parseInsightsCalibration({ avg_score_pct: 0, avg_confidence_pct: 0, high_confidence_share: 0 })).toEqual({
+      avg_score_pct: 0,
+      avg_confidence_pct: 0,
+      high_confidence_share: 0,
+    });
+
+    for (const bad of [
+      null,
+      42,
+      "score",
+      {},
+      { avg_score: 86, avg_delivery_score: 86, avg_confidence: 84 },
+      { avg_score_pct: "86" },
+      { avg_confidence_pct: -1 },
+      { avg_score_pct: 101, avg_confidence_pct: 101, high_confidence_share: 1.2 },
+    ]) {
       const result = parseInsights({ ...SUMMARY, calibration: bad });
       expect(result).not.toBeNull();
       expect(result?.calibration).toBeUndefined();
     }
+
+    // Boundary avg_confidence_pct=1 renders 1% (never 100%), and score-only summary stays mounted.
+    const boundaryHtml = renderToStaticMarkup(
+      createElement(CalibrationSummary, {
+        locale: "en",
+        calibration: { avg_score_pct: 72, avg_confidence_pct: 1, high_confidence_share: null },
+      }),
+    );
+    await withMarkup(boundaryHtml, (el) => {
+      expect(el.querySelector('[data-slot="insights-calibration"]')?.textContent).toContain("72");
+      expect(el.querySelector('[data-slot="insights-calibration"]')?.textContent).toContain("1%");
+      expect(el.querySelector('[data-slot="insights-calibration"]')?.textContent).not.toContain("100%");
+    });
+    const scoreOnlyHtml = renderToStaticMarkup(
+      createElement(CalibrationSummary, {
+        locale: "en",
+        calibration: { avg_score_pct: 91, avg_confidence_pct: null, high_confidence_share: null },
+      }),
+    );
+    await withMarkup(scoreOnlyHtml, (el) => {
+      const text = el.querySelector('[data-slot="insights-calibration"]')?.textContent ?? "";
+      expect(text).toContain("Avg delivery score");
+      expect(text).toContain("91");
+      expect(text).not.toContain("Avg confidence");
+      expect(text).not.toContain("NaN");
+    });
 
     const mountTab = async (calibration?: unknown) => {
       const summary = { ...SUMMARY, quality_metrics: METRICS, ...(calibration !== undefined ? { calibration } : {}) };
@@ -329,7 +382,7 @@ describe("AC-6 Quality Insights hero polish", () => {
       };
     };
 
-    const page = await mountTab({ avg_score: 86, avg_confidence: 0.84, high_confidence_share: 0.71 });
+    const page = await mountTab({ avg_score_pct: 86, avg_confidence_pct: 84, high_confidence_share: 0.71 });
     try {
       expect([...page.container.querySelectorAll('[role="tab"]')].map((el) => el.textContent)).toEqual([
         "审查趋势",
