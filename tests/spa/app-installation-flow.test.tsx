@@ -359,6 +359,9 @@ type ChainEditorDriver = {
 
 async function chooseChainModel(page: ChainEditorDriver): Promise<void> {
   expect(page.node(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) !== null).toBe(false);
+  if (page.node('[data-slot="settings-row-editor"]') === null) {
+    await page.click(page.node('[data-setting="model-chain-default"] [data-slot="settings-row-edit"]'));
+  }
   const trigger = page.node(
     `[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`,
   );
@@ -382,10 +385,8 @@ async function chooseChainModel(page: ChainEditorDriver): Promise<void> {
 }
 
 function chainSaveButton(page: ChainEditorDriver) {
-  const section = page
-    .node(`[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`)
-    ?.closest('[data-slot="flow-section"]');
-  return [...(section?.querySelectorAll("button") ?? [])].find(
+  const editor = page.node('[data-slot="settings-row-editor"]');
+  return [...(editor?.querySelectorAll("button") ?? [])].find(
     (node) => node.textContent?.trim() === t("en", "common.save"),
   );
 }

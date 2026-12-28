@@ -250,6 +250,43 @@ describe("the owner face", () => {
     }
   });
 
+  test("model chains render as one unified SettingsRow list with non-removable Default and inline builder", async () => {
+    const face = await mountBot(
+      botPayload({
+        model_chain: "anthropic/claude, openai/gpt-4o",
+        model_chains: [
+          { name: "fast-triage", chain: "openai/gpt-4o", is_default: false, created_at: "t", updated_at: "t" },
+        ],
+      }),
+    );
+    try {
+      await openConfigTab(face.win, face.container as unknown as Element);
+      const defaultRow = face.container.querySelector('[data-setting="model-chain-default"]') as unknown as HTMLElement | null;
+      const namedRow = face.container.querySelector('[data-setting="model-chain-fast-triage"]') as unknown as HTMLElement | null;
+      expect(defaultRow).not.toBeNull();
+      expect(namedRow).not.toBeNull();
+      expect(defaultRow!.textContent).toContain(t("en", "settings.defaultChainBadge"));
+      expect(defaultRow!.textContent).toContain("anthropic/claude → openai/gpt-4o");
+      expect(defaultRow!.textContent).not.toContain(t("en", "settings.remove"));
+      expect(namedRow!.textContent).toContain("fast-triage");
+      expect(namedRow!.textContent).toContain(t("en", "settings.remove"));
+      expect(namedRow!.textContent).toContain(t("en", "settingsRow.edit"));
+
+      const chainsSection = defaultRow!.closest('[data-slot="flow-section"]') as HTMLElement;
+      expect(chainsSection.querySelector('[role="tablist"]')).toBeNull();
+      expect(chainsSection.querySelector('input[role="combobox"]')).toBeNull();
+
+      const editButton = defaultRow!.querySelector('[data-slot="settings-row-edit"]') as unknown as HTMLButtonElement;
+      await act(async () => editButton.click());
+      const editor = defaultRow!.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement | null;
+      expect(editor).not.toBeNull();
+      expect(editor!.className).toContain("bg-(--surface-inset)");
+      expect(editor!.querySelector('input[role="combobox"]')).not.toBeNull();
+    } finally {
+      await face.close();
+    }
+  });
+
   test("an unshared owner sees the multiplier ×1 disabled with the shared-only note", async () => {
     const face = await mountBot(botPayload());
     try {

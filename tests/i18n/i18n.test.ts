@@ -58,6 +58,25 @@ describe("t() interpolation", () => {
     expect(t("zh_CN", "nav.apps")).toBe("应用");
   });
 
+  test("model chain create rule and validation copy stay aligned with {name} interpolation", () => {
+    expect(t("zh_CN", "settings.chainNameRule")).toBe(
+      "仅支持小写字母、数字和连字符，例如 fast-triage；大写字母已自动转为小写",
+    );
+    expect(t("en", "settings.chainNameRule")).toContain("fast-triage");
+    for (const key of [
+      "settings.chainNameEmpty",
+      "settings.chainNameInvalid",
+      "settings.chainNameReserved",
+    ] as const) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key).length).toBeGreaterThan(0);
+      expect(t("en", key)).not.toBe(t("zh_CN", key));
+    }
+    expect(t("en", "settings.chainNameDuplicate", { name: "fast" })).toContain("fast");
+    expect(t("zh_CN", "settings.chainNameDuplicate", { name: "fast" })).toContain("fast");
+    expect(t("zh_CN", "settings.defaultChainBadge")).toBe("默认");
+  });
+
   test("bot detail read-only default chain and go-to-config copy stay aligned", () => {
     expect(t("en", "botDetail.goToConfig")).toBe("Go to config →");
     expect(t("zh_CN", "botDetail.goToConfig")).toBe("前往配置 →");

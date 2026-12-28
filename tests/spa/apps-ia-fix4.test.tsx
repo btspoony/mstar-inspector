@@ -247,8 +247,13 @@ describe("reload race — a landed write survives a failed follow-up read", () =
         (node) => node.getAttribute("data-state") === "active",
       ) as unknown as Element | undefined;
       expect(configPanel).toBeDefined();
-      const chainSection = configPanel!.querySelector('[data-default-chain-panel]') as unknown as Element;
+      const chainSection = configPanel!.querySelector('[data-setting="model-chain-default"]') as unknown as Element;
       expect(chainSection).not.toBeNull();
+      const editChain = chainSection.querySelector('[data-slot="settings-row-edit"]') as unknown as DomElement | null;
+      expect(editChain).not.toBeNull();
+      await act(async () => {
+        editChain!.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
 
       expect(chainSection.querySelector(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) === null).toBe(true);
       const trigger = chainSection.querySelector(

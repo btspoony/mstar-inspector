@@ -5,14 +5,12 @@ import {
   Button,
   FlowSection,
   Input,
-  Tabs,
-  TabsContent,
+  StatusBadge,
 } from "@design-system";
 import { SearchableCombobox } from "../components/SearchableCombobox";
 import { AppAvatar } from "../components/AppAvatar";
 import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
-import { SectionCardTitle } from "../components/SectionCard";
 import { SettingsRow } from "../components/SettingsRow";
 import { fetchJson, postForm, postJson, putJson, refreshAppMetadata } from "../api";
 import type { SpaBoot } from "../boot";
@@ -31,7 +29,6 @@ import {
   splitModelChain,
   chainRowKey,
   moveChainEntry,
-  type ChainTab,
   type BotConfigSections,
   type ModelOptionGroup,
   type ReviewLevel,
@@ -929,21 +926,40 @@ export async function postPinnedOutcome(
   if (refetch) await reload();
   return outcome;
 }
-const DRAFT_CHAIN_TAB_ID = ":draft";
-const DRAFT_CHAIN_TAB: ChainTab = { id: DRAFT_CHAIN_TAB_ID, isDefault: false, chain: null };
-/**
- * (AD-551): the draft tab's label mirrors the lifted draft name live
- * — a non-blank input shows as-is (trim only gates the fallback), an
- * empty/whitespace name falls back to the static 新链 copy. Pure render: the
- * Radix Tabs controlled value derives from tabs/selectedTab alone, so a
- * label change never touches tab selection.
- */
-export function draftChainTabLabel(draftName: string, locale: SpaBoot["locale"]): string {
-  return draftName.trim() ? draftName : t(locale, "settings.draftChain");
+const CHAIN_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+export function normalizeChainNameInput(raw: string): string {
+  return raw.toLowerCase();
 }
+
 /**
- * The bot's model chains: the Default chain plus every named one, each edited
- * in place. Bot-scoped — rendered on the bot page, never on the target.
+ * Mirrors the backend `MODEL_CHAIN_NAME_PATTERN` (1–64 chars, leading letter or
+ * digit, trailing hyphens allowed) plus the reserved `default` and duplicate
+ * checks — no stricter 48-char or trailing-hyphen rules.
+ */
+export function validateChainName(
+  name: string,
+  existingNames: readonly string[],
+  locale: SpaBoot["locale"],
+): { ok: boolean; message: string } {
+  if (name.length === 0) return { ok: false, message: t(locale, "settings.chainNameEmpty") };
+  if (name === DEFAULT_CHAIN_NAME) {
+    return { ok: false, message: t(locale, "settings.chainNameReserved") };
+  }
+  if (!CHAIN_NAME_PATTERN.test(name)) {
+    return { ok: false, message: t(locale, "settings.chainNameInvalid") };
+  }
+  if (existingNames.includes(name)) {
+    return { ok: false, message: t(locale, "settings.chainNameDuplicate", { name }) };
+  }
+  return { ok: true, message: t(locale, "settings.chainNameAvailable", { name }) };
+}
+
+/**
+ * The bot's model chains as one unified 3-column row list: Default first
+ * (non-removable), then every named chain with edit/remove. Each row expands
+ * an inline `--surface-inset` model builder; `+ 新建链` toggles the inline
+ * create panel. Bot-scoped — rendered on the bot page, never on the target.
  */
 export function ChainsSection({
   locale,
@@ -954,7 +970,6 @@ export function ChainsSection({
   onRemoveChain,
   notice,
   onOutcome,
-  showDefaultChain = true,
 }: {
   locale: SpaBoot["locale"];
   payload: BotConfigSections;
@@ -964,103 +979,128 @@ export function ChainsSection({
   onRemoveChain: (name: string) => void;
   notice: OpNotice | null;
   onOutcome: (notice: OpNotice) => void;
-  showDefaultChain?: boolean;
 }) {
-  const [selectedTab, setSelectedTab] = useState<string>(
-    showDefaultChain ? DEFAULT_CHAIN_NAME : "",
-  );
   const [draftOpen, setDraftOpen] = useState(false);
   const [draftName, setDraftName] = useState("");
-  const allStoredTabs = modelChainTabs(payload.model_chains);
-  const storedTabs = showDefaultChain
-    ? allStoredTabs
-    : allStoredTabs.filter((tab) => !tab.isDefault);
-  const draft = draftOpen ? DRAFT_CHAIN_TAB : null;
-  const tabs = draft ? [...storedTabs, draft] : storedTabs;
-  const activeTabId =
-    tabs.find((tab) => tab.id === selectedTab)?.id ?? tabs[0]?.id ?? "";
-  const namedTabs = storedTabs.filter((tab) => !tab.isDefault);
-  function openDraft(): void {
-    setDraftOpen(true);
-    setSelectedTab(DRAFT_CHAIN_TAB_ID);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const tabs = modelChainTabs(payload.model_chains);
+  const namedNames = tabs.filter((tab) => !tab.isDefault).map((tab) => tab.id);
+
+  function closeDraft(): void {
+    setDraftOpen(false);
+    setDraftName("");
   }
+  function toggleDraft(): void {
+    if (draftOpen) {
+      closeDraft();
+    } else {
+      setEditingId(null);
+      setDraftName("");
+      setDraftOpen(true);
+    }
+  }
+
   return (
     <FlowSection
       title={t(locale, "settings.modelChains")}
       subtitle={t(locale, "settings.modelChainsCopy")}
     >
-      <div className="flex flex-col gap-6">
-        <Tabs value={activeTabId} onValueChange={setSelectedTab}>
-          <div className="flex items-center gap-2">
-            <SearchableCombobox
-              locale={locale}
-              options={[
-                ...storedTabs.map((tab) => ({
-                  value: tab.id,
-                  label: tab.isDefault ? t(locale, "settings.defaultChain") : tab.id,
-                })),
-                ...(draft
-                  ? [{ value: DRAFT_CHAIN_TAB_ID, label: draftChainTabLabel(draftName, locale) }]
-                  : []),
-              ]}
-              value={activeTabId}
-              onChange={setSelectedTab}
-              ariaLabel={t(locale, "settings.modelChains")}
-              className="w-56 max-w-full"
-            />
-            <Button type="button" variant="outline" size="sm" onClick={openDraft}>
-              <Plus aria-hidden="true" />
-              {t(locale, "settings.addChain")}
-            </Button>
-          </div>
-          {showDefaultChain ? (
-            <TabsContent forceMount value={DEFAULT_CHAIN_NAME} data-default-chain-panel="true">
-              <ChainEditor
+      <div className="flex flex-col gap-4">
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-expanded={draftOpen}
+            onClick={toggleDraft}
+          >
+            <Plus aria-hidden="true" />
+            {draftOpen ? t(locale, "settings.closeNewChain") : t(locale, "settings.addChain")}
+          </Button>
+        </div>
+        {draftOpen ? (
+          <DraftChainPanel
+            locale={locale}
+            groups={groups}
+            name={draftName}
+            existingNames={namedNames}
+            onNameChange={setDraftName}
+            onCreate={onCreateDraft}
+            onOutcome={onOutcome}
+            onDiscard={closeDraft}
+            onCreated={() => closeDraft()}
+          />
+        ) : null}
+        <div className="divide-y divide-(--border-subtle)">
+          {tabs.map((tab) => {
+            const stored = tab.isDefault ? payload.model_chain : tab.chain;
+            const models = splitModelChain(stored).join(" → ");
+            return (
+              <SettingsRow
+                key={tab.id}
                 locale={locale}
-                groups={groups}
-                stored={payload.model_chain}
-                onSave={(chain) => onSettings({ op: "save-chain", model_chain: chain })}
-              />
-            </TabsContent>
-          ) : null}
-          {namedTabs.map((tab) => (
-            <TabsContent key={tab.id} forceMount value={tab.id}>
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <SectionCardTitle>{tab.id}</SectionCardTitle>
-                <Button type="button" variant="destructive" size="sm" onClick={() => onRemoveChain(tab.id)}>
-                  {t(locale, "settings.remove")}
-                </Button>
-              </div>
-              <ChainEditor
-                locale={locale}
-                groups={groups}
-                stored={tab.chain}
-                onSave={(value) => onSettings({ op: "add-chain", name: tab.id, chain: value })}
-              />
-            </TabsContent>
-          ))}
-          {draft ? (
-            <TabsContent forceMount value={DRAFT_CHAIN_TAB_ID}>
-              <DraftChainPanel
-                locale={locale}
-                groups={groups}
-                name={draftName}
-                onNameChange={setDraftName}
-                onCreate={onCreateDraft}
-                onOutcome={onOutcome}
-                onDiscard={() => {
-                  setDraftOpen(false);
-                  setDraftName("");
+                id={`model-chain-${tab.id}`}
+                className="border-b-0"
+                title={tab.isDefault ? t(locale, "settings.defaultChain") : tab.id}
+                description={
+                  tab.isDefault
+                    ? t(locale, "settings.defaultChainRowCopy")
+                    : t(locale, "settings.namedChainRowCopy")
+                }
+                badge={
+                  tab.isDefault ? (
+                    <StatusBadge tone="accent" strength="quiet">
+                      {t(locale, "settings.defaultChainBadge")}
+                    </StatusBadge>
+                  ) : undefined
+                }
+                value={
+                  models.length > 0 ? (
+                    <span className="font-mono break-words">{models}</span>
+                  ) : (
+                    <span className="text-muted-foreground">{t(locale, "settings.chainEmpty")}</span>
+                  )
+                }
+                action={
+                  tab.isDefault ? undefined : (
+                    <Button
+                      type="button"
+                      variant="destructive-outline"
+                      size="sm"
+                      onClick={() => onRemoveChain(tab.id)}
+                    >
+                      {t(locale, "settings.remove")}
+                    </Button>
+                  )
+                }
+                editing={editingId === tab.id}
+                onEdit={() => {
+                  closeDraft();
+                  setEditingId(tab.id);
                 }}
-                onCreated={(created) => {
-                  setDraftOpen(false);
-                  setDraftName("");
-                  setSelectedTab(created);
-                }}
+                onCancel={() => setEditingId(null)}
+                editorActions={false}
+                editor={
+                  <ChainEditor
+                    locale={locale}
+                    groups={groups}
+                    stored={stored}
+                    onCancel={() => setEditingId(null)}
+                    onSave={async (value) => {
+                      const outcome = await onSettings(
+                        tab.isDefault
+                          ? { op: "save-chain", model_chain: value }
+                          : { op: "add-chain", name: tab.id, chain: value },
+                      );
+                      if (outcome.kind === "success") setEditingId(null);
+                      return outcome;
+                    }}
+                  />
+                }
               />
-            </TabsContent>
-          ) : null}
-        </Tabs>
+            );
+          })}
+        </div>
         <NoticeRegion notice={notice} />
       </div>
     </FlowSection>
@@ -1177,30 +1217,18 @@ export function SeatsSection({
   );
 }
 /**
- * The draft chain tab's panel (the shared editor pattern): the
- * full editor inside its own tabpanel — the name field first, then the model
- * builder (the components a named chain's panel uses verbatim). 保存 posts
- * the unchanged op=add-chain with the entered name + built chain; a rejected
- * create — or a create whose awaited background reload failed — renders its
- * error INLINE through ChainEditor's own region (role=
- * alert, inside this panel) and keeps the draft + typed input; only success
- * (POST ok AND reload landed) hands the trimmed stored name back so the real
- * tab is selected, forwarding the saved outcome to the card's region (the
- * panel is about to unmount). 放弃 discards the draft without confirmation
- * (documented; matches the accepted disclosure-discard behavior) — the
- * selection coerces through activeChainTabId once the draft tab is gone. The
- * busy gate covers both triggers while the create POST is in flight, so a
- * discard can never race a resolving save into selecting the created tab.
- * (AD-551): the draft name is controlled — owned by ChainsSection so
- * the tab trigger can mirror it live; this panel only renders and edits it
- * through the name/onNameChange props. The input's maxLength=64 mirrors the
- * server's MODEL_CHAIN_NAME_PATTERN cap (stored ids ≤ 64 chars), so the
- * live tab-strip label can never grow unbounded.
+ * Inline create panel (`--surface-inset`): the name input lowercases live and
+ * keeps the caret position, shows the rule helper and a live validation status,
+ * and gates 保存 on a valid name plus >=1 model. 保存 posts `op: "add-chain"`
+ * via `onCreate`; a failure keeps the typed name and models and surfaces the
+ * error inline through ChainEditor's NoticeRegion. 取消/Esc discards without
+ * submitting.
  */
 export function DraftChainPanel({
   locale,
   groups,
   name,
+  existingNames = [],
   onNameChange,
   onCreate,
   onOutcome,
@@ -1210,6 +1238,7 @@ export function DraftChainPanel({
   locale: SpaBoot["locale"];
   groups: ModelOptionGroup[];
   name: string;
+  existingNames?: readonly string[];
   onNameChange: (name: string) => void;
   onCreate: (fields: Record<string, string>) => Promise<OpNotice>;
   onOutcome: (notice: OpNotice) => void;
@@ -1217,30 +1246,83 @@ export function DraftChainPanel({
   onCreated: (name: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const validation = validateChainName(name, existingNames, locale);
+  const initialModel = groups.flatMap((group) => group.selectors)[0] ?? null;
+  const helperId = "chain-create-name-helper";
+  const validationId = "chain-create-name-validation";
+
+  function handleDiscard(): void {
+    if (!busy) onDiscard();
+  }
+
   return (
-    <div className="flex flex-col gap-3">
-      <label className="flex w-fit flex-col gap-1.5 text-sm font-medium">
-        {t(locale, "settings.chainName")}
+    <div
+      data-slot="chain-create-panel"
+      className="flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-4"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !busy) {
+          event.preventDefault();
+          event.stopPropagation();
+          handleDiscard();
+        }
+      }}
+    >
+      <p className="text-sm font-medium text-(--text-primary)">{t(locale, "settings.newChainTitle")}</p>
+      <div className="flex max-w-md flex-col gap-1.5">
+        <label htmlFor="chain-create-name" className="text-sm font-medium">
+          {t(locale, "settings.chainName")}
+        </label>
         <Input
+          id="chain-create-name"
+          autoFocus
           value={name}
-          onChange={(event) => onNameChange(event.target.value)}
+          onChange={(event) => {
+            const input = event.currentTarget;
+            const start = input.selectionStart;
+            const end = input.selectionEnd;
+            const next = normalizeChainNameInput(input.value);
+            if (next !== input.value) {
+              input.value = next;
+              if (start !== null && end !== null) input.setSelectionRange(start, end);
+            }
+            onNameChange(next);
+          }}
           placeholder={t(locale, "settings.chainNamePlaceholder")}
           autoComplete="off"
           maxLength={64}
-          className="w-64"
+          disabled={busy}
+          aria-invalid={!validation.ok}
+          aria-describedby={`${helperId} ${validationId}`}
         />
-      </label>
+        <p id={helperId} className="text-xs text-muted-foreground">
+          {t(locale, "settings.chainNameRule")}
+        </p>
+        <p
+          id={validationId}
+          role={validation.ok ? "status" : "alert"}
+          className={validation.ok ? "text-xs text-(--tone-success-fg)" : "text-xs text-(--tone-danger-fg)"}
+        >
+          {validation.message}
+        </p>
+      </div>
+      <p className="text-xs text-muted-foreground">{t(locale, "settings.chainModelOrderCopy")}</p>
       <ChainEditor
         locale={locale}
         groups={groups}
-        stored={null}
-        onSave={(value) => {
+        stored={initialModel}
+        requireDirty={false}
+        saveDisabled={!validation.ok}
+        onCancel={handleDiscard}
+        onSave={(chain) => {
+          if (!validation.ok || busy) {
+            return Promise.resolve<OpNotice>({ kind: "error", message: validation.message });
+          }
           setBusy(true);
-          return onCreate({ op: "add-chain", name, chain: value })
+          return onCreate({ op: "add-chain", name, chain })
             .then((outcome) => {
               if (outcome.kind === "success") {
                 onOutcome(outcome);
-                onCreated(name.trim());
+                onCreated(name);
               }
               return outcome;
             })
@@ -1248,11 +1330,6 @@ export function DraftChainPanel({
               setBusy(false);
             });
         }}
-        actions={
-          <Button type="button" variant="outline" size="sm" className="w-20" disabled={busy} onClick={onDiscard}>
-            {t(locale, "settings.discardChain")}
-          </Button>
-        }
       />
     </div>
   );
@@ -1262,13 +1339,17 @@ export function ChainEditor({
   groups,
   stored,
   onSave,
-  actions,
+  onCancel,
+  saveDisabled = false,
+  requireDirty = true,
 }: {
   locale: SpaBoot["locale"];
   groups: ModelOptionGroup[];
   stored: string | null;
   onSave: (chain: string) => Promise<OpNotice>;
-  actions?: ReactNode;
+  onCancel?: () => void;
+  saveDisabled?: boolean;
+  requireDirty?: boolean;
 }) {
   const [chain, setChain] = useState(() => splitModelChain(stored));
   const [pick, setPick] = useState<string | undefined>(undefined);
@@ -1278,18 +1359,23 @@ export function ChainEditor({
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const probeProviders = groups.filter((group) => group.source === "probe");
   const dirty = chain.join(", ") !== splitModelChain(stored).join(", ");
+  const canSave = !busy && !saveDisabled && chain.length > 0 && (!requireDirty || dirty);
   useEffect(() => {
     setChain(splitModelChain(stored));
   }, [stored]);
   function cancel(): void {
     if (busy) return;
+    if (onCancel) {
+      onCancel();
+      return;
+    }
     setChain(splitModelChain(stored));
     setPick(undefined);
     setNotice(null);
     setSavedCopy(null);
   }
   async function save(): Promise<void> {
-    if (busy || !dirty) return;
+    if (!canSave) return;
     setBusy(true);
     signal.start();
     setNotice(null);
@@ -1306,29 +1392,6 @@ export function ChainEditor({
       setBusy(false);
     }
   }
-  const saveButton = (
-    <>
-      {actions === undefined ? (
-        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
-          {t(locale, "common.cancel")}
-        </Button>
-      ) : null}
-      <Button
-        type="button"
-        disabled={busy || !dirty}
-        onClick={() => void save()}
-        status={signal.status === "idle" ? undefined : signal.status}
-      >
-        {t(locale, "common.save")}
-      </Button>
-      <SaveInFlight show={signal.status === "loading"} locale={locale} />
-      {signal.status === "success" && savedCopy !== null ? (
-        <span role="status" className="sr-only">
-          {savedCopy}
-        </span>
-      ) : null}
-    </>
-  );
   return (
     <div className="flex flex-col gap-3">
       {groups.length === 0 ? <p className="text-sm text-muted-foreground">{t(locale, "settings.noVerifiedModels")}</p> : null}
@@ -1353,7 +1416,7 @@ export function ChainEditor({
                   variant="outline"
                   size="icon-sm"
                   aria-label={t(locale, "settings.moveChainUp")}
-                  disabled={index === 0}
+                  disabled={busy || index === 0}
                   onClick={() => setChain(moveChainEntry(chain, index, -1))}
                 >
                   <ChevronUp aria-hidden="true" />
@@ -1363,7 +1426,7 @@ export function ChainEditor({
                   variant="outline"
                   size="icon-sm"
                   aria-label={t(locale, "settings.moveChainDown")}
-                  disabled={index === chain.length - 1}
+                  disabled={busy || index === chain.length - 1}
                   onClick={() => setChain(moveChainEntry(chain, index, 1))}
                 >
                   <ChevronDown aria-hidden="true" />
@@ -1372,6 +1435,7 @@ export function ChainEditor({
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={busy || chain.length <= 1}
                   onClick={() => setChain(chain.filter((_, i) => i !== index))}
                 >
                   {t(locale, "settings.remove")}
@@ -1398,6 +1462,7 @@ export function ChainEditor({
         <Button
           type="button"
           variant="secondary"
+          disabled={busy || !pick}
           onClick={() => {
             if (!pick) return;
             setChain([...chain, pick]);
@@ -1406,8 +1471,23 @@ export function ChainEditor({
         >
           {t(locale, "settings.addToChain")}
         </Button>
-        {saveButton}
-        {actions}
+        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+          {t(locale, "common.cancel")}
+        </Button>
+        <Button
+          type="button"
+          disabled={!canSave}
+          onClick={() => void save()}
+          status={signal.status === "idle" ? undefined : signal.status}
+        >
+          {t(locale, "common.save")}
+        </Button>
+        <SaveInFlight show={signal.status === "loading"} locale={locale} />
+        {signal.status === "success" && savedCopy !== null ? (
+          <span role="status" className="sr-only">
+            {savedCopy}
+          </span>
+        ) : null}
       </div>
       <NoticeRegion notice={notice} />
     </div>

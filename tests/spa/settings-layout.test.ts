@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
@@ -26,7 +26,8 @@ import {
   RuntimeHarnessEditor,
   SeatsSection,
   SettingsView,
-  draftChainTabLabel,
+  normalizeChainNameInput,
+  validateChainName,
   githubAppSettingsUrl,
   reviewDepthOptions,
 } from "../../src/spa/pages/SettingsPage";
@@ -657,16 +658,32 @@ describe("add-entry visibility + picker usability at breadth", () => {
   });
 });
 
-describe("model chain tabs", () => {
-  test("Default and named chains are peer shadcn tabs with a coherent selected state", () => {
+describe("unified model chain list", () => {
+  const chainsSlice = () => {
     const source = readSettingsSource();
-    expect(source).toContain('op: "save-chain"');
-    expect(source).toContain('op: "add-chain", name: tab.id, chain: value');
-    expect(source).toContain('op: "remove-chain"');
-    expect(source).toContain("settings.confirmRemoveChainTitle");
+    return source.slice(source.indexOf("function ChainsSection"), source.indexOf("function SeatsSection"));
+  };
+
+  test("ChainsSection renders one FlowSection + SettingsRow list and no chain-picker combobox or tabs", () => {
+    const body = chainsSlice();
+    expect(body).toContain("<FlowSection");
+    expect(body).toContain("settings.modelChains");
+    expect(body).toContain("settings.modelChainsCopy");
+    expect(body).toContain("settings.addChain");
+    expect(body).toContain("<SettingsRow");
+    expect(body).toContain("divide-y divide-(--border-subtle)");
+    expect(body).toContain("<ChainEditor");
+    expect(body).not.toContain("<SearchableCombobox");
+    expect(body).not.toContain("<Tabs");
+    expect(body).not.toContain("TabsContent");
+    expect(body).not.toContain("showDefaultChain");
+    expect(readSettingsSource()).toContain('op: "save-chain"');
+    expect(readSettingsSource()).toContain('op: "add-chain", name: tab.id, chain: value');
+    expect(readSettingsSource()).toContain('op: "remove-chain"');
+    expect(readSettingsSource()).toContain("settings.confirmRemoveChainTitle");
   });
 
-  test("the Default tab never offers remove; add/create copy is dictionary-backed in both locales", () => {
+  test("the Default row never offers remove; row/add copy is dictionary-backed in both locales", () => {
     expect(t("en", "settings.modelChains")).toBe("Model chains");
     expect(t("zh_CN", "settings.modelChains")).toBe("模型链");
     expect(t("en", "settings.modelChainsCopy")).toBe(
@@ -677,137 +694,115 @@ describe("model chain tabs", () => {
     );
     expect(t("en", "settings.defaultChain")).toBe("Default chain");
     expect(t("zh_CN", "settings.defaultChain")).toBe("Default 链");
-  });
-
-  test("forceMount panels stay mounted but inactive ones are visually hidden (keepMounted mechanism)", () => {
-    const tabsSource = readFileSync(join(import.meta.dir, "../../src/design-system/primitives/tabs.tsx"), "utf8");
-    const contentWrapper = tabsSource.slice(tabsSource.indexOf("function TabsContent"));
-    expect(contentWrapper).toContain("data-[state=inactive]:hidden");
+    expect(t("en", "settings.defaultChainBadge")).toBe("Default");
+    expect(t("zh_CN", "settings.defaultChainBadge")).toBe("默认");
   });
 });
 
-describe("chain draft peer tab", () => {
-  test("+ 新建链 opens a draft peer tab: after the named tabs, auto-selected, never two drafts", () => {
-    const source = readSettingsSource();
-    const chainsBody = source.slice(source.indexOf("function ChainsSection"), source.indexOf("function SeatsSection"));
-    expect(chainsBody).toContain("settings.addChain");
-    expect(chainsBody).not.toContain("settings.namedChains");
-    expect(chainsBody).not.toContain("settings.noNamedChains");
-  });
-  test("the draft panel is the editor: name field first, model builder, save/discard, inline failure", () => {
-    const source = readSettingsSource();
-    const panelBody = source.slice(source.indexOf("function DraftChainPanel"), source.indexOf("function ChainEditor"));
-    expect(panelBody).toContain('op: "add-chain", name, chain: value');
-    expect(panelBody).toContain("settings.discardChain");
+describe("chain name rule and live validation helpers", () => {
+  test("normalizeChainNameInput lowercases verbatim", () => {
+    expect(normalizeChainNameInput("Other")).toBe("other");
+    expect(normalizeChainNameInput("Fast-Triage")).toBe("fast-triage");
   });
 
-  test("draft copy is dictionary-backed in both locales; the retired disclosure label is gone", () => {
+  test("validateChainName covers empty, invalid, reserved default, duplicate, and the 64-char pattern bounds", () => {
+    expect(validateChainName("", ["deep"], "zh_CN")).toEqual({
+      ok: false,
+      message: t("zh_CN", "settings.chainNameEmpty"),
+    });
+    for (const bad of ["bad_name", "has space", "-lead", "a".repeat(65)]) {
+      const result = validateChainName(bad, [], "en");
+      expect(result.ok).toBe(false);
+      expect(result.message).toBe(t("en", "settings.chainNameInvalid"));
+    }
+    expect(validateChainName("default", [], "en")).toEqual({
+      ok: false,
+      message: t("en", "settings.chainNameReserved"),
+    });
+    expect(validateChainName("deep", ["deep"], "en")).toEqual({
+      ok: false,
+      message: t("en", "settings.chainNameDuplicate", { name: "deep" }),
+    });
+    // Backend MODEL_CHAIN_NAME_PATTERN allows trailing hyphens and 64 chars.
+    expect(validateChainName("fast-triage-", ["deep"], "en").ok).toBe(true);
+    expect(validateChainName("a".repeat(64), ["deep"], "en").ok).toBe(true);
+    expect(validateChainName("fast-triage", ["deep"], "zh_CN")).toEqual({
+      ok: true,
+      message: t("zh_CN", "settings.chainNameAvailable", { name: "fast-triage" }),
+    });
+  });
+
+  test("draft panel copy is dictionary-backed in both locales", () => {
     expect(t("en", "settings.addChain")).toBe("Add chain");
     expect(t("zh_CN", "settings.addChain")).toBe("新建链");
-    expect(t("en", "settings.draftChain")).toBe("New chain");
-    expect(t("zh_CN", "settings.draftChain")).toBe("新链");
-    expect(t("en", "settings.discardChain")).toBe("Discard");
-    expect(t("zh_CN", "settings.discardChain")).toBe("放弃");
     expect(t("en", "settings.chainName")).toBe("Chain name");
     expect(t("zh_CN", "settings.chainName")).toBe("链名称");
-  });
-});
-
-describe("draft tab label live-sync (A2/A3 / AD-551)", () => {
-  const noop = () => {};
-  const panelHtml = (name: string): string =>
-    renderToStaticMarkup(
-      createElement(DraftChainPanel, {
-        locale: "en",
-        groups: [],
-        name,
-        onNameChange: noop,
-        onCreate: () => Promise.resolve({ kind: "error" as const, message: "unused" }),
-        onOutcome: noop,
-        onDiscard: noop,
-        onCreated: noop,
-      }),
+    expect(t("zh_CN", "settings.chainNameRule")).toBe(
+      "仅支持小写字母、数字和连字符，例如 fast-triage；大写字母已自动转为小写",
     );
-
-  test("typing mirrors into the tab label live; empty/whitespace falls back to 新链", () => {
-    expect(draftChainTabLabel("my-chain", "en")).toBe("my-chain");
-    expect(draftChainTabLabel("my-chain", "zh_CN")).toBe("my-chain");
-    expect(draftChainTabLabel(" my-chain ", "en")).toBe(" my-chain ");
-    expect(draftChainTabLabel("", "en")).toBe("New chain");
-    expect(draftChainTabLabel("", "zh_CN")).toBe("新链");
-    expect(draftChainTabLabel("   ", "zh_CN")).toBe("新链");
+    expect(t("en", "settings.chainNameRule")).toContain("fast-triage");
   });
 
-  test("the draft panel is controlled by the lifted name (SSR: the typed value reaches the input)", () => {
+  test("the draft panel is controlled by the lifted name in a --surface-inset create panel", () => {
+    const noop = () => {};
+    const panelHtml = (name: string): string =>
+      renderToStaticMarkup(
+        createElement(DraftChainPanel, {
+          locale: "en",
+          groups: [],
+          name,
+          onNameChange: noop,
+          onCreate: () => Promise.resolve({ kind: "error" as const, message: "unused" }),
+          onOutcome: noop,
+          onDiscard: noop,
+          onCreated: noop,
+        }),
+      );
     expect(panelHtml("my-chain")).toContain('value="my-chain"');
     expect(panelHtml("")).toContain('value=""');
+    expect(panelHtml("my-chain")).toContain('data-slot="chain-create-panel"');
+    expect(panelHtml("my-chain")).toMatch(/max[Ll]ength="64"/);
+    expect(panelHtml("my-chain")).toContain(t("en", "settings.chainNameRule"));
   });
-});
 
-describe("discard inline with the save row (A4/A5 / AD-552)", () => {
-  const noop = () => {};
-  const panelHtml = (): string =>
-    renderToStaticMarkup(
-      createElement(DraftChainPanel, {
-        locale: "en",
-        groups: [],
-        name: "",
-        onNameChange: noop,
-        onCreate: () => Promise.resolve({ kind: "error" as const, message: "unused" }),
-        onOutcome: noop,
-        onDiscard: noop,
-        onCreated: noop,
-      }),
-    );
-
-  test("one control row carries the picker, add, save and the caller's actions", () => {
+  test("the create action row carries picker, add, cancel and save on one wrapping row", () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
     try {
-      win.document.body.innerHTML = panelHtml();
+      win.document.body.innerHTML = renderToStaticMarkup(
+        createElement(DraftChainPanel, {
+          locale: "en",
+          groups: [],
+          name: "",
+          onNameChange: () => {},
+          onCreate: () => Promise.resolve({ kind: "error" as const, message: "unused" }),
+          onOutcome: () => {},
+          onDiscard: () => {},
+          onCreated: () => {},
+        }),
+      );
       const doc = win.document;
       const button = (key: DictionaryKey): DomElement | null =>
         [...doc.querySelectorAll("button")].find((node) => node.textContent === t("en", key)) ?? null;
       const picker = doc.querySelector('input[role="combobox"]');
       const add = button("settings.addToChain");
       const save = button("common.save");
-      const discard = button("settings.discardChain");
+      const cancel = button("common.cancel");
       expect(picker?.getAttribute("aria-label")).toBe(t("en", "settings.modelChainField"));
       expect(add).not.toBeNull();
       expect(save).not.toBeNull();
-      expect(discard).not.toBeNull();
-
-      const editor = doc.body.firstElementChild!;
+      expect(cancel).not.toBeNull();
       const pickerSlot = picker!.closest('[data-slot="searchable-combobox"]')!;
-      expect(pickerSlot).not.toBeNull();
       const row = add!.parentElement!;
-      const controls: DomElement[] = [pickerSlot, add!, save!, discard!];
-      expect(row).not.toBe(editor);
-      expect(editor.contains(row)).toBe(true);
+      const controls: DomElement[] = [pickerSlot, add!, cancel!, save!];
       for (const control of controls) expect(control.parentElement).toBe(row);
-      expect(
-        [...row.children]
-          .filter((child) => !controls.includes(child as DomElement))
-          .map((child) => child.textContent),
-      ).toEqual([t("en", "settings.modelChainField")]);
-
-      const inOrder = [...row.querySelectorAll("*")];
-      const positions = [picker!, add!, save!, discard!].map((control) => inOrder.indexOf(control));
-      expect(positions).toEqual([...positions].sort((a, b) => a - b));
-      expect(new Set(positions).size).toBe(4);
+      expect(row.classList.contains("justify-end")).toBe(true);
+      expect(row.classList.contains("flex-wrap")).toBe(true);
     } finally {
       cleanup();
     }
   });
 
-  test("the discard is visibly styled without hover and carries no confirmation", () => {
-    const html = panelHtml();
-    expect(html).toContain('data-variant="outline"');
-    expect(html).toContain('data-size="sm"');
-    expect(html).toContain("w-20");
-    expect(html).not.toContain("dialog");
-  });
-
-  test("only the draft panel injects a discard; the stored-chain editors carry none", () => {
+  test("BotSettingsView renders the unified list without a chain-picker combobox or open editors in SSR", () => {
     const manage = withLocation("/dashboard/apps/1/bot", () =>
       renderToStaticMarkup(
         createElement(BotSettingsView, {
@@ -820,8 +815,322 @@ describe("discard inline with the save row (A4/A5 / AD-552)", () => {
         }),
       ),
     );
-    expect(manage).toContain(t("en", "common.save"));
-    expect(manage).not.toContain(t("en", "settings.discardChain"));
+    expect(manage).toContain(t("en", "settings.modelChains"));
+    expect(manage).not.toContain(`aria-label="${t("en", "settings.modelChains")}"`);
+    expect(manage).not.toContain('data-slot="tabs-content"');
+    expect(manage).not.toContain('data-slot="settings-row-editor"');
+    expect(manage).toContain(t("en", "settings.defaultChainBadge"));
+  });
+});
+
+describe("ChainsSection inline builders and create flow", () => {
+  const chainGroups = [
+    { provider: "openai", source: "verified" as const, selectors: ["openai/o3", "openai/gpt-4o"] },
+  ];
+
+  async function mountInteractiveChains(options?: { failCreate?: boolean }) {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
+    const host = win.document.createElement("div");
+    win.document.body.appendChild(host);
+    const root = createRoot(host as unknown as Element);
+    const savedSettings: Array<Record<string, string>> = [];
+    const createdDrafts: Array<Record<string, string>> = [];
+    const removedNames: string[] = [];
+    const outcomes: string[] = [];
+
+    function Harness() {
+      const [modelChains, setModelChains] = useState([
+        { name: "deep", chain: "openai/o3, openai/gpt-4o", is_default: false, created_at: "t", updated_at: "t" },
+      ]);
+      const [defaultChain, setDefaultChain] = useState<string | null>("openai/o3, openai/gpt-4o");
+      const payload = {
+        ...detailPayload(),
+        model_chain: defaultChain,
+        model_chains: modelChains,
+        model_role_ids: ["mstar-review-seat"],
+      };
+      return createElement(
+        "div",
+        null,
+        createElement(ChainsSection, {
+          locale: "en",
+          payload,
+          groups: chainGroups,
+          onSettings: async (fields: Record<string, string>) => {
+            savedSettings.push(fields);
+            if (fields.op === "save-chain") setDefaultChain(fields.model_chain ?? null);
+            if (fields.op === "add-chain") {
+              const name = fields.name ?? "";
+              setModelChains((current) => [
+                ...current.filter((entry) => entry.name !== name),
+                { name, chain: fields.chain ?? "", is_default: false, created_at: "t", updated_at: "t" },
+              ]);
+            }
+            return { kind: "success" as const, message: "Saved chain" };
+          },
+          onCreateDraft: async (fields: Record<string, string>) => {
+            createdDrafts.push(fields);
+            if (options?.failCreate) {
+              return { kind: "error" as const, message: "Create refused" };
+            }
+            const name = fields.name ?? "";
+            setModelChains((current) => [
+              ...current,
+              { name, chain: fields.chain ?? "", is_default: false, created_at: "t", updated_at: "t" },
+            ]);
+            return { kind: "success" as const, message: "Created chain" };
+          },
+          onRemoveChain: (name: string) => {
+            removedNames.push(name);
+          },
+          notice: null,
+          onOutcome: (notice: OpNotice) => {
+            outcomes.push(notice.message);
+          },
+        }),
+        createElement(SeatsSection, {
+          locale: "en",
+          payload,
+          onSettings: async () => ({ kind: "success" as const, message: "Roles saved" }),
+        }),
+      );
+    }
+
+    await act(async () => {
+      root.render(createElement(Harness));
+    });
+
+    const buttonsIn = (scope?: ParentNode) =>
+      [...((scope ?? (host as unknown as ParentNode)).querySelectorAll("button"))] as unknown as HTMLButtonElement[];
+    const click = async (node: Element | null | undefined) => {
+      expect(node).not.toBeNull();
+      await act(async () => {
+        (node as unknown as HTMLButtonElement).click();
+      });
+      await act(async () => {});
+    };
+    const buttonByText = (text: string, scope?: ParentNode) =>
+      buttonsIn(scope).find((node) => node.textContent === text);
+    const rowBySetting = (setting: string) =>
+      host.querySelector(`[data-setting="${setting}"]`) as unknown as HTMLElement;
+    const setInput = async (input: HTMLInputElement, value: string, caret?: number) => {
+      const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setter?.call(input, value);
+        if (caret !== undefined) input.setSelectionRange(caret, caret);
+        input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+    };
+
+    return {
+      host,
+      win,
+      click,
+      buttonByText,
+      buttonsIn,
+      rowBySetting,
+      setInput,
+      savedSettings,
+      createdDrafts,
+      removedNames,
+      outcomes,
+      cleanup: async () => {
+        await act(async () => root.unmount());
+        cleanup();
+      },
+    };
+  }
+
+  test("renders Default first (badge, no remove) and named rows (sequence, edit, remove), with no chain-picker combobox or tabs", async () => {
+    const { host, rowBySetting, buttonByText, click, removedNames, cleanup } = await mountInteractiveChains();
+    try {
+      const section = host.querySelectorAll('[data-slot="flow-section"]')[0]!;
+      expect(section.querySelector('[role="tablist"]')).toBeNull();
+      expect(section.querySelector(`input[aria-label="${t("en", "settings.modelChains")}"]`)).toBeNull();
+
+      const rows = section.querySelectorAll('[data-slot="settings-row"]');
+      expect(rows).toHaveLength(2);
+      expect(rows[0]!.getAttribute("data-setting")).toBe("model-chain-default");
+
+      const defaultRow = rowBySetting("model-chain-default");
+      expect(defaultRow.textContent).toContain(t("en", "settings.defaultChain"));
+      expect(defaultRow.textContent).toContain(t("en", "settings.defaultChainBadge"));
+      expect(defaultRow.textContent).toContain("openai/o3 → openai/gpt-4o");
+      expect(buttonByText(t("en", "settings.remove"), defaultRow)).toBeUndefined();
+      expect(defaultRow.querySelector('[data-slot="settings-row-edit"]')).not.toBeNull();
+
+      const namedRow = rowBySetting("model-chain-deep");
+      expect(namedRow.textContent).toContain("deep");
+      expect(namedRow.textContent).toContain("openai/o3 → openai/gpt-4o");
+      expect(buttonByText(t("en", "settings.remove"), namedRow)).toBeDefined();
+      expect(namedRow.querySelector('[data-slot="settings-row-edit"]')).not.toBeNull();
+      expect(host.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+
+      await click(buttonByText(t("en", "settings.remove"), namedRow));
+      expect(removedNames).toEqual(["deep"]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("Default edit saves op=save-chain and named edit saves op=add-chain with name; Esc cancels inline", async () => {
+    const { win, rowBySetting, buttonByText, buttonsIn, click, savedSettings, cleanup } = await mountInteractiveChains();
+    try {
+      await click(rowBySetting("model-chain-deep").querySelector('[data-slot="settings-row-edit"]'));
+      const namedEditor = rowBySetting("model-chain-deep").querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
+      expect(namedEditor).not.toBeNull();
+      expect(namedEditor.className).toContain("bg-(--surface-inset)");
+      expect(namedEditor.querySelector('input[role="combobox"]')).not.toBeNull();
+      const downButtons = buttonsIn(namedEditor).filter(
+        (node) => node.getAttribute("aria-label") === t("en", "settings.moveChainDown"),
+      );
+      await click(downButtons[0]);
+      expect([...namedEditor.querySelectorAll("li .font-mono")].map((n) => n.textContent)).toEqual([
+        "openai/gpt-4o",
+        "openai/o3",
+      ]);
+      await click(buttonByText(t("en", "common.save"), namedEditor));
+      expect(savedSettings).toEqual([
+        { op: "add-chain", name: "deep", chain: "openai/gpt-4o, openai/o3" },
+      ]);
+      expect(rowBySetting("model-chain-deep").querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(rowBySetting("model-chain-deep").textContent).toContain("openai/gpt-4o → openai/o3");
+
+      await click(rowBySetting("model-chain-default").querySelector('[data-slot="settings-row-edit"]'));
+      const defaultEditor = rowBySetting("model-chain-default").querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
+      const defaultDown = buttonsIn(defaultEditor).filter(
+        (node) => node.getAttribute("aria-label") === t("en", "settings.moveChainDown"),
+      );
+      await click(defaultDown[0]);
+      await click(buttonByText(t("en", "common.save"), defaultEditor));
+      expect(savedSettings[1]).toEqual({ op: "save-chain", model_chain: "openai/gpt-4o, openai/o3" });
+      expect(rowBySetting("model-chain-default").textContent).toContain("openai/gpt-4o → openai/o3");
+
+      // Esc inside a reopened builder closes it without a further save.
+      await click(rowBySetting("model-chain-default").querySelector('[data-slot="settings-row-edit"]'));
+      const reopened = rowBySetting("model-chain-default").querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
+      await act(async () => {
+        reopened.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      expect(rowBySetting("model-chain-default").querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(savedSettings).toHaveLength(2);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("+ 新建链 auto-lowercases with caret kept and live-validates empty, invalid, default and duplicate", async () => {
+    const { host, buttonByText, click, setInput, cleanup } = await mountInteractiveChains();
+    try {
+      await click(buttonByText(t("en", "settings.addChain")));
+      const panel = host.querySelector('[data-slot="chain-create-panel"]') as unknown as HTMLElement;
+      expect(panel).not.toBeNull();
+      expect(panel.className).toContain("bg-(--surface-inset)");
+      expect(panel.textContent).toContain(t("en", "settings.chainNameRule"));
+
+      const input = panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement;
+      expect(input.maxLength).toBe(64);
+      const save = buttonByText(t("en", "common.save"), panel)!;
+      const message = () => panel.querySelector("#chain-create-name-validation")!;
+
+      expect(save.disabled).toBe(true);
+      expect(message().getAttribute("role")).toBe("alert");
+      expect(message().textContent).toBe(t("en", "settings.chainNameEmpty"));
+
+      await setInput(input, "OTHer", 3);
+      expect(input.value).toBe("other");
+      expect(input.selectionStart).toBe(3);
+      expect(input.selectionEnd).toBe(3);
+
+      await setInput(input, "bad_name");
+      expect(message().textContent).toBe(t("en", "settings.chainNameInvalid"));
+      expect(save.disabled).toBe(true);
+
+      await setInput(input, "DEFAULT");
+      expect(input.value).toBe("default");
+      expect(message().textContent).toBe(t("en", "settings.chainNameReserved"));
+      expect(save.disabled).toBe(true);
+
+      await setInput(input, "deep");
+      expect(message().textContent).toBe(t("en", "settings.chainNameDuplicate", { name: "deep" }));
+      expect(save.disabled).toBe(true);
+
+      await setInput(input, "Fast-Triage");
+      expect(input.value).toBe("fast-triage");
+      expect(message().getAttribute("role")).toBe("status");
+      expect(save.disabled).toBe(false);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("valid create posts op:add-chain, closes the panel, and syncs both the list and seat options", async () => {
+    const { host, win, buttonByText, click, setInput, createdDrafts, outcomes, cleanup } = await mountInteractiveChains();
+    try {
+      await click(buttonByText(t("en", "settings.addChain")));
+      const panel = host.querySelector('[data-slot="chain-create-panel"]') as unknown as HTMLElement;
+      await setInput(panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement, "Other");
+      expect((panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement).value).toBe("other");
+      await setInput(panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement, "Fast-Triage");
+      await click(buttonByText(t("en", "common.save"), panel));
+
+      expect(createdDrafts).toEqual([{ op: "add-chain", name: "fast-triage", chain: "openai/o3" }]);
+      expect(outcomes).toContain("Created chain");
+      expect(host.querySelector('[data-slot="chain-create-panel"]')).toBeNull();
+      const newRow = host.querySelector('[data-setting="model-chain-fast-triage"]') as unknown as HTMLElement;
+      expect(newRow).not.toBeNull();
+      expect(newRow.textContent).toContain("openai/o3");
+
+      const seatInput = host.querySelector('input[role="combobox"][aria-label="mstar-review-seat"]') as unknown as HTMLInputElement;
+      await act(async () => {
+        seatInput.focus();
+        seatInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }) as unknown as Event);
+        seatInput.click();
+      });
+      const seatOptions = [...win.document.querySelectorAll('[role="option"]')].map((node) => node.textContent);
+      expect(seatOptions).toContain("fast-triage");
+      expect(seatOptions).toContain("deep");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("Esc and Cancel close the create panel without submitting; a failed create keeps draft and input", async () => {
+    const first = await mountInteractiveChains();
+    try {
+      await first.click(first.buttonByText(t("en", "settings.addChain")));
+      let panel = first.host.querySelector('[data-slot="chain-create-panel"]') as unknown as HTMLElement;
+      const nameInput = panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement;
+      await first.setInput(nameInput, "temp-chain");
+      await act(async () => {
+        nameInput.dispatchEvent(new first.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      expect(first.host.querySelector('[data-slot="chain-create-panel"]')).toBeNull();
+      expect(first.createdDrafts).toEqual([]);
+
+      await first.click(first.buttonByText(t("en", "settings.addChain")));
+      panel = first.host.querySelector('[data-slot="chain-create-panel"]') as unknown as HTMLElement;
+      await first.setInput(panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement, "temp-chain");
+      await first.click(first.buttonByText(t("en", "common.cancel"), panel));
+      expect(first.host.querySelector('[data-slot="chain-create-panel"]')).toBeNull();
+      expect(first.createdDrafts).toEqual([]);
+    } finally {
+      await first.cleanup();
+    }
+
+    const failing = await mountInteractiveChains({ failCreate: true });
+    try {
+      await failing.click(failing.buttonByText(t("en", "settings.addChain")));
+      const panel = failing.host.querySelector('[data-slot="chain-create-panel"]') as unknown as HTMLElement;
+      await failing.setInput(panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement, "temp-chain");
+      await failing.click(failing.buttonByText(t("en", "common.save"), panel));
+      expect(failing.createdDrafts).toEqual([{ op: "add-chain", name: "temp-chain", chain: "openai/o3" }]);
+      expect(failing.host.querySelector('[data-slot="chain-create-panel"]')).not.toBeNull();
+      expect((failing.host.querySelector("input#chain-create-name") as unknown as HTMLInputElement).value).toBe("temp-chain");
+      expect(failing.host.querySelector('[data-slot="chain-create-panel"]')!.textContent).toContain("Create refused");
+    } finally {
+      await failing.cleanup();
+    }
   });
 });
 
@@ -893,49 +1202,6 @@ describe("SearchableCombobox chain and model selectors", () => {
     }
   });
 
-  test("chain tab selector is a SearchableCombobox switching the active chain panel", async () => {
-    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
-    const host = win.document.createElement("div");
-    win.document.body.appendChild(host);
-    const root = createRoot(host as unknown as Element);
-    try {
-      await act(async () =>
-        root.render(
-          createElement(ChainsSection, {
-            locale: "en",
-            payload: {
-              ...detailPayload(),
-              model_chain: "openai/o3",
-              model_chains: [
-                { name: "deep", chain: "openai/o3", is_default: false, created_at: "t", updated_at: "t" },
-              ],
-            },
-            groups: [{ provider: "openai", source: "verified", selectors: ["openai/gpt-4o"] }],
-            onSettings: async () => ({ kind: "success" as const, message: "Saved" }),
-            onCreateDraft: async () => ({ kind: "success" as const, message: "Created" }),
-            onRemoveChain: () => {},
-            notice: null,
-            onOutcome: () => {},
-          }),
-        ),
-      );
-      const input = host.querySelector(
-        `input[role="combobox"][aria-label="${t("en", "settings.modelChains")}"]`,
-      ) as HTMLInputElement | null;
-      expect(input).not.toBeNull();
-      expect(input?.value).toBe(t("en", "settings.defaultChain"));
-      await typeInput(win, input!, "deep");
-      await pressKey(win, input!, "ArrowDown");
-      await pressKey(win, input!, "Enter");
-      expect(input?.value).toBe("deep");
-      const panels = host.querySelectorAll('[data-slot="tabs-content"]');
-      expect(panels.length).toBeGreaterThanOrEqual(2);
-      expect(panels[0]?.getAttribute("data-state")).toBe("inactive");
-    } finally {
-      await act(async () => root.unmount());
-      cleanup();
-    }
-  });
 });
 
 describe("seat assignment section", () => {
@@ -1261,7 +1527,9 @@ describe("section-scoped op feedback", () => {
 
   test("the chains 400 renders inside the chains card (user-reported regression pin)", () => {
     const source = readSettingsSource();
-    expect(source).toContain('op: "save-chain", model_chain: chain');
+    expect(source).toContain('op: "save-chain", model_chain: value');
+    const chainsBody = source.slice(source.indexOf("function ChainsSection"), source.indexOf("function SeatsSection"));
+    expect(chainsBody).toContain("<NoticeRegion notice={notice} />");
   });
 
   test("dialog-confirmed ops report into the card that owns the action", () => {

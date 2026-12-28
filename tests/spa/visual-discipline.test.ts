@@ -294,6 +294,16 @@ describe("visual discipline guard", () => {
     expect(boxedClasses).toEqual([]);
   });
 
+  test("ChainsSection uses FlowSection + hairline SettingsRow planes without card boxes or tab shells", () => {
+    const source = readFileSync(join(SPA_DIR, "pages/SettingsPage.tsx"), "utf8");
+    const body = source.slice(source.indexOf("function ChainsSection"), source.indexOf("function SeatsSection"));
+    expect(body).toContain("<FlowSection");
+    expect(body).toContain("<SettingsRow");
+    expect(body).toContain("divide-y divide-(--border-subtle)");
+    expect(body).not.toContain("<SectionCard tier");
+    expect(body).not.toContain("<Tabs");
+  });
+
   test("src/spa sources never reference prefers-color-scheme (Dawn Brass theme comes from data-theme)", () => {
     const hits = SPA_TARGETS.filter((file) =>
       readFileSync(file, "utf8").includes("prefers-color-scheme"),
