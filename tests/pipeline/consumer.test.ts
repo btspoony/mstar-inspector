@@ -2873,7 +2873,7 @@ describe("createReviewConsumer", () => {
         },
         {
           mergeClass: "should-fix",
-          category: AWS_CANARY_KEY + " leak",
+          category: "security",
           file_path: "evil/" + AWS_CANARY_KEY + "/x.ts",
           title: "Exfil",
           body: "clean body",

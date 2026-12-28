@@ -35,7 +35,7 @@ const { createReviewConsumer, createProcessDeps } = await loadConsumer();
 function finding(mergeClass: ReviewFinding["mergeClass"], title: string, body = `\`${title}\` body.`): ReviewFinding {
   return {
     mergeClass,
-    category: "logic",
+    category: "bug",
     file_path: "src/auth.ts",
     line_start: 21,
     line_end: 21,

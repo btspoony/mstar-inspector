@@ -23,7 +23,7 @@ const ENVELOPE = {
   findings: [
     {
       mergeClass: "should-fix",
-      category: "logic",
+      category: "bug",
       file_path: "src/server.ts",
       line_start: 3,
       title: "Null deref risk",

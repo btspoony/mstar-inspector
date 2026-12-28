@@ -52,7 +52,7 @@ export const VALID_OUTPUT: ReviewOutput = {
   findings: [
     {
       mergeClass: "should-fix",
-      category: "logic",
+      category: "bug",
       file_path: "src/auth.ts",
       line_start: 21,
       line_end: 21,
@@ -864,7 +864,7 @@ export const TARGET_ORIGINAL = {
   lineStart: 21,
   lineEnd: 21,
   mergeClass: "should-fix",
-  category: "logic",
+  category: "bug",
   fingerprintHint: "old-fp-1",
 };
 

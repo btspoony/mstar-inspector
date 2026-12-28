@@ -44,7 +44,7 @@ const VALID: ReviewOutput = {
   findings: [
     {
       mergeClass: "should-fix",
-      category: "logic",
+      category: "bug",
       file_path: "src/server.ts",
       line_start: 12,
       line_end: 14,
@@ -266,12 +266,54 @@ describe("parseReviewOutput", () => {
     expect(r.ok).toBe(false);
   });
 
-  test("category is a free string (engine contract), not the M1 enum", () => {
-    for (const category of ["security", "docs", "anything-goes"]) {
+  test("category is the strict engine enum, not the M1 enum", () => {
+    for (const category of ["bug", "security", "perf", "tests", "tech-debt", "migration", "dx", "docs"]) {
       const r = parseReviewOutput(
         JSON.stringify({ ...VALID, findings: [{ ...VALID.findings[0]!, category }] }),
       );
       expect(r.ok).toBe(true);
+    }
+    for (const category of ["logic", "style", "anything-goes", "critical"]) {
+      const r = parseReviewOutput(
+        JSON.stringify({ ...VALID, findings: [{ ...VALID.findings[0]!, category }] }),
+      );
+      expect(r.ok).toBe(false);
+    }
+  });
+
+  test("rejects an unsafe file_path on a finding carrying a category", () => {
+    for (const file_path of ["/abs/auth.ts", "../auth.ts", "src\\auth.ts", "https://example.com/a.ts", "src/au\u0000th.ts"]) {
+      const r = parseReviewOutput(
+        JSON.stringify({ ...VALID, findings: [{ ...VALID.findings[0]!, file_path }] }),
+      );
+      expect(r.ok).toBe(false);
+    }
+  });
+
+  test("accepts and preserves findings[].fix, coverage_notes and truncated_scopes", () => {
+    const extended = {
+      ...VALID,
+      findings: [{ ...VALID.findings[0]!, fix: "```suggestion\nconst user = load();\n```" }],
+      coverage_notes: ["Checked the auth middleware.", "Reviewed migration SQL."],
+      truncated_scopes: ["src/very/large.ts (diff truncated)"],
+    };
+    const r = parseReviewOutput(JSON.stringify(extended));
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.output.findings[0]!.fix).toBe("```suggestion\nconst user = load();\n```");
+      expect(r.output.coverage_notes).toEqual(extended.coverage_notes);
+      expect(r.output.truncated_scopes).toEqual(extended.truncated_scopes);
+    }
+  });
+
+  test("rejects blank coverage_notes entries and blank or multi-line truncated_scopes entries", () => {
+    for (const coverage_notes of [["ok", ""], ["  "], [3]]) {
+      const r = parseReviewOutput(JSON.stringify({ ...VALID, coverage_notes }));
+      expect(r.ok).toBe(false);
+    }
+    for (const truncated_scopes of [[""], ["   "], ["one\ntwo"], ["one\r\ntwo"], [3]]) {
+      const r = parseReviewOutput(JSON.stringify({ ...VALID, truncated_scopes }));
+      expect(r.ok).toBe(false);
     }
   });
 
@@ -711,6 +753,40 @@ describe("clampFindingSizes (qc2 F-003, per-finding byte budgets)", () => {
     const text = "P".repeat(FINDING_BODY_MAX - fence.length - 1) + "\n" + fence;
     expect(text.length).toBe(FINDING_BODY_MAX);
     expect(dropUnsafeFences(text, FINDING_BODY_MAX)).toEqual({ text, dropped: false });
+  });
+
+  test("clamps an oversized fix to FINDING_BODY_MAX and leaves the other fields intact", () => {
+    const output = {
+      ...base,
+      findings: [{ ...finding("t", "b"), fix: "F".repeat(FINDING_BODY_MAX + 100) }],
+    };
+    const clamped = clampFindingSizes(output);
+    expect(clamped.findings[0]!.fix).toHaveLength(FINDING_BODY_MAX);
+    expect(clamped.findings[0]!.fix!.endsWith("…")).toBe(true);
+    expect(clamped.findings[0]!.title).toBe("t");
+    expect(clamped.findings[0]!.body).toBe("b");
+  });
+
+  test("clamps an unsafe fence in fix without breaking the rest of the finding", () => {
+    const prose = "F".repeat(1500);
+    const fence = ["```suggestion", "C".repeat(800), "```"].join("\n");
+    const output = {
+      ...base,
+      findings: [{ ...finding("t", "b"), fix: prose + "\n\n" + fence }],
+    };
+    const clamped = clampFindingSizes(output);
+    expect(clamped.findings[0]!.fix).not.toContain("```");
+    expect(clamped.findings[0]!.fix).toContain(prose);
+    expect(clamped.findings[0]!.title).toBe("t");
+    expect(clamped.findings[0]!.body).toBe("b");
+  });
+
+  test("leaves findings without fix unchanged", () => {
+    const output = { ...base, findings: [finding("t", "b")] };
+    const clamped = clampFindingSizes({ ...output, findings: [{ ...finding("t", "b"), fix: "ok" }] });
+    expect(clamped.findings[0]!.fix).toBe("ok");
+    expect(Object.hasOwn(clamped.findings[0]!, "fix")).toBe(true);
+    expect(Object.hasOwn(clampFindingSizes(output).findings[0]!, "fix")).toBe(false);
   });
 });
 

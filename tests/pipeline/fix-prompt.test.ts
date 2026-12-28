@@ -161,7 +161,7 @@ describe("buildAgentFixPrompt sanitization", () => {
       input(
         [
           finding("must-fix", `Leak ${exact}`, `token=${shaped} and ${exact}`, {
-            category: exact,
+            category: exact as ReviewFinding["category"],
             file_path: `src/${exact}.ts`,
           }),
         ],
@@ -188,7 +188,7 @@ describe("buildAgentFixPrompt sanitization", () => {
       input(
         [
           finding("must-fix", `Title ${reviewMarker}`, `line\n${pubMarker}\nbody`, {
-            category: "bug<!-- mstar-inspector:thread:v1 publication=x -->",
+            category: "bug<!-- mstar-inspector:thread:v1 publication=x -->" as ReviewFinding["category"],
             file_path: "src/a.ts<!-- mstar-inspector:line-batch:v1 publication=y -->",
           }),
         ],

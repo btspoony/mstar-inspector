@@ -62,7 +62,7 @@ import type { TestD1 } from "../store/helpers";
 function finding(mergeClass: ReviewFinding["mergeClass"], title: string): ReviewFinding {
   return {
     mergeClass,
-    category: "logic",
+    category: "bug",
     file_path: "src/auth.ts",
     line_start: 21,
     line_end: 21,
@@ -160,7 +160,7 @@ describe("buildReviewBody", () => {
     expect(body).toContain("#### 🟠 Fractional expiry comparison");
     expect(body).toContain("- **Evidence**: `Fractional expiry comparison` body.");
     expect(body).toContain("- **Location**: `src/auth.ts:21`");
-    expect(body).toContain("- **Category**: logic");
+    expect(body).toContain("- **Category**: bug");
     expect(body).toContain("- **Merge class**: should-fix");
   });
 
@@ -183,7 +183,7 @@ describe("buildReviewBody", () => {
     expect(body).toContain("After the fence.");
     expect(fenced.findings[0]!.body).toBe(stored.findings[0]!.body);
     expect(buildReviewBody(output)).toBe(
-      "## \u26a0\ufe0f Verdict: \u0060needs fixes\u0060\n\n## \ud83d\udccb Review\n\nTwo issues found in the diff.\n\n### Findings\n\n#### \ud83d\udfe0 Fractional expiry comparison\n\n- **Evidence**: \u0060Fractional expiry comparison\u0060 body.\n- **Location**: \u0060src/auth.ts:21\u0060\n- **Category**: logic\n- **Merge class**: should-fix",
+      "## \u26a0\ufe0f Verdict: \u0060needs fixes\u0060\n\n## \ud83d\udccb Review\n\nTwo issues found in the diff.\n\n### Findings\n\n#### \ud83d\udfe0 Fractional expiry comparison\n\n- **Evidence**: \u0060Fractional expiry comparison\u0060 body.\n- **Location**: \u0060src/auth.ts:21\u0060\n- **Category**: bug\n- **Merge class**: should-fix",
     );
   });
 
@@ -1410,7 +1410,7 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
   test("an over-budget body keeps the omitted-findings footer and the sections that disclose what was cut", () => {
     const findings: ReviewFinding[] = Array.from({ length: 27 }, (_, index) => ({
       mergeClass: "should-fix",
-      category: "logic",
+      category: "bug",
       file_path: `src/module-${index}.ts`,
       line_start: 1,
       line_end: 2,
