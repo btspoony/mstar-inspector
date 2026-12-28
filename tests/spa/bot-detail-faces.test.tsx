@@ -10,6 +10,7 @@
  *              config face, and nothing at all for the consumer.
  */
 import { describe, expect, test } from "bun:test";
+import type { Element as DomElement, HTMLElement as DomHTMLElement, Window } from "happy-dom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { t } from "../../src/i18n";
@@ -110,10 +111,37 @@ async function mountBot(
   const { win, cleanup } = installDom("https://worker.local/dashboard/acme/bots/bot-1");
   const realFetch = globalThis.fetch;
   const calls: string[] = [];
+  const settingsPosts: Array<Record<string, string>> = [];
   let currentPayload = payload;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     calls.push(url);
+    if (url.endsWith("/review-bots/bot-1/settings") && init?.method === "POST") {
+      const fields = Object.fromEntries(new URLSearchParams(String(init.body ?? "")).entries());
+      settingsPosts.push(fields);
+      if (fields.op === "save-chain" && fields.name === undefined) {
+        const overview = currentPayload.overview as Record<string, unknown> | undefined;
+        currentPayload = {
+          ...currentPayload,
+          model_chain: fields.model_chain ?? null,
+          overview: overview ? { ...overview, default_chain: fields.model_chain ?? null } : overview,
+        };
+      }
+      return Response.json({ ok: true });
+    }
+    if (url.endsWith("/api/review-bots/bot-1/profile") && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+      const app = currentPayload.app as Record<string, unknown>;
+      currentPayload = {
+        ...currentPayload,
+        app: {
+          ...app,
+          name: body.name ?? app.name,
+          description: body.description === undefined ? app.description : body.description,
+        },
+      };
+      return Response.json({ ok: true });
+    }
     if (onPricingSave !== undefined && url.endsWith("/api/review-bots/bot-1/pricing") && init?.method === "PATCH") {
       const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
       currentPayload = onPricingSave(body);
@@ -142,6 +170,7 @@ async function mountBot(
     win,
     container,
     calls,
+    settingsPosts,
     text: () => container.textContent ?? "",
     async close() {
       await act(async () => root.unmount());
@@ -152,6 +181,27 @@ async function mountBot(
 }
 
 const NO_RP = /\bRP\b/;
+
+async function openRowEditor(container: DomElement, title: string): Promise<HTMLElement> {
+  const row = [...container.querySelectorAll('[data-slot="settings-row"]')].find(
+    (node) => node.querySelector("h3")?.textContent === title,
+  );
+  expect(row, `settings row ${title}`).toBeDefined();
+  const edit = row!.querySelector('[data-slot="settings-row-edit"]') as unknown as DomHTMLElement | null;
+  expect(edit, `edit button on ${title}`).not.toBeNull();
+  await act(async () => edit!.click());
+  const editor = row!.querySelector('[data-slot="settings-row-editor"]');
+  expect(editor, `open editor on ${title}`).not.toBeNull();
+  return editor as unknown as HTMLElement;
+}
+
+function typeInput(win: Window, input: Element, value: string): Promise<void> {
+  return act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+}
 
 function multiplierSurfaces(container: Element): { band: string; capability: string[] } {
   const band = container.querySelector('[data-slot="metric-band"]')?.textContent ?? "";
@@ -203,6 +253,7 @@ describe("the owner face", () => {
   test("an unshared owner sees the multiplier ×1 disabled with the shared-only note", async () => {
     const face = await mountBot(botPayload());
     try {
+      await openRowEditor(face.container, t("en", "botDetail.share.multiplier"));
       const input = face.container.querySelector(
         `input[aria-label="${t("en", "botDetail.share.multiplier")}"]`,
       ) as HTMLInputElement | null;
@@ -225,6 +276,7 @@ describe("the owner face", () => {
     });
     const face = await mountBot(priced);
     try {
+      await openRowEditor(face.container, t("en", "botDetail.share.multiplier"));
       const text = face.text();
       const capability = text.split(t("en", "bots.fieldMultiplier"));
       // Header metric + capability line both read ×1, never ×3.
@@ -249,6 +301,7 @@ describe("the owner face", () => {
     });
     const face = await mountBot(shared3);
     try {
+      await openRowEditor(face.container, t("en", "botDetail.share.multiplier"));
       const input = face.container.querySelector(
         `input[aria-label="${t("en", "botDetail.share.multiplier")}"]`,
       ) as HTMLInputElement | null;
@@ -278,7 +331,8 @@ describe("the owner face", () => {
       },
     );
     try {
-      const input = face.container.querySelector(
+      const editor = await openRowEditor(face.container, t("en", "botDetail.share.multiplier"));
+      const input = editor.querySelector(
         `input[aria-label="${t("en", "botDetail.share.multiplier")}"]`,
       ) as unknown as HTMLInputElement;
       expect(input.disabled).toBe(false);
@@ -287,13 +341,8 @@ describe("the owner face", () => {
       expect(initial.band).toContain(`${t("en", "bots.fieldMultiplier")}×0.6`);
       expect(initial.capability).toEqual([`${t("en", "bots.fieldMultiplier")}: ×0.6`]);
 
-      await act(async () => {
-        const setter = Object.getOwnPropertyDescriptor(face.win.HTMLInputElement.prototype, "value")?.set;
-        setter?.call(input, "3");
-        input.dispatchEvent(new face.win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-      const sectionRoot = input.parentElement?.parentElement ?? (face.container as unknown as Element);
-      const save = [...sectionRoot.querySelectorAll("button")].find(
+      await typeInput(face.win, input, "3");
+      const save = [...editor.querySelectorAll("button")].find(
         (node) => node.textContent === t("en", "common.save"),
       ) as HTMLButtonElement | undefined;
       expect(save).toBeDefined();
@@ -304,7 +353,10 @@ describe("the owner face", () => {
       expect(updated.band).toContain(`${t("en", "bots.fieldMultiplier")}×3`);
       expect(updated.band).not.toContain("×0.6");
       expect(updated.capability).toEqual([`${t("en", "bots.fieldMultiplier")}: ×3`]);
-      expect(input.value).toBe("3");
+      const reopened = await openRowEditor(face.container, t("en", "botDetail.share.multiplier"));
+      expect(
+        (reopened.querySelector(`input[aria-label="${t("en", "botDetail.share.multiplier")}"]`) as unknown as HTMLInputElement).value,
+      ).toBe("3");
     } finally {
       await face.close();
     }
@@ -316,6 +368,7 @@ describe("the owner face", () => {
     });
     const face = await mountBot(shared);
     try {
+      await openRowEditor(face.container, t("en", "botDetail.share.multiplier"));
       const input = face.container.querySelector(
         `input[aria-label="${t("en", "botDetail.share.multiplier")}"]`,
       ) as HTMLInputElement | null;
@@ -362,28 +415,100 @@ describe("the identity default chain strip", () => {
     }
   });
 
-  test("the keyboard-accessible edit affordance opens the config tab and focuses the chain editor", async () => {
-    const face = await mountBot(botPayload(), { openConfig: false });
+  test("the top default chain expands an inline editor and saves model_chain without switching tabs", async () => {
+    const base = botPayload();
+    const chain = "openai/gpt-5, anthropic/claude";
+    const face = await mountBot(
+      {
+        ...base,
+        model_chain: chain,
+        overview: { ...(base.overview as Record<string, unknown>), default_chain: chain },
+      },
+      { openConfig: false },
+    );
     try {
-      const edit = [...face.container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "botDetail.editDefaultChain"),
-      ) as HTMLButtonElement | undefined;
-      expect(edit).toBeDefined();
-      edit?.focus();
-      expect(face.win.document.activeElement === (edit as unknown)).toBe(true);
-      await act(async () => {
-        edit?.click();
-      });
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
-
-      const configTab = [...face.container.querySelectorAll('[role="tab"]')].find(
-        (tab) => tab.textContent === t("en", "botDetail.tab.config"),
+      const strip = face.container.querySelector('[data-slot="bot-default-chain"]') as unknown as HTMLElement;
+      expect(strip).not.toBeNull();
+      expect(strip.querySelector('[data-slot="bot-default-chain-value"]')?.textContent).toBe(
+        "openai/gpt-5 → anthropic/claude",
       );
-      expect(configTab?.getAttribute("aria-selected")).toBe("true");
-      const editor = face.container.querySelector('[data-slot="bot-chains-editor"]');
+      expect(strip.querySelector('[data-slot="settings-row"]')).not.toBeNull();
+      expect(strip.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(strip.querySelectorAll("input, select, [role='combobox']")).toHaveLength(0);
+
+      const edit = strip.querySelector('[data-slot="settings-row-edit"]') as HTMLButtonElement;
+      expect(edit).not.toBeNull();
+      await act(async () => edit.click());
+      const editor = strip.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
       expect(editor).not.toBeNull();
-      expect(face.win.document.activeElement === (editor as unknown)).toBe(true);
-      expect(editor?.textContent).toContain(t("en", "settings.defaultChain"));
+      // Inline editing happens in place: the config tab was never switched on.
+      const overviewTab = [...face.container.querySelectorAll('[role="tab"]')].find(
+        (tab) => tab.textContent === t("en", "botDetail.tab.overview"),
+      );
+      expect(overviewTab?.getAttribute("aria-selected")).toBe("true");
+
+      const down = editor.querySelector(
+        `button[aria-label="${t("en", "settings.moveChainDown")}"]`,
+      ) as HTMLButtonElement;
+      expect(down).not.toBeNull();
+      await act(async () => down.click());
+
+      const save = [...editor.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "common.save"),
+      ) as HTMLButtonElement;
+      expect(save).toBeDefined();
+      await act(async () => save.click());
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      expect(face.settingsPosts).toContainEqual({
+        op: "save-chain",
+        model_chain: "anthropic/claude, openai/gpt-5",
+      });
+      expect(strip.querySelector('[data-slot="bot-default-chain-value"]')?.textContent).toBe(
+        "anthropic/claude → openai/gpt-5",
+      );
+      expect(strip.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+    } finally {
+      await face.close();
+    }
+  });
+
+  test("bot scalar settings render unified settings-row summaries without flat inputs and edit inline", async () => {
+    const face = await mountBot(
+      botPayload({
+        app: { ...(botPayload().app as Record<string, unknown>), scope: "shared", multiplier: 2, monthly_rp: 12340 },
+      }),
+    );
+    try {
+      for (const title of [
+        t("en", "botDetail.identity.name"),
+        t("en", "botDetail.identity.description"),
+        t("en", "botDetail.share.switch"),
+        t("en", "botDetail.share.multiplier"),
+        t("en", "botDetail.share.monthlyCap"),
+      ]) {
+        const row = [...face.container.querySelectorAll('[data-slot="settings-row"]')].find(
+          (node) => node.querySelector("h3")?.textContent === title,
+        );
+        expect(row, `summary row for ${title}`).toBeDefined();
+        expect(row!.querySelector('[data-slot="settings-row-value"]')?.textContent).toBeTruthy();
+        expect(row!.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+        expect(row!.querySelectorAll("input, textarea, select")).toHaveLength(0);
+      }
+
+      const nameEditor = await openRowEditor(face.container, t("en", "botDetail.identity.name"));
+      const nameInput = nameEditor.querySelector("input") as HTMLInputElement;
+      expect(nameInput.value).toBe("Team bot");
+      await typeInput(face.win, nameInput, "Renamed bot");
+      const nameSave = [...nameEditor.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "common.save"),
+      ) as HTMLButtonElement;
+      await act(async () => nameSave.click());
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      const nameRow = [...face.container.querySelectorAll('[data-slot="settings-row"]')].find(
+        (node) => node.querySelector("h3")?.textContent === t("en", "botDetail.identity.name"),
+      )!;
+      expect(nameRow.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Renamed bot");
     } finally {
       await face.close();
     }
@@ -396,6 +521,8 @@ describe("the identity default chain strip", () => {
       expect(value?.textContent).toBe("anthropic/claude");
       expect(face.text().split("anthropic/claude").length - 1).toBe(1);
       expect(face.text()).not.toContain(t("en", "botDetail.editDefaultChain"));
+      const strip = face.container.querySelector('[data-slot="bot-default-chain"]');
+      expect(strip?.querySelector('[data-slot="settings-row-edit"]')).toBeNull();
     } finally {
       await face.close();
     }
@@ -552,7 +679,8 @@ describe("the archived faces", () => {
       // The config face is a read-only fieldset: sections visible, controls locked.
       const fieldset = face.container.querySelector("fieldset[disabled]");
       expect(fieldset).not.toBeNull();
-      expect(fieldset?.querySelector(`input[aria-label="${t("en", "botDetail.identity.name")}"]`)).not.toBeNull();
+      expect(fieldset?.querySelector('[data-setting="bot-profile-name"]')).not.toBeNull();
+      expect(fieldset?.querySelectorAll('[data-slot="settings-row-editor"]')).toHaveLength(0);
       // 概览 stays readable.
       expect(text).toContain(t("en", "botDetail.usage.title"));
       expect(text).toContain("1.24 Credits");
@@ -600,10 +728,18 @@ describe("a confirmed archive whose re-read fails", () => {
       botPayload({ app: { ...(botPayload().app as Record<string, unknown>), scope: "shared", multiplier: 2 } }),
     );
     try {
-      const labels = [...face.container.querySelectorAll("button")].map((button) => button.textContent);
-      // 基本信息, 共享与定价, quota overrides, model chain and seats each
-      // carry their own save, spelled by the generic key in both dictionaries.
-      expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(5);
+      // Scalar rows keep Save inside their inline editors until opened; the
+      // labels they do render on Save are the generic key in both dictionaries.
+      const scalarRows = [...face.container.querySelectorAll('[data-setting="bot-profile-name"], [data-setting="bot-profile-description"], [data-setting="bot-pricing-multiplier"], [data-setting="bot-pricing-cap"]')];
+      expect(scalarRows).toHaveLength(4);
+      for (const row of scalarRows) {
+        expect(row.querySelectorAll("input, textarea")).toHaveLength(0);
+        const labels = [...row.querySelectorAll("button")].map((button) => button.textContent);
+        expect(labels.filter((label) => label === t("en", "common.save"))).toHaveLength(0);
+      }
+      const editor = await openRowEditor(face.container, t("en", "botDetail.identity.name"));
+      const saveLabels = [...editor.querySelectorAll("button")].map((button) => button.textContent);
+      expect(saveLabels).toContain(t("en", "common.save"));
       expect(t("zh_CN", "common.save").length).toBeGreaterThan(0);
     } finally {
       await face.close();
@@ -686,7 +822,8 @@ describe("a confirmed archive whose re-read fails", () => {
       expect(archivedWritten).toBe(true);
       const fieldset = container.querySelector("fieldset[disabled]");
       expect(fieldset).not.toBeNull();
-      expect(fieldset?.querySelector(`input[aria-label="${t("en", "botDetail.identity.name")}"]`)).not.toBeNull();
+      expect(fieldset?.querySelector('[data-setting="bot-profile-name"]')).not.toBeNull();
+      expect(fieldset?.querySelectorAll('[data-slot="settings-row-editor"]')).toHaveLength(0);
       expect(container.textContent).not.toContain(t("en", "botDetail.archive.open"));
       expect(container.textContent).toContain(t("en", "botDetail.archive.staleAfterArchive"));
     } finally {
@@ -750,7 +887,8 @@ describe("a confirmed restore whose re-read fails", () => {
       expect(lastArchived === false).toBe(true);
       const fieldset = container.querySelector("fieldset[disabled]");
       expect(fieldset).not.toBeNull();
-      expect(fieldset?.querySelector(`input[aria-label="${t("en", "botDetail.identity.name")}"]`)).not.toBeNull();
+      expect(fieldset?.querySelector('[data-setting="bot-profile-name"]')).not.toBeNull();
+      expect(fieldset?.querySelectorAll('[data-slot="settings-row-editor"]')).toHaveLength(0);
       expect(container.textContent).toContain(t("en", "botDetail.archive.lockedNotice"));
       // The failure is stated with a refresh path, the same as the archive mirror.
       expect(container.textContent).toContain(t("en", "botDetail.archive.staleAfterArchive"));

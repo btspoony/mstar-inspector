@@ -256,45 +256,45 @@ function ProviderGroupCard({
 
   return (
     <GroupCard>
-      <GroupCardHeader
-        title={group.label}
-        badge={<StatusBadge tone={aggregate.tone}>{t(locale, aggregate.label)}</StatusBadge>}
-        summary={t(
-          locale,
-          group.summary.total === 1 ? "settings.providers.summaryOne" : "settings.providers.summary",
-          group.summary,
-        )}
-        actions={
-          <div className="flex flex-wrap items-center gap-(--spacing-2)">
-            <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={onAddKey}>
-              {t(locale, "settings.addKey")}
-            </Button>
-            {group.declaration === null ? null : (
+      <div data-slot="providers-summary">
+        <GroupCardHeader
+          title={group.label}
+          badge={<StatusBadge tone={aggregate.tone}>{t(locale, aggregate.label)}</StatusBadge>}
+          summary={t(locale, "settings.providers.activeKeys", { count: group.keys.length })}
+          actions={
+            <div className="flex flex-wrap items-center gap-(--spacing-2)">
+              <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={onAddKey}>
+                {t(locale, "settings.providers.addKeyCta")}
+              </Button>
+              {group.declaration === null ? null : (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => onPending({ kind: "remove-custom", providerId: group.providerId })}
+                >
+                  {t(locale, "settings.remove")}
+                </Button>
+              )}
               <Button
                 type="button"
-                variant="destructive"
+                variant="outline"
                 size="sm"
-                onClick={() => onPending({ kind: "remove-custom", providerId: group.providerId })}
+                data-slot="providers-manage"
+                aria-expanded={keysOpen}
+                aria-controls={keysId}
+                onClick={() => setKeysOpen((open) => !open)}
               >
-                {t(locale, "settings.remove")}
+                {t(locale, keysOpen ? "settings.providers.collapse" : "settings.providers.manage")}
               </Button>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              aria-expanded={keysOpen}
-              aria-controls={keysId}
-              onClick={() => setKeysOpen((open) => !open)}
-            >
-              {t(locale, keysOpen ? "settings.providers.hideKeys" : "settings.providers.manageKeys")}
-            </Button>
-          </div>
-        }
-      />
+            </div>
+          }
+        />
+      </div>
       <GroupCardBody>
         <NoticeRegion notice={removeNotice} />
-        <div id={keysId} hidden={!keysOpen}>
+        {keysOpen ? (
+          <div id={keysId} data-slot="providers-keys">
           {group.keys.length === 0 ? (
             <p className="rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-3.5 text-sm text-muted-foreground">
               {t(locale, "settings.providers.empty")}
@@ -380,7 +380,8 @@ function ProviderGroupCard({
               })}
             </ListRowGroup>
           )}
-        </div>
+          </div>
+        ) : null}
         {meta ? (
           <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-(--border-subtle) pt-3 text-xs text-muted-foreground">
             <span className="font-mono">{meta.api}</span>

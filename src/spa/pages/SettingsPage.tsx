@@ -649,13 +649,16 @@ export function RuntimeHarnessEditor({
   onSettings: (fields: Record<string, string>) => Promise<OpNotice>;
 }) {
   const stored = payload.app.sandbox_image_id;
+  const [currentId, setCurrentId] = useState(stored);
   const [selected, setSelected] = useState(stored);
+  const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const dirty = selected !== stored;
   useEffect(() => {
+    setCurrentId(payload.app.sandbox_image_id);
     setSelected(payload.app.sandbox_image_id);
   }, [payload.app.sandbox_image_id]);
   function cancel(): void {
@@ -663,6 +666,7 @@ export function RuntimeHarnessEditor({
     setSelected(stored);
     setNotice(null);
     setSavedCopy(null);
+    setEditing(false);
   }
   async function save(): Promise<void> {
     if (busy || !dirty) return;
@@ -672,8 +676,10 @@ export function RuntimeHarnessEditor({
     try {
       const outcome = await onSettings({ op: "save-sandbox-image", sandbox_image_id: selected });
       if (outcome.kind === "success") {
+        setCurrentId(selected);
         setSavedCopy(outcome.message);
         signal.succeed();
+        setEditing(false);
       } else {
         setNotice(outcome);
         if (outcome.kind === "error") signal.fail();
@@ -683,49 +689,62 @@ export function RuntimeHarnessEditor({
     }
   }
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="w-fit max-w-xs">
-          <Select
-            value={selected}
-            onValueChange={(value) => {
-              setSelected(value);
-              setNotice(null);
-              setSavedCopy(null);
-            }}
-          >
-            <SelectTrigger aria-label={t(locale, "settings.runtimeHarness")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {payload.sandbox_images.map((image) => (
-                <SelectItem key={image.id} value={image.id}>
-                  {image.id}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+    <SettingsRow
+      locale={locale}
+      id="runtime-harness"
+      title={t(locale, "settings.runtimeHarness")}
+      description={t(locale, "settings.runtimeHarnessCopy")}
+      value={currentId}
+      editing={editing}
+      onEdit={() => {
+        setSelected(stored);
+        setNotice(null);
+        setSavedCopy(null);
+        setEditing(true);
+      }}
+      onCancel={cancel}
+      statusMessage={savedCopy}
+      editorActions={false}
+      editor={
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-fit max-w-xs">
+              <Select
+                value={selected}
+                onValueChange={(value) => {
+                  setSelected(value);
+                  setNotice(null);
+                }}
+              >
+                <SelectTrigger aria-label={t(locale, "settings.runtimeHarness")}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {payload.sandbox_images.map((image) => (
+                    <SelectItem key={image.id} value={image.id}>
+                      {image.id}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+              {t(locale, "common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              disabled={busy || !dirty}
+              onClick={() => void save()}
+              status={signal.status === "idle" ? undefined : signal.status}
+            >
+              {t(locale, "common.save")}
+            </Button>
+            <SaveInFlight show={signal.status === "loading"} locale={locale} />
+          </div>
+          <NoticeRegion notice={notice} />
         </div>
-        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
-          {t(locale, "common.cancel")}
-        </Button>
-        <Button
-          type="button"
-          disabled={busy || !dirty}
-          onClick={() => void save()}
-          status={signal.status === "idle" ? undefined : signal.status}
-        >
-          {t(locale, "common.save")}
-        </Button>
-        <SaveInFlight show={signal.status === "loading"} locale={locale} />
-        {signal.status === "success" && savedCopy !== null ? (
-          <span role="status" className="sr-only">
-            {savedCopy}
-          </span>
-        ) : null}
-      </div>
-      <NoticeRegion notice={notice} />
-    </div>
+      }
+    />
   );
 }
 /**
@@ -1242,7 +1261,7 @@ export function DraftChainPanel({
     </div>
   );
 }
-function ChainEditor({
+export function ChainEditor({
   locale,
   groups,
   stored,

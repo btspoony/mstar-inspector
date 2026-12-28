@@ -1217,6 +1217,16 @@ describe("section-scoped op feedback", () => {
         act(async () => {
           save().dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
         });
+      const openRow = async () => {
+        const edit = [...container.querySelectorAll("button")].find(
+          (node) => node.getAttribute("data-slot") === "settings-row-edit",
+        ) as unknown as HTMLButtonElement;
+        expect(edit).toBeDefined();
+        await act(async () => {
+          edit.click();
+        });
+      };
+      await openRow();
       const pick = async (label: string) => {
         const trigger = container.querySelector('[role="combobox"]')!;
         await act(async () => {
@@ -1243,6 +1253,7 @@ describe("section-scoped op feedback", () => {
       await act(async () => {
         cancel().dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
       });
+      await openRow();
       expect(save().disabled).toBe(true);
       await pick("omp");
       expect(save().disabled).toBe(false);
@@ -1260,6 +1271,7 @@ describe("section-scoped op feedback", () => {
       expect(alert()).toBeUndefined();
       await act(async () => settle?.({ kind: "success", message: "Changes saved." }));
       expect(container.querySelector('[role="status"]')?.textContent).toBe("Changes saved.");
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("omp");
 
       await act(async () => root.unmount());
     } finally {

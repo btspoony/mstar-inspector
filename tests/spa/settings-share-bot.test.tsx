@@ -121,6 +121,20 @@ async function mount(
     });
   };
 
+  const openRow = async (title: string): Promise<HTMLElement> => {
+    const row = [...container.querySelectorAll('[data-slot="settings-row"]')].find(
+      (node) => node.querySelector("h3")?.textContent === title,
+    );
+    if (row === undefined) throw new Error(`settings row missing: ${title}`);
+    if (row.querySelector('[data-slot="settings-row-editor"]') === null) {
+      const editButton = row.querySelector('[data-slot="settings-row-edit"]') as unknown as Element | null;
+      await click(editButton);
+    }
+    const editor = row.querySelector('[data-slot="settings-row-editor"]');
+    if (editor === null) throw new Error(`editor did not open: ${title}`);
+    return editor as unknown as HTMLElement;
+  };
+
   return {
     win,
     container,
@@ -129,6 +143,8 @@ async function mount(
     buttonWith,
     dialog,
     click,
+    openRow,
+    saveIn: (scope: Element) => buttonWith(t(locale, "common.save"), scope as unknown as HTMLElement),
     scopeCalls: () => sent.filter((row) => row.path.endsWith("/scope")),
     cleanup: async () => {
       await act(async () => root.unmount());
@@ -233,14 +249,35 @@ describe("the bot page's share switch", () => {
     }
   });
 
+  test("pricing scalar settings are summary rows with values and no flat inputs until edited", async () => {
+    const view = await mount({
+      rp_per_credit: 1000,
+      app: { ...payload().app, scope: "shared", multiplier: 2, monthly_rp: 12340 },
+    });
+    try {
+      const rows = [...view.container.querySelectorAll('[data-slot="settings-row"]')];
+      expect(rows.length).toBeGreaterThanOrEqual(3);
+      for (const row of rows) {
+        expect(row.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+        expect(row.querySelectorAll("input, textarea")).toHaveLength(0);
+        expect(row.querySelector('[data-slot="settings-row-value"]')?.textContent).toBeTruthy();
+      }
+      const text = view.container.textContent ?? "";
+      expect(text).toContain("12.34 Credits");
+    } finally {
+      await view.cleanup();
+    }
+  });
+
   test("an unshared save sends the ceiling alone — the inert multiplier is omitted", async () => {
     const view = await mount();
     try {
-      const capInput = view.container.querySelector(
+      const editor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = editor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, capInput, "12");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(editor));
 
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([{ path: expect.any(String), method: "PATCH", body: { monthly_rp: 12000 } }]);
@@ -257,6 +294,7 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", monthly_rp: 1234 },
     });
     try {
+      await fractional.openRow(t(locale, "botDetail.share.monthlyCap"));
       const capInput = fractional.container.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
@@ -270,6 +308,7 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", monthly_rp: 12000 },
     });
     try {
+      await integral.openRow(t(locale, "botDetail.share.monthlyCap"));
       const capInput = integral.container.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
@@ -282,11 +321,12 @@ describe("the bot page's share switch", () => {
   test("the ceiling converts at the served rate, not a guessed 1,000", async () => {
     const view = await mount({ rp_per_credit: 500 });
     try {
-      const capInput = view.container.querySelector(
+      const editor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = editor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, capInput, "3");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(editor));
 
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing.at(0)?.body).toEqual({ monthly_rp: 1500 });
@@ -305,11 +345,12 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", multiplier: 2, monthly_rp: 1234 },
     });
     try {
-      const multiplier = view.container.querySelector(
+      const editor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+      const multiplier = editor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, multiplier, "5");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(editor));
 
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([{ path: expect.any(String), method: "PATCH", body: { multiplier: 5 } }]);
@@ -326,15 +367,17 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", multiplier: 2, monthly_rp: 4 },
     });
     try {
-      const capInput = view.container.querySelector(
+      const capEditor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = capEditor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       expect(capInput?.value).toBe("0.00");
-      const multiplier = view.container.querySelector(
+      const multEditor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+      const multiplier = multEditor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, multiplier, "3");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(multEditor));
 
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([{ path: expect.any(String), method: "PATCH", body: { multiplier: 3 } }]);
@@ -355,11 +398,12 @@ describe("the bot page's share switch", () => {
       false,
     );
     try {
-      const capInput = view.container.querySelector(
+      const capEditor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = capEditor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, capInput, "20");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(capEditor));
 
       let pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([{ path: expect.any(String), method: "PATCH", body: { monthly_rp: 20000 } }]);
@@ -368,11 +412,12 @@ describe("the bot page's share switch", () => {
 
       // Editing only the multiplier now must not resurrect the ceiling: the
       // save is refused outright and nothing is sent.
-      const multiplier = view.container.querySelector(
+      const multEditor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+      const multiplier = multEditor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, multiplier, "5");
-      const save = view.buttonWith(t(locale, "common.save")) as unknown as HTMLButtonElement | null;
+      const save = view.saveIn(multEditor) as HTMLButtonElement | null;
       expect(save?.disabled).toBe(true);
       await view.click(save);
 
@@ -393,11 +438,12 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", multiplier: 2, monthly_rp: 1234 },
     });
     try {
-      const capInput = view.container.querySelector(
+      const capEditor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = capEditor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, capInput, "20");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(capEditor));
 
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([{ path: expect.any(String), method: "PATCH", body: { monthly_rp: 20000 } }]);
@@ -416,11 +462,12 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", multiplier: 0.001, monthly_rp: 1234 },
     });
     try {
-      const capInput = view.container.querySelector(
+      const capEditor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = capEditor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, capInput, "20");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(capEditor));
 
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([{ path: expect.any(String), method: "PATCH", body: { monthly_rp: 20000 } }]);
@@ -436,7 +483,8 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", multiplier: 2, monthly_rp: 1234 },
     });
     try {
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      const editor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+      await view.click(view.saveIn(editor));
 
       expect(view.sent.filter((row) => row.path.endsWith("/pricing"))).toEqual([]);
       expect(String(view.container.textContent)).toContain(t(locale, "botSettings.nothingToSave"));
@@ -463,14 +511,15 @@ describe("the bot page's share switch", () => {
       { rp_per_credit: 1000, app: { ...payload().app, scope: "shared", multiplier: 5, monthly_rp: 1234 } },
     );
     try {
-      const multiplier = view.container.querySelector(
+      const editor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+      const multiplier = editor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, multiplier, "5");
       // Dispatch the click without awaiting the handler: its PATCH is gated.
       await act(async () => {
         view
-          .buttonWith(t(locale, "common.save"))
+          .saveIn(editor)
           ?.dispatchEvent(
             new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }) as unknown as Event,
           );
@@ -480,13 +529,14 @@ describe("the bot page's share switch", () => {
 
       await typeInto(view.win, multiplier, "7");
       release();
-      await act(async () => {});
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
       expect(view.reloads).toHaveLength(1);
       expect(String(view.container.textContent)).toContain(t(locale, "settings.changesSaved"));
       // The newer draft survived the landing and is still the field's text.
       expect(multiplier.value).toBe("7");
 
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      const reopened = await view.openRow(t(locale, "botDetail.share.multiplier"));
+      await view.click(view.saveIn(reopened));
       pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([
         { path: expect.any(String), method: "PATCH", body: { multiplier: 5 } },
@@ -500,11 +550,12 @@ describe("the bot page's share switch", () => {
   test("a bad multiplier names the multiplier, not the ceiling integer", async () => {
     const view = await mount({ app: { ...payload().app, scope: "shared", multiplier: 2 } });
     try {
-      const input = view.container.querySelector(
+      const editor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+      const input = editor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, input, "0");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(editor));
 
       const rendered = String(view.container.textContent);
       const invalid = t(locale, "botDetail.share.multiplierInvalid");
@@ -520,6 +571,7 @@ describe("the bot page's share switch", () => {
   test("the multiplier input carries the 0.01–10 attributes and a visible range hint", async () => {
     const view = await mount({ app: { ...payload().app, scope: "shared", multiplier: 2 } });
     try {
+      await view.openRow(t(locale, "botDetail.share.multiplier"));
       const input = view.container.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
       ) as unknown as HTMLInputElement;
@@ -538,18 +590,23 @@ describe("the bot page's share switch", () => {
   test("a multiplier outside 0.01–10 is refused before any request, while the bounds save", async () => {
     const view = await mount({ app: { ...payload().app, scope: "shared", multiplier: 2 } });
     try {
-      const input = view.container.querySelector(
-        `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
-      ) as unknown as HTMLInputElement;
       for (const value of ["0.009", "10.01"]) {
+        const editor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+        const input = editor.querySelector(
+          `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
+        ) as unknown as HTMLInputElement;
         await typeInto(view.win, input, value);
-        await view.click(view.buttonWith(t(locale, "common.save")));
+        await view.click(view.saveIn(editor));
         expect(view.sent.filter((row) => row.path.endsWith("/pricing")), value).toEqual([]);
         expect(String(view.container.textContent)).toContain(t(locale, "botDetail.share.multiplierInvalid"));
       }
       for (const value of ["0.01", "10"]) {
+        const editor = await view.openRow(t(locale, "botDetail.share.multiplier"));
+        const input = editor.querySelector(
+          `input[aria-label="${t(locale, "botDetail.share.multiplier")}"]`,
+        ) as unknown as HTMLInputElement;
         await typeInto(view.win, input, value);
-        await view.click(view.buttonWith(t(locale, "common.save")));
+        await view.click(view.saveIn(editor));
       }
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([
@@ -570,6 +627,7 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", monthly_rp: 1_100_000_000 },
     });
     try {
+      await view.openRow(t(locale, "botDetail.share.monthlyCap"));
       const capInput = view.container.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
@@ -585,11 +643,12 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", monthly_rp: 1_100_000_000 },
     });
     try {
-      const capInput = view.container.querySelector(
+      const editor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = editor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, capInput, "");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(editor));
 
       const pricing = view.sent.filter((row) => row.path.endsWith("/pricing"));
       expect(pricing).toEqual([{ path: expect.any(String), method: "PATCH", body: { monthly_rp: null } }]);
@@ -604,14 +663,33 @@ describe("the bot page's share switch", () => {
       app: { ...payload().app, scope: "shared", monthly_rp: 1234 },
     });
     try {
-      const capInput = view.container.querySelector(
+      const editor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = editor.querySelector(
         `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
       ) as unknown as HTMLInputElement;
       await typeInto(view.win, capInput, "1000001");
-      await view.click(view.buttonWith(t(locale, "common.save")));
+      await view.click(view.saveIn(editor));
 
       expect(view.sent.filter((row) => row.path.endsWith("/pricing"))).toEqual([]);
       expect(String(view.container.textContent)).toContain(t(locale, "bots.overrideInvalid"));
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("a refused pricing PATCH keeps the row editor open and names saveFailed", async () => {
+    const view = await mount({}, 400, "{}");
+    try {
+      const editor = await view.openRow(t(locale, "botDetail.share.monthlyCap"));
+      const capInput = editor.querySelector(
+        `input[aria-label="${t(locale, "botDetail.share.monthlyCap")}"]`,
+      ) as unknown as HTMLInputElement;
+      await typeInto(view.win, capInput, "12");
+      await view.click(view.saveIn(editor));
+      await act(async () => {});
+      expect(view.sent.filter((row) => row.path.endsWith("/pricing"))).toHaveLength(1);
+      expect(String(view.container.textContent)).toContain(t(locale, "common.saveFailed"));
+      expect(view.buttonWith(t(locale, "common.save"), editor as unknown as HTMLElement)).not.toBeNull();
     } finally {
       await view.cleanup();
     }

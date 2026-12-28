@@ -132,17 +132,57 @@ const groupHeaderOf = (html: string, label: string): string => {
   return group.slice(0, body);
 };
 
+async function renderExpanded(
+  payload: SettingsManagePayload & ProviderManagementPayload,
+  locale: Locale = "en",
+): Promise<string> {
+  const { win, cleanup } = installDom("http://localhost/dashboard/ws/settings");
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(ProvidersSection, {
+          locale,
+          base: "/dashboard/acme",
+          payload,
+          onVerify: async () => ({ kind: "success" as const, message: "" }),
+          onSettings: async () => ({ kind: "success" as const, message: "" }),
+          onPending: () => {},
+          notice: null,
+          removeOutcome: null,
+          onOutcome: () => {},
+          onReload: async () => {},
+        }),
+      );
+    });
+    const toggles = [...container.querySelectorAll('[data-slot="providers-manage"]')];
+    expect(toggles.length).toBeGreaterThan(0);
+    for (const toggle of toggles) {
+      await act(async () => {
+        (toggle as unknown as HTMLButtonElement).click();
+      });
+    }
+    return container.innerHTML;
+  } finally {
+    await act(async () => root.unmount());
+    cleanup();
+  }
+}
+
 describe("grouping (AC-1)", () => {
-  test("three keys of one provider render one group, the title once, three key rows", () => {
-    const html = render(
-      managePayload({
-        provider_catalog: [catalogEntry("commandcode", "builtin")],
-        keys: [keyRow("commandcode", "a"), keyRow("commandcode", "b"), keyRow("commandcode", "c")],
-      }),
-    );
+  test("three keys of one provider render one collapsed group summary and three key rows after 管理", async () => {
+    const payload = managePayload({
+      provider_catalog: [catalogEntry("commandcode", "builtin")],
+      keys: [keyRow("commandcode", "a"), keyRow("commandcode", "b"), keyRow("commandcode", "c")],
+    });
+    const html = render(payload);
     expect(html.split('data-slot="group-card"').length - 1).toBe(1);
     expect(html.split("commandcode label").length - 1).toBe(1);
-    expect(rowsOf(html)).toHaveLength(3);
+    expect(html).toContain('data-slot="providers-summary"');
+    expect(rowsOf(html)).toHaveLength(0);
+    expect(rowsOf(await renderExpanded(payload))).toHaveLength(3);
   });
 
   test("a catalog entry with neither a key nor a declaration renders no group", () => {
@@ -161,9 +201,9 @@ describe("status label and timestamp (AC-10, AC-11)", () => {
   ] as const;
 
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`each row carries exactly one locale status label (${locale})`, () => {
+    test(`each row carries exactly one locale status label (${locale})`, async () => {
       for (const { status, verifiedAt, updatedAt } of cases) {
-        const html = render(
+        const html = await renderExpanded(
           managePayload({
             keys: [
               keyRow("p", "1", {
@@ -248,47 +288,57 @@ describe("aggregate provider status and tier badge removal", () => {
 });
 
 describe("per-key disclosure", () => {
-  test("keys disclosure is collapsed by default with aria-expanded and aria-controls, and per-key actions leave the header", () => {
+  test("each provider is collapsed by default to a summary row with status, active keys, + 添加 Key and 管理", () => {
     const html = render(
       managePayload({
         provider_catalog: [catalogEntry("workers-ai", "template", { usage_probe: true })],
-        keys: [keyRow("workers-ai", "a", { verifiedStatus: "ok" }), keyRow("workers-ai", "b")],
+        keys: [
+          keyRow("workers-ai", "a", { verifiedStatus: "ok" }),
+          keyRow("workers-ai", "b", { verifiedStatus: "ok" }),
+        ],
       }),
     );
+    expect(t("zh_CN", "settings.providers.manage")).toBe("管理");
+    expect(t("zh_CN", "settings.providers.addKeyCta")).toBe("+ 添加 Key");
+    expect(html).toContain('data-slot="providers-summary"');
+    expect(rowsOf(html)).toHaveLength(0);
+    expect(html).not.toContain('data-slot="providers-keys"');
     const header = groupHeaderOf(html, "workers-ai label");
+    expect(header).toContain('data-slot="providers-manage"');
     expect(header).toContain('aria-expanded="false"');
-    expect(header).toContain(`>${t("en", "settings.providers.manageKeys")}</button>`);
-    expect(header).toContain(`>${t("en", "settings.addKey")}</button>`);
+    expect(header).toContain(`>${t("en", "settings.providers.manage")}</button>`);
+    expect(header).toContain(`>${t("en", "settings.providers.addKeyCta")}</button>`);
+    expect(header).toContain(t("en", "settings.providers.activeKeys", { count: 2 }));
+    expect(header.split('data-slot="status-badge"').length - 1).toBe(1);
     expect(header).not.toContain(`>${t("en", "settings.remove")}</button>`);
     expect(header).not.toContain(`>${t("en", "settings.providers.usage.action")}</button>`);
-
-    const keysId = header.match(/aria-controls="([^"]+)"/)?.[1];
-    expect(keysId).toBeDefined();
-    const regionAt = html.indexOf(`id="${keysId}"`);
-    expect(regionAt).toBeGreaterThan(-1);
-    expect(html.slice(regionAt, html.indexOf(">", regionAt))).toContain("hidden");
   });
 
-  test("expanding the disclosure reveals each key's status, time and Usage/Remove actions; collapsing hides them", async () => {
+  test("管理 expands only that provider's single-key list with Usage/Remove preserved and toggles closed again", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws/settings");
     try {
       const container = win.document.createElement("div");
       win.document.body.appendChild(container);
       const root = createRoot(container as unknown as Element);
       const pendingActions: string[] = [];
+      const verified: Array<Record<string, string>> = [];
       await act(async () => {
         root.render(
           createElement(ProvidersSection, {
             locale: "en" as const,
             base: "/dashboard/acme",
             payload: managePayload({
-              provider_catalog: [catalogEntry("workers-ai", "template", { usage_probe: true })],
+              provider_catalog: [
+                catalogEntry("workers-ai", "template", { usage_probe: true }),
+                catalogEntry("anthropic", "builtin"),
+              ],
               keys: [
                 keyRow("workers-ai", "a", { verifiedStatus: "ok", verifiedAt: "2026-10-30T09:00:00.000Z", updatedAt: "2026-10-30T09:00:00.000Z" }),
                 keyRow("workers-ai", "b", { verifiedStatus: "reachable", updatedAt: "2026-10-30T08:00:00.000Z" }),
+                keyRow("anthropic", "c", { verifiedStatus: "ok" }),
               ],
             }),
-            onVerify: async () => ({ kind: "success" as const, message: "" }),
+            onVerify: async (fields) => { verified.push(fields); return { kind: "success" as const, message: "" }; },
             onSettings: async () => ({ kind: "success" as const, message: "" }),
             onPending: (action) => { pendingActions.push(action.kind); },
             notice: null,
@@ -299,26 +349,27 @@ describe("per-key disclosure", () => {
         );
       });
 
-      const toggle = [...container.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "settings.providers.manageKeys"),
-      );
-      if (!(toggle instanceof win.HTMLElement)) throw new Error("manage keys control is missing");
-      const regionId = toggle.getAttribute("aria-controls");
-      expect(regionId).toBeTruthy();
-      const region = regionId === null ? null : (container.querySelector(`#${regionId}`) as HTMLDivElement | null);
-      expect(region).not.toBeNull();
-      expect(region?.hasAttribute("hidden")).toBe(true);
-      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      const groups = [...container.querySelectorAll('[data-slot="group-card"]')];
+      expect(groups).toHaveLength(2);
+      expect(container.querySelector('[data-slot="providers-keys"]')).toBeNull();
+      const manageOf = (group: (typeof groups)[number]): HTMLButtonElement =>
+        group.querySelector('[data-slot="providers-manage"]') as unknown as HTMLButtonElement;
 
-      await act(async () => {
-        toggle.click();
-      });
+      // Expand the second provider only: the first stays collapsed.
+      await act(async () => manageOf(groups[1]!).click());
+      expect(manageOf(groups[1]!).getAttribute("aria-expanded")).toBe("true");
+      expect(manageOf(groups[1]!).textContent).toBe(t("en", "settings.providers.collapse"));
+      expect(groups[0]!.querySelector('[data-slot="providers-keys"]')).toBeNull();
+      expect(groups[1]!.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
 
-      expect(toggle.getAttribute("aria-expanded")).toBe("true");
-      expect(region?.hasAttribute("hidden")).toBe(false);
-      expect(toggle.textContent).toBe(t("en", "settings.providers.hideKeys"));
-      const rows = [...(region?.querySelectorAll('[data-slot="list-row"]') ?? [])];
-      expect(rows).toHaveLength(2);
+      // Expand the first provider independently: both stay open independently.
+      await act(async () => manageOf(groups[0]!).click());
+      expect(groups[0]!.querySelectorAll('[data-slot="list-row"]')).toHaveLength(2);
+      expect(groups[1]!.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
+
+      const region = groups[0]!.querySelector('[data-slot="providers-keys"]')!;
+      expect(region.id).toBe(manageOf(groups[0]!).getAttribute("aria-controls") ?? "");
+      const rows = [...region.querySelectorAll('[data-slot="list-row"]')];
       for (const row of rows) {
         expect(row.querySelector('[data-slot="list-row-status"]')).not.toBeNull();
         expect(row.querySelector('[data-slot="list-row-meta"]')).not.toBeNull();
@@ -328,23 +379,43 @@ describe("per-key disclosure", () => {
           t("en", "settings.remove"),
         ]);
       }
-      const removeButtons = [...(region?.querySelectorAll("button") ?? [])].filter(
+      const removeButtons = [...region.querySelectorAll("button")].filter(
         (button) => button.textContent === t("en", "settings.remove"),
       );
-      await act(async () => {
-        removeButtons[1]?.click();
-      });
+      await act(async () => removeButtons[1]?.click());
       expect(pendingActions).toEqual(["remove-key"]);
 
-      await act(async () => {
-        toggle.click();
-      });
-      expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(region?.hasAttribute("hidden")).toBe(true);
+      // Collapse the first again while the second stays open.
+      await act(async () => manageOf(groups[0]!).click());
+      expect(manageOf(groups[0]!).getAttribute("aria-expanded")).toBe("false");
+      expect(groups[0]!.querySelector('[data-slot="providers-keys"]')).toBeNull();
+      expect(groups[1]!.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
 
+      // + 添加 Key opens the verify-and-add dialog from the summary row and verifies the key.
+      const addKeyButton = [...groups[0]!.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "settings.providers.addKeyCta"),
+      ) as unknown as HTMLButtonElement | undefined;
+      expect(addKeyButton).toBeDefined();
+      await act(async () => addKeyButton!.click());
+      await act(async () => {});
+      const dialog = win.document.querySelector('[role="dialog"]') as HTMLElement | null;
+      expect(dialog).not.toBeNull();
+      expect(dialog?.textContent).toContain(t("en", "settings.providers.addKeyTo", { label: "workers-ai label" }));
+      const keyInput = dialog?.querySelector("input") as HTMLInputElement | null;
+      expect(keyInput).not.toBeNull();
       await act(async () => {
-        root.unmount();
+        const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+        setter?.call(keyInput, "sk-test-secret-key-1234");
+        keyInput?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
       });
+      const submit = [...(dialog?.querySelectorAll("button") ?? [])].find(
+        (button) => button.getAttribute("type") === "submit",
+      );
+      await act(async () => submit?.click());
+      await act(async () => {});
+      expect(verified).toEqual([{ provider: "workers-ai", key: "sk-test-secret-key-1234" }]);
+
+      await act(async () => root.unmount());
     } finally {
       cleanup();
     }
@@ -352,12 +423,12 @@ describe("per-key disclosure", () => {
 });
 
 describe("declaration group with no key", () => {
-  test("renders the empty state instead of an empty row container", () => {
-    const html = render(
-      managePayload({
-        custom_providers: [{ provider_id: "my-gateway", base_url: "https://gw.test/v1", api: "openai-completions", model_ids: [] }],
-      }),
-    );
+  test("renders the empty state inside the expanded key list instead of an empty row container", async () => {
+    const payload = managePayload({
+      custom_providers: [{ provider_id: "my-gateway", base_url: "https://gw.test/v1", api: "openai-completions", model_ids: [] }],
+    });
+    expect(render(payload)).not.toContain(t("en", "settings.providers.empty"));
+    const html = await renderExpanded(payload);
     expect(html).toContain(t("en", "settings.providers.empty"));
     expect(html).not.toContain('data-slot="list-row-group"');
     expect(rowsOf(html)).toHaveLength(0);
@@ -390,7 +461,7 @@ describe("endpoint meta-line disclosure (AC-20 / I-000208)", () => {
       }),
     );
     const group = groupOf(html, "workers-ai label");
-    expect(group).toContain("1 key ·");
+    expect(group).toContain(t("en", "settings.providers.activeKeys", { count: 1 }));
     expect(group).not.toContain("1 keys");
     expect(group).toContain("1 model");
     expect(group).not.toContain("1 models");
@@ -622,8 +693,8 @@ describe("model picker trigger", () => {
 });
 
 describe("remove routes stay intact", () => {
-  test("a key row keeps its per-key remove control and a declaration keeps its card-level one", () => {
-    const html = render(
+  test("a key row keeps its per-key remove control and a declaration keeps its card-level one", async () => {
+    const html = await renderExpanded(
       managePayload({
         keys: [keyRow("p", "a")],
         custom_providers: [{ provider_id: "p", base_url: "https://gw.test/v1", api: "openai-completions", model_ids: [] }],

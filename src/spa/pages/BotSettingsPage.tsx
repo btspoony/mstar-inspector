@@ -11,8 +11,10 @@ import {
   DialogTitle,
   FlowSection,
   Input,
+  StatusBadge,
 } from "@design-system";
-import { creditAmount } from "./credits";
+import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
+import { creditAmount, effectiveMultiplier } from "./credits";
 import { LoadingNotice, NoticeRegion, PageNotice, type NoticeKind, type OpNotice } from "./PageNotice";
 import { isBotMultiplier, isRpCeiling, isStoredRpCeiling } from "../../contracts/rp-limits";
 import { patchJson, postForm } from "../api";
@@ -80,7 +82,6 @@ export function BotPricingSection({
   const drafts = useRef({ cap, multiplier: String(app.multiplier ?? 1) });
   const [busy, setBusy] = useState(false);
   const [stale, setStale] = useState(false);
-  const [notice, setNotice] = useState<OpNotice | null>(null);
   const [shareNotice, setShareNotice] = useState<OpNotice | null>(null);
   const [pending, setPending] = useState<PendingAction | null>(null);
   useEffect(() => {
@@ -115,56 +116,57 @@ export function BotPricingSection({
       message: t(locale, scope === "shared" ? "botSettings.shareSaved" : "botSettings.unshareSaved"),
     };
   }
-  async function savePricing(): Promise<void> {
-    if (busy || stale) return;
-    const submittedCap = edited.current.cap ? cap : null;
-    const submittedMultiplier = shared && edited.current.multiplier ? multiplier : null;
-    const capValue = submittedCap === null ? undefined : parseCreditsInput(submittedCap, rate);
-    if (capValue === "invalid") {
-      setNotice({ kind: "error", message: t(locale, "bots.overrideInvalid") });
-      return;
-    }
-    let nextMultiplier: number | undefined;
-    if (submittedMultiplier !== null) {
-      nextMultiplier = Number(submittedMultiplier);
-      if (!isBotMultiplier(nextMultiplier)) {
-        setNotice({ kind: "error", message: t(locale, "botDetail.share.multiplierInvalid") });
-        return;
-      }
-    }
-    if (nextMultiplier === undefined && capValue === undefined) {
-      setNotice({ kind: "warn", message: t(locale, "botSettings.nothingToSave") });
-      return;
-    }
+  async function finishPricingSave(
+    field: "multiplier" | "cap",
+    submitted: string,
+    body: Record<string, number | null>,
+  ): Promise<SettingsRowSaveResult> {
     setBusy(true);
-    setNotice(null);
     try {
-      const { status } = await patchJson(`${botApiPath}/pricing`, {
-        ...(nextMultiplier === undefined ? {} : { multiplier: nextMultiplier }),
-        ...(capValue === undefined ? {} : { monthly_rp: capValue }),
-      });
+      const { status } = await patchJson(`${botApiPath}/pricing`, body);
       if (status < 200 || status >= 300) {
-        setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
-        return;
+        return { ok: false, message: t(locale, "common.saveFailed") };
       }
-      if (submittedCap !== null && drafts.current.cap === submittedCap) edited.current.cap = false;
-      if (submittedMultiplier !== null && drafts.current.multiplier === submittedMultiplier) {
-        edited.current.multiplier = false;
+      if (field === "multiplier") {
+        if (drafts.current.multiplier === submitted) edited.current.multiplier = false;
+      } else if (drafts.current.cap === submitted) {
+        edited.current.cap = false;
       }
       const reloaded = await onReload();
-      if (reloaded) {
-        setNotice({ kind: "success", message: t(locale, "settings.changesSaved") });
-      } else {
-        setStale(true);
-        setNotice(
-          { kind: "warn", message: `${t(locale, "settings.changesSaved")} ${t(locale, "bots.staleAfterSave")}` },
-        );
-      }
+      if (!reloaded) setStale(true);
+      return {
+        ok: true,
+        message: reloaded
+          ? t(locale, "settings.changesSaved")
+          : `${t(locale, "settings.changesSaved")} ${t(locale, "bots.staleAfterSave")}`,
+      };
     } catch {
-      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
+      return { ok: false, message: t(locale, "common.saveFailed") };
     } finally {
       setBusy(false);
     }
+  }
+  async function saveMultiplier(): Promise<SettingsRowSaveResult> {
+    if (stale) return { ok: false, message: t(locale, "bots.staleAfterSave") };
+    if (!shared || !edited.current.multiplier) {
+      return { ok: false, message: t(locale, "botSettings.nothingToSave") };
+    }
+    const submitted = multiplier;
+    const nextMultiplier = Number(submitted);
+    if (!isBotMultiplier(nextMultiplier)) {
+      return { ok: false, message: t(locale, "botDetail.share.multiplierInvalid") };
+    }
+    return finishPricingSave("multiplier", submitted, { multiplier: nextMultiplier });
+  }
+  async function saveCap(): Promise<SettingsRowSaveResult> {
+    if (stale) return { ok: false, message: t(locale, "bots.staleAfterSave") };
+    const submitted = edited.current.cap ? cap : null;
+    const capValue = submitted === null ? undefined : parseCreditsInput(submitted, rate);
+    if (capValue === "invalid") return { ok: false, message: t(locale, "bots.overrideInvalid") };
+    if (submitted === null || capValue === undefined) {
+      return { ok: false, message: t(locale, "botSettings.nothingToSave") };
+    }
+    return finishPricingSave("cap", submitted, { monthly_rp: capValue });
   }
   async function onConfirm(): Promise<void> {
     if (!pending || busy) return;
@@ -184,74 +186,110 @@ export function BotPricingSection({
   return (
     <>
       <FlowSection title={t(locale, "botDetail.share.title")}>
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col">
           {payload.can_manage && payload.official_workspace === true ? (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-sm">{t(locale, "botDetail.share.switch")}</span>
-              <Button
-                type="button"
-                role="switch"
-                aria-checked={shared}
-                variant={shared ? "destructive-outline" : "secondary"}
-                onClick={() => setPending({ kind: shared ? "unshare" : "share" })}
-              >
-                {t(locale, shared ? "botSettings.unshareAction" : "botSettings.shareAction")}
-              </Button>
-            </div>
-          ) : null}
-          <NoticeRegion notice={shareNotice} />
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="text-muted-foreground">{t(locale, "botDetail.share.multiplier")}</span>
-            <Input
-              aria-label={t(locale, "botDetail.share.multiplier")}
-              inputMode="decimal"
-              min="0.01"
-              max="10"
-              step="0.01"
-              className="w-32"
-              disabled={!shared}
-              value={shared ? multiplier : "1"}
-              onChange={(event) => {
-                setMultiplier(event.target.value);
-                drafts.current.multiplier = event.target.value;
-                edited.current.multiplier = true;
-              }}
-            />
-            <span className="text-xs text-muted-foreground">{t(locale, "botDetail.share.multiplierHint")}</span>
-          </label>
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="text-muted-foreground">{t(locale, "botDetail.share.monthlyCap")}</span>
-            <Input
-              aria-label={t(locale, "botDetail.share.monthlyCap")}
-              inputMode="decimal"
-              className="w-32"
-              value={cap}
-              onChange={(event) => {
-                setCap(event.target.value);
-                drafts.current.cap = event.target.value;
-                edited.current.cap = true;
-              }}
-            />
-            <span className="text-xs text-muted-foreground">{t(locale, "botDetail.share.monthlyCapHint")}</span>
-          </label>
-          {shared ? null : (
-            <p className="text-sm text-muted-foreground">{t(locale, "botDetail.share.inactiveHint")}</p>
-          )}
-          <div className="flex items-center gap-3">
-            <Button type="button" disabled={busy || stale} onClick={() => void savePricing()}>
-              {t(locale, "common.save")}
-            </Button>
-            <NoticeRegion notice={notice} />
-          </div>
-          <div className="flex flex-col gap-2">
-            <h3 className="text-sm font-medium">{t(locale, "botDetail.overrides.title")}</h3>
-            <BotQuotaOverridesEditor
+            <SettingsRow
               locale={locale}
-              botId={app.id}
-              initial={payload.quota_overrides ?? []}
-              rpPerCredit={rpPerCredit}
+              id="bot-share-scope"
+              title={t(locale, "botDetail.share.switch")}
+              description={t(locale, "botSettings.shareCopy")}
+              value={
+                <StatusBadge tone={shared ? "accent" : "neutral"}>
+                  {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
+                </StatusBadge>
+              }
+              action={
+                <Button
+                  type="button"
+                  role="switch"
+                  aria-checked={shared}
+                  variant={shared ? "destructive-outline" : "secondary"}
+                  onClick={() => setPending({ kind: shared ? "unshare" : "share" })}
+                >
+                  {t(locale, shared ? "botSettings.unshareAction" : "botSettings.shareAction")}
+                </Button>
+              }
             />
-          </div>
+          ) : null}
+          <SettingsRow
+            locale={locale}
+            id="bot-pricing-multiplier"
+            title={t(locale, "botDetail.share.multiplier")}
+            description={t(locale, "botDetail.share.multiplierHint")}
+            value={`×${effectiveMultiplier(app.scope, app.multiplier ?? 1)}`}
+            onEditorSave={saveMultiplier}
+            saveDisabled={stale || !shared || busy}
+            onCancel={() => {
+              const stored = String(app.multiplier ?? 1);
+              setMultiplier(stored);
+              drafts.current.multiplier = stored;
+              edited.current.multiplier = false;
+            }}
+            editor={
+              <label className="flex w-fit flex-col gap-1 text-sm">
+                <span className="text-muted-foreground">{t(locale, "botDetail.share.multiplier")}</span>
+                <Input
+                  aria-label={t(locale, "botDetail.share.multiplier")}
+                  inputMode="decimal"
+                  min="0.01"
+                  max="10"
+                  step="0.01"
+                  className="w-32"
+                  disabled={!shared}
+                  value={shared ? multiplier : "1"}
+                  onChange={(event) => {
+                    setMultiplier(event.target.value);
+                    drafts.current.multiplier = event.target.value;
+                    edited.current.multiplier = true;
+                  }}
+                />
+              </label>
+            }
+          />
+          <SettingsRow
+            locale={locale}
+            id="bot-pricing-cap"
+            title={t(locale, "botDetail.share.monthlyCap")}
+            description={t(locale, "botDetail.share.monthlyCapHint")}
+            value={monthlyRp === null ? t(locale, "credits.unbounded") : formatCredits(monthlyRp, rpPerCredit)}
+            onEditorSave={saveCap}
+            saveDisabled={stale || busy}
+            onCancel={() => {
+              const stored = monthlyRp === null ? "" : creditAmount(monthlyRp, rpPerCredit);
+              setCap(stored);
+              drafts.current.cap = stored;
+              edited.current.cap = false;
+            }}
+            editor={
+              <label className="flex w-fit flex-col gap-1 text-sm">
+                <span className="text-muted-foreground">{t(locale, "botDetail.share.monthlyCap")}</span>
+                <Input
+                  aria-label={t(locale, "botDetail.share.monthlyCap")}
+                  inputMode="decimal"
+                  className="w-32"
+                  value={cap}
+                  onChange={(event) => {
+                    setCap(event.target.value);
+                    drafts.current.cap = event.target.value;
+                    edited.current.cap = true;
+                  }}
+                />
+              </label>
+            }
+          />
+        </div>
+        <NoticeRegion notice={shareNotice} />
+        {shared ? null : (
+          <p className="mt-3 text-sm text-muted-foreground">{t(locale, "botDetail.share.inactiveHint")}</p>
+        )}
+        <div className="mt-4 flex flex-col gap-2">
+          <h3 className="text-sm font-medium">{t(locale, "botDetail.overrides.title")}</h3>
+          <BotQuotaOverridesEditor
+            locale={locale}
+            botId={app.id}
+            initial={payload.quota_overrides ?? []}
+            rpPerCredit={rpPerCredit}
+          />
         </div>
       </FlowSection>
       <Dialog

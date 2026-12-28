@@ -714,7 +714,10 @@ export const en = {
     shareOutsideOfficial:
       "This bot's workspace is no longer the platform's official workspace, so it cannot be shared. An operator sets the designation first.",
     shareForbidden: "Only an owner or admin of this workspace can share its bot.",
-    nothingToSave: "Nothing to save — the ceiling was not changed.",
+    nothingToSave: "Nothing to save — this setting was not changed.",
+    nameDescription: "Display name shown for this review bot.",
+    descriptionDescription: "Short summary of what this review bot covers.",
+    defaultChainHint: "Fallback order when a model is rate-limited or fails.",
   },
   pullRequests: {
     backToList: "Back to list",
@@ -1748,6 +1751,9 @@ export const en = {
       verifiedAt: "verified {time}",
       manageKeys: "Manage keys",
       hideKeys: "Hide keys",
+      manage: "Manage",
+      addKeyCta: "+ Add key",
+      activeKeys: "{count} active Keys",
       modelCount: "{count} models",
       modelCountOne: "{count} model",
       catalogVocabulary: "catalog vocabulary",
