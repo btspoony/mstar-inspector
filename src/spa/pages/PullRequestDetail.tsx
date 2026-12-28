@@ -978,6 +978,11 @@ const SEVERITY_RULE: Record<SeverityTone, string> = {
   warn: "border-l-(--tone-warn-fg)",
   neutral: "border-l-(--border-strong)",
 };
+const SEVERITY_META_TEXT: Record<SeverityTone, string> = {
+  danger: "text-(--tone-danger-fg)",
+  warn: "text-(--tone-warn-fg)",
+  neutral: "text-(--text-secondary)",
+};
 const TIMELINE_DOT: Record<ActivityTone, string> = {
   danger: "bg-(--tone-danger-fg)",
   warn: "bg-(--tone-warn-fg)",
@@ -1436,13 +1441,13 @@ export function PullRequestDetailView({
                                 SEVERITY_RULE[group.tone],
                               )}
                             >
-                              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                              <div className="flex items-start gap-2.5">
                                 <input
                                   type="checkbox"
                                   data-slot="finding-select"
                                   checked={selected}
                                   aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
-                                  className="size-4 shrink-0 self-center"
+                                  className="mt-0.5 size-4 shrink-0"
                                   onChange={() => {
                                     setSelectionOverrides((previous) => ({
                                       ...previous,
@@ -1450,16 +1455,31 @@ export function PullRequestDetailView({
                                     }));
                                   }}
                                 />
-                                <span className="min-w-0 flex-1 text-sm font-medium text-(--text-primary)">{finding.title}</span>
-                                {location === "" ? null : (
+                                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                                  <div data-slot="finding-meta" className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      data-slot="finding-severity"
+                                      className={cn("shrink-0 text-xs font-medium", SEVERITY_META_TEXT[group.tone])}
+                                    >
+                                      {group.label}
+                                    </span>
+                                    {location === "" ? null : (
+                                      <span
+                                        data-slot="finding-location"
+                                        className="shrink-0 max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
+                                        title={location}
+                                      >
+                                        {location}
+                                      </span>
+                                    )}
+                                  </div>
                                   <span
-                                    data-slot="finding-location"
-                                    className="shrink-0 max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
-                                    title={location}
+                                    data-slot="finding-title"
+                                    className="break-words text-sm font-medium text-(--text-primary)"
                                   >
-                                    {location}
+                                    {finding.title}
                                   </span>
-                                )}
+                                </div>
                               </div>
                               <p
                                 id={id}

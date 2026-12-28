@@ -350,6 +350,72 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                       );
                     }
                   }
+                  for (const card of Array.from(doc.querySelectorAll<HTMLElement>('[data-slot="finding"]'))) {
+                    const titleEl = card.querySelector<HTMLElement>('[data-slot="finding-title"]');
+                    const badge = card.querySelector<HTMLElement>('[data-slot="finding-location"]');
+                    if (!titleEl) {
+                      problems.push("finding-title missing in finding card");
+                      continue;
+                    }
+                    const titleText = titleEl.textContent?.trim() ?? "";
+                    const titleRect = titleEl.getBoundingClientRect();
+                    const titleStyle = getComputedStyle(titleEl);
+                    if (
+                      titleText === "" ||
+                      titleRect.width === 0 ||
+                      titleRect.height === 0 ||
+                      titleEl.scrollWidth > titleEl.clientWidth ||
+                      titleEl.scrollHeight > titleEl.clientHeight + 1 ||
+                      titleStyle.textOverflow === "ellipsis" ||
+                      titleStyle.overflowX === "hidden" ||
+                      titleStyle.overflowY === "hidden"
+                    ) {
+                      problems.push(
+                        `finding title clipped/truncated: text=${titleText} sw=${titleEl.scrollWidth} cw=${titleEl.clientWidth} sh=${titleEl.scrollHeight} ch=${titleEl.clientHeight} overflow=${titleStyle.overflowX}/${titleStyle.overflowY} textOverflow=${titleStyle.textOverflow}`,
+                      );
+                    }
+                    if (badge) {
+                      const badgeRect = badge.getBoundingClientRect();
+                      if (
+                        titleRect.left < badgeRect.right &&
+                        titleRect.right > badgeRect.left &&
+                        titleRect.top < badgeRect.bottom &&
+                        titleRect.bottom > badgeRect.top
+                      ) {
+                        problems.push(
+                          `finding title and badge rects intersect: title=${titleRect.left},${titleRect.top}..${titleRect.right},${titleRect.bottom} badge=${badgeRect.left},${badgeRect.top}..${badgeRect.right},${badgeRect.bottom} text=${titleText}`,
+                        );
+                      }
+                      const badgeLine = badge.textContent?.match(/:\d+/)?.[0] ?? null;
+                      const badgeStyle = getComputedStyle(badge);
+                      let lineVisible = badgeLine !== null && badge.textContent?.includes(badgeLine) === true;
+                      const lastText = badge.lastChild;
+                      if (lineVisible && lastText && lastText.nodeType === Node.TEXT_NODE && lastText.textContent) {
+                        const range = doc.createRange();
+                        range.setStart(lastText, lastText.textContent.length - 1);
+                        range.setEnd(lastText, lastText.textContent.length);
+                        const endRect = range.getBoundingClientRect();
+                        lineVisible =
+                          endRect.width > 0 &&
+                          endRect.left >= badgeRect.left - 1 &&
+                          endRect.right <= badgeRect.right + 1 &&
+                          endRect.bottom <= badgeRect.bottom + 1;
+                      } else {
+                        lineVisible = false;
+                      }
+                      if (
+                        !lineVisible ||
+                        badge.scrollWidth > badge.clientWidth ||
+                        badgeStyle.textOverflow === "ellipsis" ||
+                        badgeStyle.overflowX === "hidden" ||
+                        badgeStyle.whiteSpace === "nowrap"
+                      ) {
+                        problems.push(
+                          `finding badge :line not fully visible: text=${badge.textContent} sw=${badge.scrollWidth} cw=${badge.clientWidth} whiteSpace=${badgeStyle.whiteSpace}`,
+                        );
+                      }
+                    }
+                  }
                   const current = doc.querySelector('[data-slot="topbar-breadcrumb"] [aria-current="page"]');
                   if (expected.viewport === "375x812") {
                     if (!current || current.textContent?.trim() !== "#418") {
