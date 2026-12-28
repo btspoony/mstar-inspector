@@ -286,7 +286,10 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   <nav
                     data-slot="topbar-breadcrumb"
                     aria-label={t(boot.locale, "nav.breadcrumbLabel")}
-                    className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm"
+                    // Keep the PR `#N` current crumb on mobile per the 375px
+                    // contract; other trails collapse like p1 so the switcher
+                    // never squeezes or clips the current crumb.
+                    className={`${breadcrumb[breadcrumb.length - 1]?.label.startsWith("#") ? "flex" : "hidden sm:flex"} min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm`}
                   >
                     {breadcrumb.map((segment, index) => (
                       <Fragment key={`${segment.label}-${index}`}>

@@ -319,6 +319,12 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                       `375px workspace name truncated: sw=${workspaceName.scrollWidth} cw=${workspaceName.clientWidth} text=${nameText}`,
                     );
                   }
+                  if (!expected.group.startsWith("pr-detail")) {
+                    const crumbNav = doc.querySelector('[data-slot="topbar-breadcrumb"]');
+                    if (crumbNav !== null && crumbNav.getBoundingClientRect().width !== 0) {
+                      problems.push(`375px non-PR breadcrumb should be hidden, width=${crumbNav.getBoundingClientRect().width}`);
+                    }
+                  }
                 }
                 if (group.startsWith("pr-detail")) {
                   const current = doc.querySelector('[data-slot="topbar-breadcrumb"] [aria-current="page"]');
