@@ -1737,12 +1737,23 @@ export type PullRequestReview = {
  * belong to the paged reviews section, which is the only payload that counts
  * them.
  */
+export type PullRequestScoreDimension = {
+  score: number | null;
+  weight?: number;
+  applicable?: boolean;
+};
+export type PullRequestScoreDimensions = Record<string, PullRequestScoreDimension>;
 export type PullRequestLatestReview = {
   verdict: string;
   model: string;
   provider: string;
   reviewed_at: string;
   head_sha: string;
+  score?: number | null;
+  confidence_pct?: number | null;
+  confidence_tier?: string | null;
+  calibration_status?: string | null;
+  dimensions?: PullRequestScoreDimensions | null;
 };
 /**
  * One review-failure log row — the diagnostic payload this tab exists for.
@@ -1791,6 +1802,7 @@ export type PullRequestFinding = {
   body: string;
   review_round: number | null;
   review_finding_id?: string;
+  fix?: string;
 };
 
 export type FindingFeedbackSignal = "helpful" | "false_positive" | "intentional" | "noisy_style";
@@ -2073,6 +2085,7 @@ export function parsePullRequestFinding(value: unknown): PullRequestFinding | nu
     body: typeof value.body === "string" ? value.body : "",
     review_round: positiveInteger(value.review_round),
     ...(typeof value.review_finding_id === "string" ? { review_finding_id: value.review_finding_id } : {}),
+    ...(typeof value.fix === "string" && value.fix.trim() !== "" ? { fix: value.fix } : {}),
   };
 }
 
@@ -2220,16 +2233,77 @@ export function parsePullRequestList(
     : [];
   return { rows: data.pull_requests.map(parsePullRequestRow).filter(present), repos };
 }
+const SCORE_DIMENSION_KEYS = [
+  "correctness",
+  "security_contracts",
+  "spec_alignment",
+  "verification_hygiene",
+] as const;
+/** Track 1 projects `dimensions` as JSON text on the detail head, but tolerate an already-parsed object. */
+function parseScoreDimensions(raw: unknown): PullRequestScoreDimensions | null {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!isRecord(value)) return null;
+  const dimensions: PullRequestScoreDimensions = {};
+  for (const key of SCORE_DIMENSION_KEYS) {
+    const entry = value[key];
+    if (!isRecord(entry)) continue;
+    const score = entry.score === null ? null : finiteCount(entry.score);
+    if (score === null && entry.score !== null) continue;
+    if (score !== null && (score < 0 || score > 100)) continue;
+    const weight = finiteCount(entry.weight);
+    dimensions[key] = {
+      score,
+      ...(weight !== null ? { weight } : {}),
+      ...(typeof entry.applicable === "boolean" ? { applicable: entry.applicable } : {}),
+    };
+  }
+  return Object.keys(dimensions).length > 0 ? dimensions : null;
+}
 function parseLatestReview(value: unknown): PullRequestLatestReview | null {
   if (!isRecord(value) || typeof value.reviewed_at !== "string" || typeof value.head_sha !== "string") {
     return null;
   }
+  const score =
+    typeof value.score === "number" &&
+    Number.isFinite(value.score) &&
+    value.score >= 0 &&
+    value.score <= 100
+      ? value.score
+      : null;
+  const confidencePct =
+    typeof value.confidence_pct === "number" &&
+    Number.isFinite(value.confidence_pct) &&
+    value.confidence_pct >= 0 &&
+    value.confidence_pct <= 100
+      ? value.confidence_pct
+      : null;
+  const confidenceTier =
+    typeof value.confidence_tier === "string" && value.confidence_tier.trim() !== ""
+      ? value.confidence_tier.trim()
+      : null;
+  const calibrationStatus =
+    typeof value.calibration_status === "string" && value.calibration_status.trim() !== ""
+      ? value.calibration_status.trim()
+      : null;
+  const dimensions = parseScoreDimensions(value.dimensions);
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     model: typeof value.model === "string" ? value.model : "",
     provider: typeof value.provider === "string" ? value.provider : "",
     reviewed_at: value.reviewed_at,
     head_sha: value.head_sha,
+    ...(score !== null ? { score } : {}),
+    ...(confidencePct !== null ? { confidence_pct: confidencePct } : {}),
+    ...(confidenceTier !== null ? { confidence_tier: confidenceTier } : {}),
+    ...(calibrationStatus !== null ? { calibration_status: calibrationStatus } : {}),
+    ...(dimensions !== null ? { dimensions } : {}),
   };
 }
 /**
