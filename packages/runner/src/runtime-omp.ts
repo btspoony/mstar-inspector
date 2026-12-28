@@ -1016,24 +1016,83 @@ async function prepareReviewPolicy(input: AgentRuntimeRunInput): Promise<{
 }
 
 const DOC_EXTENSION = /\.(?:md|mdx|rst|txt)$/i;
-const LOCKFILES: Record<string, true> = {
-  "bun.lock": true,
-  "bun.lockb": true,
+const LOCKFILE_BASENAMES: Record<string, true> = {
   "package-lock.json": true,
+  "npm-shrinkwrap.json": true,
   "pnpm-lock.yaml": true,
-  "yarn.lock": true,
-  "Cargo.lock": true,
-  "poetry.lock": true,
-  "uv.lock": true,
-  "Gemfile.lock": true,
-  "composer.lock": true,
-  "flake.lock": true,
+  "shrinkwrap.yaml": true,
+  "Pipfile.lock": true,
   "go.sum": true,
+  "go.work.sum": true,
+  "Package.resolved": true,
+  "packages.lock.json": true,
 };
+const LOCKFILE_EXTENSION = /\.(?:lock|lockb|lockfile)$/i;
+const CONFIG_BASENAMES: Record<string, true> = {
+  "wrangler.toml": true,
+  "wrangler.json": true,
+  "wrangler.jsonc": true,
+  "tsconfig.json": true,
+  "jsconfig.json": true,
+  "package.json": true,
+  "pnpm-workspace.yaml": true,
+  "Cargo.toml": true,
+  "pyproject.toml": true,
+  "go.mod": true,
+  "go.work": true,
+  "biome.json": true,
+  "biome.jsonc": true,
+  "turbo.json": true,
+  "nx.json": true,
+  "lerna.json": true,
+  "renovate.json": true,
+  "renovate.json5": true,
+  "dependabot.yml": true,
+  "Dockerfile": true,
+  "docker-compose.yml": true,
+  "docker-compose.yaml": true,
+  "compose.yml": true,
+  "compose.yaml": true,
+  ".editorconfig": true,
+  ".gitattributes": true,
+  ".node-version": true,
+  ".tool-versions": true,
+};
+const CONFIG_NAME_PATTERNS = [
+  /^tsconfig\.[^/]+\.json$/i,
+  /^[^/]*\.config\.[a-z0-9]+$/i,
+  /^\.[^/]*rc(?:\.[a-z0-9]+)?$/i,
+  /^\.[^/]*ignore$/i,
+];
+const CONFIG_PATHS = [/(?:^|\/)\.github\//, /(?:^|\/)\.vscode\//, /(?:^|\/)\.idea\//];
 
-function isDocsOrLockfile(path: string): boolean {
+function isExecutableChangePath(path: string): boolean {
   const base = path.slice(path.lastIndexOf("/") + 1);
-  return DOC_EXTENSION.test(base) || LOCKFILES[base] === true || /(^|\/)docs\//.test(path);
+  const isDocs = DOC_EXTENSION.test(base) || /(^|\/)docs\//.test(path);
+  const isLockfile = LOCKFILE_BASENAMES[base] === true || LOCKFILE_EXTENSION.test(base);
+  const isConfig =
+    CONFIG_BASENAMES[base] === true ||
+    CONFIG_NAME_PATTERNS.some((pattern) => pattern.test(base)) ||
+    CONFIG_PATHS.some((pattern) => pattern.test(path));
+  return !isDocs && !isLockfile && !isConfig;
+}
+
+function recheckClosed(input: ScoringSignalsInput): boolean {
+  const { recheck, settled } = input;
+  if (recheck === undefined || settled == null) return false;
+  const { doc, status } = settled;
+  if (doc === null || status.outcome !== "ok" || status.reason != null) return false;
+  if (status.rejected !== 0 || (status.rejected_unnamed ?? 0) !== 0) return false;
+  const targets = recheck.targets ?? [];
+  const results = doc.results ?? [];
+  if (results.length !== targets.length) return false;
+  const covered = new Set<string>();
+  for (const result of results) {
+    if (result.reason === "invalid-output") return false;
+    if (covered.has(result.rowId)) return false;
+    covered.add(result.rowId);
+  }
+  return targets.every((target) => covered.has(target.rowId));
 }
 
 export type ScoringSignalsInput = {
@@ -1049,7 +1108,7 @@ export type ScoringSignalsInput = {
 
 /** Deterministic Scoring V2 signal mapping from runner facts (contract §3.6). */
 export function buildScoringSignals(input: ScoringSignalsInput): ScoringV2Signals {
-  const reviewable = parseChangedFiles(input.reconFacts).filter((file) => !isDocsOrLockfile(file.path));
+  const reviewable = parseChangedFiles(input.reconFacts).filter((file) => isExecutableChangePath(file.path));
   const changedLines = reviewable.reduce((sum, file) => sum + file.lines, 0);
   return {
     reviewLevel: input.level,
@@ -1062,23 +1121,28 @@ export function buildScoringSignals(input: ScoringSignalsInput): ScoringV2Signal
       (input.prContext.prBody.trim() !== "" || input.prContext.issues.length > 0),
     hasExecutableChanges: reviewable.length > 0,
     changeSize: { changedLines },
-    revalidationClosed:
-      input.recheck !== undefined &&
-      input.settled != null &&
-      input.settled.doc !== null &&
-      input.settled.status.outcome === "ok" &&
-      input.settled.status.rejected === 0,
+    revalidationClosed: recheckClosed(input),
     ...(input.incomplete === undefined ? {} : { incomplete: input.incomplete }),
   };
 }
 
 /**
  * Give a deep parent yield coherent Scoring V2 tally fields when the model
- * omitted `tally` and its verdict agrees with the count-derived one. A model
- * tally (legacy or V2) and any explicit non-derivable verdict stay verbatim.
+ * omitted `tally` or supplied a legacy V1 tally and its verdict agrees with
+ * the count-derived one. A V2 tally and any non-derivable verdict stay verbatim.
  */
 function rescoreDeepYield(envelope: MstarReviewV1, input: AgentRuntimeRunInput): MstarReviewV1 {
-  if (envelope.tally !== undefined) return envelope;
+  const tally = envelope.tally;
+  if (
+    tally !== undefined &&
+    (tally.confidence !== undefined ||
+      tally.dimensions !== undefined ||
+      tally.calibration_status !== undefined ||
+      tally.score_version !== undefined ||
+      tally.caps !== undefined)
+  ) {
+    return envelope;
+  }
   const scoring = deepScoringFor(input, envelope);
   const derived = synthesizeReview({
     findings: envelope.findings,

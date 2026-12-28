@@ -24,7 +24,12 @@ import { createSeatProgressReporter, servedModel, type SupervisedSeat } from "..
 import { anchorRecheckDeadline, RECHECK_OUTPUT_SCHEMA, resetRecheckAnchor } from "../../packages/runner/src/recheck";
 import { REPORT_OUTPUT_SCHEMA } from "../../packages/runner/src/report";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
-import { RECHECK_STATUS_ERROR_MAX_CHARS, type RecheckDoc, type RecheckInput } from "../../packages/shared/src/recheck-wire";
+import {
+  RECHECK_STATUS_ERROR_MAX_CHARS,
+  type RecheckDoc,
+  type RecheckInput,
+  type RecheckStatus,
+} from "../../packages/shared/src/recheck-wire";
 import type { TokenUsageBucket } from "../../packages/shared/src/token-usage-wire";
 import { bucketsFromSubagents, deepTokenUsage, mergeBuckets } from "../../packages/runner/src/token-usage";
 import { validateTokenUsageDoc } from "../../packages/shared/src/token-usage-wire";
@@ -2396,11 +2401,13 @@ describe("ompAgentRuntime.runReview — strict parent yield schema (engine 4.0.4
     expect(envelope.incomplete).toEqual(INCOMPLETE_FACT);
   });
 
-  test("a tally carrying band and the incomplete echo passes the strict schema", async () => {
+  test("a legacy tally with an agreeing verdict is re-synthesized with Scoring V2 fields", async () => {
     const payload = {
       ...(deepEnvelope() as Record<string, unknown>),
       verdict: "incomplete",
       incomplete: INCOMPLETE_FACT,
+      coverage_notes: ["Checked auth middleware."],
+      truncated_scopes: ["src/large.ts (truncated)"],
       tally: {
         verdict: "incomplete",
         scorePct: 82,
@@ -2415,8 +2422,70 @@ describe("ompAgentRuntime.runReview — strict parent yield schema (engine 4.0.4
     const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
 
     expect(parentYieldValidator().validate(payload).success).toBe(true);
-    expect(envelope.tally?.band).toBe("good");
+    expect(envelope.verdict).toBe("incomplete");
+    expect(envelope.incomplete).toEqual(INCOMPLETE_FACT);
+    expect(envelope.summary_md).toBe("## Review\n\nOne should-fix finding.");
+    expect(envelope.findings).toEqual((deepEnvelope() as MstarReviewV1).findings);
+    expect(envelope.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(envelope.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
+    expect(envelope.target).toEqual({
+      owner: "acme",
+      repo: "widgets",
+      pr: 7,
+      head_sha: HEAD_SHA,
+    });
+    expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
     expect(envelope.tally?.incomplete).toEqual(INCOMPLETE_FACT);
+    expect(envelope.tally?.confidence).toBeDefined();
+    expect(envelope.tally?.dimensions).toBeDefined();
+    expect(envelope.tally?.calibration_status).toBe("beta");
+    expect(envelope.tally?.score_version).toBe("scoring-v2.0-beta.2");
+    expect(envelope.tally?.band).toBeDefined();
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+  });
+
+  test("a legacy tally with an agreeing non-incomplete verdict is re-synthesized with Scoring V2 fields", async () => {
+    const legacy = {
+      ...(deepEnvelope() as Record<string, unknown>),
+      tally: {
+        verdict: "needs fixes",
+        scorePct: 82,
+        band: "good",
+        tally: { mustFix: 0, shouldFix: 1, nit: 0 },
+        chatHeader: "should-fix: 1 | 82%",
+      },
+    };
+    parentYields = [legacy];
+    const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
+
+    expect(envelope.verdict).toBe("needs fixes");
+    expect(envelope.summary_md).toBe("## Review\n\nOne should-fix finding.");
+    expect(envelope.findings.map((finding) => finding.title)).toEqual(["Missing null check"]);
+    expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
+    expect(envelope.tally?.confidence).toBeDefined();
+    expect(envelope.tally?.dimensions).toBeDefined();
+    expect(envelope.tally?.calibration_status).toBe("beta");
+    expect(envelope.tally?.score_version).toBe("scoring-v2.0-beta.2");
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+  });
+
+  test("a legacy tally with a non-derivable verdict mismatch is preserved verbatim", async () => {
+    const legacy = {
+      ...(deepEnvelope() as MstarReviewV1),
+      verdict: "blocked",
+      tally: {
+        verdict: "blocked",
+        scorePct: 82,
+        band: "good",
+        tally: { mustFix: 0, shouldFix: 1, nit: 0 },
+        chatHeader: "should-fix: 1 | 82%",
+      },
+    } satisfies MstarReviewV1;
+    parentYields = [legacy];
+    const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
+
+    expect(envelope).toEqual(legacy);
+    expect(envelope.tally?.confidence).toBeUndefined();
   });
 
   test("a three-token envelope is unchanged and the schema stays closed", async () => {
@@ -2535,22 +2604,22 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     expect(envelope.findings[0]!.evidence_tier).toBe("cross-file-trace");
   });
 
-  test("parent schema tally accepts mayFix and a yielded envelope keeps it", async () => {
-    const payload = {
-      ...(deepEnvelope() as Record<string, unknown>),
-      tally: {
-        verdict: "needs fixes",
-        scorePct: 82,
-        band: "good",
-        tally: { mustFix: 0, shouldFix: 1, mayFix: 2, nit: 0 },
-        chatHeader: "should-fix: 1 | 82%",
-      },
+  test("parent schema tally accepts mayFix and a V2 yielded envelope keeps it", async () => {
+    const tally = {
+      verdict: "needs fixes",
+      scorePct: 82,
+      band: "good",
+      tally: { mustFix: 0, shouldFix: 1, mayFix: 2, nit: 0 },
+      chatHeader: "should-fix: 1 | 82%",
+      confidence: { pct: 60, tier: "medium" },
     };
+    const payload = { ...(deepEnvelope() as Record<string, unknown>), tally };
     parentYields = [payload];
     const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
 
     expect(parentYieldValidator().validate(payload).success).toBe(true);
     expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 2, nit: 0 });
+    expect(envelope.tally?.confidence).toEqual({ pct: 60, tier: "medium" });
   });
 
   test("illegal seat category is normalized or stripped without TypeError", async () => {
@@ -2666,6 +2735,19 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
   });
 
   test("buildScoringSignals maps runner facts deterministically", () => {
+    const closedSettled = {
+      doc: validRecheckDoc(),
+      status: {
+        schema: "mstar.recheck-status/v1",
+        headSha: RECHECK_SHA,
+        outcome: "ok",
+        rejected: 0,
+        rejected_row_ids: [],
+        rejected_unnamed: 0,
+        reason: null,
+        error: null,
+      } satisfies RecheckStatus,
+    };
     const args = {
       level: "default" as const,
       reconFacts: [
@@ -2678,11 +2760,8 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
       coverage: { seatsTotal: 2, seatsCompleted: 2, stoppedReason: null, unreviewed: [] },
       truncatedScopes: ["src/big.ts (truncated)"],
       prContext: { prBody: "Closes #7", issues: [] },
-      recheck: { schema: "mstar.recheck-input/v1" },
-      settled: {
-        doc: { schema: "mstar.recheck/v1" },
-        status: { outcome: "ok", rejected: 1 },
-      },
+      recheck: recheckInput(),
+      settled: closedSettled,
     };
     const signals = buildScoringSignals(args);
     expect(signals).toEqual({
@@ -2692,7 +2771,7 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
       hasSpec: true,
       hasExecutableChanges: true,
       changeSize: { changedLines: 712 },
-      revalidationClosed: false,
+      revalidationClosed: true,
     });
     expect(buildScoringSignals(args)).toEqual(signals);
     expect(
@@ -2713,13 +2792,105 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
         level: "quick",
         reconFacts: ["1\t0\tsrc/a.ts"],
         prContext: { prBody: "", issues: [{ number: 1, title: "t", body: "b" }] },
-        recheck: args.recheck,
-        settled: {
-          doc: { schema: "mstar.recheck/v1" },
-          status: { outcome: "ok", rejected: 0 },
-        },
+        recheck: recheckInput(),
+        settled: closedSettled,
       }).revalidationClosed,
     ).toBe(true);
+  });
+
+  test("buildScoringSignals treats docs, lockfiles, and config-only changes as non-executable", () => {
+    const configOnly = buildScoringSignals({
+      level: "quick",
+      reconFacts: [
+        "12\t3\tREADME.md",
+        "4\t0\tpackage-lock.json",
+        "2\t1\t.github/workflows/ci.yml",
+        "3\t0\twrangler.jsonc",
+        "1\t0\tpnpm-lock.yaml",
+        "5\t0\tCargo.lock",
+        "1\t0\t.prettierrc.json",
+        "1\t0\tvite.config.ts",
+      ],
+      prContext: { prBody: "   ", issues: [] },
+    });
+    expect(configOnly).toEqual({
+      reviewLevel: "quick",
+      hasSpec: false,
+      hasExecutableChanges: false,
+      changeSize: { changedLines: 0 },
+      revalidationClosed: false,
+    });
+
+    const mixed = buildScoringSignals({
+      level: "quick",
+      reconFacts: ["2\t1\tsrc/a.ts", "3\t0\twrangler.jsonc", "4\t0\t.github/workflows/ci.yml"],
+      prContext: { prBody: "", issues: [] },
+    });
+    expect(mixed.hasExecutableChanges).toBe(true);
+    expect(mixed.changeSize).toEqual({ changedLines: 3 });
+  });
+
+  test("buildScoringSignals keeps revalidationClosed false for partial or invalid rechecks", () => {
+    const twoTargets = recheckInput({
+      targets: [
+        ...recheckInput().targets,
+        {
+          ...recheckInput().targets[0]!,
+          rowId: "row-2",
+          findingId: "f-2",
+          associationIds: [],
+        },
+      ],
+    });
+    const assessment = (rowId: string, reason: RecheckDoc["results"][number]["reason"] = "no-evidence") => ({
+      rowId,
+      disposition: "unverifiable" as const,
+      reason,
+      evidence: null,
+      relatedCurrentFindingIndexes: [],
+    });
+    const doc = (...results: RecheckDoc["results"]): RecheckDoc => ({
+      schema: "mstar.recheck/v1",
+      headSha: RECHECK_SHA,
+      results,
+    });
+    const status = (overrides: Partial<RecheckStatus> = {}): RecheckStatus => ({
+      schema: "mstar.recheck-status/v1",
+      headSha: RECHECK_SHA,
+      outcome: "ok",
+      rejected: 0,
+      rejected_row_ids: [],
+      rejected_unnamed: 0,
+      reason: null,
+      error: null,
+      ...overrides,
+    });
+    const closed = (settled: { doc: RecheckDoc; status: RecheckStatus }): unknown =>
+      buildScoringSignals({
+        level: "quick",
+        reconFacts: ["1\t0\tsrc/a.ts"],
+        recheck: twoTargets,
+        settled,
+      }).revalidationClosed;
+
+    expect(closed({ doc: doc(assessment("row-1"), assessment("row-2")), status: status() })).toBe(true);
+    expect(
+      closed({ doc: doc(assessment("row-1"), assessment("row-2")), status: status({ rejected_unnamed: 1 }) }),
+    ).toBe(false);
+    expect(closed({ doc: doc(assessment("row-1")), status: status() })).toBe(false);
+    expect(closed({ doc: doc(assessment("row-1"), assessment("row-1")), status: status() })).toBe(false);
+    expect(
+      closed({ doc: doc(assessment("row-1"), assessment("row-2", "invalid-output")), status: status() }),
+    ).toBe(false);
+    expect(
+      closed({
+        doc: doc(assessment("row-1"), assessment("row-2")),
+        status: status({ outcome: "failed", reason: "all-rows-rejected" }),
+      }),
+    ).toBe(false);
+    expect(closed({ doc: doc(assessment("row-1"), assessment("row-2")), status: status({ rejected: 1 }) })).toBe(
+      false,
+    );
   });
 
   test("recomputeFilteredEnvelope preserves Scoring V2 tally fields when given scoring", () => {
