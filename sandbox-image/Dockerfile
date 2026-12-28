@@ -1,4 +1,4 @@
-# image-inputs: 75bee170cc02b63cafa38625edff9204
+# image-inputs: b7631eee10d9a7c8a983ea22d2c868cc
 # mstar-inspector review sandbox image (review-runner containerization).
 #
 # IMAGE INPUTS: this Dockerfile COPYs packages/{runner,shared}/src, but the
@@ -131,7 +131,7 @@ RUN curl --retry 8 --retry-delay 5 --retry-all-errors -fsSL https://cli.github.c
     && { echo "bun $(/usr/local/bin/bun --version)"; gh --version | head -1; } > /etc/mstar-image-versions \
     && cat /etc/mstar-image-versions
 
-# mstar-harness plugin, pinned ref fb6a2050684cf4290663ac0d8ff48644e50385e7 (tag v6.4.0, bumped 2026-12-25).
+# mstar-harness plugin, pinned ref eef9ec4332c630a25315c610cffa3d07d08bb002 (tag v6.6.0, bumped 2026-12-28).
 # Choice: build-time shallow clone (NOT a git submodule, NOT COPY):
 #   - the harness is a separate PUBLIC repo — a submodule would couple this
 #     repo's git metadata to it and require submodule state inside the build
@@ -142,7 +142,7 @@ RUN curl --retry 8 --retry-delay 5 --retry-all-errors -fsSL https://cli.github.c
 # .git is removed after checkout to keep the image lean.
 RUN git init /opt/mstar-harness \
     && git -C /opt/mstar-harness remote add origin https://github.com/btspoony/mstar-harness.git \
-    && git -C /opt/mstar-harness fetch --depth 1 origin fb6a2050684cf4290663ac0d8ff48644e50385e7 \
+    && git -C /opt/mstar-harness fetch --depth 1 origin eef9ec4332c630a25315c610cffa3d07d08bb002 \
     && git -C /opt/mstar-harness checkout FETCH_HEAD \
     && git -C /opt/mstar-harness rev-parse HEAD > /opt/mstar-harness-ref \
     && rm -rf /opt/mstar-harness/.git
