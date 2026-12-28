@@ -2567,6 +2567,163 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     expect((recomputed.findings as Array<Record<string, unknown>>)[0]).not.toHaveProperty("category");
     expect(validateMstarReviewV1(recomputed).ok).toBe(true);
   });
+
+  test("seat and parent schemas reject blank coverage_notes and multi-line truncated_scopes", async () => {
+    seatResults = [{ data: seatPayload() }];
+    await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+    const seatValidator = seatYieldValidator();
+    const invalidFields = [
+      { coverage_notes: [""] },
+      { coverage_notes: ["   "] },
+      { truncated_scopes: [""] },
+      { truncated_scopes: ["   "] },
+      { truncated_scopes: ["a\nb"] },
+      { truncated_scopes: ["a\rb"] },
+    ];
+    for (const invalid of invalidFields) {
+      expect(seatValidator.validate({ findings: [validFinding], ...invalid }).success).toBe(false);
+    }
+
+    createdOptions.length = 0;
+    parentYields = [deepEnvelope()];
+    await ompAgentRuntime.runReview(DEEP_INPUT);
+    const parentValidator = parentYieldValidator();
+    for (const invalid of invalidFields) {
+      expect(
+        parentValidator.validate({ ...(deepEnvelope() as Record<string, unknown>), ...invalid }).success,
+      ).toBe(false);
+    }
+  });
+
+  test("invalid coverage_notes and truncated_scopes entries never reach synthesis", async () => {
+    seatResults = [
+      {
+        data: seatPayload({
+          coverage_notes: ["", "   ", "Checked auth middleware."],
+          truncated_scopes: ["a\nb", "  ", "src/a.ts (truncated)"],
+        }),
+      },
+    ];
+    const { envelope } = await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+    expect(envelope.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(envelope.truncated_scopes).toEqual(["src/a.ts (truncated)"]);
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+
+    seatResults = [{ data: seatPayload({ coverage_notes: [""], truncated_scopes: ["a\nb"] }) }];
+    const { envelope: bare } = await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+    expect(bare.coverage_notes).toBeUndefined();
+    expect(bare.truncated_scopes).toBeUndefined();
+    expect(validateMstarReviewV1(bare).ok).toBe(true);
+
+    parentYields = [
+      {
+        ...(deepEnvelope() as Record<string, unknown>),
+        coverage_notes: ["", "   "],
+        truncated_scopes: ["a\nb"],
+      },
+    ];
+    const { envelope: deep } = await ompAgentRuntime.runReview(DEEP_INPUT);
+    expect(deep.coverage_notes).toBeUndefined();
+    expect(deep.truncated_scopes).toBeUndefined();
+    expect(validateMstarReviewV1(deep).ok).toBe(true);
+  });
+
+  test("recomputeFilteredEnvelope drops invalid coverage fields instead of throwing", () => {
+    const envelope = synthesizeReview({ findings: [{ ...validFinding }] });
+    const recomputed = recomputeFilteredEnvelope(
+      {
+        ...(envelope as unknown as Record<string, unknown>),
+        coverage_notes: ["", "Checked auth middleware."],
+        truncated_scopes: ["a\nb", "src/large.ts (truncated)"],
+      },
+      envelope.findings,
+    );
+
+    expect(recomputed.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(recomputed.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
+    expect(validateMstarReviewV1(recomputed).ok).toBe(true);
+  });
+
+  test("seat findings with category but missing or unsafe file_path degrade to valid category-less findings", async () => {
+    seatResults = [
+      {
+        data: seatPayload({
+          findings: [
+            { mergeClass: "must-fix", title: "Omitted path", body: "No citation here.", category: "bug" },
+            { mergeClass: "nit", title: "Null path", body: "No citation here.", category: "bug", file_path: null },
+            { mergeClass: "nit", title: "Abs path", body: "No citation here.", category: "bug", file_path: "/abs/x.ts" },
+            { mergeClass: "nit", title: "Dotdot path", body: "No citation here.", category: "bug", file_path: "../x.ts" },
+            {
+              mergeClass: "nit",
+              title: "Backslash path",
+              body: "No citation here.",
+              category: "bug",
+              file_path: "a\\b.ts",
+            },
+            {
+              mergeClass: "nit",
+              title: "Cited path",
+              body: "See `src/a.ts:12` for details.",
+              category: "bug",
+              file_path: null,
+            },
+          ],
+        }),
+      },
+    ];
+    const { envelope } = await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+
+    expect(envelope.findings).toHaveLength(6);
+    for (const degraded of envelope.findings.slice(0, 5)) {
+      expect(degraded).not.toHaveProperty("category");
+    }
+    for (const cleared of envelope.findings.slice(2, 5)) {
+      expect(cleared).not.toHaveProperty("file_path");
+    }
+    expect(envelope.findings[5]!.category).toBe("bug");
+    expect(envelope.findings[5]!.file_path).toBe("src/a.ts");
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+  });
+
+  test("deep yield findings with category but missing or unsafe file_path degrade to valid category-less findings", async () => {
+    parentYields = [
+      {
+        ...(deepEnvelope() as Record<string, unknown>),
+        findings: [
+          { mergeClass: "must-fix", title: "Omitted path", body: "No citation here.", category: "bug" },
+          { mergeClass: "nit", title: "Null path", body: "No citation here.", category: "bug", file_path: null },
+          { mergeClass: "nit", title: "Abs path", body: "No citation here.", category: "bug", file_path: "/abs/x.ts" },
+          { mergeClass: "nit", title: "Dotdot path", body: "No citation here.", category: "bug", file_path: "../x.ts" },
+          {
+            mergeClass: "nit",
+            title: "Backslash path",
+            body: "No citation here.",
+            category: "bug",
+            file_path: "a\\b.ts",
+          },
+          {
+            mergeClass: "nit",
+            title: "Cited path",
+            body: "See `src/a.ts:12` for details.",
+            category: "bug",
+            file_path: null,
+          },
+        ],
+      },
+    ];
+    const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
+
+    expect(envelope.findings).toHaveLength(6);
+    for (const degraded of envelope.findings.slice(0, 5)) {
+      expect(degraded).not.toHaveProperty("category");
+    }
+    for (const cleared of envelope.findings.slice(2, 5)) {
+      expect(cleared).not.toHaveProperty("file_path");
+    }
+    expect(envelope.findings[5]!.category).toBe("bug");
+    expect(envelope.findings[5]!.file_path).toBe("src/a.ts");
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+  });
 });
 
 describe("ompAgentRuntime.runReview — envelope", () => {

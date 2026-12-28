@@ -3398,6 +3398,70 @@ describe("the SEC-01 publish gate", () => {
     });
   }
 
+  type EchoField = "fix" | "coverage_notes" | "truncated_scopes";
+
+  async function paidThenResumedWithStoredEcho(
+    field: EchoField,
+    echo: string,
+  ): Promise<{
+    db: TestD1;
+    resumed: ProcessDeps;
+    ref: AttemptRef;
+    prepared: PreparedAttempt;
+  }> {
+    const { db, resumed, ref, prepared } = await paidThenResumed("plain text", KEY);
+    const launch = db.raw
+      .prepare("SELECT result_json FROM review_launches WHERE attempt_id = ?")
+      .get(ATTEMPT_ID) as { result_json: string };
+    const execution = JSON.parse(launch.result_json) as { run: { stdout: string; exitCode: number } };
+    const output = JSON.parse(execution.run.stdout) as {
+      findings: Array<Record<string, unknown>>;
+      coverage_notes?: string[];
+      truncated_scopes?: string[];
+    };
+    output.findings[0]!.body = "The handler assumes a payload.";
+    if (field === "fix") output.findings[0]!.fix = `echo ${echo}`;
+    else output[field] = [`echo ${echo}`];
+    execution.run.stdout = JSON.stringify(output);
+    db.raw
+      .prepare("UPDATE review_launches SET result_json = ? WHERE attempt_id = ?")
+      .run(JSON.stringify(execution), ATTEMPT_ID);
+    await reserveAttemptHandoff(db as never, {
+      deliveryKey: deliveryKeyOf(ref.payload),
+      attemptId: ATTEMPT_ID,
+      payload: ref.payload,
+      nowMs: Date.now(),
+      createdMs: ref.roundStartedAt,
+      enqueuedMs: 500,
+      deadlineMs: ref.deadlineMs,
+    });
+    return { db, resumed, ref, prepared };
+  }
+
+  for (const [name, echo] of Object.entries(ECHOES)) {
+    for (const field of ["fix", "coverage_notes", "truncated_scopes"] as const) {
+      test(`the publish gate refuses a ${name} echo carried by ${field}`, async () => {
+        const { db, resumed, ref, prepared } = await paidThenResumedWithStoredEcho(field, echo);
+
+        expect(await collectAttempt(resumed, ref, prepared)).toEqual({ kind: "settled", outcome: { kind: "ok" } });
+
+        const staged = db.raw
+          .prepare("SELECT COUNT(*) AS n FROM review_publications WHERE head_sha = ?")
+          .get(SHA) as { n: number };
+        expect(staged.n).toBe(0);
+        expect(h.commenterCalls.filter((call) => call.op === "post-prepared")).toHaveLength(0);
+        expect(h.logLines.some((line) => line.msg.includes("publish gate refused"))).toBe(true);
+        for (const line of h.logLines) expect(line.msg).not.toContain(echo);
+        const failure = db.raw
+          .prepare("SELECT error FROM review_failures WHERE head_sha = ?")
+          .all(SHA) as { error: string }[];
+        expect(failure.some((row) => row.error.includes("the outgoing body carries a credential echo"))).toBe(true);
+        expect(failure.some((row) => row.error.includes("predates the sealed credential set"))).toBe(false);
+        for (const row of failure) expect(row.error).not.toContain(echo);
+      });
+    }
+  }
+
   /**
    * note: A resume-shaped pair. The paying host resolves the config it holds and
    * the paid step seals the session's OWN set onto the attempt row; the resumed

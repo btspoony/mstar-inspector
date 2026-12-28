@@ -6235,6 +6235,8 @@ function modelTexts(
   const texts: string[] = [];
   texts.push(...priorTitles);
   if (output.summary_md !== undefined) texts.push(output.summary_md);
+  if (output.coverage_notes !== undefined) texts.push(...output.coverage_notes);
+  if (output.truncated_scopes !== undefined) texts.push(...output.truncated_scopes);
   if (output.incomplete !== undefined) texts.push(output.incomplete.reason, ...output.incomplete.unscanned);
   if (output.tally !== undefined) {
     texts.push(output.tally.chatHeader);
@@ -6244,6 +6246,7 @@ function modelTexts(
   }
   for (const finding of output.findings) {
     texts.push(finding.title, finding.body);
+    if (finding.fix !== undefined) texts.push(finding.fix);
     if (finding.category !== undefined) texts.push(finding.category);
     if (finding.file_path != null) texts.push(finding.file_path);
     if (finding.fingerprint_hint !== undefined) texts.push(finding.fingerprint_hint);
