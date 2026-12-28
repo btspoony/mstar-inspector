@@ -137,6 +137,17 @@ async function mount(
   });
   await act(async () => root.render(element));
   await act(async () => {});
+  const manageButtons = [
+    ...(win.document.querySelectorAll('[data-slot="providers-manage"]') as unknown as HTMLButtonElement[]),
+  ];
+  for (const button of manageButtons) {
+    await act(async () => {
+      button.dispatchEvent(
+        new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }) as unknown as Event,
+      );
+    });
+  }
+  await act(async () => {});
 
   const panel = (): HTMLElement | null =>
     win.document.querySelector('[data-slot="usage-panel"]') as unknown as HTMLElement | null;

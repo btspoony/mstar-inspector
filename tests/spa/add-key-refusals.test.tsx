@@ -93,7 +93,7 @@ async function refusalNotice(answer: { status: number; body: string } | "reject"
         | HTMLElement
         | undefined;
 
-    await act(async () => byLabel(t(locale, "settings.addKey"))?.click());
+    await act(async () => byLabel(t(locale, "settings.providers.addKeyCta"))?.click());
     const dialog = (): HTMLElement | null =>
       win.document.querySelector('[role="dialog"]') as unknown as HTMLElement | null;
     const field = dialog()?.querySelector('input[type="password"]') as HTMLInputElement | null;
