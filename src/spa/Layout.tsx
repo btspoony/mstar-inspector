@@ -228,37 +228,39 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                 <div className="w-20 min-w-0 shrink sm:w-32 md:w-28 lg:w-48 xl:w-64 [&_button]:w-full [&_button]:max-w-full">
                   <WorkspaceSwitcher model={switcher} boot={boot} />
                 </div>
-                <nav
-                  data-slot="topbar-breadcrumb"
-                  aria-label={t(boot.locale, "nav.breadcrumbLabel")}
-                  className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm"
-                >
-                  {breadcrumb.map((segment, index) => (
-                    <Fragment key={`${segment.label}-${index}`}>
-                      {index > 0 ? (
-                        <span aria-hidden="true" className="shrink-0 text-(--text-faint)">
-                          /
-                        </span>
-                      ) : null}
-                      {segment.href ? (
-                        <a
-                          href={segment.href}
-                          onClick={(event) => spaClick(segment.href ?? "", event)}
-                          className="min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
-                        >
-                          {segment.label}
-                        </a>
-                      ) : (
-                        <span
-                          aria-current={segment.current ? "page" : undefined}
-                          className="min-w-0 truncate font-medium text-(--text-primary)"
-                        >
-                          {segment.label}
-                        </span>
-                      )}
-                    </Fragment>
-                  ))}
-                </nav>
+                {breadcrumb.length > 1 ? (
+                  <nav
+                    data-slot="topbar-breadcrumb"
+                    aria-label={t(boot.locale, "nav.breadcrumbLabel")}
+                    className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm"
+                  >
+                    {breadcrumb.map((segment, index) => (
+                      <Fragment key={`${segment.label}-${index}`}>
+                        {index > 0 ? (
+                          <span aria-hidden="true" className="shrink-0 text-(--text-faint)">
+                            /
+                          </span>
+                        ) : null}
+                        {segment.href ? (
+                          <a
+                            href={segment.href}
+                            onClick={(event) => spaClick(segment.href ?? "", event)}
+                            className="min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+                          >
+                            {segment.label}
+                          </a>
+                        ) : (
+                          <span
+                            aria-current={segment.current ? "page" : undefined}
+                            className="min-w-0 truncate font-medium text-(--text-primary)"
+                          >
+                            {segment.label}
+                          </span>
+                        )}
+                      </Fragment>
+                    ))}
+                  </nav>
+                ) : null}
               </div>
               <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
                 {canManage && reviewingCount > 0 ? (

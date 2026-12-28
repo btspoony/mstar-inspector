@@ -37,6 +37,10 @@ export const zhCN: WorkspaceDictionary = {
     planPro: "专业版",
     planUnlimited: "无限版",
   },
+  combobox: {
+    noResults: "无匹配选项",
+    toggleAria: "展开或收起选项列表",
+  },
   common: {
     pageTitle: "{page} — {brand}",
     maintenance: {

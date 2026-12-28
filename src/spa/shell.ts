@@ -137,6 +137,27 @@ export function buildBreadcrumbModel(
       { label: `#${ref.number}`, current: true },
     ];
   }
+  if (route?.page === "repos" && route.targetId !== undefined) {
+    const current =
+      params.get("repo") ||
+      (route.targetId === "all" ? t(locale, "targets.allRepositories") : route.targetId);
+    return [
+      { label: t(locale, "nav.targets"), href: navHref("/dashboard/repos", wsRef), current: false },
+      { label: current, current: true },
+    ];
+  }
+  if (route?.page === "bot-detail") {
+    return [
+      { label: t(locale, "nav.bots"), href: navHref("/dashboard/bots", wsRef), current: false },
+      { label: route.botId, current: true },
+    ];
+  }
+  if (route?.page === "app-detail") {
+    return [
+      { label: t(locale, "nav.apps"), href: navHref("/dashboard/apps", wsRef), current: false },
+      { label: route.appId, current: true },
+    ];
+  }
   if (route?.page === "settings") {
     const label = t(locale, "nav.settings");
     if (params.get("tab") === "members") {

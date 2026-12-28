@@ -57,6 +57,10 @@ export const en = {
     planPro: "Pro",
     planUnlimited: "Unlimited",
   },
+  combobox: {
+    noResults: "No matching options",
+    toggleAria: "Toggle options list",
+  },
   common: {
     pageTitle: "{page} — {brand}",
     maintenance: {

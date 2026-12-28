@@ -197,8 +197,8 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(trigger?.getAttribute("aria-label")).toBeNull();
     expect(trigger?.textContent).toContain("Acme");
 
-    expect(breadcrumbOf(shell)?.textContent).toContain("PR 队列");
-    expect(breadcrumbOf(shell)?.classList.contains("hidden")).toBe(false);
+    expect(breadcrumbOf(shell)).toBeNull();
+    expect(header?.contains(trigger ?? null)).toBe(true);
     expect(sidebarOf(shell)?.getAttribute("data-collapsed")).toBe("false");
     const labels = [...shell.container.querySelectorAll('[data-slot="sidebar-group-label"]')].map((n) => n.textContent);
     expect(labels).toEqual(["Review", "Configure"]);
@@ -229,11 +229,10 @@ describe("Atelier topbar and grouped sidebar", () => {
     await shell.settle();
     expect(shell.win.location.pathname).toBe("/dashboard/acme/prs");
     expect(shell.win.location.search).toBe("");
-    expect(breadcrumbOf(shell)?.textContent).toContain("PR 队列");
-    expect(breadcrumbOf(shell)?.textContent).not.toContain("#418");
+    expect(breadcrumbOf(shell)).toBeNull();
 
     await shell.goTo("/dashboard/acme/insights");
-    expect(breadcrumbOf(shell)?.textContent).toContain("质量洞察");
+    expect(breadcrumbOf(shell)).toBeNull();
 
     await shell.goTo("/dashboard/acme/settings?tab=members");
     expect(breadcrumbOf(shell)?.textContent).toContain("设置");
@@ -244,7 +243,41 @@ describe("Atelier topbar and grouped sidebar", () => {
     await click(shell.win, settingsLink);
     await shell.settle();
     expect(shell.win.location.search).toBe("");
-    expect(breadcrumbOf(shell)?.querySelectorAll("a")).toHaveLength(0);
+    expect(breadcrumbOf(shell)).toBeNull();
+  });
+
+  test("top-level pages omit topbar-breadcrumb while detail pages render clickable breadcrumbs and keep switcher", async () => {
+    const shell = await mountShell({ url: "http://localhost/dashboard/acme/prs" });
+    for (const segment of ["prs", "insights", "repos", "bots", "apps", "settings"]) {
+      await shell.goTo(`/dashboard/acme/${segment}`);
+      expect(breadcrumbOf(shell), segment).toBeNull();
+      const header = shell.container.querySelector("header");
+      const switcher = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
+      expect(switcher).not.toBeNull();
+      expect(switcher?.textContent).toContain("Acme");
+    }
+
+    await shell.goTo("/dashboard/acme/prs?pr=owner/repo/1474");
+    const prLink = [...(breadcrumbOf(shell)?.querySelectorAll("a") ?? [])].find(
+      (a) => a.textContent === "PR 队列",
+    );
+    expect(prLink?.getAttribute("href")).toBe("/dashboard/acme/prs");
+    expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe("#1474");
+
+    await shell.goTo("/dashboard/acme/repos/t-1?repo=acme/api");
+    expect(breadcrumbOf(shell)?.querySelector("a")?.textContent).toBe("仓库");
+    expect(breadcrumbOf(shell)?.querySelector("a")?.getAttribute("href")).toBe("/dashboard/acme/repos");
+    expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe("acme/api");
+
+    await shell.goTo("/dashboard/acme/bots/bot-7");
+    expect(breadcrumbOf(shell)?.querySelector("a")?.textContent).toBe("机器人");
+    expect(breadcrumbOf(shell)?.querySelector("a")?.getAttribute("href")).toBe("/dashboard/acme/bots");
+    expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe("bot-7");
+
+    await shell.goTo("/dashboard/acme/apps/app-9");
+    expect(breadcrumbOf(shell)?.querySelector("a")?.textContent).toBe("应用");
+    expect(breadcrumbOf(shell)?.querySelector("a")?.getAttribute("href")).toBe("/dashboard/acme/apps");
+    expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe("app-9");
   });
 
   test("collapse button and [ toggle the sidebar, ignoring modifier keys, form fields, contenteditable, and open dialogs", async () => {
@@ -426,8 +459,7 @@ describe("Atelier topbar and grouped sidebar", () => {
       children: (boot) => createElement(PrQueuePage, { boot }),
     });
 
-    expect(breadcrumbOf(shell)?.textContent).toContain("PR 队列");
-    expect(breadcrumbOf(shell)?.textContent).not.toContain("#418");
+    expect(breadcrumbOf(shell)).toBeNull();
 
     const titleButton = [...shell.container.querySelectorAll("button")].find(
       (button) => button.textContent === "Change 418",
@@ -450,8 +482,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     await shell.settle();
 
     expect(new URLSearchParams(shell.win.location.search).get("pr")).toBeNull();
-    expect(breadcrumbOf(shell)?.textContent).toContain("PR 队列");
-    expect(breadcrumbOf(shell)?.textContent).not.toContain("#418");
+    expect(breadcrumbOf(shell)).toBeNull();
   });
 
   test("breadcrumb tracks WorkspaceSettingsPage tab replaceState without popstate", async () => {
@@ -461,8 +492,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     });
 
     const breadcrumbText = () => breadcrumbOf(shell)?.textContent ?? "";
-    expect(breadcrumbText()).toContain(t("zh_CN", "nav.settings"));
-    expect(breadcrumbText()).not.toContain(t("zh_CN", "nav.members"));
+    expect(breadcrumbOf(shell)).toBeNull();
 
     const tabs = () => [...shell.container.querySelectorAll('[role="tab"]')];
     const membersTab = tabs().find(
@@ -486,8 +516,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     await shell.settle();
 
     expect(new URLSearchParams(shell.win.location.search).get("tab")).toBe("plan-usage");
-    expect(breadcrumbText()).not.toContain(t("zh_CN", "nav.members"));
-    expect(breadcrumbOf(shell)?.querySelectorAll("a")).toHaveLength(0);
+    expect(breadcrumbOf(shell)).toBeNull();
   });
 
   test("reviewing count resets on workspace switch and ignores a late previous-workspace response", async () => {
