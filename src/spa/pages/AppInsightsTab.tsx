@@ -1,27 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Download } from "lucide-react";
 import { t } from "../../i18n";
-import {
-  FlowSection,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-  Skeleton,
-  ToggleGroup,
-  ToggleGroupItem,
-} from "@design-system";
+import { FlowSection, Skeleton, ToggleGroup, ToggleGroupItem } from "@design-system";
 import { fetchJson } from "../api";
 import { readBoot, type SpaBoot } from "../boot";
 import { apiBase } from "../workspace-base";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import {
   INSIGHTS_WINDOWS,
   INSIGHTS_REPO_ALL,
   insightsRepoFromSelect,
   insightsRepoOptions,
-  insightsRepoSelectValue,
   insightsTrendPoints,
   parseInsights,
   readScopeKey,
@@ -30,7 +21,6 @@ import {
   scopedTokenUsageUrl,
   type TokenUsagePayload,
   type TokenUsageBucket,
-  type TokenUsageTrendPoint,
   verdictLine,
   type AppDetailSearch,
   type FindingsDistributionBucket,
@@ -47,6 +37,7 @@ import {
 } from "./insights-quality-data";
 import { StackedBarChart, type StackedSeries } from "@/components/charts/StackedBarChart";
 import { CHART_FRAME_HEIGHT } from "@/components/charts/chartMetrics";
+import { downloadCsv } from "@/components/charts/csv-export";
 import type { ChartSlot } from "@/components/charts/chartSlots";
 import { MUST_FIX_SEVERITY, type FindingSeverity } from "../../contracts/finding-severity";
 import { TrendChart } from "@/components/charts/TrendChart";
@@ -139,8 +130,10 @@ export function AppInsightsTab({
   }
 
   function onRepoChange(next: string): void {
-    if (next === "") return;
-    onSearch({ ...search, repo: insightsRepoFromSelect(next) });
+    onSearch({
+      ...search,
+      repo: insightsRepoFromSelect(next === "" ? INSIGHTS_REPO_ALL : next),
+    });
   }
 
   const repoChoices = insightsRepoOptions(data?.repos ?? [], repo);
@@ -164,23 +157,17 @@ export function AppInsightsTab({
           ))}
         </ToggleGroup>
         {scope.kind === "workspace" ? (
-          <Select
-            value={insightsRepoSelectValue(repo)}
-            onValueChange={onRepoChange}
+          <SearchableCombobox
+            locale={locale}
+            options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
+            value={repo}
+            onChange={onRepoChange}
+            allLabel={t(locale, "insights.filterRepoAll")}
+            ariaLabel={t(locale, "insights.filterRepo")}
+            placeholder={t(locale, "insights.filterRepoAll")}
             disabled={repoSelectDisabled}
-          >
-            <SelectTrigger className="min-w-48" size="sm" aria-label={t(locale, "insights.filterRepo")}>
-              <SelectValue placeholder={t(locale, "insights.filterRepoAll")} />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={INSIGHTS_REPO_ALL}>{t(locale, "insights.filterRepoAll")}</SelectItem>
-              {repoChoices.map((repo) => (
-                <SelectItem key={repo} value={repo}>
-                  {repo}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            className="w-56 max-w-full"
+          />
         ) : null}
       </div>
       {state === "loading" ? (
@@ -205,7 +192,7 @@ export function AppInsightsTab({
           <InsightsRecordsView locale={locale} data={data} />
           {quality !== null ? (
             <>
-              <QualityMetricsSection locale={locale} metrics={quality} />
+              <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
               <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
             </>
           ) : null}
@@ -345,6 +332,40 @@ function TokenUsageSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
 
 const formatUsd = (value: number): string => `$${value.toFixed(4)}`;
 
+function ChartCard({
+  locale,
+  title,
+  filename,
+  csvRows,
+  children,
+}: {
+  locale: SpaBoot["locale"];
+  title: string;
+  filename: string;
+  csvRows: readonly (readonly (string | number | null | undefined)[])[];
+  children: ReactNode;
+}) {
+  const csvLabel = t(locale, "insights.downloadCsv");
+  return (
+    <section className="flex min-w-0 flex-col gap-3 border-b border-(--border-subtle) pb-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
+        <button
+          type="button"
+          data-slot="chart-csv"
+          aria-label={csvLabel}
+          title={csvLabel}
+          onClick={() => downloadCsv(filename, csvRows)}
+          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-xs text-(--text-muted) hover:text-(--text-primary)"
+        >
+          <Download className="size-4" aria-hidden="true" />
+        </button>
+      </div>
+      {children}
+    </section>
+  );
+}
+
 /**
  * The token and estimated-cost time series over the trend's zero-filled
  * buckets, plus the window/attempt summary and the estimate disclaimer —
@@ -401,27 +422,106 @@ export function TokenUsageCharts({
   const attempts = usage.attempts;
   const avgTokens = attempts === 0 ? 0 : Math.round(usage.total.total / attempts);
   const avgCost = attempts === 0 ? 0 : usage.total.cost_usd / attempts;
+  const kpis = [
+    {
+      label: t(locale, "insights.tokenUsage.totalTokensKpi"),
+      value: usage.total.total,
+      title: String(usage.total.total),
+      context: t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: attempts }),
+    },
+    {
+      label: t(locale, "insights.tokenUsage.totalCostKpi"),
+      value: formatUsd(usage.total.cost_usd),
+      title: formatUsd(usage.total.cost_usd),
+      context: null,
+    },
+    {
+      label: t(locale, "insights.tokenUsage.avgTokensKpi"),
+      value: avgTokens,
+      title: String(avgTokens),
+      context: null,
+    },
+    {
+      label: t(locale, "insights.tokenUsage.avgCostKpi"),
+      value: formatUsd(avgCost),
+      title: formatUsd(avgCost),
+      context: null,
+    },
+  ];
+  const dateHeader = t(locale, "insights.tokenUsage.date");
+  const tokenCsvRows = [
+    [
+      dateHeader,
+      ...tokenSeries.map((series) => series.label),
+      t(locale, "insights.tokenUsage.total"),
+    ],
+    ...usage.trend.buckets.map((point) => [
+      point.bucket_start,
+      point.input,
+      point.cache_read,
+      point.cache_write,
+      point.output,
+      point.total,
+    ]),
+  ];
+  const costCsvRows = [
+    [dateHeader, t(locale, "insights.tokenUsage.cost")],
+    ...usage.trend.buckets.map((point) => [point.bucket_start, point.cost_usd]),
+  ];
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-2 border-b border-(--border-subtle) pb-4">
-        <p className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.tokenUsage.tokensHeading")}</p>
-        <StackedBarChart
-          ariaLabel={t(locale, "insights.tokenUsage.tokensHeading")}
-          buckets={tokenBuckets}
-          series={tokenSeries}
-          axisWidth={64}
-        />
+      <div
+        data-slot="token-usage-kpis"
+        className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) pb-3 sm:grid-cols-2 lg:grid-cols-4"
+      >
+        {kpis.map((cell) => (
+          <div
+            key={cell.label}
+            data-slot="token-usage-kpi"
+            title={cell.title}
+            className="flex flex-col gap-1.5"
+          >
+            <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
+              {cell.label}
+            </span>
+            <span className="font-mono text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
+              {cell.value}
+            </span>
+            {cell.context !== null ? (
+              <span className="font-mono text-xs text-(--text-muted) tabular-nums">{cell.context}</span>
+            ) : null}
+          </div>
+        ))}
       </div>
-      <div className="flex flex-col gap-2 border-b border-(--border-subtle) pb-4">
-        <p className="text-sm font-medium text-(--text-primary)">{t(locale, "insights.tokenUsage.costHeading")}</p>
-        <StackedBarChart
-          ariaLabel={t(locale, "insights.tokenUsage.costHeading")}
-          buckets={costBuckets}
-          series={costSeries}
-          formatValue={formatUsd}
-          axisWidth={64}
-        />
+      <div data-slot="charts-grid" className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ChartCard
+          locale={locale}
+          title={t(locale, "insights.tokenUsage.tokensHeading")}
+          filename="token-usage.csv"
+          csvRows={tokenCsvRows}
+        >
+          <StackedBarChart
+            ariaLabel={t(locale, "insights.tokenUsage.tokensHeading")}
+            buckets={tokenBuckets}
+            series={tokenSeries}
+            axisWidth={64}
+          />
+        </ChartCard>
+        <ChartCard
+          locale={locale}
+          title={t(locale, "insights.tokenUsage.costHeading")}
+          filename="token-cost.csv"
+          csvRows={costCsvRows}
+        >
+          <StackedBarChart
+            ariaLabel={t(locale, "insights.tokenUsage.costHeading")}
+            buckets={costBuckets}
+            series={costSeries}
+            formatValue={formatUsd}
+            axisWidth={64}
+          />
+        </ChartCard>
       </div>
       <div className="flex flex-col gap-1 font-mono text-xs text-(--text-muted) tabular-nums">
         <p>
@@ -434,40 +534,8 @@ export function TokenUsageCharts({
         <p>{t(locale, "insights.tokenUsage.perAttempt", { tokens: avgTokens, cost: avgCost.toFixed(4) })}</p>
         <p className="font-sans">{t(locale, "insights.tokenUsage.estimateNote")}</p>
       </div>
-      <details className="text-sm">
-        <summary className="cursor-pointer text-(--text-muted)">
-          {t(locale, "insights.tokenUsage.viewData")}
-        </summary>
-        <div className="pt-2">
-          <DataTable
-            columns={chartDataColumns(locale)}
-            rows={usage.trend.buckets}
-            rowKey={(row) => row.bucket_start}
-          />
-        </div>
-      </details>
     </div>
   );
-}
-
-/**
- * The charts' accessible textual equivalent — one row per trend bucket with
- * the same values the bars encode, so the series is readable without the
- * svg. Attempts are labelled as attempts WITH recorded usage (F1): a failed
- * or interrupted attempt may leave no usage row, so the count never claims
- * to cover every attempt.
- */
-function chartDataColumns(locale: SpaBoot["locale"]): DataTableColumn<TokenUsageTrendPoint>[] {
-  return [
-    { header: t(locale, "insights.tokenUsage.date"), cell: (row) => row.bucket_start },
-    { header: t(locale, "insights.tokenUsage.input"), cell: (row) => row.input, align: "right" },
-    { header: t(locale, "insights.tokenUsage.cacheRead"), cell: (row) => row.cache_read, align: "right" },
-    { header: t(locale, "insights.tokenUsage.cacheWrite"), cell: (row) => row.cache_write, align: "right" },
-    { header: t(locale, "insights.tokenUsage.output"), cell: (row) => row.output, align: "right" },
-    { header: t(locale, "insights.tokenUsage.total"), cell: (row) => row.total, align: "right" },
-    { header: t(locale, "insights.tokenUsage.attemptsRecorded"), cell: (row) => row.attempts, align: "right" },
-    { header: t(locale, "insights.tokenUsage.cost"), cell: (row) => `$${row.cost_usd.toFixed(4)}`, align: "right" },
-  ];
 }
 
 /**
@@ -609,6 +677,19 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
     );
   }
 
+  const dateHeader = t(locale, "insights.tokenUsage.date");
+  const severityCsvRows = [
+    [dateHeader, ...SEVERITY_SERIES.map((series) => series.label)],
+    ...distributionBuckets.map((bucket) => [
+      bucket.bucket_start,
+      ...SEVERITY_SERIES.map((series) => bucket.values[series.key] ?? 0),
+    ]),
+  ];
+  const trendCsvRows = [
+    [dateHeader, trendSeriesLabels.reviews, trendSeriesLabels.findings],
+    ...trendChartPoints.map((point) => [point.week, point.reviews, point.findings]),
+  ];
+
   return (
     <div className="flex flex-col">
       <FlowSection
@@ -644,31 +725,46 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
           {t(locale, "insights.verdicts", { line: verdictLine(data) })}
         </p>
       </FlowSection>
-      <FlowSection title={t(locale, "insights.findingsBySeverity")}>
-        {data.findings_by_severity.length === 0 ? (
-          <p className="text-sm text-(--text-muted)">{t(locale, "insights.noFindings")}</p>
-        ) : (
-          <StackedBarChart
-            ariaLabel={t(locale, "insights.findingsBySeverity")}
-            buckets={distributionBuckets}
-            series={distributionSeries}
-          />
-        )}
-      </FlowSection>
-      <FlowSection title={t(locale, "insights.trend")}>
-        {trendPoints.length === 0 ? (
-          <p className="text-sm text-(--text-muted)">{t(locale, "insights.noReviews")}</p>
-        ) : (
-          <div className="flex flex-col gap-3">
-            <p className="font-mono text-xs text-(--text-muted) tabular-nums">{trendSummary}</p>
-            <TrendChart
-              ariaLabel={t(locale, "insights.trend")}
-              seriesLabels={trendSeriesLabels}
-              points={trendChartPoints}
+      <div
+        data-slot="charts-grid"
+        className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) py-4 lg:grid-cols-2"
+      >
+        <ChartCard
+          locale={locale}
+          title={t(locale, "insights.findingsBySeverity")}
+          filename="severity-distribution.csv"
+          csvRows={severityCsvRows}
+        >
+          {data.findings_by_severity.length === 0 ? (
+            <p className="text-sm text-(--text-muted)">{t(locale, "insights.noFindings")}</p>
+          ) : (
+            <StackedBarChart
+              ariaLabel={t(locale, "insights.findingsBySeverity")}
+              buckets={distributionBuckets}
+              series={distributionSeries}
             />
-          </div>
-        )}
-      </FlowSection>
+          )}
+        </ChartCard>
+        <ChartCard
+          locale={locale}
+          title={t(locale, "insights.trend")}
+          filename="insights-trend.csv"
+          csvRows={trendCsvRows}
+        >
+          {trendPoints.length === 0 ? (
+            <p className="text-sm text-(--text-muted)">{t(locale, "insights.noReviews")}</p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <p className="font-mono text-xs text-(--text-muted) tabular-nums">{trendSummary}</p>
+              <TrendChart
+                ariaLabel={t(locale, "insights.trend")}
+                seriesLabels={trendSeriesLabels}
+                points={trendChartPoints}
+              />
+            </div>
+          )}
+        </ChartCard>
+      </div>
     </div>
   );
 }
@@ -681,10 +777,15 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
 export function QualityMetricsSection({
   locale,
   metrics,
+  scope,
+  repo = "",
 }: {
   locale: SpaBoot["locale"];
   metrics: QualityMetrics;
+  scope?: ReadScope;
+  repo?: string;
 }) {
+  const showRepo = scope?.kind === "workspace" && repo === "";
   const reasons = topUnverifiableReasons(metrics.unverifiable_by_reason);
   const recheckTotal =
     metrics.verified_fix_count + metrics.non_fix_dismissal_count + metrics.unverifiable_count;
@@ -746,7 +847,12 @@ export function QualityMetricsSection({
     { header: t(locale, "insights.quality.category"), cell: (row) => row.category },
     { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.count, align: "right" },
   ];
+  const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {
+    header: t(locale, "insights.quality.repo"),
+    cell: (row) => <span className="font-mono text-xs text-(--text-muted)">{row.repo ?? "—"}</span>,
+  };
   const hotspotColumns: DataTableColumn<QualityMetrics["hotspot_files"][number]>[] = [
+    ...(showRepo ? [hotspotRepoColumn] : []),
     {
       header: t(locale, "insights.quality.file"),
       cell: (row) => <span className="font-mono text-xs text-(--text-primary)">{row.file_path}</span>,
@@ -756,7 +862,21 @@ export function QualityMetricsSection({
     { header: t(locale, "insights.quality.open"), cell: (row) => row.open, align: "right" },
   ];
   const botColumns: DataTableColumn<QualityMetrics["by_bot"][number]>[] = [
-    { header: t(locale, "insights.quality.bot"), cell: (row) => row.bot_id },
+    {
+      header: t(locale, "insights.quality.bot"),
+      cell: (row) =>
+        row.bot_name || row.bot_workspace_name ? (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-(--text-primary)">{row.bot_name ?? row.bot_id}</span>
+            {row.bot_workspace_name ? (
+              <span className="text-xs text-(--text-muted)">{row.bot_workspace_name}</span>
+            ) : null}
+            {row.bot_scope ? <span className="text-xs text-(--text-muted)">{row.bot_scope}</span> : null}
+          </div>
+        ) : (
+          row.bot_id
+        ),
+    },
     { header: t(locale, "insights.quality.reviews"), cell: (row) => row.reviews, align: "right" },
     { header: t(locale, "insights.quality.addressedFindings"), cell: (row) => row.addressed_findings, align: "right" },
     {
@@ -811,7 +931,7 @@ export function QualityMetricsSection({
           <DataTable
             columns={hotspotColumns}
             rows={metrics.hotspot_files}
-            rowKey={(row) => row.file_path}
+            rowKey={(row) => `${row.repo ?? ""}:${row.file_path}`}
             empty={<p className="text-sm text-(--text-muted)">{t(locale, "insights.quality.emptyHotspots")}</p>}
           />
         </section>

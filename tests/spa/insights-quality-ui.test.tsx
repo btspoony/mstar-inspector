@@ -97,7 +97,15 @@ const TOKEN_USAGE = {
 const json = (body: unknown): Response =>
   new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 
-async function mountTab(summaryBody: Record<string, unknown>, locale: "en" | "zh_CN" = "en") {
+async function mountTab(
+  summaryBody: Record<string, unknown>,
+  locale: "en" | "zh_CN" = "en",
+  options?: {
+    scope?: ReadScope;
+    search?: AppDetailSearch;
+    onSearch?: (next: AppDetailSearch) => void;
+  },
+) {
   const { win, cleanup } = installDom("http://localhost/dashboard/ws_two/apps/1");
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) =>
@@ -105,13 +113,21 @@ async function mountTab(summaryBody: Record<string, unknown>, locale: "en" | "zh
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
-  const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "" };
-  const scope: ReadScope = { kind: "target", targetId: "t-1" };
+  const search: AppDetailSearch = options?.search ?? { tab: "settings", window: "30", repo: "", pr: "" };
+  const scope: ReadScope = options?.scope ?? { kind: "target", targetId: "t-1" };
   await act(async () =>
-    root.render(createElement(AppInsightsTab, { locale, scope, search, onSearch: () => {} })),
+    root.render(
+      createElement(AppInsightsTab, {
+        locale,
+        scope,
+        search,
+        onSearch: options?.onSearch ?? (() => {}),
+      }),
+    ),
   );
   await act(async () => {});
   return {
+    win,
     container: container as unknown as DomHTMLElement,
     close: async () => {
       await act(async () => root.unmount());
@@ -326,6 +342,116 @@ describe("AppInsightsTab quality_metrics wiring", () => {
       expect(page.container.textContent).toContain(t("en", "insights.emptyTitle"));
       expect(quality?.textContent).toContain(t("en", "insights.quality.emptyCategories"));
       expect(quality?.querySelectorAll("table")).toHaveLength(0);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+describe("Task 4 quality filters and tables", () => {
+  const WITH_SCOPE: QualityMetrics = {
+    ...METRICS,
+    hotspot_files: [
+      { file_path: "src/a.ts", repo: "acme/web", total: 5, addressed: 3, open: 2 },
+      { file_path: "src/b.ts", repo: "acme/api", total: 3, addressed: 3, open: 0 },
+    ],
+    by_bot: [
+      {
+        bot_id: "bot-a",
+        bot_name: "Sentinel",
+        bot_workspace_name: "Platform Workspace",
+        bot_scope: "workspace",
+        reviews: 4,
+        addressed_findings: 6,
+        total_credit_micros: 15_000_000,
+        cost_per_addressed_finding_micros: 2_500_000,
+      },
+      {
+        bot_id: "legacy-bot",
+        reviews: 2,
+        addressed_findings: 0,
+        total_credit_micros: 3_000_000,
+        cost_per_addressed_finding_micros: null,
+      },
+    ],
+  };
+
+  test("workspace-wide hotspot table shows repo column while single-repo filter and target scope hide it", async () => {
+    const htmlWorkspace = renderToStaticMarkup(
+      createElement(QualityMetricsSection, {
+        locale: "zh_CN",
+        metrics: WITH_SCOPE,
+        scope: { kind: "workspace" },
+        repo: "",
+      }),
+    );
+    await withMarkup(htmlWorkspace, (container) => {
+      const headers = [...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th')].map(
+        (th) => th.textContent,
+      );
+      expect(headers[0]).toBe("所属仓库");
+      expect(headers[1]).toBe(t("zh_CN", "insights.quality.file"));
+      const rows = rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr');
+      expect(rows.map((row) => row.slice(0, 2))).toEqual([
+        ["acme/web", "src/a.ts"],
+        ["acme/api", "src/b.ts"],
+      ]);
+    });
+
+    for (const props of [
+      { scope: { kind: "workspace" } as ReadScope, repo: "acme/web" },
+      { scope: { kind: "target", targetId: "t-1" } as ReadScope, repo: "" },
+    ]) {
+      const html = renderToStaticMarkup(
+        createElement(QualityMetricsSection, { locale: "zh_CN", metrics: WITH_SCOPE, ...props }),
+      );
+      await withMarkup(html, (container) => {
+        const headers = [
+          ...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th'),
+        ].map((th) => th.textContent);
+        expect(headers).not.toContain("所属仓库");
+        expect(headers[0]).toBe(t("zh_CN", "insights.quality.file"));
+      });
+    }
+  });
+
+  test("bot table prefers bot_name and workspace name and falls back to bot_id", async () => {
+    const html = renderToStaticMarkup(
+      createElement(QualityMetricsSection, { locale: "en", metrics: WITH_SCOPE }),
+    );
+    await withMarkup(html, (container) => {
+      const rows = rowsOf(container, '[data-slot="insights-quality-bots"] tbody tr');
+      expect(rows[0]?.[0]).toContain("Sentinel");
+      expect(rows[0]?.[0]).toContain("Platform Workspace");
+      expect(rows[1]?.[0]).toBe("legacy-bot");
+    });
+  });
+
+  test("workspace repo filter is a SearchableCombobox whose selection calls onSearch with repo", async () => {
+    const searched: AppDetailSearch[] = [];
+    const summary = { ...SUMMARY, repos: ["acme/api", "acme/web"], quality_metrics: WITH_SCOPE };
+    const page = await mountTab(summary, "en", {
+      scope: { kind: "workspace" },
+      search: { tab: "settings", window: "30", repo: "", pr: "" },
+      onSearch: (next) => searched.push(next),
+    });
+    try {
+      const input = page.container.querySelector('input[role="combobox"]') as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      expect(input?.getAttribute("aria-label")).toBe(t("en", "insights.filterRepo"));
+      expect(input?.value).toBe(t("en", "insights.filterRepoAll"));
+
+      await act(async () => {
+        input!.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true }) as unknown as Event);
+      });
+      const options = [...page.container.querySelectorAll('[role="option"]')];
+      expect(options.length).toBeGreaterThanOrEqual(3);
+      const target = options.find((option) => option.textContent?.includes("acme/api"));
+      expect(target).not.toBeUndefined();
+      await act(async () => {
+        target!.dispatchEvent(new page.win.MouseEvent("click", { bubbles: true }));
+      });
+      expect(searched.at(-1)).toEqual({ tab: "settings", window: "30", repo: "acme/api", pr: "" });
     } finally {
       await page.close();
     }

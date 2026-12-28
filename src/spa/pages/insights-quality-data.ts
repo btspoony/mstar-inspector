@@ -27,13 +27,22 @@ const qualityMetricsSchema = z.object({
   unverifiable_by_reason: z.record(z.string(), z.number()),
   top_categories: z.array(z.object({ category: z.string(), count: z.number() })),
   hotspot_files: z.array(
-    z.object({ file_path: z.string(), total: z.number(), addressed: z.number(), open: z.number() }),
+    z.object({
+      file_path: z.string(),
+      repo: z.string().nullable().optional(),
+      total: z.number(),
+      addressed: z.number(),
+      open: z.number(),
+    }),
   ),
   total_credit_micros: z.number(),
   cost_per_addressed_finding_micros: z.number().nullable(),
   by_bot: z.array(
     z.object({
       bot_id: z.string(),
+      bot_name: z.string().nullable().optional(),
+      bot_workspace_name: z.string().nullable().optional(),
+      bot_scope: z.string().nullable().optional(),
       reviews: z.number(),
       addressed_findings: z.number(),
       total_credit_micros: z.number(),
