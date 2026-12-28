@@ -983,6 +983,7 @@ export function ChainsSection({
   const [draftOpen, setDraftOpen] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
   const tabs = modelChainTabs(payload.model_chains);
   const namedNames = tabs.filter((tab) => !tab.isDefault).map((tab) => tab.id);
 
@@ -991,6 +992,7 @@ export function ChainsSection({
     setDraftName("");
   }
   function toggleDraft(): void {
+    if (savingId !== null) return;
     if (draftOpen) {
       closeDraft();
     } else {
@@ -1075,25 +1077,38 @@ export function ChainsSection({
                 }
                 editing={editingId === tab.id}
                 onEdit={() => {
+                  if (savingId !== null) return;
                   closeDraft();
                   setEditingId(tab.id);
                 }}
-                onCancel={() => setEditingId(null)}
+                onCancel={() => {
+                  if (savingId === tab.id) return;
+                  setEditingId(null);
+                }}
                 editorActions={false}
                 editor={
                   <ChainEditor
                     locale={locale}
                     groups={groups}
                     stored={stored}
-                    onCancel={() => setEditingId(null)}
+                    onCancel={() => {
+                      if (savingId === tab.id) return;
+                      setEditingId(null);
+                    }}
                     onSave={async (value) => {
-                      const outcome = await onSettings(
-                        tab.isDefault
-                          ? { op: "save-chain", model_chain: value }
-                          : { op: "add-chain", name: tab.id, chain: value },
-                      );
-                      if (outcome.kind === "success") setEditingId(null);
-                      return outcome;
+                      setSavingId(tab.id);
+                      try {
+                        const outcome = await onSettings(
+                          tab.isDefault
+                            ? { op: "save-chain", model_chain: value }
+                            : { op: "add-chain", name: tab.id, chain: value },
+                        );
+                        if (outcome.kind === "success") setEditingId(null);
+                        else onOutcome(outcome);
+                        return outcome;
+                      } finally {
+                        setSavingId(null);
+                      }
                     }}
                   />
                 }
@@ -1246,8 +1261,10 @@ export function DraftChainPanel({
   onCreated: (name: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [initialModel] = useState<string | null>(
+    () => groups.flatMap((group) => group.selectors)[0] ?? null,
+  );
   const validation = validateChainName(name, existingNames, locale);
-  const initialModel = groups.flatMap((group) => group.selectors)[0] ?? null;
   const helperId = "chain-create-name-helper";
   const validationId = "chain-create-name-validation";
 

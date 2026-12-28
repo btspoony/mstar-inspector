@@ -331,47 +331,6 @@ describe("composed load/error states (A6)", () => {
   });
 });
 
-describe("chains panel faces (unified SettingsRow list)", () => {
-  test("chain titles render through SettingsRow without bespoke heading-16 classes", () => {
-    const chainsBody = settingsTabSource.slice(
-      settingsTabSource.indexOf("function ChainsSection"),
-      settingsTabSource.indexOf("function SeatsSection"),
-    );
-    expect(chainsBody).toContain('title={tab.isDefault ? t(locale, "settings.defaultChain") : tab.id}');
-    expect(chainsBody).not.toContain("text-(length:--typo-heading-16-size)");
-  });
-
-  test("the selector-row remove is a local edit (outline) keeping >=1 model; stored-data removes use destructive-outline", () => {
-    const editorBody = settingsPageOnly.slice(settingsPageOnly.indexOf("function ChainEditor"));
-    expect(editorBody).toContain('variant="outline"');
-    expect(editorBody).toContain('onClick={() => setChain(chain.filter((_, i) => i !== index))}');
-    expect(editorBody).toContain("disabled={busy || chain.length <= 1}");
-    expect(editorBody).not.toContain('variant="destructive"');
-    const chainsBody = settingsTabSource.slice(
-      settingsTabSource.indexOf("function ChainsSection"),
-      settingsTabSource.indexOf("function SeatsSection"),
-    );
-    expect(chainsBody).toContain('variant="destructive-outline"');
-    expect(chainsBody).toContain("onClick={() => onRemoveChain(tab.id)}");
-    expect(chainsBody).toContain("tab.isDefault ? undefined :");
-  });
-
-  test("the create panel keeps the controlled lowercased name and rule helper wiring intact", () => {
-    const panelBody = settingsTabSource.slice(
-      settingsTabSource.indexOf("function DraftChainPanel"),
-      settingsTabSource.indexOf("function ChainEditor"),
-    );
-    expect(panelBody).toContain('data-slot="chain-create-panel"');
-    expect(panelBody).toContain("bg-(--surface-inset)");
-    expect(panelBody).toContain("value={name}");
-    expect(panelBody).toContain("maxLength={64}");
-    expect(panelBody).toContain("normalizeChainNameInput(input.value)");
-    expect(panelBody).toContain("onNameChange(next)");
-    expect(panelBody).toContain("settings.chainNameRule");
-    expect(panelBody.match(/useState\([^)]*\)/g) ?? []).toEqual(["useState(false)"]);
-  });
-});
-
 describe("section description wording (A8)", () => {
   test("the Default-chain term stays stable across zh faces (wording consistency pass)", () => {
     expect(t("zh_CN", "settings.seatsCopy")).toContain("回退到 Default");

@@ -154,16 +154,32 @@ export function AppInsightsTab({
         className="flex flex-wrap items-center justify-between gap-3 border-b border-(--border-subtle) pb-3"
       >
         <div role="tablist" aria-label={t(locale, "insights.sectionLabel")} className="flex flex-wrap items-center gap-1">
-          {INSIGHTS_SECTIONS.map((section) => {
+          {INSIGHTS_SECTIONS.map((section, index) => {
             const selected = activeSection === section;
             return (
               <button
                 key={section}
+                id={`insights-tab-${section}`}
                 type="button"
                 role="tab"
                 aria-selected={selected}
+                aria-controls={`insights-panel-${section}`}
+                tabIndex={selected ? 0 : -1}
                 data-section={section}
                 onClick={() => onSectionChange(section)}
+                onKeyDown={(event) => {
+                  let nextIndex: number | null = null;
+                  if (event.key === "ArrowRight") nextIndex = (index + 1) % INSIGHTS_SECTIONS.length;
+                  else if (event.key === "ArrowLeft")
+                    nextIndex = (index - 1 + INSIGHTS_SECTIONS.length) % INSIGHTS_SECTIONS.length;
+                  else if (event.key === "Home") nextIndex = 0;
+                  else if (event.key === "End") nextIndex = INSIGHTS_SECTIONS.length - 1;
+                  if (nextIndex === null) return;
+                  event.preventDefault();
+                  const nextSection = INSIGHTS_SECTIONS[nextIndex]!;
+                  onSectionChange(nextSection);
+                  event.currentTarget.ownerDocument.getElementById(`insights-tab-${nextSection}`)?.focus();
+                }}
                 className={`h-8 rounded-(--radius-control) px-3 text-sm whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${
                   selected
                     ? "border border-(--border-default) bg-(--surface-raised) font-semibold text-(--text-primary) shadow-[inset_0_-2px_0_var(--brand-mark-gold)]"
@@ -205,35 +221,43 @@ export function AppInsightsTab({
           ) : null}
         </div>
       </div>
-      {state === "loading" ? (
-        data === null ? (
-          <InsightsSkeleton locale={locale} />
-        ) : (
-          <span role="status" className="sr-only">
-            {t(locale, "common.loading")}
-          </span>
-        )
-      ) : null}
-      {state === "error" && data === null ? (
-        <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
-      ) : null}
-      {state === "error" && data !== null ? (
-        <p role="alert" className="text-sm text-(--text-muted)">
-          {t(locale, "common.loadFailed")}
-        </p>
-      ) : null}
-      {activeSection === "trends" && data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
-      {activeSection === "quality" ? (
-        <>
-          {quality !== null ? (
-            <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
-          ) : null}
-          <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
-        </>
-      ) : null}
-      {activeSection === "usage" ? (
-        <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
-      ) : null}
+      <div
+        role="tabpanel"
+        id={`insights-panel-${activeSection}`}
+        aria-labelledby={`insights-tab-${activeSection}`}
+        tabIndex={0}
+        className="flex flex-col gap-4"
+      >
+        {activeSection !== "usage" && state === "loading" ? (
+          data === null ? (
+            <InsightsSkeleton locale={locale} />
+          ) : (
+            <span role="status" className="sr-only">
+              {t(locale, "common.loading")}
+            </span>
+          )
+        ) : null}
+        {activeSection !== "usage" && state === "error" && data === null ? (
+          <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
+        ) : null}
+        {activeSection !== "usage" && state === "error" && data !== null ? (
+          <p role="alert" className="text-sm text-(--text-muted)">
+            {t(locale, "common.loadFailed")}
+          </p>
+        ) : null}
+        {activeSection === "trends" && data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
+        {activeSection === "quality" ? (
+          <>
+            {quality !== null ? (
+              <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
+            ) : null}
+            <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
+          </>
+        ) : null}
+        {activeSection === "usage" ? (
+          <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
+        ) : null}
+      </div>
     </div>
   );
 }

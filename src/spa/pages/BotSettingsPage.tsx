@@ -482,7 +482,7 @@ export function BotSettingsView({
           onReload={() => onReload({ background: true })}
         />
         <div ref={chainsEditorRef} tabIndex={-1} data-slot="bot-chains-editor">
-          {modelsLoading ? (
+          {modelsLoading && groups.length === 0 ? (
             <FlowSection title={t(locale, "settings.modelChains")} subtitle={t(locale, "settings.modelChainsCopy")}>
               <LoadingNotice locale={locale} />
             </FlowSection>

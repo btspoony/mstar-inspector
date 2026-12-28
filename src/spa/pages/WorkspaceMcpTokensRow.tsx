@@ -317,9 +317,7 @@ export function WorkspaceMcpTokensRow({
         <div data-slot="mcp-endpoint-section">
           <div className="grid grid-cols-1 gap-3 border-y border-(--border-subtle) py-3 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4">
             <div className="flex min-w-0 flex-col gap-1">
-              <h3 className="text-sm font-medium text-(--text-primary)">
-                {t(locale, "workspace.mcpTokensEndpointLabel")}
-              </h3>
+              <h3 className="text-sm font-medium text-(--text-primary)">Streamable HTTP</h3>
               <p className="text-xs leading-relaxed text-(--text-muted)">
                 {t(locale, "workspace.mcpTokensEndpointHint")}
               </p>

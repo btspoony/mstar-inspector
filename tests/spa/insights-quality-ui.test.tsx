@@ -609,6 +609,118 @@ describe("Task 4 quality filters and tables", () => {
     }
   });
 
+  test("tabs expose roving tabIndex, tabpanel association and ArrowLeft/ArrowRight/Home/End activation with focus", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_two/insights");
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) =>
+      json(String(input).includes("token-usage") ? TOKEN_USAGE : { ...SUMMARY, quality_metrics: METRICS })) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    function Host() {
+      const [search, setSearch] = useState<AppDetailSearch>({
+        tab: "settings",
+        window: "30",
+        repo: "",
+        pr: "",
+        section: "trends",
+      });
+      return createElement(AppInsightsTab, {
+        locale: "en",
+        scope: { kind: "target", targetId: "t-1" },
+        search,
+        onSearch: setSearch,
+      });
+    }
+    await act(async () => {
+      root.render(createElement(Host));
+    });
+    await act(async () => {});
+
+    try {
+      const keys = ["trends", "quality", "usage"] as const;
+      const tabAt = (key: string) =>
+        container.querySelector(`[role="tab"][data-section="${key}"]`) as unknown as HTMLButtonElement;
+      const panel = () => container.querySelector('[role="tabpanel"]') as unknown as HTMLElement;
+      const expectActive = (active: string) => {
+        expect(keys.map((key) => tabAt(key).getAttribute("aria-selected"))).toEqual(
+          keys.map((key) => String(key === active)),
+        );
+        expect(keys.map((key) => tabAt(key).tabIndex)).toEqual(keys.map((key) => (key === active ? 0 : -1)));
+        expect(panel().id).toBe(`insights-panel-${active}`);
+        expect(panel().getAttribute("aria-labelledby")).toBe(`insights-tab-${active}`);
+        expect(panel().tabIndex).toBe(0);
+        expect(container.querySelectorAll('[role="tabpanel"]')).toHaveLength(1);
+      };
+
+      for (const key of keys) {
+        expect(tabAt(key).id).toBe(`insights-tab-${key}`);
+        expect(tabAt(key).getAttribute("aria-controls")).toBe(`insights-panel-${key}`);
+      }
+      expectActive("trends");
+      expect(panel().getAttribute("aria-labelledby")).toBe(tabAt("trends").id);
+      expect(tabAt("trends").getAttribute("aria-controls")).toBe(panel().id);
+
+      const press = async (target: Element, key: string, expectedSection: string) => {
+        await act(async () => {
+          target.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event);
+        });
+        await act(async () => {});
+        expect((win.document.activeElement as unknown as HTMLElement | null)?.id).toBe(`insights-tab-${expectedSection}`);
+        expectActive(expectedSection);
+      };
+
+      await act(async () => tabAt("trends").focus());
+      await press(tabAt("trends"), "ArrowRight", "quality");
+      await press(tabAt("quality"), "ArrowRight", "usage");
+      await press(tabAt("usage"), "ArrowRight", "trends");
+      await press(tabAt("trends"), "ArrowLeft", "usage");
+      await press(tabAt("usage"), "Home", "trends");
+      await press(tabAt("trends"), "End", "usage");
+      await press(tabAt("usage"), "Home", "trends");
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("usage cold deep link renders only usage skeleton, not summary skeleton or summary error", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_two/insights?section=usage");
+    const realFetch = globalThis.fetch;
+    const summaryGate = Promise.withResolvers<Response>();
+    globalThis.fetch = (async (input: unknown) =>
+      String(input).includes("token-usage") ? json(TOKEN_USAGE) : summaryGate.promise) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        createElement(AppInsightsTab, {
+          locale: "en",
+          scope: { kind: "target", targetId: "t-1" },
+          search: { tab: "settings", window: "30", repo: "", pr: "", section: "usage" },
+          onSearch: () => {},
+        }),
+      );
+    });
+    await act(async () => {});
+
+    try {
+      expect(Boolean(container.querySelector('[data-slot="insights-skeleton"]'))).toBe(false);
+      expect(container.querySelector('[role="tabpanel"]')?.id).toBe("insights-panel-usage");
+      expect(container.querySelectorAll('[data-slot="token-usage-kpi"]').length).toBeGreaterThan(0);
+      await act(async () => summaryGate.resolve(new Response("boom", { status: 500 })));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(container.querySelectorAll('[data-slot="error-state"]').length).toBe(0);
+      expect(container.querySelectorAll('[data-slot="token-usage-kpi"]').length).toBe(4);
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
   test("workspace repo filter is a SearchableCombobox whose selection calls onSearch with repo", async () => {
     const searched: AppDetailSearch[] = [];
     const summary = { ...SUMMARY, repos: ["acme/api", "acme/web"], quality_metrics: WITH_SCOPE };

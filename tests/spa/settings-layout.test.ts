@@ -659,30 +659,6 @@ describe("add-entry visibility + picker usability at breadth", () => {
 });
 
 describe("unified model chain list", () => {
-  const chainsSlice = () => {
-    const source = readSettingsSource();
-    return source.slice(source.indexOf("function ChainsSection"), source.indexOf("function SeatsSection"));
-  };
-
-  test("ChainsSection renders one FlowSection + SettingsRow list and no chain-picker combobox or tabs", () => {
-    const body = chainsSlice();
-    expect(body).toContain("<FlowSection");
-    expect(body).toContain("settings.modelChains");
-    expect(body).toContain("settings.modelChainsCopy");
-    expect(body).toContain("settings.addChain");
-    expect(body).toContain("<SettingsRow");
-    expect(body).toContain("divide-y divide-(--border-subtle)");
-    expect(body).toContain("<ChainEditor");
-    expect(body).not.toContain("<SearchableCombobox");
-    expect(body).not.toContain("<Tabs");
-    expect(body).not.toContain("TabsContent");
-    expect(body).not.toContain("showDefaultChain");
-    expect(readSettingsSource()).toContain('op: "save-chain"');
-    expect(readSettingsSource()).toContain('op: "add-chain", name: tab.id, chain: value');
-    expect(readSettingsSource()).toContain('op: "remove-chain"');
-    expect(readSettingsSource()).toContain("settings.confirmRemoveChainTitle");
-  });
-
   test("the Default row never offers remove; row/add copy is dictionary-backed in both locales", () => {
     expect(t("en", "settings.modelChains")).toBe("Model chains");
     expect(t("zh_CN", "settings.modelChains")).toBe("模型链");

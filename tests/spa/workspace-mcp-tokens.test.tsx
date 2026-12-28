@@ -284,6 +284,8 @@ describe("workspace MCP tokens row", () => {
       expect(gridRow?.className.split(/\s+/)).toContain("grid");
       const cells = [...(gridRow?.children ?? [])];
       expect(cells).toHaveLength(3);
+      expect(cells[0]?.querySelector("h3")?.textContent).toBe("Streamable HTTP");
+      expect(cells[0]?.textContent).not.toBe(t("en", "workspace.mcpTokensEndpointLabel"));
       expect(cells[0]?.textContent).toContain(t("en", "workspace.mcpTokensEndpointHint"));
       expect(cells[1]?.querySelector("code#workspace-mcp-tokens-endpoint")).toBe(endpointCode);
       expect(findButton(cells[2], t("en", "workspace.mcpTokensCopy"))).toBeDefined();

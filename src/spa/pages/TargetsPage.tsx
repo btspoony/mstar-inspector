@@ -60,7 +60,10 @@ import { TargetConnectionTab } from "./TargetConnectionTab";
 import { LOCATION_UPDATED_EVENT } from "../shell";
 import {
   ADD_REPOSITORY_LIMIT,
+  INSIGHTS_WINDOWS,
   authorizationRedirectHref,
+  parseInsightsSearch,
+  parseInsightsSection,
   parseInstallationRepositories,
   parseRepositoryApps,
   parseTargetCreate,
@@ -1774,6 +1777,19 @@ function AllTargetsRedirect({ locale }: { locale: SpaBoot["locale"] }) {
   );
 }
 
+function parseTargetInsightsSearch(searchString: string): AppDetailSearch {
+  const insights = parseInsightsSearch(searchString);
+  return {
+    tab: "settings",
+    window: (INSIGHTS_WINDOWS as readonly string[]).includes(insights.window)
+      ? (insights.window as AppDetailSearch["window"])
+      : "30",
+    repo: insights.repo,
+    pr: "",
+    section: parseInsightsSection(searchString),
+  };
+}
+
 function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: string }) {
   const locale = boot.locale;
   const base = apiBase();
@@ -1795,12 +1811,9 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
     parseTargetDetailTab(window.location.search),
   );
   const isActivated = useActivatedTabs(tab);
-  const [search, setSearch] = useState<AppDetailSearch>({
-    tab: "settings",
-    window: "30",
-    repo: "",
-    pr: "",
-  });
+  const [search, setSearch] = useState<AppDetailSearch>(() =>
+    parseTargetInsightsSearch(window.location.search),
+  );
   const requestRef = useRef(0);
   const load = useCallback(
     async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<boolean> => {
@@ -1846,20 +1859,36 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
   useEffect(() => {
     void load();
     setTab(parseTargetDetailTab(window.location.search));
+    setSearch(parseTargetInsightsSearch(window.location.search));
   }, [load]);
   useEffect(() => {
-    const onPop = () => setTab(parseTargetDetailTab(window.location.search));
+    const onPop = () => {
+      setTab(parseTargetDetailTab(window.location.search));
+      setSearch(parseTargetInsightsSearch(window.location.search));
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   function commitTab(next: string): void {
     const resolved = parseTargetDetailTab(`?tab=${next}`);
-    window.history.replaceState(
-      null,
-      "",
-      `${window.location.pathname}${targetDetailTabQuery(resolved)}`,
-    );
+    const params = new URLSearchParams(window.location.search);
+    if (targetDetailTabQuery(resolved) === "") params.delete("tab");
+    else params.set("tab", resolved);
+    const tabQuery = params.toString();
+    window.history.replaceState(null, "", `${window.location.pathname}${tabQuery === "" ? "" : `?${tabQuery}`}`);
     setTab(resolved);
+  }
+  function commitSearch(next: AppDetailSearch): void {
+    const params = new URLSearchParams(window.location.search);
+    if (next.section !== undefined && next.section !== "trends") params.set("section", next.section);
+    else params.delete("section");
+    if (next.window !== "30") params.set("window", next.window);
+    else params.delete("window");
+    if (next.repo !== "") params.set("repo", next.repo);
+    else params.delete("repo");
+    const query = params.toString();
+    window.history.replaceState(null, "", `${window.location.pathname}${query === "" ? "" : `?${query}`}`);
+    setSearch(next);
   }
   if (state === "missing") {
     return (
@@ -1939,7 +1968,7 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
         <TabsContent value="insights" forceMount>
           {isActivated("insights") ? (
             <Suspense fallback={<PageSkeleton locale={locale} kind="forms" />}>
-              <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={setSearch} />
+              <AppInsightsTab locale={locale} scope={scope} search={search} onSearch={commitSearch} />
             </Suspense>
           ) : null}
         </TabsContent>
