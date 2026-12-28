@@ -84,6 +84,69 @@ function verdictClass(verdict: string): string {
   return "text-(--text-secondary)";
 }
 
+function verdictLabel(locale: Locale, verdict: string): string {
+  switch (verdict.trim().toLowerCase()) {
+    case "ship it":
+      return t(locale, "pullRequests.verdictShipIt");
+    case "needs fixes":
+    case "needs-fixes":
+      return t(locale, "pullRequests.verdictNeedsFixes");
+    case "blocked":
+      return t(locale, "pullRequests.verdictBlocked");
+    case "incomplete":
+      return t(locale, "pullRequests.verdictIncomplete");
+    default:
+      return verdict === "" ? "—" : verdict;
+  }
+}
+
+function scorePillTone(score: number): { tone: "success" | "warn" | "danger"; className: string } {
+  if (score >= 80) {
+    return {
+      tone: "success",
+      className:
+        "inline-flex min-w-8 shrink-0 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums",
+    };
+  }
+  if (score >= 60) {
+    return {
+      tone: "warn",
+      className:
+        "inline-flex min-w-8 shrink-0 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-warn-fg) tabular-nums",
+    };
+  }
+  return {
+    tone: "danger",
+    className:
+      "inline-flex min-w-8 shrink-0 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-danger-fg) tabular-nums",
+  };
+}
+
+function confidenceLabel(
+  locale: Locale,
+  review: NonNullable<PullRequestRow["latest_review"]>,
+): string | null {
+  const pct =
+    typeof review.confidence_pct === "number" && Number.isFinite(review.confidence_pct)
+      ? review.confidence_pct
+      : null;
+  const rawTier = typeof review.confidence_tier === "string" ? review.confidence_tier.trim() : "";
+  const normalizedTier = rawTier.toLowerCase();
+  const tier =
+    rawTier === ""
+      ? ""
+      : normalizedTier === "high"
+        ? t(locale, "pullRequests.confidenceTierHigh")
+        : normalizedTier === "mid" || normalizedTier === "medium"
+          ? t(locale, "pullRequests.confidenceTierMid")
+          : normalizedTier === "low"
+            ? t(locale, "pullRequests.confidenceTierLow")
+            : rawTier;
+  if (pct === null && tier === "") return null;
+  if (pct === null) return tier;
+  return tier === "" ? `${pct}%` : `${tier} · ${pct}%`;
+}
+
 export function PrQueueStream({
   locale,
   rows,
@@ -315,6 +378,9 @@ export function PrQueueStream({
                   const round = row.latest_review?.round ?? null;
                   const score = row.latest_review?.score;
                   const hasScore = typeof score === "number" && Number.isFinite(score);
+                  const scorePill = hasScore ? scorePillTone(score) : null;
+                  const confidenceText =
+                    row.latest_review === null ? null : confidenceLabel(locale, row.latest_review);
                   const severity = row.latest_review?.severity_counts ?? null;
                   const severityParts: Array<{
                     key: string;
@@ -401,7 +467,7 @@ export function PrQueueStream({
                             data-slot="queue-line-1"
                             className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"
                           >
-                            <span className="shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums">
+                            <span className="min-w-0 break-words font-mono text-xs text-(--text-muted) tabular-nums">
                               {`${row.owner}/${row.repo} #${row.number}`}
                             </span>
                             {isLive || isUnknown ? (
@@ -435,26 +501,36 @@ export function PrQueueStream({
                       </div>
                       <div
                         data-slot="queue-zone-summary"
-                        className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs xl:shrink-0 xl:flex-nowrap"
+                        className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs"
                       >
+                        {hasScore && scorePill !== null ? (
+                          <span
+                            data-slot="queue-score"
+                            data-tone={scorePill.tone}
+                            title={t(locale, "pullRequests.scoreLabel")}
+                            className={scorePill.className}
+                          >
+                            {score}
+                          </span>
+                        ) : null}
+                        {confidenceText !== null ? (
+                          <span
+                            data-slot="queue-confidence"
+                            title={t(locale, "pullRequests.confidenceLabel")}
+                            className="inline-flex max-w-full shrink-0 items-center rounded-md border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-muted) tabular-nums"
+                          >
+                            {confidenceText}
+                          </span>
+                        ) : null}
                         <span
                           data-slot="queue-verdict"
-                          className={cn("max-w-40 truncate font-mono text-xs", verdictClass(verdict))}
+                          className={cn("text-xs font-medium", verdictClass(verdict))}
                         >
-                          {verdict === "" ? "—" : verdict}
+                          {verdictLabel(locale, verdict)}
                         </span>
                         {round !== null ? (
                           <span data-slot="queue-round" className="shrink-0 font-mono text-xs text-(--text-muted) tabular-nums">
                             {`R${round}`}
-                          </span>
-                        ) : null}
-                        {hasScore ? (
-                          <span
-                            data-slot="queue-score"
-                            title={t(locale, "pullRequests.scoreLabel")}
-                            className="shrink-0 font-mono text-xs text-(--text-secondary) tabular-nums"
-                          >
-                            {score}
                           </span>
                         ) : null}
                         {row.failure_count > 0 ? (
@@ -491,7 +567,7 @@ export function PrQueueStream({
                       <span
                         data-slot="queue-zone-time"
                         title={row.last_seen_at}
-                        className="ml-auto shrink-0 text-right font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:ml-0"
+                        className="ml-auto min-w-0 shrink-0 text-right font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:ml-0"
                       >
                         {formatRelativeTime(row.last_seen_at, locale)}
                       </span>

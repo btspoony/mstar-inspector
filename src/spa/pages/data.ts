@@ -1715,6 +1715,9 @@ export type PullRequestRow = PullRequestHead & {
     round?: number | null;
     score?: number | null;
     severity_counts?: PullRequestRowSeverityCounts | null;
+    confidence_pct?: number | null;
+    confidence_tier?: string | null;
+    calibration_status?: string | null;
   } | null;
   failure_count: number;
 };
@@ -1959,12 +1962,30 @@ function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
   }
   const hasCounts = Object.keys(severityCounts).length > 0;
   const score = typeof value.score === "number" && Number.isFinite(value.score) ? value.score : null;
+  const confidencePct =
+    typeof value.confidence_pct === "number" &&
+    Number.isFinite(value.confidence_pct) &&
+    value.confidence_pct >= 0 &&
+    value.confidence_pct <= 100
+      ? value.confidence_pct
+      : null;
+  const confidenceTier =
+    typeof value.confidence_tier === "string" && value.confidence_tier.trim() !== ""
+      ? value.confidence_tier.trim()
+      : null;
+  const calibrationStatus =
+    typeof value.calibration_status === "string" && value.calibration_status.trim() !== ""
+      ? value.calibration_status.trim()
+      : null;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     reviewed_at: value.reviewed_at,
     ...(round !== null ? { round } : {}),
     ...(score !== null ? { score } : {}),
     ...(isRecord(value.severity_counts) && hasCounts ? { severity_counts: severityCounts } : {}),
+    ...(confidencePct !== null ? { confidence_pct: confidencePct } : {}),
+    ...(confidenceTier !== null ? { confidence_tier: confidenceTier } : {}),
+    ...(calibrationStatus !== null ? { calibration_status: calibrationStatus } : {}),
   };
 }
 function positiveInteger(value: unknown): number | null {
