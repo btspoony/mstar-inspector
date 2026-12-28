@@ -250,6 +250,43 @@ describe("the owner face", () => {
     }
   });
 
+  test("model chains render as one unified SettingsRow list with non-removable Default and inline builder", async () => {
+    const face = await mountBot(
+      botPayload({
+        model_chain: "anthropic/claude, openai/gpt-4o",
+        model_chains: [
+          { name: "fast-triage", chain: "openai/gpt-4o", is_default: false, created_at: "t", updated_at: "t" },
+        ],
+      }),
+    );
+    try {
+      await openConfigTab(face.win, face.container as unknown as Element);
+      const defaultRow = face.container.querySelector('[data-setting="model-chain-default"]') as unknown as HTMLElement | null;
+      const namedRow = face.container.querySelector('[data-setting="model-chain-fast-triage"]') as unknown as HTMLElement | null;
+      expect(defaultRow).not.toBeNull();
+      expect(namedRow).not.toBeNull();
+      expect(defaultRow!.textContent).toContain(t("en", "settings.defaultChainBadge"));
+      expect(defaultRow!.textContent).toContain("anthropic/claude → openai/gpt-4o");
+      expect(defaultRow!.textContent).not.toContain(t("en", "settings.remove"));
+      expect(namedRow!.textContent).toContain("fast-triage");
+      expect(namedRow!.textContent).toContain(t("en", "settings.remove"));
+      expect(namedRow!.textContent).toContain(t("en", "settingsRow.edit"));
+
+      const chainsSection = defaultRow!.closest('[data-slot="flow-section"]') as HTMLElement;
+      expect(chainsSection.querySelector('[role="tablist"]')).toBeNull();
+      expect(chainsSection.querySelector('input[role="combobox"]')).toBeNull();
+
+      const editButton = defaultRow!.querySelector('[data-slot="settings-row-edit"]') as unknown as HTMLButtonElement;
+      await act(async () => editButton.click());
+      const editor = defaultRow!.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement | null;
+      expect(editor).not.toBeNull();
+      expect(editor!.className).toContain("bg-(--surface-inset)");
+      expect(editor!.querySelector('input[role="combobox"]')).not.toBeNull();
+    } finally {
+      await face.close();
+    }
+  });
+
   test("an unshared owner sees the multiplier ×1 disabled with the shared-only note", async () => {
     const face = await mountBot(botPayload());
     try {
@@ -397,7 +434,9 @@ describe("the identity default chain strip", () => {
     try {
       const text = face.text();
       const value = face.container.querySelector('[data-slot="bot-default-chain-value"]');
-      expect(value?.textContent).toBe("openai/gpt-5 → anthropic/claude");
+      expect(value?.textContent).toBe(
+        t("en", "botDetail.defaultChainReadonly", { models: "openai/gpt-5 → anthropic/claude" }),
+      );
       expect(text.split("openai/gpt-5").length - 1).toBe(1);
       expect(text).not.toContain(
         t("en", "bots.capabilityDefaultChain", { models: "openai/gpt-5, anthropic/claude" }),
@@ -415,125 +454,68 @@ describe("the identity default chain strip", () => {
     }
   });
 
-  test("the top default chain expands an inline editor and saves model_chain without switching tabs", async () => {
-    const base = botPayload();
-    const chain = "openai/gpt-5, anthropic/claude";
-    const face = await mountBot(
-      {
-        ...base,
-        model_chain: chain,
-        overview: { ...(base.overview as Record<string, unknown>), default_chain: chain },
-      },
-      { openConfig: false },
-    );
+  test("keeps the header default chain read-only with no edit button or inline editor", async () => {
+    const face = await mountBot(botPayload(), { openConfig: false });
     try {
       const strip = face.container.querySelector('[data-slot="bot-default-chain"]') as unknown as HTMLElement;
       expect(strip).not.toBeNull();
       expect(strip.querySelector('[data-slot="bot-default-chain-value"]')?.textContent).toBe(
-        "openai/gpt-5 → anthropic/claude",
+        t("en", "botDetail.defaultChainReadonly", { models: "anthropic/claude" }),
       );
-      expect(strip.querySelector('[data-slot="settings-row"]')).not.toBeNull();
+      expect(strip.querySelector('[data-slot="settings-row"]')).toBeNull();
+      expect(strip.querySelector('[data-slot="settings-row-edit"]')).toBeNull();
       expect(strip.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
-      expect(strip.querySelectorAll("input, select, [role='combobox']")).toHaveLength(0);
-
-      const edit = strip.querySelector('[data-slot="settings-row-edit"]') as HTMLButtonElement;
-      expect(edit).not.toBeNull();
-      await act(async () => edit.click());
-      const editor = strip.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
-      expect(editor).not.toBeNull();
-      // Inline editing happens in place: the config tab was never switched on.
-      const overviewTab = [...face.container.querySelectorAll('[role="tab"]')].find(
-        (tab) => tab.textContent === t("en", "botDetail.tab.overview"),
-      );
-      expect(overviewTab?.getAttribute("aria-selected")).toBe("true");
-
-      const down = editor.querySelector(
-        `button[aria-label="${t("en", "settings.moveChainDown")}"]`,
-      ) as HTMLButtonElement;
-      expect(down).not.toBeNull();
-      await act(async () => down.click());
-
-      const save = [...editor.querySelectorAll("button")].find(
-        (node) => node.textContent === t("en", "common.save"),
-      ) as HTMLButtonElement;
-      expect(save).toBeDefined();
-      await act(async () => save.click());
-      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-
-      expect(face.settingsPosts).toContainEqual({
-        op: "save-chain",
-        model_chain: "anthropic/claude, openai/gpt-5",
-      });
-      expect(strip.querySelector('[data-slot="bot-default-chain-value"]')?.textContent).toBe(
-        "anthropic/claude → openai/gpt-5",
-      );
-      expect(strip.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(strip.querySelectorAll("button, input, select, [role='combobox']")).toHaveLength(0);
+      expect(face.settingsPosts).toEqual([]);
     } finally {
       await face.close();
     }
   });
 
-  test("a committed default-chain save whose reload fails keeps the stale warning visible", async () => {
-    const chain = "anthropic/claude, openai/gpt-5";
-    const initial = botPayload({
-      model_chain: chain,
-      overview: { ...(botPayload().overview as Record<string, unknown>), default_chain: chain },
-    });
-    const { win, cleanup } = installDom("https://worker.local/dashboard/acme/bots/bot-1");
-    const realFetch = globalThis.fetch;
-    let committed = false;
-    let postCount = 0;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/review-bots/bot-1/settings") && init?.method === "POST") {
-        postCount += 1;
-        committed = true;
-        return Response.json({ ok: true });
-      }
-      if (url.includes("/api/review-bots/bot-1/bot")) {
-        if (committed) return new Response("unavailable", { status: 503 });
-        return Response.json(initial);
-      }
-      if (url.endsWith("/api/review-bots/bot-1/models")) return Response.json({ groups: [] });
-      if (url.includes("/api/provider-catalog")) {
-        return Response.json({ provider_catalog: [], model_limits_snapshot: "fixture-snapshot" });
-      }
-      return new Response("not found", { status: 404 });
-    }) as unknown as typeof fetch;
-
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
+  test("shows the unset copy when the header default chain is empty", async () => {
+    const base = botPayload();
+    const face = await mountBot(
+      {
+        ...base,
+        model_chain: "",
+        overview: { ...(base.overview as Record<string, unknown>), default_chain: "" },
+      },
+      { openConfig: false },
+    );
     try {
-      await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
-      const strip = container.querySelector('[data-slot="bot-default-chain"]') as unknown as HTMLElement;
-      const edit = strip.querySelector('[data-slot="settings-row-edit"]') as HTMLButtonElement;
-      await act(async () => edit.click());
-      const editor = strip.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
-      const down = editor.querySelector(
-        `button[aria-label="${t("en", "settings.moveChainDown")}"]`,
-      ) as HTMLButtonElement;
-      await act(async () => down.click());
-      const save = [...editor.querySelectorAll("button")].find(
-        (node) => node.textContent === t("en", "common.save"),
-      ) as HTMLButtonElement;
-      await act(async () => save.click());
-      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-
-      expect(postCount).toBe(1);
-      const openEditor = strip.querySelector('[data-slot="settings-row-editor"]');
-      expect(openEditor).not.toBeNull();
-      expect(openEditor!.textContent).toContain(t("en", "settings.changesSaved"));
-      expect(openEditor!.textContent).toContain(t("en", "bots.staleAfterSave"));
-      const warning = [...openEditor!.querySelectorAll('[role="status"]')].find((node) =>
-        node.textContent?.includes(t("en", "bots.staleAfterSave")),
+      expect(face.container.querySelector('[data-slot="bot-default-chain-value"]')?.textContent).toBe(
+        t("en", "bots.capabilityChainUnset"),
       );
-      expect(warning).toBeDefined();
     } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
+      await face.close();
+    }
+  });
+
+  test("owner overview go-to-config switches to config without saving or changing route", async () => {
+    const face = await mountBot(botPayload(), { openConfig: false });
+    try {
+      const pathname = face.win.location.pathname;
+      const overviewPanel = [...face.container.querySelectorAll('[role="tabpanel"]')].find(
+        (node) => node.getAttribute("data-state") === "active",
+      );
+      const goToConfig = [...(overviewPanel?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === t("en", "botDetail.goToConfig"),
+      );
+      expect(goToConfig).toBeDefined();
+      await act(async () => goToConfig!.click());
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      const tabs = [...face.container.querySelectorAll('[role="tab"]')];
+      const overviewTab = tabs.find((tab) => tab.textContent === t("en", "botDetail.tab.overview"));
+      const configTab = tabs.find((tab) => tab.textContent === t("en", "botDetail.tab.config"));
+      expect(configTab?.getAttribute("aria-selected")).toBe("true");
+      expect(configTab?.getAttribute("data-state")).toBe("active");
+      expect(overviewTab?.getAttribute("data-state")).toBe("inactive");
+      expect(face.settingsPosts).toEqual([]);
+      expect(face.win.location.pathname).toBe(pathname);
+      expect(face.container.querySelector('[data-slot="bot-default-chain"] button')).toBeNull();
+    } finally {
+      await face.close();
     }
   });
 
@@ -582,11 +564,15 @@ describe("the identity default chain strip", () => {
     const face = await mountBot(CONSUMER);
     try {
       const value = face.container.querySelector('[data-slot="bot-default-chain-value"]');
-      expect(value?.textContent).toBe("anthropic/claude");
+      expect(value?.textContent).toBe(
+        t("en", "botDetail.defaultChainReadonly", { models: "anthropic/claude" }),
+      );
       expect(face.text().split("anthropic/claude").length - 1).toBe(1);
       expect(face.text()).not.toContain(t("en", "botDetail.editDefaultChain"));
+      expect(face.text()).not.toContain(t("en", "botDetail.goToConfig"));
       const strip = face.container.querySelector('[data-slot="bot-default-chain"]');
       expect(strip?.querySelector('[data-slot="settings-row-edit"]')).toBeNull();
+      expect(strip?.querySelectorAll("button, input, select, [role='combobox']")).toHaveLength(0);
     } finally {
       await face.close();
     }

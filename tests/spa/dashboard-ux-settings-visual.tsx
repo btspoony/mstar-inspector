@@ -739,7 +739,8 @@ export function scenarioDomReady(config: DashboardUxSettingsConfig): boolean {
       const summaries = doc.querySelectorAll('[data-slot="providers-summary"]');
       const manageButtons = [...doc.querySelectorAll('[data-slot="providers-manage"]')];
       return (
-        doc.querySelector('[data-slot="bot-default-chain"] [data-slot="settings-row"]') !== null &&
+        doc.querySelector('[data-slot="bot-default-chain"]') !== null &&
+        doc.querySelector('[data-slot="bot-default-chain"] button') === null &&
         chainValue.includes("→") &&
         activePageTabText(doc) === t(locale, "botDetail.tab.config") &&
         summaries.length === 2 &&

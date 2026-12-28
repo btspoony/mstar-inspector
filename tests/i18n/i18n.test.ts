@@ -58,6 +58,32 @@ describe("t() interpolation", () => {
     expect(t("zh_CN", "nav.apps")).toBe("应用");
   });
 
+  test("model chain create rule and validation copy stay aligned with {name} interpolation", () => {
+    expect(t("zh_CN", "settings.chainNameRule")).toBe(
+      "仅支持小写字母、数字和连字符，例如 fast-triage；大写字母已自动转为小写",
+    );
+    expect(t("en", "settings.chainNameRule")).toContain("fast-triage");
+    for (const key of [
+      "settings.chainNameEmpty",
+      "settings.chainNameInvalid",
+      "settings.chainNameReserved",
+    ] as const) {
+      expect(t("en", key).length).toBeGreaterThan(0);
+      expect(t("zh_CN", key).length).toBeGreaterThan(0);
+      expect(t("en", key)).not.toBe(t("zh_CN", key));
+    }
+    expect(t("en", "settings.chainNameDuplicate", { name: "fast" })).toContain("fast");
+    expect(t("zh_CN", "settings.chainNameDuplicate", { name: "fast" })).toContain("fast");
+    expect(t("zh_CN", "settings.defaultChainBadge")).toBe("默认");
+  });
+
+  test("bot detail read-only default chain and go-to-config copy stay aligned", () => {
+    expect(t("en", "botDetail.goToConfig")).toBe("Go to config →");
+    expect(t("zh_CN", "botDetail.goToConfig")).toBe("前往配置 →");
+    expect(t("en", "botDetail.defaultChainReadonly", { models: "a → b" })).toBe("Default chain: a → b");
+    expect(t("zh_CN", "botDetail.defaultChainReadonly", { models: "a → b" })).toBe("默认链：a → b");
+  });
+
   test("{placeholder} params are substituted", () => {
     expect(t("en", "notice.success.invited", { login: "octocat" })).toBe(
       "Invited octocat — they can accept from this workspace now.",
@@ -82,6 +108,17 @@ describe("t() interpolation", () => {
 
   test("a missing param leaves the {placeholder} literal in place", () => {
     expect(t("en", "notice.success.invited")).toBe("Invited {login} — they can accept from this workspace now.");
+  });
+
+  test("insights section tab labels and a11y labels resolve in both locales", () => {
+    expect(t("zh_CN", "insights.section.trends")).toBe("审查趋势");
+    expect(t("zh_CN", "insights.section.quality")).toBe("质量与热点");
+    expect(t("zh_CN", "insights.section.usage")).toBe("用量与费用");
+    expect(t("zh_CN", "insights.sectionLabel")).toBe("洞察分类");
+    for (const key of ["insights.section.trends", "insights.section.quality", "insights.section.usage", "insights.sectionLabel"] as const) {
+      expect(t("en", key)).not.toBe(key);
+      expect(t("en", key).length).toBeGreaterThan(0);
+    }
   });
 
   test("language toggle label pair: en shows 中文, zh_CN shows EN", () => {
@@ -611,5 +648,33 @@ describe("admin quota Credits-first and effective-date copy", () => {
         "2027-01-01",
       );
     }
+  });
+});
+
+describe("workspace MCP borderless FlowSection copy", () => {
+  test("section headings, hints, client tab labels, and copy a11y labels resolve in both locales", () => {
+    const keys = [
+      "workspace.mcpTokensEndpointLabel",
+      "workspace.mcpTokensEndpointHint",
+      "workspace.mcpTokensConnectHeading",
+      "workspace.mcpTokensConnectCopyAria",
+      "workspace.mcpTokensApiKeyHeading",
+      "workspace.mcpTokensApiKeyDescription",
+      "workspace.mcpTokensLabelField",
+    ] as const;
+    for (const key of keys) {
+      for (const locale of LOCALES) {
+        const value = t(locale, key, key === "workspace.mcpTokensConnectCopyAria" ? { client: "Cursor" } : undefined);
+        expect(value.trim().length, `${locale} ${key}`).toBeGreaterThan(0);
+      }
+      expect(t("en", key, { client: "Cursor" })).not.toBe(t("zh_CN", key, { client: "Cursor" }));
+    }
+    const enClients = [
+      t("en", "workspace.mcpTokensConnectClaudeLabel"),
+      t("en", "workspace.mcpTokensConnectCursorLabel"),
+      t("en", "workspace.mcpTokensConnectCodexLabel"),
+    ];
+    expect(new Set(enClients).size).toBe(3);
+    expect(t("zh_CN", "workspace.mcpTokensEndpointLabel")).toContain("MCP");
   });
 });

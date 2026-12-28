@@ -24,7 +24,7 @@ export function MetricBand({ metrics }: { metrics: readonly Metric[] }) {
             ) : null}
             <div
               data-slot="metric"
-              className="flex min-w-0 flex-1 flex-col items-start gap-1 px-(--spacing-4) py-(--spacing-3) text-left first:pl-0 last:pr-0"
+              className="flex min-w-0 flex-1 flex-col items-center gap-1 px-(--spacing-4) py-(--spacing-3) text-center"
             >
               <span
                 data-slot="metric-key"

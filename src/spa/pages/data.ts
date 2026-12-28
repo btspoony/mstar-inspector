@@ -1517,6 +1517,14 @@ export function parseInsights(data: unknown): InsightsSummary | null {
  */
 export const INSIGHTS_WINDOWS = ["7", "30", "90"] as const;
 export type InsightsWindow = (typeof INSIGHTS_WINDOWS)[number];
+export const INSIGHTS_SECTIONS = ["trends", "quality", "usage"] as const;
+export type InsightsSection = (typeof INSIGHTS_SECTIONS)[number];
+/** Missing or unrecognized `section` params open the default `trends` section. */
+export function parseInsightsSection(search: string): InsightsSection {
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const raw = params.get("section");
+  return (INSIGHTS_SECTIONS as readonly string[]).includes(raw ?? "") ? (raw as InsightsSection) : "trends";
+}
 /** One-line verdict distribution for the summary card. */
 export function verdictLine(data: InsightsSummary): string {
   return data.verdict_distribution.map((row) => `${row.verdict} ${row.count}`).join(" · ");
@@ -2430,7 +2438,13 @@ export type AppDetailTab = "settings" | "delivery" | "installations";
  * are the repository detail's data-tab state, carried by the shared
  * {@link AppDetailSearch} shape until that surface owns them.
  */
-export type AppDetailSearch = { tab: AppDetailTab; window: InsightsWindow; repo: string; pr: string };
+export type AppDetailSearch = {
+  tab: AppDetailTab;
+  window: InsightsWindow;
+  repo: string;
+  pr: string;
+  section?: InsightsSection;
+};
 /**
  * The `from` wayfinding param: the list the App was opened from picks the
  * face. It rides beside the shared `AppDetailSearch` state because
@@ -2494,7 +2508,7 @@ export function parseAppDetailSearch(search: string): AppDetailSearch {
     : "30";
   const rawPr = params.get("pr");
   const pr = rawPr !== null && pullRequestRefOf(rawPr) !== null ? rawPr : "";
-  return { tab, window, repo: insights.repo, pr };
+  return { tab, window, repo: insights.repo, pr, section: parseInsightsSection(search) };
 }
 /**
  * The query string for a detail state — the inverse of
@@ -2509,6 +2523,7 @@ export function appDetailSearchQuery(search: AppDetailSearch): string {
   if (search.window !== "30") params.set("window", search.window);
   if (search.repo !== "") params.set("repo", search.repo);
   if (search.pr !== "") params.set("pr", search.pr);
+  if (search.section !== undefined && search.section !== "trends") params.set("section", search.section);
   const query = params.toString();
   return query === "" ? "" : `?${query}`;
 }

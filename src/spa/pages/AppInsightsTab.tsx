@@ -10,6 +10,7 @@ import { ErrorState } from "../components/state/ErrorState";
 import { SearchableCombobox } from "../components/SearchableCombobox";
 import {
   INSIGHTS_WINDOWS,
+  INSIGHTS_SECTIONS,
   INSIGHTS_REPO_ALL,
   insightsRepoFromSelect,
   insightsRepoOptions,
@@ -23,6 +24,7 @@ import {
   type TokenUsageBucket,
   verdictLine,
   type AppDetailSearch,
+  type InsightsSection,
   type FindingsDistributionBucket,
   type InsightsSummary,
   type ReadScope,
@@ -60,7 +62,7 @@ function canManageFromBoot(boot: SpaBoot): boolean {
  * whole workspace — with `include=repos` for the repo Select (QC F-001
  * semantics unchanged).
  * Filter state is CONTROLLED by the hosting page shell: the shell derives
- * `{ tab, window, repo }` from the location via `parseAppDetailSearch`
+ * `{ tab, window, repo, section }` from the location via `parseAppDetailSearch`
  * (the one []-mounted popstate listener lives there), and every in-page
  * edit flows back through `onSearch` → the shell's `replaceState` commit —
  * loop-free by contract (knowledge spa-url-state-resync-popstate). This
@@ -138,67 +140,124 @@ export function AppInsightsTab({
 
   const repoChoices = insightsRepoOptions(data?.repos ?? [], repo);
   const repoSelectDisabled = state === "ok" && repoChoices.length === 0;
+  const activeSection = search.section ?? "trends";
+
+  function onSectionChange(section: InsightsSection): void {
+    onSearch({ ...search, section });
+  }
 
   return (
     <div className="flex flex-col gap-4" aria-busy={state === "loading"}>
-      <div className="flex flex-wrap items-center justify-end gap-3 border-b border-(--border-subtle) pb-3">
-        <ToggleGroup
-          type="single"
-          variant="outline"
-          size="sm"
-          value={search.window}
-          onValueChange={onWindowChange}
-          aria-label={t(locale, "insights.windowSegment")}
-        >
-          {INSIGHTS_WINDOWS.map((days) => (
-            <ToggleGroupItem key={days} value={days}>
-              {t(locale, "insights.daysShort", { count: Number(days) })}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-        {scope.kind === "workspace" ? (
-          <SearchableCombobox
-            locale={locale}
-            options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
-            value={repo}
-            onChange={onRepoChange}
-            allLabel={t(locale, "insights.filterRepoAll")}
-            ariaLabel={t(locale, "insights.filterRepo")}
-            placeholder={t(locale, "insights.filterRepoAll")}
-            disabled={repoSelectDisabled}
-            className="w-56 max-w-full"
-          />
+      <div
+        role="region"
+        aria-label={t(locale, "insights.toolbarLabel")}
+        className="flex flex-wrap items-center justify-between gap-3 border-b border-(--border-subtle) pb-3"
+      >
+        <div role="tablist" aria-label={t(locale, "insights.sectionLabel")} className="flex flex-wrap items-center gap-1">
+          {INSIGHTS_SECTIONS.map((section, index) => {
+            const selected = activeSection === section;
+            return (
+              <button
+                key={section}
+                id={`insights-tab-${section}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls="insights-panel"
+                tabIndex={selected ? 0 : -1}
+                data-section={section}
+                onClick={() => onSectionChange(section)}
+                onKeyDown={(event) => {
+                  let nextIndex: number | null = null;
+                  if (event.key === "ArrowRight") nextIndex = (index + 1) % INSIGHTS_SECTIONS.length;
+                  else if (event.key === "ArrowLeft")
+                    nextIndex = (index - 1 + INSIGHTS_SECTIONS.length) % INSIGHTS_SECTIONS.length;
+                  else if (event.key === "Home") nextIndex = 0;
+                  else if (event.key === "End") nextIndex = INSIGHTS_SECTIONS.length - 1;
+                  if (nextIndex === null) return;
+                  event.preventDefault();
+                  const nextSection = INSIGHTS_SECTIONS[nextIndex]!;
+                  onSectionChange(nextSection);
+                  event.currentTarget.ownerDocument.getElementById(`insights-tab-${nextSection}`)?.focus();
+                }}
+                className={`h-8 rounded-(--radius-control) px-3 text-sm whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${
+                  selected
+                    ? "border border-(--border-default) bg-(--surface-raised) font-semibold text-(--text-primary) shadow-[inset_0_-2px_0_var(--brand-mark-gold)]"
+                    : "border border-transparent font-normal text-(--text-muted) hover:bg-(--border-subtle) hover:text-(--text-primary)"
+                }`}
+              >
+                {t(locale, `insights.section.${section}`)}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <ToggleGroup
+            type="single"
+            variant="outline"
+            size="sm"
+            value={search.window}
+            onValueChange={onWindowChange}
+            aria-label={t(locale, "insights.windowSegment")}
+          >
+            {INSIGHTS_WINDOWS.map((days) => (
+              <ToggleGroupItem key={days} value={days}>
+                {t(locale, "insights.daysShort", { count: Number(days) })}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+          {scope.kind === "workspace" ? (
+            <SearchableCombobox
+              locale={locale}
+              options={repoChoices.map((choice) => ({ value: choice, label: choice }))}
+              value={repo}
+              onChange={onRepoChange}
+              allLabel={t(locale, "insights.filterRepoAll")}
+              ariaLabel={t(locale, "insights.filterRepo")}
+              placeholder={t(locale, "insights.filterRepoAll")}
+              disabled={repoSelectDisabled}
+              className="w-56 max-w-full"
+            />
+          ) : null}
+        </div>
+      </div>
+      <div
+        role="tabpanel"
+        id="insights-panel"
+        aria-labelledby={`insights-tab-${activeSection}`}
+        tabIndex={0}
+        className="flex flex-col gap-4"
+      >
+        {activeSection !== "usage" && state === "loading" ? (
+          data === null ? (
+            <InsightsSkeleton locale={locale} />
+          ) : (
+            <span role="status" className="sr-only">
+              {t(locale, "common.loading")}
+            </span>
+          )
+        ) : null}
+        {activeSection !== "usage" && state === "error" && data === null ? (
+          <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
+        ) : null}
+        {activeSection !== "usage" && state === "error" && data !== null ? (
+          <p role="alert" className="text-sm text-(--text-muted)">
+            {t(locale, "common.loadFailed")}
+          </p>
+        ) : null}
+        {activeSection === "trends" && data !== null ? <InsightsRecordsView locale={locale} data={data} /> : null}
+        {activeSection === "quality" ? (
+          <>
+            {quality !== null ? (
+              <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
+            ) : null}
+            <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
+          </>
+        ) : null}
+        {activeSection === "usage" ? (
+          <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
         ) : null}
       </div>
-      {state === "loading" ? (
-        data === null ? (
-          <InsightsSkeleton locale={locale} />
-        ) : (
-          <span role="status" className="sr-only">
-            {t(locale, "common.loading")}
-          </span>
-        )
-      ) : null}
-      {state === "error" && data === null ? (
-        <ErrorState locale={locale} onRetry={() => setReloadNonce((nonce) => nonce + 1)} />
-      ) : null}
-      {state === "error" && data !== null ? (
-        <p role="alert" className="text-sm text-(--text-muted)">
-          {t(locale, "common.loadFailed")}
-        </p>
-      ) : null}
-      {data !== null ? (
-        <>
-          <InsightsRecordsView locale={locale} data={data} />
-          {quality !== null ? (
-            <>
-              <QualityMetricsSection locale={locale} metrics={quality} scope={scope} repo={repo} />
-              <FeedbackPromotionCandidatesCard locale={locale} scope={scope} canManage={resolvedCanManage} />
-            </>
-          ) : null}
-        </>
-      ) : null}
-      <TokenUsageSection locale={locale} scope={scope} windowDays={search.window} repo={repo} />
     </div>
   );
 }
@@ -480,7 +539,7 @@ export function TokenUsageCharts({
             key={cell.label}
             data-slot="token-usage-kpi"
             title={cell.title}
-            className="flex flex-col gap-1.5"
+            className="flex flex-col items-center gap-1.5 px-(--spacing-4) text-center"
           >
             <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
               {cell.label}
@@ -704,8 +763,8 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
             <div
               key={cell.label}
               data-slot="insights-kpi"
-              className={`flex flex-col gap-1.5 border-t border-(--border-subtle) py-3 sm:border-t-0 ${
-                index === 0 ? "sm:pr-4" : index === 1 ? "sm:border-l sm:pl-4 sm:pr-4" : "sm:border-l sm:pl-4"
+              className={`flex flex-col items-center gap-1.5 border-t border-(--border-subtle) px-(--spacing-4) py-3 text-center sm:border-t-0${
+                index > 0 ? " sm:border-l" : ""
               }`}
             >
               <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
@@ -899,7 +958,7 @@ export function QualityMetricsSection({
           className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) pb-4 sm:grid-cols-2 lg:grid-cols-4"
         >
           {kpis.map((cell) => (
-            <div key={cell.label} data-slot="insights-quality-kpi" className="flex flex-col gap-1.5">
+            <div key={cell.label} data-slot="insights-quality-kpi" className="flex flex-col items-center gap-1.5 px-(--spacing-4) text-center">
               <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
                 {cell.label}
               </span>

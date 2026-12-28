@@ -105,6 +105,13 @@ async function click(win: Window, node: Element | null | undefined): Promise<voi
   await flush();
 }
 
+async function keyDown(win: Window, node: Element | null | undefined, key: string): Promise<void> {
+  await act(async () => {
+    node?.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never);
+  });
+  await flush();
+}
+
 async function submit(win: Window, form: Element | null): Promise<void> {
   await act(async () => {
     form?.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
@@ -215,11 +222,18 @@ describe("workspace MCP tokens row", () => {
         expect(row?.querySelector('[data-slot="mcp-endpoint-section"]')).not.toBeNull();
         expect(row?.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
         expect(row?.querySelector('[data-slot="mcp-api-key-section"]')).not.toBeNull();
+        for (const section of row?.querySelectorAll("section") ?? []) {
+          expect(section.getAttribute("data-slot")).toBe("flow-section");
+          expect(section.className).not.toContain("bg-(--surface-card)");
+          expect(section.className).not.toContain("p-4");
+        }
         expect(row?.textContent).toContain("http://localhost/mcp");
         expect(row?.textContent).toContain(t("en", "workspace.mcpTokensEndpointHint"));
-        expect(row?.querySelector('[data-slot="mcp-api-key-section"]')?.textContent).toContain(
-          "Authorization: Bearer",
-        );
+        expect(
+          row
+            ?.querySelector('[data-slot="mcp-api-key-section"]')
+            ?.closest('[data-slot="flow-section"]')?.textContent,
+        ).toContain("Authorization: Bearer");
         expect(page.labelInput()).not.toBeNull();
         expect(fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens"))).toEqual([]);
       } finally {
@@ -240,6 +254,44 @@ describe("workspace MCP tokens row", () => {
     } finally {
       await member.close();
       memberFetch.restore();
+    }
+  });
+
+  test("renders borderless FlowSection plane with 3-column endpoint hairline row", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig();
+    try {
+      const row = page.row()!;
+      const flowSections = [...row.querySelectorAll('section[data-slot="flow-section"]')];
+      expect(flowSections).toHaveLength(3);
+      for (const flow of flowSections) {
+        expect(flow.querySelector('[data-slot="flow-section-header"] h2')).not.toBeNull();
+        expect(flow.className).not.toContain("bg-(--surface-card)");
+        expect(flow.className).not.toContain("p-4");
+      }
+
+      const endpointSlot = row.querySelector('[data-slot="mcp-endpoint-section"]')!;
+      expect(endpointSlot.closest('[data-slot="flow-section"]')).not.toBeNull();
+      const endpointCode = endpointSlot.querySelector("code#workspace-mcp-tokens-endpoint");
+      expect(endpointCode).not.toBeNull();
+      expect(endpointCode?.textContent).toBe("http://localhost/mcp");
+      expect(endpointCode?.className).toContain("font-mono");
+      expect(endpointCode?.className).toContain("break-all");
+      expect(endpointCode?.className).not.toContain("bg-(--surface-card)");
+
+      const gridRow = endpointCode?.parentElement?.parentElement;
+      expect(gridRow).not.toBeNull();
+      expect(gridRow?.className.split(/\s+/)).toContain("grid");
+      const cells = [...(gridRow?.children ?? [])];
+      expect(cells).toHaveLength(3);
+      expect(cells[0]?.querySelector("h3")?.textContent).toBe("Streamable HTTP");
+      expect(cells[0]?.textContent).not.toBe(t("en", "workspace.mcpTokensEndpointLabel"));
+      expect(cells[0]?.textContent).toContain(t("en", "workspace.mcpTokensEndpointHint"));
+      expect(cells[1]?.querySelector("code#workspace-mcp-tokens-endpoint")).toBe(endpointCode);
+      expect(findButton(cells[2], t("en", "workspace.mcpTokensCopy"))).toBeDefined();
+    } finally {
+      await page.close();
+      fetchStub.restore();
     }
   });
 
@@ -324,6 +376,8 @@ describe("workspace MCP tokens row", () => {
         },
       ]);
       const secretBox = page.row()?.querySelector('[data-slot="mcp-token-secret"]');
+      expect(secretBox?.className).toContain("bg-(--surface-inset)");
+      expect(secretBox?.className).not.toContain("bg-(--surface-card)");
       expect(secretBox?.textContent).toContain(secret);
       expect(secretBox?.textContent).toContain(t("en", "workspace.mcpTokensSecretOnce"));
       expect(page.labelInput()?.value).toBe("");
@@ -534,6 +588,7 @@ describe("workspace MCP tokens row", () => {
     try {
       const lock = page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]');
       expect(lock).not.toBeNull();
+      expect(lock?.className).not.toContain("bg-(--surface-card)");
       expect(lock?.textContent).toContain(t("en", "workspace.mcpTokensProLockNotice"));
       expect(lock?.querySelector("a")?.getAttribute("href")).toBe(
         "/dashboard/ws_acme/settings?tab=plan-usage",
@@ -741,12 +796,16 @@ describe("workspace MCP tokens row", () => {
     };
     try {
       const guide = () => page.row()?.querySelector('[data-slot="mcp-token-connect-guide"]');
-      const explanation = guide()?.textContent ?? "";
+      const explanation = guide()?.closest('[data-slot="flow-section"]')?.textContent ?? "";
       expect(explanation).toContain("OAuth 2.1");
       expect(explanation).toContain("http://localhost/mcp");
       expect(explanation).toContain("OAuth: <client>");
       expect(explanation).toContain("revoked at any time");
 
+      const tablist = guide()?.querySelector('[role="tablist"]');
+      expect(tablist?.className.split(/\s+/)).toContain("flex");
+      expect(tablist?.className.split(/\s+/)).not.toContain("flex-col");
+      expect(tablist?.className).not.toContain("bg-(--surface-inset)");
       const clientTabs = [...(guide()?.querySelectorAll('[role="tablist"] [role="tab"]') ?? [])];
       expect(clientTabs.map((tab) => tab.textContent?.trim())).toEqual([
         "Claude Code",
@@ -761,6 +820,10 @@ describe("workspace MCP tokens row", () => {
       expect(visibleSnippets()).toHaveLength(1);
       expect(visibleSnippets()[0]?.getAttribute("data-snippet")).toBe("claude-code");
       expect(clientTab("Claude Code")?.getAttribute("aria-selected")).toBe("true");
+      const panel = guide()?.querySelector('[role="tabpanel"]');
+      expect(panel?.getAttribute("id")).toBe("mcp-client-tabpanel");
+      expect(clientTab("Claude Code")?.getAttribute("aria-controls")).toBe("mcp-client-tabpanel");
+      expect(panel?.getAttribute("aria-labelledby")).toBe(clientTab("Claude Code")?.getAttribute("id"));
       expect(snippetText("claude-code")).toBe(
         "claude mcp add --transport http mstar-inspector http://localhost/mcp",
       );
@@ -795,6 +858,17 @@ describe("workspace MCP tokens row", () => {
       expect(
         guide()?.querySelector('[data-slot="mcp-token-connect-sample-prompt"]')?.textContent,
       ).toBe(t("en", "workspace.mcpTokensConnectSamplePrompt"));
+
+      await keyDown(page.win, clientTab("Codex"), "ArrowRight");
+      expect(clientTab("Claude Code")?.getAttribute("aria-selected")).toBe("true");
+      expect(visibleSnippets().map((node) => node.getAttribute("data-snippet"))).toEqual(["claude-code"]);
+      expect((page.win.document.activeElement as unknown as HTMLElement | null)?.id ?? null).toBe(
+        "mcp-client-tab-claude-code",
+      );
+
+      await keyDown(page.win, clientTab("Claude Code"), "ArrowLeft");
+      expect(clientTab("Codex")?.getAttribute("aria-selected")).toBe("true");
+      expect(visibleSnippets().map((node) => node.getAttribute("data-snippet"))).toEqual(["codex"]);
 
       // mcp_allowed=false from the API hides the guide again.
       await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
@@ -880,13 +954,14 @@ describe("workspace MCP tokens row", () => {
       const guide = () => page.row()?.querySelector('[data-slot="mcp-token-connect-guide"]');
       const sample = () =>
         page.row()?.querySelector('[data-slot="mcp-token-connect-sample-prompt"]')?.textContent;
-      expect(guide()?.textContent).toContain(t("en", "workspace.mcpTokensConnectHeading"));
+      const flowSection = () => guide()?.closest('[data-slot="flow-section"]');
+      expect(flowSection()?.textContent).toContain(t("en", "workspace.mcpTokensConnectHeading"));
       expect(sample()).toBe(t("en", "workspace.mcpTokensConnectSamplePrompt"));
       expect(sample()).not.toBe(t("zh_CN", "workspace.mcpTokensConnectSamplePrompt"));
 
       await page.rerender("zh_CN");
-      expect(guide()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensConnectHeading"));
-      expect(guide()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensConnectOauthDescription", {
+      expect(flowSection()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensConnectHeading"));
+      expect(flowSection()?.textContent).toContain(t("zh_CN", "workspace.mcpTokensConnectOauthDescription", {
         endpoint: "http://localhost/mcp",
       }));
       expect(sample()).toBe(t("zh_CN", "workspace.mcpTokensConnectSamplePrompt"));

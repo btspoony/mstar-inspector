@@ -216,12 +216,13 @@ describe("settings heading idiom (QC convergence)", () => {
     }
   });
 
-  test("the heading-16 title step stays single-homed (the named-chain panel composes SectionCardTitle)", () => {
+  test("the heading-16 title step stays single-homed (model chains render SettingsRow titles, not bespoke h16 headers)", () => {
     const chainsBody = settingsTabSource.slice(
       settingsTabSource.indexOf("function ChainsSection"),
       settingsTabSource.indexOf("function SeatsSection"),
     );
-    expect(chainsBody).toContain("<SectionCardTitle>");
+    expect(chainsBody).toContain("<SettingsRow");
+    expect(chainsBody).not.toContain("<SectionCardTitle>");
     expect(settingsTabSource).not.toContain("--typo-heading-16");
   });
 });
@@ -327,42 +328,6 @@ describe("composed load/error states (A6)", () => {
     expect(detailPage).not.toContain("LoadingNotice");
     expect(detailPage).not.toContain("LoadFailedNotice");
     expect(detailPage).toContain('{notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}');
-  });
-});
-
-describe("chains panel faces (review deferrals)", () => {
-  test("the named-chain panel title rides the heading-16 token idiom (SectionCardTitle's face)", () => {
-    const chainsBody = settingsTabSource.slice(
-      settingsTabSource.indexOf("function ChainsSection"),
-      settingsTabSource.indexOf("function SeatsSection"),
-    );
-    expect(chainsBody).toContain("<SectionCardTitle>{tab.id}</SectionCardTitle>");
-    expect(chainsBody).not.toContain("text-(length:--typo-heading-16-size)");
-    expect(chainsBody).not.toContain('<span className="font-medium">{tab.id}</span>');
-  });
-
-  test("the selector-row remove is a local edit (outline); stored-data removes stay destructive", () => {
-    const editorBody = settingsPageOnly.slice(settingsPageOnly.indexOf("function ChainEditor"));
-    expect(editorBody).toContain('variant="outline"');
-    expect(editorBody).toContain('onClick={() => setChain(chain.filter((_, i) => i !== index))}');
-    expect(editorBody).not.toContain('variant="destructive"');
-    const chainsBody = settingsTabSource.slice(
-      settingsTabSource.indexOf("function ChainsSection"),
-      settingsTabSource.indexOf("function SeatsSection"),
-    );
-    expect(chainsBody).toContain('variant="destructive" size="sm" onClick={() => onRemoveChain(tab.id)}');
-  });
-
-  test("the draft panel opens with a compact identity-field header; the controlled wiring is intact", () => {
-    const panelBody = settingsTabSource.slice(
-      settingsTabSource.indexOf("function DraftChainPanel"),
-      settingsTabSource.indexOf("function ChainEditor"),
-    );
-    expect(panelBody).toContain('className="flex w-fit flex-col gap-1.5 text-sm font-medium"');
-    expect(panelBody).toContain('className="w-64"');
-    expect(panelBody).toContain("value={name}");
-    expect(panelBody).toContain("onNameChange(event.target.value)");
-    expect(panelBody.match(/useState\([^)]*\)/g) ?? []).toEqual(["useState(false)"]);
   });
 });
 

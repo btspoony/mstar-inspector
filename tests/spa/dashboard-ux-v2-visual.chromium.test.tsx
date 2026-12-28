@@ -165,8 +165,6 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
         insightsSvgTickPassCells: 0,
         minSvgTickGapPx: Number.POSITIVE_INFINITY,
         maxSvgTickCardOvershootPx: 0,
-        minInsightsScrollHeight: Number.POSITIVE_INFINITY,
-        maxInsightsClientHeight: 0,
         failures,
       };
 
@@ -211,86 +209,143 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 entry.view === "insights"
                   ? { repo: entry.repo, botFallback: entry.botFallback }
                   : null;
-              const measured = await page.evaluate((expected) => {
+              const measured = await page.evaluate(async (expected) => {
                 const harness = window.__DASHBOARD_UX_V2_HARNESS__;
                 if (!harness) throw new Error("Dashboard UX v2 harness handle missing");
-                const measure = harness.measure();
-                if (expected === null) return { measure, insights: null };
+                if (expected === null) {
+                  const measure = harness.measure();
+                  return { measure, insights: null };
+                }
 
                 const problems: string[] = [];
-                if (measure.detailsCount !== 0) problems.push(`detailsCount=${measure.detailsCount}`);
-                if (measure.tokenKpiCount !== 4) problems.push(`tokenKpiCount=${measure.tokenKpiCount}`);
-                if (!measure.tokenKpiAboveCharts) problems.push("token KPI strip is not above token charts");
-                if (measure.tokenKpiTitles.length !== 4 || measure.tokenKpiTitles.some((t) => !t)) {
-                  problems.push(`tokenKpiTitles=${JSON.stringify(measure.tokenKpiTitles)}`);
-                }
-                if (
-                  measure.csvButtonCount < 4 ||
-                  measure.csvButtonSamples.length === 0 ||
-                  measure.csvButtonSamples.some((s) => !s.ariaLabel || !s.title)
-                ) {
-                  problems.push(`csvButtonSamples=${JSON.stringify(measure.csvButtonSamples)}`);
-                }
-                if (measure.hotspotRepoColumnVisible !== (expected.repo === "")) {
-                  problems.push(`hotspotRepoColumnVisible=${measure.hotspotRepoColumnVisible} (repo="${expected.repo}")`);
-                }
-                if (expected.botFallback) {
-                  if (!measure.botFallbackBotIdVisible || measure.botNameVisible) {
-                    problems.push(`bot fallback marker mismatch: fallback=${measure.botFallbackBotIdVisible}, name=${measure.botNameVisible}`);
-                  }
-                } else if (!measure.botNameVisible || !measure.botWorkspaceVisible) {
-                  problems.push("bot name/workspace not both visible");
-                }
-                if (
-                  measure.scrollContainer.scrollHeight <= measure.scrollContainer.clientHeight ||
-                  measure.scrollContainer.scrollHeight <= 0
-                ) {
-                  problems.push(
-                    `scrollContainer not taller than viewport: scrollHeight=${measure.scrollContainer.scrollHeight}, clientHeight=${measure.scrollContainer.clientHeight}`,
-                  );
-                }
-
                 let minTickGapPx = Number.POSITIVE_INFINITY;
                 let maxCardOvershootPx = 0;
                 let svgOk = true;
-                let tickCount = 0;
-                for (const svg of Array.from(document.querySelectorAll("svg.recharts-surface"))) {
-                  const ticks = Array.from(
-                    svg.querySelectorAll(".recharts-xAxis-tick-labels text.recharts-cartesian-axis-tick-value"),
-                  );
-                  tickCount += ticks.length;
-                  const cardRight = (svg.closest("section") ?? svg).getBoundingClientRect().right;
-                  let prevRight: number | null = null;
-                  for (const tick of ticks) {
-                    const text = tick.textContent ?? "";
-                    if (!/^\d{1,2}\/\d{1,2}$/.test(text)) {
-                      svgOk = false;
-                      problems.push(`non-M/D x tick label: "${text}"`);
-                    }
-                    const rect = tick.getBoundingClientRect();
-                    if (prevRight !== null) {
-                      const gap = rect.left - prevRight;
-                      minTickGapPx = Math.min(minTickGapPx, gap);
-                      if (gap <= 0) {
+                let totalTickCount = 0;
+                let maxDocumentOverflow = 0;
+                const maxOverflowBySlot = new Map<string, number>();
+                let lastMeasure = harness.measure();
+
+                const accumulate = () => {
+                  const current = harness.measure();
+                  lastMeasure = current;
+                  maxDocumentOverflow = Math.max(maxDocumentOverflow, current.documentOverflow);
+                  for (const row of current.containerOverflows) {
+                    maxOverflowBySlot.set(row.slot, Math.max(maxOverflowBySlot.get(row.slot) ?? 0, row.overflow));
+                  }
+                  return current;
+                };
+
+                const checkTicks = () => {
+                  let sectionTicks = 0;
+                  for (const svg of Array.from(document.querySelectorAll("svg.recharts-surface"))) {
+                    const ticks = Array.from(
+                      svg.querySelectorAll(".recharts-xAxis-tick-labels text.recharts-cartesian-axis-tick-value"),
+                    );
+                    sectionTicks += ticks.length;
+                    totalTickCount += ticks.length;
+                    const cardRight = (svg.closest("section") ?? svg).getBoundingClientRect().right;
+                    let prevRight: number | null = null;
+                    for (const tick of ticks) {
+                      const text = tick.textContent ?? "";
+                      if (!/^\d{1,2}\/\d{1,2}$/.test(text)) {
                         svgOk = false;
-                        problems.push(`overlapping x tick labels: gap=${gap.toFixed(2)}px near "${text}"`);
+                        problems.push(`non-M/D x tick label: "${text}"`);
+                      }
+                      const rect = tick.getBoundingClientRect();
+                      if (prevRight !== null) {
+                        const gap = rect.left - prevRight;
+                        minTickGapPx = Math.min(minTickGapPx, gap);
+                        if (gap <= 0) {
+                          svgOk = false;
+                          problems.push(`overlapping x tick labels: gap=${gap.toFixed(2)}px near "${text}"`);
+                        }
+                      }
+                      prevRight = rect.right;
+                      const overshoot = rect.right - cardRight;
+                      maxCardOvershootPx = Math.max(maxCardOvershootPx, overshoot);
+                      if (overshoot > 0.5) {
+                        svgOk = false;
+                        problems.push(`x tick exceeds card right edge by ${overshoot.toFixed(2)}px: "${text}"`);
                       }
                     }
-                    prevRight = rect.right;
-                    const overshoot = rect.right - cardRight;
-                    maxCardOvershootPx = Math.max(maxCardOvershootPx, overshoot);
-                    if (overshoot > 0.5) {
-                      svgOk = false;
-                      problems.push(`x tick exceeds card right edge by ${overshoot.toFixed(2)}px: "${text}"`);
-                    }
                   }
+                  return sectionTicks;
+                };
+
+                const openSection = async (key: string, selector: string) => {
+                  const button = document.querySelector<HTMLButtonElement>(`[role="tab"][data-section="${key}"]`);
+                  if (!button) {
+                    problems.push(`missing ${key} tab`);
+                    return;
+                  }
+                  button.click();
+                  for (let i = 0; i < 80 && document.querySelector(selector) === null; i += 1) {
+                    const timer = Promise.withResolvers<void>();
+                    setTimeout(timer.resolve, 25);
+                    await timer.promise;
+                  }
+                  const firstFrame = Promise.withResolvers<void>();
+                  requestAnimationFrame(() => requestAnimationFrame(() => firstFrame.resolve()));
+                  await firstFrame.promise;
+                  const settleDelay = Promise.withResolvers<void>();
+                  setTimeout(settleDelay.resolve, 50);
+                  await settleDelay.promise;
+                  const secondFrame = Promise.withResolvers<void>();
+                  requestAnimationFrame(() => requestAnimationFrame(() => secondFrame.resolve()));
+                  await secondFrame.promise;
+                };
+
+                await openSection("trends", '[data-slot="insights-kpi-strip"]');
+                let m = accumulate();
+                if (m.detailsCount !== 0) problems.push(`trends detailsCount=${m.detailsCount}`);
+                if (m.csvButtonCount !== 2) problems.push(`trends csvButtonCount=${m.csvButtonCount}`);
+                if (m.tokenKpiCount !== 0) problems.push(`trends tokenKpiCount=${m.tokenKpiCount}`);
+                if (m.documentOverflow !== 0) problems.push(`trends documentOverflow=${m.documentOverflow}`);
+                checkTicks();
+
+                await openSection("quality", '[data-slot="insights-quality-hotspots"]');
+                m = accumulate();
+                if (m.detailsCount !== 0) problems.push(`quality detailsCount=${m.detailsCount}`);
+                if (m.hotspotRepoColumnVisible !== (expected.repo === "")) {
+                  problems.push(`hotspotRepoColumnVisible=${m.hotspotRepoColumnVisible} (repo="${expected.repo}")`);
                 }
-                if (tickCount === 0) {
+                if (expected.botFallback) {
+                  if (!m.botFallbackBotIdVisible || m.botNameVisible) {
+                    problems.push(`bot fallback marker mismatch: fallback=${m.botFallbackBotIdVisible}, name=${m.botNameVisible}`);
+                  }
+                } else if (!m.botNameVisible || !m.botWorkspaceVisible) {
+                  problems.push("bot name/workspace not both visible");
+                }
+                if (m.documentOverflow !== 0) problems.push(`quality documentOverflow=${m.documentOverflow}`);
+
+                await openSection("usage", '[data-slot="token-usage-kpis"]');
+                m = accumulate();
+                if (m.detailsCount !== 0) problems.push(`usage detailsCount=${m.detailsCount}`);
+                if (m.tokenKpiCount !== 4) problems.push(`tokenKpiCount=${m.tokenKpiCount}`);
+                if (!m.tokenKpiAboveCharts) problems.push("token KPI strip is not above token charts");
+                if (m.tokenKpiTitles.length !== 4 || m.tokenKpiTitles.some((t) => !t)) {
+                  problems.push(`tokenKpiTitles=${JSON.stringify(m.tokenKpiTitles)}`);
+                }
+                if (
+                  m.csvButtonCount !== 2 ||
+                  m.csvButtonSamples.length === 0 ||
+                  m.csvButtonSamples.some((s) => !s.ariaLabel || !s.title)
+                ) {
+                  problems.push(`csvButtonSamples=${JSON.stringify(m.csvButtonSamples)}`);
+                }
+                if (m.documentOverflow !== 0) problems.push(`usage documentOverflow=${m.documentOverflow}`);
+                if (checkTicks() === 0 || totalTickCount === 0) {
                   svgOk = false;
                   problems.push("no rendered x tick labels found");
                 }
+
                 return {
-                  measure,
+                  measure: {
+                    ...lastMeasure,
+                    documentOverflow: maxDocumentOverflow,
+                    containerOverflows: Array.from(maxOverflowBySlot, ([slot, overflow]) => ({ slot, overflow })),
+                  },
                   insights: {
                     ok: problems.length === 0,
                     problems,
@@ -320,14 +375,6 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
 
               if (insights !== null) {
                 summary.insightsCellsChecked += 1;
-                summary.minInsightsScrollHeight = Math.min(
-                  summary.minInsightsScrollHeight,
-                  measure.scrollContainer.scrollHeight,
-                );
-                summary.maxInsightsClientHeight = Math.max(
-                  summary.maxInsightsClientHeight,
-                  measure.scrollContainer.clientHeight,
-                );
                 if (Number.isFinite(insights.minTickGapPx)) {
                   summary.minSvgTickGapPx = Math.min(summary.minSvgTickGapPx, insights.minTickGapPx);
                 }
@@ -358,7 +405,6 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
       expect(summary.insightsSvgTickPassCells).toBe(24);
       expect(summary.minSvgTickGapPx).toBeGreaterThan(0);
       expect(summary.maxSvgTickCardOvershootPx).toBe(0);
-      expect(summary.minInsightsScrollHeight).toBeGreaterThan(summary.maxInsightsClientHeight);
     } finally {
       if (browser !== null) await browser.close();
       await server.close();

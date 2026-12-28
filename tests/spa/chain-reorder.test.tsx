@@ -67,16 +67,30 @@ async function mount(stored: string) {
     );
   });
   await act(async () => {});
-  const buttons = () => [...(container.querySelectorAll("button") as unknown as HTMLButtonElement[])];
-  const labelled = (label: string) =>
-    buttons().filter((button) => button.getAttribute("aria-label") === label);
-  const rowSelectors = () => [...container.querySelectorAll("li .font-mono")].map((node) => node.textContent);
-  const click = async (button: { click: () => void }) => {
+  const buttons = (root?: unknown): HTMLButtonElement[] =>
+    [...((root ?? container) as ParentNode).querySelectorAll("button")] as unknown as HTMLButtonElement[];
+  const editor = () => container.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement | null;
+  const click = async (button: { click: () => void } | undefined) => {
+    if (button === undefined) throw new Error("button is missing");
     await act(async () => {
       button.click();
     });
     await act(async () => {});
   };
+  const openDefaultEditor = async () => {
+    const edit = container.querySelector(
+      '[data-setting="model-chain-default"] [data-slot="settings-row-edit"]',
+    ) as unknown as { click: () => void } | null;
+    if (edit === null) throw new Error("default chain edit button is missing");
+    await click(edit);
+  };
+  await openDefaultEditor();
+  const labelled = (label: string) =>
+    buttons(editor() ?? container).filter((button) => button.getAttribute("aria-label") === label);
+  const rowSelectors = () =>
+    [...(editor()?.querySelectorAll("li .font-mono") ?? [])].map((node) => node.textContent);
+  const saveButton = () =>
+    buttons(editor() ?? container).find((button) => button.textContent === t("en", "common.save"));
   return {
     win,
     container,
@@ -84,10 +98,12 @@ async function mount(stored: string) {
     labelled,
     rowSelectors,
     buttons,
+    editor,
+    openDefaultEditor,
     click,
-    saveButton: () => buttons().find((button) => button.textContent === t("en", "common.save")),
+    saveButton,
     save: async () => {
-      const save = buttons().find((button) => button.textContent === t("en", "common.save"));
+      const save = saveButton();
       if (save === undefined) throw new Error("save button is missing");
       await click(save);
     },
@@ -130,18 +146,48 @@ describe("chain row reordering (I-000645)", () => {
     }
   });
 
-  test("save stays disabled until the chain changes; cancel restores the stored order", async () => {
+  test("save stays disabled until the chain changes; cancel closes without saving and reopen restores the stored order", async () => {
     const view = await mount("anthropic/a, anthropic/b");
     try {
       expect(view.saveButton()?.disabled).toBe(true);
       await view.click(view.labelled(t("en", DOWN))[0]!);
       expect(view.rowSelectors()).toEqual(["anthropic/b", "anthropic/a"]);
       expect(view.saveButton()?.disabled).toBe(false);
-      const cancel = view.buttons().find((button) => button.textContent === t("en", "common.cancel"));
+      const cancel = view
+        .buttons(view.editor() ?? view.container)
+        .find((button) => button.textContent === t("en", "common.cancel"));
       expect(cancel).toBeDefined();
       await view.click(cancel!);
+      expect(view.editor()).toBeNull();
+      expect(view.saved).toEqual([]);
+
+      await view.openDefaultEditor();
       expect(view.rowSelectors()).toEqual(["anthropic/a", "anthropic/b"]);
       expect(view.saveButton()?.disabled).toBe(true);
+      expect(view.saved).toEqual([]);
+    } finally {
+      await view.cleanup();
+    }
+  });
+
+  test("Escape closes the inline builder without saving; remove keeps at least 1 model", async () => {
+    const view = await mount("anthropic/a, anthropic/b");
+    try {
+      const removeButtons = () =>
+        view
+          .buttons(view.editor() ?? view.container)
+          .filter((button) => button.textContent === t("en", "settings.remove"));
+      expect(removeButtons().map((node) => node.disabled)).toEqual([false, false]);
+      await view.click(removeButtons()[1]!);
+      expect(view.rowSelectors()).toEqual(["anthropic/a"]);
+      expect(removeButtons().map((node) => node.disabled)).toEqual([true]);
+
+      await act(async () => {
+        view.editor()!.dispatchEvent(
+          new view.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      expect(view.editor()).toBeNull();
       expect(view.saved).toEqual([]);
     } finally {
       await view.cleanup();

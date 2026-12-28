@@ -367,6 +367,23 @@ describe("pull request detail face (static SSR)", () => {
     });
   });
 
+  test("metric band cells are centered with symmetric horizontal padding", async () => {
+    await withMarkup(face(), (container) => {
+      const band = container.querySelector('[data-slot="metric-band"]')!;
+      const cells = [...band.querySelectorAll('[data-slot="metric"]')];
+      expect(cells).toHaveLength(4);
+      for (const cell of cells) {
+        expect(cell.className).toContain("items-center");
+        expect(cell.className).toContain("text-center");
+        expect(cell.className).toContain("px-(--spacing-4)");
+        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+          expect(cell.className).not.toContain(banned);
+        }
+        expect(cell.querySelector('[data-slot="metric-value"]')?.className).toContain("whitespace-nowrap");
+      }
+    });
+  });
+
   test("SSR renders finding selection checkboxes and Copy Fix Prompt (N) trigger label", async () => {
     await withMarkup(face(), (container) => {
       const boxes = [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')];

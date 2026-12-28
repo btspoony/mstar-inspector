@@ -70,6 +70,14 @@ async function mount(initial: Array<{ workspaceId: string; monthlyRp: number }>)
 }
 
 describe("the per-workspace ceiling editor", () => {
+  test("monthly cap input uses w-48 rather than w-32", async () => {
+    const surface = await mount([]);
+    const classes = surface.input(CEILING_LABEL)?.className.split(/\s+/) ?? [];
+    expect(classes).toContain("w-48");
+    expect(classes).not.toContain("w-32");
+    await surface.close();
+  });
+
   test("lists existing overrides in Credits and clears one", async () => {
     const surface = await mount([{ workspaceId: "ws-a", monthlyRp: 500 }]);
     expect(surface.text()).toContain("ws-a");

@@ -85,7 +85,7 @@ const TOKEN_USAGE = {
   trend: { granularity: "day", buckets: [] },
 };
 
-const SEARCH: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "" };
+const SEARCH: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "", section: "quality" };
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -542,6 +542,8 @@ describe("AppInsightsTab promotion candidates wiring", () => {
     try {
       const quality = view.container.querySelector('[data-slot="insights-quality"]');
       const card = view.container.querySelector('[data-slot="feedback-promotion-candidates"]');
+      expect(view.container.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
+      expect(view.container.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
       expect(quality).not.toBeNull();
       expect(quality?.textContent).toContain("60.0%");
       expect(card).not.toBeNull();
