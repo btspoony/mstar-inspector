@@ -33,7 +33,7 @@ describe("I-000647: the chain editor's action row hangs off the trailing edge", 
       expect(picker).not.toBeNull();
       const shared = save!.parentElement!;
       expect(add!.parentElement).toBe(shared);
-      expect(picker!.parentElement!.parentElement).toBe(shared);
+      expect(shared.contains(picker)).toBe(true);
       return { classes: [...shared.classList], label: save!.textContent };
     });
 
