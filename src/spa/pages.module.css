@@ -88,7 +88,7 @@
   background-image:
     radial-gradient(
       640px 280px at 50% 0%,
-      color-mix(in srgb, var(--accent-fg) 12%, transparent),
+      color-mix(in srgb, var(--tone-accent-fg) 12%, transparent),
       transparent 72%
     ),
     radial-gradient(

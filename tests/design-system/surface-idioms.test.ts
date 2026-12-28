@@ -97,6 +97,7 @@ function expectRowHeight(tag: string, token: string, where: string): string {
 const CARD_LAYER: ReadonlyArray<readonly [string, string]> = [
   ["Card", renderToStaticMarkup(createElement(Card, null, "content"))],
   ["EmptyState", renderToStaticMarkup(createElement(EmptyState, { title: "Nothing here" }))],
+  ["GroupCard", renderToStaticMarkup(createElement(GroupCard, null))],
 ];
 
 const EDITORIAL_BANDS: ReadonlyArray<readonly [string, string]> = [
@@ -108,7 +109,6 @@ const EDITORIAL_BANDS: ReadonlyArray<readonly [string, string]> = [
     "SectionCard secondary",
     renderToStaticMarkup(createElement(SectionCard, { tier: "secondary" }, "content")),
   ],
-  ["GroupCard", renderToStaticMarkup(createElement(GroupCard, null))],
 ];
 
 describe("card surface rule (r3)", () => {

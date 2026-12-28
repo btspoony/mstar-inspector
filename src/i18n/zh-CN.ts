@@ -1462,7 +1462,7 @@ export const zhCN: WorkspaceDictionary = {
       "支持 OAuth 的客户端只需 URL；如需手动 Bearer 鉴权，请添加请求头并将 <token> 替换为下方创建的令牌。",
     mcpTokensConnectCopyAria: "复制 {client} 配置片段",
     mcpTokensConnectSamplePromptLabel: "快速试用提示词",
-    mcpTokensConnectSamplePrompt: "列出本工作区所有未解决的 must-fix 问题，并总结我们的审查质量洞察。",
+    mcpTokensConnectSamplePrompt: "列出本工作区所有未解决的必须修复问题，并总结我们的审查质量洞察。",
     mcpTokensCopy: "复制",
     mcpTokensCopied: "已复制",
     mcpTokensCopyFailed: "复制失败，请手动选中并复制该值。",

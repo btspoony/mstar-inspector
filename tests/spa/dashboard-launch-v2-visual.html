@@ -1,0 +1,36 @@
+<!doctype html>
+<!--
+  Deterministic query-driven Launch V2 visual harness (13 scenarios x theme x locale x viewport).
+  Mounts real product components (LoginPage, HomePage, PrQueuePage, WorkspaceSettingsPage,
+  BotDetailPage, AppsPage, InsightsPage/AppInsightsTab, Layout) with synthetic in-memory
+  fetch fixtures and [data-overflow-probe] boundaries. No network leaves the page.
+
+  Query parameters:
+    view=<scenario>                                                  (see LAUNCH_V2_VIEWS in dashboard-launch-v2-visual.tsx)
+    theme=dark | light                                               (default dark)
+    locale=en | zh_CN                                                (default en)
+    viewport=1440x900 | 375x812                                      (default 1440x900)
+
+  Readiness: document.documentElement.dataset.harnessReady === "true".
+  Measurement: window.__DASHBOARD_LAUNCH_V2_HARNESS__.measure()
+    { documentOverflow, containerOverflows: [{ slot, overflow }], scrollContainerOverflow }
+  unmatchedRequests lists any API paths missing a fixture route.
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dashboard Launch V2 — Visual Matrix Harness</title>
+    <link rel="stylesheet" href="../../src/spa/styles/fonts.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/tokens.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/shadcn-theme.css" />
+    <style>
+      html, body { margin: 0; min-height: 100%; }
+      body { font-family: var(--font-sans); background: var(--surface-page); color: var(--text-primary); }
+    </style>
+  </head>
+  <body>
+    <div id="harness-root"></div>
+    <script type="module" src="./dashboard-launch-v2-visual.tsx"></script>
+  </body>
+</html>
