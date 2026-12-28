@@ -173,8 +173,8 @@ describe("F10 — the bot detail branches on quota_error", () => {
 /**
  * A successful `save-chain` write whose FOLLOW-UP read fails must
  * report success (plus a stale notice) — and must not start a second full
- * load. The full load's own options read is counted here: only `load()` (and
- * its retry) issues `/api/models`, and neither may run for a section re-read.
+ * load. `/api/models` reads are counted here: opening the config tab issues
+ * its one options read, and a section re-read after save must not add another.
  */
 describe("reload race — a landed write survives a failed follow-up read", () => {
   test("success message + stale notice, and no second full load", async () => {
@@ -237,25 +237,18 @@ describe("reload race — a landed write survives a failed follow-up read", () =
         }
       });
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
-      // The payload names the bot on the page, and the config tab renders
-      // named chains only — no second default-chain editor.
+      // The payload names the bot on the page; the header strip is read-only
+      // and default-chain editing lives in the config tab's chains section.
       expect(container.textContent).toContain("Shared bot");
+      const headerChain = container.querySelector('[data-slot="bot-default-chain"]');
+      expect(headerChain?.querySelector('[data-slot="settings-row-edit"]')).toBeNull();
+      expect(headerChain?.querySelectorAll("button, input, [role='combobox']")).toHaveLength(0);
       const configPanel = [...container.querySelectorAll('[role="tabpanel"]')].find(
         (node) => node.getAttribute("data-state") === "active",
       ) as unknown as Element | undefined;
       expect(configPanel).toBeDefined();
-      expect(configPanel!.querySelector('[data-default-chain-panel]')).toBeNull();
-
-      // Exercise the single default-chain editor on the top identity strip.
-      const chainSection = container.querySelector('[data-slot="bot-default-chain"]') as unknown as Element;
+      const chainSection = configPanel!.querySelector('[data-default-chain-panel]') as unknown as Element;
       expect(chainSection).not.toBeNull();
-      expect(container.querySelectorAll('[data-default-chain-panel]')).toHaveLength(0);
-      const editButton = chainSection.querySelector('[data-slot="settings-row-edit"]') as unknown as DomElement | null;
-      if (editButton === null) throw new Error("default-chain edit button missing");
-      await act(async () => {
-        editButton.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
 
       expect(chainSection.querySelector(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) === null).toBe(true);
       const trigger = chainSection.querySelector(
@@ -301,9 +294,8 @@ describe("reload race — a landed write survives a failed follow-up read", () =
       expect(seen.filter((line) => line.startsWith("POST"))).toHaveLength(1);
       expect(chainSection.textContent).toContain(t("en", "settings.changesSaved"));
       // The failed follow-up read surfaces as a stale-data notice that stays
-      // visible inside the still-open editor.
+      // visible inside the editor.
       expect(chainSection.textContent).toContain(t("en", "bots.staleAfterSave"));
-      expect(chainSection.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
       // The bot payload WAS re-read once (section-only), but the models read —
       // the full load's other half — was NOT re-issued.
       expect(botReads).toBeGreaterThanOrEqual(2);

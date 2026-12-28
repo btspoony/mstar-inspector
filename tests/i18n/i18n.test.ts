@@ -58,6 +58,13 @@ describe("t() interpolation", () => {
     expect(t("zh_CN", "nav.apps")).toBe("应用");
   });
 
+  test("bot detail read-only default chain and go-to-config copy stay aligned", () => {
+    expect(t("en", "botDetail.goToConfig")).toBe("Go to config →");
+    expect(t("zh_CN", "botDetail.goToConfig")).toBe("前往配置 →");
+    expect(t("en", "botDetail.defaultChainReadonly", { models: "a → b" })).toBe("Default chain: a → b");
+    expect(t("zh_CN", "botDetail.defaultChainReadonly", { models: "a → b" })).toBe("默认链：a → b");
+  });
+
   test("{placeholder} params are substituted", () => {
     expect(t("en", "notice.success.invited", { login: "octocat" })).toBe(
       "Invited octocat — they can accept from this workspace now.",

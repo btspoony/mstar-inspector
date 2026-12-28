@@ -266,6 +266,8 @@ export const en = {
       config: "Config",
     },
     editDefaultChain: "Edit default chain",
+    defaultChainReadonly: "Default chain: {models}",
+    goToConfig: "Go to config →",
     identity: {
       title: "Basic info",
       name: "Name",

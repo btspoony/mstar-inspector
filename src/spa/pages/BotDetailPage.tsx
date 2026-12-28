@@ -16,7 +16,7 @@ import {
   TabsTrigger,
 } from "@design-system";
 import { t } from "../../i18n";
-import { fetchJson, patchJson, postForm } from "../api";
+import { fetchJson, patchJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { MetricBand, type Metric } from "../components/MetricBand";
 import { PageHeader } from "../components/PageHeader";
@@ -37,9 +37,7 @@ import {
 } from "./data";
 import { effectiveMultiplier } from "./credits";
 import { BotPricingSection, BotSettingsView } from "./BotSettingsPage";
-import { ChainEditor } from "./SettingsPage";
 import { NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
-import { settingsOpOutcome } from "./settings-helpers";
 function botApiPath(botId: string): string {
   return `${apiBase()}/api/review-bots/${encodeURIComponent(botId)}`;
 }
@@ -56,7 +54,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
   const sequenceRef = useRef(0);
   const chainsEditorRef = useRef<HTMLDivElement>(null);
   const base = apiBase();
-  const [defaultChainEditing, setDefaultChainEditing] = useState(false);
   const loadModels = useCallback(async (): Promise<void> => {
     const sequence = sequenceRef.current;
     setModelsLoading(true);
@@ -125,8 +122,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
   // The model options belong to the config tab: nothing reads them while the
   // page opens on 概览, and the provider catalog stays behind the same gate.
   const configActivated = isActivated("config");
-  // Opening the config face still preloads the model options; the top strip's
-  // inline default-chain editor loads them on demand when opened first.
+  // Opening the config face preloads the model options for its chain editor.
   const canReadModels = payload?.owned === true && payload.can_manage === true;
   useEffect(() => {
     if (!configActivated || !canReadModels) return;
@@ -184,73 +180,15 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
         }
         metrics={<MetricBand metrics={metrics} />}
       />
-      <div data-slot="bot-default-chain">
-        <SettingsRow
-          locale={locale}
-          id="bot-default-chain-row"
-          title={t(locale, "settings.defaultChain")}
-          description={t(locale, "botSettings.defaultChainHint")}
-          value={
-            <span data-slot="bot-default-chain-value" className="font-mono">
-              {defaultChain.length === 0 ? t(locale, "bots.capabilityChainUnset") : defaultChain.join(" → ")}
-            </span>
-          }
-          editing={isOwner ? defaultChainEditing : undefined}
-          onEdit={
-            isOwner
-              ? () => {
-                  setDefaultChainEditing(true);
-                  void loadModels();
-                }
-              : undefined
-          }
-          onCancel={() => setDefaultChainEditing(false)}
-          editorActions={false}
-          editor={
-            isOwner ? (
-              <ChainEditor
-                locale={locale}
-                groups={groups}
-                stored={overview?.default_chain ?? payload.model_chain}
-                onSave={async (chain) => {
-                  const outcome = await submitDefaultChain(app.id, chain);
-                  if (outcome.kind === "success") setDefaultChainEditing(false);
-                  return outcome;
-                }}
-                actions={
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setDefaultChainEditing(false)}
-                  >
-                    {t(locale, "common.cancel")}
-                  </Button>
-                }
-              />
-            ) : undefined
-          }
-        />
+      <div data-slot="bot-default-chain" className="text-sm text-muted-foreground">
+        <span data-slot="bot-default-chain-value">
+          {defaultChain.length === 0
+            ? t(locale, "bots.capabilityChainUnset")
+            : t(locale, "botDetail.defaultChainReadonly", { models: defaultChain.join(" → ") })}
+        </span>
       </div>
     </>
   );
-  async function submitDefaultChain(botId: string, chain: string): Promise<OpNotice> {
-    let res: { status: number; body: string };
-    try {
-      res = await postForm(`${base}/review-bots/${encodeURIComponent(botId)}/settings`, {
-        op: "save-chain",
-        model_chain: chain,
-      });
-    } catch {
-      return { kind: "error", message: t(locale, "common.saveFailed") };
-    }
-    const outcome = settingsOpOutcome(locale, res.status, res.body);
-    if (outcome.kind !== "success") return outcome;
-    const reloaded = await reloadSection();
-    return reloaded
-      ? outcome
-      : { kind: "warn", message: `${outcome.message} ${t(locale, "bots.staleAfterSave")}` };
-  }
   const readOnlySections = (
     <>
       <BotUsageSection locale={locale} payload={payload} owned={owned} rpPerCredit={rpPerCredit} />
@@ -287,6 +225,11 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
           <TabsTrigger value="config">{t(locale, "botDetail.tab.config")}</TabsTrigger>
         </TabsList>
         <TabsContent value="overview" forceMount className="flex flex-col gap-6 pt-4">
+          <div className="flex justify-end">
+            <Button type="button" variant="ghost" size="sm" onClick={() => setTab("config")}>
+              {t(locale, "botDetail.goToConfig")}
+            </Button>
+          </div>
           {readOnlySections}
           <FlowSection title={t(locale, "bots.fieldSharing")}>
             <p>
@@ -321,7 +264,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
                   notice={null}
                   onReload={reloadSection}
                   chainsEditorRef={chainsEditorRef}
-                  showDefaultChain={false}
                 />
               </fieldset>
               {archived ? null : (

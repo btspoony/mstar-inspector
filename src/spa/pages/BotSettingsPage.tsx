@@ -363,7 +363,6 @@ export function BotSettingsView({
   notice,
   onReload,
   chainsEditorRef,
-  showDefaultChain = true,
 }: {
   locale: SpaBoot["locale"];
   base: string;
@@ -373,7 +372,6 @@ export function BotSettingsView({
   notice: { kind: NoticeKind; message: string } | null;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   chainsEditorRef?: RefObject<HTMLDivElement | null>;
-  showDefaultChain?: boolean;
 }) {
   const { app } = payload;
   const botApiPath = `${base}/api/review-bots/${encodeURIComponent(app.id)}`;
@@ -498,7 +496,6 @@ export function BotSettingsView({
               onRemoveChain={(name) => setPending({ kind: "remove-chain", name })}
               notice={chainsNotice}
               onOutcome={setChainsNotice}
-              showDefaultChain={showDefaultChain}
             />
           )}
         </div>
@@ -667,7 +664,7 @@ export function BotQuotaOverridesEditor({
           onChange={(event) => setWorkspaceId(event.target.value)}
         />
         <input
-          className="w-32 rounded-md border border-(--border-default) px-2 py-1 text-sm tabular-nums"
+          className="w-48 rounded-md border border-(--border-default) px-2 py-1 text-sm tabular-nums"
           aria-label={`${t(locale, "botDetail.share.monthlyCap")} (${t(locale, "credits.unit")})`}
           placeholder={`${t(locale, "botDetail.share.monthlyCap")} (${t(locale, "credits.unit")})`}
           value={ceiling}
