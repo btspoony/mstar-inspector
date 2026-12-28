@@ -647,7 +647,7 @@ describe("Task 4 quality filters and tables", () => {
           keys.map((key) => String(key === active)),
         );
         expect(keys.map((key) => tabAt(key).tabIndex)).toEqual(keys.map((key) => (key === active ? 0 : -1)));
-        expect(panel().id).toBe(`insights-panel-${active}`);
+        expect(panel().id).toBe("insights-panel");
         expect(panel().getAttribute("aria-labelledby")).toBe(`insights-tab-${active}`);
         expect(panel().tabIndex).toBe(0);
         expect(container.querySelectorAll('[role="tabpanel"]')).toHaveLength(1);
@@ -655,11 +655,14 @@ describe("Task 4 quality filters and tables", () => {
 
       for (const key of keys) {
         expect(tabAt(key).id).toBe(`insights-tab-${key}`);
-        expect(tabAt(key).getAttribute("aria-controls")).toBe(`insights-panel-${key}`);
+        expect(tabAt(key).getAttribute("aria-controls")).toBe("insights-panel");
       }
       expectActive("trends");
       expect(panel().getAttribute("aria-labelledby")).toBe(tabAt("trends").id);
-      expect(tabAt("trends").getAttribute("aria-controls")).toBe(panel().id);
+      for (const key of keys) {
+        expect(tabAt(key).getAttribute("aria-controls")).toBe(panel().id);
+        expect(win.document.getElementById(tabAt(key).getAttribute("aria-controls")!)?.id).toBe(panel().id);
+      }
 
       const press = async (target: Element, key: string, expectedSection: string) => {
         await act(async () => {
@@ -708,7 +711,7 @@ describe("Task 4 quality filters and tables", () => {
 
     try {
       expect(Boolean(container.querySelector('[data-slot="insights-skeleton"]'))).toBe(false);
-      expect(container.querySelector('[role="tabpanel"]')?.id).toBe("insights-panel-usage");
+      expect(container.querySelector('[role="tabpanel"]')?.id).toBe("insights-panel");
       expect(container.querySelectorAll('[data-slot="token-usage-kpi"]').length).toBeGreaterThan(0);
       await act(async () => summaryGate.resolve(new Response("boom", { status: 500 })));
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});

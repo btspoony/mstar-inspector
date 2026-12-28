@@ -157,7 +157,7 @@ describe("SingleTargetDetailPage Insights URL state", () => {
     try {
       root = await mountDetail(domContainer);
       expect(innerTab(domContainer, "usage")?.getAttribute("aria-selected")).toBe("true");
-      expect(domContainer.querySelector('[role="tabpanel"][id^="insights-panel-"]')?.id).toBe("insights-panel-usage");
+      expect(domContainer.querySelector('[role="tabpanel"][id="insights-panel"]')?.id).toBe("insights-panel");
       expect(domContainer.querySelectorAll('[data-slot="token-usage-kpi"]').length).toBe(4);
 
       await click(win, innerTab(domContainer, "quality"));

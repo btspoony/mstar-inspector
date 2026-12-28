@@ -220,12 +220,15 @@ describe("create-chain draft lifecycle", () => {
 });
 
 describe("stored chain row save guard", () => {
-  test("Esc or row toggle cannot dismiss a saving row and its failure reaches section onOutcome", async () => {
+  test("Esc or row toggle cannot dismiss a saving row; failure renders once inline and retry success leaves no stale notice", async () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/ws/settings");
     const host = win.document.createElement("div");
     win.document.body.appendChild(host);
     const root = createRoot(host as unknown as Element);
-    const saveGate = Promise.withResolvers<OpNotice>();
+    const firstSave = Promise.withResolvers<OpNotice>();
+    const secondSave = Promise.withResolvers<OpNotice>();
+    const gates = [firstSave, secondSave];
+    let saveCalls = 0;
     const outcomes: string[] = [];
 
     function Harness() {
@@ -234,7 +237,7 @@ describe("stored chain row save guard", () => {
         locale: "en",
         payload: payload([{ name: "deep", chain: "openai/o3, openai/gpt-4o" }]),
         groups: GROUPS,
-        onSettings: () => saveGate.promise,
+        onSettings: () => gates[saveCalls++]!.promise,
         onCreateDraft: async (): Promise<OpNotice> => ({ kind: "success", message: "created" }),
         onRemoveChain: () => {},
         notice,
@@ -263,13 +266,31 @@ describe("stored chain row save guard", () => {
       expect(row.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
 
       await act(async () => {
-        saveGate.resolve({ kind: "error", message: "Row save refused" });
-        await saveGate.promise;
+        firstSave.resolve({ kind: "error", message: "Row save refused" });
+        await firstSave.promise;
       });
       await act(async () => {});
 
-      expect(outcomes).toContain("Row save refused");
-      expect(host.textContent).toContain("Row save refused");
+      const failedEditor = row.querySelector('[data-slot="settings-row-editor"]') as unknown as DomElement;
+      expect(failedEditor).not.toBeNull();
+      expect(outcomes).toEqual([]);
+      const alerts = [...host.querySelectorAll('[role="alert"]')];
+      expect(alerts).toHaveLength(1);
+      expect(failedEditor.contains(alerts[0]!)).toBe(true);
+      expect(alerts[0]?.textContent).toContain("Row save refused");
+
+      await click(buttonByText(failedEditor, t("en", "common.save")));
+      expect(saveCalls).toBe(2);
+      await act(async () => {
+        secondSave.resolve({ kind: "success", message: "Row save succeeded" });
+        await secondSave.promise;
+      });
+      await act(async () => {});
+
+      expect(row.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(host.querySelectorAll('[role="alert"]')).toHaveLength(0);
+      expect(host.textContent).not.toContain("Row save refused");
+      expect(outcomes).toEqual([]);
     } finally {
       await act(async () => root.unmount());
       cleanup();

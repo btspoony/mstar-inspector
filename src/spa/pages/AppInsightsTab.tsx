@@ -163,7 +163,7 @@ export function AppInsightsTab({
                 type="button"
                 role="tab"
                 aria-selected={selected}
-                aria-controls={`insights-panel-${section}`}
+                aria-controls="insights-panel"
                 tabIndex={selected ? 0 : -1}
                 data-section={section}
                 onClick={() => onSectionChange(section)}
@@ -223,7 +223,7 @@ export function AppInsightsTab({
       </div>
       <div
         role="tabpanel"
-        id={`insights-panel-${activeSection}`}
+        id="insights-panel"
         aria-labelledby={`insights-tab-${activeSection}`}
         tabIndex={0}
         className="flex flex-col gap-4"

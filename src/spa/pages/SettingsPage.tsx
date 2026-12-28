@@ -1104,7 +1104,6 @@ export function ChainsSection({
                             : { op: "add-chain", name: tab.id, chain: value },
                         );
                         if (outcome.kind === "success") setEditingId(null);
-                        else onOutcome(outcome);
                         return outcome;
                       } finally {
                         setSavingId(null);
