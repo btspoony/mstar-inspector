@@ -4802,7 +4802,7 @@ describe("the SEC-01 publish gate", () => {
   });
 
   test("original_json keeps the exact 8-key JSON when fix is absent or blank", async () => {
-    const expected = JSON.stringify({
+    const expected = {
       title: "Fractional expiry comparison",
       body: "echo plain text",
       filePath: "src/auth.ts",
@@ -4811,13 +4811,42 @@ describe("the SEC-01 publish gate", () => {
       mergeClass: "should-fix",
       category: "bug",
       fingerprintHint: null,
-    });
-    expect(await storedOriginalAfterPublish(() => {})).toBe(expected);
-    expect(
+    };
+    const expectExactKeys = (raw: string): void => {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      expect(parsed).toEqual(expected);
+      expect(Object.keys(parsed).sort()).toEqual(Object.keys(expected).sort());
+      expect(Object.hasOwn(parsed, "fix")).toBe(false);
+    };
+    expectExactKeys(await storedOriginalAfterPublish(() => {}));
+    expectExactKeys(
       await storedOriginalAfterPublish((finding) => {
         finding.fix = "  \n\t ";
       }),
-    ).toBe(expected);
+    );
+  });
+
+  test("an all-redacted fenced suggestion fix persists no fix key", async () => {
+    const raw = await storedOriginalAfterPublish((finding) => {
+      finding.fix = '```suggestion\nconst token = "sk-live-secret-1234567890";\n```';
+    });
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    expect(Object.hasOwn(parsed, "fix")).toBe(false);
+    expect(Object.keys(parsed).sort()).toEqual(
+      ["body", "category", "filePath", "fingerprintHint", "lineEnd", "lineStart", "mergeClass", "title"].sort(),
+    );
+  });
+
+  test("a partially redacted fix retaining non-blank text still persists", async () => {
+    const raw = await storedOriginalAfterPublish((finding) => {
+      finding.fix = "Replace sk-live-secret-1234567890 with an env lookup, then\n```suggestion\nconst token = \"sk-live-secret-1234567890\";\n```";
+    });
+    const fix = JSON.parse(raw).fix as string;
+    expect(typeof fix).toBe("string");
+    expect(fix).toContain(REDACTED);
+    expect(fix).not.toContain("sk-live-secret-1234567890");
+    expect(fix).not.toContain("```suggestion");
+    expect(fix).toContain("with an env lookup");
   });
 
   test("projectOriginalFinding secret-redacts, drops redacted suggestions, and clamps fix", async () => {
@@ -4841,6 +4870,13 @@ describe("the SEC-01 publish gate", () => {
     const clamped = JSON.parse(clampedRaw).fix as string;
     expect(clamped.length).toBeLessThanOrEqual(FINDING_BODY_MAX);
     expect(clamped.endsWith("…")).toBe(true);
+  });
+
+  test("a fix reduced to the omission sentinel by clamping persists no fix key", async () => {
+    const raw = await storedOriginalAfterPublish((finding) => {
+      finding.fix = `\`\`\`js\n${"Z".repeat(FINDING_BODY_MAX + 20)}`;
+    });
+    expect(Object.hasOwn(JSON.parse(raw) as Record<string, unknown>, "fix")).toBe(false);
   });
 
   test("an inline line comment carries no suggestion fence after a redaction", async () => {
