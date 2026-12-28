@@ -493,7 +493,7 @@ export const zhCN: WorkspaceDictionary = {
       sectionState: "审查状态",
       sectionStateHint: "控制草稿 PR 准入与业务暂停；与上方的审查门禁分数相互独立。",
       description:
-        "每行仅展示当前实际生效值；点击「修改」原位调整即可覆盖工作区默认值，覆盖后可单独恢复继承。",
+        "每行仅展示当前实际生效值；点击「编辑」原位调整即可覆盖工作区默认值，覆盖后可单独恢复继承。",
       manageShared: "管理共享配置 →",
       stateAllInherited: "全部继承",
       statePartial: "部分覆盖",
