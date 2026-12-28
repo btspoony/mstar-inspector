@@ -166,11 +166,25 @@ async function typeInto(win: FixtureWindow, input: Element | null, value: string
 }
 
 describe("the bot page's share switch", () => {
-  test("sharing confirms first, then PATCHes the shared scope and reloads", async () => {
+  test("sharing starts from the edited switch, confirms first, then PATCHes the shared scope and reloads", async () => {
     const view = await mount();
     try {
       expect(view.container.textContent).toContain(t(locale, "botDetail.share.title"));
-      await view.click(view.buttonWith(t(locale, "botSettings.shareAction")));
+      const row = [...view.container.querySelectorAll('[data-setting="bot-share-scope"]')][0] as
+        | HTMLElement
+        | undefined;
+      expect(row).toBeDefined();
+      expect(row!.querySelector('[role="switch"]')).toBeNull();
+      expect(row!.querySelector("input")).toBeNull();
+      const edit = row!.querySelector('[data-slot="settings-row-edit"]') as Element | null;
+      expect(edit?.textContent).toBe(t(locale, "settingsRow.edit"));
+      await view.click(edit);
+
+      const toggle = row!.querySelector('[role="switch"]') as HTMLElement | null;
+      expect(toggle?.getAttribute("aria-checked")).toBe("false");
+      await view.click(toggle);
+      expect(toggle?.getAttribute("aria-checked")).toBe("true");
+      await view.click(view.saveIn(row!));
       expect(view.scopeCalls()).toEqual([]);
       expect(view.dialog()?.textContent).toContain(t(locale, "botSettings.confirmShareBody"));
 
@@ -181,6 +195,7 @@ describe("the bot page's share switch", () => {
       ]);
       expect(view.reloads).toHaveLength(1);
       expect(view.container.textContent).toContain(t(locale, "botSettings.shareSaved"));
+      expect(row!.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
     } finally {
       await view.cleanup();
     }
@@ -189,7 +204,14 @@ describe("the bot page's share switch", () => {
   test("a revoke carries the confirmation the store requires", async () => {
     const view = await mount({ app: { ...payload().app, scope: "shared" } });
     try {
-      await view.click(view.buttonWith(t(locale, "botSettings.unshareAction")));
+      const row = [...view.container.querySelectorAll('[data-setting="bot-share-scope"]')][0] as
+        | HTMLElement
+        | undefined;
+      await view.click(row!.querySelector('[data-slot="settings-row-edit"]') as Element | null);
+      const toggle = row!.querySelector('[role="switch"]') as HTMLElement | null;
+      expect(toggle?.getAttribute("aria-checked")).toBe("true");
+      await view.click(toggle);
+      await view.click(view.saveIn(row!));
       expect(view.scopeCalls()).toEqual([]);
       expect(view.dialog()?.textContent).toContain(t(locale, "botSettings.confirmUnshareBody"));
 
@@ -211,6 +233,7 @@ describe("the bot page's share switch", () => {
       // The share switch is absent for a non-official workspace; the pricing
       // controls themselves stay preconfigurable.
       expect(rendered.includes(t(locale, "botDetail.share.switch"))).toBe(false);
+      expect(view.container.querySelector('[role="switch"]')).toBeNull();
       for (const key of [
         "botSettings.shareAction",
         "botSettings.unshareAction",
@@ -229,6 +252,7 @@ describe("the bot page's share switch", () => {
       // The read-only consumer face never renders this section at all; mounted
       // directly, the member answer keeps every share concept absent.
       expect(rendered.includes(t(locale, "botDetail.share.switch"))).toBe(false);
+      expect(view.container.querySelector('[role="switch"]')).toBeNull();
       expect(view.buttonWith(t(locale, "botSettings.shareAction"))).toBeNull();
     } finally {
       await view.cleanup();
@@ -238,12 +262,18 @@ describe("the bot page's share switch", () => {
   test("a stale share refusal names its cause and never claims a save", async () => {
     const view = await mount({}, 409, JSON.stringify({ error: "bot is outside the official workspace" }));
     try {
-      await view.click(view.buttonWith(t(locale, "botSettings.shareAction")));
+      const row = [...view.container.querySelectorAll('[data-setting="bot-share-scope"]')][0] as
+        | HTMLElement
+        | undefined;
+      await view.click(row!.querySelector('[data-slot="settings-row-edit"]') as Element | null);
+      await view.click(row!.querySelector('[role="switch"]') as HTMLElement | null);
+      await view.click(view.saveIn(row!));
       await view.click(view.buttonWith(t(locale, "botSettings.shareAction"), view.dialog() ?? undefined));
 
       expect(view.reloads).toEqual([]);
       expect(view.container.textContent).toContain(t(locale, "botSettings.shareOutsideOfficial"));
       expect(view.container.textContent).not.toContain(t(locale, "botSettings.shareSaved"));
+      expect(row!.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
     } finally {
       await view.cleanup();
     }

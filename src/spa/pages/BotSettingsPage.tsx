@@ -84,6 +84,8 @@ export function BotPricingSection({
   const [stale, setStale] = useState(false);
   const [shareNotice, setShareNotice] = useState<OpNotice | null>(null);
   const [pending, setPending] = useState<PendingAction | null>(null);
+  const [editingScope, setEditingScope] = useState(false);
+  const [draftScope, setDraftScope] = useState<"owned" | "shared">(shared ? "shared" : "owned");
   useEffect(() => {
     const storedMultiplier = String(app.multiplier ?? 1);
     const storedCap = monthlyRp === null ? "" : creditAmount(monthlyRp, rpPerCredit);
@@ -173,9 +175,13 @@ export function BotPricingSection({
     setBusy(true);
     try {
       if (pending.kind === "share") {
-        setShareNotice(await submitScope("shared"));
+        const notice = await submitScope("shared");
+        setShareNotice(notice);
+        if (notice.kind === "success") setEditingScope(false);
       } else if (pending.kind === "unshare") {
-        setShareNotice(await submitScope("owned"));
+        const notice = await submitScope("owned");
+        setShareNotice(notice);
+        if (notice.kind === "success") setEditingScope(false);
       }
     } finally {
       setBusy(false);
@@ -198,15 +204,26 @@ export function BotPricingSection({
                   {t(locale, shared ? "bots.stateShared" : "bots.stateOwn")}
                 </StatusBadge>
               }
-              action={
+              editing={editingScope}
+              onEdit={() => {
+                setDraftScope(shared ? "shared" : "owned");
+                setEditingScope(true);
+              }}
+              onCancel={() => setEditingScope(false)}
+              saveDisabled={busy || draftScope === (shared ? "shared" : "owned")}
+              onEditorSave={() => {
+                setPending({ kind: draftScope === "shared" ? "share" : "unshare" });
+              }}
+              editor={
                 <Button
                   type="button"
                   role="switch"
-                  aria-checked={shared}
-                  variant={shared ? "destructive-outline" : "secondary"}
-                  onClick={() => setPending({ kind: shared ? "unshare" : "share" })}
+                  aria-checked={draftScope === "shared"}
+                  aria-label={t(locale, "botDetail.share.switch")}
+                  variant={draftScope === "shared" ? "destructive-outline" : "secondary"}
+                  onClick={() => setDraftScope(draftScope === "shared" ? "owned" : "shared")}
                 >
-                  {t(locale, shared ? "botSettings.unshareAction" : "botSettings.shareAction")}
+                  {t(locale, draftScope === "shared" ? "botSettings.unshareAction" : "botSettings.shareAction")}
                 </Button>
               }
             />
