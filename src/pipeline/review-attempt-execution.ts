@@ -5804,6 +5804,7 @@ function legacyInputOf(preparedOnly: PreparedAttempt | null) {
           priorFindings: preparedOnly.priorFindings,
           reviewPolicy: preparedOnly.reviewPolicy,
           seats: preparedOnly.seatSelection?.seats,
+          ...(preparedOnly.captureFailed || preparedOnly.pendingApplyFailed ? { contextIncomplete: true } : {}),
         },
       };
 }
@@ -6152,6 +6153,7 @@ export async function reviewAttempt(
               priorFindings: preparedOnly.priorFindings,
               reviewPolicy: preparedOnly.reviewPolicy,
               seats: preparedOnly.seatSelection?.seats,
+              ...(preparedOnly.captureFailed || preparedOnly.pendingApplyFailed ? { contextIncomplete: true } : {}),
             },
           }),
       runnerAnchor: {
@@ -9428,11 +9430,11 @@ export function decodeWorkflowInput(
   if (!Array.isArray(prepared.targets)) return null;
   if (!Array.isArray(prepared.catalogExcluded)) return null;
   if (!Array.isArray(prepared.budgetExcluded)) return null;
-  if (prepared.reviewPolicy !== undefined) {
-    const policy = parseReviewPolicyInput(prepared.reviewPolicy);
-    if (!policy.ok) return null;
-    prepared.reviewPolicy = policy.value;
-  }
+    if (prepared.reviewPolicy !== undefined) {
+      const policy = parseReviewPolicyInput(prepared.reviewPolicy);
+      if (!policy.ok) return null;
+      prepared.reviewPolicy = policy.value;
+    }
   if (prepared.priorFindings !== undefined) {
     const priorFindings = validatePriorFindings(prepared.priorFindings);
     if (!priorFindings.ok) return null;

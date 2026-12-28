@@ -1,6 +1,12 @@
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { REVIEW_EMOJI, renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
+import {
+  CALIBRATION_STATUSES,
+  REVIEW_EMOJI,
+  SCORING_V2_CALIBRATION_STATUS,
+  SCORING_V2_SCORE_VERSION,
+  renderReviewMarkdown,
+} from "@mstar-harness/engine/review-qc";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import {
   buildDashboardPrUrl,
@@ -3340,8 +3346,8 @@ describe("Gate Card V1.1 placement and legacy V1 identity (contract §5)", () =>
         spec_alignment: { applicable: true, weight: 15, score: 100, factors: [] },
         verification_hygiene: { applicable: true, weight: 15, score: 100, factors: [] },
       },
-      calibration_status: "beta",
-      score_version: "scoring-v2.0-beta.2",
+      calibration_status: SCORING_V2_CALIBRATION_STATUS,
+      score_version: SCORING_V2_SCORE_VERSION,
     },
   };
 
@@ -3360,7 +3366,8 @@ describe("Gate Card V1.1 placement and legacy V1 identity (contract §5)", () =>
     expect(body).toContain("Round 2 · `e7c109b` · Gate 80 · Confidence 87% (High)");
     expect(body).toContain("| 🔴 Must-fix | 🟠 Should-fix | 🟡 May-fix | ⚪ Nit |");
     expect(body).toContain("<details><summary>Score breakdown</summary>");
-    expect(body).toContain("- Review confidence: 87% (High), beta calibration.");
+    expect(body).toContain(`- Review confidence: 87% (High), ${SCORING_V2_CALIBRATION_STATUS} calibration.`);
+    expect(CALIBRATION_STATUSES).toContain(SCORING_V2_CALIBRATION_STATUS);
     expect(body).toContain("- Confidence limits: none.");
     const detailsClose = body.indexOf("</details>");
     const overviewAt = body.indexOf("**What this PR does**: Adds an expiry guard to the auth path.");

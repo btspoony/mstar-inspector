@@ -10,9 +10,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 import * as realStructuredSubagent from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import {
+  CALIBRATION_STATUSES,
   PR_REVIEW_CATEGORIES,
   PR_REVIEW_NUDGE_CADENCE,
   PR_REVIEW_TIER_BUDGETS,
+  SCORING_V2_CALIBRATION_STATUS,
+  SCORING_V2_SCORE_VERSION,
   synthesizeReview,
   validateMstarReviewV1,
   type MstarReviewV1,
@@ -405,6 +408,8 @@ const {
     recheck?: unknown;
     settled?: unknown;
     incomplete?: { reason: string; unscanned: readonly string[] };
+    contextIncomplete?: boolean;
+    findings?: readonly unknown[];
   }) => Record<string, unknown>;
   ompAgentRuntime: AgentRuntime;
   superviseSeats: (opts: {
@@ -1970,10 +1975,12 @@ describe("ompAgentRuntime.runReview — deep parent path", () => {
       verdict: "needs fixes",
       band: "mergeable",
       scorePct: 91,
-      calibration_status: "beta",
-      score_version: "scoring-v2.0-beta.2",
+      calibration_status: SCORING_V2_CALIBRATION_STATUS,
+      score_version: SCORING_V2_SCORE_VERSION,
       confidence: { tier: "medium" },
     });
+    expect(CALIBRATION_STATUSES as readonly (string | undefined)[]).toContain(envelope.tally?.calibration_status);
+    expect(envelope.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
     expect(envelope.tally?.dimensions?.correctness.factors).toEqual(["should-fix-finding"]);
     expect(validateMstarReviewV1(envelope).ok).toBe(true);
   });
@@ -1990,26 +1997,89 @@ describe("ompAgentRuntime.runReview — deep parent path", () => {
     expect(envelope.tally).toBeUndefined();
   });
 
-  test("a deep yield that already carries V2 tally fields is preserved verbatim", async () => {
-    const v2 = synthesizeReview({
-      findings: [
-        {
-          mergeClass: "should-fix",
-          title: "Missing null check",
-          body: "The handler assumes the payload is always present.",
-          file_path: "lib/c.ts",
-          line_start: 4,
-        },
-      ],
+  test("a deep yield carrying model-authored V2 tally numbers is deterministically re-synthesized", async () => {
+    const findings = [
+      {
+        mergeClass: "should-fix" as const,
+        title: "Missing null check",
+        body: "The handler assumes the payload is always present.",
+        file_path: "lib/c.ts",
+        line_start: 4,
+      },
+    ];
+    const forged = {
+      schema: "mstar.review/v1",
+      verdict: "needs fixes",
       summary_md: "## Review\n\nModel summary.",
+      findings,
       target: { owner: "acme", repo: "widgets", pr: 7, head_sha: HEAD_SHA },
-      scoring: { reviewLevel: "deep", hasSpec: true },
-    });
-    parentYields = [v2];
+      tally: {
+        verdict: "needs fixes",
+        scorePct: 100,
+        band: "mergeable",
+        tally: { mustFix: 0, shouldFix: 0, mayFix: 0, nit: 0 },
+        chatHeader: "ship it · 100% (mergeable)",
+        confidence: { pct: 100, tier: "high" },
+        dimensions: {
+          correctness: { applicable: true, weight: 45, score: 100, factors: [] },
+          security_contracts: { applicable: false, weight: 25, score: null, factors: [] },
+          spec_alignment: { applicable: false, weight: 15, score: null, factors: [] },
+          verification_hygiene: { applicable: true, weight: 15, score: 100, factors: [] },
+        },
+        calibration_status: "calibrated",
+        score_version: "forged-version",
+      },
+    };
+    parentYields = [forged];
     const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
 
-    expect(envelope).toEqual(v2);
-    expect(envelope.tally?.confidence).toBeDefined();
+    const expected = synthesizeReview({
+      findings,
+      summary_md: "## Review\n\nModel summary.",
+      target: { owner: "acme", repo: "widgets", pr: 7, head_sha: HEAD_SHA },
+      scoring: {
+        reviewLevel: "deep",
+        hasSpec: false,
+        hasExecutableChanges: true,
+        changeSize: { changedLines: 26 },
+        revalidationClosed: false,
+        revalidationLeftovers: 0,
+      },
+    });
+    expect(envelope).toEqual(expected);
+    expect(envelope.tally?.scorePct).not.toBe(100);
+    expect(envelope.tally?.confidence).not.toEqual({ pct: 100, tier: "high" });
+    expect(envelope.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
+    expect(envelope.summary_md).toBe("## Review\n\nModel summary.");
+  });
+
+  test("a deep yield with a model V2 tally but a non-derivable verdict strips the forged V2 fields", async () => {
+    const forged = {
+      ...(deepEnvelope() as Record<string, unknown>),
+      verdict: "blocked",
+      tally: {
+        verdict: "blocked",
+        scorePct: 99,
+        band: "mergeable",
+        tally: { mustFix: 0, shouldFix: 1, nit: 0 },
+        chatHeader: "blocked · 99% (mergeable)",
+        confidence: { pct: 95, tier: "high" },
+        calibration_status: "calibrated",
+        score_version: "forged-version",
+      },
+    };
+    parentYields = [forged];
+    const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
+
+    expect(envelope.verdict).toBe("blocked");
+    expect(envelope.summary_md).toBe("## Review\n\nOne should-fix finding.");
+    expect(envelope.tally).toEqual({
+      verdict: "blocked",
+      scorePct: 99,
+      band: "mergeable",
+      tally: { mustFix: 0, shouldFix: 1, nit: 0 },
+      chatHeader: "blocked · 99% (mergeable)",
+    });
   });
 
   test("a yield payload that fails engine validation is fatal", async () => {
@@ -2438,8 +2508,8 @@ describe("ompAgentRuntime.runReview — strict parent yield schema (engine 4.0.4
     expect(envelope.tally?.incomplete).toEqual(INCOMPLETE_FACT);
     expect(envelope.tally?.confidence).toBeDefined();
     expect(envelope.tally?.dimensions).toBeDefined();
-    expect(envelope.tally?.calibration_status).toBe("beta");
-    expect(envelope.tally?.score_version).toBe("scoring-v2.0-beta.2");
+    expect(envelope.tally?.calibration_status).toBe(SCORING_V2_CALIBRATION_STATUS);
+    expect(envelope.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
     expect(envelope.tally?.band).toBeDefined();
     expect(validateMstarReviewV1(envelope).ok).toBe(true);
   });
@@ -2464,8 +2534,8 @@ describe("ompAgentRuntime.runReview — strict parent yield schema (engine 4.0.4
     expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
     expect(envelope.tally?.confidence).toBeDefined();
     expect(envelope.tally?.dimensions).toBeDefined();
-    expect(envelope.tally?.calibration_status).toBe("beta");
-    expect(envelope.tally?.score_version).toBe("scoring-v2.0-beta.2");
+    expect(envelope.tally?.calibration_status).toBe(SCORING_V2_CALIBRATION_STATUS);
+    expect(envelope.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
     expect(validateMstarReviewV1(envelope).ok).toBe(true);
   });
 
@@ -2578,8 +2648,8 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
         spec_alignment: { applicable: false, weight: 15, score: null, factors: [] },
         verification_hygiene: { applicable: true, weight: 15, score: 95, factors: ["ci-missing"] },
       },
-      calibration_status: "beta",
-      score_version: "scoring-v2.0-beta.2",
+      calibration_status: SCORING_V2_CALIBRATION_STATUS,
+      score_version: SCORING_V2_SCORE_VERSION,
       caps: ["partial-seat-coverage"],
     };
     seatResults = [{ data: seatPayload() }];
@@ -2597,9 +2667,12 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     expect(parentValidator.validate({ ...(deepEnvelope() as Record<string, unknown>), findings: [v2Finding], tally: v2Tally }).success).toBe(true);
     expect(parentValidator.validate({ ...(deepEnvelope() as Record<string, unknown>), tally: { ...v2Tally, confidence: { pct: 84.5, tier: "high" } } }).success).toBe(false);
     expect(parentValidator.validate({ ...(deepEnvelope() as Record<string, unknown>), tally: { ...v2Tally, extra: true } }).success).toBe(false);
-    expect(envelope.tally?.confidence).toEqual({ pct: 0, tier: "low" });
-    expect(envelope.tally?.dimensions?.correctness.factors).toEqual(["should-fix-finding"]);
-    expect(envelope.tally?.caps).toEqual(["partial-seat-coverage"]);
+    // The model-authored tally contradicted its findings; the mismatch strips
+    // untrusted V2 fields while preserving the model findings and metadata.
+    expect(envelope.tally?.confidence).toBeUndefined();
+    expect(envelope.tally?.dimensions).toBeUndefined();
+    expect(envelope.tally?.score_version).toBeUndefined();
+    expect(envelope.tally?.caps).toBeUndefined();
     expect(envelope.findings[0]!.confidence).toBe("high");
     expect(envelope.findings[0]!.evidence_tier).toBe("cross-file-trace");
   });
@@ -2618,8 +2691,8 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
 
     expect(parentYieldValidator().validate(payload).success).toBe(true);
-    expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 2, nit: 0 });
-    expect(envelope.tally?.confidence).toEqual({ pct: 60, tier: "medium" });
+    expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
+    expect(envelope.tally?.confidence).toEqual({ pct: 74, tier: "medium" });
   });
 
   test("illegal seat category is normalized or stripped without TypeError", async () => {
@@ -2768,10 +2841,12 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
       reviewLevel: "default",
       coverage: args.coverage,
       truncatedScopes: ["src/big.ts (truncated)"],
-      hasSpec: true,
+      // Ordinary PR prose is not a linked spec/AC anchor.
+      hasSpec: false,
       hasExecutableChanges: true,
       changeSize: { changedLines: 712 },
       revalidationClosed: true,
+      revalidationLeftovers: 0,
     });
     expect(buildScoringSignals(args)).toEqual(signals);
     expect(
@@ -2786,6 +2861,7 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
       hasExecutableChanges: false,
       changeSize: { changedLines: 0 },
       revalidationClosed: false,
+      revalidationLeftovers: 0,
     });
     expect(
       buildScoringSignals({
@@ -2794,8 +2870,79 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
         prContext: { prBody: "", issues: [{ number: 1, title: "t", body: "b" }] },
         recheck: recheckInput(),
         settled: closedSettled,
-      }).revalidationClosed,
+      }),
+    ).toMatchObject({ hasSpec: true, revalidationClosed: true });
+    expect(
+      buildScoringSignals({
+        level: "quick",
+        reconFacts: ["1\t0\tsrc/a.ts"],
+        contextIncomplete: true,
+      }).contextIncomplete,
     ).toBe(true);
+    expect(
+      buildScoringSignals({
+        level: "default",
+        reconFacts: ["1\t0\tsrc/a.ts"],
+        recheck: recheckInput(),
+        settled: closedSettled,
+        findings: [
+          {
+            mergeClass: "must-fix",
+            title: "Unbounded recursion",
+            body: "The reaper recurses without a depth bound.",
+            file_path: "src/reaper.ts",
+          },
+        ],
+      }).revalidationLeftovers,
+    ).toBe(1);
+  });
+
+  test("a context-incomplete runner input caps confidence at 65 / medium", async () => {
+    seatResults = [{ data: seatRecheckDoc() }, { data: seatPayload() }, { data: seatPayload({ findings: [] }) }];
+    const clean = await ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      prContext: { prBody: "", issues: [{ number: 7, title: "Spec", body: "- AC" }] },
+      recheck: recheckInput(),
+    });
+    expect(clean.envelope.tally?.confidence).toEqual({ pct: 87, tier: "high" });
+    expect(clean.envelope.tally?.caps).toBeUndefined();
+
+    seatResults = [{ data: seatRecheckDoc() }, { data: seatPayload() }, { data: seatPayload({ findings: [] }) }];
+    const incomplete = await ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      prContext: { prBody: "", issues: [{ number: 7, title: "Spec", body: "- AC" }] },
+      recheck: recheckInput(),
+      contextIncomplete: true,
+    });
+    expect(incomplete.envelope.tally?.caps).toContain("context-incomplete");
+    expect(incomplete.envelope.tally?.confidence?.pct).toBeLessThanOrEqual(65);
+    expect(incomplete.envelope.tally?.confidence?.tier).toBe("medium");
+  });
+
+  test("deep scoring consumes the settled recheck result: clean closes, partial/failed do not", async () => {
+    anchorRecheckDeadline(Date.now() + 3_600_000, "deep");
+    const runWithRecheck = async (
+      recheck: ReturnType<typeof recheckInput>,
+      doc: unknown,
+    ): Promise<MstarReviewV1> => {
+      parentYields = [deepEnvelope()];
+      seatResults = [{ data: doc }];
+      const { envelope } = await ompAgentRuntime.runReview({ ...DEEP_INPUT, recheck });
+      return envelope;
+    };
+    const clean = await runWithRecheck(recheckInput(), seatRecheckDoc());
+    expect(clean.tally?.confidence).toEqual({ pct: 80, tier: "high" });
+
+    const twoTargets = recheckInput({
+      targets: [
+        ...recheckInput().targets,
+        { ...recheckInput().targets[0]!, rowId: "row-2", findingId: "f-2", associationIds: [] },
+      ],
+    });
+    const partial = await runWithRecheck(twoTargets, seatRecheckDoc());
+    expect(partial.tally?.confidence).toEqual({ pct: 74, tier: "medium" });
+    const failed = await runWithRecheck(recheckInput(), staleRecheckDoc());
+    expect(failed.tally?.confidence).toEqual({ pct: 74, tier: "medium" });
   });
 
   test("buildScoringSignals treats docs, lockfiles, and config-only changes as non-executable", () => {
@@ -2824,6 +2971,7 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
       hasExecutableChanges: false,
       changeSize: { changedLines: 0 },
       revalidationClosed: false,
+      revalidationLeftovers: 0,
     });
 
     const mixed = buildScoringSignals({
@@ -2931,8 +3079,8 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     expect(recomputed.tally).toEqual(envelope.tally);
     expect(recomputed.tally).toMatchObject({
       confidence: { tier: "medium" },
-      calibration_status: "beta",
-      score_version: "scoring-v2.0-beta.2",
+      calibration_status: SCORING_V2_CALIBRATION_STATUS,
+      score_version: SCORING_V2_SCORE_VERSION,
     });
   });
 

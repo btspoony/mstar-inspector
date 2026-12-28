@@ -3,6 +3,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  CALIBRATION_STATUSES,
+  SCORING_V2_CALIBRATION_STATUS,
+  SCORING_V2_SCORE_VERSION,
   synthesizeReview,
   validateMstarReviewV1,
   type MstarReviewFinding,
@@ -1303,8 +1306,9 @@ describe("applyFindingGrounding", () => {
     expect(result.findings).toEqual([valid]);
     expect(result.tally?.confidence).toBeDefined();
     expect(result.tally?.dimensions).toBeDefined();
-    expect(result.tally?.calibration_status).toBe("beta");
-    expect(result.tally?.score_version).toBe("scoring-v2.0-beta.2");
+    expect(result.tally?.calibration_status).toBe(SCORING_V2_CALIBRATION_STATUS);
+    expect(CALIBRATION_STATUSES as readonly (string | undefined)[]).toContain(result.tally?.calibration_status);
+    expect(result.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
     expect(result.tally?.band).toBeDefined();
     expect(validateMstarReviewV1(result).ok).toBe(true);
 

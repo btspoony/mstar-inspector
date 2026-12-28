@@ -21,6 +21,7 @@ import {
 } from "../helpers/consumer-harness";
 import type { TestD1 } from "../store/helpers";
 import { QUEUE_MAX_ATTEMPTS } from "../../src/store/failure-store";
+import { resolvedRunnerInput } from "../helpers/review-input-bucket";
 import { syncReviewBotColumn } from "../store/helpers";
 
 const { createReviewConsumer } = await loadConsumer();
@@ -177,6 +178,7 @@ describe("incremental review rounds: the increment capture", () => {
 
     expect(h.commenterCalls.filter((c) => c.op === "post-prepared")).toHaveLength(1);
     expect(storedContextIncomplete(db)).toBe(1);
+    expect((await resolvedRunnerInput(h, db)).contextIncomplete).toBe(true);
   });
 
   test("a pending journal apply failure also stores context_incomplete = 1, and that head is never the next base", async () => {
@@ -222,6 +224,7 @@ describe("incremental review rounds: the increment capture", () => {
     await consumer(h.makeBatch(makePayload()));
 
     expect(storedContextIncomplete(db)).toBe(0);
+    expect("contextIncomplete" in (await resolvedRunnerInput(h, db))).toBe(false);
   });
 
   test("an empty increment capture with a NON-empty numstat is a round failure, never a silent full diff", async () => {

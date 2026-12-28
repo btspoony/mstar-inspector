@@ -1015,10 +1015,13 @@ export async function openPublicationFence(
 
 
 /**
- * The per-App review gate (spec §7.9): a published review satisfies it only
- * when its verdict is one of `passVerdicts` AND its score is at least
- * `minScore`. Both values come from the App row; `passVerdicts` is engine
- * `PR_VERDICTS` vocabulary, validated by the store before any write.
+ * The per-App review gate (spec §7.9): a published review passes only when
+ * its verdict is on `passVerdicts` (subject to the Override Invariant:
+ * `needs fixes`, `blocked` and `incomplete` never pass regardless of the
+ * list), its score is at least `minScore`, and, when `minConfidence` is set,
+ * its tally confidence meets that floor. `passVerdicts` is engine
+ * `PR_VERDICTS` vocabulary, validated by the store before any write; Stage 3a
+ * reads only `minScore`/`passVerdicts` from the App row.
  */
 export type ReviewGate = {
   minScore: number;

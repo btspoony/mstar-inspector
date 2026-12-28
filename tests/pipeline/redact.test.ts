@@ -1,5 +1,6 @@
 
 import { describe, expect, test } from "bun:test";
+import { CALIBRATION_STATUSES, SCORING_V2_CALIBRATION_STATUS, SCORING_V2_SCORE_VERSION } from "@mstar-harness/engine/review-qc";
 import {
   REDACTED,
   carriesSecretForm,
@@ -629,8 +630,8 @@ describe("redactReviewOutput new envelope fields", () => {
           spec_alignment: { applicable: false, weight: 15, score: null, factors: [] },
           verification_hygiene: { applicable: true, weight: 15, score: 95, factors: ["ci-missing"] },
         },
-        calibration_status: "beta",
-        score_version: "scoring-v2.0-beta.2",
+        calibration_status: SCORING_V2_CALIBRATION_STATUS,
+        score_version: SCORING_V2_SCORE_VERSION,
         caps: ["partial-seat-coverage"],
       },
     };
@@ -642,8 +643,9 @@ describe("redactReviewOutput new envelope fields", () => {
       expect(redacted.findings[0]!.evidence_tier).toBe("executed");
       expect(redacted.tally?.confidence).toEqual({ pct: 0, tier: "low" });
       expect(redacted.tally?.dimensions).toEqual(output.tally!.dimensions);
-      expect(redacted.tally?.calibration_status).toBe("beta");
-      expect(redacted.tally?.score_version).toBe("scoring-v2.0-beta.2");
+      expect(redacted.tally?.calibration_status).toBe(SCORING_V2_CALIBRATION_STATUS);
+      expect(CALIBRATION_STATUSES as readonly (string | undefined)[]).toContain(redacted.tally?.calibration_status);
+      expect(redacted.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
       expect(redacted.tally?.caps).toEqual(["partial-seat-coverage"]);
       expect(JSON.stringify(redacted)).not.toContain(token);
     }

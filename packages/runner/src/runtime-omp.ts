@@ -1120,7 +1120,56 @@ export type ScoringSignalsInput = {
   recheck?: RecheckInput;
   settled?: RecheckSeatResult | null;
   incomplete?: PrIncomplete;
+  contextIncomplete?: boolean;
+  findings?: readonly MstarReviewFinding[];
 };
+
+function normalizedTitleForMatch(title: string): string {
+  return title
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase()
+    .replace(/[.,;:!?'"。，；：！？、…”’」』）】》〉]+$/g, "");
+}
+
+function originalStillPresent(original: RecheckInput["targets"][number]["original"], finding: MstarReviewFinding): boolean {
+  if (original.fingerprintHint !== null && finding.fingerprint_hint === original.fingerprintHint) return true;
+  return (
+    (original.filePath ?? "") === (finding.file_path ?? "") &&
+    normalizedTitleForMatch(original.title) === normalizedTitleForMatch(finding.title)
+  );
+}
+
+/**
+ * Deterministic leftover count from settled recheck results: unresolvable
+ * (unverifiable) prior rows still represented by a current finding, either via
+ * `relatedCurrentFindingIndexes` or an exact original match. The Inspector
+ * recheck vocabulary has no explicit still-present/regressed states, so an
+ * unverifiable recurrence counts once as a leftover.
+ */
+export function revalidationLeftoverCount(
+  recheck: RecheckInput | undefined,
+  settled: RecheckSeatResult | null | undefined,
+  findings: readonly MstarReviewFinding[],
+): number {
+  if (recheck === undefined || settled == null || settled.doc === null) return 0;
+  const targets = new Map(recheck.targets.map((target) => [target.rowId, target]));
+  let leftovers = 0;
+  const counted = new Set<string>();
+  for (const result of settled.doc.results) {
+    if (counted.has(result.rowId)) continue;
+    const target = targets.get(result.rowId);
+    if (target === undefined || result.disposition !== "unverifiable") continue;
+    const related = result.relatedCurrentFindingIndexes.some(
+      (index) => Number.isInteger(index) && index >= 0 && index < findings.length,
+    );
+    if (related || findings.some((finding) => originalStillPresent(target.original, finding))) {
+      counted.add(result.rowId);
+      leftovers += 1;
+    }
+  }
+  return leftovers;
+}
 
 /** Deterministic Scoring V2 signal mapping from runner facts (contract §3.6). */
 export function buildScoringSignals(input: ScoringSignalsInput): ScoringV2Signals {
@@ -1132,34 +1181,35 @@ export function buildScoringSignals(input: ScoringSignalsInput): ScoringV2Signal
     ...(input.truncatedScopes !== undefined && input.truncatedScopes.length > 0
       ? { truncatedScopes: input.truncatedScopes }
       : {}),
-    hasSpec:
-      input.prContext !== undefined &&
-      (input.prContext.prBody.trim() !== "" || input.prContext.issues.length > 0),
+    hasSpec: input.prContext !== undefined && input.prContext.issues.length > 0,
     hasExecutableChanges: reviewable.length > 0,
     changeSize: { changedLines },
     revalidationClosed: recheckClosed(input),
+    revalidationLeftovers: revalidationLeftoverCount(input.recheck, input.settled, input.findings ?? []),
+    ...(input.contextIncomplete === true ? { contextIncomplete: input.contextIncomplete } : {}),
     ...(input.incomplete === undefined ? {} : { incomplete: input.incomplete }),
   };
 }
 
+function stripUntrustedV2Tally(envelope: MstarReviewV1): MstarReviewV1 {
+  if (envelope.tally === undefined) return envelope;
+  const { confidence: _confidence, dimensions: _dimensions, calibration_status: _calibration, score_version: _version, caps: _caps, ...legacy } =
+    envelope.tally;
+  return { ...envelope, tally: legacy };
+}
+
 /**
- * Give a deep parent yield coherent Scoring V2 tally fields when the model
- * omitted `tally` or supplied a legacy V1 tally and its verdict agrees with
- * the count-derived one. A V2 tally and any non-derivable verdict stay verbatim.
+ * Deterministically re-synthesize a deep yield through `synthesizeReview` with
+ * runner-derived scoring whenever the model verdict agrees with the derived
+ * one (model-authored V2 tally numbers are never trusted). A non-derivable
+ * mismatch keeps the model verdict/findings/summary but drops untrusted V2
+ * tally fields so a legacy V1 tally carries no invented scores.
  */
-function rescoreDeepYield(envelope: MstarReviewV1, input: AgentRuntimeRunInput): MstarReviewV1 {
-  const tally = envelope.tally;
-  if (
-    tally !== undefined &&
-    (tally.confidence !== undefined ||
-      tally.dimensions !== undefined ||
-      tally.calibration_status !== undefined ||
-      tally.score_version !== undefined ||
-      tally.caps !== undefined)
-  ) {
-    return envelope;
-  }
-  const scoring = deepScoringFor(input, envelope);
+function rescoreDeepYield(
+  envelope: MstarReviewV1,
+  input: AgentRuntimeRunInput,
+  settled: RecheckSeatResult | null,
+): MstarReviewV1 {
   const derived = synthesizeReview({
     findings: envelope.findings,
     ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
@@ -1167,18 +1217,26 @@ function rescoreDeepYield(envelope: MstarReviewV1, input: AgentRuntimeRunInput):
     ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
     ...(envelope.coverage_notes !== undefined ? { coverage_notes: envelope.coverage_notes } : {}),
     ...(envelope.truncated_scopes !== undefined ? { truncated_scopes: envelope.truncated_scopes } : {}),
-    scoring,
+    scoring: deepScoringFor(input, envelope, settled),
   });
-  return derived.verdict === envelope.verdict ? derived : envelope;
+  return derived.verdict === envelope.verdict ? derived : stripUntrustedV2Tally(envelope);
 }
 
-function deepScoringFor(input: AgentRuntimeRunInput, envelope: MstarReviewV1): ScoringV2Signals {
+function deepScoringFor(
+  input: AgentRuntimeRunInput,
+  envelope: MstarReviewV1,
+  settled: RecheckSeatResult | null,
+): ScoringV2Signals {
   return buildScoringSignals({
     level: input.level,
     reconFacts: input.reconFacts,
     prContext: input.prContext,
+    contextIncomplete: input.contextIncomplete,
     truncatedScopes: envelope.truncated_scopes,
     incomplete: envelope.incomplete,
+    recheck: input.recheck,
+    settled,
+    findings: envelope.findings,
   });
 }
 
@@ -2018,6 +2076,7 @@ async function runDeepReview(
               level: input.level,
               reconFacts: input.reconFacts,
               prContext: input.prContext,
+              contextIncomplete: input.contextIncomplete,
               incomplete: stoppedIncomplete,
             }),
           });
@@ -2040,7 +2099,7 @@ async function runDeepReview(
           const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
           throw new Error(`deep parent yield failed mstar.review/v1 validation: ${detail}`);
         }
-        return rescoreDeepYield(normalizedYield as MstarReviewV1, input);
+        return normalizedYield as MstarReviewV1;
       };
 
       let parentRunning = true;
@@ -2095,24 +2154,35 @@ async function runDeepReview(
       }
       const preDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
       if (preDeepFilter.removed > 0) {
-        envelope = recomputeFilteredEnvelope(envelope, preDeepFilter.findings, deepScoringFor(input, envelope));
+        envelope = recomputeFilteredEnvelope(
+          envelope,
+          preDeepFilter.findings,
+          deepScoringFor(input, envelope, null),
+        );
       }
       envelope = applyFindingGrounding(envelope, {
         worktreePath: input.worktreePath,
         diffPath: policy.filteredDiffPath ?? seatDiffFile(),
-        scoring: deepScoringFor(input, envelope),
+        scoring: deepScoringFor(input, envelope, null),
       });
       const postDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
       if (postDeepFilter.removed > 0) {
-        envelope = recomputeFilteredEnvelope(envelope, postDeepFilter.findings, deepScoringFor(input, envelope));
+        envelope = recomputeFilteredEnvelope(
+          envelope,
+          postDeepFilter.findings,
+          deepScoringFor(input, envelope, null),
+        );
       }
+      if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
+      const settled = recheckWork ? await recheckWork : null;
+      // Deterministic post-settlement recompute: settled recheck facts (revalidationClosed,
+      // revalidationLeftovers) replace any pre-settlement scoring before the envelope is accepted.
+      envelope = rescoreDeepYield(envelope, input, settled);
       const groundedGate = validateMstarReviewV1(envelope);
       if (!groundedGate.ok) {
         const detail = groundedGate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
         throw new Error(`grounded review failed mstar.review/v1 validation: ${detail}`);
       }
-      if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
-      const settled = recheckWork ? await recheckWork : null;
       const report = await tracedReportSeatFor(
         input,
         async () => {
@@ -2548,6 +2618,8 @@ export const ompAgentRuntime: AgentRuntime = {
         prContext: input.prContext,
         recheck: input.recheck,
         settled,
+        contextIncomplete: input.contextIncomplete,
+        findings: preFilter.findings,
       });
       const synthesized = synthesizeReview({
         findings: preFilter.findings,

@@ -279,6 +279,7 @@ export type RunnerInputJson = {
   prContext?: PrContext;
   priorFindings?: PriorFinding[];
   reviewPolicy?: ReviewPolicyInput;
+  contextIncomplete?: boolean;
   tokenUsageNonce?: string;
   proxyMode?: ModelsProxyMode;
   poolManifest?: PoolManifest;
@@ -504,6 +505,12 @@ export function parseRunnerInput(parsed: unknown): RunnerInputJson {
       return { number: issue.number, title: issue.title, body: issue.body };
     });
     input.prContext = { prBody: prContext.prBody, issues };
+  }
+  if (record.contextIncomplete !== undefined) {
+    if (typeof record.contextIncomplete !== "boolean") {
+      throw new Error("input JSON field `contextIncomplete` must be a boolean when present");
+    }
+    input.contextIncomplete = record.contextIncomplete;
   }
   if (record.priorFindings !== undefined) {
     const priorFindings = validatePriorFindings(record.priorFindings);
@@ -1003,13 +1010,15 @@ async function fetchArtifactBytes(
 type StoredSnapshot = {
   version?: unknown;
   ref?: { attemptId?: unknown };
-  prepared?: {
+    prepared?: {
     headSha?: unknown;
     recheckInput?: unknown;
     recheckAssignmentMaxBytes?: unknown;
     prContext?: unknown;
     priorFindings?: unknown;
     reviewPolicy?: unknown;
+    captureFailed?: unknown;
+    pendingApplyFailed?: unknown;
     seatSelection?: { seats?: unknown };
   };
 };
@@ -1102,6 +1111,7 @@ export async function hydrateArtifact(input: RunnerInputJson): Promise<void> {
       input.recheckAssignmentMaxBytes = prepared.recheckAssignmentMaxBytes as number;
     }
     if (prepared.prContext !== undefined) input.prContext = prepared.prContext as PrContext;
+    if (prepared.captureFailed === true || prepared.pendingApplyFailed === true) input.contextIncomplete = true;
     if (prepared.priorFindings !== undefined) {
       const priorFindings = validatePriorFindings(prepared.priorFindings);
       if (!priorFindings.ok) {
@@ -1642,6 +1652,7 @@ export async function main(
         ...(json.prContext !== undefined ? { prContext: json.prContext } : {}),
         ...(json.priorFindings !== undefined ? { priorFindings: json.priorFindings } : {}),
         ...(json.reviewPolicy !== undefined ? { reviewPolicy: json.reviewPolicy } : {}),
+        ...(json.contextIncomplete === true ? { contextIncomplete: true } : {}),
         ...(json.seats !== undefined ? { seats: json.seats } : {}),
         ...(signal === undefined ? {} : { signal }),
         agentDir: dir,
