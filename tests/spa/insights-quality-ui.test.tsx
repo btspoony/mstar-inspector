@@ -295,7 +295,7 @@ describe("QualityMetricsSection static render", () => {
         expect(section?.textContent).toContain(t(locale, "insights.quality.falsePositiveHeading"));
         expect(rowsOf(container, '[data-slot="insights-quality-false-positive-categories"] tbody tr')).toEqual([
           [locale === "zh_CN" ? "正确性" : "Correctness", "3"],
-          ["nit-style", "1"],
+          [locale === "zh_CN" ? "其他" : "nit-style", "1"],
         ]);
         expect(container.querySelectorAll("table")).toHaveLength(4);
       });

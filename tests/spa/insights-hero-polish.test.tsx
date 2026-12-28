@@ -262,7 +262,8 @@ describe("AC-6 Quality Insights hero polish", () => {
       expect(categories).toContain("正确性");
       expect(categories).toContain("安全性");
       expect(categories).toContain("性能");
-      expect(categories).toContain("custom_cat");
+      expect(categories).toContain("其他");
+      expect(categories).not.toContain("custom_cat");
       expect(container.querySelector('[data-slot="insights-quality-hotspots"] tbody tr')).not.toBeNull();
       expect(container.querySelector('[data-slot="insights-quality-bots"] tbody tr')?.textContent).toContain("Sentinel");
     });

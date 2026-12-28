@@ -1551,10 +1551,28 @@ export function parseInsightsSection(search: string): InsightsSection {
   const raw = params.get("section");
   return (INSIGHTS_SECTIONS as readonly string[]).includes(raw ?? "") ? (raw as InsightsSection) : "trends";
 }
-/** One-line verdict distribution for the summary card. */
-export function verdictLine(data: InsightsSummary): string {
-  return data.verdict_distribution.map((row) => `${row.verdict} ${row.count}`).join(" · ");
+const VERDICT_LABEL_KEYS = {
+  "ship it": "pullRequests.verdictShipIt",
+  "needs fixes": "pullRequests.verdictNeedsFixes",
+  "needs-fixes": "pullRequests.verdictNeedsFixes",
+  blocked: "pullRequests.verdictBlocked",
+  incomplete: "pullRequests.verdictIncomplete",
+} as const;
+
+/** Localizes the closed review verdict vocabulary in zh_CN; EN keeps the concise wire token. */
+export function formatVerdictLabel(locale: Locale, verdict: string): string {
+  if (locale === "zh_CN") {
+    const key = VERDICT_LABEL_KEYS[verdict.trim().toLowerCase() as keyof typeof VERDICT_LABEL_KEYS];
+    if (key !== undefined) return t(locale, key);
+  }
+  return verdict;
 }
+
+/** One-line verdict distribution for the summary card. */
+export function verdictLine(data: InsightsSummary, locale: Locale = "en"): string {
+  return data.verdict_distribution.map((row) => `${formatVerdictLabel(locale, row.verdict)} ${row.count}`).join(" · ");
+}
+
 /** One trend-bucket row the trend card renders — a day (day windows) or a Monday (week windows). */
 export type InsightsTrendPoint = { bucket_start: string; reviews: number; findings: number };
 /**

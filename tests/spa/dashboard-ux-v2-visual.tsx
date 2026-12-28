@@ -579,6 +579,9 @@ const SUMMARY_BODY = {
       { category: "correctness", count: 34 },
       { category: "security", count: 22 },
       { category: "performance", count: 18 },
+      { category: "reliability", count: 15 },
+      { category: "style", count: 11 },
+      { category: "testing", count: 9 },
     ],
     hotspot_files: [
       { file_path: "src/export/query.ts", repo: "synth-labs/web", total: 14, addressed: 8, open: 6 },

@@ -797,7 +797,7 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
           ))}
         </div>
         <p className="font-mono text-xs text-(--text-muted) tabular-nums">
-          {t(locale, "insights.verdicts", { line: verdictLine(data) })}
+          {t(locale, "insights.verdicts", { line: verdictLine(data, locale) })}
         </p>
         {data.calibration === undefined ? null : (
           <CalibrationSummary locale={locale} calibration={data.calibration} />

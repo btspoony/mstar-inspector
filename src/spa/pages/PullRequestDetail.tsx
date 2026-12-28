@@ -34,6 +34,7 @@ import { PageNotice, type NoticeKind } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
   formatCredits,
+  formatVerdictLabel,
   githubCommitUrl,
   githubPullRequestUrl,
   githubRepoUrl,
@@ -1117,7 +1118,7 @@ export function PullRequestDetailView({
             <span className="sr-only">{t(locale, "pullRequests.noVerdict")}</span>
           </>
         ) : (
-          latestVerdict
+          formatVerdictLabel(locale, latestVerdict)
         ),
       tone: verdictTone(latestVerdict) === "danger" ? "danger" : undefined,
     },

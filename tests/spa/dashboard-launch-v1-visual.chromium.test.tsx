@@ -104,28 +104,36 @@ export const LAUNCH_V1_MATRIX_GROUPS = [
   { name: "command-palette", query: { view: "pr-queue", palette: "1" } },
 ] as const;
 
-export const LAUNCH_V1_MATRIX_CELLS = LAUNCH_V1_MATRIX_GROUPS.flatMap((group) =>
-  (["dark", "light"] as const).flatMap((theme) =>
-    (["en", "zh_CN"] as const).flatMap((locale) =>
-      (["1440x900", "375x812"] as const).map((viewport) => {
-        const params = new URLSearchParams({
-          theme,
-          locale,
-          viewport,
-          ...group.query,
-        });
-        return {
-          group: group.name,
-          theme,
-          locale,
-          viewport,
-          label: `${group.name}|${viewport}|${theme}|${locale}`,
-          search: `?${params.toString()}`,
-        };
-      }),
+const expandMatrixCells = (groups: ReadonlyArray<{ name: string; query: Record<string, string> }>) =>
+  groups.flatMap((group) =>
+    (["dark", "light"] as const).flatMap((theme) =>
+      (["en", "zh_CN"] as const).flatMap((locale) =>
+        (["1440x900", "375x812"] as const).map((viewport) => {
+          const params = new URLSearchParams({
+            theme,
+            locale,
+            viewport,
+            ...group.query,
+          });
+          return {
+            group: group.name,
+            theme,
+            locale,
+            viewport,
+            label: `${group.name}|${viewport}|${theme}|${locale}`,
+            search: `?${params.toString()}`,
+          };
+        }),
+      ),
     ),
-  ),
-);
+  );
+
+export const LAUNCH_V1_MATRIX_CELLS = expandMatrixCells(LAUNCH_V1_MATRIX_GROUPS);
+
+// Synthetic route-fulfill scenario (score=72 injects latest_review.score + confidence/dimensions in the harness fetch mock).
+export const LAUNCH_V1_SCORED_SCENARIO_CELLS = expandMatrixCells([
+  { name: "pr-detail-scored", query: { view: "pr-detail", drawer: "0", score: "72", rerun: "1" } },
+]);
 
 const CHROME_EXECUTABLE = pickChromeExecutable();
 
@@ -144,6 +152,12 @@ test("launch v1 matrix table covers 9 scenario variants x 2 viewports x 2 themes
     "command-palette",
   ]) {
     expect(LAUNCH_V1_MATRIX_CELLS.filter((cell) => cell.group === name)).toHaveLength(8);
+  }
+  expect(LAUNCH_V1_SCORED_SCENARIO_CELLS).toHaveLength(8);
+  for (const cell of LAUNCH_V1_SCORED_SCENARIO_CELLS) {
+    expect(cell.group).toBe("pr-detail-scored");
+    expect(new URLSearchParams(cell.search).get("rerun")).toBe("1");
+    expect(new URLSearchParams(cell.search).get("score")).toBe("72");
   }
 });
 
@@ -192,6 +206,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
       let maxScrollContainerOverflow = 0;
       let screenshotsWritten = 0;
 
+      const allCells = [...LAUNCH_V1_MATRIX_CELLS, ...LAUNCH_V1_SCORED_SCENARIO_CELLS];
       const workerCount = 4;
       await Promise.all(
         Array.from({ length: workerCount }, async (_, workerIndex) => {
@@ -207,8 +222,8 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
               }
             });
 
-            for (let index = workerIndex; index < LAUNCH_V1_MATRIX_CELLS.length; index += workerCount) {
-              const cell = LAUNCH_V1_MATRIX_CELLS[index]!;
+            for (let index = workerIndex; index < allCells.length; index += workerCount) {
+              const cell = allCells[index]!;
               const [width, height] = cell.viewport.split("x").map(Number);
               await page.setViewport({ width: width!, height: height!, deviceScaleFactor: 1 });
               await page.goto(`${pageUrl}${cell.search}`, {
@@ -344,7 +359,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   if (doc.querySelector('[data-slot="score-gate-bar"]') !== null) {
                     problems.push("unexpected score-gate-bar on scoreless detail");
                   }
-                } else if (group === "pr-detail-rerun") {
+                } else if (group === "pr-detail-rerun" || group === "pr-detail-scored") {
                   const banner = doc.querySelector('[data-slot="rerun-confirmation-banner"]');
                   const rect = banner?.getBoundingClientRect();
                   if (!banner || rect === undefined || rect.height === 0 || rect.width === 0) {
@@ -353,8 +368,11 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   if (new URLSearchParams(window.location.search).get("rerun") !== "1") {
                     problems.push("window.location lost ?rerun=1");
                   }
-                  if (doc.querySelector('[data-slot="score-gate-bar"]') === null) {
-                    problems.push("ScoreGateBar missing alongside rerun banner");
+                  const scoreBar = doc.querySelector('[data-slot="score-gate-bar"]');
+                  const scoreValue = doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim();
+                  const expectedScore = group === "pr-detail-scored" ? "72" : "94";
+                  if (scoreBar === null || scoreValue !== expectedScore) {
+                    problems.push(`ScoreGateBar missing or wrong score alongside rerun banner: ${scoreValue}`);
                   }
                 } else if (group.startsWith("insights-")) {
                   const section = group.slice("insights-".length);
@@ -372,6 +390,50 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                       );
                     }
                   }
+                  if (section !== "quality") {
+                    const hLines = Array.from(doc.querySelectorAll(".recharts-cartesian-grid-horizontal line"));
+                    if (hLines.length === 0) problems.push("missing horizontal chart grid lines");
+                    const expectedStroke = expected.theme === "dark" ? "rgb(31, 48, 70)" : "rgb(221, 214, 199)";
+                    const expectedToken = expected.theme === "dark" ? "#1f3046" : "#ddd6c7";
+                    const tokenHex = getComputedStyle(root).getPropertyValue("--border-subtle").trim().toLowerCase();
+                    if (tokenHex !== expectedToken) {
+                      problems.push(`--border-subtle=${tokenHex} expected=${expectedToken}`);
+                    }
+                    for (const line of hLines) {
+                      const cs = getComputedStyle(line);
+                      if (cs.stroke !== expectedStroke) {
+                        problems.push(`grid computed stroke=${cs.stroke} expected=${expectedStroke}`);
+                        break;
+                      }
+                      if (!cs.strokeDasharray.includes("3")) {
+                        problems.push(`grid dasharray=${cs.strokeDasharray}`);
+                        break;
+                      }
+                    }
+                  }
+                  if (expected.locale === "zh_CN" && section === "trends") {
+                    const verdictP = Array.from(doc.querySelectorAll("p")).find((p) =>
+                      (p.textContent ?? "").startsWith("结论："),
+                    );
+                    const lineText = verdictP?.textContent ?? "";
+                    if (
+                      verdictP === undefined ||
+                      !lineText.includes("可合并") ||
+                      !lineText.includes("需修复") ||
+                      /ship it|needs fixes|blocked|incomplete/i.test(lineText)
+                    ) {
+                      problems.push(`zh trends verdict line not localized: ${lineText}`);
+                    }
+                  }
+                  if (expected.locale === "zh_CN" && section === "quality") {
+                    const catText = doc.querySelector('[data-slot="insights-quality-categories"]')?.textContent ?? "";
+                    for (const label of ["可靠性", "代码风格", "测试"]) {
+                      if (!catText.includes(label)) problems.push(`zh top category missing label ${label}`);
+                    }
+                    if (/\b(reliability|style|testing)\b/i.test(catText)) {
+                      problems.push(`zh top category leaked raw slug: ${catText}`);
+                    }
+                  }
                 } else if (group === "command-palette") {
                   const dialog = doc.querySelector('[data-slot="command-palette-dialog"]');
                   const rect = dialog?.getBoundingClientRect();
@@ -384,6 +446,15 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   }
                   if (doc.querySelectorAll('[data-slot="command-palette-option"]').length === 0) {
                     problems.push("command palette has zero options");
+                  }
+                }
+
+                if (group.startsWith("pr-detail") && expected.locale === "zh_CN") {
+                  const band = doc.querySelector('[data-slot="metric-band"]');
+                  const bandText = band?.textContent ?? "";
+                  const firstValue = doc.querySelector('[data-slot="metric-value"]')?.textContent?.trim() ?? "";
+                  if (!firstValue.includes("需修复") || /needs fixes|ship it|must-fix/i.test(bandText)) {
+                    problems.push(`zh PR metric band not localized: ${bandText}`);
                   }
                 }
 
@@ -426,12 +497,13 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
         failures,
       };
       console.log(`LAUNCH_V1_CHROMIUM_MATRIX_SUMMARY ${JSON.stringify(summary)}`);
-      expect(measuredCells).toBe(72);
+      expect(measuredCells).toBe(allCells.length);
+      expect(measuredCells).toBe(80);
       expect(failures).toEqual([]);
       expect(maxDocumentOverflow).toBe(0);
       expect(maxContainerOverflow).toBe(0);
       expect(maxScrollContainerOverflow).toBe(0);
-      if (screenshotDir !== null) expect(screenshotsWritten).toBe(72);
+      if (screenshotDir !== null) expect(screenshotsWritten).toBe(80);
     } finally {
       if (browser !== null) await browser.close();
       await server.close();

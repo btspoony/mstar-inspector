@@ -119,11 +119,18 @@ const CATEGORY_LABEL_KEYS = {
   docs: "insights.quality.categoryLabels.docs",
   doc: "insights.quality.categoryLabels.docs",
   documentation: "insights.quality.categoryLabels.docs",
+  reliability: "insights.quality.categoryLabels.reliability",
+  style: "insights.quality.categoryLabels.style",
+  testing: "insights.quality.categoryLabels.tests",
+  maintainability: "insights.quality.categoryLabels.maintainability",
+  architecture: "insights.quality.categoryLabels.architecture",
+  other: "insights.quality.categoryLabels.other",
 } as const;
 
 export function formatCategoryLabel(locale: Locale, category: string): string {
-  const key = CATEGORY_LABEL_KEYS[category as keyof typeof CATEGORY_LABEL_KEYS];
-  return key === undefined ? category : t(locale, key);
+  const key = CATEGORY_LABEL_KEYS[category.trim().toLowerCase() as keyof typeof CATEGORY_LABEL_KEYS];
+  if (key !== undefined) return t(locale, key);
+  return locale === "zh_CN" ? t(locale, "insights.quality.categoryLabels.other") : category;
 }
 
 const UNVERIFIABLE_REASON_LABEL_KEYS = {

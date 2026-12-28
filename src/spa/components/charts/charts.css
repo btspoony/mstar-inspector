@@ -55,7 +55,7 @@
  * because recharts stamps the axis stroke as an inline fill style on tick
  * <text> nodes, which an unguarded class declaration cannot override.
  */
-.chart-frame .recharts-cartesian-grid line { stroke: var(--border-subtle); }
+.chart-frame .recharts-cartesian-grid line { stroke: var(--border-subtle); stroke-dasharray: 3 3; }
 .chart-frame .recharts-cartesian-axis-line { stroke: var(--border-default); }
 .chart-frame .recharts-cartesian-axis-tick-value {
   fill: var(--text-secondary) !important;

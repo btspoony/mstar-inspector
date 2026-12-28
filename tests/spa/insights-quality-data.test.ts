@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  formatCategoryLabel,
   formatMicrosAsCredits,
   formatRate,
   parseQualityMetrics,
   topUnverifiableReasons,
   type QualityMetrics,
 } from "../../src/spa/pages/insights-quality-data";
+import { formatVerdictLabel, verdictLine, type InsightsSummary } from "../../src/spa/pages/data";
 
 const VALID: QualityMetrics = {
   total_findings: 10,
@@ -270,6 +272,26 @@ describe("quality formatting helpers", () => {
     expect(formatMicrosAsCredits(0)).toBe("0.00 Credits");
     expect(formatMicrosAsCredits(50_000_000)).toBe("50.00 Credits");
     expect(formatMicrosAsCredits(1_000_000)).not.toMatch(/\bRP\b/);
+  });
+
+  test("formatCategoryLabel localizes backend categories and never leaks raw slugs in zh_CN", () => {
+    for (const category of ["correctness", "bug", "security", "performance", "perf", "reliability", "style", "testing", "maintainability", "architecture", "docs", "other"]) {
+      expect(formatCategoryLabel("zh_CN", category)).not.toBe(category);
+    }
+    expect(formatCategoryLabel("zh_CN", "reliability")).toBe("可靠性");
+    expect(formatCategoryLabel("zh_CN", "style")).toBe("代码风格");
+    expect(formatCategoryLabel("zh_CN", "testing")).toBe("测试");
+    expect(formatCategoryLabel("zh_CN", "maintainability")).toBe("可维护性");
+    expect(formatCategoryLabel("zh_CN", "architecture")).toBe("架构");
+    expect(formatCategoryLabel("zh_CN", "unheard-of-slug")).toBe("其他");
+    expect(formatCategoryLabel("en", "unheard-of-slug")).toBe("unheard-of-slug");
+  });
+
+  test("verdictLine and formatVerdictLabel localize verdict tokens in zh_CN and keep EN concise", () => {
+    const summary = { verdict_distribution: [{ verdict: "ship it", count: 24 }, { verdict: "needs fixes", count: 18 }, { verdict: "blocked", count: 3 }, { verdict: "incomplete", count: 1 }] } as InsightsSummary;
+    expect(verdictLine(summary, "zh_CN")).toBe("可合并 24 · 需修复 18 · 阻断 3 · 未完成 1");
+    expect(verdictLine(summary, "en")).toBe("ship it 24 · needs fixes 18 · blocked 3 · incomplete 1");
+    expect(formatVerdictLabel("zh_CN", "needs fixes")).toBe("需修复");
   });
 
   test("topUnverifiableReasons sorts by count desc then reason asc and honours the limit", () => {
