@@ -2807,6 +2807,67 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     }
   });
 
+  test("deep yield with an ignored must-fix and a non-ignored should-fix stays coherent after filtering", async () => {
+    const diffPath = join(tmpdir(), `omp-v7-mixed-${crypto.randomUUID()}.diff`);
+    writeFileSync(
+      diffPath,
+      [
+        "diff --git a/ignored/secret.ts b/ignored/secret.ts",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/ignored/secret.ts",
+        "@@ -0,0 +1 @@",
+        "+export const secret = 1;",
+        "diff --git a/src/a.ts b/src/a.ts",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/src/a.ts",
+        "@@ -0,0 +1 @@",
+        "+export const a = 1;",
+        "",
+      ].join("\n"),
+    );
+    const previous = process.env.MSTAR_REVIEW_DIFF_PATH;
+    process.env.MSTAR_REVIEW_DIFF_PATH = diffPath;
+    parentYields = [
+      {
+        ...(deepEnvelope() as Record<string, unknown>),
+        verdict: "blocked",
+        findings: [
+          {
+            mergeClass: "must-fix",
+            title: "Ignored blocker",
+            body: "Ignored finding.",
+            file_path: "ignored/secret.ts",
+          },
+          {
+            mergeClass: "should-fix",
+            title: "Kept should-fix",
+            body: "Points at a reviewed file.",
+            file_path: "src/a.ts",
+          },
+        ],
+      },
+    ];
+    try {
+      const { envelope } = await ompAgentRuntime.runReview({
+        ...DEEP_INPUT,
+        reviewPolicy: { pathIgnoreGlobs: ["ignored/**"] },
+      });
+
+      expect(envelope.findings.map((finding) => finding.title)).toEqual(["Kept should-fix"]);
+      expect(envelope.verdict).toBe("needs fixes");
+      expect(envelope.tally?.verdict).toBe(envelope.verdict);
+      expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
+      expect(envelope.tally?.score_version).toBe(SCORING_V2_SCORE_VERSION);
+      expect(validateMstarReviewV1(envelope).ok).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.MSTAR_REVIEW_DIFF_PATH;
+      else process.env.MSTAR_REVIEW_DIFF_PATH = previous;
+      rmSync(diffPath, { force: true });
+    }
+  });
+
   test("buildScoringSignals maps runner facts deterministically", () => {
     const closedSettled = {
       doc: validRecheckDoc(),
@@ -5705,7 +5766,7 @@ describe("ompAgentRuntime.runReview — reviewPolicy enforcement", () => {
     parentYields = [
       {
         schema: "mstar.review/v1",
-        verdict: "needs fixes",
+        verdict: "blocked",
         summary_md: "deep summary",
         findings: [
           {

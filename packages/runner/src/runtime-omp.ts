@@ -1191,24 +1191,76 @@ export function buildScoringSignals(input: ScoringSignalsInput): ScoringV2Signal
   };
 }
 
-function stripUntrustedV2Tally(envelope: MstarReviewV1): MstarReviewV1 {
-  if (envelope.tally === undefined) return envelope;
+function coherentLegacyTally(
+  tally: MstarReviewV1["tally"],
+  verdict: MstarReviewV1["verdict"],
+): MstarReviewV1["tally"] {
+  if (tally === undefined) return undefined;
   const { confidence: _confidence, dimensions: _dimensions, calibration_status: _calibration, score_version: _version, caps: _caps, ...legacy } =
-    envelope.tally;
-  return { ...envelope, tally: legacy };
+    tally;
+  return { ...legacy, verdict };
+}
+
+type DeepYieldOrigin = {
+  verdict: MstarReviewV1["verdict"];
+  derivable: boolean;
+  tally: MstarReviewV1["tally"];
+};
+
+/**
+ * Capture the validated parent yield's verdict and whether that verdict was
+ * count-derived from the parent's own findings before ignored-path filtering
+ * or grounding removes findings. Derivability is judged against this origin,
+ * never against an intermediate transformation's recomputed verdict.
+ */
+function deepYieldOrigin(envelope: MstarReviewV1): DeepYieldOrigin {
+  const derived = synthesizeReview({
+    findings: envelope.findings,
+    ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+  });
+  return {
+    verdict: envelope.verdict,
+    derivable: derived.verdict === envelope.verdict,
+    tally: envelope.tally,
+  };
+}
+
+/**
+ * Re-synthesize a provisional transformation result while preserving the
+ * parent verdict context: a parent-derivable verdict follows the transformed
+ * findings deterministically; a parent non-derivable verdict keeps the parent
+ * verdict with a coherent legacy tally.
+ */
+function preserveVerdict(
+  transformed: MstarReviewV1,
+  preserved: DeepYieldOrigin,
+): MstarReviewV1 {
+  if (
+    transformed.verdict === "incomplete" ||
+    preserved.derivable ||
+    transformed.verdict === preserved.verdict
+  ) {
+    return transformed;
+  }
+  const tally = coherentLegacyTally(preserved.tally, preserved.verdict);
+  const { tally: _tally, incomplete: _incomplete, ...rest } = transformed;
+  return { ...rest, verdict: preserved.verdict, ...(tally === undefined ? {} : { tally }) };
 }
 
 /**
  * Deterministically re-synthesize a deep yield through `synthesizeReview` with
- * runner-derived scoring whenever the model verdict agrees with the derived
- * one (model-authored V2 tally numbers are never trusted). A non-derivable
- * mismatch keeps the model verdict/findings/summary but drops untrusted V2
- * tally fields so a legacy V1 tally carries no invented scores.
+ * runner-derived scoring (model-authored V2 tally numbers are never trusted).
+ * A verdict that was count-derived from the parent yield stays synthetically
+ * derived from the settled findings, even if provisional filtering/grounding
+ * changed the count. Only a verdict that was non-derivable at the parent yield
+ * is preserved, with its V2 tally fields stripped and a coherent legacy
+ * `tally.verdict` matching the top-level verdict.
  */
 function rescoreDeepYield(
   envelope: MstarReviewV1,
   input: AgentRuntimeRunInput,
   settled: RecheckSeatResult | null,
+  origin: DeepYieldOrigin,
 ): MstarReviewV1 {
   const derived = synthesizeReview({
     findings: envelope.findings,
@@ -1219,7 +1271,7 @@ function rescoreDeepYield(
     ...(envelope.truncated_scopes !== undefined ? { truncated_scopes: envelope.truncated_scopes } : {}),
     scoring: deepScoringFor(input, envelope, settled),
   });
-  return derived.verdict === envelope.verdict ? derived : stripUntrustedV2Tally(envelope);
+  return preserveVerdict(derived, origin);
 }
 
 function deepScoringFor(
@@ -2152,32 +2204,42 @@ async function runDeepReview(
       } finally {
         await supervision;
       }
+      const origin = deepYieldOrigin(envelope);
       const preDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
       if (preDeepFilter.removed > 0) {
-        envelope = recomputeFilteredEnvelope(
-          envelope,
-          preDeepFilter.findings,
-          deepScoringFor(input, envelope, null),
+        envelope = preserveVerdict(
+          recomputeFilteredEnvelope(
+            envelope,
+            preDeepFilter.findings,
+            deepScoringFor(input, envelope, null),
+          ),
+          origin,
         );
       }
-      envelope = applyFindingGrounding(envelope, {
-        worktreePath: input.worktreePath,
-        diffPath: policy.filteredDiffPath ?? seatDiffFile(),
-        scoring: deepScoringFor(input, envelope, null),
-      });
+      envelope = preserveVerdict(
+        applyFindingGrounding(envelope, {
+          worktreePath: input.worktreePath,
+          diffPath: policy.filteredDiffPath ?? seatDiffFile(),
+          scoring: deepScoringFor(input, envelope, null),
+        }),
+        origin,
+      );
       const postDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
       if (postDeepFilter.removed > 0) {
-        envelope = recomputeFilteredEnvelope(
-          envelope,
-          postDeepFilter.findings,
-          deepScoringFor(input, envelope, null),
+        envelope = preserveVerdict(
+          recomputeFilteredEnvelope(
+            envelope,
+            postDeepFilter.findings,
+            deepScoringFor(input, envelope, null),
+          ),
+          origin,
         );
       }
       if (remainingOuterMs(Date.now(), input.level) <= RECHECK_MIN_REMAINING_MS) recheckController.abort();
       const settled = recheckWork ? await recheckWork : null;
       // Deterministic post-settlement recompute: settled recheck facts (revalidationClosed,
       // revalidationLeftovers) replace any pre-settlement scoring before the envelope is accepted.
-      envelope = rescoreDeepYield(envelope, input, settled);
+      envelope = rescoreDeepYield(envelope, input, settled, origin);
       const groundedGate = validateMstarReviewV1(envelope);
       if (!groundedGate.ok) {
         const detail = groundedGate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
