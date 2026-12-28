@@ -3,6 +3,7 @@ import { t } from "../../i18n";
 import { Button } from "@design-system";
 import type { SpaBoot } from "../boot";
 import { PageHeader } from "../components/PageHeader";
+import { Logo } from "../components/AppSidebar";
 import {
   appDetailSearchQuery,
   parseAppDetailSearch,
@@ -134,6 +135,77 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
   }
 
   const workspaceName = membership?.name ?? workspaceRef ?? "";
+  if (search.pr === "" && repoCount === 0) {
+    const steps = [
+      {
+        step: "01",
+        label: t(locale, "pullRequests.zeroRepoStepApp"),
+        hint: t(locale, "pullRequests.zeroRepoStepAppDesc"),
+      },
+      {
+        step: "02",
+        label: t(locale, "pullRequests.zeroRepoStepRepos"),
+        hint: t(locale, "pullRequests.zeroRepoStepReposDesc"),
+      },
+      {
+        step: "03",
+        label: t(locale, "pullRequests.zeroRepoStepReview"),
+        hint: t(locale, "pullRequests.zeroRepoStepReviewDesc"),
+      },
+    ];
+    return (
+      <section
+        data-slot="zero-repo-onboarding"
+        className="mx-auto flex w-full max-w-2xl flex-col items-center gap-5 rounded-xl border border-(--border-subtle) bg-(--surface-card) p-6 text-center sm:p-8"
+        style={{
+          backgroundImage:
+            "radial-gradient(480px 160px at 50% 0%, color-mix(in srgb, var(--brand-mark-gold) 10%, transparent), transparent 72%)",
+        }}
+      >
+        <div className="flex flex-col items-center gap-3">
+          <Logo />
+          <h1 className="text-xl font-semibold text-(--text-primary)">
+            {t(locale, "pullRequests.zeroRepoTitle")}
+          </h1>
+          <p className="max-w-md text-sm text-(--text-muted)">{t(locale, "pullRequests.zeroRepoBody")}</p>
+        </div>
+        <ol className="grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
+          {steps.map((item) => (
+            <li
+              key={item.step}
+              className="flex flex-col gap-1 rounded-lg border border-(--border-subtle) bg-(--surface-recessed) p-3"
+            >
+              <span className="font-mono text-xs font-semibold text-(--brand-mark-gold)">{item.step}</span>
+              <span className="text-sm font-medium text-(--text-primary)">{item.label}</span>
+              <span className="text-xs text-(--text-muted)">{item.hint}</span>
+            </li>
+          ))}
+        </ol>
+        {canManage ? (
+          <div>
+            <Button asChild>
+              <a href={reposHref} onClick={(event) => spaClick(reposHref, event)}>
+                {t(locale, "pullRequests.zeroRepoCta")}
+              </a>
+            </Button>
+          </div>
+        ) : (
+          <div
+            data-slot="zero-repo-readonly-notice"
+            role="status"
+            className="flex max-w-md flex-col gap-1 rounded-lg border border-(--border-subtle) bg-(--surface-recessed) p-3 text-left"
+          >
+            <span className="text-sm font-medium text-(--text-primary)">
+              {t(locale, "pullRequests.zeroRepoReadonlyTitle")}
+            </span>
+            <p className="text-xs text-(--text-muted)">
+              {t(locale, "pullRequests.zeroRepoReadonlyBody")}
+            </p>
+          </div>
+        )}
+      </section>
+    );
+  }
   return (
     <div className="flex flex-col gap-6">
       {search.pr === "" ? (
@@ -150,67 +222,15 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
           }
         />
       ) : null}
-      {search.pr === "" && repoCount === 0 ? (
-        canManage ? (
-          <section
-            data-slot="zero-repo-onboarding"
-            className="flex flex-col gap-4 rounded-lg border border-(--border-default) bg-(--surface-card) p-6"
-          >
-            <div className="flex flex-col gap-1.5">
-              <h2 className="text-base font-semibold text-(--text-primary)">
-                {t(locale, "pullRequests.zeroRepoTitle")}
-              </h2>
-              <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.zeroRepoBody")}</p>
-            </div>
-            <ol className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {[
-                { step: "01", label: t(locale, "pullRequests.zeroRepoStepApp") },
-                { step: "02", label: t(locale, "pullRequests.zeroRepoStepRepos") },
-                { step: "03", label: t(locale, "pullRequests.zeroRepoStepReview") },
-              ].map((item) => (
-                <li
-                  key={item.step}
-                  className="flex flex-col gap-1 rounded-md border border-(--border-subtle) bg-(--surface-inset) p-3"
-                >
-                  <span className="font-mono text-xs text-(--text-faint)">{item.step}</span>
-                  <span className="text-sm font-medium text-(--text-primary)">{item.label}</span>
-                </li>
-              ))}
-            </ol>
-            <div>
-              <Button asChild size="sm">
-                <a href={reposHref} onClick={(event) => spaClick(reposHref, event)}>
-                  {t(locale, "pullRequests.zeroRepoCta")}
-                </a>
-              </Button>
-            </div>
-          </section>
-        ) : (
-          <div
-            data-slot="zero-repo-readonly-notice"
-            role="status"
-            className="flex flex-col gap-1 rounded-lg border border-(--border-default) bg-(--surface-card) p-4"
-          >
-            <span className="text-sm font-medium text-(--text-primary)">
-              {t(locale, "pullRequests.zeroRepoReadonlyTitle")}
-            </span>
-            <p className="text-xs text-(--text-muted)">
-              {t(locale, "pullRequests.zeroRepoReadonlyBody")}
-            </p>
-          </div>
-        )
-      ) : null}
-      {search.pr === "" && repoCount === 0 ? null : (
-        <AppPullRequestsTab
-          locale={locale}
-          scope={{ kind: "workspace" }}
-          search={search}
-          onSearch={onSearch}
-          deploymentMode={boot.deploymentMode}
-          planId={membership?.planId ?? null}
-          canManage={canManage}
-        />
-      )}
+      <AppPullRequestsTab
+        locale={locale}
+        scope={{ kind: "workspace" }}
+        search={search}
+        onSearch={onSearch}
+        deploymentMode={boot.deploymentMode}
+        planId={membership?.planId ?? null}
+        canManage={canManage}
+      />
     </div>
   );
 }
