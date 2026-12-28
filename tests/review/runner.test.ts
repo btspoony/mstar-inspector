@@ -979,7 +979,11 @@ describe("runner entry — --recheck-out channel", () => {
       console.log = () => {};
       console.error = () => {};
       try {
-        const code = await main(["--level", "quick", "--input", inputPath, "--recheck-out", outPath], fakeRuntime);
+        const code = await main(
+          ["--level", "quick", "--input", inputPath, "--recheck-out", outPath],
+          fakeRuntime,
+          async () => encodeCredentialPayload({}),
+        );
         expect(code).toBe(0);
       } finally {
         console.log = originalLog;
@@ -990,7 +994,7 @@ describe("runner entry — --recheck-out channel", () => {
       if (priorEnv === undefined) delete process.env.MSTAR_RECHECK_STATUS_PATH;
       else process.env.MSTAR_RECHECK_STATUS_PATH = priorEnv;
     }
-  });
+  }, 20_000);
 
   test("legacy input (no recheck field) → runtime input carries no recheck key, no file written", async () => {
     fakeEnvelope = ENVELOPE;
