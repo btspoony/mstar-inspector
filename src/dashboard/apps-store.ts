@@ -3921,12 +3921,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
       page: PullRequestPageRequest,
     ): Promise<PullRequestRecordPage<PullRequestFindingRow> | null> {
       const unclassified = page.unclassified === true;
+      const rawJson = findingOriginalJsonSql("rf");
       const filter = unclassified
-        ? ` AND (json_extract(rf.original_json, '$.mergeClass') IS NULL
-                 OR json_extract(rf.original_json, '$.mergeClass') NOT IN (${FINDING_SEVERITIES.map(() => "?").join(", ")}))`
+        ? ` AND (json_extract(${rawJson}, '$.mergeClass') IS NULL
+                 OR json_extract(${rawJson}, '$.mergeClass') NOT IN (${FINDING_SEVERITIES.map(() => "?").join(", ")}))`
         : page.severity === undefined || page.severity === null
           ? ""
-          : " AND json_extract(rf.original_json, '$.mergeClass') = ?";
+          : ` AND json_extract(${rawJson}, '$.mergeClass') = ?`;
       const filterBinds: string[] = unclassified
         ? [...FINDING_SEVERITIES]
         : page.severity === undefined || page.severity === null

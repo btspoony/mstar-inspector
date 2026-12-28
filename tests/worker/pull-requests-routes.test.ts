@@ -534,6 +534,31 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
     }
   });
 
+  test("severity and unclassified filters do not throw on invalid original_json", async () => {
+    const db = await fixture();
+    seedInstallation(db);
+    seedFindings(db, [
+      { id: "row-1", findingId: "F-1", mergeClass: "must-fix", filePath: "src/a.ts", lineStart: 3 },
+      { id: "row-bad", findingId: "F-bad", mergeClass: "nit", filePath: null, lineStart: null, fixedJson: "{not json" },
+    ]);
+
+    const mustFix = await getFace(`${sectionPath("findings")}?severity=must-fix`, db);
+    expect(mustFix.status).toBe(200);
+    const mustFixBody = (await mustFix.json()) as { items: Array<Record<string, unknown>>; total: number };
+    expect(mustFixBody.total).toBe(1);
+    expect(mustFixBody.items[0]).toMatchObject({ finding_id: "F-1", fix: null });
+
+    const unclassified = await getFace(`${sectionPath("findings")}?unclassified=1`, db);
+    expect(unclassified.status).toBe(200);
+    const unclassifiedBody = (await unclassified.json()) as { items: Array<Record<string, unknown>>; total: number };
+    expect(unclassifiedBody.total).toBe(1);
+    expect(unclassifiedBody.items[0]).toMatchObject({ finding_id: "F-bad", severity: "", fix: null });
+
+    const nit = await getFace(`${sectionPath("findings")}?severity=nit`, db);
+    expect(nit.status).toBe(200);
+    expect(await nit.json()).toMatchObject({ items: [], total: 0 });
+  });
+
   test("the catch-all filter selects rows outside the merge-class vocabulary", async () => {
     const db = await fixture();
     seedInstallation(db);

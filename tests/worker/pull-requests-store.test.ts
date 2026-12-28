@@ -1018,6 +1018,36 @@ describe("pull request detail reads", () => {
     expect(waves).toBe(1);
   });
 
+  test("severity and unclassified filters do not throw on invalid original_json", async () => {
+    const db = await detailFixture();
+    seedFinding(
+      db,
+      { findingId: "F-bad", mergeClass: "nit", title: "bad", filePath: "src/a.ts", lineStart: 1, body: "b" },
+      "row-bad",
+    );
+    db.raw.prepare("UPDATE review_findings SET original_json = '{not json' WHERE id = 'row-bad'").run();
+    const store = createReviewBotsStore(db);
+    const page = { offset: 0, limit: 10 };
+
+    const mustFix = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, { ...page, severity: "must-fix" });
+    expect(mustFix).toEqual({
+      items: [expect.objectContaining({ finding_id: "F-1", fix: null })],
+      total: 1,
+    });
+
+    const unclassified = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, {
+      ...page,
+      unclassified: true,
+    });
+    expect(unclassified!.total).toBe(1);
+    expect(unclassified!.items).toEqual([
+      expect.objectContaining({ finding_id: "F-bad", severity: null, fix: null }),
+    ]);
+
+    const none = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, { ...page, severity: "nit" });
+    expect(none).toEqual({ items: [], total: 0 });
+  });
+
   test("a severity filter narrows the findings page and its total", async () => {
     const db = await detailFixture();
     seedFinding(
