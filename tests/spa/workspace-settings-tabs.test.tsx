@@ -96,6 +96,34 @@ function stubPageFetch(
     if (url.endsWith("/api/settings/bot-pr-policy")) {
       return json({ mode: "ignore", allowlist: [] });
     }
+    if (url.endsWith("/api/settings/rerun-badge")) {
+      return json({ suppressPublicRepoBadge: false });
+    }
+    if (url.endsWith("/api/targets/all")) {
+      return json({
+        defaults: {
+          trigger_mode: "open",
+          review_level: "default",
+          check_min_score: 80,
+          check_pass_verdicts: ["approve"],
+          check_pass_verdicts_readable: true,
+          review_drafts: false,
+          review_enabled: true,
+        },
+        target_count: 2,
+      });
+    }
+    if (url.endsWith("/api/settings/review-rules")) {
+      return json({
+        customRules: "Prefer small diffs",
+        pathIgnoreGlobs: ["dist/**"],
+        targetBranches: ["main"],
+        outputLanguage: "en",
+      });
+    }
+    if (url.endsWith("/api/settings/mcp-tokens")) {
+      return json({ tokens: [] });
+    }
     if (url.endsWith("/api/members/invites")) {
       return json({ invites: [] });
     }
@@ -153,7 +181,7 @@ async function flush(): Promise<void> {
 }
 
 const pageTabs = (container: DomElement): DomElement[] => [
-  ...container.querySelectorAll('[role="tab"]'),
+  ...container.querySelectorAll('[data-slot="tabs-list"] [role="tab"]'),
 ];
 
 async function mountPage(
@@ -228,6 +256,8 @@ const tabLabels = (locale: SpaBoot["locale"]) => ({
   planUsage: t(locale, "workspace.tabPlanUsage"),
   reviewUsage: t(locale, "workspace.usageHeading"),
   billing: t(locale, "workspace.tabBilling"),
+  reviewPolicy: t(locale, "workspace.tabReviewPolicy"),
+  mcp: t(locale, "workspace.tabMcp"),
   configuration: t(locale, "workspace.tabConfiguration"),
   members: t(locale, "workspace.tabMembers"),
 });
@@ -236,13 +266,16 @@ describe("parseWorkspaceSettingsTab", () => {
   const commercial: readonly WorkspaceSettingsTab[] = [
     "plan-usage",
     "billing",
-    "configuration",
+    "review-policy",
+    "mcp",
     "members",
+    "configuration",
   ];
   const nonCommercial: readonly WorkspaceSettingsTab[] = [
     "plan-usage",
-    "configuration",
+    "review-policy",
     "members",
+    "configuration",
   ];
 
   test("missing or invalid tab values normalize to plan-usage", () => {
@@ -255,6 +288,9 @@ describe("parseWorkspaceSettingsTab", () => {
 
   test("canonical deep links resolve only within the allowed tab set", () => {
     expect(parseWorkspaceSettingsTab("?tab=billing", commercial)).toBe("billing");
+    expect(parseWorkspaceSettingsTab("?tab=review-policy", commercial)).toBe("review-policy");
+    expect(parseWorkspaceSettingsTab("?tab=mcp", commercial)).toBe("mcp");
+    expect(parseWorkspaceSettingsTab("?tab=mcp", nonCommercial)).toBe("plan-usage");
     expect(parseWorkspaceSettingsTab("?tab=configuration", commercial)).toBe("configuration");
     expect(parseWorkspaceSettingsTab("?tab=plan-usage", commercial)).toBe("plan-usage");
     expect(parseWorkspaceSettingsTab("?tab=members", commercial)).toBe("members");
@@ -274,34 +310,66 @@ describe("workspace settings tabs", () => {
       expected: string[];
     }> = [
       {
-        name: "Free with paid display name",
+        name: "Free with paid display name hides MCP",
         boot: { memberships: [membership({ plan: "Pro", planId: "free" })] },
-        expected: [labels.planUsage, labels.billing, labels.configuration, labels.members],
+        expected: [
+          labels.planUsage,
+          labels.billing,
+          labels.reviewPolicy,
+          labels.members,
+          labels.configuration,
+        ],
       },
       {
-        name: "Pro",
+        name: "Pro has all six tabs in strict order",
         boot: { memberships: [membership({ plan: "Pro", planId: "pro" })] },
-        expected: [labels.planUsage, labels.billing, labels.configuration, labels.members],
+        expected: [
+          labels.planUsage,
+          labels.billing,
+          labels.reviewPolicy,
+          labels.mcp,
+          labels.members,
+          labels.configuration,
+        ],
       },
       {
         name: "custom metered plan",
         boot: { memberships: [membership({ plan: "Studio", planId: "studio" })] },
-        expected: [labels.planUsage, labels.billing, labels.configuration, labels.members],
+        expected: [
+          labels.planUsage,
+          labels.billing,
+          labels.reviewPolicy,
+          labels.mcp,
+          labels.members,
+          labels.configuration,
+        ],
       },
       {
-        name: "Unlimited hides Billing",
+        name: "Unlimited hides Billing and keeps MCP",
         boot: { memberships: [membership({ plan: "Free", planId: "unlimited" })] },
-        expected: [labels.planUsage, labels.configuration, labels.members],
+        expected: [
+          labels.planUsage,
+          labels.reviewPolicy,
+          labels.mcp,
+          labels.members,
+          labels.configuration,
+        ],
       },
       {
-        name: "self-hosted uses Review usage",
+        name: "self-hosted uses Review usage, hides Billing and keeps MCP",
         boot: { deploymentMode: "self-hosted" },
-        expected: [labels.reviewUsage, labels.configuration, labels.members],
+        expected: [
+          labels.reviewUsage,
+          labels.reviewPolicy,
+          labels.mcp,
+          labels.members,
+          labels.configuration,
+        ],
       },
       {
-        name: "missing membership fails closed",
+        name: "missing membership fails closed without MCP or billing",
         boot: { memberships: [] },
-        expected: [labels.planUsage, labels.configuration, labels.members],
+        expected: [labels.planUsage, labels.reviewPolicy, labels.members, labels.configuration],
       },
     ];
 
@@ -319,16 +387,19 @@ describe("workspace settings tabs", () => {
       expect(pageTabs(free.container).map((tab) => tab.textContent)).toEqual([
         localized.planUsage,
         localized.billing,
-        localized.configuration,
+        localized.reviewPolicy,
         localized.members,
+        localized.configuration,
       ]);
       await free.close();
 
       const sh = await mountPage(locale, { boot: { deploymentMode: "self-hosted" } });
       expect(pageTabs(sh.container).map((tab) => tab.textContent)).toEqual([
         localized.reviewUsage,
-        localized.configuration,
+        localized.reviewPolicy,
+        localized.mcp,
         localized.members,
+        localized.configuration,
       ]);
       await sh.close();
     }
@@ -477,24 +548,147 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("default-policy navigation keeps destination tab=settings without Settings replaceState", async () => {
-    const destination = "/dashboard/ws_acme/repos/all?tab=settings";
-    const page = await mountCanonicalSpy("?tab=configuration");
+  test("SaaS Free ?tab=mcp canonicalizes to plan-usage without rendering or fetching MCP", async () => {
+    const calls: string[] = [];
+    const page = await mountCanonicalSpy("?tab=mcp", {
+      boot: { memberships: [membership({ plan: "Free", planId: "free" })] },
+      calls,
+      hash: "#mcp",
+    });
     try {
-      const link = page.container.querySelector(`a[href="${destination}"]`);
-      expect(link).not.toBeNull();
-      const scope = globalThis as unknown as Record<string, unknown>;
-      const prevPopState = Object.getOwnPropertyDescriptor(scope, "PopStateEvent");
-      scope.PopStateEvent = page.win.PopStateEvent;
+      expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual([
+        t("en", "workspace.tabPlanUsage"),
+        t("en", "workspace.tabBilling"),
+        t("en", "workspace.tabReviewPolicy"),
+        t("en", "workspace.tabMembers"),
+        t("en", "workspace.tabConfiguration"),
+      ]);
+      expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
+      expect(page.win.location.search).toBe("?tab=plan-usage");
+      expect(page.win.location.hash).toBe("#mcp");
+      expect(page.counts()).toEqual({ replaced: 1, pushed: 0, popstates: 0 });
+      expect(page.container.querySelector('[data-setting="workspace-mcp-tokens"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="workspace-mcp-panel"]')).toBeNull();
+      expect(calls.filter((url) => url.includes("mcp-tokens"))).toEqual([]);
+      expect(page.container.querySelector('[data-slot="plan-usage"]')).not.toBeNull();
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("SaaS Pro and self-hosted ?tab=mcp render the MCP panel directly without MCP token prefetch", async () => {
+    for (const bootPatch of [
+      { memberships: [membership({ plan: "Pro", planId: "pro" })] },
+      { deploymentMode: "self-hosted" as const },
+    ]) {
+      const calls: string[] = [];
+      const page = await mountPage("en", { search: "?tab=mcp", boot: bootPatch, calls });
       try {
-        await click(page.win, link);
+        expect(page.win.location.search).toBe("?tab=mcp");
+        expect(page.container.querySelector('[data-setting="workspace-mcp-tokens"]')).not.toBeNull();
+        expect(page.container.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
+        expect(calls.filter((url) => url.includes("mcp-tokens"))).toEqual([]);
       } finally {
-        if (prevPopState === undefined) delete scope.PopStateEvent;
-        else Object.defineProperty(scope, "PopStateEvent", prevPopState);
+        await page.close();
       }
+    }
+  });
+
+  test("review-policy renders grouped 5 default policies + 4 default rules + Bot PR policy + rerun badge", async () => {
+    const page = await mountPage("en", { search: "?tab=review-policy" });
+    try {
+      expect(page.win.location.search).toBe("?tab=review-policy");
+      const panel = page.container.querySelector('[data-slot="workspace-review-policy"]');
+      expect(panel).not.toBeNull();
+      expect(panel?.textContent).toContain(t("en", "workspace.reviewPolicyGroupDefaults"));
+      expect(panel?.textContent).toContain(t("en", "workspace.reviewPolicyGroupBehavior"));
+
+      for (const key of ["trigger", "depth", "gate", "drafts", "paused"] as const) {
+        const row = panel?.querySelector(`[data-slot="repo-config-row"][data-setting="${key}"]`);
+        expect(row, key).not.toBeNull();
+      }
+      expect(panel?.querySelectorAll('[data-slot="repo-config-row"]')).toHaveLength(5);
+
+      for (const field of ["customRules", "pathIgnoreGlobs", "targetBranches", "outputLanguage"] as const) {
+        const wrapper = panel?.querySelector(`[data-review-field="${field}"]`);
+        expect(wrapper, field).not.toBeNull();
+        expect(wrapper?.querySelector('[data-slot="settings-row"]')).not.toBeNull();
+      }
+      expect(panel?.querySelectorAll("[data-review-field]")).toHaveLength(4);
+
+      const behavior = panel?.querySelector('[data-slot="workspace-behavior-policy"]');
+      expect(behavior?.querySelector('[data-setting="workspace-bot-pr-policy"]')).not.toBeNull();
+      expect(behavior?.querySelector('[data-setting="workspace-rerun-badge"]')).not.toBeNull();
+      expect(panel?.querySelectorAll('[data-slot="settings-row"]').length).toBeGreaterThanOrEqual(6);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("review-policy shows defaults load error and recovers on retry", async () => {
+    const { win, cleanup } = installDom(`http://localhost${PATH}?tab=review-policy`);
+    const realFetch = globalThis.fetch;
+    let failDefaults = true;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.endsWith("/api/targets/all")) {
+        if (failDefaults) return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+        return json({
+          defaults: {
+            trigger_mode: "open",
+            review_level: "default",
+            check_min_score: 80,
+            check_pass_verdicts: ["approve"],
+            check_pass_verdicts_readable: true,
+            review_drafts: false,
+            review_enabled: true,
+          },
+          target_count: 1,
+        });
+      }
+      if (url.endsWith("/api/settings/review-rules")) {
+        return json({ customRules: "", pathIgnoreGlobs: [], targetBranches: [], outputLanguage: "auto" });
+      }
+      if (url.endsWith("/api/settings/bot-pr-policy")) return json({ mode: "ignore", allowlist: [] });
+      if (url.endsWith("/api/settings/rerun-badge")) return json({ suppressPublicRepoBadge: false });
+      return json({ grants: [] });
+    }) as typeof fetch;
+    (win as unknown as { __BOOT__: SpaBoot }).__BOOT__ = boot;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(WorkspaceSettingsPage, { boot })));
       await flush();
-      expect(`${page.win.location.pathname}${page.win.location.search}`).toBe(destination);
-      expect(page.counts()).toEqual({ replaced: 0, pushed: 1, popstates: 1 });
+      expect(container.querySelector('[data-slot="workspace-review-policy-error"] [role="alert"]')).not.toBeNull();
+      failDefaults = false;
+      const retry = [...container.querySelectorAll("button")].find(
+        (node) => node.textContent?.trim() === t("en", "common.retry"),
+      );
+      await click(win, retry);
+      await flush();
+      expect(container.querySelector('[data-slot="workspace-review-policy-error"]')).toBeNull();
+      expect(container.querySelectorAll('[data-slot="repo-config-row"]')).toHaveLength(5);
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
+  test("configuration renders only workspace name and danger zone (no policy link, Bot PR, rerun, or MCP rows)", async () => {
+    const page = await mountPage("en", { search: "?tab=configuration" });
+    try {
+      const config = page.container.querySelector('[data-slot="workspace-configuration"]');
+      expect(config).not.toBeNull();
+      expect(config?.querySelector('[data-setting="workspace-name"]')).not.toBeNull();
+      expect(config?.querySelector('[data-slot="workspace-danger-zone"]')).not.toBeNull();
+      expect(config?.querySelector('[data-setting="workspace-default-policy"]')).toBeNull();
+      expect(config?.querySelector('a[href*="/repos/all"]')).toBeNull();
+      expect(config?.querySelector('[data-setting="workspace-bot-pr-policy"]')).toBeNull();
+      expect(config?.querySelector('[data-setting="workspace-rerun-badge"]')).toBeNull();
+      expect(config?.querySelector('[data-setting="workspace-mcp-tokens"]')).toBeNull();
+      expect(page.container.textContent).not.toContain(t("en", "workspace.defaultPolicyHeading"));
     } finally {
       await page.close();
     }
@@ -610,7 +804,14 @@ describe("workspace settings tabs", () => {
       await flush();
 
       const tabs = pageTabs(page.container);
-      expect(tabs).toHaveLength(3);
+      expect(tabs).toHaveLength(5);
+      expect(tabs.map((tab) => tab.textContent)).toEqual([
+        t("en", "workspace.tabPlanUsage"),
+        t("en", "workspace.tabReviewPolicy"),
+        t("en", "workspace.tabMcp"),
+        t("en", "workspace.tabMembers"),
+        t("en", "workspace.tabConfiguration"),
+      ]);
       expect(tabs[0]!.getAttribute("data-state")).toBe("active");
       expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
       expect(page.win.location.pathname).toBe("/dashboard/ws_unlimited/settings");
@@ -635,10 +836,14 @@ describe("workspace settings tabs", () => {
     const page = await mountPage("en", { search: "?tab=configuration", calls });
     try {
       const tabs = pageTabs(page.container);
-      expect(tabs[2]!.getAttribute("data-state")).toBe("active");
+      const configurationTab = tabs.find(
+        (tab) => tab.textContent === t("en", "workspace.tabConfiguration"),
+      );
+      expect(configurationTab?.getAttribute("data-state")).toBe("active");
       expect(page.container.querySelector('[data-slot="plan-usage"]')).toBeNull();
       expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
-      expect(page.container.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(page.container.textContent).toContain(t("en", "workspace.nameHeading"));
+      expect(page.container.textContent).not.toContain(t("en", "workspace.defaultPolicyHeading"));
       expect(calls.filter((url) => url.includes("/api/settings/review-usage"))).toEqual([]);
       expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
     } finally {
@@ -779,11 +984,23 @@ describe("workspace settings tabs", () => {
       });
       try {
         expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
-        expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual([
-          t("en", "workspace.tabPlanUsage"),
-          t("en", "workspace.tabConfiguration"),
-          t("en", "workspace.tabMembers"),
-        ]);
+        const hasMcp = bootPatch.memberships !== undefined && bootPatch.memberships.length > 0;
+        expect(pageTabs(page.container).map((tab) => tab.textContent)).toEqual(
+          hasMcp
+            ? [
+                t("en", "workspace.tabPlanUsage"),
+                t("en", "workspace.tabReviewPolicy"),
+                t("en", "workspace.tabMcp"),
+                t("en", "workspace.tabMembers"),
+                t("en", "workspace.tabConfiguration"),
+              ]
+            : [
+                t("en", "workspace.tabPlanUsage"),
+                t("en", "workspace.tabReviewPolicy"),
+                t("en", "workspace.tabMembers"),
+                t("en", "workspace.tabConfiguration"),
+              ],
+        );
         expect(pageTabs(page.container)[0]!.getAttribute("data-state")).toBe("active");
         expect(page.win.location.search).toBe("?tab=plan-usage");
         expect(calls.filter((url) => url.includes("/api/billing"))).toEqual([]);
@@ -827,7 +1044,9 @@ describe("workspace settings tabs", () => {
       expect(page.container.querySelector('[data-slot="workspace-billing-tab"]')).toBeNull();
       expect(page.container.textContent).not.toContain(t("en", "workspace.defaultPolicyHeading"));
 
-      const configurationTab = pageTabs(page.container)[2]!;
+      const configurationTab = pageTabs(page.container).find(
+        (tab) => tab.textContent === t("en", "workspace.tabConfiguration"),
+      )!;
       await click(page.win, configurationTab);
       const configuration = page.container.querySelector('[data-slot="workspace-configuration"]');
       expect(configuration).not.toBeNull();
@@ -854,7 +1073,7 @@ describe("workspace settings tabs", () => {
     }
   });
 
-  test("opening Configuration triggers the settings row reads once plan usage has loaded", async () => {
+  test("opening Review policy lazy-loads policy reads once and Configuration loads no retired row reads", async () => {
     const calls: string[] = [];
     const page = await mountPage("en", { calls });
     try {
@@ -862,18 +1081,29 @@ describe("workspace settings tabs", () => {
       const countAfterPlan = calls.length;
       expect(countAfterPlan).toBeGreaterThan(0);
 
-      await click(page.win, pageTabs(page.container)[2]);
+      const reviewPolicyTab = pageTabs(page.container).find(
+        (tab) => tab.textContent === t("en", "workspace.tabReviewPolicy"),
+      )!;
+      await click(page.win, reviewPolicyTab);
       expect(calls.slice(countAfterPlan).sort()).toEqual(
         [
+          "/dashboard/ws_acme/api/targets/all",
           "/dashboard/ws_acme/api/settings/bot-pr-policy",
           "/dashboard/ws_acme/api/settings/rerun-badge",
+          "/dashboard/ws_acme/api/settings/review-rules",
         ].sort(),
       );
 
-      const countAfterConfig = calls.length;
+      const countAfterPolicy = calls.length;
       await click(page.win, pageTabs(page.container)[0]);
-      await click(page.win, pageTabs(page.container)[2]);
-      expect(calls).toHaveLength(countAfterConfig);
+      await click(page.win, reviewPolicyTab);
+      expect(calls).toHaveLength(countAfterPolicy);
+
+      const configurationTab = pageTabs(page.container).find(
+        (tab) => tab.textContent === t("en", "workspace.tabConfiguration"),
+      )!;
+      await click(page.win, configurationTab);
+      expect(calls.slice(countAfterPolicy)).toEqual([]);
     } finally {
       await page.close();
     }
@@ -903,7 +1133,10 @@ describe("workspace settings tabs", () => {
         win.dispatchEvent(new win.Event("popstate"));
       });
       await flush();
-      expect(pageTabs(container as unknown as DomElement)[2]!.getAttribute("data-state")).toBe("active");
+      const activeConfiguration = pageTabs(container as unknown as DomElement).find(
+        (node) => node.textContent === t("en", "workspace.tabConfiguration"),
+      );
+      expect(activeConfiguration?.getAttribute("data-state")).toBe("active");
       expect(win.location.search).toBe("?tab=configuration");
 
       await act(async () => {

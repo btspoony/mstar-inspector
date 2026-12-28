@@ -372,7 +372,7 @@ describe("WorkspaceRerunBadgeRow", () => {
     }
   });
 
-  test("is mounted in WorkspaceSettingsPage ?tab=configuration and loads its value", async () => {
+  test("is mounted in WorkspaceSettingsPage ?tab=review-policy and loads its value", async () => {
     const fetchImpl = async (input: unknown): Promise<Response> => {
       const url = String(input);
       if (url.endsWith("/api/settings/rerun-badge")) return json({ suppressPublicRepoBadge: true });
@@ -380,7 +380,7 @@ describe("WorkspaceRerunBadgeRow", () => {
       return json({ month: "2026-12", sharedReviews: 0, ownReviews: 0, sharedBot: "not-in-plan", plan: { id: "free", name: "Free" }, usageBreakdown: { sharedCreditsMicros: 0, ownCreditsMicros: 0 }, grants: [] });
     };
     const page = await mountNode(
-      "http://localhost/dashboard/ws_acme/settings?tab=configuration",
+      "http://localhost/dashboard/ws_acme/settings?tab=review-policy",
       () =>
         createElement(WorkspaceSettingsPage, {
           boot: {
@@ -398,7 +398,7 @@ describe("WorkspaceRerunBadgeRow", () => {
     );
     try {
       const row = page.container.querySelector(
-        '[data-slot="workspace-configuration"] [data-setting="workspace-rerun-badge"]',
+        '[data-slot="workspace-review-policy"] [data-setting="workspace-rerun-badge"]',
       );
       expect(row).not.toBeNull();
       await click(page.win, findButton(row as HTMLElement, t("en", "common.edit")));

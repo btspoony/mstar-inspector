@@ -9,7 +9,6 @@ import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
 import { matchSpaRoute, workspaceRefOf } from "../routes";
 import { LOCATION_UPDATED_EVENT, workspaceMembershipForRef } from "../shell";
-import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { useLiveMemberships } from "../workspace-memberships";
 import { WorkspacePlanUsage } from "./WorkspacePlanUsage";
@@ -19,8 +18,20 @@ import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 import { WorkspaceMcpTokensRow } from "./WorkspaceMcpTokensRow";
 import { WorkspaceRerunBadgeRow } from "./WorkspaceRerunBadgeRow";
 import { MembersPage } from "./MembersPage";
+import { loadWorkspaceDefaults } from "./TargetsPage";
+import {
+  WorkspaceDefaultsTab,
+  type WorkspaceDefaultsPayload,
+} from "./WorkspaceDefaultsTab";
+import { isMcpAllowedForPlanSpa } from "./settings-helpers";
 
-export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration" | "members";
+export type WorkspaceSettingsTab =
+  | "plan-usage"
+  | "billing"
+  | "review-policy"
+  | "mcp"
+  | "members"
+  | "configuration";
 
 // Mirror pure validation bounds/rules from src/store/workspace-bot-pr-policy.ts
 // to avoid importing the store module into tsconfig.spa.json.
@@ -383,6 +394,107 @@ function WorkspaceBotPrPolicyRow({
   );
 }
 
+function WorkspaceReviewPolicyPanel({
+  locale,
+  workspaceRef,
+  canManage,
+}: {
+  locale: Locale;
+  workspaceRef: string | null;
+  canManage: boolean;
+}) {
+  const base = apiBase();
+  const [payload, setPayload] = useState<WorkspaceDefaultsPayload | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const aliveRef = useRef(true);
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  async function reloadDefaults(): Promise<boolean> {
+    const seq = ++seqRef.current;
+    setLoadFailed(false);
+    try {
+      const next = await loadWorkspaceDefaults(base, { force: true });
+      if (!aliveRef.current || seq !== seqRef.current) return false;
+      if (next === null) {
+        setLoadFailed(true);
+        return false;
+      }
+      setPayload(next);
+      return true;
+    } catch (err) {
+      if (!aliveRef.current || seq !== seqRef.current || isRedirectApiError(err)) return false;
+      setLoadFailed(true);
+      return false;
+    }
+  }
+
+  useEffect(() => {
+    if (canManage) void reloadDefaults();
+  }, [base, reloadTick, canManage]);
+
+  if (!canManage) {
+    return <p className="text-sm text-(--text-muted)">{t(locale, "workspace.settingsOwnerOnly")}</p>;
+  }
+
+  const retryButton = (
+    <Button type="button" variant="outline" size="sm" onClick={() => setReloadTick((tick) => tick + 1)}>
+      {t(locale, "common.retry")}
+    </Button>
+  );
+
+  return (
+    <div data-slot="workspace-review-policy" className="flex flex-col gap-(--spacing-4)">
+      <p className="text-xs leading-relaxed text-(--text-muted)">
+        {t(locale, "workspace.reviewPolicySummary")}
+      </p>
+      {loadFailed ? (
+        <div
+          data-slot="workspace-review-policy-error"
+          className="flex flex-wrap items-center gap-3"
+        >
+          <p role="alert" className="text-xs text-(--tone-danger-fg)">
+            {t(locale, "workspace.reviewPolicyLoadFailed")}
+          </p>
+          {retryButton}
+        </div>
+      ) : null}
+      {payload !== null ? (
+        <WorkspaceDefaultsTab
+          locale={locale}
+          payload={payload}
+          canManage={canManage}
+          onReload={reloadDefaults}
+        />
+      ) : !loadFailed ? (
+        <p role="status" className="text-xs text-(--text-muted)">
+          {t(locale, "settingsRow.loading")}
+        </p>
+      ) : null}
+      <section
+        data-slot="workspace-behavior-policy"
+        aria-label={t(locale, "workspace.reviewPolicyGroupBehavior")}
+        className="flex flex-col"
+      >
+        <div className="border-b border-(--border-subtle) py-3">
+          <h2 className="text-sm font-semibold text-(--text-primary)">
+            {t(locale, "workspace.reviewPolicyGroupBehavior")}
+          </h2>
+        </div>
+        <WorkspaceBotPrPolicyRow locale={locale} workspaceRef={workspaceRef} />
+        <WorkspaceRerunBadgeRow locale={locale} workspaceRef={workspaceRef} />
+      </section>
+    </div>
+  );
+}
+
 export function parseWorkspaceSettingsTab(
   search: string,
   allowedTabs: readonly WorkspaceSettingsTab[],
@@ -411,10 +523,17 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   const membership = workspaceMembershipForRef(live, ref);
   const isOwner = membership?.role === "owner";
   const canManage = isOwner || membership?.role === "admin";
-  const allowedTabs: readonly WorkspaceSettingsTab[] =
-    boot.deploymentMode !== "self-hosted" && membership !== null && membership.planId !== "unlimited"
-      ? ["plan-usage", "billing", "configuration", "members"]
-      : ["plan-usage", "configuration", "members"];
+  const billingAllowed =
+    boot.deploymentMode !== "self-hosted" && membership !== null && membership.planId !== "unlimited";
+  const mcpAllowed = isMcpAllowedForPlanSpa(membership?.planId ?? null, boot.deploymentMode);
+  const allowedTabs: readonly WorkspaceSettingsTab[] = [
+    "plan-usage",
+    ...(billingAllowed ? (["billing"] as const) : []),
+    "review-policy",
+    ...(mcpAllowed ? (["mcp"] as const) : []),
+    "members",
+    "configuration",
+  ];
   const allowedRef = useRef(allowedTabs);
   allowedRef.current = allowedTabs;
   const [tab, setTab] = useState<WorkspaceSettingsTab>(() =>
@@ -422,7 +541,6 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   );
   const activeTab = allowedTabs.includes(tab) ? tab : "plan-usage";
   const isActivated = useActivatedTabs(activeTab);
-  const policyHref = `${apiBase()}/repos/all?tab=settings`;
 
   useEffect(() => {
     const onPopState = () => {
@@ -473,8 +591,12 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
           {allowedTabs.includes("billing") ? (
             <TabsTrigger value="billing">{t(boot.locale, "workspace.tabBilling")}</TabsTrigger>
           ) : null}
-          <TabsTrigger value="configuration">{t(boot.locale, "workspace.tabConfiguration")}</TabsTrigger>
+          <TabsTrigger value="review-policy">{t(boot.locale, "workspace.tabReviewPolicy")}</TabsTrigger>
+          {allowedTabs.includes("mcp") ? (
+            <TabsTrigger value="mcp">{t(boot.locale, "workspace.tabMcp")}</TabsTrigger>
+          ) : null}
           <TabsTrigger value="members">{t(boot.locale, "workspace.tabMembers")}</TabsTrigger>
+          <TabsTrigger value="configuration">{t(boot.locale, "workspace.tabConfiguration")}</TabsTrigger>
         </TabsList>
         <TabsContent value="plan-usage" forceMount>
           {isActivated("plan-usage") ? (
@@ -501,6 +623,29 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
             ) : null}
           </TabsContent>
         ) : null}
+        <TabsContent value="review-policy" forceMount>
+          {isActivated("review-policy") ? (
+            <WorkspaceReviewPolicyPanel
+              key={ref ?? ""}
+              locale={boot.locale}
+              workspaceRef={ref}
+              canManage={canManage}
+            />
+          ) : null}
+        </TabsContent>
+        {allowedTabs.includes("mcp") ? (
+          <TabsContent value="mcp" forceMount>
+            {isActivated("mcp") ? (
+              canManage ? (
+                <WorkspaceMcpTokensRow key={ref ?? ""} locale={boot.locale} workspaceRef={ref} />
+              ) : (
+                <p className="text-sm text-(--text-muted)">
+                  {t(boot.locale, "workspace.settingsOwnerOnly")}
+                </p>
+              )
+            ) : null}
+          </TabsContent>
+        ) : null}
         <TabsContent value="configuration" forceMount>
           {isActivated("configuration") ? (
             <div
@@ -515,25 +660,6 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                     className="flex flex-col border-b border-(--border-subtle)"
                   >
                     {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
-                    <SettingsRow
-                      locale={boot.locale}
-                      id="workspace-default-policy"
-                      title={t(boot.locale, "workspace.defaultPolicyHeading")}
-                      description={t(boot.locale, "workspace.defaultPolicyDescription")}
-                      value={t(boot.locale, "targets.allRepositories")}
-                      action={
-                        <a
-                          href={policyHref}
-                          onClick={(event) => spaClick(policyHref, event)}
-                          className="text-sm font-medium text-(--focus-ring) hover:underline"
-                        >
-                          {t(boot.locale, "workspace.defaultPolicyLink")}
-                        </a>
-                      }
-                    />
-                    <WorkspaceBotPrPolicyRow locale={boot.locale} workspaceRef={ref} />
-                    <WorkspaceRerunBadgeRow locale={boot.locale} workspaceRef={ref} />
-                    <WorkspaceMcpTokensRow locale={boot.locale} workspaceRef={ref} />
                   </section>
                   {isOwner ? (
                     <section

@@ -392,7 +392,7 @@ describe("workspace settings configuration tab", () => {
       expect(owner.text).toContain(t("en", "workspace.deleteButton"));
       expect(owner.text).not.toContain(t("en", "workspace.deleteOwnerOnly"));
       expect(owner.text).toContain(t("en", "workspace.nameHeading"));
-      expect(owner.text).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(owner.text).not.toContain(t("en", "workspace.defaultPolicyHeading"));
       expect(owner.text).not.toContain("Review concurrency");
       expect(owner.text).not.toContain("Review gate default");
       expect(owner.text).not.toContain("Multi-push strategy");
@@ -410,7 +410,7 @@ describe("workspace settings configuration tab", () => {
     try {
       expect(admin.text).not.toContain(t("en", "workspace.deleteButton"));
       expect(admin.text).toContain(t("en", "workspace.deleteOwnerOnly"));
-      expect(admin.text).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(admin.text).not.toContain(t("en", "workspace.defaultPolicyHeading"));
       expect(admin.text).not.toContain(t("en", "workspace.nameHeading"));
     } finally {
       await admin.close();

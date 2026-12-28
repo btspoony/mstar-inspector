@@ -38,6 +38,7 @@ import { AppDetailPage, AppDetailView } from "../../src/spa/pages/AppDetailPage"
 import { BotSettingsView } from "../../src/spa/pages/BotSettingsPage";
 import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
+import { isMcpAllowedForPlanSpa } from "../../src/spa/pages/settings-helpers";
 
 const readSettingsSource = () =>
   readFileSync(join(import.meta.dir, "../../src/spa/pages/SettingsPage.tsx"), "utf8") +
@@ -1773,5 +1774,17 @@ describe("save label vocabulary", () => {
       expect(t(locale, "admin.runtime.sweepSave")).toBe(expected);
       expect(t(locale, "admin.workspaces.slugSave")).toBe(expected);
     }
+  });
+});
+
+describe("isMcpAllowedForPlanSpa", () => {
+  test("mirrors the server MCP entitlement across Free, Pro, Unlimited, and Self-Hosted", () => {
+    expect(isMcpAllowedForPlanSpa("free", "saas")).toBe(false);
+    expect(isMcpAllowedForPlanSpa("pro", "saas")).toBe(true);
+    expect(isMcpAllowedForPlanSpa("unlimited", "saas")).toBe(true);
+    expect(isMcpAllowedForPlanSpa(null, "saas")).toBe(false);
+    expect(isMcpAllowedForPlanSpa(undefined, "saas")).toBe(false);
+    expect(isMcpAllowedForPlanSpa("free", "self-hosted")).toBe(true);
+    expect(isMcpAllowedForPlanSpa(null, "self-hosted")).toBe(true);
   });
 });

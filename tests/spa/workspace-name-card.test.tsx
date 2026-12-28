@@ -218,8 +218,6 @@ describe("workspace configuration", () => {
           .map((call) => `${call.method} ${call.url}`),
       ).toEqual([
         "GET /dashboard/ws_acme/api/settings/review-usage",
-        "GET /dashboard/ws_acme/api/settings/bot-pr-policy",
-        "GET /dashboard/ws_acme/api/settings/rerun-badge",
         "PUT /dashboard/ws_acme/api/settings/name",
       ]);
     } finally {
@@ -376,7 +374,8 @@ describe("workspace configuration", () => {
       await openConfiguration(win, container);
       const text = container.textContent ?? "";
       expect(text).toContain(t("zh_CN", "workspace.nameHeading"));
-      expect(text).toContain(t("zh_CN", "workspace.defaultPolicyHeading"));
+      expect(text).toContain(t("zh_CN", "workspace.tabConfiguration"));
+      expect(text).not.toContain(t("zh_CN", "workspace.defaultPolicyHeading"));
       expect(text).not.toContain("保存名称");
       expect(text).not.toContain("审查门禁默认值");
       expect(text).not.toContain("审查并发");
@@ -393,22 +392,17 @@ describe("workspace configuration", () => {
     }
   });
 
-  test("the read-only default-policy row links to workspace-scoped all-repositories settings and legacy cards are gone", async () => {
+  test("configuration omits the retired policy link row and non-general rows and legacy cards are gone", async () => {
     const fetchStub = stubFetch();
     const page = await mountPage();
     try {
       const { container, win } = page;
       await openConfiguration(win, container);
-      const policy = container.querySelector('[data-setting="workspace-default-policy"]');
-      expect(policy).not.toBeNull();
-      expect(policy?.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
-      expect(policy?.textContent).toContain(t("en", "workspace.defaultPolicyDescription"));
-      expect(policy?.textContent).toContain(t("en", "targets.allRepositories"));
-      const link = policy?.querySelector("a");
-      expect(link?.getAttribute("href")).toBe("/dashboard/ws_acme/repos/all?tab=settings");
-      expect(link?.textContent).toBe(t("en", "workspace.defaultPolicyLink"));
-      expect(policy?.querySelector("input")).toBeNull();
-      expect(button(policy as Element, t("en", "common.edit"))).toBeUndefined();
+      expect(container.querySelector('[data-setting="workspace-default-policy"]')).toBeNull();
+      expect(container.querySelector('a[href*="/repos/all"]')).toBeNull();
+      expect(container.querySelector('[data-setting="workspace-bot-pr-policy"]')).toBeNull();
+      expect(container.querySelector('[data-setting="workspace-rerun-badge"]')).toBeNull();
+      expect(container.querySelector('[data-setting="workspace-mcp-tokens"]')).toBeNull();
 
       const text = container.textContent ?? "";
       for (const legacy of [
@@ -438,7 +432,7 @@ describe("workspace configuration", () => {
     }
   });
 
-  test("owner sees a separate danger zone; admin sees the policy row and owner-only delete line; member sees the refusal", async () => {
+  test("owner sees only the name row plus danger zone; admin sees owner-only delete line; member sees the refusal", async () => {
     const ownerFetch = stubFetch();
     const owner = await mountPage();
     try {
@@ -451,7 +445,8 @@ describe("workspace configuration", () => {
       expect(danger?.textContent).toContain(t("en", "workspace.deleteHeading"));
       expect(danger?.textContent).toContain(t("en", "workspace.deleteButton"));
       expect(rows?.textContent).toContain(t("en", "workspace.nameHeading"));
-      expect(rows?.textContent).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(rows?.textContent).not.toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(rows?.querySelectorAll('[data-slot="settings-row"]')).toHaveLength(1);
     } finally {
       await owner.close();
       ownerFetch.restore();
@@ -464,7 +459,7 @@ describe("workspace configuration", () => {
     try {
       await openConfiguration(admin.win, admin.container);
       const text = admin.container.textContent ?? "";
-      expect(text).toContain(t("en", "workspace.defaultPolicyHeading"));
+      expect(text).not.toContain(t("en", "workspace.defaultPolicyHeading"));
       expect(text).toContain(t("en", "workspace.deleteOwnerOnly"));
       expect(text).not.toContain(t("en", "workspace.nameHeading"));
       expect(nameInput(admin.container)).toBeNull();

@@ -8,7 +8,7 @@ import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage
 import { WorkspaceRerunBadgeRow } from "../../src/spa/pages/WorkspaceRerunBadgeRow";
 import { installDom } from "./dom";
 
-const PATH = "/dashboard/ws_acme/settings?tab=configuration";
+const PATH = "/dashboard/ws_acme/settings?tab=review-policy";
 
 const baseBoot: SpaBoot = {
   locale: "en",
@@ -48,6 +48,26 @@ function stubFetch(handler?: (call: Call) => Response | Promise<Response | undef
     if (handled !== undefined) return handled;
     if (call.url.endsWith("/api/settings/bot-pr-policy") && call.method === "GET") {
       return json({ mode: "ignore", allowlist: [] });
+    }
+    if (call.url.endsWith("/api/targets/all") && call.method === "GET") {
+      return json({
+        defaults: {
+          trigger_mode: "open",
+          review_level: "default",
+          check_min_score: 80,
+          check_pass_verdicts: ["approve"],
+          check_pass_verdicts_readable: true,
+          review_drafts: false,
+          review_enabled: true,
+        },
+        target_count: 1,
+      });
+    }
+    if (call.url.endsWith("/api/settings/review-rules") && call.method === "GET") {
+      return json({ customRules: "", pathIgnoreGlobs: [], targetBranches: [], outputLanguage: "auto" });
+    }
+    if (call.url.endsWith("/api/settings/rerun-badge") && call.method === "GET") {
+      return json({ suppressPublicRepoBadge: false });
     }
     return json({ grants: [] });
   }) as unknown as typeof fetch;
@@ -383,7 +403,7 @@ describe("workspace bot-PR policy row", () => {
       expect(page.allowlist()).toBeNull();
 
       await act(async () => {
-        page.win.history.pushState(null, "", "/dashboard/ws_beta/settings?tab=configuration");
+        page.win.history.pushState(null, "", "/dashboard/ws_beta/settings?tab=review-policy");
         page.win.dispatchEvent(new page.win.Event("popstate") as never);
       });
       await flush();
@@ -506,7 +526,7 @@ describe("workspace rerun badge SettingsRow", () => {
       }
       return undefined;
     });
-    const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings?tab=configuration");
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings?tab=review-policy");
     const raw = win.document.createElement("div");
     win.document.body.appendChild(raw);
     const root = createRoot(raw as unknown as Element);
