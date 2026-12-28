@@ -6646,6 +6646,7 @@ async function insightsSummaryJson(
     findings_distribution: insights.findingsDistribution,
     repos: insights.repos,
     quality_metrics: insights.qualityMetrics,
+    calibration: insights.calibration,
   });
 }
 
@@ -9229,6 +9230,11 @@ const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) =
             provider: head.latest_review.provider ?? "",
             reviewed_at: head.latest_review.reviewed_at,
             head_sha: head.latest_review.head_sha,
+            score: head.latest_review.score ?? null,
+            confidence_pct: head.latest_review.confidence_pct ?? null,
+            confidence_tier: head.latest_review.confidence_tier ?? null,
+            calibration_status: head.latest_review.calibration_status ?? null,
+            dimensions: head.latest_review.dimensions ?? null,
           },
   });
 };
@@ -9299,6 +9305,11 @@ const pullRequestRecordsRoute = async (
         head_sha: review.head_sha,
         round: review.round,
         severity_counts: review.severity_counts,
+        score: review.score,
+        confidence_pct: review.confidence_pct,
+        confidence_tier: review.confidence_tier,
+        calibration_status: review.calibration_status,
+        dimensions: review.dimensions,
         duration_ms: review.duration_ms,
       })),
       total: page.total,

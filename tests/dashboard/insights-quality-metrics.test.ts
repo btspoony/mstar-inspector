@@ -565,6 +565,7 @@ describe("createInsightsStore qualityMetrics", () => {
         "repos",
         "findingsDistribution",
         "qualityMetrics",
+        "calibration",
       ].sort(),
     );
     expect(insights.reviewsTotal).toBe(2);

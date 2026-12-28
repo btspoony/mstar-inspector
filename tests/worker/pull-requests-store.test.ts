@@ -172,6 +172,9 @@ describe("listPullRequests", () => {
       reviewed_at: "2026-02-01 00:00:00",
       round: null,
       score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(byNumber.get(131)!.failure_count).toBe(2);
@@ -191,6 +194,9 @@ describe("listPullRequests", () => {
       reviewed_at: "2026-02-01 00:00:00",
       round: 2,
       score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
       severity_counts: { must_fix: 1, should_fix: 2, may_fix: 0, nit: 3 },
     });
     const asObject = JSON.stringify({
@@ -204,12 +210,25 @@ describe("listPullRequests", () => {
       reviewed_at: "2026-02-01 00:00:00",
       round: null,
       score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(parseLatestReview(null)).toBeNull();
   });
 
   test("parseLatestReview validates score like tallyScore and tolerates malformed JSON", () => {
+    const parsedBase = {
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: null,
+      score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    };
     const base = {
       verdict: "approve",
       reviewed_at: "2026-02-01 00:00:00",
@@ -217,13 +236,33 @@ describe("listPullRequests", () => {
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     };
     for (const score of [0, 64, 100]) {
-      expect(parseLatestReview(JSON.stringify({ ...base, score }))).toEqual({ ...base, score });
+      expect(parseLatestReview(JSON.stringify({ ...base, score }))).toEqual({ ...parsedBase, score });
     }
     for (const score of [64.5, -1, 101, "64", true, null, undefined]) {
       const parsed = parseLatestReview(JSON.stringify({ ...base, score }));
-      expect(parsed).toEqual({ ...base, score: null });
+      expect(parsed).toEqual(parsedBase);
     }
-    expect(parseLatestReview(JSON.stringify(base))).toEqual({ ...base, score: null });
+    expect(parseLatestReview(JSON.stringify(base))).toEqual(parsedBase);
+    expect(
+      parseLatestReview(
+        JSON.stringify({
+          ...base,
+          confidence_pct: 0,
+          confidence_tier: "low",
+          calibration_status: "beta",
+        }),
+      ),
+    ).toEqual({
+      ...parsedBase,
+      confidence_pct: 0,
+      confidence_tier: "low",
+      calibration_status: "beta",
+    });
+    for (const confidence_pct of [-1, 101, 20.5, "20", true, null, undefined]) {
+      expect(parseLatestReview(JSON.stringify({ ...base, confidence_pct }))?.confidence_pct).toBeNull();
+    }
+    expect(parseLatestReview(JSON.stringify({ ...base, confidence_tier: "HIGH" }))?.confidence_tier).toBeNull();
+    expect(parseLatestReview(JSON.stringify({ ...base, calibration_status: "experimental" }))?.calibration_status).toBeNull();
     expect(parseLatestReview("{not json")).toBeNull();
     expect(parseLatestReview("null")).toBeNull();
   });
@@ -242,6 +281,7 @@ describe("listPullRequests", () => {
       [207, JSON.stringify({ tally: { scorePct: "64" } })],
       [208, JSON.stringify({ tally: { scorePct: true } })],
       [209, JSON.stringify({ verdict: "approve" })],
+      [211, JSON.stringify({ tally: { scorePct: -1 } })],
     ];
     db.raw
       .prepare("INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at) VALUES ('i1', ?, 77, 'acme', datetime('now'))")
@@ -279,6 +319,7 @@ describe("listPullRequests", () => {
       208: null,
       209: null,
       210: null,
+      211: null,
     };
     for (const [prNumber, score] of Object.entries(expected)) {
       expect(byNumber.get(Number(prNumber))!.latest_review).toMatchObject({ score });
@@ -318,6 +359,9 @@ describe("listPullRequests", () => {
       reviewed_at: "2026-02-01 00:00:00",
       round: 3,
       score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
       severity_counts: { must_fix: 2, should_fix: 1, may_fix: 3, nit: 0 },
     });
     expect(byNumber.get(133)!.latest_review).toEqual({
@@ -325,6 +369,9 @@ describe("listPullRequests", () => {
       reviewed_at: "2026-01-01 00:00:00",
       round: null,
       score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
   });
@@ -601,6 +648,9 @@ describe("listPullRequests", () => {
       reviewed_at: expect.any(String),
       round: null,
       score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(rows[0]!.failure_count).toBe(1);
@@ -682,6 +732,9 @@ describe("listPullRequests repository filter + option set", () => {
       reviewed_at: "2026-02-01 00:00:00",
       round: null,
       score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(newest.failure_count).toBe(1);
@@ -872,6 +925,11 @@ describe("pull request detail reads", () => {
       provider: "p1",
       reviewed_at: "2026-01-02 00:00:00",
       head_sha: "sha-r1",
+      score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
+      dimensions: null,
     });
 
     expect(await store.countPullRequestRecords(SCOPE, "acme", "widgets", 131)).toEqual({

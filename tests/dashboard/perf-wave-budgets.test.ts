@@ -428,6 +428,9 @@ describe("Task 4 D1 wave and statement budgets", () => {
       expect(actual.reviewsTotal).toBe(refTotal);
       expect(actual.findingsBySeverity).toEqual(refSeverities as typeof actual.findingsBySeverity);
       expect(actual.weeklyTrend).toEqual(refWeekly as typeof actual.weeklyTrend);
+      expect(actual.calibration.reviews_total).toBe(actual.reviewsTotal);
+      expect(actual.calibration.avg_confidence_pct).toBeNull();
+      expect(actual.calibration.avg_score_pct).toBeNull();
       if (opts.windowDays > 30) {
         expect(actual.dailyTrend).toEqual([]);
         expect(events[0]!.sqls.some((s) => /AS day_start/i.test(s))).toBe(false);
@@ -483,6 +486,8 @@ describe("Task 4 D1 wave and statement budgets", () => {
       });
       expect(list.rows).toHaveLength(1);
       expect(list.rows[0]!.latest_review?.verdict).toBe("ship it");
+      expect(list.rows[0]!.latest_review?.score).toBeNull();
+      expect(list.rows[0]!.latest_review?.confidence_pct).toBeNull();
       const batchEvent = events.find((e) => e.kind === "batch");
       expect(batchEvent).toBeDefined();
       expect(batchEvent!.sqls.length).toBeLessThanOrEqual(2);
@@ -511,6 +516,34 @@ describe("Task 4 D1 wave and statement budgets", () => {
       expect(res.status).toBe(200);
       const routeEvents = events.slice(1);
       // 1 wave for head+counts batch (+ liveReviewLocks in parallel)
+      expect(routeEvents.filter((e) => e.kind === "batch")).toHaveLength(1);
+      expect(routeEvents.length).toBeLessThanOrEqual(2);
+    }
+
+    // Zero scores must survive as non-null 0, while the batch budget stays unchanged.
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, reviewed_at, verdict, summary_md, envelope, target_id)
+         VALUES ('rev-pr-43', 1, 'acme', 'api', 42, 'abc124', datetime('now'), 'ship it', 'ok', ?, ?)`,
+      )
+      .run(
+        JSON.stringify({ tally: { scorePct: 0, confidence: { pct: 0, tier: "low" }, calibration_status: "beta" } }),
+        targetId,
+      );
+    {
+      const { observed, events } = observeD1(db);
+      const res = await worker.fetch(
+        await authedGet("/dashboard/acme/api/pull-requests/acme/api/42"),
+        envFor(observed),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        latest_review: { score: number | null; confidence_pct: number | null; confidence_tier: string | null };
+      };
+      expect(body.latest_review.score).toBe(0);
+      expect(body.latest_review.confidence_pct).toBe(0);
+      expect(body.latest_review.confidence_tier).toBe("low");
+      const routeEvents = events.slice(1);
       expect(routeEvents.filter((e) => e.kind === "batch")).toHaveLength(1);
       expect(routeEvents.length).toBeLessThanOrEqual(2);
     }

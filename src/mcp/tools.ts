@@ -520,6 +520,7 @@ async function getQualityInsights(ctx: McpToolContext, rawArgs: unknown): Promis
     findings_distribution: insights.findingsDistribution,
     repos: insights.repos,
     quality_metrics: insights.qualityMetrics,
+    calibration: insights.calibration,
   };
 }
 

@@ -325,6 +325,38 @@ describe("createInsightsStore", () => {
           top_false_positive_categories: [],
         },
       },
+      calibration: {
+        reviews_total: 0,
+        scored_reviews: 0,
+        legacy_v1_reviews: 0,
+        confidence_reviews: 0,
+        confidence_missing: 0,
+        confidence_unrecognized: 0,
+        confidence_high: 0,
+        confidence_medium: 0,
+        confidence_low: 0,
+        avg_score_pct: null,
+        avg_confidence_pct: null,
+        high_confidence_share: null,
+        by_calibration_status: { beta: 0, calibrated: 0, legacy_unversioned: 0 },
+        dimensions: {
+          correctness: { applicable_count: 0, avg_score: null },
+          security_contracts: { applicable_count: 0, avg_score: null },
+          spec_alignment: { applicable_count: 0, avg_score: null },
+          verification_hygiene: { applicable_count: 0, avg_score: null },
+        },
+        trend: dayGrid(30).map((bucket_start) => ({
+          bucket_start,
+          granularity: "day" as const,
+          scored_reviews: 0,
+          confidence_reviews: 0,
+          confidence_unrecognized: 0,
+          avg_score_pct: null,
+          avg_confidence_pct: null,
+          high_confidence_share: null,
+          by_calibration_status: { beta: 0, calibrated: 0, legacy_unversioned: 0 },
+        })),
+      },
     });
   });
 
@@ -859,5 +891,131 @@ describe("createInsightsStore", () => {
       const subquery = query.slice(query.indexOf("review_targets"));
       expect(subquery.slice(0, subquery.indexOf(")")).match(/\?/g)?.length).toBe(1);
     }
+  });
+
+  test("calibration aggregates valid Scoring V2 envelopes, ignores corrupt/out-of-range values, and excludes N/A dimensions", async () => {
+    const db = createMigratedTestD1();
+    const day1 = reviewedAt(1).slice(0, 10);
+    const day2 = reviewedAt(2).slice(0, 10);
+    const envelope = (tally: unknown) => JSON.stringify({ tally });
+    insertReview(db, {
+      id: "c1",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 1,
+      reviewedAt: reviewedAt(1),
+      verdict: "ship it",
+      findings: [],
+      envelope: envelope({
+        scorePct: 100,
+        confidence: { pct: 90, tier: "high" },
+        calibration_status: "beta",
+        dimensions: {
+          correctness: { applicable: true, score: 95 },
+          security_contracts: { applicable: false, score: null },
+          spec_alignment: { applicable: true, score: 100 },
+          verification_hygiene: { applicable: true, score: 100 },
+        },
+      }),
+    });
+    insertReview(db, {
+      id: "c2",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 2,
+      reviewedAt: reviewedAt(2),
+      verdict: "needs fixes",
+      findings: [],
+      envelope: envelope({
+        scorePct: 0,
+        confidence: { pct: 0, tier: "low" },
+        calibration_status: "calibrated",
+        dimensions: {
+          correctness: { applicable: true, score: 50 },
+          security_contracts: { applicable: true, score: 0 },
+          spec_alignment: { applicable: false, score: null },
+          verification_hygiene: { applicable: true, score: 1 },
+        },
+      }),
+    });
+    insertReview(db, {
+      id: "c3",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 3,
+      reviewedAt: reviewedAt(1),
+      verdict: "ship it",
+      findings: [],
+      envelope: envelope({ scorePct: 101, calibration_status: "bogus" }),
+    });
+    insertReview(db, {
+      id: "c5",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 5,
+      reviewedAt: reviewedAt(2),
+      verdict: "ship it",
+      findings: [],
+      envelope: envelope({ confidence: { pct: 101 } }),
+    });
+    insertReview(db, {
+      id: "c4",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 4,
+      reviewedAt: reviewedAt(2),
+      verdict: "ship it",
+      findings: [],
+      envelope: "{}",
+    });
+
+    const insights = await createInsightsStore(db, FIXTURE_SCOPE);
+    expect(insights.calibration).toMatchObject({
+      reviews_total: 5,
+      scored_reviews: 2,
+      legacy_v1_reviews: 3,
+      confidence_reviews: 2,
+      confidence_missing: 3,
+      confidence_unrecognized: 0,
+      confidence_high: 1,
+      confidence_medium: 0,
+      confidence_low: 1,
+      avg_score_pct: 50,
+      avg_confidence_pct: 45,
+      high_confidence_share: 0.5,
+      by_calibration_status: { beta: 1, calibrated: 1, legacy_unversioned: 3 },
+      dimensions: {
+        correctness: { applicable_count: 2, avg_score: 73 },
+        security_contracts: { applicable_count: 1, avg_score: 0 },
+        spec_alignment: { applicable_count: 1, avg_score: 100 },
+        verification_hygiene: { applicable_count: 2, avg_score: 51 },
+      },
+    });
+    const bucket1 = insights.calibration.trend.find((b) => b.bucket_start === day1)!;
+    const bucket2 = insights.calibration.trend.find((b) => b.bucket_start === day2)!;
+    expect(bucket1).toEqual({
+      bucket_start: day1,
+      granularity: "day",
+      scored_reviews: 1,
+      confidence_reviews: 1,
+      confidence_unrecognized: 0,
+      avg_score_pct: 100,
+      avg_confidence_pct: 90,
+      high_confidence_share: 1,
+      by_calibration_status: { beta: 1, calibrated: 0, legacy_unversioned: 1 },
+    });
+    expect(bucket2).toEqual({
+      bucket_start: day2,
+      granularity: "day",
+      scored_reviews: 1,
+      confidence_reviews: 1,
+      confidence_unrecognized: 0,
+      avg_score_pct: 0,
+      avg_confidence_pct: 0,
+      high_confidence_share: 0,
+      by_calibration_status: { beta: 0, calibrated: 1, legacy_unversioned: 2 },
+    });
+    expect(insights.calibration.trend).toHaveLength(31);
+    expect(insights.calibration.reviews_total).toBe(insights.reviewsTotal);
   });
 });

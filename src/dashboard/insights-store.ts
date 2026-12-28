@@ -64,6 +64,52 @@ export type FeedbackSummary = {
  * shape is snake_case and passes through the route untouched; zero internal
  * RP terminology appears here.
  */
+export type InsightsCalibrationDimension = {
+  applicable_count: number;
+  avg_score: number | null;
+};
+
+export type InsightsCalibrationTrendBucket = {
+  bucket_start: string;
+  granularity: "day" | "week";
+  scored_reviews: number;
+  confidence_reviews: number;
+  confidence_unrecognized: number;
+  avg_score_pct: number | null;
+  avg_confidence_pct: number | null;
+  high_confidence_share: number | null;
+  by_calibration_status: {
+    beta: number;
+    calibrated: number;
+    legacy_unversioned: number;
+  };
+};
+
+export type InsightsCalibration = {
+  reviews_total: number;
+  scored_reviews: number;
+  legacy_v1_reviews: number;
+  confidence_reviews: number;
+  confidence_missing: number;
+  confidence_unrecognized: number;
+  confidence_high: number;
+  confidence_medium: number;
+  confidence_low: number;
+  avg_score_pct: number | null;
+  avg_confidence_pct: number | null;
+  high_confidence_share: number | null;
+  by_calibration_status: {
+    beta: number;
+    calibrated: number;
+    legacy_unversioned: number;
+  };
+  dimensions: Record<
+    "correctness" | "security_contracts" | "spec_alignment" | "verification_hygiene",
+    InsightsCalibrationDimension
+  >;
+  trend: InsightsCalibrationTrendBucket[];
+};
+
 export type QualityMetrics = {
   total_findings: number;
   addressed_count: number;
@@ -103,6 +149,7 @@ export type Insights = {
   repos: string[];
   findingsDistribution: FindingsDistributionBucket[];
   qualityMetrics: QualityMetrics;
+  calibration: InsightsCalibration;
 };
 
 type InsightsStatement = {
@@ -175,6 +222,121 @@ const USAGE_WINDOW_SQL = "u.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','
 /** ISO-8601 window predicate (`billing_credit_entries.created_at`). */
 const LEDGER_WINDOW_SQL = "e.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')";
 
+const DIMENSION_KEYS = [
+  "correctness",
+  "security_contracts",
+  "spec_alignment",
+  "verification_hygiene",
+] as const;
+type DimensionKey = (typeof DIMENSION_KEYS)[number];
+
+function scorePctSql(column: string): string {
+  return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.scorePct') = 'integer' AND json_extract(${column}, '$.tally.scorePct') BETWEEN 0 AND 100 THEN json_extract(${column}, '$.tally.scorePct') ELSE NULL END`;
+}
+
+function confidencePctSql(column: string): string {
+  return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.confidence.pct') = 'integer' AND json_extract(${column}, '$.tally.confidence.pct') BETWEEN 0 AND 100 THEN json_extract(${column}, '$.tally.confidence.pct') ELSE NULL END`;
+}
+
+function confidenceTierSql(column: string): string {
+  return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.confidence.tier') = 'text' AND json_extract(${column}, '$.tally.confidence.tier') IN ('high', 'medium', 'low') THEN json_extract(${column}, '$.tally.confidence.tier') ELSE NULL END`;
+}
+
+function calibrationStatusSql(column: string): string {
+  return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.calibration_status') = 'text' AND json_extract(${column}, '$.tally.calibration_status') IN ('beta', 'calibrated') THEN json_extract(${column}, '$.tally.calibration_status') ELSE NULL END`;
+}
+
+function dimensionScoreSql(column: string, dim: DimensionKey): string {
+  return `CASE WHEN json_valid(${column}) AND json_extract(${column}, '$.tally.dimensions.${dim}.applicable') = 1 AND json_type(${column}, '$.tally.dimensions.${dim}.score') = 'integer' AND json_extract(${column}, '$.tally.dimensions.${dim}.score') BETWEEN 0 AND 100 THEN json_extract(${column}, '$.tally.dimensions.${dim}.score') ELSE NULL END`;
+}
+
+function roundHalfUp(numerator: number, denominator: number): number {
+  return Math.floor((numerator + Math.floor(denominator / 2)) / denominator);
+}
+
+type CalibrationGroupRow = {
+  bucket_start: string;
+  verdict: string;
+  confidence_tier: string | null;
+  calibration_status: string | null;
+  count: number;
+  score_sum: number;
+  scored_count: number;
+  confidence_sum: number;
+  confidence_count: number;
+} & Record<`d_${DimensionKey}_sum` | `d_${DimensionKey}_count`, number>;
+
+type CalibrationAccumulator = {
+  reviews_total: number;
+  scored_reviews: number;
+  score_sum: number;
+  confidence_reviews: number;
+  confidence_sum: number;
+  confidence_high: number;
+  confidence_medium: number;
+  confidence_low: number;
+  beta: number;
+  calibrated: number;
+  dimensions: Record<DimensionKey, { sum: number; count: number }>;
+};
+
+function emptyCalibrationAccumulator(): CalibrationAccumulator {
+  return {
+    reviews_total: 0,
+    scored_reviews: 0,
+    score_sum: 0,
+    confidence_reviews: 0,
+    confidence_sum: 0,
+    confidence_high: 0,
+    confidence_medium: 0,
+    confidence_low: 0,
+    beta: 0,
+    calibrated: 0,
+    dimensions: {
+      correctness: { sum: 0, count: 0 },
+      security_contracts: { sum: 0, count: 0 },
+      spec_alignment: { sum: 0, count: 0 },
+      verification_hygiene: { sum: 0, count: 0 },
+    },
+  };
+}
+
+function accumulateCalibration(acc: CalibrationAccumulator, row: CalibrationGroupRow): void {
+  const count = Number(row.count);
+  acc.reviews_total += count;
+  if (row.confidence_tier === "high") acc.confidence_high += count;
+  else if (row.confidence_tier === "medium") acc.confidence_medium += count;
+  else if (row.confidence_tier === "low") acc.confidence_low += count;
+  if (row.calibration_status === "beta") acc.beta += count;
+  else if (row.calibration_status === "calibrated") acc.calibrated += count;
+  acc.scored_reviews += Number(row.scored_count);
+  acc.score_sum += Number(row.score_sum);
+  acc.confidence_reviews += Number(row.confidence_count);
+  acc.confidence_sum += Number(row.confidence_sum);
+  for (const dim of DIMENSION_KEYS) {
+    acc.dimensions[dim].count += Number(row[`d_${dim}_count`]);
+    acc.dimensions[dim].sum += Number(row[`d_${dim}_sum`]);
+  }
+}
+
+function calibrationAverages(acc: CalibrationAccumulator) {
+  const recognized = acc.confidence_high + acc.confidence_medium + acc.confidence_low;
+  return {
+    scored_reviews: acc.scored_reviews,
+    confidence_reviews: acc.confidence_reviews,
+    confidence_unrecognized: acc.confidence_reviews - recognized,
+    avg_score_pct: acc.scored_reviews === 0 ? null : roundHalfUp(acc.score_sum, acc.scored_reviews),
+    avg_confidence_pct:
+      acc.confidence_reviews === 0 ? null : roundHalfUp(acc.confidence_sum, acc.confidence_reviews),
+    high_confidence_share: recognized === 0 ? null : acc.confidence_high / recognized,
+    by_calibration_status: {
+      beta: acc.beta,
+      calibrated: acc.calibrated,
+      legacy_unversioned: acc.reviews_total - acc.beta - acc.calibrated,
+    },
+  };
+}
+
 const MERGE_CLASSES = ["must-fix", "should-fix", "may-fix", "nit"] as const;
 type MergeClass = (typeof MERGE_CLASSES)[number];
 
@@ -233,6 +395,12 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   const ffWindowWhere = `${ffWhere} AND ff.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-' || ? || ' days')`;
   const ffWindowBinds = [...ffWhereBinds, windowDays];
 
+  const dimensionColumns = DIMENSION_KEYS.map(
+    (dim) =>
+      `COALESCE(SUM(${dimensionScoreSql("r.envelope", dim)}), 0) AS d_${dim}_sum,
+       SUM(CASE WHEN ${dimensionScoreSql("r.envelope", dim)} IS NOT NULL THEN 1 ELSE 0 END) AS d_${dim}_count`,
+  ).join(",\n");
+
   type DayTrendRow = { day_start: string; reviews: number; findings: number };
   type DistributionRow = { bucket_start: string; severity: string; count: number };
   type LifecycleRow = { merge_class: string | null; state: string; count: number };
@@ -254,11 +422,19 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   const statements: InsightsStatement[] = [
     db
       .prepare(
-        `SELECT r.verdict AS verdict, COUNT(*) AS count
+        `SELECT ${bucketSql} AS bucket_start,
+                r.verdict AS verdict,
+                ${confidenceTierSql("r.envelope")} AS confidence_tier,
+                ${calibrationStatusSql("r.envelope")} AS calibration_status,
+                COUNT(*) AS count,
+                COALESCE(SUM(${scorePctSql("r.envelope")}), 0) AS score_sum,
+                COUNT(${scorePctSql("r.envelope")}) AS scored_count,
+                COALESCE(SUM(${confidencePctSql("r.envelope")}), 0) AS confidence_sum,
+                COUNT(${confidencePctSql("r.envelope")}) AS confidence_count,
+                ${dimensionColumns}
          FROM reviews r
          WHERE ${whereSql}
-         GROUP BY r.verdict
-         ORDER BY count DESC, r.verdict ASC`,
+         GROUP BY bucket_start, verdict, confidence_tier, calibration_status`,
       )
       .bind(...binds),
     db
@@ -477,7 +653,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   );
 
   const batchResults = await runD1Batch(db, statements);
-  const verdictRows = batchResults[0]!.results as VerdictCount[];
+  const verdictRows = batchResults[0]!.results as CalibrationGroupRow[];
   const distributionRows = batchResults[1]!.results as DistributionRow[];
   const trendRaw = batchResults[2]!.results;
   const repoRaw = includeRepos ? (batchResults[3]!.results as Array<{ repo: string }>) : [];
@@ -494,6 +670,14 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     .sort((a, b) => Number(b.count) - Number(a.count) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
   const reviewsTotal = verdictRows.reduce((sum, row) => sum + Number(row.count), 0);
+
+  const verdictTotals = new Map<string, number>();
+  for (const row of verdictRows) {
+    verdictTotals.set(row.verdict, (verdictTotals.get(row.verdict) ?? 0) + Number(row.count));
+  }
+  const verdictDistribution: VerdictCount[] = [...verdictTotals.entries()]
+    .map(([verdict, count]) => ({ verdict, count }))
+    .sort((a, b) => b.count - a.count || (a.verdict < b.verdict ? -1 : a.verdict > b.verdict ? 1 : 0));
 
   const severityTotals = new Map<string, number>();
   for (const row of distributionRows) {
@@ -521,6 +705,55 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     const bucket = distributionBuckets.get(row.bucket_start)!;
     bucket.by_severity[row.severity] = (bucket.by_severity[row.severity] ?? 0) + row.count;
   }
+
+  const calibrationTotals = emptyCalibrationAccumulator();
+  const calibrationByBucket = new Map<string, CalibrationAccumulator>();
+  for (const row of verdictRows) {
+    accumulateCalibration(calibrationTotals, row);
+    let bucketAcc = calibrationByBucket.get(row.bucket_start);
+    if (bucketAcc === undefined) {
+      bucketAcc = emptyCalibrationAccumulator();
+      calibrationByBucket.set(row.bucket_start, bucketAcc);
+    }
+    accumulateCalibration(bucketAcc, row);
+  }
+  const totalsAverages = calibrationAverages(calibrationTotals);
+  const calibration: InsightsCalibration = {
+    reviews_total: calibrationTotals.reviews_total,
+    scored_reviews: totalsAverages.scored_reviews,
+    legacy_v1_reviews: calibrationTotals.reviews_total - totalsAverages.scored_reviews,
+    confidence_reviews: totalsAverages.confidence_reviews,
+    confidence_missing: calibrationTotals.reviews_total - totalsAverages.confidence_reviews,
+    confidence_unrecognized: totalsAverages.confidence_unrecognized,
+    confidence_high: calibrationTotals.confidence_high,
+    confidence_medium: calibrationTotals.confidence_medium,
+    confidence_low: calibrationTotals.confidence_low,
+    avg_score_pct: totalsAverages.avg_score_pct,
+    avg_confidence_pct: totalsAverages.avg_confidence_pct,
+    high_confidence_share: totalsAverages.high_confidence_share,
+    by_calibration_status: totalsAverages.by_calibration_status,
+    dimensions: Object.fromEntries(
+      DIMENSION_KEYS.map((dim) => {
+        const { count, sum } = calibrationTotals.dimensions[dim];
+        return [dim, { applicable_count: count, avg_score: count === 0 ? null : roundHalfUp(sum, count) }];
+      }),
+    ) as InsightsCalibration["dimensions"],
+    trend: grid.map((bucket_start) => {
+      const bucketAcc = calibrationByBucket.get(bucket_start) ?? emptyCalibrationAccumulator();
+      const bucketAverages = calibrationAverages(bucketAcc);
+      return {
+        bucket_start,
+        granularity,
+        scored_reviews: bucketAverages.scored_reviews,
+        confidence_reviews: bucketAverages.confidence_reviews,
+        confidence_unrecognized: bucketAverages.confidence_unrecognized,
+        avg_score_pct: bucketAverages.avg_score_pct,
+        avg_confidence_pct: bucketAverages.avg_confidence_pct,
+        high_confidence_share: bucketAverages.high_confidence_share,
+        by_calibration_status: bucketAverages.by_calibration_status,
+      };
+    }),
+  };
 
   let weeklyTrend: WeekBucket[];
   let dailyTrend: DayBucket[] = [];
@@ -670,11 +903,12 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   return {
     reviewsTotal,
     findingsBySeverity,
-    verdictDistribution: verdictRows,
+    verdictDistribution,
     weeklyTrend,
     dailyTrend,
     repos: repoRaw.map((row) => row.repo).filter((name) => name.length > 0),
     findingsDistribution: starts.map((bucket_start) => distributionBuckets.get(bucket_start)!),
     qualityMetrics,
+    calibration,
   };
 }
