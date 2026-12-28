@@ -518,9 +518,9 @@ describe("createInsightsStore qualityMetrics", () => {
     ]);
 
     expect(qm.hotspot_files).toEqual([
-      { file_path: "src/a.ts", total: 2, addressed: 1, open: 1 },
-      { file_path: "src/b.ts", total: 1, addressed: 0, open: 0 },
-      { file_path: "src/c.ts", total: 1, addressed: 0, open: 0 },
+      { repo: "Acme/Widgets", file_path: "src/a.ts", total: 2, addressed: 1, open: 1 },
+      { repo: "Acme/Widgets", file_path: "src/c.ts", total: 1, addressed: 0, open: 0 },
+      { repo: "acme/portal", file_path: "src/b.ts", total: 1, addressed: 0, open: 0 },
     ]);
 
     expect(qm.total_credit_micros).toBe(1_000_000);
@@ -528,6 +528,9 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(qm.by_bot).toEqual([
       {
         bot_id: "bot-a",
+        bot_name: "bot-a",
+        bot_workspace_name: "Default",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 1,
         total_credit_micros: 600_000,
@@ -535,6 +538,9 @@ describe("createInsightsStore qualityMetrics", () => {
       },
       {
         bot_id: "bot-b",
+        bot_name: "bot-b",
+        bot_workspace_name: "Default",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 0,
         total_credit_micros: 400_000,
@@ -656,11 +662,14 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(theirs.qualityMetrics.total_credit_micros).toBe(900_000);
     expect(theirs.qualityMetrics.top_categories).toEqual([{ category: "other-only", count: 1 }]);
     expect(theirs.qualityMetrics.hotspot_files).toEqual([
-      { file_path: "other/file.ts", total: 1, addressed: 1, open: 0 },
+      { repo: "Acme/Widgets", file_path: "other/file.ts", total: 1, addressed: 1, open: 0 },
     ]);
     expect(theirs.qualityMetrics.by_bot).toEqual([
       {
         bot_id: "bot-other",
+        bot_name: "bot-other",
+        bot_workspace_name: "ws-other",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 1,
         total_credit_micros: 900_000,
@@ -759,7 +768,7 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(workspace.qualityMetrics.total_credit_micros).toBe(100_000);
     expect(workspace.qualityMetrics.top_categories).toEqual([{ category: "cat-live", count: 1 }]);
     expect(workspace.qualityMetrics.hotspot_files).toEqual([
-      { file_path: "live.ts", total: 1, addressed: 1, open: 0 },
+      { repo: "acme/live", file_path: "live.ts", total: 1, addressed: 1, open: 0 },
     ]);
     expect(workspace.qualityMetrics.by_bot.map((row) => row.bot_id)).toEqual(["bot-live"]);
 
@@ -922,17 +931,124 @@ describe("createInsightsStore qualityMetrics", () => {
 
     const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
     expect(insights.qualityMetrics.hotspot_files).toEqual([
-      { file_path: "src/a.ts", total: 3, addressed: 1, open: 2 },
-      { file_path: "src/b.ts", total: 2, addressed: 1, open: 0 },
-      { file_path: "src/c.ts", total: 2, addressed: 0, open: 2 },
-      { file_path: "src/z-0.ts", total: 1, addressed: 0, open: 1 },
-      { file_path: "src/z-1.ts", total: 1, addressed: 0, open: 1 },
-      { file_path: "src/z-2.ts", total: 1, addressed: 0, open: 1 },
-      { file_path: "src/z-3.ts", total: 1, addressed: 0, open: 1 },
-      { file_path: "src/z-4.ts", total: 1, addressed: 0, open: 1 },
-      { file_path: "src/z-5.ts", total: 1, addressed: 0, open: 1 },
-      { file_path: "src/z-6.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/a.ts", total: 3, addressed: 1, open: 2 },
+      { repo: "acme/hot", file_path: "src/b.ts", total: 2, addressed: 1, open: 0 },
+      { repo: "acme/hot", file_path: "src/c.ts", total: 2, addressed: 0, open: 2 },
+      { repo: "acme/hot", file_path: "src/z-0.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/z-1.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/z-2.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/z-3.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/z-4.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/z-5.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/z-6.ts", total: 1, addressed: 0, open: 1 },
     ]);
+  });
+
+  test("hotspot_files groups identical file paths in different repos separately and breaks ties by repo then path", async () => {
+    const db = createMigratedTestD1();
+    const repos = [
+      { botId: "bot-h1", targetId: "target-h1", owner: "acme", repo: "alpha", repoId: 5101, githubAppId: 9311, count: 1 },
+      { botId: "bot-h2", targetId: "target-h2", owner: "acme", repo: "beta", repoId: 5102, githubAppId: 9312, count: 2 },
+      { botId: "bot-h3", targetId: "target-h3", owner: "acme", repo: "gamma", repoId: 5103, githubAppId: 9313, count: 1 },
+    ];
+    repos.forEach((spec, repoIndex) => {
+      seedTenant(db, {
+        workspaceId: WORKSPACE,
+        botId: spec.botId,
+        targetId: spec.targetId,
+        owner: spec.owner,
+        repo: spec.repo,
+        repoId: spec.repoId,
+        githubAppId: spec.githubAppId,
+      });
+      seedReview(db, {
+        id: `r-h${repoIndex}`,
+        targetId: spec.targetId,
+        botId: spec.botId,
+        owner: spec.owner,
+        repo: spec.repo,
+        prNumber: 1,
+      });
+      seedPublication(db, { id: `pub-h${repoIndex}`, botId: spec.botId, owner: spec.owner, repo: spec.repo, prNumber: 1 });
+      for (let index = 0; index < spec.count; index += 1) {
+        seedFinding(db, {
+          id: `f-h${repoIndex}-${index}`,
+          botId: spec.botId,
+          targetId: spec.targetId,
+          owner: spec.owner,
+          repo: spec.repo,
+          prNumber: 1,
+          publicationId: `pub-h${repoIndex}`,
+          state: index === 0 ? "open" : "addressed",
+          original: { filePath: "src/index.ts" },
+        });
+      }
+    });
+
+    const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(insights.qualityMetrics.hotspot_files).toEqual([
+      { repo: "acme/beta", file_path: "src/index.ts", total: 2, addressed: 1, open: 1 },
+      { repo: "acme/alpha", file_path: "src/index.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/gamma", file_path: "src/index.ts", total: 1, addressed: 0, open: 1 },
+    ]);
+  });
+
+  test("by_bot metadata is null unless the bot is live, its workspace is live, and it is owned or shared with this workspace", async () => {
+    const db = createMigratedTestD1();
+    seedWorkspace(db, OTHER_WORKSPACE);
+    seedWorkspace(db, "ws-gone");
+    const specs = [
+      { botId: "bot-owned", workspaceId: WORKSPACE, scope: "owned" },
+      { botId: "bot-shared", workspaceId: OTHER_WORKSPACE, scope: "shared" },
+      { botId: "bot-deleted", workspaceId: WORKSPACE, scope: "owned" },
+      { botId: "bot-gone-ws", workspaceId: "ws-gone", scope: "owned" },
+      { botId: "bot-external", workspaceId: OTHER_WORKSPACE, scope: "owned" },
+    ];
+    specs.forEach((spec, index) => {
+      seedTenant(db, {
+        workspaceId: WORKSPACE,
+        botId: spec.botId,
+        targetId: `target-${spec.botId}`,
+        owner: "acme",
+        repo: spec.botId,
+        repoId: 5200 + index,
+        githubAppId: 9320 + index,
+      });
+      seedReview(db, {
+        id: `r-${spec.botId}`,
+        targetId: `target-${spec.botId}`,
+        botId: spec.botId,
+        owner: "acme",
+        repo: spec.botId,
+        prNumber: 1,
+      });
+      seedUsage(db, { reviewId: `r-${spec.botId}`, seq: 1, token: `tok-${spec.botId}`, botId: spec.botId });
+      db.raw
+        .prepare("UPDATE review_bots SET workspace_id = ?, scope = ? WHERE id = ?")
+        .run(spec.workspaceId, spec.scope, spec.botId);
+    });
+    db.raw.prepare("UPDATE review_bots SET deleted_at = '2026-12-01T00:00:00.000Z' WHERE id = 'bot-deleted'").run();
+    db.raw.prepare("UPDATE workspaces SET deleted_at = '2026-12-01T00:00:00.000Z' WHERE id = 'ws-gone'").run();
+
+    const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    const rows = new Map(insights.qualityMetrics.by_bot.map((row) => [row.bot_id, row]));
+    expect(rows.get("bot-owned")).toMatchObject({
+      bot_name: "bot-owned",
+      bot_workspace_name: "Default",
+      bot_scope: "owned",
+    });
+    expect(rows.get("bot-shared")).toMatchObject({
+      bot_name: "bot-shared",
+      bot_workspace_name: OTHER_WORKSPACE,
+      bot_scope: "shared",
+    });
+    for (const id of ["bot-deleted", "bot-gone-ws", "bot-external"]) {
+      expect(rows.get(id)).toMatchObject({
+        bot_name: null,
+        bot_workspace_name: null,
+        bot_scope: null,
+      });
+    }
   });
 
   test("cost joins consume entries by (review_id, seq, workspace_id) and keeps zero-credit bots in by_bot", async () => {
@@ -1014,6 +1130,9 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(insights.qualityMetrics.by_bot).toEqual([
       {
         bot_id: "bot-paid",
+        bot_name: "bot-paid",
+        bot_workspace_name: "Default",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 1,
         total_credit_micros: 500_000,
@@ -1021,6 +1140,9 @@ describe("createInsightsStore qualityMetrics", () => {
       },
       {
         bot_id: "bot-zero",
+        bot_name: "bot-zero",
+        bot_workspace_name: "Default",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 0,
         total_credit_micros: 0,
@@ -1114,6 +1236,9 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(qm.by_bot).toEqual([
       {
         bot_id: "bot-a",
+        bot_name: "bot-a",
+        bot_workspace_name: "Default",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 3,
         total_credit_micros: 0,
@@ -1121,6 +1246,9 @@ describe("createInsightsStore qualityMetrics", () => {
       },
       {
         bot_id: "bot-b",
+        bot_name: "bot-b",
+        bot_workspace_name: "Default",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 2,
         total_credit_micros: 0,
@@ -1204,6 +1332,9 @@ describe("createInsightsStore qualityMetrics", () => {
     ]);
     expect(insights.qualityMetrics.by_bot[0]).toEqual({
       bot_id: "bot-01",
+      bot_name: "bot-01",
+      bot_workspace_name: "Default",
+      bot_scope: "owned",
       reviews: 2,
       addressed_findings: 0,
       total_credit_micros: 8_000,
@@ -1366,6 +1497,9 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(qm.by_bot).toEqual([
       {
         bot_id: "bot-spend",
+        bot_name: "bot-spend",
+        bot_workspace_name: "Default",
+        bot_scope: "owned",
         reviews: 1,
         addressed_findings: 0,
         total_credit_micros: 500_000,

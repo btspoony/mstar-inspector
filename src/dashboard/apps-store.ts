@@ -615,6 +615,7 @@ export type PullRequestRow = {
     verdict: string;
     reviewed_at: string;
     round: number | null;
+    score: number | null;
     severity_counts: {
       must_fix: number;
       should_fix: number;
@@ -3681,6 +3682,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                          'verdict', r.verdict,
                          'reviewed_at', r.reviewed_at,
                          'round', r.round,
+                         'score', CASE WHEN json_valid(r.envelope) AND json_type(r.envelope, '$.tally.scorePct') = 'integer' THEN json_extract(r.envelope, '$.tally.scorePct') ELSE NULL END,
                          'severity_counts',
                          (SELECT json_object(
                             'must_fix', COALESCE(SUM(CASE WHEN fd.severity = 'must-fix' THEN 1 ELSE 0 END), 0),
@@ -5139,20 +5141,37 @@ export type PullRequestHeadRow = PullRequestBaseRow & {
 
 export function parseLatestReview(raw: string | null): PullRequestRow["latest_review"] {
   if (raw === null) return null;
-  const parsed = JSON.parse(raw) as NonNullable<PullRequestRow["latest_review"]> & {
+  let parsed: Omit<NonNullable<PullRequestRow["latest_review"]>, "score"> & {
     severity_counts?: unknown;
+    score?: unknown;
   };
+  try {
+    parsed = JSON.parse(raw) as typeof parsed;
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object") return null;
   // Some SQLite builds embed a nested json_object() result as JSON text rather
   // than a typed object; normalize both shapes to one object or null.
   const rawCounts = parsed.severity_counts;
-  const severity_counts =
-    typeof rawCounts === "string"
-      ? (JSON.parse(rawCounts) as NonNullable<NonNullable<PullRequestRow["latest_review"]>["severity_counts"]>)
-      : ((rawCounts as NonNullable<PullRequestRow["latest_review"]>["severity_counts"]) ?? null);
+  let severity_counts: NonNullable<PullRequestRow["latest_review"]>["severity_counts"];
+  if (typeof rawCounts === "string") {
+    try {
+      severity_counts = JSON.parse(rawCounts) as NonNullable<PullRequestRow["latest_review"]>["severity_counts"];
+    } catch {
+      severity_counts = null;
+    }
+  } else {
+    severity_counts = (rawCounts as NonNullable<PullRequestRow["latest_review"]>["severity_counts"]) ?? null;
+  }
+  const rawScore = parsed.score;
+  const score =
+    typeof rawScore === "number" && Number.isInteger(rawScore) && rawScore >= 0 && rawScore <= 100 ? rawScore : null;
   return {
     verdict: parsed.verdict,
     reviewed_at: parsed.reviewed_at,
     round: parsed.round ?? null,
+    score,
     severity_counts,
   };
 }

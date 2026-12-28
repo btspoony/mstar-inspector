@@ -171,6 +171,7 @@ describe("listPullRequests", () => {
       verdict: "approve",
       reviewed_at: "2026-02-01 00:00:00",
       round: null,
+      score: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(byNumber.get(131)!.failure_count).toBe(2);
@@ -189,6 +190,7 @@ describe("listPullRequests", () => {
       verdict: "approve",
       reviewed_at: "2026-02-01 00:00:00",
       round: 2,
+      score: null,
       severity_counts: { must_fix: 1, should_fix: 2, may_fix: 0, nit: 3 },
     });
     const asObject = JSON.stringify({
@@ -201,9 +203,86 @@ describe("listPullRequests", () => {
       verdict: "approve",
       reviewed_at: "2026-02-01 00:00:00",
       round: null,
+      score: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(parseLatestReview(null)).toBeNull();
+  });
+
+  test("parseLatestReview validates score like tallyScore and tolerates malformed JSON", () => {
+    const base = {
+      verdict: "approve",
+      reviewed_at: "2026-02-01 00:00:00",
+      round: null,
+      severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
+    };
+    for (const score of [0, 64, 100]) {
+      expect(parseLatestReview(JSON.stringify({ ...base, score }))).toEqual({ ...base, score });
+    }
+    for (const score of [64.5, -1, 101, "64", true, null, undefined]) {
+      const parsed = parseLatestReview(JSON.stringify({ ...base, score }));
+      expect(parsed).toEqual({ ...base, score: null });
+    }
+    expect(parseLatestReview(JSON.stringify(base))).toEqual({ ...base, score: null });
+    expect(parseLatestReview("{not json")).toBeNull();
+    expect(parseLatestReview("null")).toBeNull();
+  });
+
+  test("latest_review.score reads tally.scorePct from the review envelope and never crashes on corrupted JSON", async () => {
+    const db = createMigratedTestD1();
+    seedApp(db);
+    const store = createReviewBotsStore(db);
+    const envelopes: Array<[number, string | null]> = [
+      [201, JSON.stringify({ tally: { scorePct: 0 } })],
+      [202, JSON.stringify({ tally: { scorePct: 64 } })],
+      [203, JSON.stringify({ tally: { scorePct: 100 } })],
+      [204, null],
+      [205, JSON.stringify({ tally: { scorePct: 64.5 } })],
+      [206, JSON.stringify({ tally: { scorePct: 101 } })],
+      [207, JSON.stringify({ tally: { scorePct: "64" } })],
+      [208, JSON.stringify({ tally: { scorePct: true } })],
+      [209, JSON.stringify({ verdict: "approve" })],
+    ];
+    db.raw
+      .prepare("INSERT INTO github_app_installations (id, app_id, installation_id, account_login, seen_at) VALUES ('i1', ?, 77, 'acme', datetime('now'))")
+      .run(APP_ID);
+    for (const [prNumber, envelope] of envelopes) {
+      await store.upsertPullRequest({ ...PR, prNumber, headSha: `sha-${prNumber}` });
+      db.raw
+        .prepare(
+          `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict, app_id, target_id, reviewed_at, envelope)
+           VALUES (?, 77, 'acme', 'widgets', ?, ?, 'approve', ?, ?, '2026-02-01 00:00:00', ?)`,
+        )
+        .run(`r-${prNumber}`, prNumber, `sha-${prNumber}`, APP_ID, TARGET_ID, envelope);
+    }
+    db.raw.run("PRAGMA ignore_check_constraints = ON");
+    await store.upsertPullRequest({ ...PR, prNumber: 210, headSha: "sha-210" });
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, installation_id, owner, repo, pr_number, head_sha, verdict, app_id, target_id, reviewed_at, envelope)
+         VALUES ('r-210', 77, 'acme', 'widgets', 210, 'sha-210', 'approve', ?, ?, '2026-02-01 00:00:00', '{corrupt')`,
+      )
+      .run(APP_ID, TARGET_ID);
+    db.raw.run("PRAGMA ignore_check_constraints = OFF");
+    syncReviewBotColumn(db);
+
+    const { rows } = await store.listPullRequests(SCOPE);
+    const byNumber = new Map(rows.map((row) => [row.number, row]));
+    const expected: Record<number, number | null> = {
+      201: 0,
+      202: 64,
+      203: 100,
+      204: null,
+      205: null,
+      206: null,
+      207: null,
+      208: null,
+      209: null,
+      210: null,
+    };
+    for (const [prNumber, score] of Object.entries(expected)) {
+      expect(byNumber.get(Number(prNumber))!.latest_review).toMatchObject({ score });
+    }
   });
 
   test("latest_review carries the round and severity counts as a nested object", async () => {
@@ -238,12 +317,14 @@ describe("listPullRequests", () => {
       verdict: "comment",
       reviewed_at: "2026-02-01 00:00:00",
       round: 3,
+      score: null,
       severity_counts: { must_fix: 2, should_fix: 1, may_fix: 3, nit: 0 },
     });
     expect(byNumber.get(133)!.latest_review).toEqual({
       verdict: "approve",
       reviewed_at: "2026-01-01 00:00:00",
       round: null,
+      score: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
   });
@@ -519,6 +600,7 @@ describe("listPullRequests", () => {
       verdict: "approve",
       reviewed_at: expect.any(String),
       round: null,
+      score: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(rows[0]!.failure_count).toBe(1);
@@ -599,6 +681,7 @@ describe("listPullRequests repository filter + option set", () => {
       verdict: "approve",
       reviewed_at: "2026-02-01 00:00:00",
       round: null,
+      score: null,
       severity_counts: { must_fix: 0, should_fix: 0, may_fix: 0, nit: 0 },
     });
     expect(newest.failure_count).toBe(1);
