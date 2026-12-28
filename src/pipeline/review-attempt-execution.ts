@@ -160,6 +160,7 @@ import {
   type PublicationPayload,
   type PublicationPhase,
   type PublicationRow,
+  type StoredOriginalFinding,
   type VerifiedResolution,
 } from "../store/finding-lifecycle";
 import {
@@ -1902,7 +1903,7 @@ function buildEvidenceCatalog(
   return { slices, excludedTargets, catalogBudgetExcluded, sliceIdsByRowId };
 }
 
-function projectOriginalFinding(finding: ReviewFinding): OriginalFindingProjection {
+function projectOriginalFinding(finding: ReviewFinding): StoredOriginalFinding {
   return {
     title: finding.title,
     body: finding.body,
@@ -1912,10 +1913,9 @@ function projectOriginalFinding(finding: ReviewFinding): OriginalFindingProjecti
     mergeClass: finding.mergeClass,
     category: finding.category ?? null,
     fingerprintHint: finding.fingerprint_hint ?? null,
+    ...(typeof finding.fix === "string" && finding.fix.trim() !== "" ? { fix: finding.fix } : {}),
   };
 }
-
-type OriginalFindingProjection = RecheckTarget["original"];
 
 function reconcileRecheckRound(input: {
   targets: RecheckTarget[];
@@ -6827,10 +6827,14 @@ async function collectPhase(
   const seatCoverage = parsed.coverage;
   const suggestionsDropped: ReviewOutput = {
     ...redacted,
-    findings: redacted.findings.map((finding) => ({
-      ...finding,
-      body: dropRedactedSuggestions(finding.body),
-    })),
+    findings: redacted.findings.map((finding) => {
+      const { fix, ...rest } = finding;
+      return {
+        ...rest,
+        body: dropRedactedSuggestions(finding.body),
+        ...(fix === undefined || fix.trim() === "" ? {} : { fix: dropRedactedSuggestions(fix) }),
+      };
+    }),
   };
   const capped = capFindings(clampFindingSizes(suggestionsDropped));
   const output = capped.output;
