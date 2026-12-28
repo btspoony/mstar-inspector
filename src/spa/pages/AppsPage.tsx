@@ -3,14 +3,10 @@ import { t } from "../../i18n";
 import {
   Button,
   FlowSection,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   StatusBadge,
   type StatusTone,
 } from "@design-system";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
 import { PageHeader } from "@/components/PageHeader";
 import { ApiError, saveDefaultApp } from "../api";
@@ -266,18 +262,15 @@ function DefaultAppSelector({
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-slot="default-app">
       <span className="text-sm font-medium">{label}</span>
-      <Select value={current.bot_id} onValueChange={write.onChoose} disabled={write.saving}>
-        <SelectTrigger className="min-w-56" aria-label={label}>
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {options.map((app) => (
-            <SelectItem key={app.bot_id} value={app.bot_id}>
-              {appDisplayName(app)}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <SearchableCombobox
+        locale={locale}
+        options={options.map((app) => ({ value: app.bot_id, label: appDisplayName(app) }))}
+        value={current.bot_id}
+        onChange={write.onChoose}
+        disabled={write.saving}
+        ariaLabel={label}
+        className="w-56 max-w-full"
+      />
       {needsOfficialDefaultSave ? (
         <Button
           type="button"

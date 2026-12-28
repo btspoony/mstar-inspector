@@ -471,6 +471,78 @@ describe("the default selector sits inside the available section", () => {
       await page.cleanup();
     }
   });
+
+  test("DefaultAppSelector is a SearchableCombobox that filters, keyboard-selects, and saves", async () => {
+    const data = proBootApps();
+    const chosen: string[] = [];
+    const { win, cleanup } = installDom("http://localhost/dashboard/acme/apps");
+    const host = win.document.createElement("div");
+    win.document.body.appendChild(host);
+    const root = createRoot(host as unknown as Element);
+    const mount = async (saving = false) => {
+      await act(async () =>
+        root.render(
+          createElement(AppsView, {
+            locale: "en",
+            state: "ok",
+            payload: data,
+            canCreate: true,
+            onRetry: () => {},
+            defaultApp: {
+              planFixed: false,
+              saving,
+              saved: false,
+              failure: null,
+              onChoose: (botId) => chosen.push(botId),
+            },
+          }),
+        ),
+      );
+    };
+    try {
+      await mount();
+      const headings = [...host.querySelectorAll("h2")].map((node) => node.textContent);
+      const availableAt = headings.indexOf(t("en", "apps.availableTitle"));
+      const createdAt = headings.indexOf(t("en", "apps.createdTitle"));
+      expect(availableAt).toBeGreaterThanOrEqual(0);
+      expect(createdAt).toBeGreaterThan(availableAt);
+
+      const box = host.querySelector('[data-slot="default-app"]');
+      const input = box?.querySelector('input[role="combobox"]') as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      expect(input?.getAttribute("aria-label")).toBe(t("en", "apps.defaultApp.label"));
+      expect(input?.value).toBe("Second App");
+
+      await act(async () => {
+        input!.focus();
+        input!.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }) as unknown as Event);
+      });
+      const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(input, "First");
+        input!.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      const options = [...(box?.querySelectorAll('[role="option"]') ?? [])];
+      expect(options.map((node) => node.textContent)).toEqual(["First App"]);
+      await act(async () => {
+        input!.dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      await act(async () => {
+        input!.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      expect(chosen).toEqual(["bot-1"]);
+      expect(box?.querySelector('[role="listbox"]')).toBeNull();
+
+      await mount(true);
+      const disabledInput = host.querySelector(
+        '[data-slot="default-app"] input[role="combobox"]',
+      ) as HTMLInputElement | null;
+      expect(disabledInput?.disabled).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
 });
 
 describe("the retired faces are gone", () => {

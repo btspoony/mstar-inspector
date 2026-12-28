@@ -94,7 +94,9 @@ describe("runtime harness SettingsRow inline editor", () => {
         ) as HTMLButtonElement;
       expect(save().disabled).toBe(true);
 
-      const trigger = editor.querySelector('[role="combobox"]') as unknown as HTMLElement;
+      const trigger = editor.querySelector('input[role="combobox"]') as unknown as HTMLElement;
+      expect(trigger?.tagName).toBe("INPUT");
+      expect(trigger?.getAttribute("aria-label")).toBe(t("en", "settings.runtimeHarness"));
       await act(async () => {
         trigger.dispatchEvent(
           new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }) as unknown as Event,

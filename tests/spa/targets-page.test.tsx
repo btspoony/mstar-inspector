@@ -3993,11 +3993,13 @@ describe("repository review configuration rows (mounted)", () => {
       expect(posts(view)).toHaveLength(0);
       expect(editor()).not.toBeNull();
 
-      const trigger = editor()?.querySelector('[role="combobox"]') as unknown as Element | null;
-      expect(trigger?.textContent).toContain(t("en", "targets.settings.depthOperatorDefault"));
-      expect(trigger?.textContent).not.toContain("Standard — balanced depth (recommended)");
+      const trigger = editor()?.querySelector('input[role="combobox"]') as unknown as HTMLInputElement | null;
+      expect(trigger?.tagName).toBe("INPUT");
+      expect(trigger?.getAttribute("role")).toBe("combobox");
+      expect(trigger?.value).toBe(t("en", "targets.settings.depthOperatorDefault"));
       await press(view.win, trigger);
       expect(depthOptions().map((node) => node.textContent)).toEqual([
+        t("en", "targets.settings.depthOperatorDefault"),
         "Quick — fast, single-pass review",
         "Standard — balanced depth (recommended)",
         "Deep — most thorough, slower",
@@ -4064,14 +4066,16 @@ describe("repository review configuration rows (mounted)", () => {
     }
   });
 
-  test("depth inline editor saves the picked review_level through the house Select", async () => {
+  test("depth inline editor saves the picked review_level through SearchableCombobox", async () => {
     const view = await mountDetail(
       (wire) => (wire.url.endsWith("/api/targets/t-1") ? wireJson(targetPayload(1)) : wireJson({}, 500)),
       { path: "/dashboard/acme/repos/t-1?tab=settings" },
     );
     try {
       await press(view.win, editButton(view.win, "depth"));
-      await press(view.win, view.win.document.querySelector('[data-slot="repo-config-editor"] [role="combobox"]') as unknown as Element);
+      const depthInput = view.win.document.querySelector('[data-slot="repo-config-editor"] input[role="combobox"]');
+      expect(depthInput?.tagName).toBe("INPUT");
+      await press(view.win, depthInput as unknown as Element);
       const quick = [...view.win.document.querySelectorAll('[role="option"]')].find((node) =>
         node.textContent?.startsWith(t("en", "settings.reviewDepthQuick")),
       );

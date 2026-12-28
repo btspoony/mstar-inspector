@@ -3,15 +3,11 @@ import { t, type DictionaryKey, type Locale } from "../../i18n";
 import {
   Button,
   Input,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   StatusBadge,
   ToggleGroup,
   ToggleGroupItem,
 } from "@design-system";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import { postJson } from "../api";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
@@ -381,27 +377,24 @@ function RepositorySettingEditor({
           </ToggleGroup>
         ) : null}
         {settingKey === "depth" ? (
-          <Select
+          <SearchableCombobox
+            locale={locale}
+            options={levelOptions}
             value={depthPending ? "" : depth}
-            disabled={busy}
-            onValueChange={(value) => {
-              setDepth(value as ReviewLevel);
-              setDepthTouched(true);
+            onChange={(value) => {
+              if (isReviewLevel(value)) {
+                setDepth(value);
+                setDepthTouched(true);
+              } else {
+                setDepthTouched(false);
+              }
             }}
-          >
-            <SelectTrigger aria-label={t(locale, "settings.reviewDepth")} className="max-w-full">
-              <SelectValue placeholder={t(locale, "targets.settings.depthOperatorDefault")}>
-                {levelOptions.find((option) => option.value === depth)?.label}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              {levelOptions.map((option) => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            allLabel={t(locale, "targets.settings.depthOperatorDefault")}
+            placeholder={t(locale, "targets.settings.depthOperatorDefault")}
+            ariaLabel={t(locale, "settings.reviewDepth")}
+            disabled={busy}
+            className="max-w-xs"
+          />
         ) : null}
         {settingKey === "gate" ? (
           <>

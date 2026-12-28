@@ -108,15 +108,26 @@ async function typeTextarea(
   await flush();
 }
 
-async function changeSelect(
+async function typeCombobox(
   win: Window,
-  select: HTMLSelectElement | null,
+  input: HTMLInputElement | null,
   value: string,
 ): Promise<void> {
-  const setValue = Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, "value")?.set;
+  const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
   await act(async () => {
-    setValue?.call(select, value);
-    select?.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+    input?.focus();
+    input?.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }) as unknown as Event);
+    setValue?.call(input, value);
+    input?.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  await flush();
+}
+
+async function keyCombobox(win: Window, input: HTMLInputElement | null, key: string): Promise<void> {
+  await act(async () => {
+    input?.dispatchEvent(
+      new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event,
+    );
   });
   await flush();
 }
@@ -132,10 +143,10 @@ const control = (
   container: Element,
   mode: "workspace" | "repository",
   name: string,
-): HTMLTextAreaElement | HTMLSelectElement | null =>
+): HTMLTextAreaElement | HTMLInputElement | null =>
   container.querySelector(`#review-rules-${mode}-${name}`) as
     | HTMLTextAreaElement
-    | HTMLSelectElement
+    | HTMLInputElement
     | null;
 
 const fieldWrap = (container: Element, field: RuleField): Element | null =>
@@ -145,7 +156,7 @@ const fieldValue = (
   container: Element,
   mode: "workspace" | "repository",
   field: RuleField,
-): HTMLTextAreaElement | HTMLSelectElement | null =>
+): HTMLTextAreaElement | HTMLInputElement | null =>
   control(container, mode, FIELD_NAME[field]);
 
 const badge = (container: Element, field: RuleField): string | undefined =>
@@ -178,7 +189,7 @@ async function openField(
   win: Window,
   container: Element,
   field: RuleField,
-): Promise<HTMLTextAreaElement | HTMLSelectElement> {
+): Promise<HTMLTextAreaElement | HTMLInputElement> {
   await click(win, editButton(container, field));
   const mode = container.querySelector('[data-slot="review-rules-card"]')?.getAttribute("data-mode");
   const controlNode = fieldValue(container, mode === "repository" ? "repository" : "workspace", field);
@@ -322,8 +333,16 @@ describe("ReviewRulesCard", () => {
       await saveField(page.win, page.container, "targetBranches");
       expect(summaryText(page.container, "targetBranches")).toContain("feat/*");
 
-      const language = (await openField(page.win, page.container, "outputLanguage")) as HTMLSelectElement;
-      await changeSelect(page.win, language, "ja");
+      const language = (await openField(page.win, page.container, "outputLanguage")) as HTMLInputElement;
+      expect(language.getAttribute("role")).toBe("combobox");
+      await typeCombobox(page.win, language, t("en", "reviewRules.languageJa"));
+      expect(
+        [...page.container.querySelectorAll('[data-review-field="outputLanguage"] [role="option"]')].map(
+          (node) => node.textContent,
+        ),
+      ).toEqual([t("en", "reviewRules.languageJa")]);
+      await keyCombobox(page.win, language, "ArrowDown");
+      await keyCombobox(page.win, language, "Enter");
       await saveField(page.win, page.container, "outputLanguage");
       expect(summaryText(page.container, "outputLanguage")).toBe(t("en", "reviewRules.languageJa"));
 
@@ -391,6 +410,57 @@ describe("ReviewRulesCard", () => {
       expect(restoreButton(page.container, "customRules")).not.toBeNull();
       expect(restoreButton(page.container, "pathIgnoreGlobs")).toBeNull();
       expect(restoreButton(page.container, "targetBranches")).not.toBeNull();
+      expect(restoreButton(page.container, "outputLanguage")).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
+
+  test("output language combobox override saves and restores in repository mode", async () => {
+    let lang: ReviewRulesValues["outputLanguage"] = "auto";
+    let overridden = false;
+    const fetchStub = stubFetch((call) => {
+      if (call.url !== TARGET_URL) return undefined;
+      if (call.method === "PUT") {
+        const body = JSON.parse(call.body) as { outputLanguage?: string | null };
+        if (body.outputLanguage === null || body.outputLanguage === undefined) {
+          lang = "auto";
+          overridden = false;
+        } else {
+          lang = body.outputLanguage as ReviewRulesValues["outputLanguage"];
+          overridden = true;
+        }
+      }
+      return json(
+        targetRules({
+          effective: { outputLanguage: lang },
+          defaults: { outputLanguage: "auto" },
+          overrides: { outputLanguage: overridden },
+        }),
+      );
+    });
+    const page = await mountCard({ mode: "repository", targetId: "tgt_1" });
+    try {
+      expect(badge(page.container, "outputLanguage")).toBe(t("en", "reviewRules.inheritedBadge"));
+      const input = (await openField(page.win, page.container, "outputLanguage")) as HTMLInputElement;
+      expect(input.tagName).toBe("INPUT");
+      expect(input.getAttribute("role")).toBe("combobox");
+      await typeCombobox(page.win, input, t("en", "reviewRules.languageDe"));
+      await keyCombobox(page.win, input, "ArrowDown");
+      await keyCombobox(page.win, input, "Enter");
+      await saveField(page.win, page.container, "outputLanguage");
+      expect(badge(page.container, "outputLanguage")).toBe(t("en", "reviewRules.overriddenBadge"));
+      expect(summaryText(page.container, "outputLanguage")).toBe(t("en", "reviewRules.languageDe"));
+      expect(restoreButton(page.container, "outputLanguage")).not.toBeNull();
+
+      await click(page.win, restoreButton(page.container, "outputLanguage"));
+      expect(fetchStub.calls.filter((call) => call.method === "PUT").map((call) => JSON.parse(call.body))).toEqual([
+        { outputLanguage: "de" },
+        { outputLanguage: null },
+      ]);
+      expect(badge(page.container, "outputLanguage")).toBe(t("en", "reviewRules.inheritedBadge"));
+      expect(summaryText(page.container, "outputLanguage")).toBe(t("en", "reviewRules.languageAuto"));
       expect(restoreButton(page.container, "outputLanguage")).toBeNull();
     } finally {
       await page.close();
@@ -733,8 +803,15 @@ describe("ReviewRulesCard", () => {
         t("zh_CN", "reviewRules.customRulesHint", { max: 4000 }),
       );
       expect(page.container.textContent).toContain(t("zh_CN", "reviewRules.languageZhCN"));
-      await openField(page.win, page.container, "outputLanguage");
-      expect(page.container.textContent).toContain(t("zh_CN", "reviewRules.languageAuto"));
+      const langInput = (await openField(page.win, page.container, "outputLanguage")) as HTMLInputElement;
+      expect(langInput.getAttribute("role")).toBe("combobox");
+      await act(async () => {
+        langInput.focus();
+        langInput.dispatchEvent(new page.win.FocusEvent("focusin", { bubbles: true }) as unknown as Event);
+      });
+      expect(
+        page.container.querySelector('[data-review-field="outputLanguage"] [role="listbox"]')?.textContent,
+      ).toContain(t("zh_CN", "reviewRules.languageAuto"));
       expect((fieldValue(page.container, "workspace", "customRules") as HTMLTextAreaElement).value).toBe("Unsaved draft");
       expect(fieldSaveButton(page.container, "customRules", "zh_CN")?.disabled).toBe(false);
     } finally {

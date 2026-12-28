@@ -3,6 +3,7 @@ import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { Button, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, putJson } from "../api";
 import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import { apiBase } from "../workspace-base";
 
 // Mirror pure validation bounds/rules from packages/shared/src/review-rules.ts
@@ -623,23 +624,22 @@ export function ReviewRulesCard({
           />
         ) : null}
         {field === "outputLanguage" ? (
-          <select
-            id={controlId}
+          <SearchableCombobox
+            inputId={controlId}
+            locale={locale}
+            options={REVIEW_OUTPUT_LANGUAGES.map((code) => ({
+              value: code,
+              label: t(locale, LANGUAGE_LABEL_KEYS[code]),
+            }))}
             value={language}
-            disabled={inputDisabled}
-            onChange={(event) => {
-              const next = event.target.value;
+            onChange={(next) => {
               if (isOutputLanguage(next)) setLanguage(next);
               setRestoreFeedback(null);
             }}
-            className="h-(--control-h-md) w-full max-w-xs rounded-sm border border-(--border-default) bg-(--surface-card) px-3 text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {REVIEW_OUTPUT_LANGUAGES.map((code) => (
-              <option key={code} value={code}>
-                {t(locale, LANGUAGE_LABEL_KEYS[code])}
-              </option>
-            ))}
-          </select>
+            ariaLabel={t(locale, "reviewRules.outputLanguageLabel")}
+            disabled={inputDisabled}
+            className="max-w-xs"
+          />
         ) : null}
         <p className="text-xs text-(--text-muted)">{hint}</p>
       </div>
