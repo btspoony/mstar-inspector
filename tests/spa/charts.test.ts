@@ -5,6 +5,7 @@ import { act, createElement, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installDom } from "./dom";
 import { CHART_SLOTS, chartClasses, type ChartSlot } from "../../src/spa/components/charts/chartSlots";
+import { formatDateLabel } from "../../src/spa/components/charts/dateLabel";
 import type { StackedBucket, StackedSeries } from "../../src/spa/components/charts/StackedBarChart";
 import type { TrendPoint } from "../../src/spa/components/charts/TrendChart";
 
@@ -75,6 +76,21 @@ const trendChart = (
     }),
   );
 
+describe("formatDateLabel", () => {
+  test("full ISO timestamps (Z and offsets) format the date portion as M/D without timezone shift", () => {
+    expect(formatDateLabel("2026-12-22T00:00:00Z")).toBe("12/22");
+    expect(formatDateLabel("2026-12-22T23:30:00-05:00")).toBe("12/22");
+    expect(formatDateLabel("2026-01-05T00:30:00+08:00")).toBe("1/5");
+  });
+
+  test("date-only values keep M/D without leading zeros and unknown formats fall back raw", () => {
+    expect(formatDateLabel("2026-12-22")).toBe("12/22");
+    expect(formatDateLabel("2026-01-05")).toBe("1/5");
+    expect(formatDateLabel("W1")).toBe("W1");
+    expect(formatDateLabel("not-a-date")).toBe("not-a-date");
+  });
+});
+
 describe("TrendChart render (recharts face)", () => {
   const weeks: TrendPoint[] = [
     { week: "2026-08-17", reviews: 1, findings: 2 },
@@ -121,6 +137,17 @@ describe("TrendChart render (recharts face)", () => {
     const html = await trendChart(weeks);
     expect(html).toContain("8/17");
     expect(html).not.toContain("月");
+  });
+
+  test("full ISO timestamp buckets render short M/D ticks rather than raw ISO strings", async () => {
+    const isoWeeks: TrendPoint[] = [
+      { week: "2026-12-22T00:00:00Z", reviews: 2, findings: 1 },
+      { week: "2026-12-23T00:00:00+00:00", reviews: 3, findings: 2 },
+    ];
+    const html = await trendChart(isoWeeks);
+    expect(html).toContain("12/22");
+    expect(html).toContain("12/23");
+    expect(html).not.toContain("2026-12-22T00:00:00Z");
   });
 
   test("more than 8 weeks thins to every-other-week date labels", async () => {

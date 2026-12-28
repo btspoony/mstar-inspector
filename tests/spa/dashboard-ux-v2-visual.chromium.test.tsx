@@ -8,8 +8,10 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import puppeteer, { type Browser } from "puppeteer-core";
 import {
+  DASHBOARD_UX_V2_BOT_FALLBACK_TABLE,
   DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE,
   DASHBOARD_UX_V2_SCENARIO_TABLE,
+  DASHBOARD_UX_V2_SINGLE_REPO_TABLE,
 } from "./dashboard-ux-v2-visual";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -91,11 +93,18 @@ function pickChromeExecutable(): string {
 }
 
 test(
-  "real Chromium layout matrix: documentOverflow === 0 and every containerOverflow === 0 for all 40 base + 8 member cells",
+  "real Chromium layout matrix: zero overflow for 40 base + 8 member + 8 single-repo + 8 bot-fallback cells",
   async () => {
     expect(DASHBOARD_UX_V2_SCENARIO_TABLE).toHaveLength(40);
     expect(DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE).toHaveLength(8);
-    const cells = [...DASHBOARD_UX_V2_SCENARIO_TABLE, ...DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE];
+    expect(DASHBOARD_UX_V2_SINGLE_REPO_TABLE).toHaveLength(8);
+    expect(DASHBOARD_UX_V2_BOT_FALLBACK_TABLE).toHaveLength(8);
+    const cells = [
+      ...DASHBOARD_UX_V2_SCENARIO_TABLE,
+      ...DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE,
+      ...DASHBOARD_UX_V2_SINGLE_REPO_TABLE,
+      ...DASHBOARD_UX_V2_BOT_FALLBACK_TABLE,
+    ];
 
     const executablePath = pickChromeExecutable();
     const server = await createServer({
@@ -136,6 +145,13 @@ test(
         maxDocumentOverflow: 0,
         maxContainerOverflow: 0,
         totalProbes: 0,
+        insightsCellsChecked: 0,
+        insightsLowerSectionPassCells: 0,
+        insightsSvgTickPassCells: 0,
+        minSvgTickGapPx: Number.POSITIVE_INFINITY,
+        maxSvgTickCardOvershootPx: 0,
+        minInsightsScrollHeight: Number.POSITIVE_INFINITY,
+        maxInsightsClientHeight: 0,
         failures,
       };
 
@@ -176,12 +192,101 @@ test(
                 setTimeout(settle.resolve, 350);
                 await settle.promise;
               });
-              const measure = await page.evaluate(() => {
+              const expectedInsights =
+                entry.view === "insights"
+                  ? { repo: entry.repo, botFallback: entry.botFallback }
+                  : null;
+              const measured = await page.evaluate((expected) => {
                 const harness = window.__DASHBOARD_UX_V2_HARNESS__;
                 if (!harness) throw new Error("Dashboard UX v2 harness handle missing");
-                return harness.measure();
-              });
+                const measure = harness.measure();
+                if (expected === null) return { measure, insights: null };
 
+                const problems: string[] = [];
+                if (measure.detailsCount !== 0) problems.push(`detailsCount=${measure.detailsCount}`);
+                if (measure.tokenKpiCount !== 4) problems.push(`tokenKpiCount=${measure.tokenKpiCount}`);
+                if (!measure.tokenKpiAboveCharts) problems.push("token KPI strip is not above token charts");
+                if (measure.tokenKpiTitles.length !== 4 || measure.tokenKpiTitles.some((t) => !t)) {
+                  problems.push(`tokenKpiTitles=${JSON.stringify(measure.tokenKpiTitles)}`);
+                }
+                if (
+                  measure.csvButtonCount < 4 ||
+                  measure.csvButtonSamples.length === 0 ||
+                  measure.csvButtonSamples.some((s) => !s.ariaLabel || !s.title)
+                ) {
+                  problems.push(`csvButtonSamples=${JSON.stringify(measure.csvButtonSamples)}`);
+                }
+                if (measure.hotspotRepoColumnVisible !== (expected.repo === "")) {
+                  problems.push(`hotspotRepoColumnVisible=${measure.hotspotRepoColumnVisible} (repo="${expected.repo}")`);
+                }
+                if (expected.botFallback) {
+                  if (!measure.botFallbackBotIdVisible || measure.botNameVisible) {
+                    problems.push(`bot fallback marker mismatch: fallback=${measure.botFallbackBotIdVisible}, name=${measure.botNameVisible}`);
+                  }
+                } else if (!measure.botNameVisible || !measure.botWorkspaceVisible) {
+                  problems.push("bot name/workspace not both visible");
+                }
+                if (
+                  measure.scrollContainer.scrollHeight <= measure.scrollContainer.clientHeight ||
+                  measure.scrollContainer.scrollHeight <= 0
+                ) {
+                  problems.push(
+                    `scrollContainer not taller than viewport: scrollHeight=${measure.scrollContainer.scrollHeight}, clientHeight=${measure.scrollContainer.clientHeight}`,
+                  );
+                }
+
+                let minTickGapPx = Number.POSITIVE_INFINITY;
+                let maxCardOvershootPx = 0;
+                let svgOk = true;
+                let tickCount = 0;
+                for (const svg of Array.from(document.querySelectorAll("svg.recharts-surface"))) {
+                  const ticks = Array.from(
+                    svg.querySelectorAll(".recharts-xAxis-tick-labels text.recharts-cartesian-axis-tick-value"),
+                  );
+                  tickCount += ticks.length;
+                  const cardRight = (svg.closest("section") ?? svg).getBoundingClientRect().right;
+                  let prevRight: number | null = null;
+                  for (const tick of ticks) {
+                    const text = tick.textContent ?? "";
+                    if (!/^\d{1,2}\/\d{1,2}$/.test(text)) {
+                      svgOk = false;
+                      problems.push(`non-M/D x tick label: "${text}"`);
+                    }
+                    const rect = tick.getBoundingClientRect();
+                    if (prevRight !== null) {
+                      const gap = rect.left - prevRight;
+                      minTickGapPx = Math.min(minTickGapPx, gap);
+                      if (gap <= 0) {
+                        svgOk = false;
+                        problems.push(`overlapping x tick labels: gap=${gap.toFixed(2)}px near "${text}"`);
+                      }
+                    }
+                    prevRight = rect.right;
+                    const overshoot = rect.right - cardRight;
+                    maxCardOvershootPx = Math.max(maxCardOvershootPx, overshoot);
+                    if (overshoot > 0.5) {
+                      svgOk = false;
+                      problems.push(`x tick exceeds card right edge by ${overshoot.toFixed(2)}px: "${text}"`);
+                    }
+                  }
+                }
+                if (tickCount === 0) {
+                  svgOk = false;
+                  problems.push("no rendered x tick labels found");
+                }
+                return {
+                  measure,
+                  insights: {
+                    ok: problems.length === 0,
+                    problems,
+                    svgOk,
+                    minTickGapPx,
+                    maxCardOvershootPx,
+                  },
+                };
+              }, expectedInsights);
+
+              const { measure, insights } = measured;
               summary.measuredCells += 1;
               summary.totalProbes += measure.containerOverflows.length;
               summary.maxDocumentOverflow = Math.max(summary.maxDocumentOverflow, measure.documentOverflow);
@@ -197,6 +302,28 @@ test(
                 }
               }
               if (cellContainersZero) summary.zeroAllContainerOverflowCells += 1;
+
+              if (insights !== null) {
+                summary.insightsCellsChecked += 1;
+                summary.minInsightsScrollHeight = Math.min(
+                  summary.minInsightsScrollHeight,
+                  measure.scrollContainer.scrollHeight,
+                );
+                summary.maxInsightsClientHeight = Math.max(
+                  summary.maxInsightsClientHeight,
+                  measure.scrollContainer.clientHeight,
+                );
+                if (Number.isFinite(insights.minTickGapPx)) {
+                  summary.minSvgTickGapPx = Math.min(summary.minSvgTickGapPx, insights.minTickGapPx);
+                }
+                summary.maxSvgTickCardOvershootPx = Math.max(
+                  summary.maxSvgTickCardOvershootPx,
+                  insights.maxCardOvershootPx,
+                );
+                if (insights.svgOk) summary.insightsSvgTickPassCells += 1;
+                if (insights.ok) summary.insightsLowerSectionPassCells += 1;
+                for (const problem of insights.problems) failures.push(`${label}: ${problem}`);
+              }
             }
           } finally {
             await page.close();
@@ -205,16 +332,22 @@ test(
       );
 
       console.log(`CHROMIUM_MATRIX_SUMMARY ${JSON.stringify(summary)}`);
-      expect(summary.measuredCells).toBe(48);
+      expect(summary.measuredCells).toBe(64);
       expect(summary.failures).toEqual([]);
-      expect(summary.zeroDocumentOverflowCells).toBe(48);
-      expect(summary.zeroAllContainerOverflowCells).toBe(48);
+      expect(summary.zeroDocumentOverflowCells).toBe(64);
+      expect(summary.zeroAllContainerOverflowCells).toBe(64);
       expect(summary.maxDocumentOverflow).toBe(0);
       expect(summary.maxContainerOverflow).toBe(0);
+      expect(summary.insightsCellsChecked).toBe(24);
+      expect(summary.insightsLowerSectionPassCells).toBe(24);
+      expect(summary.insightsSvgTickPassCells).toBe(24);
+      expect(summary.minSvgTickGapPx).toBeGreaterThan(0);
+      expect(summary.maxSvgTickCardOvershootPx).toBe(0);
+      expect(summary.minInsightsScrollHeight).toBeGreaterThan(summary.maxInsightsClientHeight);
     } finally {
       if (browser !== null) await browser.close();
       await server.close();
     }
   },
-  180_000,
+  240_000,
 );

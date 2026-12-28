@@ -39,6 +39,10 @@ export type DashboardUxV2Config = {
   viewport: DashboardUxV2Viewport;
   /** Only meaningful for view=pr-queue-empty: renders the member read-only notice. */
   member: boolean;
+  /** Only meaningful for view=insights: preselects the workspace repo filter ("" = all repos). */
+  repo: string;
+  /** Only meaningful for view=insights: omits bot_name/workspace so the table falls back to bot_id. */
+  botFallback: boolean;
 };
 
 export type DashboardUxV2ScenarioEntry = DashboardUxV2Config & { search: string };
@@ -46,6 +50,25 @@ export type DashboardUxV2ScenarioEntry = DashboardUxV2Config & { search: string 
 export type DashboardUxV2Measure = {
   documentOverflow: number;
   containerOverflows: Array<{ slot: string; overflow: number }>;
+  /** The real overflow-y-auto parent of #content (documentElement never scrolls in the shell). */
+  scrollContainer: {
+    id: string;
+    tagName: string;
+    scrollHeight: number;
+    clientHeight: number;
+    scrollWidth: number;
+    clientWidth: number;
+  };
+  detailsCount: number;
+  csvButtonCount: number;
+  csvButtonSamples: Array<{ ariaLabel: string | null; title: string | null }>;
+  tokenKpiCount: number;
+  tokenKpiTitles: Array<string | null>;
+  tokenKpiAboveCharts: boolean;
+  hotspotRepoColumnVisible: boolean;
+  botNameVisible: boolean;
+  botWorkspaceVisible: boolean;
+  botFallbackBotIdVisible: boolean;
 };
 
 export type DashboardUxV2Environment = {
@@ -69,6 +92,8 @@ const WORKSPACE_NAME = "Atelier Synth Workspace";
 const BASE = `/dashboard/${WORKSPACE_REF}`;
 const OWNER = "synth-labs";
 const REPO = "web";
+export const DASHBOARD_UX_V2_SINGLE_REPO = `${OWNER}/${REPO}`;
+export const DASHBOARD_UX_V2_BOT_FALLBACK_ID = "bot-gamma";
 const NUMBER = 418;
 const PR_KEY = `${OWNER}/${REPO}/${NUMBER}`;
 
@@ -83,6 +108,8 @@ export function parseDashboardUxV2Config(search: string): DashboardUxV2Config {
     locale: pick(params.get("locale"), DASHBOARD_UX_V2_LOCALES, "en"),
     viewport: pick(params.get("viewport"), DASHBOARD_UX_V2_VIEWPORTS, "1440x900"),
     member: params.get("member") === "1",
+    repo: params.get("repo") ?? "",
+    botFallback: params.get("botFallback") === "1",
   };
 }
 
@@ -94,7 +121,31 @@ function searchFor(config: DashboardUxV2Config): string {
     viewport: config.viewport,
   });
   if (config.member) params.set("member", "1");
+  if (config.repo !== "") params.set("repo", config.repo);
+  if (config.botFallback) params.set("botFallback", "1");
   return `?${params.toString()}`;
+}
+
+function buildInsightsVariantTable(
+  overrides: Pick<DashboardUxV2Config, "repo" | "botFallback">,
+): readonly DashboardUxV2ScenarioEntry[] {
+  const table: DashboardUxV2ScenarioEntry[] = [];
+  for (const theme of DASHBOARD_UX_V2_THEMES) {
+    for (const locale of DASHBOARD_UX_V2_LOCALES) {
+      for (const viewport of DASHBOARD_UX_V2_VIEWPORTS) {
+        const config: DashboardUxV2Config = {
+          view: "insights",
+          theme,
+          locale,
+          viewport,
+          member: false,
+          ...overrides,
+        };
+        table.push({ ...config, search: searchFor(config) });
+      }
+    }
+  }
+  return table;
 }
 
 export const DASHBOARD_UX_V2_SCENARIO_TABLE: readonly DashboardUxV2ScenarioEntry[] = (() => {
@@ -103,7 +154,15 @@ export const DASHBOARD_UX_V2_SCENARIO_TABLE: readonly DashboardUxV2ScenarioEntry
     for (const theme of DASHBOARD_UX_V2_THEMES) {
       for (const locale of DASHBOARD_UX_V2_LOCALES) {
         for (const viewport of DASHBOARD_UX_V2_VIEWPORTS) {
-          const config: DashboardUxV2Config = { view, theme, locale, viewport, member: false };
+          const config: DashboardUxV2Config = {
+            view,
+            theme,
+            locale,
+            viewport,
+            member: false,
+            repo: "",
+            botFallback: false,
+          };
           table.push({ ...config, search: searchFor(config) });
         }
       }
@@ -124,6 +183,8 @@ export const DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE: readonly DashboardUxV2ScenarioE
           locale,
           viewport,
           member: true,
+          repo: "",
+          botFallback: false,
         };
         table.push({ ...config, search: searchFor(config) });
       }
@@ -132,11 +193,34 @@ export const DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE: readonly DashboardUxV2ScenarioE
   return table;
 })();
 
+/** Single-repository filtered insights across all theme × locale × viewport combinations. */
+export const DASHBOARD_UX_V2_SINGLE_REPO_TABLE = buildInsightsVariantTable({
+  repo: DASHBOARD_UX_V2_SINGLE_REPO,
+  botFallback: false,
+});
+
+/** bot_name-absent (bot_id fallback) insights across all theme × locale × viewport combinations. */
+export const DASHBOARD_UX_V2_BOT_FALLBACK_TABLE = buildInsightsVariantTable({
+  repo: "",
+  botFallback: true,
+});
+
 export function measureDashboardUxV2(doc: Document = document): DashboardUxV2Measure {
   const root = doc.documentElement;
+  const locale: Locale = root.lang === "zh-CN" ? "zh_CN" : "en";
   const probes = Array.from(
     doc.querySelectorAll('header, [data-overflow-probe], [data-slot="fix-prompt-drawer"]'),
   );
+  const content = doc.getElementById("content");
+  const scrollEl: HTMLElement = content?.parentElement ?? doc.getElementById("main") ?? root;
+  const tokenKpis = doc.querySelector('[data-slot="token-usage-kpis"]');
+  const tokenKpiCells = Array.from(doc.querySelectorAll('[data-slot="token-usage-kpi"]'));
+  const tokenGrid = tokenKpis?.parentElement?.querySelector('[data-slot="charts-grid"]') ?? null;
+  const following = doc.defaultView?.Node.DOCUMENT_POSITION_FOLLOWING ?? 4;
+  const csvButtons = Array.from(doc.querySelectorAll('[data-slot="chart-csv"]'));
+  const hotspot = doc.querySelector('[data-slot="insights-quality-hotspots"]');
+  const hotspotHeaders = [...(hotspot?.querySelectorAll("th") ?? [])].map((th) => th.textContent?.trim());
+  const botsText = doc.querySelector('[data-slot="insights-quality-bots"]')?.textContent ?? "";
   return {
     documentOverflow: Math.max(0, root.scrollWidth - root.clientWidth),
     containerOverflows: probes.map((el, index) => {
@@ -152,6 +236,28 @@ export function measureDashboardUxV2(doc: Document = document): DashboardUxV2Mea
             : (el.getAttribute("data-slot") ?? `probe-${index}`));
       return { slot, overflow: Math.max(0, el.scrollWidth - el.clientWidth) };
     }),
+    scrollContainer: {
+      id: scrollEl.id,
+      tagName: scrollEl.tagName.toLowerCase(),
+      scrollHeight: scrollEl.scrollHeight,
+      clientHeight: scrollEl.clientHeight,
+      scrollWidth: scrollEl.scrollWidth,
+      clientWidth: scrollEl.clientWidth,
+    },
+    detailsCount: doc.querySelectorAll("details").length,
+    csvButtonCount: csvButtons.length,
+    csvButtonSamples: csvButtons.slice(0, 6).map((button) => ({
+      ariaLabel: button.getAttribute("aria-label"),
+      title: button.getAttribute("title"),
+    })),
+    tokenKpiCount: tokenKpiCells.length,
+    tokenKpiTitles: tokenKpiCells.map((cell) => cell.getAttribute("title")),
+    tokenKpiAboveCharts:
+      tokenKpis !== null && tokenGrid !== null && Boolean(tokenKpis.compareDocumentPosition(tokenGrid) & following),
+    hotspotRepoColumnVisible: hotspotHeaders.includes(t(locale, "insights.quality.repo")),
+    botNameVisible: botsText.includes("Review Bot Alpha"),
+    botWorkspaceVisible: botsText.includes("Synth Bot Workspace"),
+    botFallbackBotIdVisible: botsText.includes(DASHBOARD_UX_V2_BOT_FALLBACK_ID),
   };
 }
 
@@ -562,8 +668,12 @@ function targetUrlForView(config: DashboardUxV2Config): string {
       return `${BASE}/prs`;
     case "pr-detail":
       return `${BASE}/prs?pr=${encodeURIComponent(PR_KEY)}`;
-    case "insights":
-      return `${BASE}/insights`;
+    case "insights": {
+      const params = new URLSearchParams();
+      if (config.repo !== "") params.set("repo", config.repo);
+      const query = params.toString();
+      return `${BASE}/insights${query === "" ? "" : `?${query}`}`;
+    }
     case "topbar":
       return `${BASE}/prs?pr=${encodeURIComponent(PR_KEY)}`;
   }
@@ -630,7 +740,28 @@ export function installDashboardUxV2Environment(search: string): DashboardUxV2En
       return json(isEmptyQueue ? { targets: [] } : TARGETS_BODY);
     }
     if (path.includes("/api/insights/token-usage")) return json(TOKEN_USAGE_BODY);
-    if (path.includes("/api/insights/summary")) return json(SUMMARY_BODY);
+    if (path.includes("/api/insights/summary")) {
+      const repoFilter = url.searchParams.get("repo") ?? "";
+      const quality = {
+        ...SUMMARY_BODY.quality_metrics,
+        hotspot_files:
+          repoFilter === ""
+            ? SUMMARY_BODY.quality_metrics.hotspot_files
+            : SUMMARY_BODY.quality_metrics.hotspot_files.filter((row) => row.repo === repoFilter),
+        by_bot: config.botFallback
+          ? [
+              {
+                bot_id: DASHBOARD_UX_V2_BOT_FALLBACK_ID,
+                reviews: 9,
+                addressed_findings: 11,
+                total_credit_micros: 3_500_000,
+                cost_per_addressed_finding_micros: 318_182,
+              },
+            ]
+          : SUMMARY_BODY.quality_metrics.by_bot,
+      };
+      return json({ ...SUMMARY_BODY, quality_metrics: quality });
+    }
     if (path.endsWith("/api/settings/review-usage")) return json(USAGE_BODY);
     if (path.endsWith("/api/billing/catalog")) return json({ packs: [] });
     if (path.endsWith("/api/billing")) return json(buildBillingBody());
@@ -686,14 +817,30 @@ export function scenarioDomReady(config: DashboardUxV2Config): boolean {
         textarea.value.length > 0
       );
     }
-    case "insights":
+    case "insights": {
+      const hotspot = doc.querySelector('[data-slot="insights-quality-hotspots"]');
+      const repoHeader = t(config.locale, "insights.quality.repo");
+      const hotspotHeaders = [...(hotspot?.querySelectorAll("th") ?? [])].map((th) => th.textContent?.trim());
+      const hotspotRepoOk =
+        config.repo === ""
+          ? hotspotHeaders.includes(repoHeader)
+          : !hotspotHeaders.includes(repoHeader);
+      const botsText = doc.querySelector('[data-slot="insights-quality-bots"]')?.textContent ?? "";
+      const botOk = config.botFallback
+        ? botsText.includes(DASHBOARD_UX_V2_BOT_FALLBACK_ID) && !botsText.includes("Review Bot Alpha")
+        : botsText.includes("Review Bot Alpha") && botsText.includes("Synth Bot Workspace");
+      const combo = doc.querySelector<HTMLInputElement>('[role="combobox"]');
+      const comboRepoOk = config.repo === "" || combo?.value === config.repo;
       return (
         doc.querySelectorAll('[data-slot="token-usage-kpi"]').length === 4 &&
         doc.querySelectorAll('[data-slot="chart-csv"]').length >= 4 &&
-        (doc.querySelector('[data-slot="insights-quality-hotspots"]')?.textContent ?? "").includes("synth-labs/api") &&
-        (doc.querySelector('[data-slot="insights-quality-bots"]')?.textContent ?? "").includes("Review Bot Alpha") &&
-        doc.querySelector<HTMLInputElement>('[role="combobox"]') !== null
+        hotspotRepoOk &&
+        (hotspot?.textContent ?? "").includes("src/export/query.ts") &&
+        botOk &&
+        combo !== null &&
+        comboRepoOk
       );
+    }
     case "topbar":
       return doc.querySelector('[data-slot="topbar-breadcrumb"] a') !== null;
   }
