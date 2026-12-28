@@ -315,7 +315,7 @@ export function WorkspaceMcpTokensRow({
         subtitle={t(locale, "workspace.mcpTokensDescription")}
       >
         <div data-slot="mcp-endpoint-section">
-          <div className="grid grid-cols-1 gap-3 border-y border-(--border-subtle) py-3 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4">
+          <div className="grid grid-cols-1 gap-3 py-3 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4">
             <div className="flex min-w-0 flex-col gap-1">
               <h3 className="text-sm font-medium text-(--text-primary)">Streamable HTTP</h3>
               <p className="text-xs leading-relaxed text-(--text-muted)">
@@ -355,7 +355,7 @@ export function WorkspaceMcpTokensRow({
             <div
               role="tablist"
               aria-label={t(locale, "workspace.mcpTokensConnectHeading")}
-              className="flex max-w-full flex-wrap items-center gap-1 border-b border-(--border-subtle)"
+              className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto border-b border-(--border-subtle)"
             >
               {connectSnippets.map((snippet, index) => {
                 const selected = snippet.id === activeSnippet.id;
@@ -384,8 +384,8 @@ export function WorkspaceMcpTokensRow({
                     }}
                     className={
                       selected
-                        ? "-mb-px border-b-2 border-(--brand-mark-gold) px-3 py-1.5 text-xs font-semibold text-(--text-primary)"
-                        : "-mb-px border-b-2 border-transparent px-3 py-1.5 text-xs font-medium text-(--text-muted) hover:text-(--text-primary)"
+                        ? "-mb-px shrink-0 whitespace-nowrap border-b-2 border-(--tone-accent-fg) px-3 py-2 text-xs font-semibold text-(--text-primary)"
+                        : "-mb-px shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 py-2 text-xs font-medium text-(--text-muted) hover:text-(--text-primary)"
                     }
                   >
                     {snippet.label}
@@ -399,7 +399,7 @@ export function WorkspaceMcpTokensRow({
               aria-labelledby={`mcp-client-tab-${activeSnippet.id}`}
             >
               <div data-snippet={activeSnippet.id} className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-start justify-between gap-3 rounded-sm bg-(--surface-inset) px-3 py-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2.5">
                   <pre className="min-w-0 flex-1 font-mono text-xs break-all whitespace-pre-wrap text-(--text-primary)">
                     {activeSnippet.text}
                   </pre>

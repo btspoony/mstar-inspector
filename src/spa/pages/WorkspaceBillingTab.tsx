@@ -174,7 +174,7 @@ function LotsGroupCard({
           <div
             role="group"
             aria-label={t(locale, "workspace.billingLotsFilterLabel")}
-            className="flex flex-wrap items-center gap-(--spacing-1)"
+            className="flex flex-wrap items-center gap-0.5 rounded-(--radius-control) border border-(--border-default) bg-(--surface-recessed) p-0.5"
           >
             {LOTS_FILTERS.map((value) => (
               <Button
@@ -205,7 +205,7 @@ function LotsGroupCard({
           {pendingFreeGrant !== null ? (
             <div
               data-slot="pending-free-grant"
-              className="flex flex-wrap items-baseline gap-(--spacing-3) rounded-sm border border-(--border-default) bg-(--surface-inset) px-3 py-(--spacing-3)"
+              className="flex flex-wrap items-baseline gap-(--spacing-3) rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-(--spacing-3)"
             >
               <span className="text-sm text-(--text-primary)">
                 {t(locale, "workspace.billingPendingFreeGrant")}
