@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Bar as RBar, BarChart as RBarChart, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
 import { chartClasses, type ChartSlot } from "./chartSlots";
@@ -105,6 +105,7 @@ export const StackedBarChart = memo(function StackedBarChart({
         {...{ "aria-label": ariaLabel }}
         title={ariaLabel}
       >
+        <CartesianGrid vertical={false} strokeDasharray="3 3" />
         <XAxis
           dataKey="bucket_start"
           interval={stackedXAxisInterval(data.length, width, axisWidth, PAD_R)}
@@ -137,6 +138,7 @@ export const StackedBarChart = memo(function StackedBarChart({
             name={s.label}
             className={chartClasses(s.slot).fill}
             stackId={STACK_ID}
+            radius={[4, 4, 0, 0]}
             isAnimationActive={false}
           />
         ))}

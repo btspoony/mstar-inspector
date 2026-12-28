@@ -62,6 +62,13 @@ export type FindingsDistributionBucket = {
   granularity: "day" | "week";
   by_severity: Record<string, number>;
 };
+export type InsightsCalibration = {
+  avg_score?: number;
+  /** Ratio in [0, 1]. */
+  avg_confidence?: number;
+  /** Ratio in [0, 1]. */
+  high_confidence_share?: number;
+};
 export type InsightsSummary = {
   window_days: number;
   repo?: string;
@@ -72,6 +79,7 @@ export type InsightsSummary = {
   daily_trend: Array<{ day_start: string; reviews: number; findings: number }>;
   findings_distribution: FindingsDistributionBucket[];
   repos?: string[];
+  calibration?: InsightsCalibration;
 };
 /** Radix Select forbids empty-string item values — "all" maps to no repo filter. */
 export const INSIGHTS_REPO_ALL = "all";
@@ -1495,6 +1503,30 @@ function isDailyTrendList(
     )
   );
 }
+/** Optional Scoring V2 calibration summary; malformed or empty values yield undefined without failing the summary read. */
+export function parseInsightsCalibration(value: unknown): InsightsCalibration | undefined {
+  if (!isRecord(value)) return undefined;
+  const ratio = (raw: unknown): number | undefined => {
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return undefined;
+    const normalized = raw > 1 && raw <= 100 ? raw / 100 : raw;
+    return normalized <= 1 ? normalized : undefined;
+  };
+  const avgScoreRaw = value.avg_score ?? value.avg_delivery_score;
+  const avg_score =
+    typeof avgScoreRaw === "number" && Number.isFinite(avgScoreRaw) && avgScoreRaw >= 0
+      ? avgScoreRaw
+      : undefined;
+  const avg_confidence = ratio(value.avg_confidence ?? value.avg_confidence_pct);
+  const high_confidence_share = ratio(value.high_confidence_share ?? value.high_confidence_pct);
+  if (avg_score === undefined && avg_confidence === undefined && high_confidence_share === undefined) {
+    return undefined;
+  }
+  return {
+    ...(avg_score !== undefined ? { avg_score } : {}),
+    ...(avg_confidence !== undefined ? { avg_confidence } : {}),
+    ...(high_confidence_share !== undefined ? { high_confidence_share } : {}),
+  };
+}
 export function parseInsights(data: unknown): InsightsSummary | null {
   if (!isRecord(data) || typeof data.window_days !== "number" || typeof data.reviews_total !== "number") return null;
   if (
@@ -1507,7 +1539,9 @@ export function parseInsights(data: unknown): InsightsSummary | null {
   if (!isDistributionList(data.findings_distribution)) return null;
   if (!isDailyTrendList(data.daily_trend)) return null;
   if (data.repos !== undefined && !isStringArray(data.repos)) return null;
-  return data as InsightsSummary;
+  const { calibration: rawCalibration, ...rest } = data;
+  const calibration = parseInsightsCalibration(rawCalibration);
+  return { ...(rest as unknown as InsightsSummary), ...(calibration !== undefined ? { calibration } : {}) };
 }
 /**
  * Segmented window options (days) for the insights window ToggleGroup — a

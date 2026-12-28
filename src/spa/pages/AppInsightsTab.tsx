@@ -24,6 +24,7 @@ import {
   type TokenUsageBucket,
   verdictLine,
   type AppDetailSearch,
+  type InsightsCalibration,
   type InsightsSection,
   type FindingsDistributionBucket,
   type InsightsSummary,
@@ -31,8 +32,10 @@ import {
 } from "./data";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import {
+  formatCategoryLabel,
   formatMicrosAsCredits,
   formatRate,
+  formatUnverifiableReason,
   parseQualityMetrics,
   topUnverifiableReasons,
   type QualityMetrics,
@@ -395,6 +398,16 @@ function TokenUsageSkeleton({ locale }: { locale: SpaBoot["locale"] }) {
 
 const formatUsd = (value: number): string => `$${value.toFixed(4)}`;
 
+/** Compact hero KPI numeral (740K / 17.6K); small counts (< 1000) stay exact. */
+export function formatCompactTokens(value: number): string {
+  const rounded = Math.round(value);
+  if (Math.abs(rounded) >= 1_000_000) return `${(rounded / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(rounded) >= 1000) {
+    return `${(rounded / 1000).toFixed(rounded % 1000 === 0 ? 0 : 1)}K`;
+  }
+  return String(rounded);
+}
+
 function ChartCard({
   locale,
   title,
@@ -453,7 +466,7 @@ export function TokenUsageCharts({
     [locale],
   );
   const costSeries = useMemo<StackedSeries[]>(
-    () => [{ key: "cost", label: t(locale, "insights.tokenUsage.cost"), slot: 4 }],
+    () => [{ key: "cost", label: t(locale, "insights.tokenUsage.cost"), slot: 1 }],
     [locale],
   );
   const tokenBuckets = useMemo(
@@ -488,25 +501,25 @@ export function TokenUsageCharts({
   const kpis = [
     {
       label: t(locale, "insights.tokenUsage.totalTokensKpi"),
-      value: usage.total.total,
+      value: formatCompactTokens(usage.total.total),
       title: String(usage.total.total),
       context: t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: attempts }),
     },
     {
       label: t(locale, "insights.tokenUsage.totalCostKpi"),
-      value: formatUsd(usage.total.cost_usd),
+      value: `$${usage.total.cost_usd.toFixed(2)}`,
       title: String(usage.total.cost_usd),
       context: null,
     },
     {
       label: t(locale, "insights.tokenUsage.avgTokensKpi"),
-      value: avgTokens,
+      value: formatCompactTokens(avgTokens),
       title: String(attempts === 0 ? 0 : usage.total.total / attempts),
       context: null,
     },
     {
       label: t(locale, "insights.tokenUsage.avgCostKpi"),
-      value: formatUsd(avgCost),
+      value: `$${avgCost.toFixed(2)}`,
       title: String(avgCost),
       context: null,
     },
@@ -586,17 +599,7 @@ export function TokenUsageCharts({
           />
         </ChartCard>
       </div>
-      <div className="flex flex-col gap-1 font-mono text-xs text-(--text-muted) tabular-nums">
-        <p>
-          {t(locale, "insights.tokenUsage.chartSummary", {
-            tokens: usage.total.total,
-            cost: usage.total.cost_usd.toFixed(4),
-            attempts,
-          })}
-        </p>
-        <p>{t(locale, "insights.tokenUsage.perAttempt", { tokens: avgTokens, cost: avgCost.toFixed(4) })}</p>
-        <p className="font-sans">{t(locale, "insights.tokenUsage.estimateNote")}</p>
-      </div>
+      <p className="font-sans text-xs text-(--text-muted)">{t(locale, "insights.tokenUsage.estimateNote")}</p>
     </div>
   );
 }
@@ -647,8 +650,7 @@ export function TokenUsageTable({
  * data-series tone the old gray-700 filled (gray is not in the palette), and
  * may-fix takes the purple family (6), the slot the three-class stack left
  * free. The API zero-fills exactly these four merge-class keys per bucket, so
- * unknown severity keys never enter the series. Labels stay the raw engine
- * slugs — the aggregate card's visible face carried them unlocalized already.
+ * unknown severity keys never enter the series. Labels are localized per locale.
  */
 export const SEVERITY_SLOTS: Record<FindingSeverity, ChartSlot> = {
   "must-fix": 4,
@@ -657,11 +659,19 @@ export const SEVERITY_SLOTS: Record<FindingSeverity, ChartSlot> = {
   nit: 5,
 };
 
-const SEVERITY_SERIES: StackedSeries[] = Object.entries(SEVERITY_SLOTS).map(([key, slot]) => ({
-  key,
-  label: key,
-  slot,
-}));
+const SEVERITY_LABEL_KEYS = {
+  "must-fix": "insights.severityMustFix",
+  "should-fix": "insights.severityShouldFix",
+  "may-fix": "insights.severityMayFix",
+  nit: "insights.severityNit",
+} as const;
+
+const severitySeriesFor = (locale: SpaBoot["locale"]): StackedSeries[] =>
+  (Object.keys(SEVERITY_SLOTS) as FindingSeverity[]).map((key) => ({
+    key,
+    label: t(locale, SEVERITY_LABEL_KEYS[key]),
+    slot: SEVERITY_SLOTS[key],
+  }));
 
 function seriesWithFindings(
   series: readonly StackedSeries[],
@@ -706,9 +716,10 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
       })),
     [distribution],
   );
+  const allSeveritySeries = useMemo(() => severitySeriesFor(locale), [locale]);
   const distributionSeries = useMemo(
-    () => seriesWithFindings(SEVERITY_SERIES, distribution),
-    [distribution],
+    () => seriesWithFindings(allSeveritySeries, distribution),
+    [allSeveritySeries, distribution],
   );
   const findingsTotal = data.findings_by_severity.reduce((sum, row) => sum + row.count, 0);
   const mustFixCount = data.findings_by_severity.find((row) => row.severity === MUST_FIX_SEVERITY)?.count ?? 0;
@@ -742,10 +753,10 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
 
   const dateHeader = t(locale, "insights.tokenUsage.date");
   const severityCsvRows = [
-    [dateHeader, ...SEVERITY_SERIES.map((series) => series.label)],
+    [dateHeader, ...allSeveritySeries.map((series) => series.label)],
     ...distributionBuckets.map((bucket) => [
       bucket.bucket_start,
-      ...SEVERITY_SERIES.map((series) => bucket.values[series.key] ?? 0),
+      ...allSeveritySeries.map((series) => bucket.values[series.key] ?? 0),
     ]),
   ];
   const trendCsvRows = [
@@ -787,6 +798,9 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         <p className="font-mono text-xs text-(--text-muted) tabular-nums">
           {t(locale, "insights.verdicts", { line: verdictLine(data) })}
         </p>
+        {data.calibration === undefined ? null : (
+          <CalibrationSummary locale={locale} calibration={data.calibration} />
+        )}
       </FlowSection>
       <div
         data-slot="charts-grid"
@@ -829,6 +843,46 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
         </ChartCard>
       </div>
     </div>
+  );
+}
+
+/** Optional Scoring V2 calibration strip — mounted only when the wire carries a valid `calibration`. */
+export function CalibrationSummary({
+  locale,
+  calibration,
+}: {
+  locale: SpaBoot["locale"];
+  calibration: InsightsCalibration;
+}) {
+  const cells = [
+    calibration.avg_score !== undefined
+      ? { label: t(locale, "insights.calibration.avgScore"), value: String(calibration.avg_score) }
+      : null,
+    calibration.avg_confidence !== undefined
+      ? { label: t(locale, "insights.calibration.avgConfidence"), value: `${(calibration.avg_confidence * 100).toFixed(0)}%` }
+      : null,
+    calibration.high_confidence_share !== undefined
+      ? {
+          label: t(locale, "insights.calibration.highConfidenceShare"),
+          value: `${(calibration.high_confidence_share * 100).toFixed(0)}%`,
+        }
+      : null,
+  ].filter((cell): cell is { label: string; value: string } => cell !== null);
+
+  return (
+    <section
+      data-slot="insights-calibration"
+      aria-label={t(locale, "insights.calibration.heading")}
+      className="mt-2 flex flex-wrap items-center justify-between gap-4 border-t border-(--border-subtle) pt-3"
+    >
+      <h3 className="text-xs font-medium text-(--text-muted)">{t(locale, "insights.calibration.heading")}</h3>
+      {cells.map((cell) => (
+        <div key={cell.label} className="flex items-center gap-2">
+          <span className="text-xs text-(--text-muted)">{cell.label}</span>
+          <strong className="font-mono text-sm tabular-nums text-(--text-primary)">{cell.value}</strong>
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -880,7 +934,7 @@ export function QualityMetricsSection({
         reasons.length === 0
           ? t(locale, "insights.quality.noUnverifiable")
           : t(locale, "insights.quality.topReasons", {
-              reasons: reasons.map((row) => `${row.reason} (${row.count})`).join(" · "),
+              reasons: reasons.map((row) => `${formatUnverifiableReason(locale, row.reason)} (${row.count})`).join(" · "),
             }),
     },
     {
@@ -907,7 +961,7 @@ export function QualityMetricsSection({
     });
   }
   const categoryColumns: DataTableColumn<QualityMetrics["top_categories"][number]>[] = [
-    { header: t(locale, "insights.quality.category"), cell: (row) => row.category },
+    { header: t(locale, "insights.quality.category"), cell: (row) => formatCategoryLabel(locale, row.category) },
     { header: t(locale, "insights.quality.findingsCount"), cell: (row) => row.count, align: "right" },
   ];
   const hotspotRepoColumn: DataTableColumn<QualityMetrics["hotspot_files"][number]> = {

@@ -179,10 +179,17 @@ describe("QualityMetricsSection static render", () => {
         expect(aIndex).toBeGreaterThan(cIndex);
         expect(bIndex).toBeGreaterThan(aIndex);
 
-        expect(rowsOf(container, '[data-slot="insights-quality-categories"] tbody tr')).toEqual([
-          ["correctness", "4"],
-          ["performance", "2"],
-        ]);
+        expect(rowsOf(container, '[data-slot="insights-quality-categories"] tbody tr')).toEqual(
+          locale === "zh_CN"
+            ? [
+                ["正确性", "4"],
+                ["性能", "2"],
+              ]
+            : [
+                ["Correctness", "4"],
+                ["Performance", "2"],
+              ],
+        );
         expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')).toEqual([
           ["src/a.ts", "5", "3", "2"],
           ["src/b.ts", "3", "3", "0"],
@@ -287,7 +294,7 @@ describe("QualityMetricsSection static render", () => {
         expect(section).not.toBeNull();
         expect(section?.textContent).toContain(t(locale, "insights.quality.falsePositiveHeading"));
         expect(rowsOf(container, '[data-slot="insights-quality-false-positive-categories"] tbody tr')).toEqual([
-          ["correctness", "3"],
+          [locale === "zh_CN" ? "正确性" : "Correctness", "3"],
           ["nit-style", "1"],
         ]);
         expect(container.querySelectorAll("table")).toHaveLength(4);
