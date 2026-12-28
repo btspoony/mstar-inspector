@@ -968,14 +968,24 @@ describe("createInsightsStore", () => {
       findings: [],
       envelope: "{}",
     });
+    insertReview(db, {
+      id: "c6",
+      owner: "acme",
+      repo: "widgets",
+      pr_number: 6,
+      reviewedAt: reviewedAt(1),
+      verdict: "ship it",
+      findings: [],
+      envelope: envelope({ confidence: { pct: 200, tier: "high" } }),
+    });
 
     const insights = await createInsightsStore(db, FIXTURE_SCOPE);
     expect(insights.calibration).toMatchObject({
-      reviews_total: 5,
+      reviews_total: 6,
       scored_reviews: 2,
-      legacy_v1_reviews: 3,
+      legacy_v1_reviews: 4,
       confidence_reviews: 2,
-      confidence_missing: 3,
+      confidence_missing: 4,
       confidence_unrecognized: 0,
       confidence_high: 1,
       confidence_medium: 0,
@@ -983,7 +993,7 @@ describe("createInsightsStore", () => {
       avg_score_pct: 50,
       avg_confidence_pct: 45,
       high_confidence_share: 0.5,
-      by_calibration_status: { beta: 1, calibrated: 1, legacy_unversioned: 3 },
+      by_calibration_status: { beta: 1, calibrated: 1, legacy_unversioned: 4 },
       dimensions: {
         correctness: { applicable_count: 2, avg_score: 73 },
         security_contracts: { applicable_count: 1, avg_score: 0 },
@@ -1002,7 +1012,7 @@ describe("createInsightsStore", () => {
       avg_score_pct: 100,
       avg_confidence_pct: 90,
       high_confidence_share: 1,
-      by_calibration_status: { beta: 1, calibrated: 0, legacy_unversioned: 1 },
+      by_calibration_status: { beta: 1, calibrated: 0, legacy_unversioned: 2 },
     });
     expect(bucket2).toEqual({
       bucket_start: day2,

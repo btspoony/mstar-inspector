@@ -5272,11 +5272,12 @@ describe("verdictSummary budget priority (contract §4.4)", () => {
 
   test("legacy (no confidence) summaries remain byte-identical to the pre-change contract", () => {
     const gate = { minScore: 80, passVerdicts: ["ship it"] };
-    expect(CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 2, "ship it", 90, gate, executor, undefined, "")).toBe(
-      `${CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 2, "ship it", 90, gate, executor, undefined)}`,
+    const sha7 = SHA.slice(0, 7);
+    expect(CHECK_SUMMARIES.gateMet(sha7, 2, "ship it", 90, gate, executor, undefined, "")).toBe(
+      `Review gate met for ${sha7} (round 2): verdict "ship it", score 90 (floor 80; allowed: ship it). Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
     );
-    expect(CHECK_SUMMARIES.gateMissed(SHA.slice(0, 7), "needs fixes", 40, gate, executor, undefined, "")).toBe(
-      `${CHECK_SUMMARIES.gateMissed(SHA.slice(0, 7), "needs fixes", 40, gate, executor, undefined)}`,
+    expect(CHECK_SUMMARIES.gateMissed(sha7, "needs fixes", 40, gate, executor, undefined, "")).toBe(
+      `Review gate missed for ${sha7}: verdict "needs fixes", score 40 (floor 80; allowed: ship it). Executed by review bot "infra-review"; published as GitHub App "acme-bot".`,
     );
   });
 });

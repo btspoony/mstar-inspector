@@ -239,7 +239,7 @@ function confidencePctSql(column: string): string {
 }
 
 function confidenceTierSql(column: string): string {
-  return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.confidence.tier') = 'text' AND json_extract(${column}, '$.tally.confidence.tier') IN ('high', 'medium', 'low') THEN json_extract(${column}, '$.tally.confidence.tier') ELSE NULL END`;
+  return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.confidence.pct') = 'integer' AND json_extract(${column}, '$.tally.confidence.pct') BETWEEN 0 AND 100 AND json_type(${column}, '$.tally.confidence.tier') = 'text' AND json_extract(${column}, '$.tally.confidence.tier') IN ('high', 'medium', 'low') THEN json_extract(${column}, '$.tally.confidence.tier') ELSE NULL END`;
 }
 
 function calibrationStatusSql(column: string): string {
