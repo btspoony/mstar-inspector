@@ -223,6 +223,11 @@ const TENANT_DIRECT_SITES: Record<string, number> = {
   // predicate is what bounds every row, and the bot's workspace rides along only
   // to price an own bot differently from a shared one.
   "worker/select-review-bot.ts": 1,
+  // The insights quality-metrics bot aggregation joins `review_bots` only for
+  // display metadata, gated by a live bot/workspace and the caller's own
+  // workspace or `scope = 'shared'` predicate on the join; every other row
+  // returns NULL for the name, workspace and scope columns.
+  "dashboard/insights-store.ts": 1,
 };
 
 describe("tenant read face allowlist", () => {

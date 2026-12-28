@@ -77,11 +77,14 @@ export type QualityMetrics = {
   unverifiable_count: number;
   unverifiable_by_reason: Record<string, number>;
   top_categories: Array<{ category: string; count: number }>;
-  hotspot_files: Array<{ file_path: string; total: number; addressed: number; open: number }>;
+  hotspot_files: Array<{ repo: string; file_path: string; total: number; addressed: number; open: number }>;
   total_credit_micros: number;
   cost_per_addressed_finding_micros: number | null;
   by_bot: Array<{
     bot_id: string;
+    bot_name: string | null;
+    bot_workspace_name: string | null;
+    bot_scope: "owned" | "shared" | null;
     reviews: number;
     addressed_findings: number;
     total_credit_micros: number;
@@ -235,10 +238,13 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   type LifecycleRow = { merge_class: string | null; state: string; count: number };
   type RecheckRow = { disposition: string | null; reason: string; count: number };
   type CategoryRow = { category: string; count: number };
-  type HotspotRow = { file_path: string; total: number; addressed: number; open: number };
+  type HotspotRow = { repo: string; file_path: string; total: number; addressed: number; open: number };
   type TotalCostRow = { total: number };
   type BotRow = {
     bot_id: string;
+    bot_name: string | null;
+    bot_workspace_name: string | null;
+    bot_scope: string | null;
     reviews: number;
     addressed_findings: number;
     total_credit_micros: number;
@@ -337,7 +343,8 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       .bind(...rfWindowBinds),
     db
       .prepare(
-        `SELECT json_extract(rf.original_json,'$.filePath') AS file_path,
+        `SELECT rf.owner || '/' || rf.repo AS repo,
+                json_extract(rf.original_json,'$.filePath') AS file_path,
                 COUNT(*) AS total,
                 SUM(CASE WHEN rf.state = 'addressed' THEN 1 ELSE 0 END) AS addressed,
                 SUM(CASE WHEN rf.state = 'open' THEN 1 ELSE 0 END) AS open
@@ -345,8 +352,8 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
          WHERE ${rfWindowWhere}
            AND json_extract(rf.original_json,'$.filePath') IS NOT NULL
            AND TRIM(json_extract(rf.original_json,'$.filePath')) <> ''
-         GROUP BY file_path
-         ORDER BY total DESC, file_path ASC
+         GROUP BY repo, file_path
+         ORDER BY total DESC, repo ASC, file_path ASC
          LIMIT 10`,
       )
       .bind(...rfWindowBinds),
@@ -422,12 +429,17 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
           GROUP BY r2.bot_id
         )
          SELECT ua.bot_id AS bot_id,
+                CASE WHEN w.id IS NOT NULL THEN rb.name ELSE NULL END AS bot_name,
+                CASE WHEN w.id IS NOT NULL THEN w.name ELSE NULL END AS bot_workspace_name,
+                CASE WHEN w.id IS NOT NULL THEN rb.scope ELSE NULL END AS bot_scope,
                 ua.reviews AS reviews,
                 COALESCE(aa.addressed_findings, 0) AS addressed_findings,
                 COALESCE(ca.total_credit_micros, 0) AS total_credit_micros
          FROM usage_agg ua
          LEFT JOIN credit_agg ca ON ca.bot_id = ua.bot_id
          LEFT JOIN addressed_agg aa ON aa.bot_id = ua.bot_id
+         LEFT JOIN review_bots rb ON rb.id = ua.bot_id AND rb.deleted_at IS NULL AND (rb.workspace_id = ? OR rb.scope = 'shared')
+         LEFT JOIN workspaces w ON w.id = rb.workspace_id AND w.deleted_at IS NULL
          ORDER BY total_credit_micros DESC, ua.bot_id ASC
          LIMIT 10`,
       )
@@ -441,6 +453,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
         ...rBinds,
         windowDays,
         ...rfWindowBinds,
+        opts.workspaceId,
       ),
     db
       .prepare(
@@ -616,6 +629,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     unverifiable_by_reason,
     top_categories: categoryRows.map((row) => ({ category: String(row.category), count: Number(row.count) })),
     hotspot_files: hotspotRows.map((row) => ({
+      repo: String(row.repo),
       file_path: String(row.file_path),
       total: Number(row.total),
       addressed: Number(row.addressed),
@@ -629,6 +643,9 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       const addressed_findings = Number(row.addressed_findings);
       return {
         bot_id: String(row.bot_id),
+        bot_name: typeof row.bot_name === "string" ? row.bot_name : null,
+        bot_workspace_name: typeof row.bot_workspace_name === "string" ? row.bot_workspace_name : null,
+        bot_scope: row.bot_scope === "owned" || row.bot_scope === "shared" ? row.bot_scope : null,
         reviews: Number(row.reviews),
         addressed_findings,
         total_credit_micros,
