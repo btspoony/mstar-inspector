@@ -540,9 +540,14 @@ describe("Task 4 quality filters and tables", () => {
       const tabs = [...(tablist?.querySelectorAll('[role="tab"]') ?? [])];
       expect(tabs.map((tab) => tab.textContent)).toEqual(["审查趋势", "质量与热点", "用量与费用"]);
       expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
-      expect(tabs[0]?.className).toContain("bg-(--surface-raised)");
-      expect(tabs[0]?.className).toContain("border-(--border-default)");
-      expect(tabs[0]?.className).toContain("brand-mark-gold");
+      for (const tab of tabs) {
+        expect(tab.className).toContain("text-sm");
+        expect(tab.className).toContain("after:bg-(--tone-accent-fg)");
+        expect(tab.className).not.toContain("heading-16");
+        expect(tab.className).not.toContain("brand-mark-gold");
+      }
+      expect(tabs[0]?.getAttribute("data-state")).toBe("active");
+      expect(tabs[1]?.getAttribute("data-state")).toBe("inactive");
 
       const toolbar = tablist?.parentElement;
       expect(toolbar).not.toBeNull();

@@ -15,7 +15,8 @@ describe("PageHeader", () => {
     expect(html.match(/<h1 /g)).toHaveLength(1);
     expect(html).toContain('<h1 data-slot="page-header-title"');
     expect(html).toContain(">Apps</h1>");
-    expect(html).toContain("border-b border-(--border-subtle)");
+    const [headerTag = ""] = html.match(/<header[^>]*>/) ?? [];
+    expect(headerTag).not.toContain("border-b");
     expect(html).not.toContain("bg-(--surface-shell)");
     expect(html).toContain("--typo-heading-24-size");
   });

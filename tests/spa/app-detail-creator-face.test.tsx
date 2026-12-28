@@ -329,31 +329,27 @@ describe("creator face — the share block is one framed section", () => {
           return {
             name: control?.textContent ?? null,
             checked: control?.getAttribute("aria-checked") ?? null,
-            // Solid destructive stays reserved for the confirmation dialog;
+            // Filled destructive stays reserved for the confirmation dialog;
             // when shared, the toggle itself uses destructive-outline.
-            solidDestructive: all.filter(
-              (node) =>
-                node.className.includes("bg-destructive") &&
-                node.className.includes("text-destructive-foreground"),
+            destructiveFilled: all.filter(
+              (node) => node.getAttribute("data-variant") === "destructive",
             ).length,
-            destructiveOutline:
-              (control?.className.includes("border-destructive") ?? false) &&
-              (control?.className.includes("text-destructive") ?? false),
-            secondary: control?.className.includes("bg-secondary") ?? false,
+            destructiveOutline: control?.getAttribute("data-variant") === "destructive-outline",
+            secondary: control?.getAttribute("data-variant") === "secondary",
           };
         },
       );
     expect(await read("owned")).toEqual({
       name: t("en", "apps.shareAppSwitch"),
       checked: "false",
-      solidDestructive: 0,
+      destructiveFilled: 0,
       destructiveOutline: false,
       secondary: true,
     });
     expect(await read("shared")).toEqual({
       name: t("en", "apps.shareAppStop"),
       checked: "true",
-      solidDestructive: 0,
+      destructiveFilled: 0,
       destructiveOutline: true,
       secondary: false,
     });
@@ -387,10 +383,10 @@ describe("creator face — the share block is one framed section", () => {
       expect(view.dialog()?.textContent).toContain(t("en", "apps.shareAppConfirmOff"));
 
       const confirm = view.buttonIn(view.dialog(), t("en", "apps.shareAppStop"));
-      // The one destructive-variant control in the section is this dialog action:
-      // its variant paints both halves the shared base does not.
-      expect(confirm?.className.includes("bg-destructive")).toBe(true);
-      expect(confirm?.className.includes("text-destructive-foreground")).toBe(true);
+      // The one destructive-variant control in the section is this dialog action.
+      expect(confirm?.getAttribute("data-variant")).toBe("destructive");
+      expect(confirm?.className.includes("bg-(--button-danger-bg)")).toBe(true);
+      expect(confirm?.className.includes("text-(--button-danger-fg)")).toBe(true);
       await view.click(confirm);
 
       expect(view.scopeCalls()).toEqual([

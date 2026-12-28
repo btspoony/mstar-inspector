@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
 import { t } from "../../i18n";
-import { FlowSection, Skeleton, ToggleGroup, ToggleGroupItem } from "@design-system";
+import { FlowSection, Skeleton, ToggleGroup, ToggleGroupItem, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
 import { fetchJson } from "../api";
 import { readBoot, type SpaBoot } from "../boot";
 import { apiBase } from "../workspace-base";
@@ -151,9 +151,14 @@ export function AppInsightsTab({
       <div
         role="region"
         aria-label={t(locale, "insights.toolbarLabel")}
-        className="flex flex-wrap items-center justify-between gap-3 border-b border-(--border-subtle) pb-3"
+        className="flex flex-wrap items-end justify-between gap-3 border-b border-(--border-subtle)"
       >
-        <div role="tablist" aria-label={t(locale, "insights.sectionLabel")} className="flex flex-wrap items-center gap-1">
+        <div
+          role="tablist"
+          aria-label={t(locale, "insights.sectionLabel")}
+          data-variant="line"
+          className={cn(tabsListVariants({ variant: "line" }), "max-w-full flex-wrap overflow-x-auto border-b-0")}
+        >
           {INSIGHTS_SECTIONS.map((section, index) => {
             const selected = activeSection === section;
             return (
@@ -165,7 +170,9 @@ export function AppInsightsTab({
                 aria-selected={selected}
                 aria-controls="insights-panel"
                 tabIndex={selected ? 0 : -1}
+                data-slot="tabs-trigger"
                 data-section={section}
+                data-state={selected ? "active" : "inactive"}
                 onClick={() => onSectionChange(section)}
                 onKeyDown={(event) => {
                   let nextIndex: number | null = null;
@@ -180,22 +187,19 @@ export function AppInsightsTab({
                   onSectionChange(nextSection);
                   event.currentTarget.ownerDocument.getElementById(`insights-tab-${nextSection}`)?.focus();
                 }}
-                className={`h-8 rounded-(--radius-control) px-3 text-sm whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${
-                  selected
-                    ? "border border-(--border-default) bg-(--surface-raised) font-semibold text-(--text-primary) shadow-[inset_0_-2px_0_var(--brand-mark-gold)]"
-                    : "border border-transparent font-normal text-(--text-muted) hover:bg-(--border-subtle) hover:text-(--text-primary)"
-                }`}
+                className={cn(tabsTriggerClasses)}
               >
                 {t(locale, `insights.section.${section}`)}
               </button>
             );
           })}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 pb-1.5">
           <ToggleGroup
             type="single"
             variant="outline"
             size="sm"
+            className="bg-(--surface-recessed)"
             value={search.window}
             onValueChange={onWindowChange}
             aria-label={t(locale, "insights.windowSegment")}
