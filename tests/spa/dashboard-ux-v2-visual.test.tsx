@@ -61,6 +61,24 @@ async function mountScenario(entry: (typeof DASHBOARD_UX_V2_SCENARIO_TABLE)[numb
   };
 }
 
+async function showInsightsSection(
+  doc: Document,
+  key: "trends" | "quality" | "usage",
+  locale: "en" | "zh_CN",
+  ready: () => boolean,
+): Promise<void> {
+  const button = [...doc.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]')].find(
+    (el) => el.textContent === t(locale, `insights.section.${key}`),
+  );
+  expect(button).not.toBeUndefined();
+  await act(async () => {
+    button!.click();
+  });
+  for (let tick = 0; tick < 50 && !ready(); tick += 1) {
+    await act(async () => Bun.sleep(10));
+  }
+}
+
 function expectTopbarWorkspaceSwitcher(doc: Document): void {
   const header = doc.querySelector("header");
   expect(header).not.toBeNull();
@@ -248,22 +266,41 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
           expect(breadcrumb?.querySelector("a")?.getAttribute("href")).toBe("/dashboard/atelier-synth/prs");
         } else if (entry.view === "insights") {
           expect(doc.querySelector('[data-slot="topbar-breadcrumb"]')).toBeNull();
-          const grids = doc.querySelectorAll('[data-slot="charts-grid"]');
-          expect(grids.length).toBeGreaterThanOrEqual(2);
-          for (const grid of grids) {
-            expect(grid.className).toContain("lg:grid-cols-2");
-          }
-          expect(doc.querySelectorAll('[data-slot="chart-csv"]').length).toBe(4);
-          expect(doc.querySelectorAll("details").length).toBe(0);
-          const tokenKpis = doc.querySelector('[data-slot="token-usage-kpis"]');
-          expect(tokenKpis?.querySelectorAll('[data-slot="token-usage-kpi"]').length).toBe(4);
-          const tokenGrid = tokenKpis?.parentElement?.querySelector('[data-slot="charts-grid"]');
-          expect(tokenGrid).not.toBeNull();
-          if (tokenKpis && tokenGrid) {
-            expect(Boolean(tokenKpis.compareDocumentPosition(tokenGrid) & win.Node.DOCUMENT_POSITION_FOLLOWING)).toBe(
-              true,
-            );
-          }
+          const tabs = [...doc.querySelectorAll('[role="tablist"] [role="tab"]')];
+          expect(tabs).toHaveLength(3);
+          const tablist = doc.querySelector('[role="tablist"]');
+          expect(tablist?.parentElement?.className).toContain("flex-wrap");
+          expect(tablist?.parentElement?.className).toContain("justify-between");
+
+          const combo = doc.querySelector<HTMLInputElement>('[data-slot="searchable-combobox"] input[role="combobox"]');
+          expect(combo).not.toBeNull();
+          expect(combo?.disabled).toBe(false);
+          if (entry.repo !== "") expect(combo?.value).toBe(entry.repo);
+
+          // Default trends section: 3 KPI + 2 CSV charts only.
+          expect(doc.querySelectorAll('[data-slot="insights-kpi"]')).toHaveLength(3);
+          const trendGrids = doc.querySelectorAll('[data-slot="charts-grid"]');
+          expect(trendGrids).toHaveLength(1);
+          expect(trendGrids[0]?.className).toContain("lg:grid-cols-2");
+          expect(doc.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
+          expect(doc.querySelector('[data-slot="insights-quality"]')).toBeNull();
+          expect(doc.querySelectorAll("details")).toHaveLength(0);
+          const trendMeasure = measureDashboardUxV2(doc);
+          expect(trendMeasure.detailsCount).toBe(0);
+          expect(trendMeasure.csvButtonCount).toBe(2);
+          expect(trendMeasure.tokenKpiCount).toBe(0);
+
+          await showInsightsSection(
+            doc,
+            "quality",
+            locale,
+            () => doc.querySelector('[data-slot="insights-quality-hotspots"]') !== null &&
+              doc.querySelectorAll('[data-slot="insights-quality-kpi"]').length === 4,
+          );
+          expect(doc.querySelectorAll('[data-slot="insights-quality-kpi"]')).toHaveLength(4);
+          expect(doc.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
+          expect(doc.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
+          expect(doc.querySelectorAll("details")).toHaveLength(0);
           const hotspotEl = doc.querySelector('[data-slot="insights-quality-hotspots"]');
           const hotspots = hotspotEl?.textContent ?? "";
           const hotspotHeaders = [...(hotspotEl?.querySelectorAll("th") ?? [])].map((th) => th.textContent?.trim());
@@ -285,10 +322,49 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
             expect(bots).toContain("Review Bot Alpha");
             expect(bots).toContain("Synth Bot Workspace");
           }
-          const combo = doc.querySelector<HTMLInputElement>('[data-slot="searchable-combobox"] input[role="combobox"]');
-          expect(combo).not.toBeNull();
-          expect(combo?.disabled).toBe(false);
-          if (entry.repo !== "") expect(combo?.value).toBe(entry.repo);
+          const qualityMeasure = measureDashboardUxV2(doc);
+          expect(qualityMeasure.detailsCount).toBe(0);
+          expect(qualityMeasure.csvButtonCount).toBe(0);
+          expect(qualityMeasure.tokenKpiCount).toBe(0);
+          expect(qualityMeasure.hotspotRepoColumnVisible).toBe(entry.repo === "");
+          expect(qualityMeasure.botNameVisible).toBe(!entry.botFallback);
+          expect(qualityMeasure.botWorkspaceVisible).toBe(!entry.botFallback);
+          expect(qualityMeasure.botFallbackBotIdVisible).toBe(entry.botFallback);
+
+          await showInsightsSection(
+            doc,
+            "usage",
+            locale,
+            () => doc.querySelectorAll('[data-slot="token-usage-kpi"]').length === 4,
+          );
+          const tokenKpis = doc.querySelector('[data-slot="token-usage-kpis"]');
+          expect(tokenKpis?.querySelectorAll('[data-slot="token-usage-kpi"]')).toHaveLength(4);
+          expect(doc.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
+          expect(doc.querySelector('[data-slot="insights-quality"]')).toBeNull();
+          expect(doc.querySelectorAll("details")).toHaveLength(0);
+          const tokenGrid = tokenKpis?.parentElement?.querySelector('[data-slot="charts-grid"]');
+          expect(tokenGrid).not.toBeNull();
+          expect(tokenGrid?.className).toContain("lg:grid-cols-2");
+          if (tokenKpis && tokenGrid) {
+            expect(Boolean(tokenKpis.compareDocumentPosition(tokenGrid) & win.Node.DOCUMENT_POSITION_FOLLOWING)).toBe(
+              true,
+            );
+          }
+          const usageMeasure = measureDashboardUxV2(doc);
+          expect(usageMeasure.detailsCount).toBe(0);
+          expect(usageMeasure.csvButtonCount).toBe(2);
+          expect(usageMeasure.tokenKpiCount).toBe(4);
+          expect(usageMeasure.tokenKpiTitles).toEqual([
+            "740000",
+            "5.76",
+            String(740000 / 42),
+            String(5.76 / 42),
+          ]);
+          expect(usageMeasure.tokenKpiAboveCharts).toBe(true);
+          for (const sample of [...trendMeasure.csvButtonSamples, ...usageMeasure.csvButtonSamples]) {
+            expect(sample.ariaLabel).toBe(t(locale, "insights.downloadCsv"));
+            expect(sample.title).toBe(t(locale, "insights.downloadCsv"));
+          }
 
           // C-1 axis labels: fixture buckets are full ISO timestamps, rendered ticks must be short M/D.
           const xTickTexts = [...doc.querySelectorAll(".recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value")].map(
@@ -309,26 +385,7 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
         const measure = measureDashboardUxV2(doc);
         expectMeasureShape(measure);
         expectMeasureShape(harnessWindow.__DASHBOARD_UX_V2_HARNESS__!.measure());
-        if (entry.view === "insights") {
-          expect(measure.detailsCount).toBe(0);
-          expect(measure.csvButtonCount).toBe(4);
-          for (const sample of measure.csvButtonSamples) {
-            expect(sample.ariaLabel).toBe(t(locale, "insights.downloadCsv"));
-            expect(sample.title).toBe(t(locale, "insights.downloadCsv"));
-          }
-          expect(measure.tokenKpiCount).toBe(4);
-          expect(measure.tokenKpiTitles).toEqual([
-            "740000",
-            "5.76",
-            String(740000 / 42),
-            String(5.76 / 42),
-          ]);
-          expect(measure.tokenKpiAboveCharts).toBe(true);
-          expect(measure.hotspotRepoColumnVisible).toBe(entry.repo === "");
-          expect(measure.botNameVisible).toBe(!entry.botFallback);
-          expect(measure.botWorkspaceVisible).toBe(!entry.botFallback);
-          expect(measure.botFallbackBotIdVisible).toBe(entry.botFallback);
-        } else {
+        if (entry.view !== "insights") {
           expect(measure.hotspotRepoColumnVisible).toBe(false);
         }
       } finally {

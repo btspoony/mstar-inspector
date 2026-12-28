@@ -472,7 +472,8 @@ describe("InsightsPage", () => {
       expect(summaryCalls[0]).not.toContain("/api/targets/");
       expect(summaryCalls[0]).toContain("window=7");
       expect(summaryCalls[0]).toContain("repo=acme%2Fapi");
-      expect(calls.some((url) => url.includes("/api/insights/token-usage?"))).toBe(true);
+      // trends is the default section: TokenUsageSection is not mounted and fetches nothing.
+      expect(calls.some((url) => url.includes("/api/insights/token-usage?"))).toBe(false);
 
       const seg90 = [...container.querySelectorAll("button")].find(
         (b) => b.textContent === t("en", "insights.daysShort", { count: 90 }),
@@ -480,13 +481,44 @@ describe("InsightsPage", () => {
       await press(win, seg90);
       expect(new URLSearchParams(win.location.search).get("window")).toBe("90");
 
+      const tabButtons = [...container.querySelectorAll('[role="tab"]')];
+      expect(tabButtons.map((tab) => tab.textContent)).toEqual([
+        t("en", "insights.section.trends"),
+        t("en", "insights.section.quality"),
+        t("en", "insights.section.usage"),
+      ]);
+      const usageTab = tabButtons.find((tab) => tab.textContent === t("en", "insights.section.usage"));
+      await press(win, usageTab);
+      const usageParams = new URLSearchParams(win.location.search);
+      expect(usageParams.get("section")).toBe("usage");
+      expect(usageParams.get("window")).toBe("90");
+      expect(usageParams.get("repo")).toBe("acme/api");
+      expect(usageTab?.getAttribute("aria-selected")).toBe("true");
+      expect(calls.some((url) => url.includes("/api/insights/token-usage?"))).toBe(true);
+
+      const qualityTab = tabButtons.find((tab) => tab.textContent === t("en", "insights.section.quality"));
+      await press(win, qualityTab);
+      expect(new URLSearchParams(win.location.search).get("section")).toBe("quality");
+      expect(new URLSearchParams(win.location.search).get("window")).toBe("90");
+      expect(qualityTab?.getAttribute("aria-selected")).toBe("true");
+
+      const trendsTab = tabButtons.find((tab) => tab.textContent === t("en", "insights.section.trends"));
+      await press(win, trendsTab);
+      expect(new URLSearchParams(win.location.search).get("section")).toBeNull();
+      expect(new URLSearchParams(win.location.search).get("window")).toBe("90");
+      expect(trendsTab?.getAttribute("aria-selected")).toBe("true");
+
       await act(async () => {
-        win.history.replaceState(null, "", "/dashboard/acme/insights?window=30");
+        win.history.replaceState(null, "", "/dashboard/acme/insights?window=30&section=usage");
         win.dispatchEvent(new win.Event("popstate"));
       });
       await act(async () => {});
       const latestSummary = calls.filter((url) => url.includes("/api/insights/summary")).pop();
       expect(latestSummary).toContain("window=30");
+      expect(
+        [...container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent === t("en", "insights.section.usage"))
+          ?.getAttribute("aria-selected"),
+      ).toBe("true");
     } finally {
       await unmount();
     }

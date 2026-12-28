@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HTMLElement as DomHTMLElement } from "happy-dom";
 import { t } from "../../src/i18n";
 import { AppInsightsTab, QualityMetricsSection } from "../../src/spa/pages/AppInsightsTab";
-import type { AppDetailSearch, ReadScope } from "../../src/spa/pages/data";
+import { appDetailSearchQuery, type AppDetailSearch, type ReadScope } from "../../src/spa/pages/data";
 import type { QualityMetrics } from "../../src/spa/pages/insights-quality-data";
 import { installDom, withMarkup } from "./dom";
 
@@ -88,10 +88,17 @@ const EMPTY_SUMMARY = { ...SUMMARY, reviews_total: 0, findings_by_severity: [], 
 
 const TOKEN_USAGE = {
   window_days: 30,
-  buckets: [],
-  total: { requests: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, total: 0, cost_usd: 0 },
-  attempts: 0,
-  trend: { granularity: "day", buckets: [] },
+  buckets: [
+    { provider: "ark", model: "deepseek-v4-flash", requests: 2, input: 120, cache_read: 10, cache_write: 0, output: 20, total: 150, cost_usd: 0.5 },
+  ],
+  total: { requests: 2, input: 120, cache_read: 10, cache_write: 0, output: 20, total: 150, cost_usd: 0.5 },
+  attempts: 2,
+  trend: {
+    granularity: "day",
+    buckets: [
+      { bucket_start: "2026-08-17", requests: 2, input: 120, cache_read: 10, cache_write: 0, output: 20, total: 150, cost_usd: 0.5, attempts: 2 },
+    ],
+  },
 };
 
 const json = (body: unknown): Response =>
@@ -344,38 +351,58 @@ describe("AppInsightsTab quality_metrics wiring", () => {
     }
   });
 
-  test("renders the quality section when quality_metrics is present and valid", async () => {
-    const page = await mountTab({ ...SUMMARY, quality_metrics: METRICS });
+  test("renders the quality section when quality_metrics is present and valid and section is quality", async () => {
+    const page = await mountTab(
+      { ...SUMMARY, quality_metrics: METRICS },
+      "en",
+      { search: { tab: "settings", window: "30", repo: "", pr: "", section: "quality" } },
+    );
     try {
       expect(page.container.querySelector('[data-slot="insights-quality"]')).not.toBeNull();
-      expect(page.container.querySelector('[data-slot="insights-kpi-strip"]')).not.toBeNull();
+      expect(page.container.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
       expect(page.container.querySelectorAll('[data-slot="insights-quality-kpi"]')).toHaveLength(4);
       expect(page.container.textContent).toContain("60.0%");
+      expect(page.container.querySelector('[data-slot="feedback-promotion-candidates"]')).not.toBeNull();
     } finally {
       await page.close();
     }
   });
 
-  test("renders existing UI without the quality section when quality_metrics is absent or invalid", async () => {
+  test("omits QualityMetricsSection in quality section when quality_metrics is absent or invalid, and omits quality from trends", async () => {
     for (const body of [SUMMARY, { ...SUMMARY, quality_metrics: null }, { ...SUMMARY, quality_metrics: { total_findings: "many" } }]) {
-      const page = await mountTab(body);
+      const page = await mountTab(body, "en", {
+        search: { tab: "settings", window: "30", repo: "", pr: "", section: "quality" },
+      });
       try {
         expect(page.container.querySelector('[data-slot="insights-quality"]')).toBeNull();
-        expect(page.container.querySelector('[data-slot="insights-kpi-strip"]')).not.toBeNull();
+        expect(page.container.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
         expect(page.container.querySelector('[data-slot="insights-quality-kpis"]')).toBeNull();
         expect(page.container.querySelector('[role="alert"]')).toBeNull();
       } finally {
         await page.close();
       }
+      const trends = await mountTab({ ...body, quality_metrics: METRICS });
+      try {
+        expect(trends.container.querySelector('[data-slot="insights-quality"]')).toBeNull();
+        expect(trends.container.querySelector('[data-slot="insights-kpi-strip"]')).not.toBeNull();
+        expect(trends.container.querySelector('[data-slot="feedback-promotion-candidates"]')).toBeNull();
+      } finally {
+        await trends.close();
+      }
     }
   });
 
   test("renders quality empty states even when the summary itself is empty (0 findings)", async () => {
-    const page = await mountTab({ ...EMPTY_SUMMARY, quality_metrics: EMPTY_METRICS });
+    const page = await mountTab(
+      { ...EMPTY_SUMMARY, quality_metrics: EMPTY_METRICS },
+      "en",
+      { search: { tab: "settings", window: "30", repo: "", pr: "", section: "quality" } },
+    );
     try {
       const quality = page.container.querySelector('[data-slot="insights-quality"]');
       expect(quality).not.toBeNull();
-      expect(page.container.textContent).toContain(t("en", "insights.emptyTitle"));
+      expect(page.container.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
       expect(quality?.textContent).toContain(t("en", "insights.quality.emptyCategories"));
       expect(quality?.querySelectorAll("table")).toHaveLength(0);
     } finally {
@@ -461,6 +488,125 @@ describe("Task 4 quality filters and tables", () => {
       expect(rows[0]?.[0]).toContain("Platform Workspace");
       expect(rows[1]?.[0]).toBe("legacy-bot");
     });
+  });
+
+  test("topbar has 3 category tabs beside window/repo controls in one flex-wrap justify-between toolbar and switches sections", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_two/insights?window=7&repo=acme%2Fweb");
+    const realFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      return json(url.includes("token-usage") ? TOKEN_USAGE : { ...SUMMARY, repos: ["acme/web", "acme/api"], quality_metrics: METRICS });
+    }) as unknown as typeof fetch;
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const initialSearch: AppDetailSearch = { tab: "settings", window: "7", repo: "acme/web", pr: "" };
+    const searched: AppDetailSearch[] = [];
+    function Host() {
+      const [search, setSearch] = useState<AppDetailSearch>(initialSearch);
+      return createElement(AppInsightsTab, {
+        locale: "zh_CN",
+        scope: { kind: "workspace" },
+        search,
+        onSearch: (next: AppDetailSearch) => {
+          searched.push(next);
+          setSearch(next);
+          win.history.replaceState(null, "", `${win.location.pathname}${appDetailSearchQuery(next)}`);
+        },
+      });
+    }
+    await act(async () => {
+      root.render(createElement(Host));
+    });
+    await act(async () => {});
+
+    const clickTab = async (label: string) => {
+      const tab = [...container.querySelectorAll('[role="tab"]')].find(
+        (el) => el.textContent === label,
+      ) as HTMLButtonElement | undefined;
+      expect(tab).not.toBeUndefined();
+      await act(async () => {
+        tab!.click();
+      });
+      await act(async () => {});
+    };
+
+    try {
+      const tablist = container.querySelector('[role="tablist"]');
+      expect(tablist).not.toBeNull();
+      expect(tablist?.getAttribute("aria-label")).toBe("洞察分类");
+      const tabs = [...(tablist?.querySelectorAll('[role="tab"]') ?? [])];
+      expect(tabs.map((tab) => tab.textContent)).toEqual(["审查趋势", "质量与热点", "用量与费用"]);
+      expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
+      expect(tabs[0]?.className).toContain("bg-(--surface-raised)");
+      expect(tabs[0]?.className).toContain("border-(--border-default)");
+      expect(tabs[0]?.className).toContain("brand-mark-gold");
+
+      const toolbar = tablist?.parentElement;
+      expect(toolbar).not.toBeNull();
+      expect(toolbar?.className).toContain("flex-wrap");
+      expect(toolbar?.className).toContain("justify-between");
+      const windowToggle = toolbar?.querySelector(`[aria-label="${t("zh_CN", "insights.windowSegment")}"]`);
+      const repoCombo = toolbar?.querySelector('input[role="combobox"]');
+      expect(windowToggle).not.toBeNull();
+      expect(repoCombo).not.toBeNull();
+      expect(toolbar?.contains(windowToggle!)).toBe(true);
+      expect(toolbar?.contains(repoCombo!)).toBe(true);
+      expect(Boolean(tablist!.compareDocumentPosition(windowToggle!) & win.Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+      // Default trends section: only trends KPIs + verdict + 2 CSV charts, no token fetch.
+      expect(container.querySelectorAll('[data-slot="insights-kpi"]')).toHaveLength(3);
+      expect(container.textContent).toContain(t("zh_CN", "insights.verdicts", { line: "approve 4" }));
+      expect(container.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
+      expect(container.querySelector('[data-slot="insights-quality"]')).toBeNull();
+      expect(container.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
+      expect(calls.some((url) => url.includes("token-usage"))).toBe(false);
+
+      await clickTab("质量与热点");
+      expect(searched.at(-1)).toEqual({ ...initialSearch, section: "quality" });
+      let params = new URLSearchParams(win.location.search);
+      expect(params.get("section")).toBe("quality");
+      expect(params.get("window")).toBe("7");
+      expect(params.get("repo")).toBe("acme/web");
+      expect(container.querySelector('[data-slot="insights-quality"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="insights-quality-hotspots"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="insights-quality-bots"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="feedback-promotion-candidates"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
+      expect(container.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
+      expect(container.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(0);
+      expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["false", "true", "false"]);
+
+      await clickTab("用量与费用");
+      expect(searched.at(-1)).toEqual({ ...initialSearch, section: "usage" });
+      params = new URLSearchParams(win.location.search);
+      expect(params.get("section")).toBe("usage");
+      expect(params.get("window")).toBe("7");
+      expect(params.get("repo")).toBe("acme/web");
+      expect(container.querySelectorAll('[data-slot="token-usage-kpi"]')).toHaveLength(4);
+      expect(container.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
+      expect(container.textContent).toContain("deepseek-v4-flash");
+      expect(container.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
+      expect(container.querySelector('[data-slot="insights-quality"]')).toBeNull();
+      expect(calls.some((url) => url.includes("token-usage"))).toBe(true);
+      expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["false", "false", "true"]);
+
+      await clickTab("审查趋势");
+      expect(searched.at(-1)).toEqual({ ...initialSearch, section: "trends" });
+      params = new URLSearchParams(win.location.search);
+      expect(params.get("section")).toBeNull();
+      expect(params.get("window")).toBe("7");
+      expect(container.querySelectorAll('[data-slot="insights-kpi"]')).toHaveLength(3);
+      expect(container.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
+      expect(container.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
+      expect(container.querySelector('[data-slot="insights-quality"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
   });
 
   test("workspace repo filter is a SearchableCombobox whose selection calls onSearch with repo", async () => {

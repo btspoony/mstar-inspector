@@ -84,6 +84,17 @@ describe("t() interpolation", () => {
     expect(t("en", "notice.success.invited")).toBe("Invited {login} — they can accept from this workspace now.");
   });
 
+  test("insights section tab labels and a11y labels resolve in both locales", () => {
+    expect(t("zh_CN", "insights.section.trends")).toBe("审查趋势");
+    expect(t("zh_CN", "insights.section.quality")).toBe("质量与热点");
+    expect(t("zh_CN", "insights.section.usage")).toBe("用量与费用");
+    expect(t("zh_CN", "insights.sectionLabel")).toBe("洞察分类");
+    for (const key of ["insights.section.trends", "insights.section.quality", "insights.section.usage", "insights.sectionLabel"] as const) {
+      expect(t("en", key)).not.toBe(key);
+      expect(t("en", key).length).toBeGreaterThan(0);
+    }
+  });
+
   test("language toggle label pair: en shows 中文, zh_CN shows EN", () => {
     expect(t("en", "nav.language")).toBe("中文");
     expect(t("zh_CN", "nav.language")).toBe("EN");

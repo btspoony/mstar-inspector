@@ -932,6 +932,13 @@ export const en = {
     lastDays: "last {count} days",
     repo: "repo {repo}",
     windowSegment: "Time window",
+    sectionLabel: "Insights sections",
+    toolbarLabel: "Quality insights toolbar",
+    section: {
+      trends: "Review trends",
+      quality: "Quality and hotspots",
+      usage: "Usage and costs",
+    },
     daysShort: "{count}d",
     filterRepo: "Repo",
     filterRepoAll: "All",

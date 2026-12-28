@@ -606,7 +606,7 @@ describe("AppInsightsTab repo filter scope (QC1-001)", () => {
   test("target scope renders no repo Select and omits repo from both reads despite stale search state", async () => {
     const page = await mountTab(
       { kind: "target", targetId: "t-1" },
-      { tab: "settings", window: "30", repo: "acme/web", pr: "" },
+      { tab: "settings", window: "30", repo: "acme/web", pr: "", section: "usage" },
     );
     try {
       expect(page.calls).toEqual([
@@ -624,7 +624,7 @@ describe("AppInsightsTab repo filter scope (QC1-001)", () => {
   test("workspace scope keeps the repo Select and sends the repo filter", async () => {
     const page = await mountTab(
       { kind: "workspace" },
-      { tab: "settings", window: "30", repo: "acme/web", pr: "" },
+      { tab: "settings", window: "30", repo: "acme/web", pr: "", section: "usage" },
     );
     try {
       expect(page.calls).toEqual([
@@ -643,30 +643,57 @@ describe("AppInsightsTab repo filter scope (QC1-001)", () => {
     const held = Promise.withResolvers<void>();
     const page = await mountTab(
       { kind: "target", targetId: "t-1" },
-      { tab: "settings", window: "30", repo: "", pr: "" },
+      { tab: "settings", window: "30", repo: "", pr: "", section: "usage" },
       (url) =>
         url.includes("window=7")
           ? held.promise.then(() => json(url.includes("token-usage") ? USAGE : SUMMARY))
           : json(url.includes("token-usage") ? USAGE : SUMMARY),
     );
     try {
-      expect(page.container.textContent).toContain(t("en", "insights.emptyTitle"));
+      expect(page.container.querySelector('[data-slot="token-usage-kpis"]')).not.toBeNull();
       expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
       await page.rerender(
         { kind: "target", targetId: "t-1" },
-        { tab: "settings", window: "7", repo: "", pr: "" },
+        { tab: "settings", window: "7", repo: "", pr: "", section: "usage" },
       );
-      // In flight: the summary face and both charts stay mounted; no skeleton
+      // In flight: the usage section and both charts stay mounted; no skeleton
       // replaces settled content.
-      expect(page.container.querySelector('[data-slot="insights-skeleton"]')).toBeNull();
-      expect(page.container.textContent).toContain(t("en", "insights.emptyTitle"));
+      expect(page.container.querySelector('[data-slot="token-usage-skeleton"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="token-usage-kpis"]')).not.toBeNull();
       expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
       held.resolve();
       await page.rerender(
         { kind: "target", targetId: "t-1" },
-        { tab: "settings", window: "7", repo: "", pr: "" },
+        { tab: "settings", window: "7", repo: "", pr: "", section: "usage" },
       );
       expect(page.container.querySelectorAll('svg[role="img"]')).toHaveLength(2);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("usage section renders only token KPIs, 2 CSV charts and model table, and default trends never fetches usage", async () => {
+    const page = await mountTab(
+      { kind: "workspace" },
+      { tab: "settings", window: "30", repo: "", pr: "" },
+    );
+    try {
+      expect(page.calls.some((url) => url.includes("token-usage"))).toBe(false);
+      expect(page.container.querySelector('[data-slot="token-usage-kpis"]')).toBeNull();
+      expect(page.container.textContent).toContain(t("en", "insights.emptyTitle"));
+
+      await page.rerender(
+        { kind: "workspace" },
+        { tab: "settings", window: "30", repo: "", pr: "", section: "usage" },
+      );
+      expect(page.calls.some((url) => url.includes("token-usage"))).toBe(true);
+      const kpis = page.container.querySelectorAll('[data-slot="token-usage-kpi"]');
+      expect(kpis).toHaveLength(4);
+      expect(page.container.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
+      expect(page.container.querySelector('[data-slot="insights-kpi-strip"]')).toBeNull();
+      expect(page.container.querySelector('[data-slot="insights-quality"]')).toBeNull();
+      expect(page.container.textContent).toContain("deepseek-v4-flash");
+      expect(page.container.querySelectorAll("table").length).toBeGreaterThanOrEqual(1);
     } finally {
       await page.close();
     }

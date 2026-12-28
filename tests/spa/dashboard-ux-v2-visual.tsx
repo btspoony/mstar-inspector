@@ -818,25 +818,13 @@ export function scenarioDomReady(config: DashboardUxV2Config): boolean {
       );
     }
     case "insights": {
-      const hotspot = doc.querySelector('[data-slot="insights-quality-hotspots"]');
-      const repoHeader = t(config.locale, "insights.quality.repo");
-      const hotspotHeaders = [...(hotspot?.querySelectorAll("th") ?? [])].map((th) => th.textContent?.trim());
-      const hotspotRepoOk =
-        config.repo === ""
-          ? hotspotHeaders.includes(repoHeader)
-          : !hotspotHeaders.includes(repoHeader);
-      const botsText = doc.querySelector('[data-slot="insights-quality-bots"]')?.textContent ?? "";
-      const botOk = config.botFallback
-        ? botsText.includes(DASHBOARD_UX_V2_BOT_FALLBACK_ID) && !botsText.includes("Review Bot Alpha")
-        : botsText.includes("Review Bot Alpha") && botsText.includes("Synth Bot Workspace");
+      // Default active section is `trends`; quality/usage are checked after switching tabs.
       const combo = doc.querySelector<HTMLInputElement>('[role="combobox"]');
       const comboRepoOk = config.repo === "" || combo?.value === config.repo;
       return (
-        doc.querySelectorAll('[data-slot="token-usage-kpi"]').length === 4 &&
-        doc.querySelectorAll('[data-slot="chart-csv"]').length >= 4 &&
-        hotspotRepoOk &&
-        (hotspot?.textContent ?? "").includes("src/export/query.ts") &&
-        botOk &&
+        doc.querySelectorAll('[role="tablist"] [role="tab"]').length === 3 &&
+        doc.querySelector('[data-slot="insights-kpi-strip"]') !== null &&
+        doc.querySelectorAll('[data-slot="chart-csv"]').length === 2 &&
         combo !== null &&
         comboRepoOk
       );

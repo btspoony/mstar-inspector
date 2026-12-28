@@ -870,6 +870,13 @@ export const zhCN: WorkspaceDictionary = {
     lastDays: "最近 {count} 天",
     repo: "仓库 {repo}",
     windowSegment: "时间窗口",
+    sectionLabel: "洞察分类",
+    toolbarLabel: "质量洞察工具栏",
+    section: {
+      trends: "审查趋势",
+      quality: "质量与热点",
+      usage: "用量与费用",
+    },
     daysShort: "{count} 天",
     filterRepo: "仓库",
     filterRepoAll: "全部",

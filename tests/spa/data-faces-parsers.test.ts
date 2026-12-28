@@ -6,12 +6,16 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
+  INSIGHTS_SECTIONS,
+  appDetailSearchQuery,
   authorizationRedirectHref,
   formatCredits,
+  parseAppDetailSearch,
   parseAppInstallationSetup,
   parseApps,
   parseBillingRead,
   parseBotSettings,
+  parseInsightsSection,
   parseReviewUsage,
   parseSettings,
   parseTargetCreate,
@@ -684,6 +688,71 @@ describe("amount guards — the parsers apply the writer's domain", () => {
     expect(
       parseBotSettings({ ...botPayload, quota_overrides: [{ workspaceId: "ws-2", monthlyRp: 0 }] }),
     ).toBeNull();
+  });
+});
+
+describe("insights section URL state", () => {
+  test("INSIGHTS_SECTIONS and parseInsightsSection resolve valid values and fall back to trends", () => {
+    expect(INSIGHTS_SECTIONS).toEqual(["trends", "quality", "usage"]);
+    expect(parseInsightsSection("")).toBe("trends");
+    expect(parseInsightsSection("?section=trends")).toBe("trends");
+    expect(parseInsightsSection("?section=quality")).toBe("quality");
+    expect(parseInsightsSection("?section=usage")).toBe("usage");
+    expect(parseInsightsSection("?section=bogus")).toBe("trends");
+    expect(parseInsightsSection("?window=7&section=usage&repo=acme%2Fweb")).toBe("usage");
+  });
+
+  test("parseAppDetailSearch carries section alongside window/repo and defaults invalid or absent to trends", () => {
+    expect(parseAppDetailSearch("?section=quality&window=7&repo=acme%2Fweb")).toEqual({
+      tab: "settings",
+      window: "7",
+      repo: "acme/web",
+      pr: "",
+      section: "quality",
+    });
+    expect(parseAppDetailSearch("")).toEqual({
+      tab: "settings",
+      window: "30",
+      repo: "",
+      pr: "",
+      section: "trends",
+    });
+    expect(parseAppDetailSearch("?section=bogus&window=90")).toEqual({
+      tab: "settings",
+      window: "90",
+      repo: "",
+      pr: "",
+      section: "trends",
+    });
+  });
+
+  test("appDetailSearchQuery omits trends and roundtrips non-default sections with window/repo", () => {
+    expect(appDetailSearchQuery({ tab: "settings", window: "7", repo: "acme/web", pr: "", section: "trends" })).toBe(
+      "?window=7&repo=acme%2Fweb",
+    );
+    expect(appDetailSearchQuery({ tab: "settings", window: "7", repo: "acme/web", pr: "" })).toBe(
+      "?window=7&repo=acme%2Fweb",
+    );
+    for (const section of ["quality", "usage"] as const) {
+      const query = appDetailSearchQuery({
+        tab: "settings",
+        window: "7",
+        repo: "acme/web",
+        pr: "",
+        section,
+      });
+      expect(query).toBe(`?window=7&repo=acme%2Fweb&section=${section}`);
+      expect(parseAppDetailSearch(query)).toEqual({
+        tab: "settings",
+        window: "7",
+        repo: "acme/web",
+        pr: "",
+        section,
+      });
+    }
+    expect(appDetailSearchQuery({ tab: "settings", window: "30", repo: "", pr: "", section: "usage" })).toBe(
+      "?section=usage",
+    );
   });
 });
 

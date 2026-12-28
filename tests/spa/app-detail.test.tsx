@@ -461,7 +461,13 @@ describe("settings payload parser — the target-owned slice is all-or-nothing",
 
 describe("app detail URL state (shared pure helpers)", () => {
   test("the bare path is the settings tab; only 已安装 is another address", () => {
-    expect(parseAppDetailSearch("")).toEqual({ tab: "settings", window: "30", repo: "", pr: "" });
+    expect(parseAppDetailSearch("")).toEqual({
+      tab: "settings",
+      window: "30",
+      repo: "",
+      pr: "",
+      section: "trends",
+    });
     expect(parseAppDetailSearch("?tab=installations").tab).toBe("installations");
     expect(parseAppDetailSearch("?tab=settings").tab).toBe("settings");
     for (const bogus of ["bogus", "insights", "pull-requests"]) {
@@ -475,6 +481,7 @@ describe("app detail URL state (shared pure helpers)", () => {
       window: "30",
       repo: "",
       pr: "acme/web/42",
+      section: "trends",
     });
     expect(parseAppDetailSearch("?pr=42").pr).toBe("");
     expect(parseAppDetailSearch("?pr=acme/web/abc").pr).toBe("");
@@ -510,6 +517,7 @@ describe("app detail URL state (shared pure helpers)", () => {
       window: "7",
       repo: "acme/web",
       pr: "",
+      section: "trends",
     });
     expect(parseAppDetailSearch("?window=60").window).toBe("30");
   });
@@ -525,6 +533,12 @@ describe("app detail URL state (shared pure helpers)", () => {
     expect(
       appDetailSearchQuery({ tab: "installations", window: "30", repo: "", pr: "acme/web/42" }),
     ).toBe("?tab=installations&pr=acme%2Fweb%2F42");
+    expect(
+      appDetailSearchQuery({ tab: "settings", window: "7", repo: "acme/web", pr: "", section: "trends" }),
+    ).toBe("?window=7&repo=acme%2Fweb");
+    expect(
+      appDetailSearchQuery({ tab: "settings", window: "7", repo: "acme/web", pr: "", section: "quality" }),
+    ).toBe("?window=7&repo=acme%2Fweb&section=quality");
   });
 
   test("the summary URL is base-prefixed and addresses the scope; include=repos always rides", () => {
