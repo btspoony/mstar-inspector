@@ -1048,6 +1048,16 @@ const CONFIG_BASENAMES: Record<string, true> = {
   "renovate.json": true,
   "renovate.json5": true,
   "dependabot.yml": true,
+  "dependabot.yaml": true,
+  ".gitlab-ci.yml": true,
+  "Jenkinsfile": true,
+  ".travis.yml": true,
+  "azure-pipelines.yml": true,
+  "bitbucket-pipelines.yml": true,
+  "appveyor.yml": true,
+  ".drone.yml": true,
+  "codecov.yml": true,
+  ".codecov.yml": true,
   "Dockerfile": true,
   "docker-compose.yml": true,
   "docker-compose.yaml": true,
@@ -1064,7 +1074,13 @@ const CONFIG_NAME_PATTERNS = [
   /^\.[^/]*rc(?:\.[a-z0-9]+)?$/i,
   /^\.[^/]*ignore$/i,
 ];
-const CONFIG_PATHS = [/(?:^|\/)\.github\//, /(?:^|\/)\.vscode\//, /(?:^|\/)\.idea\//];
+// Only config-file types under these directories are non-executable; scripts/actions stay executable.
+const CONFIG_PATHS = [
+  /(?:^|\/)\.github\/.*\.(?:ya?ml|json|jsonc)$/i,
+  /(?:^|\/)\.circleci\/.*\.ya?ml$/i,
+  /(?:^|\/)\.vscode\//,
+  /(?:^|\/)\.idea\//,
+];
 
 function isExecutableChangePath(path: string): boolean {
   const base = path.slice(path.lastIndexOf("/") + 1);

@@ -2805,6 +2805,11 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
         "12\t3\tREADME.md",
         "4\t0\tpackage-lock.json",
         "2\t1\t.github/workflows/ci.yml",
+        "1\t0\t.gitlab-ci.yml",
+        "1\t0\tJenkinsfile",
+        "2\t0\t.circleci/config.yml",
+        "1\t0\t.github/dependabot.yml",
+        "1\t0\t.github/ISSUE_TEMPLATE.md",
         "3\t0\twrangler.jsonc",
         "1\t0\tpnpm-lock.yaml",
         "5\t0\tCargo.lock",
@@ -2828,6 +2833,20 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     });
     expect(mixed.hasExecutableChanges).toBe(true);
     expect(mixed.changeSize).toEqual({ changedLines: 3 });
+  });
+
+  test("buildScoringSignals keeps executable code under .github/ executable", () => {
+    const actions = buildScoringSignals({
+      level: "quick",
+      reconFacts: [
+        "4\t0\t.github/actions/example/index.js",
+        "2\t0\t.github/scripts/release.ts",
+        "1\t0\t.github/workflows/ci.yml",
+      ],
+      prContext: { prBody: "", issues: [] },
+    });
+    expect(actions.hasExecutableChanges).toBe(true);
+    expect(actions.changeSize).toEqual({ changedLines: 6 });
   });
 
   test("buildScoringSignals keeps revalidationClosed false for partial or invalid rechecks", () => {
