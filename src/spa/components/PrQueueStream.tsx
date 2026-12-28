@@ -377,40 +377,52 @@ export function PrQueueStream({
                     >
                       <div
                         data-slot="queue-zone-pr"
-                        className="flex min-w-0 w-full items-center gap-2 xl:w-auto xl:flex-1"
+                        className="flex min-w-0 w-full items-start gap-2 xl:w-auto xl:flex-1"
                       >
                         <span
                           data-slot="queue-state-icon"
                           title={pill.label}
-                          className="inline-flex size-4 shrink-0 items-center justify-center text-(--text-muted)"
+                          className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center text-(--text-muted)"
                         >
                           <StateIcon aria-hidden="true" className="size-3.5" />
                           <span className="sr-only">{pill.label}</span>
                         </span>
-                        <span className="shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums">
-                          {`${row.owner}/${row.repo} #${row.number}`}
-                        </span>
-                        {isLive || isUnknown ? (
-                          <span data-slot="queue-inline-reviewing" className="inline-flex shrink-0 items-center gap-1.5">
-                            {isLive ? (
+                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                          <div
+                            data-slot="queue-line-1"
+                            className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1"
+                          >
+                            <span className="shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums">
+                              {`${row.owner}/${row.repo} #${row.number}`}
+                            </span>
+                            {isLive || isUnknown ? (
                               <span
-                                aria-hidden="true"
-                                className="size-1.5 animate-pulse rounded-full bg-(--tone-accent-fg) motion-reduce:animate-none"
-                              />
+                                data-slot="queue-inline-reviewing"
+                                className="inline-flex min-w-0 max-w-full items-center gap-1.5"
+                              >
+                                {isLive ? (
+                                  <span
+                                    aria-hidden="true"
+                                    className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-accent-fg) motion-reduce:animate-none"
+                                  />
+                                ) : null}
+                                <ReviewingBadge locale={locale} reviewing={row.reviewing} />
+                              </span>
                             ) : null}
-                            <ReviewingBadge locale={locale} reviewing={row.reviewing} />
-                          </span>
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onOpen(row);
-                          }}
-                          className="min-w-0 flex-1 truncate text-left text-sm font-medium text-(--text-primary) hover:underline"
-                        >
-                          {row.title}
-                        </button>
+                          </div>
+                          <div data-slot="queue-line-2" className="min-w-0 w-full">
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                onOpen(row);
+                              }}
+                              className="block w-full break-words text-left text-sm font-medium text-(--text-primary) hover:underline"
+                            >
+                              {row.title}
+                            </button>
+                          </div>
+                        </div>
                       </div>
                       <div
                         data-slot="queue-zone-summary"

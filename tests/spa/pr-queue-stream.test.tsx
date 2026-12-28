@@ -478,34 +478,78 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     }
   });
 
-  test("/ focuses the PR search input, but never fires from an input or editable target", async () => {
+  test("/ focuses the PR search input outside fields, but never hijacks input, textarea or contenteditable focus", async () => {
     const { container, win, unmount } = await mountView(
       createElement(PrQueueStream, renderStreamProps()),
     );
     try {
       const search = container.querySelector('input[type="search"]') as HTMLInputElement;
       expect(search).not.toBeNull();
-      expect(win.document.activeElement === (search as unknown)).toBe(false);
 
-      await keydown(win, win, "/");
-      expect(win.document.activeElement === (search as unknown)).toBe(true);
-
-      // While typing in another input (or contenteditable), "/" stays normal typing.
-      const other = win.document.createElement("input");
-      win.document.body.appendChild(other);
-      other.focus();
-      await keydown(win, other, "/");
-      expect(win.document.activeElement === (other as unknown)).toBe(true);
-      expect(other.value).toBe("");
-
+      const focusableTargets: Array<DispatchTarget & { focus(): void; blur(): void }> = [];
+      for (const tag of ["input", "textarea"]) {
+        const el = win.document.createElement(tag);
+        win.document.body.appendChild(el);
+        focusableTargets.push(el);
+      }
       const editable = win.document.createElement("div");
       editable.setAttribute("contenteditable", "true");
       win.document.body.appendChild(editable);
-      await keydown(win, editable, "/");
-      expect(win.document.activeElement === (search as unknown)).toBe(false);
+      focusableTargets.push(editable);
+
+      for (const target of focusableTargets) {
+        await act(async () => target.focus());
+        expect(win.document.activeElement === (target as unknown)).toBe(true);
+        let event: KeyboardEvent | null = null;
+        await act(async () => {
+          event = new win.KeyboardEvent("keydown", {
+            key: "/",
+            bubbles: true,
+            cancelable: true,
+          }) as unknown as KeyboardEvent;
+          target.dispatchEvent(event as never);
+        });
+        expect(event!.defaultPrevented).toBe(false);
+        expect(win.document.activeElement === (target as unknown)).toBe(true);
+        expect(search.value).toBe("");
+        target.blur();
+      }
+
+      await act(async () => (win.document.body as unknown as HTMLElement).focus());
+      await keydown(win, win.document.body, "/");
+      expect(win.document.activeElement === (search as unknown)).toBe(true);
     } finally {
       await unmount();
     }
+  });
+
+  test("row exposes queue-line-1/queue-line-2 with title on its own wrapping line separate from the pulse pill", () => {
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, OPEN_UNKNOWN, BLOCKED] })),
+    );
+    return withMarkup(markup, (container) => {
+      for (const item of [LIVE, OPEN_UNKNOWN, BLOCKED]) {
+        const rowEl = container.querySelector(`[data-row-key="${rowKey(item)}"]`) as HTMLElement;
+        expect(rowEl).not.toBeNull();
+        const line1 = rowEl.querySelector('[data-slot="queue-line-1"]') as HTMLElement;
+        const line2 = rowEl.querySelector('[data-slot="queue-line-2"]') as HTMLElement;
+        expect(line1).not.toBeNull();
+        expect(line2).not.toBeNull();
+        expect(line1.className).toContain("flex-wrap");
+        expect(line1.querySelector('[data-slot="queue-inline-reviewing"]') !== null).toBe(
+          item === LIVE || item === OPEN_UNKNOWN,
+        );
+
+        const titleButton = line2.querySelector("button") as HTMLButtonElement;
+        expect(titleButton).not.toBeNull();
+        expect(titleButton.textContent).toBe(item.title);
+        expect(line1.contains(titleButton)).toBe(false);
+        expect(titleButton.className).toContain("w-full");
+        expect(titleButton.className).toContain("break-words");
+        expect(titleButton.className).not.toContain("truncate");
+        expect(titleButton.className).not.toContain("overflow-hidden");
+      }
+    });
   });
 
   test("4-zone compact row: state icon + ref/title/pill, verdict/R/score/失败×N, non-zero severity digits, right time", () => {

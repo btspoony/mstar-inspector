@@ -1669,6 +1669,11 @@ describe("PR detail Escape shortcut (queue return vs drawer priority)", () => {
       expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
       const drawer = view.win.document.querySelector('[data-slot="fix-prompt-drawer"]');
       expect(drawer === null || drawer.getAttribute("data-state") !== "open").toBe(true);
+
+      // Once the drawer is closed, the next Esc returns to the queue as usual.
+      await pressEscape(view.win);
+      expect(view.searches.at(-1)?.pr).toBe("");
+      expect(view.container.querySelector('[data-slot="pr-queue-stream"]')).not.toBeNull();
     } finally {
       await view.unmount();
     }
