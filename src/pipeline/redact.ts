@@ -322,6 +322,12 @@ export function redactReviewOutput(output: ReviewOutput): ReviewOutput {
   return {
     ...output,
     ...(output.summary_md === undefined ? {} : { summary_md: redactSecrets(output.summary_md) }),
+    ...(output.coverage_notes === undefined
+      ? {}
+      : { coverage_notes: output.coverage_notes.map(redactSecrets) }),
+    ...(output.truncated_scopes === undefined
+      ? {}
+      : { truncated_scopes: output.truncated_scopes.map(redactSecrets) }),
     ...(output.incomplete === undefined
       ? {}
       : { incomplete: redactIncompleteFact(output.incomplete, redactSecrets) }),
@@ -340,7 +346,10 @@ export function redactReviewOutput(output: ReviewOutput): ReviewOutput {
       ...finding,
       title: redactSecrets(finding.title),
       body: redactSecrets(finding.body),
-      ...(finding.category === undefined ? {} : { category: redactSecrets(finding.category) }),
+      ...(finding.fix === undefined ? {} : { fix: redactSecrets(finding.fix) }),
+      ...(finding.category === undefined
+        ? {}
+        : { category: redactSecrets(finding.category) as NonNullable<ReviewOutput["findings"][number]["category"]> }),
       ...(finding.file_path == null ? {} : { file_path: redactSecrets(finding.file_path) }),
       ...(finding.fingerprint_hint === undefined
         ? {}
@@ -361,6 +370,12 @@ export function redactReviewOutputExact(output: ReviewOutput, values: readonly s
   return {
     ...output,
     ...(output.summary_md === undefined ? {} : { summary_md: redactExactSecrets(output.summary_md, values) }),
+    ...(output.coverage_notes === undefined
+      ? {}
+      : { coverage_notes: output.coverage_notes.map((note) => redactExactSecrets(note, values)) }),
+    ...(output.truncated_scopes === undefined
+      ? {}
+      : { truncated_scopes: output.truncated_scopes.map((scope) => redactExactSecrets(scope, values)) }),
     ...(output.incomplete === undefined
       ? {}
       : { incomplete: redactIncompleteFact(output.incomplete, (text) => redactExactSecrets(text, values)) }),
@@ -383,7 +398,14 @@ export function redactReviewOutputExact(output: ReviewOutput, values: readonly s
       ...finding,
       title: redactExactSecrets(finding.title, values),
       body: redactExactSecrets(finding.body, values),
-      ...(finding.category === undefined ? {} : { category: redactExactSecrets(finding.category, values) }),
+      ...(finding.fix === undefined ? {} : { fix: redactExactSecrets(finding.fix, values) }),
+      ...(finding.category === undefined
+        ? {}
+        : {
+            category: redactExactSecrets(finding.category, values) as NonNullable<
+              ReviewOutput["findings"][number]["category"]
+            >,
+          }),
       ...(finding.file_path == null ? {} : { file_path: redactExactSecrets(finding.file_path, values) }),
       ...(finding.fingerprint_hint === undefined
         ? {}

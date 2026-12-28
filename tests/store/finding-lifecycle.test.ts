@@ -96,8 +96,8 @@ function enginePayload(overrides: Partial<MstarReviewV1> = {}): MstarReviewV1 {
     summary_md: "One finding.",
     findings: [
       {
-        mergeClass: "should-fix",
-        category: "logic",
+      mergeClass: "should-fix",
+      category: "bug",
         file_path: "src/a.ts",
         line_start: 10,
         line_end: 12,
@@ -130,7 +130,7 @@ function originalFinding() {
     lineStart: 10,
     lineEnd: 12,
     mergeClass: "should-fix" as const,
-    category: "logic",
+    category: "bug",
     fingerprintHint: "fp-1",
   };
 }
@@ -2496,7 +2496,7 @@ describe("target attribution follows the repository", () => {
     const db = attributionFixture();
     const manyFindings = Array.from({ length: 30 }, (_, i) => ({
       mergeClass: "should-fix" as const,
-      category: "logic",
+      category: "bug" as const,
       file_path: `src/f${i}.ts`,
       line_start: i + 1,
       line_end: i + 2,
@@ -2545,7 +2545,7 @@ describe("target attribution follows the repository", () => {
     const db = attributionFixture();
     const manyFindings = Array.from({ length: 30 }, (_, i) => ({
       mergeClass: "should-fix" as const,
-      category: "logic",
+      category: "bug" as const,
       file_path: `src/h${i}.ts`,
       line_start: i + 1,
       line_end: i + 2,
@@ -2576,7 +2576,7 @@ describe("target attribution follows the repository", () => {
     const db = attributionFixture();
     const twoFindings = [0, 1].map((i) => ({
       mergeClass: "should-fix" as const,
-      category: "logic",
+      category: "bug" as const,
       file_path: `src/k${i}.ts`,
       line_start: i + 1,
       line_end: i + 2,
@@ -2628,7 +2628,7 @@ describe("target attribution follows the repository", () => {
     const db = attributionFixture();
     const twoFindings = [0, 1].map((i) => ({
       mergeClass: "should-fix" as const,
-      category: "logic",
+      category: "bug" as const,
       file_path: `src/g${i}.ts`,
       line_start: i + 1,
       line_end: i + 2,

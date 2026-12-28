@@ -28,7 +28,7 @@ function payload(overrides: Partial<MstarReviewV1> = {}): MstarReviewV1 {
     findings: [
       {
         mergeClass: "should-fix",
-        category: "logic",
+        category: "bug",
         file_path: "src/a.ts",
         line_start: 10,
         line_end: 12,
@@ -109,7 +109,7 @@ describe("createArtifactStore().put", () => {
     };
     expect(finding.severity).toBe("should-fix");
     expect(finding).toMatchObject({
-      category: "logic",
+      category: "bug",
       file_path: "src/a.ts",
       line_start: 10,
       line_end: 12,
@@ -126,7 +126,7 @@ describe("createArtifactStore().put", () => {
     const findings: MstarReviewFinding[] = [
       {
         mergeClass: "should-fix",
-        category: "logic",
+        category: "bug",
         file_path: "src/a.ts",
         line_start: 15,
         line_end: 16,
@@ -185,7 +185,7 @@ describe("createArtifactStore().put", () => {
 
     const newFinding: MstarReviewFinding = {
       mergeClass: "should-fix",
-      category: "logic",
+      category: "bug",
       file_path: "src/a.ts",
       line_start: 10,
       line_end: 12,
@@ -209,7 +209,7 @@ describe("createArtifactStore().put", () => {
     const store = createArtifactStore(db);
     const finding: MstarReviewFinding = {
       mergeClass: "should-fix",
-      category: "logic",
+      category: "bug",
       file_path: "src/a.ts",
       line_start: 10,
       line_end: 12,
@@ -526,7 +526,7 @@ describe("createArtifactStore().put — publication round", () => {
       findings: [
         {
           mergeClass: "should-fix",
-          category: "logic",
+          category: "bug",
           file_path: "src/a.ts",
           line_start: 1,
           line_end: 2,
@@ -536,7 +536,7 @@ describe("createArtifactStore().put — publication round", () => {
         },
         {
           mergeClass: "nit",
-          category: "style",
+          category: "dx",
           file_path: "src/b.ts",
           line_start: 3,
           line_end: 4,

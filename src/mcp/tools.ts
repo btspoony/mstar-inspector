@@ -1,3 +1,4 @@
+import { PR_REVIEW_CATEGORIES, type PrReviewCategory } from "@mstar-harness/engine/review-qc";
 import { z } from "zod";
 import { clampWindow, createInsightsStore } from "../dashboard/insights-store";
 import { buildAgentFixPrompt, GITHUB_COMMENT_MAX_CHARS, type AgentFixPromptPr } from "../pipeline/fix-prompt";
@@ -423,7 +424,10 @@ function mapOriginalFinding(originalJson: string): ReviewFinding | null {
   if (!isMergeClass(source.mergeClass)) return null;
   if (typeof source.title !== "string" || source.title.trim() === "") return null;
   if (typeof source.body !== "string" || source.body.trim() === "") return null;
-  const category = typeof source.category === "string" ? source.category : undefined;
+  const category =
+    typeof source.category === "string" && (PR_REVIEW_CATEGORIES as readonly string[]).includes(source.category)
+      ? (source.category as PrReviewCategory)
+      : undefined;
   const filePath = typeof source.filePath === "string" ? source.filePath : null;
   const lineStart = typeof source.lineStart === "number" ? source.lineStart : null;
   const lineEnd = typeof source.lineEnd === "number" ? source.lineEnd : null;

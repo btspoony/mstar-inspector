@@ -74,7 +74,7 @@ const MIXED_DIFF = [
 function findingAt(path: string | null, lineEnd: number | null, title = "F"): ReviewFinding {
   return {
     mergeClass: "must-fix",
-    category: "logic",
+    category: "bug",
     file_path: path,
     line_start: lineEnd,
     line_end: lineEnd,

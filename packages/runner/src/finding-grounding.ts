@@ -735,7 +735,13 @@ export function groundFindings(
         continue;
       }
       if (!isNonRepoFilePath(rawExplicit, opts.worktreePath)) {
-        dropped.push({ finding, paths: [rawExplicit] });
+        const paths = [rawExplicit];
+        for (const detail of candidateDetails) {
+          if (paths.includes(detail.path)) continue;
+          if (isGroundedPath(detail.path, files, basenames) || directories.has(detail.path)) continue;
+          paths.push(detail.path);
+        }
+        dropped.push({ finding, paths });
         continue;
       }
     }
@@ -807,6 +813,20 @@ function boundedDroppedPaths(dropped: readonly DroppedFinding[]): string[] {
   return out;
 }
 
+/** Only carry coverage entries the engine's synthesizeReview accepts. */
+function validCoverageFields(
+  envelope: MstarReviewV1,
+): Pick<MstarReviewV1, "coverage_notes" | "truncated_scopes"> {
+  const out: Pick<MstarReviewV1, "coverage_notes" | "truncated_scopes"> = {};
+  const notes = envelope.coverage_notes?.filter((entry) => typeof entry === "string" && entry.trim() !== "");
+  if (notes !== undefined && notes.length > 0) out.coverage_notes = notes;
+  const scopes = envelope.truncated_scopes?.filter(
+    (entry) => typeof entry === "string" && entry.trim() !== "" && !/[\r\n]/.test(entry),
+  );
+  if (scopes !== undefined && scopes.length > 0) out.truncated_scopes = scopes;
+  return out;
+}
+
 export function applyFindingGrounding(
   envelope: MstarReviewV1,
   opts: { worktreePath: string; diffPath?: string },
@@ -816,12 +836,14 @@ export function applyFindingGrounding(
     outcome.findings.length !== envelope.findings.length ||
     outcome.findings.some((finding, index) => finding !== envelope.findings[index]);
   if (outcome.dropped.length === 0 && !enriched) return envelope;
+  const coverageFields = validCoverageFields(envelope);
   if (outcome.dropped.length === 0) {
     return synthesizeReview({
       findings: outcome.findings,
       ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
       ...(envelope.target !== undefined ? { target: envelope.target } : {}),
       ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+      ...coverageFields,
     });
   }
   const blockingCount = outcome.dropped.filter(
@@ -854,5 +876,6 @@ export function applyFindingGrounding(
     ...(safeSummary !== undefined ? { summary_md: safeSummary } : {}),
     ...(envelope.target !== undefined ? { target: envelope.target } : {}),
     ...(incomplete !== undefined ? { incomplete } : {}),
+    ...coverageFields,
   });
 }

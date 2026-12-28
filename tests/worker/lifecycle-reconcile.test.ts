@@ -157,7 +157,7 @@ function enginePayload(): MstarReviewV1 {
     findings: [
       {
         mergeClass: "should-fix",
-        category: "logic",
+        category: "bug",
         file_path: "src/a.ts",
         line_start: 10,
         line_end: 12,
@@ -200,7 +200,7 @@ function lifecycleRound(seenRowIds: string[]): LifecycleRound {
         lineStart: 10,
         lineEnd: 12,
         mergeClass: "should-fix" as const,
-        category: "logic",
+        category: "bug",
         fingerprintHint: "fp-1",
       },
     })),

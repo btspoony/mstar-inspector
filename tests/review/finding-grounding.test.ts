@@ -923,6 +923,9 @@ describe("applyFindingGrounding", () => {
     });
     expect(envelope.verdict).toBe("blocked");
     expect(validateMstarReviewV1(envelope).ok).toBe(true);
+    const bugOneBefore = structuredClone(bugOne);
+    const bugTwoBefore = structuredClone(bugTwo);
+    const findingsBefore = structuredClone(envelope.findings);
 
     const { result, lines } = captureErrorEvents(() =>
       applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
@@ -959,7 +962,10 @@ describe("applyFindingGrounding", () => {
 
     // The input envelope and its findings are never mutated.
     expect(envelope.verdict).toBe("blocked");
-    expect(envelope.findings).toEqual([bugOne, bugTwo]);
+    expect(bugOne).toEqual(bugOneBefore);
+    expect(bugTwo).toEqual(bugTwoBefore);
+    expect(envelope.findings).toHaveLength(2);
+    expect(envelope.findings).toEqual(findingsBefore);
   });
 
   test("returns the original envelope unchanged when nothing is dropped", () => {
@@ -981,11 +987,14 @@ describe("applyFindingGrounding", () => {
       title: "Fallback anchor",
       body: "- **Evidence**: `src/foo.ts:12-20` leaks a handle.",
     });
-    const envelope = synthesizeReview({
+    const envelope = {
+      ...synthesizeReview({
+        findings: [],
+        summary_md: "Review summary.",
+        target: { owner: "acme", repo: "demo", pr: 11 },
+      }),
       findings: [original],
-      summary_md: "Review summary.",
-      target: { owner: "acme", repo: "demo", pr: 11 },
-    });
+    };
     const { result, lines } = captureErrorEvents(() =>
       applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
     );
@@ -1199,6 +1208,71 @@ describe("applyFindingGrounding", () => {
     expect(result.incomplete).toEqual(originalIncomplete);
     expect(result.findings).toEqual([valid]);
     expect(result.tally?.tally.shouldFix).toBe(1);
+    expect(validateMstarReviewV1(result).ok).toBe(true);
+  });
+
+  test("preserves coverage_notes and truncated_scopes when enrichment re-synthesizes", () => {
+    const root = makeWorktree({ "src/foo.ts": "export const foo = 1;\n" });
+    const original = finding({
+      file_path: null,
+      title: "Fallback anchor",
+      body: "- **Evidence**: `src/foo.ts:12-20` leaks a handle.",
+    });
+    const envelope = {
+      ...synthesizeReview({
+        findings: [],
+        coverage_notes: ["Checked auth middleware."],
+        truncated_scopes: ["src/large.ts (truncated)"],
+      }),
+      findings: [original],
+    };
+    const { result } = captureErrorEvents(() =>
+      applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
+    );
+
+    expect(result.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(result.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
+    expect(validateMstarReviewV1(result).ok).toBe(true);
+  });
+
+  test("filters invalid coverage_notes and truncated_scopes when enrichment re-synthesizes", () => {
+    const root = makeWorktree({ "src/foo.ts": "export const foo = 1;\n" });
+    const original = finding({
+      file_path: null,
+      title: "Fallback anchor",
+      body: "- **Evidence**: `src/foo.ts:12-20` leaks a handle.",
+    });
+    const envelope = {
+      ...synthesizeReview({ findings: [] }),
+      findings: [original],
+      coverage_notes: ["Checked auth middleware.", "   "],
+      truncated_scopes: ["src/large.ts (truncated)", "a\nb"],
+    };
+    const { result } = captureErrorEvents(() =>
+      applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
+    );
+
+    expect(result.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(result.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
+    expect(validateMstarReviewV1(result).ok).toBe(true);
+  });
+
+  test("preserves coverage_notes and truncated_scopes when dropped findings re-synthesize", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const valid = finding({ file_path: "src/a.ts", title: "Real", body: "Real." });
+    const ghost = finding({ file_path: "src/ghost.ts", title: "Ghost", body: "Ghost." });
+    const envelope = synthesizeReview({
+      findings: [valid, ghost],
+      coverage_notes: ["Checked auth middleware."],
+      truncated_scopes: ["src/large.ts (truncated)"],
+    });
+    const { result } = captureErrorEvents(() =>
+      applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
+    );
+
+    expect(result.findings).toEqual([valid]);
+    expect(result.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(result.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
     expect(validateMstarReviewV1(result).ok).toBe(true);
   });
 

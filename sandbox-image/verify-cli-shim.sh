@@ -30,7 +30,7 @@ if [ -z "$expected" ]; then
     "$(dirname "$0")/cli-global/package.json" \
     /opt/bun-global/install/global/package.json; do
     [ -f "$manifest" ] || continue
-    expected="$(sed -n 's/.*"@mstar-harness\/cli": *"\([0-9][0-9.]*\)".*/\1/p' "$manifest" | head -n 1)"
+    expected="$(sed -n 's/.*"@mstar-harness\/cli": *"\([0-9][0-9A-Za-z.-]*\)".*/\1/p' "$manifest" | head -n 1)"
     if [ -n "$expected" ]; then break; fi
   done
 fi

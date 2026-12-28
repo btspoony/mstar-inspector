@@ -37,6 +37,7 @@
 
 import {
   MERGE_CLASSES,
+  PR_REVIEW_CATEGORIES,
   PR_VERDICTS,
   validateMstarReviewV1,
   type MergeClass,
@@ -74,12 +75,13 @@ const incompleteSchema: z.ZodType<PrIncomplete> = z.object({
 
 const findingSchema = z.object({
   mergeClass: z.enum(MERGE_CLASSES),
-  category: z.string().optional(),
+  category: z.enum(PR_REVIEW_CATEGORIES).optional(),
   file_path: z.string().nullable().optional(),
   line_start: z.number().int().nullable().optional(),
   line_end: z.number().int().nullable().optional(),
   title: z.string().refine((title) => title.trim() !== "", "title must be a non-empty string"),
   body: z.string().refine((body) => body.trim() !== "", "body must be a non-empty string"),
+  fix: z.string().optional(),
   fingerprint_hint: z.string().optional(),
 });
 
@@ -125,6 +127,12 @@ const outputSchema: z.ZodType<ReviewOutput> = z
     tally: tallySchema.optional(),
     findings: z.array(findingSchema),
     target: targetSchema.optional(),
+    coverage_notes: z
+      .array(z.string().refine((note) => note.trim() !== "", "each coverage_notes entry must be non-empty"))
+      .optional(),
+    truncated_scopes: z
+      .array(z.string().refine(isSingleLineFact, "each truncated_scopes entry must be a single-line non-blank string"))
+      .optional(),
     incomplete: incompleteSchema.optional(),
   })
   .superRefine((output, ctx) => {
@@ -226,6 +234,7 @@ export function clampFindingSizes(output: ReviewOutput): ReviewOutput {
     (finding) =>
       finding.title.length > FINDING_TITLE_MAX ||
       clampFindingBody(finding.body) !== finding.body ||
+      (finding.fix !== undefined && clampFindingBody(finding.fix) !== finding.fix) ||
       (finding.fingerprint_hint?.length ?? 0) > FINDING_TITLE_MAX,
   );
   if (!oversized) {
@@ -240,6 +249,7 @@ export function clampFindingSizes(output: ReviewOutput): ReviewOutput {
           ? finding.title
           : `${finding.title.slice(0, FINDING_TITLE_MAX - 1)}…`,
       body: clampFindingBody(finding.body),
+      ...(finding.fix === undefined ? {} : { fix: clampFindingBody(finding.fix) }),
       fingerprint_hint:
         finding.fingerprint_hint !== undefined && finding.fingerprint_hint.length > FINDING_TITLE_MAX
           ? `${finding.fingerprint_hint.slice(0, FINDING_TITLE_MAX - 1)}…`

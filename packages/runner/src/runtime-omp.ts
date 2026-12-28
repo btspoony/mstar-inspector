@@ -17,10 +17,13 @@ import {
 import { runStructuredSubagent, type StructuredSubagentResult } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import {
   MERGE_CLASSES,
+  PR_REVIEW_CATEGORIES,
   PR_REVIEW_NUDGE_CADENCE,
   PR_REVIEW_TIER_BUDGETS,
   PR_SCORE_BANDS,
   PR_VERDICTS,
+  extractFilePathFromEvidence,
+  normalizePrReviewCategory,
   prReviewSeatPrompt,
   synthesizeReview,
   validateMstarReviewV1,
@@ -351,13 +354,17 @@ const REVIEW_FINDING_SCHEMA = {
     mergeClass: { enum: [...MERGE_CLASSES] },
     title: { type: "string" },
     body: { type: "string" },
-    category: { type: "string" },
+    category: { enum: [...PR_REVIEW_CATEGORIES] },
     file_path: { type: ["string", "null"] },
     line_start: { type: ["integer", "null"] },
     line_end: { type: ["integer", "null"] },
+    fix: { type: "string" },
     fingerprint_hint: { type: "string" },
   },
 } as const;
+
+const COVERAGE_NOTE_SCHEMA = { type: "string", minLength: 1, pattern: "\\S" } as const;
+const TRUNCATED_SCOPE_SCHEMA = { type: "string", minLength: 1, pattern: "^[^\\r\\n]*\\S[^\\r\\n]*$" } as const;
 
 const INCOMPLETE_FACT_SCHEMA = {
   type: "object",
@@ -375,6 +382,8 @@ const SEAT_OUTPUT_SCHEMA = {
   required: ["findings"],
   properties: {
     findings: { type: "array", items: REVIEW_FINDING_SCHEMA },
+    coverage_notes: { type: "array", items: COVERAGE_NOTE_SCHEMA },
+    truncated_scopes: { type: "array", items: TRUNCATED_SCOPE_SCHEMA },
   },
 } as const;
 
@@ -387,6 +396,8 @@ const PARENT_OUTPUT_SCHEMA = {
     verdict: { enum: [...PR_VERDICTS] },
     summary_md: { type: "string" },
     findings: { type: "array", items: REVIEW_FINDING_SCHEMA },
+    coverage_notes: { type: "array", items: COVERAGE_NOTE_SCHEMA },
+    truncated_scopes: { type: "array", items: TRUNCATED_SCOPE_SCHEMA },
     tally: {
       type: "object",
       additionalProperties: false,
@@ -402,6 +413,7 @@ const PARENT_OUTPUT_SCHEMA = {
           properties: {
             mustFix: { type: "integer" },
             shouldFix: { type: "integer" },
+            mayFix: { type: "integer" },
             nit: { type: "integer" },
           },
         },
@@ -425,7 +437,117 @@ const PARENT_OUTPUT_SCHEMA = {
 
 type SeatOutput = {
   findings: MstarReviewFinding[];
+  coverage_notes?: string[];
+  truncated_scopes?: string[];
 };
+
+const isNonBlankString = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+const isSingleLineFact = (value: unknown): value is string => isNonBlankString(value) && !/[\r\n]/.test(value);
+
+/** Mirror engine v7's repo-relative path rule so normalized findings never fail validation. */
+function isSafeRepoRelativeFilePath(value: string): boolean {
+  if (value.trim() === "") return false;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith("/") || value.includes("\\") || value.includes("://")) return false;
+  if (/^[A-Za-z]:/.test(value)) return false;
+  if (value.split("/").includes("..")) return false;
+  return true;
+}
+
+/**
+ * Drop or normalize illegal model categories and resolve v7's category/file_path
+ * coupling: backfill a citation when missing, then drop category when no safe
+ * repo-relative file_path remains (and drop unsafe file_path values) so engine
+ * synthesis and validation never reject the whole run over one finding.
+ */
+function normalizeFinding(finding: MstarReviewFinding): MstarReviewFinding {
+  let next = finding;
+  const rawCategory: unknown = Reflect.get(finding, "category");
+  if (rawCategory !== undefined) {
+    const category = typeof rawCategory === "string" ? normalizePrReviewCategory(rawCategory) : undefined;
+    if (category !== rawCategory) {
+      const { category: _dropped, ...rest } = next;
+      next = category === undefined ? rest : { ...rest, category };
+    }
+  }
+  const rawPath: unknown = Reflect.get(next, "file_path");
+  const blankPath =
+    rawPath === undefined || rawPath === null || (typeof rawPath === "string" && rawPath.trim() === "");
+  if (blankPath && typeof next.body === "string") {
+    const extracted = extractFilePathFromEvidence(next.body);
+    if (extracted !== undefined) {
+      const lineStartBlank = next.line_start === undefined || next.line_start === null;
+      const lineEndBlank = next.line_end === undefined || next.line_end === null;
+      next = {
+        ...next,
+        file_path: extracted.file_path,
+        ...(lineStartBlank && lineEndBlank && extracted.line_start !== undefined
+          ? {
+              line_start: extracted.line_start,
+              ...(extracted.line_end === undefined ? {} : { line_end: extracted.line_end }),
+            }
+          : {}),
+      };
+    }
+  }
+  const path: unknown = Reflect.get(next, "file_path");
+  if (path === undefined || path === null) {
+    if (next.category !== undefined) {
+      const { category: _dropped, ...rest } = next;
+      next = rest;
+    }
+  } else if (typeof path !== "string" || !isSafeRepoRelativeFilePath(path)) {
+    const { file_path: _droppedPath, category: _droppedCategory, ...rest } = next;
+    next = rest;
+  }
+  return next;
+}
+
+function normalizeFindings(findings: readonly MstarReviewFinding[]): MstarReviewFinding[] {
+  return findings.map(normalizeFinding);
+}
+
+function normalizeEnvelope(envelope: unknown): unknown {
+  if (typeof envelope !== "object" || envelope === null) return envelope;
+  const record = envelope as Record<string, unknown>;
+  let next: Record<string, unknown> | undefined;
+  const findings = record.findings;
+  if (Array.isArray(findings)) {
+    const normalized = normalizeFindings(findings as MstarReviewFinding[]);
+    if (!normalized.every((finding, index) => finding === findings[index])) {
+      next = { ...record, findings: normalized };
+    }
+  }
+  for (const [key, accept] of [
+    ["coverage_notes", isNonBlankString],
+    ["truncated_scopes", isSingleLineFact],
+  ] as const) {
+    const raw = record[key];
+    if (!Array.isArray(raw)) continue;
+    const filtered = raw.filter((entry): entry is string => accept(entry));
+    if (filtered.length === raw.length) continue;
+    next ??= { ...record };
+    if (filtered.length > 0) next[key] = filtered;
+    else delete next[key];
+  }
+  return next ?? envelope;
+}
+
+function uniqueStrings(
+  values: readonly (readonly unknown[] | undefined)[],
+  accept: (value: unknown) => value is string,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of values) {
+    for (const value of list ?? []) {
+      if (!accept(value) || seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  return out;
+}
 
 /** One deterministic seat: prompt labels + the changed-file scope it reviews. */
 export type SeatPlan = {
@@ -845,12 +967,16 @@ async function prepareReviewPolicy(input: AgentRuntimeRunInput): Promise<{
   };
 }
 
-function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: MstarReviewFinding[]): MstarReviewV1 {
+export function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: MstarReviewFinding[]): MstarReviewV1 {
+  const coverageNotes = uniqueStrings([envelope.coverage_notes], isNonBlankString);
+  const truncatedScopes = uniqueStrings([envelope.truncated_scopes], isSingleLineFact);
   return synthesizeReview({
-    findings,
+    findings: normalizeFindings(findings),
     ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
     ...(envelope.target !== undefined ? { target: envelope.target } : {}),
     ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+    ...(coverageNotes.length > 0 ? { coverage_notes: coverageNotes } : {}),
+    ...(truncatedScopes.length > 0 ? { truncated_scopes: truncatedScopes } : {}),
   });
 }
 
@@ -991,7 +1117,7 @@ function findingFingerprint(finding: MstarReviewFinding): string {
 export function mergeSeatOutputs(outputs: readonly SeatOutput[]): MstarReviewFinding[] {
   const findings = new Map<string, MstarReviewFinding>();
   for (const output of outputs) {
-    for (const finding of output.findings ?? []) {
+    for (const finding of normalizeFindings(output.findings ?? [])) {
       const fingerprint = findingFingerprint(finding);
       if (!findings.has(fingerprint)) {
         findings.set(fingerprint, finding);
@@ -1681,12 +1807,13 @@ async function runDeepReview(
           console.error("deep parent turn raised after a successful yield", turnError);
         }
 
-        const gate = validateMstarReviewV1(yielded);
+        const normalizedYield = normalizeEnvelope(yielded);
+        const gate = validateMstarReviewV1(normalizedYield);
         if (!gate.ok) {
           const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
           throw new Error(`deep parent yield failed mstar.review/v1 validation: ${detail}`);
         }
-        return yielded as MstarReviewV1;
+        return normalizedYield as MstarReviewV1;
       };
 
       let parentRunning = true;
@@ -2177,9 +2304,19 @@ export const ompAgentRuntime: AgentRuntime = {
       const settled = recheckWork ? await recheckWork : null;
       const mergedFindings = mergeSeatOutputs(outputs);
       const preFilter = filterIgnoredFindings(mergedFindings, prepared.runtime.globs);
+      const coverageNotes = uniqueStrings(
+        outputs.map((output) => output.coverage_notes),
+        isNonBlankString,
+      );
+      const truncatedScopes = uniqueStrings(
+        outputs.map((output) => output.truncated_scopes),
+        isSingleLineFact,
+      );
       const synthesized = synthesizeReview({
         findings: preFilter.findings,
         target: parseTarget(input.reconFacts),
+        ...(coverageNotes.length > 0 ? { coverage_notes: coverageNotes } : {}),
+        ...(truncatedScopes.length > 0 ? { truncated_scopes: truncatedScopes } : {}),
       });
       const grounded = applyFindingGrounding(synthesized, {
         worktreePath: input.worktreePath,

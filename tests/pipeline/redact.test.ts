@@ -387,7 +387,7 @@ describe("redactReviewOutput", () => {
         mergeClass: "should-fix",
         title: "Exfil via TOKEN " + sk("proj-abcdefghijklmnopqrstuvwx"),
         body: "Bearer " + gh("s", "zzz") + " at " + AWS_CANARY_KEY,
-        category: AWS_CANARY_KEY + " leak",
+        category: (AWS_CANARY_KEY + " leak") as ReviewOutput["findings"][number]["category"],
         file_path: "evil/" + AWS_CANARY_KEY + "/x.ts",
         fingerprint_hint: "x.ts:1 " + gh("p", "abcdef1234567890"),
       },
@@ -464,7 +464,7 @@ describe("redactReviewOutputExact", () => {
           mergeClass: "must-fix",
           title: `token ${uuid}`,
           body: `body ${uuid}`,
-          category: uuid,
+          category: uuid as ReviewOutput["findings"][number]["category"],
           file_path: `x/${uuid}.ts`,
           fingerprint_hint: uuid,
         },
@@ -517,5 +517,84 @@ describe("redactReviewOutputExact", () => {
     expect(redacted.tally!.incomplete!.reason).toBe(`cache key ${REDACTED} rejected`);
     expect(redacted.tally!.incomplete!.unscanned).toEqual([`a/${REDACTED}.ts`, "src/clean.ts"]);
     expect(buildReviewBody(redacted)).not.toContain(uuid);
+  });
+});
+
+describe("redactReviewOutput new envelope fields", () => {
+  const token = gh("p", "abcdef1234567890");
+  const output: ReviewOutput = {
+    schema: "mstar.review/v1",
+    verdict: "needs fixes",
+    summary_md: "s",
+    coverage_notes: [`checked auth with ${token}`, "clean note"],
+    truncated_scopes: [`src/${AWS_CANARY_KEY}/big.ts`, "clean scope"],
+    findings: [
+      {
+        mergeClass: "should-fix",
+        category: "bug",
+        file_path: "src/auth.ts",
+        title: "t",
+        body: "b",
+        fix: `const token = "${token}";`,
+      },
+      { mergeClass: "nit", title: "no fix", body: "b" },
+    ],
+  };
+
+  test("shape pass redacts fix, coverage_notes and truncated_scopes while preserving shape", () => {
+    const redacted = redactReviewOutput(output);
+    expect(redacted.findings[0]!.fix).not.toContain(token);
+    expect(redacted.findings[0]!.fix).toContain(REDACTED);
+    expect(redacted.coverage_notes).toEqual([`checked auth with ${REDACTED}`, "clean note"]);
+    expect(redacted.truncated_scopes).toEqual([`src/${REDACTED}/big.ts`, "clean scope"]);
+    expect(Object.hasOwn(redacted.findings[1]!, "fix")).toBe(false);
+    expect(redacted.coverage_notes).toHaveLength(2);
+    expect(redacted.truncated_scopes).toHaveLength(2);
+  });
+
+  test("shape pass keeps absent optional fields absent", () => {
+    const redacted = redactReviewOutput({
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      findings: [],
+    });
+    expect(Object.hasOwn(redacted, "coverage_notes")).toBe(false);
+    expect(Object.hasOwn(redacted, "truncated_scopes")).toBe(false);
+  });
+
+  test("exact pass redacts fix, coverage_notes and truncated_scopes while preserving shape", () => {
+    const uuid = "3f2a1b4c-9d8e-4f6a-b7c2-1e0d9a8b7c6d";
+    const withSecret: ReviewOutput = {
+      schema: "mstar.review/v1",
+      verdict: "needs fixes",
+      summary_md: "s",
+      coverage_notes: [`checked ${uuid}`, "clean note"],
+      truncated_scopes: [`src/${uuid}/big.ts`, "clean scope"],
+      findings: [
+        {
+          mergeClass: "should-fix",
+          category: "bug",
+          file_path: "src/auth.ts",
+          title: "t",
+          body: "b",
+          fix: `const token = "${uuid}";`,
+        },
+        { mergeClass: "nit", title: "no fix", body: "b" },
+      ],
+    };
+    const redacted = redactReviewOutputExact(withSecret, [uuid]);
+    expect(redacted.findings[0]!.fix).toBe(`const token = "${REDACTED}";`);
+    expect(redacted.coverage_notes).toEqual([`checked ${REDACTED}`, "clean note"]);
+    expect(redacted.truncated_scopes).toEqual([`src/${REDACTED}/big.ts`, "clean scope"]);
+    expect(Object.hasOwn(redacted.findings[1]!, "fix")).toBe(false);
+    expect(redacted.coverage_notes).toHaveLength(2);
+    expect(redacted.truncated_scopes).toHaveLength(2);
+
+    const clean = redactReviewOutputExact(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      [uuid],
+    );
+    expect(Object.hasOwn(clean, "coverage_notes")).toBe(false);
+    expect(Object.hasOwn(clean, "truncated_scopes")).toBe(false);
   });
 });

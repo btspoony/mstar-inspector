@@ -2873,7 +2873,7 @@ describe("createReviewConsumer", () => {
         },
         {
           mergeClass: "should-fix",
-          category: AWS_CANARY_KEY + " leak",
+          category: "security",
           file_path: "evil/" + AWS_CANARY_KEY + "/x.ts",
           title: "Exfil",
           body: "clean body",
@@ -2963,9 +2963,9 @@ describe("createReviewConsumer", () => {
 
     const posted = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(posted.body).toContain("*(+10 more findings omitted)*");
-    const f0 = posted.body.indexOf("#### 🔴 F0");
-    const f59 = posted.body.indexOf("#### 🔴 F59");
-    const f58 = posted.body.indexOf("#### 🟠 F58");
+    const f0 = posted.body.indexOf("#### 🔴 `f.ts:0` — F0");
+    const f59 = posted.body.indexOf("#### 🔴 `f.ts:59` — F59");
+    const f58 = posted.body.indexOf("#### 🟠 `f.ts:58` — F58");
     expect(f0).toBeGreaterThan(-1);
     expect(f59).toBeGreaterThan(f0);
     expect(f58).toBeGreaterThan(f59);

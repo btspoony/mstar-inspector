@@ -216,7 +216,7 @@ function enginePayload(): MstarReviewV1 {
     findings: [
       {
         mergeClass: "should-fix",
-        category: "logic",
+        category: "bug",
         file_path: "src/a.ts",
         line_start: 10,
         line_end: 12,
