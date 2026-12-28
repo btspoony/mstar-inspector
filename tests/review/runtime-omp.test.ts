@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 import * as realStructuredSubagent from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import {
+  PR_REVIEW_CATEGORIES,
   PR_REVIEW_NUDGE_CADENCE,
   PR_REVIEW_TIER_BUDGETS,
   synthesizeReview,
@@ -385,6 +386,7 @@ const {
   reportSkipStage,
   reportFailedStage,
   reportEligibility,
+  recomputeFilteredEnvelope,
   SUMMARY_MD_BUDGET,
 } = (await import(RUNTIME_OMP_SPEC)) as {
   ompAgentRuntime: AgentRuntime;
@@ -403,6 +405,10 @@ const {
     envelope: { incomplete?: unknown; target?: { head_sha?: string } },
     signal?: AbortSignal,
   ) => { ok: true; headSha: string } | { ok: false; reason: string };
+  recomputeFilteredEnvelope: (
+    envelope: Record<string, unknown>,
+    findings: unknown[],
+  ) => Record<string, unknown>;
   seatStopLine: (seat: string, reason: string | undefined) => string;
   seatStartStage: (seat: string) => string;
   seatDoneStage: (seat: string, turns: number | undefined) => string;
@@ -2282,6 +2288,14 @@ function parentYieldValidator(): OutputValidator {
   return validator;
 }
 
+function seatYieldValidator(): OutputValidator {
+  const { validator, error } = buildOutputValidator(subagentRequests[0]?.outputSchema);
+  if (validator === undefined) {
+    throw new Error(`seat output schema produced no validator: ${error ?? "unconstrained"}`);
+  }
+  return validator;
+}
+
 const INCOMPLETE_FACT = { reason: "seat budget exhausted", unscanned: ["lib/c.ts"] };
 
 describe("ompAgentRuntime.runReview — strict parent yield schema (engine 4.0.4)", () => {
@@ -2346,6 +2360,212 @@ describe("ompAgentRuntime.runReview — strict parent yield schema (engine 4.0.4
         },
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope passthrough", () => {
+  const validFinding = {
+    mergeClass: "must-fix" as const,
+    title: "Null check",
+    body: "The handler assumes a payload.",
+    category: "bug",
+    file_path: "src/a.ts",
+    line_start: 1,
+    fix: "```suggestion\nif (!payload) return;\n```",
+  };
+
+  test("seat schema accepts optional fix and rejects illegal categories", async () => {
+    seatResults = [{ data: seatPayload() }];
+    await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+    const validator = seatYieldValidator();
+
+    expect(validator.validate({ findings: [validFinding] }).success).toBe(true);
+    const { fix: _fix, ...withoutFix } = validFinding;
+    expect(validator.validate({ findings: [withoutFix] }).success).toBe(true);
+    for (const category of PR_REVIEW_CATEGORIES) {
+      expect(validator.validate({ findings: [{ ...validFinding, category }] }).success).toBe(true);
+    }
+    for (const category of ["logic", "style", "unknown-category"]) {
+      expect(validator.validate({ findings: [{ ...validFinding, category }] }).success).toBe(false);
+    }
+  });
+
+  test("seat and parent schemas accept optional coverage_notes and truncated_scopes", async () => {
+    seatResults = [{ data: seatPayload() }];
+    await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+    const seatValidator = seatYieldValidator();
+
+    const notes = { coverage_notes: ["Checked auth middleware."], truncated_scopes: ["src/large.ts (truncated)"] };
+    expect(seatValidator.validate({ findings: [validFinding], ...notes }).success).toBe(true);
+    expect(seatValidator.validate({ findings: [validFinding] }).success).toBe(true);
+    expect(seatValidator.validate({ findings: [validFinding], coverage_notes: [3] }).success).toBe(false);
+
+    createdOptions.length = 0;
+    parentYields = [deepEnvelope()];
+    await ompAgentRuntime.runReview(DEEP_INPUT);
+    const parentValidator = parentYieldValidator();
+    expect(parentValidator.validate({ ...(deepEnvelope() as Record<string, unknown>), ...notes }).success).toBe(true);
+    expect(parentValidator.validate(deepEnvelope()).success).toBe(true);
+  });
+
+  test("parent schema tally accepts mayFix and a yielded envelope keeps it", async () => {
+    const payload = {
+      ...(deepEnvelope() as Record<string, unknown>),
+      tally: {
+        verdict: "needs fixes",
+        scorePct: 82,
+        band: "good",
+        tally: { mustFix: 0, shouldFix: 1, mayFix: 2, nit: 0 },
+        chatHeader: "should-fix: 1 | 82%",
+      },
+    };
+    parentYields = [payload];
+    const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
+
+    expect(parentYieldValidator().validate(payload).success).toBe(true);
+    expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 2, nit: 0 });
+  });
+
+  test("illegal seat category is normalized or stripped without TypeError", async () => {
+    seatResults = [
+      {
+        data: seatPayload({
+          findings: [
+            { mergeClass: "must-fix", title: "Logic alias", body: "b", file_path: "src/a.ts", category: "logic" },
+            { mergeClass: "nit", title: "Unknown category", body: "b", file_path: "src/a.ts", category: "totally-unknown" },
+            { mergeClass: "nit", title: "Known alias", body: "b", file_path: "src/a.ts", category: "correctness" },
+          ],
+        }),
+      },
+    ];
+    const { envelope } = await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+
+    expect(envelope.findings).toHaveLength(3);
+    expect(envelope.findings[0]).not.toHaveProperty("category");
+    expect(envelope.findings[1]).not.toHaveProperty("category");
+    expect(envelope.findings[2]!.category).toBe("bug");
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+  });
+
+  test("illegal deep parent category is normalized or stripped without TypeError", async () => {
+    parentYields = [
+      {
+        ...(deepEnvelope() as Record<string, unknown>),
+        findings: [
+          { mergeClass: "must-fix", title: "Logic alias", body: "b", file_path: "lib/c.ts", category: "logic" },
+          { mergeClass: "nit", title: "Unknown category", body: "b", file_path: "lib/c.ts", category: "mystery" },
+        ],
+      },
+    ];
+    const { envelope } = await ompAgentRuntime.runReview(DEEP_INPUT);
+
+    expect(envelope.findings).toHaveLength(2);
+    expect(envelope.findings[0]).not.toHaveProperty("category");
+    expect(envelope.findings[1]).not.toHaveProperty("category");
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+  });
+
+  test("seat coverage_notes/truncated_scopes and finding fix reach the envelope", async () => {
+    seatResults = [
+      {
+        data: seatPayload({
+          findings: [{ ...validFinding }],
+          coverage_notes: ["Checked auth middleware."],
+          truncated_scopes: ["src/large.ts (truncated)"],
+        }),
+      },
+    ];
+    const { envelope } = await ompAgentRuntime.runReview({ ...BASE_INPUT, level: "quick" });
+
+    expect(envelope.findings[0]!.fix).toBe(validFinding.fix);
+    expect(envelope.findings[0]!.category).toBe("bug");
+    expect(envelope.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(envelope.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
+    expect(validateMstarReviewV1(envelope).ok).toBe(true);
+  });
+
+  test("deep yield coverage_notes/truncated_scopes survive ignored-path recomputation", async () => {
+    const diffPath = join(tmpdir(), `omp-v7-diff-${crypto.randomUUID()}.diff`);
+    writeFileSync(
+      diffPath,
+      [
+        "diff --git a/ignored/secret.ts b/ignored/secret.ts",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/ignored/secret.ts",
+        "@@ -0,0 +1 @@",
+        "+export const secret = 1;",
+        "diff --git a/src/a.ts b/src/a.ts",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/src/a.ts",
+        "@@ -0,0 +1 @@",
+        "+export const a = 1;",
+        "",
+      ].join("\n"),
+    );
+    const previous = process.env.MSTAR_REVIEW_DIFF_PATH;
+    process.env.MSTAR_REVIEW_DIFF_PATH = diffPath;
+    parentYields = [
+      {
+        ...(deepEnvelope() as Record<string, unknown>),
+        findings: [
+          {
+            mergeClass: "must-fix",
+            title: "Ignored",
+            body: "Ignored finding.",
+            file_path: "ignored/secret.ts",
+            fix: "fix it",
+          },
+        ],
+        coverage_notes: ["Checked all changed modules."],
+        truncated_scopes: ["src/large.ts (truncated)"],
+      },
+    ];
+    try {
+      const { envelope } = await ompAgentRuntime.runReview({
+        ...DEEP_INPUT,
+        reviewPolicy: { pathIgnoreGlobs: ["ignored/**"] },
+      });
+
+      expect(envelope.coverage_notes).toEqual(["Checked all changed modules."]);
+      expect(envelope.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
+      expect(validateMstarReviewV1(envelope).ok).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.MSTAR_REVIEW_DIFF_PATH;
+      else process.env.MSTAR_REVIEW_DIFF_PATH = previous;
+      rmSync(diffPath, { force: true });
+    }
+  });
+
+  test("recomputeFilteredEnvelope preserves coverage_notes, truncated_scopes, and finding fix", () => {
+    const envelope = synthesizeReview({
+      findings: [{ ...validFinding }],
+      coverage_notes: ["Checked auth middleware."],
+      truncated_scopes: ["src/large.ts (truncated)"],
+    });
+    const recomputed = recomputeFilteredEnvelope(envelope as unknown as Record<string, unknown>, envelope.findings);
+
+    expect(recomputed.coverage_notes).toEqual(["Checked auth middleware."]);
+    expect(recomputed.truncated_scopes).toEqual(["src/large.ts (truncated)"]);
+    expect((recomputed.findings as Array<Record<string, unknown>>)[0]!.fix).toBe(validFinding.fix);
+  });
+
+  test("recomputeFilteredEnvelope strips an illegal model category without TypeError", () => {
+    const envelope = synthesizeReview({ findings: [{ ...validFinding }] });
+    const withIllegal = {
+      mergeClass: "must-fix",
+      title: "Illegal category",
+      body: "b",
+      category: "logic",
+      file_path: "src/a.ts",
+    };
+    const recomputed = recomputeFilteredEnvelope(envelope as unknown as Record<string, unknown>, [
+      withIllegal,
+    ] as unknown[]);
+
+    expect((recomputed.findings as Array<Record<string, unknown>>)[0]).not.toHaveProperty("category");
+    expect(validateMstarReviewV1(recomputed).ok).toBe(true);
   });
 });
 

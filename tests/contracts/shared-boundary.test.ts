@@ -100,7 +100,9 @@ describe("packages/shared boundary", () => {
       offenders(
         (ref) =>
           !ref.typeOnly &&
-          (ref.specifier === "@mstar-harness/engine" || ref.specifier.startsWith("@oh-my-pi/")),
+          (ref.specifier === "@mstar-harness/engine" ||
+            ref.specifier.startsWith("@mstar-harness/engine/") ||
+            ref.specifier.startsWith("@oh-my-pi/")),
       ),
     ).toEqual([]);
   });

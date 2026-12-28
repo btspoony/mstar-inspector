@@ -735,7 +735,13 @@ export function groundFindings(
         continue;
       }
       if (!isNonRepoFilePath(rawExplicit, opts.worktreePath)) {
-        dropped.push({ finding, paths: [rawExplicit] });
+        const paths = [rawExplicit];
+        for (const detail of candidateDetails) {
+          if (paths.includes(detail.path)) continue;
+          if (isGroundedPath(detail.path, files, basenames) || directories.has(detail.path)) continue;
+          paths.push(detail.path);
+        }
+        dropped.push({ finding, paths });
         continue;
       }
     }
@@ -822,6 +828,8 @@ export function applyFindingGrounding(
       ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
       ...(envelope.target !== undefined ? { target: envelope.target } : {}),
       ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+      ...(envelope.coverage_notes !== undefined ? { coverage_notes: envelope.coverage_notes } : {}),
+      ...(envelope.truncated_scopes !== undefined ? { truncated_scopes: envelope.truncated_scopes } : {}),
     });
   }
   const blockingCount = outcome.dropped.filter(
@@ -854,5 +862,7 @@ export function applyFindingGrounding(
     ...(safeSummary !== undefined ? { summary_md: safeSummary } : {}),
     ...(envelope.target !== undefined ? { target: envelope.target } : {}),
     ...(incomplete !== undefined ? { incomplete } : {}),
+    ...(envelope.coverage_notes !== undefined ? { coverage_notes: envelope.coverage_notes } : {}),
+    ...(envelope.truncated_scopes !== undefined ? { truncated_scopes: envelope.truncated_scopes } : {}),
   });
 }

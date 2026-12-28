@@ -17,10 +17,12 @@ import {
 import { runStructuredSubagent, type StructuredSubagentResult } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import {
   MERGE_CLASSES,
+  PR_REVIEW_CATEGORIES,
   PR_REVIEW_NUDGE_CADENCE,
   PR_REVIEW_TIER_BUDGETS,
   PR_SCORE_BANDS,
   PR_VERDICTS,
+  normalizePrReviewCategory,
   prReviewSeatPrompt,
   synthesizeReview,
   validateMstarReviewV1,
@@ -351,10 +353,11 @@ const REVIEW_FINDING_SCHEMA = {
     mergeClass: { enum: [...MERGE_CLASSES] },
     title: { type: "string" },
     body: { type: "string" },
-    category: { type: "string" },
+    category: { enum: [...PR_REVIEW_CATEGORIES] },
     file_path: { type: ["string", "null"] },
     line_start: { type: ["integer", "null"] },
     line_end: { type: ["integer", "null"] },
+    fix: { type: "string" },
     fingerprint_hint: { type: "string" },
   },
 } as const;
@@ -375,6 +378,8 @@ const SEAT_OUTPUT_SCHEMA = {
   required: ["findings"],
   properties: {
     findings: { type: "array", items: REVIEW_FINDING_SCHEMA },
+    coverage_notes: { type: "array", items: { type: "string" } },
+    truncated_scopes: { type: "array", items: { type: "string" } },
   },
 } as const;
 
@@ -387,6 +392,8 @@ const PARENT_OUTPUT_SCHEMA = {
     verdict: { enum: [...PR_VERDICTS] },
     summary_md: { type: "string" },
     findings: { type: "array", items: REVIEW_FINDING_SCHEMA },
+    coverage_notes: { type: "array", items: { type: "string" } },
+    truncated_scopes: { type: "array", items: { type: "string" } },
     tally: {
       type: "object",
       additionalProperties: false,
@@ -402,6 +409,7 @@ const PARENT_OUTPUT_SCHEMA = {
           properties: {
             mustFix: { type: "integer" },
             shouldFix: { type: "integer" },
+            mayFix: { type: "integer" },
             nit: { type: "integer" },
           },
         },
@@ -425,7 +433,43 @@ const PARENT_OUTPUT_SCHEMA = {
 
 type SeatOutput = {
   findings: MstarReviewFinding[];
+  coverage_notes?: string[];
+  truncated_scopes?: string[];
 };
+
+/** Drop or normalize illegal model categories so engine synthesis never throws TypeError. */
+function normalizeFindingCategories(findings: readonly MstarReviewFinding[]): MstarReviewFinding[] {
+  return findings.map((finding) => {
+    const raw: unknown = Reflect.get(finding, "category");
+    if (raw === undefined) return finding;
+    const category = typeof raw === "string" ? normalizePrReviewCategory(raw) : undefined;
+    if (category === raw) return finding;
+    const { category: _dropped, ...rest } = finding;
+    return category === undefined ? rest : { ...rest, category };
+  });
+}
+
+function normalizeEnvelopeCategories(envelope: unknown): unknown {
+  if (typeof envelope !== "object" || envelope === null) return envelope;
+  const findings = Reflect.get(envelope, "findings");
+  if (!Array.isArray(findings)) return envelope;
+  const normalized = normalizeFindingCategories(findings as MstarReviewFinding[]);
+  const unchanged = normalized.every((finding, index) => finding === findings[index]);
+  return unchanged ? envelope : { ...envelope, findings: normalized };
+}
+
+function uniqueStrings(values: readonly (readonly string[] | undefined)[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of values) {
+    for (const value of list ?? []) {
+      if (seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  return out;
+}
 
 /** One deterministic seat: prompt labels + the changed-file scope it reviews. */
 export type SeatPlan = {
@@ -845,12 +889,14 @@ async function prepareReviewPolicy(input: AgentRuntimeRunInput): Promise<{
   };
 }
 
-function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: MstarReviewFinding[]): MstarReviewV1 {
+export function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: MstarReviewFinding[]): MstarReviewV1 {
   return synthesizeReview({
-    findings,
+    findings: normalizeFindingCategories(findings),
     ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
     ...(envelope.target !== undefined ? { target: envelope.target } : {}),
     ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+    ...(envelope.coverage_notes !== undefined ? { coverage_notes: envelope.coverage_notes } : {}),
+    ...(envelope.truncated_scopes !== undefined ? { truncated_scopes: envelope.truncated_scopes } : {}),
   });
 }
 
@@ -991,7 +1037,7 @@ function findingFingerprint(finding: MstarReviewFinding): string {
 export function mergeSeatOutputs(outputs: readonly SeatOutput[]): MstarReviewFinding[] {
   const findings = new Map<string, MstarReviewFinding>();
   for (const output of outputs) {
-    for (const finding of output.findings ?? []) {
+    for (const finding of normalizeFindingCategories(output.findings ?? [])) {
       const fingerprint = findingFingerprint(finding);
       if (!findings.has(fingerprint)) {
         findings.set(fingerprint, finding);
@@ -1681,12 +1727,13 @@ async function runDeepReview(
           console.error("deep parent turn raised after a successful yield", turnError);
         }
 
-        const gate = validateMstarReviewV1(yielded);
+        const normalizedYield = normalizeEnvelopeCategories(yielded);
+        const gate = validateMstarReviewV1(normalizedYield);
         if (!gate.ok) {
           const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
           throw new Error(`deep parent yield failed mstar.review/v1 validation: ${detail}`);
         }
-        return yielded as MstarReviewV1;
+        return normalizedYield as MstarReviewV1;
       };
 
       let parentRunning = true;
@@ -2177,9 +2224,13 @@ export const ompAgentRuntime: AgentRuntime = {
       const settled = recheckWork ? await recheckWork : null;
       const mergedFindings = mergeSeatOutputs(outputs);
       const preFilter = filterIgnoredFindings(mergedFindings, prepared.runtime.globs);
+      const coverageNotes = uniqueStrings(outputs.map((output) => output.coverage_notes));
+      const truncatedScopes = uniqueStrings(outputs.map((output) => output.truncated_scopes));
       const synthesized = synthesizeReview({
         findings: preFilter.findings,
         target: parseTarget(input.reconFacts),
+        ...(coverageNotes.length > 0 ? { coverage_notes: coverageNotes } : {}),
+        ...(truncatedScopes.length > 0 ? { truncated_scopes: truncatedScopes } : {}),
       });
       const grounded = applyFindingGrounding(synthesized, {
         worktreePath: input.worktreePath,
