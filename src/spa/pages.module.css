@@ -80,3 +80,20 @@
     animation: none;
   }
 }
+
+/* Restrained Dawn Brass v0.8 top-edge radial sheen for Login/Home landing
+   surfaces, derived purely from theme tokens in dark and light. */
+.dawnBrassHero {
+  background-color: var(--surface-page);
+  background-image:
+    radial-gradient(
+      640px 280px at 50% 0%,
+      color-mix(in srgb, var(--accent-fg) 12%, transparent),
+      transparent 72%
+    ),
+    radial-gradient(
+      480px 220px at 50% 12%,
+      color-mix(in srgb, var(--brand-mark-gold) 10%, transparent),
+      transparent 68%
+    );
+}

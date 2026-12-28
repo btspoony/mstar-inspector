@@ -137,14 +137,16 @@ export const zhCN: WorkspaceDictionary = {
   },
   login: {
     heading: "登录",
-    description: "使用你的 GitHub 账号访问控制台。",
+    title: "量化并守护每次交付",
+    description: "使用自选模型，全自动审查并把关每一次 Pull Request。",
     signIn: "使用 GitHub 登录",
-    openAccess: "任意 GitHub 账号均可登录 —— 创建工作区，或接受邀请。",
+    trust: "只读隔离沙箱 · 自动跨轮复验 · 自选模型",
+    openAccess: "使用 GitHub 账号创建工作区或加入团队。",
   },
   home: {
     documentTitle: "首页",
-    subtitle: "在隔离沙箱中运行多席位代码审查，每次推送持续复验，审查结果可直接交给 Agent 修复。",
-    enterDashboard: "进入 Dashboard →",
+    subtitle: "使用自选模型，全自动审查并把关每一次 Pull Request。",
+    enterDashboard: "进入控制台",
     summary: {
       title: "从代码审查到修复闭环",
       description:

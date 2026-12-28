@@ -161,15 +161,18 @@ export const en = {
   },
   login: {
     heading: "Sign in",
-    description: "Use your GitHub account to access the console.",
+    title: "Score and Secure your delivery",
+    description:
+      "Autonomously reviews and secures every pull request with your own models.",
     signIn: "Sign in with GitHub",
-    openAccess: "Any GitHub account can sign in — create a workspace, or accept an invitation.",
+    trust: "Read-only sandbox · Cross-round re-check · Your own models",
+    openAccess: "Sign in with GitHub to create a workspace or join a team.",
   },
   home: {
     documentTitle: "Home",
     subtitle:
-      "Multi-seat code review in isolated sandboxes, re-verified on every push — with findings ready to hand to your agent.",
-    enterDashboard: "Enter Dashboard →",
+      "Autonomously reviews and secures every pull request with your own models.",
+    enterDashboard: "Enter Dashboard",
     summary: {
       title: "From review to verified fix",
       description:
