@@ -327,6 +327,29 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   }
                 }
                 if (group.startsWith("pr-detail")) {
+                  const locations = Array.from(doc.querySelectorAll<HTMLElement>('[data-slot="finding-location"]'));
+                  const longLocation = locations.find(
+                    (el) => el.textContent?.trim() === "src/server/routes/webhook.test.ts:64",
+                  );
+                  if (!longLocation) {
+                    problems.push(`long finding-location badge missing: count=${locations.length}`);
+                  } else {
+                    if (longLocation.scrollWidth > longLocation.clientWidth) {
+                      problems.push(
+                        `finding-location truncated: sw=${longLocation.scrollWidth} cw=${longLocation.clientWidth} text=${longLocation.textContent}`,
+                      );
+                    }
+                    const locationStyle = getComputedStyle(longLocation);
+                    if (
+                      locationStyle.textOverflow === "ellipsis" ||
+                      locationStyle.overflowX === "hidden" ||
+                      locationStyle.whiteSpace === "nowrap"
+                    ) {
+                      problems.push(
+                        `finding-location ellipsis/nowrap style: textOverflow=${locationStyle.textOverflow} overflowX=${locationStyle.overflowX} whiteSpace=${locationStyle.whiteSpace}`,
+                      );
+                    }
+                  }
                   const current = doc.querySelector('[data-slot="topbar-breadcrumb"] [aria-current="page"]');
                   if (expected.viewport === "375x812") {
                     if (!current || current.textContent?.trim() !== "#418") {

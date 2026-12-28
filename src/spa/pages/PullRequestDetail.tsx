@@ -1454,7 +1454,7 @@ export function PullRequestDetailView({
                                 {location === "" ? null : (
                                   <span
                                     data-slot="finding-location"
-                                    className="max-w-56 overflow-hidden text-ellipsis whitespace-nowrap rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
+                                    className="shrink-0 max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
                                     title={location}
                                   >
                                     {location}
