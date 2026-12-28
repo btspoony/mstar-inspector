@@ -178,7 +178,7 @@ export function CommandPalette({
             event.preventDefault();
             inputRef.current?.focus();
           }}
-          className="top-24 translate-y-0 max-w-xl gap-0 overflow-hidden rounded-lg border-(--border-default) bg-(--surface-overlay) p-0 shadow-(--shadow-pop)"
+          className="top-24 translate-y-0 gap-0 overflow-hidden rounded-lg border-(--border-default) bg-(--surface-overlay) p-0 shadow-(--shadow-pop) sm:max-w-xl"
         >
           <DialogTitle className="sr-only">{t(locale, "nav.commandPaletteAria")}</DialogTitle>
           <div className="flex items-center gap-2 border-b border-(--border-subtle) px-3 py-2.5">

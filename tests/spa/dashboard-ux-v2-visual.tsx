@@ -113,6 +113,30 @@ export function parseDashboardUxV2Config(search: string): DashboardUxV2Config {
   };
 }
 
+/** Optional Launch V1 matrix knobs; defaults preserve the original UX v2 harness behavior. */
+export type LaunchV1Extras = {
+  score: number | null;
+  rerun: boolean;
+  section: "trends" | "quality" | "usage";
+  palette: boolean;
+  drawer: boolean;
+};
+
+export function parseLaunchV1Extras(search: string): LaunchV1Extras {
+  const params = new URLSearchParams(search);
+  const rawScore = params.get("score");
+  const parsedScore = rawScore !== null && rawScore.trim() !== "" ? Number(rawScore) : Number.NaN;
+  return {
+    score: Number.isFinite(parsedScore) && parsedScore >= 0 && parsedScore <= 100 ? parsedScore : null,
+    rerun: params.get("rerun") === "1",
+    section: pick(params.get("section"), ["trends", "quality", "usage"] as const, "trends"),
+    palette: params.get("palette") === "1",
+    drawer: params.get("drawer") !== "0",
+  };
+}
+
+let launchV1Extras: LaunchV1Extras = parseLaunchV1Extras("");
+
 function searchFor(config: DashboardUxV2Config): string {
   const params = new URLSearchParams({
     view: config.view,
@@ -661,13 +685,16 @@ function buildBoot(config: DashboardUxV2Config): SpaBoot {
   };
 }
 
-function targetUrlForView(config: DashboardUxV2Config): string {
+function targetUrlForView(config: DashboardUxV2Config, extras: LaunchV1Extras = launchV1Extras): string {
   switch (config.view) {
     case "pr-queue":
     case "pr-queue-empty":
       return `${BASE}/prs`;
-    case "pr-detail":
-      return `${BASE}/prs?pr=${encodeURIComponent(PR_KEY)}`;
+    case "pr-detail": {
+      const params = new URLSearchParams({ pr: PR_KEY });
+      if (extras.rerun) params.set("rerun", "1");
+      return `${BASE}/prs?${params.toString()}`;
+    }
     case "insights": {
       const params = new URLSearchParams();
       if (config.repo !== "") params.set("repo", config.repo);
@@ -690,12 +717,13 @@ function pageSlice<T>(items: readonly T[], url: URL, defaultLimit: number) {
 
 export function installDashboardUxV2Environment(search: string): DashboardUxV2Environment {
   const config = parseDashboardUxV2Config(search);
+  launchV1Extras = parseLaunchV1Extras(search);
   const boot = buildBoot(config);
   const [width, height] = config.viewport.split("x").map(Number);
   const isEmptyQueue = config.view === "pr-queue-empty";
   const role = boot.memberships?.[0]?.role === "member" ? "member" : "owner";
 
-  window.history.replaceState(null, "", targetUrlForView(config));
+  window.history.replaceState(null, "", targetUrlForView(config, launchV1Extras));
   const bootWindow = window as unknown as { __BOOT__?: SpaBoot };
   bootWindow.__BOOT__ = boot;
   clearQueryCache();
@@ -727,7 +755,25 @@ export function installDashboardUxV2Environment(search: string): DashboardUxV2En
     }
     if (path.endsWith("/reviews")) return json(pageSlice(REVIEW_ITEMS, url, 20));
     if (path.endsWith("/failures")) return json(pageSlice(FAILURE_ITEMS, url, 20));
-    if (new RegExp(`/pull-requests/${OWNER}/${REPO}/${NUMBER}$`).test(path)) return json(DETAIL_BODY);
+    if (new RegExp(`/pull-requests/${OWNER}/${REPO}/${NUMBER}$`).test(path)) {
+      const score = launchV1Extras.score;
+      if (score === null) return json(DETAIL_BODY);
+      return json({
+        ...DETAIL_BODY,
+        latest_review: {
+          ...DETAIL_BODY.latest_review,
+          score,
+          confidence_pct: 88,
+          confidence_tier: "high",
+          dimensions: {
+            correctness: { score, weight: 40 },
+            security_contracts: { score: Math.min(100, score + 6), weight: 25 },
+            spec_alignment: { score: Math.max(0, score - 8), weight: 20 },
+            verification_hygiene: { score: Math.min(100, score + 12), weight: 15 },
+          },
+        },
+      });
+    }
     if (path.endsWith("/api/pull-requests")) {
       if (isEmptyQueue) return json({ pull_requests: [], repos: [] });
       const repoParam = url.searchParams.get("repo");
@@ -795,20 +841,32 @@ export function installDashboardUxV2Environment(search: string): DashboardUxV2En
 
 export function scenarioDomReady(config: DashboardUxV2Config): boolean {
   const doc = document;
+  const paletteOk = !launchV1Extras.palette || doc.querySelector('[data-slot="command-palette-dialog"]') !== null;
   switch (config.view) {
     case "pr-queue": {
       return (
         doc.querySelectorAll("[data-group]").length === 4 &&
         doc.querySelectorAll('[data-slot="queue-score"]').length >= 4 &&
         doc.querySelectorAll('[data-slot="queue-failures"]').length >= 1 &&
-        doc.querySelector('[role="combobox"]') !== null
+        doc.querySelector('[role="combobox"]') !== null &&
+        paletteOk
       );
     }
     case "pr-queue-empty":
-      return config.member
-        ? doc.querySelector('[data-slot="zero-repo-readonly-notice"]') !== null
-        : doc.querySelector('[data-slot="zero-repo-onboarding"]') !== null;
+      return (
+        (config.member
+          ? doc.querySelector('[data-slot="zero-repo-readonly-notice"]') !== null
+          : doc.querySelector('[data-slot="zero-repo-onboarding"]') !== null) && paletteOk
+      );
     case "pr-detail": {
+      if (!paletteOk) return false;
+      if (launchV1Extras.rerun && doc.querySelector('[data-slot="rerun-confirmation-banner"]') === null) return false;
+      if (!launchV1Extras.drawer) {
+        if (doc.querySelectorAll('[data-slot="finding-select"]').length < 2) return false;
+        return launchV1Extras.score === null
+          ? doc.querySelector('[data-slot="verdict-summary"]') !== null
+          : doc.querySelector('[data-slot="score-gate-value"]')?.textContent?.trim() === String(launchV1Extras.score);
+      }
       const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
       return (
         doc.querySelectorAll('[data-slot="finding-select"]').length >= 2 &&
@@ -818,19 +876,28 @@ export function scenarioDomReady(config: DashboardUxV2Config): boolean {
       );
     }
     case "insights": {
-      // Default active section is `trends`; quality/usage are checked after switching tabs.
+      if (!paletteOk) return false;
+      const section = launchV1Extras.section;
+      const activeOk =
+        doc.querySelector(`[role="tab"][data-section="${section}"]`)?.getAttribute("data-state") === "active";
       const combo = doc.querySelector<HTMLInputElement>('[role="combobox"]');
       const comboRepoOk = config.repo === "" || combo?.value === config.repo;
+      if (!activeOk || combo === null || !comboRepoOk) return false;
+      if (section === "quality") return doc.querySelector('[data-slot="insights-quality-hotspots"]') !== null;
+      if (section === "usage") {
+        return (
+          doc.querySelector('[data-slot="token-usage-kpis"]') !== null &&
+          doc.querySelectorAll('[data-slot="chart-csv"]').length === 2
+        );
+      }
       return (
         doc.querySelectorAll('[role="tablist"] [role="tab"]').length === 3 &&
         doc.querySelector('[data-slot="insights-kpi-strip"]') !== null &&
-        doc.querySelectorAll('[data-slot="chart-csv"]').length === 2 &&
-        combo !== null &&
-        comboRepoOk
+        doc.querySelectorAll('[data-slot="chart-csv"]').length === 2
       );
     }
     case "topbar":
-      return doc.querySelector('[data-slot="topbar-breadcrumb"] a') !== null;
+      return doc.querySelector('[data-slot="topbar-breadcrumb"] a') !== null && paletteOk;
   }
 }
 
@@ -838,13 +905,31 @@ function HarnessController({ config }: { config: DashboardUxV2Config }) {
   useEffect(() => {
     let stopped = false;
     let openedDrawer = false;
+    let clickedSection = false;
+    let clickedPalette = false;
     let timer = 0;
     const tick = () => {
       if (stopped) return;
-      if (config.view === "pr-detail" && !openedDrawer) {
+      if (config.view === "pr-detail" && launchV1Extras.drawer && !openedDrawer) {
         const trigger = document.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]');
         if (trigger !== null && !trigger.disabled) {
           openedDrawer = true;
+          trigger.click();
+        }
+      }
+      if (config.view === "insights" && !clickedSection) {
+        const tab = document.querySelector<HTMLButtonElement>(
+          `[role="tab"][data-section="${launchV1Extras.section}"]`,
+        );
+        if (tab !== null) {
+          clickedSection = true;
+          if (tab.getAttribute("data-state") !== "active") tab.click();
+        }
+      }
+      if (launchV1Extras.palette && !clickedPalette) {
+        const trigger = document.querySelector<HTMLButtonElement>('[data-slot="command-palette-trigger"]');
+        if (trigger !== null) {
+          clickedPalette = true;
           trigger.click();
         }
       }
