@@ -113,7 +113,7 @@ describe("FixPromptDrawer contract", () => {
     const s = scene();
     const fetchImpl = (async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/findings")) return findingsFetch(MIXED, urls)(input);
+      if (url.pathname.endsWith("/findings")) return findingsFetch(s.pages.findings.items, urls)(input);
       return jsonResponse({});
     }) as typeof fetch;
 
@@ -153,13 +153,15 @@ describe("FixPromptDrawer contract", () => {
           number: s.detail.pull_request.number,
           headSha: s.detail.pull_request.head_sha,
         },
-        findings: MIXED,
+        findings: s.pages.findings.items,
         scope: "all",
+        includeNit: true,
         format: "markdown",
       });
       expect(textarea?.value).toBe(expected ?? "");
-      expect(textarea?.value).toContain("Must fix query");
-      expect(textarea?.value).not.toContain("Nit wording");
+      expect(textarea?.value).toContain(s.pages.findings.items[0]!.title);
+      expect(textarea?.value).toContain(s.pages.findings.items[2]!.title);
+      expect(urls.length).toBeGreaterThan(0);
       for (const url of urls) {
         expect(url.searchParams.get("limit")).toBe("50");
         expect(url.searchParams.has("severity")).toBe(false);
@@ -443,6 +445,170 @@ describe("FixPromptDrawer contract", () => {
       expect(textareaOf(win)?.value).toContain("Must fix query");
       expect(selectAllButton(win)?.disabled).toBe(false);
       expect(written).toHaveLength(0);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("selectedFindings drives the prompt from the selected set with scope/format selectors and zero fetches", async () => {
+    const urls: URL[] = [];
+    const chosen = [MIXED[1]!, MIXED[0]!]; // should-fix + must-fix, no may-fix
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: chosen,
+      }),
+      { fetch: findingsFetch(MIXED, urls) },
+    );
+    try {
+      await flush();
+      expect(urls).toHaveLength(0);
+      const promptFor = (scope: "all" | "must-fix" | "should-fix", format: "markdown" | "checklist" | "json") =>
+        buildPrFixPrompt({
+          pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+          findings: chosen,
+          scope,
+          includeNit: scope === "all",
+          format,
+        }) ?? "";
+      expect(textareaOf(win)?.value).toBe(promptFor("all", "markdown"));
+      expect(textareaOf(win)?.value).toContain("Must fix query");
+      expect(textareaOf(win)?.value).toContain("Should fix cookie");
+      expect(textareaOf(win)?.value).not.toContain("May fix naming");
+
+      await chooseOption(win, t("en", "pullRequests.fixPrompt.formatLabel"), t("en", "pullRequests.fixPrompt.formatJson"));
+      expect(textareaOf(win)?.value).toBe(promptFor("all", "json"));
+      expect(urls).toHaveLength(0);
+
+      // Scope selector filters WITHIN the selected set (may-fix was never selected).
+      const partial = [MIXED[2]!, MIXED[1]!]; // may-fix + should-fix
+      const second = await mountView(
+        createElement(FixPromptDrawer, {
+          open: true,
+          onOpenChange: () => {},
+          locale: "en",
+          pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+          selectedFindings: partial,
+        }),
+        { fetch: findingsFetch(MIXED, urls) },
+      );
+      try {
+        await flush();
+        await chooseOption(second.win, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeMustFix"));
+        expect(emptyOf(second.win)?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
+        expect(textareaOf(second.win)?.value).toBe("");
+        expect(copyPromptButton(second.win)?.disabled).toBe(true);
+        expect(selectAllButton(second.win)?.disabled).toBe(true);
+
+        await chooseOption(second.win, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeShouldFix"));
+        expect(emptyOf(second.win)).toBeNull();
+        expect(textareaOf(second.win)?.value).toContain("Should fix cookie");
+        expect(textareaOf(second.win)?.value).not.toContain("May fix naming");
+      } finally {
+        await second.unmount();
+      }
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("selectedFindings scope=all includes selected nit items so prompt count matches Copy Fix Prompt (N)", async () => {
+    const chosen = [MIXED[0]!, MIXED[3]!]; // must-fix + nit
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: chosen,
+      }),
+      { fetch: findingsFetch(MIXED, []) },
+    );
+    try {
+      await flush();
+      const text = textareaOf(win)?.value ?? "";
+      expect(emptyOf(win)).toBeNull();
+      expect(text).toContain("Must fix query");
+      expect(text).toContain("Nit wording");
+      expect(text).not.toContain("Should fix cookie");
+
+      await chooseOption(win, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeShouldFix"));
+      const narrowed = textareaOf(win)?.value ?? "";
+      expect(narrowed).toContain("Must fix query");
+      expect(narrowed).not.toContain("Nit wording");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("selectionOverrides fetches all pages and filters by override keys with default selected", async () => {
+    const items = Array.from({ length: 60 }, (_, i) =>
+      findingRow({
+        finding_id: i === 56 ? "" : `f-${i}`,
+        severity: i === 58 ? "nit" : "must-fix",
+        title: `Override finding ${String(i).padStart(2, "0")}`,
+      }),
+    );
+    const urls: URL[] = [];
+    const selectionOverrides = { "f-1": false, "f-55": false, "finding-src/a.ts:12:Override finding 56:must-fix:1": false };
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: [items[0]!],
+        selectionOverrides,
+      }),
+      { fetch: findingsFetch(items, urls) },
+    );
+    try {
+      await flush();
+      expect(urls.map((url) => url.searchParams.get("offset"))).toEqual(["0", "50"]);
+      for (const url of urls) {
+        expect(url.searchParams.get("limit")).toBe("50");
+        expect(url.searchParams.has("severity")).toBe(false);
+      }
+      const expectedFindings = items.filter((_, index) => index !== 1 && index !== 55 && index !== 56);
+      const expected = buildPrFixPrompt({
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        findings: expectedFindings,
+        scope: "all",
+        includeNit: true,
+        format: "markdown",
+      });
+      expect(textareaOf(win)?.value).toBe(expected ?? "");
+      expect(textareaOf(win)?.value).toContain(items[58]!.title);
+      expect(textareaOf(win)?.value).not.toContain("Override finding 01");
+      expect(textareaOf(win)?.value).not.toContain("Override finding 55");
+      expect(textareaOf(win)?.value).not.toContain("Override finding 56");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("empty selectedFindings renders emptyScope safely without fetching or copying", async () => {
+    const urls: URL[] = [];
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: [],
+      }),
+      { fetch: findingsFetch(MIXED, urls) },
+    );
+    try {
+      await flush();
+      expect(urls).toHaveLength(0);
+      expect(emptyOf(win)?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
+      expect(textareaOf(win)?.value).toBe("");
+      expect(copyPromptButton(win)?.disabled).toBe(true);
+      expect(selectAllButton(win)?.disabled).toBe(true);
     } finally {
       await unmount();
     }

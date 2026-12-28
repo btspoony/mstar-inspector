@@ -1,5 +1,15 @@
+import type { PullRequestFinding } from "./data";
+
 /** Default character budget for a copied fix prompt. */
 export const DEFAULT_PR_FIX_PROMPT_MAX_CHARS = 12000;
+
+/** Stable selection key across filtered/unfiltered pages and list positions. */
+export function findingSelectKey(finding: PullRequestFinding, _index?: number): string {
+  // shortcut: two untagged findings identical in file/line/title/severity/review_round still collide; upgrade when the API supplies a per-row id for untagged rows.
+  return finding.finding_id !== ""
+    ? finding.finding_id
+    : `finding-${finding.file_path}:${finding.line ?? 0}:${finding.title}:${finding.severity}:${finding.review_round ?? 0}`;
+}
 
 export const PR_FIX_PROMPT_VERIFICATION_INSTRUCTION =
   "Fix the root cause of each item, add or update targeted regression tests, and run relevant checks without weakening existing assertions.";

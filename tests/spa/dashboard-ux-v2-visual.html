@@ -1,0 +1,48 @@
+<!doctype html>
+<!--
+  Deterministic query-driven Dashboard UX v2 visual harness.
+  Mounts real product components (Layout, PrQueuePage, PrQueueStream, PullRequestDetailView,
+  FixPromptDrawer, InsightsPage, AppInsightsTab, SearchableCombobox, WorkspaceSwitcher)
+  with synthetic in-memory fixtures and [data-overflow-probe] boundaries.
+  No network requests leave the page; all fixtures are in-memory synthetic data.
+
+  Query parameters:
+    view=pr-queue | pr-queue-empty | pr-detail | insights | topbar   (default pr-queue)
+    theme=dark | light                                              (default dark)
+    locale=en | zh_CN                                               (default en)
+    viewport=1440x900 | 375x812                                     (default 1440x900; sets dataset.viewport + innerWidth/Height)
+    member=1                                                        (optional; only for view=pr-queue-empty: renders the member read-only notice instead of the owner onboarding card)
+    repo=<owner/repo>                                               (optional; only for view=insights: preselects the single-repo filter, hiding hotspot repo column)
+    botFallback=1                                                   (optional; only for view=insights: serves bot rows without bot_name so bot_id fallback renders)
+
+  Serving without touching repo config (configFile:false so ./fallback is not stubbed and root is worktree):
+    bun -e 'import { createServer } from "vite"; import react from "@vitejs/plugin-react"; import tailwindcss from "@tailwindcss/vite"; import path from "node:path"; const r = process.cwd(); const s = await createServer({ configFile: false, root: r, plugins: [react(), tailwindcss()], resolve: { alias: [{ find: /^@design-system$/, replacement: path.join(r, "src/design-system/index.ts") }, { find: /^@\//, replacement: path.join(r, "src/spa") + "/" }] }, server: { host: "127.0.0.1", port: 0 } }); await s.listen(); console.log(s.resolvedUrls?.local?.[0] + "tests/spa/dashboard-ux-v2-visual.html");'
+  Then set headless Chromium viewport to the viewport param, navigate to that URL with the query
+  parameters above, wait for document.documentElement.dataset.harnessReady === "true", and call
+  window.__DASHBOARD_UX_V2_HARNESS__.measure():
+    { documentOverflow, containerOverflows: [{ slot, overflow }],
+      scrollContainer: { id, tagName, scrollHeight, clientHeight, scrollWidth, clientWidth },
+      detailsCount, csvButtonCount, csvButtonSamples: [{ ariaLabel, title }],
+      tokenKpiCount, tokenKpiTitles, tokenKpiAboveCharts,
+      hotspotRepoColumnVisible, botNameVisible, botWorkspaceVisible, botFallbackBotIdVisible }
+  Every horizontal overflow value is 0px when there is no horizontal overflow; `scrollContainer`
+  is the real overflow-y-auto parent of #content (whose scrollHeight exceeds clientHeight on insights).
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dashboard UX v2 — Visual Harness</title>
+    <link rel="stylesheet" href="../../src/spa/styles/fonts.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/tokens.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/shadcn-theme.css" />
+    <style>
+      html, body { margin: 0; min-height: 100%; }
+      body { font-family: var(--font-sans); background: var(--surface-page); color: var(--text-primary); }
+    </style>
+  </head>
+  <body>
+    <div id="harness-root"></div>
+    <script type="module" src="./dashboard-ux-v2-visual.tsx"></script>
+  </body>
+</html>

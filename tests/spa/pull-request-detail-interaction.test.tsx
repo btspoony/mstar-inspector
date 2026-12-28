@@ -1,11 +1,22 @@
 import { describe, expect, jest, test } from "bun:test";
-import { act, createElement, StrictMode } from "react";
+import { act, createElement, StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
+import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import type { SpaBoot } from "../../src/spa/boot";
+import { parseRecordPage } from "../../src/spa/pages/data";
 import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
-import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src/spa/pages/PullRequestDetail";
+import {
+  currentDetailRead,
+  PullRequestDetail,
+  PullRequestDetailView,
+  type DetailRead,
+  type RecordSections,
+} from "../../src/spa/pages/PullRequestDetail";
+import { buildPrFixPrompt, findingSelectKey } from "../../src/spa/pages/pr-fix-prompt";
+import { AppPullRequestsTab } from "../../src/spa/pages/AppPullRequestsTab";
+import type { AppDetailSearch } from "../../src/spa/pages/data";
 import { cachedApiJson } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 import {
@@ -21,6 +32,7 @@ import {
   press,
   quotaRefusalFailure,
   QUOTA_BOT_REFUSAL_REASON,
+  recordsOf,
   scene,
   type DetailScene,
 } from "./pull-request-fixtures";
@@ -1577,6 +1589,137 @@ describe("pull request detail warm revalidation", () => {
  *   `deploymentMode`, `planId`, `canManage`. Admin CTA text is `Top up Credits`
  *   (EN) / `补充 Credits` (ZH); modal opener comes from `WorkspaceBillingContext`.
  */
+describe("PR detail Escape shortcut (queue return vs drawer priority)", () => {
+  async function mountOpenPr() {
+    const detailScene = scene();
+    const head = detailScene.detail.pull_request;
+    const initialPr = `${head.owner}/${head.repo}/${head.number}`;
+    const searches: AppDetailSearch[] = [];
+    const stub = detailFetch(() => detailScene);
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (/\/pull-requests$/.test(url.pathname)) {
+        return jsonResponse({ pull_requests: [], repos: [] });
+      }
+      return stub.fetch(input, init);
+    }) as typeof fetch;
+    function Harness() {
+      const [search, setSearch] = useState<AppDetailSearch>({
+        tab: "settings",
+        window: "30",
+        repo: "",
+        pr: initialPr,
+      });
+      return createElement(AppPullRequestsTab, {
+        locale: "en",
+        scope: { kind: "target", targetId: "1" },
+        search,
+        onSearch: (next: AppDetailSearch) => {
+          searches.push(next);
+          setSearch(next);
+        },
+        canManage: true,
+      });
+    }
+    const mounted = await mountView(createElement(Harness), {
+      fetch: fetchImpl,
+      url: `http://localhost/dashboard/acme/prs?pr=${encodeURIComponent(initialPr)}`,
+    });
+    for (let i = 0; i < 10 && mounted.container.querySelector('[data-slot="pr-detail-actionbar"]') === null; i += 1) {
+      await act(async () => Bun.sleep(0));
+    }
+    return { ...mounted, searches };
+  }
+
+  async function pressEscape(win: Window): Promise<void> {
+    await act(async () => {
+      win.document.body.dispatchEvent(
+        new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as never,
+      );
+    });
+    for (let i = 0; i < 6; i += 1) await act(async () => Bun.sleep(0));
+  }
+
+  test("Esc with no drawer open returns to the queue via onSearch", async () => {
+    const view = await mountOpenPr();
+    try {
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      await pressEscape(view.win);
+      expect(view.searches.at(-1)?.pr).toBe("");
+      expect(view.container.querySelector('[data-slot="pr-queue-stream"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("Esc with Fix Prompt drawer open closes the drawer first and never navigates back", async () => {
+    const view = await mountOpenPr();
+    try {
+      const openBtn = view.container.querySelector('[data-slot="copy-fix-prompt"]');
+      expect(openBtn).not.toBeNull();
+      await press(view.win, openBtn);
+      for (let i = 0; i < 10 && view.win.document.querySelector('[data-slot="fix-prompt-drawer"]') === null; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      expect(view.win.document.querySelector('[data-slot="fix-prompt-drawer"]')).not.toBeNull();
+
+      await pressEscape(view.win);
+
+      expect(view.searches.some((next) => next.pr === "")).toBe(false);
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      const drawer = view.win.document.querySelector('[data-slot="fix-prompt-drawer"]');
+      expect(drawer === null || drawer.getAttribute("data-state") !== "open").toBe(true);
+
+      // Once the drawer is closed, the next Esc returns to the queue as usual.
+      await pressEscape(view.win);
+      expect(view.searches.at(-1)?.pr).toBe("");
+      expect(view.container.querySelector('[data-slot="pr-queue-stream"]')).not.toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("Esc with an open severity Select dropdown closes only the dropdown and stays on PR detail", async () => {
+    const view = await mountOpenPr();
+    try {
+      for (let i = 0; i < 20 && view.container.querySelector<HTMLButtonElement>('[data-slot="severity-filter"] [role="combobox"]')?.disabled !== false; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      const trigger = view.container.querySelector<HTMLButtonElement>('[data-slot="severity-filter"] [role="combobox"]');
+      expect(trigger).not.toBeNull();
+      expect(trigger?.disabled).toBe(false);
+
+      await press(view.win, trigger);
+      for (let i = 0; i < 10 && view.win.document.querySelector('[data-slot="select-content"]') === null; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      const content = view.win.document.querySelector('[data-slot="select-content"]');
+      expect(content).not.toBeNull();
+
+      // Dispatch from the focused popup node so Radix's bubble-phase Escape runs first.
+      const target = view.win.document.activeElement ?? content!;
+      await act(async () => {
+        target.dispatchEvent(
+          new view.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as never,
+        );
+      });
+      for (let i = 0; i < 8; i += 1) await act(async () => Bun.sleep(0));
+
+      expect(view.searches.some((next) => next.pr === "")).toBe(false);
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      const afterContent = view.win.document.querySelector('[data-slot="select-content"]');
+      expect(afterContent === null || afterContent.getAttribute("data-state") !== "open").toBe(true);
+
+      // No popup anymore: the next Esc returns to the queue.
+      await pressEscape(view.win);
+      expect(view.searches.at(-1)?.pr).toBe("");
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
 describe("PullRequestDetail Top-Up quota failure rescue", () => {
   const PR_URL =
     "http://localhost/dashboard/ws_acme/repos/1?tab=pull-requests&pr=octocat%2Fhello-world%2F7";
@@ -1859,4 +2002,344 @@ describe("PullRequestDetail Top-Up quota failure rescue", () => {
       }
     });
   }
+});
+
+describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
+  const wireRow = (id: string, severity: string, title: string, extra: Record<string, unknown> = {}) => ({
+    finding_id: id,
+    severity,
+    title,
+    file_path: `src/${id}.ts`,
+    line: 3,
+    body: `Body of ${title}.`,
+    review_round: 1,
+    ...extra,
+  });
+
+  const parsedPage = (items: readonly unknown[], total = items.length) => {
+    const parsed = parseRecordPage("findings", { items, total, limit: 50 });
+    expect(parsed).not.toBeNull();
+    return parsed!;
+  };
+
+  const wireItems = [
+    wireRow("sel-a", "must-fix", "Selected alpha bug"),
+    wireRow("sel-b", "should-fix", "Selected beta risk"),
+    // Extra wire fields never survive parsePullRequestFinding; server list rows are open by contract.
+    wireRow("sel-c", "must-fix", "Third gamma bug", { state: "resolved", status: "resolved" }),
+  ];
+  const pageOne = parsedPage(wireItems, 3).items;
+  const [openA, openB, thirdC] = pageOne as [PullRequestFinding, PullRequestFinding, PullRequestFinding];
+
+  const boxesOf = (container: HTMLElement) =>
+    [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')];
+  const boxFor = (container: HTMLElement, item: PullRequestFinding) =>
+    boxesOf(container).find((box) => box.getAttribute("aria-label")?.includes(item.title))!;
+  const buttonOf = (container: HTMLElement) =>
+    container.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
+  async function clickBox(win: Window, box: HTMLInputElement): Promise<void> {
+    void win;
+    await act(async () => {
+      box.click();
+    });
+    for (let i = 0; i < 3; i += 1) await act(async () => {});
+  }
+
+  test("parses wire rows via parseRecordPage, default-checks every server-provided open finding, and updates live N with 0 disabling", async () => {
+    expect(thirdC).not.toHaveProperty("state");
+    expect(thirdC).not.toHaveProperty("status");
+    const built = scene({ findings: parsedPage(wireItems, 3) });
+    const selectionRows = built.pages.findings.items;
+    const { container, win, unmount } = await mountView(
+      createElement(PullRequestDetailView, {
+        locale: "en",
+        detail: built.detail,
+        scope: { kind: "target", targetId: "1" },
+        records: recordsOf(built.pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+      }),
+    );
+    try {
+      const boxes = boxesOf(container);
+      expect(boxes).toHaveLength(3);
+      expect(boxes.every((box) => box.type === "checkbox")).toBe(true);
+      for (const item of selectionRows) {
+        expect(boxFor(container, item), `checkbox labelled with ${item.title}`).toBeDefined();
+        expect(boxFor(container, item).checked).toBe(true);
+      }
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
+      expect(buttonOf(container).disabled).toBe(false);
+
+      await clickBox(win, boxFor(container, openA));
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      await clickBox(win, boxFor(container, openB));
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+      await clickBox(win, boxFor(container, thirdC));
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (0)");
+      expect(buttonOf(container).disabled).toBe(true);
+
+      // Once unchecked, toggling other rows never auto-rechecks earlier rows.
+      await clickBox(win, boxFor(container, openA));
+      expect(boxFor(container, openA).checked).toBe(true);
+      expect(boxFor(container, openB).checked).toBe(false);
+      expect(boxFor(container, thirdC).checked).toBe(false);
+      expect(buttonOf(container).disabled).toBe(false);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("keeps cross-page overrides by stable key and fetches all pages filtered by overrides for the drawer prompt", async () => {
+    const pageTwoWire = [wireRow("sel-p2", "should-fix", "Page two delta issue")];
+    const pageTwoItems = parsedPage(pageTwoWire).items;
+    const pageTwoItem = pageTwoItems[0]!;
+    const built = scene({ findings: parsedPage(wireItems, 4) }, {}, undefined, 2);
+    const base = recordsOf(built.pages);
+    const detail = built.detail;
+    function PagerHarness() {
+      const [pageIndex, setPageIndex] = useState(0);
+      const items = pageIndex === 0 ? wireItems : pageTwoWire;
+      const records: RecordSections = {
+        ...base,
+        findings: { ...base.findings, offset: pageIndex === 0 ? 0 : 3, page: parsedPage(items, 4) },
+      };
+      return createElement(
+        "div",
+        null,
+        createElement(
+          "button",
+          { type: "button", "data-slot": "test-next-page", onClick: () => setPageIndex((v) => (v + 1) % 2) },
+          "next",
+        ),
+        createElement(PullRequestDetailView, {
+          locale: "en",
+          detail,
+          scope: { kind: "target", targetId: "1" },
+          records,
+          onEnsureSection: () => {},
+          onLoadPage: () => {},
+        }),
+      );
+    }
+    const allWire = [...wireItems, ...pageTwoWire];
+    const view = await mountView(createElement(PagerHarness), {
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        return jsonResponse({
+          items: allWire.slice(offset, offset + limit),
+          total: allWire.length,
+          limit,
+        });
+      }) as typeof fetch,
+    });
+    try {
+      // Total is 4 across pages: unchecking page-1 openB leaves 3 selected.
+      await clickBox(view.win, boxFor(view.container, openB));
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
+
+      const nextBtn = view.container.querySelector('[data-slot="test-next-page"]')!;
+      await press(view.win, nextBtn);
+      expect(boxesOf(view.container)).toHaveLength(1);
+      expect(boxFor(view.container, pageTwoItem).checked).toBe(true);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
+
+      await clickBox(view.win, boxFor(view.container, pageTwoItem));
+      expect(boxFor(view.container, pageTwoItem).checked).toBe(false);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+
+      await press(view.win, nextBtn);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      expect(boxFor(view.container, openA).checked).toBe(true);
+      expect(boxFor(view.container, openB).checked).toBe(false);
+      expect(boxFor(view.container, thirdC).checked).toBe(true);
+
+      await press(view.win, buttonOf(view.container));
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+      const doc = view.win.document as unknown as Document;
+      const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
+      expect(textarea).not.toBeNull();
+      const expected = buildPrFixPrompt({
+        pr: {
+          owner: detail.pull_request.owner,
+          repo: detail.pull_request.repo,
+          number: detail.pull_request.number,
+          headSha: detail.pull_request.head_sha,
+        },
+        findings: [openA, thirdC],
+        scope: "all",
+        includeNit: true,
+        format: "markdown",
+      });
+      expect(textarea?.value).toBe(expected ?? "");
+      expect(textarea?.value).toContain(openA.title);
+      expect(textarea?.value).toContain(thirdC.title);
+      expect(textarea?.value).not.toContain(pageTwoItem.title);
+      expect(textarea?.value).not.toContain(openB.title);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("uses unfiltered PR total under severity filter and keeps empty-finding_id overrides across pages", async () => {
+    const untagged = parsedPage([
+      wireRow("", "nit", "Untagged nit defect", { file_path: "src/untagged.ts", line: 9 }),
+    ]).items[0]!;
+    const otherA = parsedPage([wireRow("nit-a", "nit", "Other nit alpha")]).items[0]!;
+    const otherB = parsedPage([wireRow("nit-b", "nit", "Other nit beta")]).items[0]!;
+    const hiddenMust = parsedPage([wireRow("must-hidden", "must-fix", "Hidden must defect")]).items[0]!;
+    const unfiltered = [hiddenMust, untagged, otherA, otherB];
+    const built = scene({ findings: parsedPage(wireItems, 25) }, {}, undefined, 2);
+    const detail = { ...built.detail, counts: { ...built.detail.counts, findings: 25 } };
+    const base = recordsOf(built.pages, 20, "nit");
+
+    function FilteredHarness() {
+      const [pageIndex, setPageIndex] = useState(0);
+      const pageItems = pageIndex === 0 ? [otherA, untagged] : [untagged, otherB];
+      const records: RecordSections = {
+        ...base,
+        findings: {
+          ...base.findings,
+          offset: 20 + pageIndex,
+          severity: "nit",
+          page: parsedPage(pageItems, 12),
+        },
+      };
+      return createElement(
+        "div",
+        null,
+        createElement(
+          "button",
+          { type: "button", "data-slot": "test-next-page", onClick: () => setPageIndex((v) => (v + 1) % 2) },
+          "next",
+        ),
+        createElement(PullRequestDetailView, {
+          locale: "en",
+          detail,
+          scope: { kind: "target", targetId: "1" },
+          records,
+          onEnsureSection: () => {},
+          onLoadPage: () => {},
+        }),
+      );
+    }
+
+    const view = await mountView(createElement(FilteredHarness), {
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        return jsonResponse({ items: unfiltered.slice(offset, offset + limit), total: unfiltered.length, limit });
+      }) as typeof fetch,
+    });
+    try {
+      // Severity filter shows total=12 nits, but unfiltered PR total is 25.
+      expect(view.container.querySelector('[data-slot="copy-fix-prompt"]')).not.toBeNull();
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (25)");
+      await clickBox(view.win, boxFor(view.container, untagged));
+      expect(boxFor(view.container, untagged).checked).toBe(false);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (24)");
+
+      await press(view.win, view.container.querySelector('[data-slot="test-next-page"]'));
+      expect(boxFor(view.container, untagged).checked).toBe(false);
+      expect(boxFor(view.container, otherB).checked).toBe(true);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (24)");
+
+      await press(view.win, buttonOf(view.container));
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+      const doc = view.win.document as unknown as Document;
+      const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
+      const expected = buildPrFixPrompt({
+        pr: {
+          owner: detail.pull_request.owner,
+          repo: detail.pull_request.repo,
+          number: detail.pull_request.number,
+          headSha: detail.pull_request.head_sha,
+        },
+        findings: [hiddenMust, otherA, otherB],
+        scope: "all",
+        includeNit: true,
+        format: "markdown",
+      });
+      expect(textarea?.value).toBe(expected ?? "");
+      expect(textarea?.value).not.toContain(untagged.title);
+      expect(textarea?.value).toContain(otherA.title);
+      expect(textarea?.value).toContain(otherB.title);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("disambiguates untagged findings sharing file/line/title by severity and excludes only the unchecked one", async () => {
+    const shared = { file_path: "src/same.ts", line: 5, review_round: 1 };
+    const untaggedMay = parsedPage([
+      { ...wireRow("", "may-fix", "Same untagged title", shared) },
+    ]).items[0]!;
+    const untaggedNit = parsedPage([
+      { ...wireRow("", "nit", "Same untagged title", shared) },
+    ]).items[0]!;
+    expect(findingSelectKey(untaggedMay)).not.toBe(findingSelectKey(untaggedNit));
+
+    const allItems = [untaggedMay, untaggedNit];
+    const built = scene({ findings: parsedPage(allItems, 2) });
+    const { container, win, unmount } = await mountView(
+      createElement(PullRequestDetailView, {
+        locale: "en",
+        detail: built.detail,
+        scope: { kind: "target", targetId: "1" },
+        records: recordsOf(built.pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+      }),
+      {
+        fetch: (async (input: RequestInfo | URL) => {
+          const url = new URL(String(input), "http://localhost");
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          const limit = Number(url.searchParams.get("limit") ?? "50");
+          return jsonResponse({ items: allItems.slice(offset, offset + limit), total: allItems.length, limit });
+        }) as typeof fetch,
+      },
+    );
+    try {
+      const mayBox = container.querySelector<HTMLInputElement>(
+        '[data-severity="may-fix"] [data-slot="finding-select"]',
+      );
+      const nitBox = container.querySelector<HTMLInputElement>(
+        '[data-severity="nit"] [data-slot="finding-select"]',
+      );
+      expect(mayBox?.checked).toBe(true);
+      expect(nitBox?.checked).toBe(true);
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+
+      await clickBox(win, mayBox!);
+      expect(mayBox?.checked).toBe(false);
+      expect(nitBox?.checked).toBe(true);
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+
+      await press(win, buttonOf(container));
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+      const textarea = (win.document as unknown as Document).querySelector<HTMLTextAreaElement>(
+        '[data-slot="fix-prompt-textarea"]',
+      );
+      const expected = buildPrFixPrompt({
+        pr: {
+          owner: built.detail.pull_request.owner,
+          repo: built.detail.pull_request.repo,
+          number: built.detail.pull_request.number,
+          headSha: built.detail.pull_request.head_sha,
+        },
+        findings: [untaggedNit],
+        scope: "all",
+        includeNit: true,
+        format: "markdown",
+      });
+      expect(textarea?.value).toBe(expected ?? "");
+      expect(textarea?.value).toContain("[nit]");
+      expect(textarea?.value).not.toContain("[may-fix]");
+    } finally {
+      await unmount();
+    }
+  });
 });

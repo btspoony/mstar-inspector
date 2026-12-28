@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight, Copy, ExternalLink } from "lucide-react";
 import { MUST_FIX_SEVERITY } from "../../contracts/finding-severity";
 import { QUOTA_BOT_SKIP_REASON, QUOTA_STAGE } from "../../contracts/failure-stages";
@@ -54,12 +54,14 @@ import {
   type PromotionKind,
   type PromotionScope,
   type PullRequestDetail,
+  type PullRequestFinding,
   type PullRequestRef,
   type ReadScope,
   type RecordPage,
   type RecordPageItems,
   type RecordSection,
 } from "./data";
+import { findingSelectKey } from "./pr-fix-prompt";
 import {
   COPY_OUTCOME_MS,
   copyOutcomeLabel,
@@ -561,6 +563,24 @@ export function PullRequestDetail({
       aliveRef.current = false;
     };
   }, []);
+  useEffect(() => {
+    // Bubble phase: popup handlers (Select/listbox/Sheet) get Esc first, and
+    // an open popup keeps detail mounted even when it does not preventDefault.
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [data-slot="sheet-content"], [role="listbox"], [data-slot="select-content"]',
+        ) !== null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onBack();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onBack]);
   const current = currentDetailRead(read, prKey);
   const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page),
@@ -1016,8 +1036,27 @@ export function PullRequestDetailView({
   const pill = pullRequestStatePill(locale, pr.state);
   const [family, setFamily] = useState<RecordFamily>(() => defaultFamily(counts));
   const [openFindings, setOpenFindings] = useState<Readonly<Record<string, boolean>>>({});
+  const [selectionOverrides, setSelectionOverrides] = useState<Readonly<Record<string, boolean>>>({});
   const baseId = useId();
   const findingsPage = records.findings.page;
+  const findingsItems = findingsPage?.items;
+  // Open findings default to selected unless the user explicitly toggled them;
+  // accumulated by key so selections survive pagination and severity filters.
+  const seenFindingsRef = useRef(new Map<string, PullRequestFinding>());
+  useMemo(() => {
+    (findingsItems ?? []).forEach((finding) => {
+      seenFindingsRef.current.set(findingSelectKey(finding), finding);
+    });
+  }, [findingsItems]);
+  const selectedFindings = useMemo(
+    () =>
+      [...seenFindingsRef.current].flatMap(([key, finding]) =>
+        selectionOverrides[key] === false ? [] : [finding],
+      ),
+    [selectionOverrides, findingsItems],
+  );
+  const unselectedCount = Object.values(selectionOverrides).filter((value) => value === false).length;
+  const fixPromptCount = Math.max(0, counts.findings - unselectedCount);
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
   const pendingSettlements = records.failures.pending ?? [];
@@ -1208,11 +1247,12 @@ export function PullRequestDetailView({
             variant="default"
             size="sm"
             className="w-full sm:w-auto"
+            disabled={fixPromptCount === 0}
             aria-label={t(locale, "pullRequests.fixPrompt.label")}
             onClick={() => setFixDrawerOpen(true)}
           >
             <Copy aria-hidden="true" />
-            {t(locale, "pullRequests.fixPrompt.label")}
+            {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: fixPromptCount })}
           </Button>
         ) : null}
       </div>
@@ -1364,6 +1404,8 @@ export function PullRequestDetailView({
                       <ul className="flex flex-col border-t border-(--border-subtle)">
                         {group.items.map(({ finding, index }, position) => {
                           const findingKey = `${finding.finding_id || "finding"}-${index}`;
+                          const selectKey = findingSelectKey(finding);
+                          const selected = selectionOverrides[selectKey] ?? true;
                           const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
                           const location =
                             finding.file_path === ""
@@ -1380,6 +1422,19 @@ export function PullRequestDetailView({
                               )}
                             >
                               <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                                <input
+                                  type="checkbox"
+                                  data-slot="finding-select"
+                                  checked={selected}
+                                  aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
+                                  className="size-4 shrink-0 self-center"
+                                  onChange={() => {
+                                    setSelectionOverrides((previous) => ({
+                                      ...previous,
+                                      [selectKey]: !(previous[selectKey] ?? true),
+                                    }));
+                                  }}
+                                />
                                 <span className="min-w-0 flex-1 text-sm font-medium text-(--text-primary)">{finding.title}</span>
                                 {location === "" ? null : (
                                   <span
@@ -2018,6 +2073,8 @@ export function PullRequestDetailView({
         locale={locale}
         pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
         scope={scope}
+        selectedFindings={findingsPage !== null ? selectedFindings : undefined}
+        selectionOverrides={findingsPage !== null ? selectionOverrides : undefined}
       />
     </div>
   );

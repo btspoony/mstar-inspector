@@ -367,6 +367,19 @@ describe("pull request detail face (static SSR)", () => {
     });
   });
 
+  test("SSR renders finding selection checkboxes and Copy Fix Prompt (N) trigger label", async () => {
+    await withMarkup(face(), (container) => {
+      const boxes = [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')];
+      expect(boxes).toHaveLength(FINDINGS.length);
+      expect(boxes.map((box) => box.checked)).toEqual(FINDINGS.map(() => true));
+      for (let i = 0; i < FINDINGS.length; i += 1) {
+        expect(boxes[i]!.getAttribute("aria-label")).toContain(FINDINGS[i]!.title);
+      }
+      const trigger = container.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
+      expect(trigger.textContent).toContain(`Copy Fix Prompt (${FINDINGS.length})`);
+    });
+  });
+
   test("host actionbar combines the rerun panel and Copy Fix Prompt trigger in one bar", async () => {
     const { container, unmount } = await mountDetailView(scene());
     try {

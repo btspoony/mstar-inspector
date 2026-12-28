@@ -593,7 +593,7 @@ const SURFACES: readonly Surface[] = [
   },
   {
     name: "App detail — pull requests",
-    marker: t("en", "pullRequests.columnPr"),
+    marker: "Add the export button",
     render: () =>
       renderLight(
         createElement(PullRequestsListView, {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { LockKeyhole } from "lucide-react";
 import { t } from "../../i18n";
 import { EmptyState } from "../components/state/EmptyState";
@@ -195,9 +195,9 @@ export function AppPullRequestsTab({
   function openPr(row: PullRequestRow): void {
     onSearch({ ...search, pr: `${row.owner}/${row.repo}/${row.number}` });
   }
-  function closePr(): void {
+  const closePr = useCallback((): void => {
     onSearch({ ...search, pr: "" });
-  }
+  }, [onSearch, search]);
   if (ref !== null) {
     return (
       <PullRequestDetail

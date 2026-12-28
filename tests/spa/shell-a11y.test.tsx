@@ -209,11 +209,7 @@ describe("dashboard shell accessibility", () => {
       const navLabels = [
         ...win.document.querySelectorAll("nav[aria-label], [role='navigation'][aria-label]"),
       ].map((node) => node.getAttribute("aria-label"));
-      for (const label of [
-        t("en", "nav.primary"),
-        t("en", "nav.mobileNavigation"),
-        t("en", "nav.breadcrumbLabel"),
-      ]) {
+      for (const label of [t("en", "nav.primary"), t("en", "nav.mobileNavigation")]) {
         expect(navLabels).toContain(label);
       }
       expect(new Set(navLabels).size).toBe(navLabels.length);
@@ -268,6 +264,24 @@ describe("dashboard shell accessibility", () => {
       await press(win, trigger());
       expect(dialog()).not.toBeNull();
       expect(trigger()?.getAttribute("aria-expanded")).toBe("true");
+
+      await act(async () => root.render(shell("/dashboard/acme/apps/1")));
+      await act(async () => {});
+      await press(win, trigger());
+      expect(dialog()).not.toBeNull();
+      const breadcrumbNav = win.document.querySelector('nav[data-slot="topbar-breadcrumb"]');
+      expect(breadcrumbNav?.getAttribute("aria-label")).toBe(t("en", "nav.breadcrumbLabel"));
+      const detailNavLabels = [
+        ...win.document.querySelectorAll("nav[aria-label], [role='navigation'][aria-label]"),
+      ].map((node) => node.getAttribute("aria-label"));
+      for (const label of [
+        t("en", "nav.primary"),
+        t("en", "nav.mobileNavigation"),
+        t("en", "nav.breadcrumbLabel"),
+      ]) {
+        expect(detailNavLabels).toContain(label);
+      }
+      expect(new Set(detailNavLabels).size).toBe(detailNavLabels.length);
     } finally {
       win.matchMedia = prevMatchMedia;
       if (prevPopState === undefined) delete scope.PopStateEvent;

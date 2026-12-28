@@ -93,6 +93,50 @@ describe("parseQualityMetrics", () => {
     }
   });
 
+  test("accepts optional B1 hotspot repo and bot identity fields while legacy payloads omit them", () => {
+    const enriched = structuredClone(VALID) as QualityMetrics & {
+      hotspot_files: Array<QualityMetrics["hotspot_files"][number] & { repo?: string | null }>;
+      by_bot: Array<
+        QualityMetrics["by_bot"][number] & {
+          bot_name?: string | null;
+          bot_workspace_name?: string | null;
+          bot_scope?: string | null;
+        }
+      >;
+    };
+    enriched.hotspot_files = [
+      { ...enriched.hotspot_files[0]!, repo: "acme/web" },
+      { ...enriched.hotspot_files[1]!, repo: null },
+    ];
+    enriched.by_bot = [
+      {
+        ...enriched.by_bot[0]!,
+        bot_name: "Review Bot",
+        bot_workspace_name: "Platform",
+        bot_scope: "workspace",
+      },
+      { ...enriched.by_bot[1]!, bot_name: null, bot_workspace_name: null, bot_scope: null },
+    ];
+    expect(parseQualityMetrics(enriched)).toEqual(enriched);
+
+    const legacy = parseQualityMetrics(structuredClone(VALID));
+    expect(legacy).toEqual(VALID);
+    expect(legacy?.hotspot_files[0]?.repo).toBeUndefined();
+    expect(legacy?.by_bot[0]?.bot_name).toBeUndefined();
+    expect(legacy?.by_bot[0]?.bot_workspace_name).toBeUndefined();
+    expect(legacy?.by_bot[0]?.bot_scope).toBeUndefined();
+  });
+
+  test("rejects non-string B1 fields rather than dropping the quality section", () => {
+    const badRepo = structuredClone(VALID) as Record<string, unknown>;
+    badRepo.hotspot_files = [{ file_path: "src/a.ts", total: 1, addressed: 1, open: 0, repo: 42 }];
+    expect(parseQualityMetrics(badRepo)).toBeNull();
+
+    const badBot = structuredClone(VALID);
+    (badBot.by_bot[0] as Record<string, unknown>).bot_name = 42;
+    expect(parseQualityMetrics(badBot)).toBeNull();
+  });
+
   test("rejects non-record and non-finite top-level values without throwing", () => {
     for (const bad of [null, undefined, 42, "quality", [], {}, NaN]) {
       expect(parseQualityMetrics(bad)).toBeNull();

@@ -164,6 +164,61 @@ describe("measured-width pin (v0.3.4 — true-size chart rendering)", () => {
       globalThis.ResizeObserver = original;
     }
   });
+
+  test("TrendChart thins full-ISO M/D ticks to fit a narrow measured container without label collisions", async () => {
+    const original = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = StubResizeObserver as unknown as typeof ResizeObserver;
+    StubResizeObserver.instances = [];
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const isoPoints = Array.from({ length: 14 }, (_, index) => ({
+      week: `2026-12-${String(index + 1).padStart(2, "0")}T00:00:00Z`,
+      reviews: 2 + index,
+      findings: 1 + index,
+    }));
+    const tickValues = () =>
+      [...container.querySelectorAll(".recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value")].map(
+        (el) => ({ text: el.textContent ?? "", x: Number(el.getAttribute("x")) }),
+      );
+    try {
+      await act(async () =>
+        root.render(
+          createElement(TrendChart, {
+            points: isoPoints,
+            seriesLabels: { reviews: "Reviews", findings: "Findings" },
+            ariaLabel: "Narrow trend",
+          }),
+        ),
+      );
+      const wideTicks = tickValues();
+      expect(wideTicks.length).toBe(7);
+      expect(wideTicks.map((tick) => tick.text)).toEqual(["12/1", "12/3", "12/5", "12/7", "12/9", "12/11", "12/13"]);
+
+      // Fixed >8 -> interval 1 would keep 7 ticks here; measured 200 px must widen to interval 2 (5 ticks).
+      const narrowWidth = 200;
+      await act(async () => {
+        for (const stub of StubResizeObserver.instances) {
+          stub.callback([{ contentRect: { width: narrowWidth, height: 166 } } as ResizeObserverEntry], stub);
+        }
+        await Bun.sleep(30);
+      });
+      const narrowTicks = tickValues();
+      expect(narrowTicks.map((tick) => tick.text)).toEqual(["12/1", "12/4", "12/7", "12/10", "12/13"]);
+      expect(narrowTicks.length).toBeLessThan(wideTicks.length);
+      for (let i = 0; i < narrowTicks.length; i += 1) {
+        const tick = narrowTicks[i]!;
+        expect(tick.text).toMatch(/^\d{1,2}\/\d{1,2}$/);
+        expect(tick.x - 16).toBeGreaterThanOrEqual(0);
+        expect(tick.x + 16).toBeLessThanOrEqual(narrowWidth - 8);
+        if (i > 0) expect(tick.x - narrowTicks[i - 1]!.x).toBeGreaterThanOrEqual(32);
+      }
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      globalThis.ResizeObserver = original;
+    }
+  });
 });
 
 const trendFixture = (overrides: Partial<InsightsSummary>): InsightsSummary => ({

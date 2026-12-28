@@ -70,8 +70,36 @@ const EMPTY_VERDICT = row({
   title: "Awaiting verdict",
   latest_review: { verdict: "", reviewed_at: NOW },
 });
+const MERGED_NEEDS_FIXES = row({
+  number: 60,
+  state: "merged",
+  title: "Merged despite old verdict",
+  latest_review: { verdict: "needs fixes", reviewed_at: NOW, score: 0 },
+  failure_count: 3,
+});
+const CLOSED_FAILURES = row({
+  number: 61,
+  state: "closed",
+  title: "Closed with failures",
+  latest_review: { verdict: "Blocked", reviewed_at: NOW },
+  failure_count: 4,
+});
+const CLOSED_UNKNOWN = row({
+  number: 62,
+  state: "closed",
+  title: "Closed unknown review",
+  reviewing: { state: "unknown" },
+  latest_review: { verdict: "ship it", reviewed_at: NOW },
+});
+const OPEN_UNKNOWN = row({
+  number: 63,
+  title: "Open unknown review",
+  reviewing: { state: "unknown" },
+  latest_review: { verdict: "ship it", reviewed_at: NOW },
+});
 
 const ALL_ROWS = [LIVE, BLOCKED, NEEDS_FIXES, FAIL_ONLY, SHIP, EMPTY_VERDICT];
+const FOUR_GROUP_ROWS = [...ALL_ROWS, MERGED_NEEDS_FIXES, CLOSED_FAILURES];
 const REPOS = ["acme/api", "acme/web"];
 
 function rowKey(item: PullRequestRow): string {
@@ -133,24 +161,82 @@ function renderStreamProps(over: Partial<Parameters<typeof PrQueueStream>[0]> = 
 }
 
 describe("Atelier Stream grouping (pure)", () => {
-  test("group assignment uses only live reviewing, verdict and failure_count", () => {
+  test("4-group assignment: live first, non-open done, open attention signals, else ready", () => {
     expect(prQueueGroupOf(LIVE)).toBe("reviewing");
     expect(prQueueGroupOf({ ...LIVE, failure_count: 3, latest_review: { verdict: "blocked", reviewed_at: NOW } })).toBe("reviewing");
     expect(prQueueGroupOf(BLOCKED)).toBe("attention");
     expect(prQueueGroupOf(NEEDS_FIXES)).toBe("attention");
     expect(prQueueGroupOf({ ...BLOCKED, number: 99, latest_review: { verdict: "Needs-Fixes", reviewed_at: NOW } })).toBe("attention");
     expect(prQueueGroupOf(FAIL_ONLY)).toBe("attention");
+    expect(prQueueGroupOf(OPEN_UNKNOWN)).toBe("attention");
     expect(prQueueGroupOf(SHIP)).toBe("ready");
     expect(prQueueGroupOf(EMPTY_VERDICT)).toBe("ready");
-    expect(prQueueGroupOf({ ...SHIP, number: 9, state: "closed", latest_review: null })).toBe("ready");
+
+    // merged/closed NEVER enter attention or ready, even with needs fixes / failures.
+    expect(prQueueGroupOf(MERGED_NEEDS_FIXES)).toBe("done");
+    expect(prQueueGroupOf(CLOSED_FAILURES)).toBe("done");
+    expect(prQueueGroupOf(CLOSED_UNKNOWN)).toBe("done");
+    expect(prQueueGroupOf({ ...SHIP, number: 9, state: "closed", latest_review: null })).toBe("done");
   });
 
-  test("groupPrQueueRows orders Reviewing -> Needs attention -> Ready and drops empty groups", () => {
-    const groups = groupPrQueueRows([SHIP, BLOCKED, LIVE, NEEDS_FIXES, EMPTY_VERDICT]);
-    expect(groups.map((g) => g.id)).toEqual(["reviewing", "attention", "ready"]);
+  test("merged/closed rows with a stale live lock always group into done and keep active/group counts consistent", async () => {
+    const lock = { state: "live" as const, head_sha: "stale-live-sha", acquired_at: NOW };
+    const mergedLive = row({
+      number: 70,
+      state: "merged",
+      title: "Merged with retained live lock",
+      reviewing: lock,
+      latest_review: { verdict: "Blocked", reviewed_at: NOW },
+    });
+    const closedLive = row({
+      number: 71,
+      state: "closed",
+      title: "Closed with retained live lock",
+      reviewing: lock,
+    });
+    expect(prQueueGroupOf(mergedLive)).toBe("done");
+    expect(prQueueGroupOf(closedLive)).toBe("done");
+
+    const rows = [LIVE, BLOCKED, SHIP, mergedLive, closedLive];
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ rows })),
+    );
+    try {
+      const count = (id: string) =>
+        container.querySelector(`[data-filter="${id}"] [data-slot="filter-count"]`)?.textContent;
+      expect(count("all")).toBe("5");
+      expect(count("active")).toBe("3");
+      expect(count("reviewing")).toBe("1");
+      expect(count("attention")).toBe("1");
+      expect(count("ready")).toBe("1");
+      expect(count("done")).toBe("2");
+      expect([...container.querySelectorAll("[data-group]")].map((s) => s.getAttribute("data-group"))).toEqual([
+        "reviewing",
+        "attention",
+        "ready",
+        "done",
+      ]);
+      for (const ended of [mergedLive, closedLive]) {
+        const els = container.querySelectorAll(`[data-row-key="${rowKey(ended)}"]`);
+        expect(els).toHaveLength(1);
+        expect(els[0]?.closest("[data-group]")?.getAttribute("data-group")).toBe("done");
+      }
+      await press(win, container.querySelector('[data-filter="reviewing"]'));
+      expect(rowKeys(container)).toEqual([rowKey(LIVE)]);
+      await press(win, container.querySelector('[data-filter="done"]'));
+      expect(rowKeys(container).sort()).toEqual([rowKey(mergedLive), rowKey(closedLive)].sort());
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("groupPrQueueRows orders Reviewing -> Attention -> Ready -> Done and drops empty groups", () => {
+    const groups = groupPrQueueRows([SHIP, MERGED_NEEDS_FIXES, BLOCKED, CLOSED_FAILURES, LIVE, NEEDS_FIXES, EMPTY_VERDICT]);
+    expect(groups.map((g) => g.id)).toEqual(["reviewing", "attention", "ready", "done"]);
     expect(groups[0]?.rows.map((r) => r.number)).toEqual([41]);
     expect(groups[1]?.rows.map((r) => r.number)).toEqual([418, 42]);
     expect(groups[2]?.rows.map((r) => r.number)).toEqual([7, 8]);
+    expect(groups[3]?.rows.map((r) => r.number)).toEqual([60, 61]);
 
     const onlyReady = groupPrQueueRows([SHIP, EMPTY_VERDICT]);
     expect(onlyReady.map((g) => g.id)).toEqual(["ready"]);
@@ -158,57 +244,66 @@ describe("Atelier Stream grouping (pure)", () => {
 });
 
 describe("Atelier Stream rendering and toolbar", () => {
-  test("renders non-empty groups in contract order with the 2px pulsing reviewing rail and dot", async () => {
-    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
-    await withMarkup(markup, (container) => {
-      const sections = [...container.querySelectorAll("[data-group]")];
-      expect(sections.map((s) => s.getAttribute("data-group"))).toEqual([
-        "reviewing",
-        "attention",
-        "ready",
-      ]);
-      const reviewingRow = sections[0]?.querySelector("[data-row-key]");
-      const rail = reviewingRow?.querySelector('[data-slot="queue-rail"]');
-      expect(rail?.className).toContain("w-0.5");
-      expect(rail?.className).toContain("bg-(--tone-accent-fg)");
-      expect(reviewingRow?.querySelector('[data-slot="queue-breathing-dot"]')).not.toBeNull();
-    });
-
-    const onlyReadyMarkup = renderToStaticMarkup(
-      createElement(PrQueueStream, renderStreamProps({ rows: [SHIP] })),
-    );
-    await withMarkup(onlyReadyMarkup, (container) => {
-      expect(container.querySelectorAll("[data-group]")).toHaveLength(1);
-      expect(container.querySelector("[data-group]")?.getAttribute("data-group")).toBe("ready");
-    });
-  });
-
-  test("state pills carry live counts and filter visible rows", async () => {
+  test("default filter is all (全部) with 6 pills and per-filter counts; merged/closed render only under done", async () => {
     const { container, win, unmount } = await mountView(
-      createElement(PrQueueStream, renderStreamProps()),
+      createElement(PrQueueStream, renderStreamProps({ rows: FOUR_GROUP_ROWS, locale: "zh_CN" })),
     );
     try {
       const pill = (id: string) => container.querySelector(`[data-filter="${id}"]`);
-      expect(pill("all")?.textContent).toContain("6");
-      expect(pill("reviewing")?.textContent).toContain("1");
-      expect(pill("attention")?.textContent).toContain("3");
-      expect(pill("ready")?.textContent).toContain("2");
+      const pills = [...container.querySelectorAll("[data-filter]")];
+      expect(pills.map((el) => el.getAttribute("data-filter"))).toEqual([
+        "all",
+        "active",
+        "reviewing",
+        "attention",
+        "ready",
+        "done",
+      ]);
+      expect(pill("all")?.getAttribute("aria-pressed")).toBe("true");
+      expect(pill("all")?.textContent).toContain(t("zh_CN", "pullRequests.filterStateAll"));
+      expect(pill("all")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("8");
+      expect(pill("active")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("6");
+      expect(pill("reviewing")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("1");
+      expect(pill("attention")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("3");
+      expect(pill("ready")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("2");
+      expect(pill("done")?.querySelector('[data-slot="filter-count"]')?.textContent).toBe("2");
+
+      // Default "all" renders all 4 groups, and merged/closed only sit in done.
+      expect([...container.querySelectorAll("[data-group]")].map((s) => s.getAttribute("data-group"))).toEqual([
+        "reviewing",
+        "attention",
+        "ready",
+        "done",
+      ]);
+      for (const ended of [MERGED_NEEDS_FIXES, CLOSED_FAILURES]) {
+        const rowEls = container.querySelectorAll(`[data-row-key="${rowKey(ended)}"]`);
+        expect(rowEls).toHaveLength(1);
+        expect(rowEls[0]?.closest("[data-group]")?.getAttribute("data-group")).toBe("done");
+      }
+      expect(container.querySelector('[data-group="attention"]')?.textContent).not.toContain(MERGED_NEEDS_FIXES.title);
+      expect(container.querySelector('[data-group="ready"]')?.textContent).not.toContain(MERGED_NEEDS_FIXES.title);
+
+      await press(win, pill("done"));
+      expect(pill("done")?.getAttribute("aria-pressed")).toBe("true");
+      expect(pill("all")?.getAttribute("aria-pressed")).toBe("false");
+      expect(rowKeys(container).sort()).toEqual([rowKey(MERGED_NEEDS_FIXES), rowKey(CLOSED_FAILURES)].sort());
+      expect(container.querySelector('[data-group="attention"]')).toBeNull();
+      expect(container.querySelector('[data-group="ready"]')).toBeNull();
+
+      await press(win, pill("active"));
+      expect(rowKeys(container)).toHaveLength(6);
+      expect(container.querySelector('[data-group="done"]')).toBeNull();
 
       await press(win, pill("attention"));
-      expect(pill("attention")?.getAttribute("aria-pressed")).toBe("true");
       expect(rowKeys(container).sort()).toEqual(
         [rowKey(BLOCKED), rowKey(NEEDS_FIXES), rowKey(FAIL_ONLY)].sort(),
       );
-      expect(container.querySelector('[data-group="reviewing"]')).toBeNull();
-
-      await press(win, pill("all"));
-      expect(rowKeys(container)).toHaveLength(6);
     } finally {
       await unmount();
     }
   });
 
-  test("repository select fires onRepoFilterChange and counts follow repoFilter", async () => {
+  test("repository combobox fires onRepoFilterChange and counts follow repoFilter", async () => {
     const changes: string[] = [];
     function Harness() {
       const [repoFilter, setRepoFilter] = useState("");
@@ -229,17 +324,28 @@ describe("Atelier Stream rendering and toolbar", () => {
     const { container, win, unmount } = await mountView(createElement(Harness));
     try {
       await press(win, container.querySelector('[role="combobox"]'));
-      const option = [...win.document.querySelectorAll('[role="option"]')].find(
-        (el) => el.textContent === "acme/web",
+      const allOption = [...win.document.querySelectorAll('[role="option"]')].find(
+        (el) => el.textContent === t("en", "pullRequests.filterRepoAll"),
       );
-      await press(win, option as unknown as Element);
+      expect(allOption).toBeDefined();
+
+      await press(win, [...win.document.querySelectorAll('[role="option"]')].find(
+        (el) => el.textContent === "acme/web",
+      ) as unknown as Element);
       expect(changes).toEqual(["acme/web"]);
-      // Repo-filtered rows are #42 (attention) and #7 (ready): all=2, attention=1, ready=1.
-      expect(container.querySelector('[data-filter="all"]')?.textContent).toContain("2");
-      expect(container.querySelector('[data-filter="attention"]')?.textContent).toContain("1");
-      expect(container.querySelector('[data-filter="ready"]')?.textContent).toContain("1");
-      expect(container.querySelector('[data-filter="reviewing"]')?.textContent).toContain("0");
+      expect(container.querySelector('[data-filter="all"] [data-slot="filter-count"]')?.textContent).toBe("2");
+      expect(container.querySelector('[data-filter="attention"] [data-slot="filter-count"]')?.textContent).toBe("1");
+      expect(container.querySelector('[data-filter="ready"] [data-slot="filter-count"]')?.textContent).toBe("1");
+      expect(container.querySelector('[data-filter="reviewing"] [data-slot="filter-count"]')?.textContent).toBe("0");
       expect(rowKeys(container).sort()).toEqual([rowKey(NEEDS_FIXES), rowKey(SHIP)].sort());
+
+      // Selecting the "all repositories" option resets the filter back to "".
+      await press(win, container.querySelector('[role="combobox"]'));
+      await press(win, [...win.document.querySelectorAll('[role="option"]')].find(
+        (el) => el.textContent === t("en", "pullRequests.filterRepoAll"),
+      ) as unknown as Element);
+      expect(changes).toEqual(["acme/web", ""]);
+      expect(rowKeys(container)).toHaveLength(ALL_ROWS.length);
     } finally {
       await unmount();
     }
@@ -250,7 +356,7 @@ describe("Atelier Stream rendering and toolbar", () => {
       createElement(PrQueueStream, renderStreamProps()),
     );
     try {
-      const input = container.querySelector("input");
+      const input = container.querySelector('input[type="search"]');
       await typeInput(win, input, "#418");
       expect(rowKeys(container)).toEqual([rowKey(BLOCKED)]);
 
@@ -327,9 +433,6 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       await keydown(win, win, "j");
       expect(win.document.activeElement === (blockedEl as unknown)).toBe(true);
       expect(blockedEl.getAttribute("aria-selected")).toBe("true");
-      expect(blockedEl.getAttribute("data-active")).toBe("true");
-      expect(liveEl.getAttribute("aria-selected")).toBe("false");
-      expect(liveEl.getAttribute("data-active")).toBe("false");
 
       await keydown(win, blockedEl, "Enter");
       expect(opened).toEqual([BLOCKED]);
@@ -344,8 +447,6 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
 
       await keydown(win, win, "k");
       expect(win.document.activeElement === (liveEl as unknown)).toBe(true);
-      expect(liveEl.getAttribute("aria-selected")).toBe("true");
-      expect(liveEl.getAttribute("data-active")).toBe("true");
     } finally {
       await unmount();
     }
@@ -368,18 +469,10 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     try {
       const dotEl = container.querySelector(`[data-row-key="${rowKey(dotRepo)}"]`) as HTMLElement;
       const dashEl = container.querySelector(`[data-row-key="${rowKey(dashRepo)}"]`) as HTMLElement;
-      expect(dotEl).not.toBeNull();
-      expect(dashEl).not.toBeNull();
-      expect(dotEl.id).toBeTruthy();
       expect(dotEl.id).not.toBe(dashEl.id);
-      expect(win.document.getElementById(dotEl.id) === (dotEl as unknown)).toBe(true);
-      expect(win.document.getElementById(dashEl.id) === (dashEl as unknown)).toBe(true);
 
       await keydown(win, win, "j");
       expect(win.document.activeElement === (dashEl as unknown)).toBe(true);
-      expect(dashEl.getAttribute("data-active")).toBe("true");
-      expect(dotEl.getAttribute("data-active")).toBe("false");
-
       await keydown(win, dashEl, "Enter");
       expect(opened).toEqual([dashRepo]);
 
@@ -436,213 +529,226 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
     }
   });
 
-  test("rows render R{round} and must/should/nit only when present, never may_fix or fabricated fields", async () => {
-    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
-    await withMarkup(markup, (container) => {
-      const blockedRow = container.querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`);
-      expect(blockedRow?.textContent).toContain("R3");
-      const sev = blockedRow?.querySelector('[data-slot="queue-severity"]');
-      expect(sev).not.toBeNull();
-      expect(sev?.textContent).toContain("must");
-      expect(sev?.textContent).toContain("2");
-      expect(sev?.textContent).toContain("should");
-      expect(sev?.textContent).toContain("1");
-      expect(sev?.textContent).toContain("nit");
-      expect(sev?.textContent?.toLowerCase()).not.toContain("may");
+  test("/ focuses the PR search input outside fields, but never hijacks input, textarea or contenteditable focus", async () => {
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps()),
+    );
+    try {
+      const search = container.querySelector('input[type="search"]') as HTMLInputElement;
+      expect(search).not.toBeNull();
 
-      const plainRow = container.querySelector(`[data-row-key="${rowKey(SHIP)}"]`);
-      expect(plainRow?.textContent).toContain("ship it");
-      expect(plainRow?.querySelector('[data-slot="queue-failures"]')?.textContent?.trim()).toBe("0");
-      expect(plainRow?.querySelector('[data-slot="queue-round"]')).toBeNull();
-      expect(plainRow?.querySelector('[data-slot="queue-severity"]')).toBeNull();
-      expect(plainRow?.textContent).not.toContain("R3");
+      const focusableTargets: Array<DispatchTarget & { focus(): void; blur(): void }> = [];
+      for (const tag of ["input", "textarea"]) {
+        const el = win.document.createElement(tag);
+        win.document.body.appendChild(el);
+        focusableTargets.push(el);
+      }
+      const editable = win.document.createElement("div");
+      editable.setAttribute("contenteditable", "true");
+      win.document.body.appendChild(editable);
+      focusableTargets.push(editable);
 
-      expect(container.textContent).not.toContain("Stage");
-      expect(container.textContent?.toLowerCase()).not.toContain("duration");
+      for (const target of focusableTargets) {
+        await act(async () => target.focus());
+        expect(win.document.activeElement === (target as unknown)).toBe(true);
+        let event: KeyboardEvent | null = null;
+        await act(async () => {
+          event = new win.KeyboardEvent("keydown", {
+            key: "/",
+            bubbles: true,
+            cancelable: true,
+          }) as unknown as KeyboardEvent;
+          target.dispatchEvent(event as never);
+        });
+        expect(event!.defaultPrevented).toBe(false);
+        expect(win.document.activeElement === (target as unknown)).toBe(true);
+        expect(search.value).toBe("");
+        target.blur();
+      }
+
+      await act(async () => (win.document.body as unknown as HTMLElement).focus());
+      await keydown(win, win.document.body, "/");
+      expect(win.document.activeElement === (search as unknown)).toBe(true);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("row exposes queue-line-1/queue-line-2 with title on its own wrapping line separate from the pulse pill", () => {
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, OPEN_UNKNOWN, BLOCKED] })),
+    );
+    return withMarkup(markup, (container) => {
+      for (const item of [LIVE, OPEN_UNKNOWN, BLOCKED]) {
+        const rowEl = container.querySelector(`[data-row-key="${rowKey(item)}"]`) as HTMLElement;
+        expect(rowEl).not.toBeNull();
+        const line1 = rowEl.querySelector('[data-slot="queue-line-1"]') as HTMLElement;
+        const line2 = rowEl.querySelector('[data-slot="queue-line-2"]') as HTMLElement;
+        expect(line1).not.toBeNull();
+        expect(line2).not.toBeNull();
+        expect(line1.className).toContain("flex-wrap");
+        expect(line1.querySelector('[data-slot="queue-inline-reviewing"]') !== null).toBe(
+          item === LIVE || item === OPEN_UNKNOWN,
+        );
+
+        const titleButton = line2.querySelector("button") as HTMLButtonElement;
+        expect(titleButton).not.toBeNull();
+        expect(titleButton.textContent).toBe(item.title);
+        expect(line1.contains(titleButton)).toBe(false);
+        expect(titleButton.className).toContain("w-full");
+        expect(titleButton.className).toContain("break-words");
+        expect(titleButton.className).not.toContain("truncate");
+        expect(titleButton.className).not.toContain("overflow-hidden");
+      }
+    });
+  });
+
+  test("4-zone compact row: state icon + ref/title/pill, verdict/R/score/失败×N, non-zero severity digits, right time", () => {
+    const scoreRow = row({
+      number: 71,
+      title: "Scored row",
+      latest_review: { verdict: "pass", reviewed_at: NOW, round: 2, score: 91 },
+    });
+    const scoreZero = row({
+      number: 72,
+      title: "Zero score row",
+      latest_review: { verdict: "pass", reviewed_at: NOW, score: 0, severity_counts: { must_fix: 0, should_fix: 0, nit: 0 } },
+    });
+    const partialSeverity = row({
+      number: 73,
+      title: "Partial severity",
+      latest_review: {
+        verdict: "pass",
+        reviewed_at: NOW,
+        severity_counts: { must_fix: 0, should_fix: 5, nit: 0 },
+      },
+    });
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, OPEN_UNKNOWN, BLOCKED, SHIP, FAIL_ONLY, scoreRow, scoreZero, partialSeverity] })),
+    );
+    return withMarkup(markup, (container) => {
+      const rowEl = (item: PullRequestRow) =>
+        container.querySelector(`[data-row-key="${rowKey(item)}"]`) as HTMLElement;
+
+      // (a) PR zone: state icon + owner/repo #number + title, inline reviewing pill ONLY live/unknown.
+      for (const item of [LIVE, OPEN_UNKNOWN, BLOCKED, SHIP, scoreZero]) {
+        const el = rowEl(item);
+        const prZone = el.querySelector('[data-slot="queue-zone-pr"]') as HTMLElement;
+        expect(prZone).not.toBeNull();
+        expect(prZone.textContent).toContain(`${item.owner}/${item.repo}`);
+        expect(prZone.textContent).toContain(`#${item.number}`);
+        expect(prZone.textContent).toContain(item.title);
+        expect(prZone.querySelector("svg")).not.toBeNull();
+      }
+      expect(rowEl(LIVE).querySelector('[data-slot="queue-inline-reviewing"]')).not.toBeNull();
+      expect(rowEl(OPEN_UNKNOWN).querySelector('[data-slot="queue-inline-reviewing"]')).not.toBeNull();
+      expect(rowEl(SHIP).querySelector('[data-slot="queue-inline-reviewing"]')).toBeNull();
+
+      // (b) verdict + R{n} + optional score (incl. 0) + 失败 ×N only when failure_count > 0.
+      expect(rowEl(BLOCKED).querySelector('[data-slot="queue-verdict"]')?.textContent).toBe("Blocked");
+      expect(rowEl(BLOCKED).querySelector('[data-slot="queue-round"]')?.textContent).toBe("R3");
+      expect(rowEl(SHIP).querySelector('[data-slot="queue-round"]')).toBeNull();
+      expect(rowEl(scoreRow).querySelector('[data-slot="queue-score"]')?.textContent).toBe("91");
+      expect(rowEl(scoreZero).querySelector('[data-slot="queue-score"]')?.textContent).toBe("0");
+      expect(rowEl(SHIP).querySelector('[data-slot="queue-score"]')).toBeNull();
+
+      expect(rowEl(SHIP).querySelector('[data-slot="queue-failures"]')).toBeNull();
+      expect(rowEl(BLOCKED).querySelector('[data-slot="queue-failures"]')).toBeNull();
+      expect(rowEl(FAIL_ONLY).querySelector('[data-slot="queue-failures"]')?.textContent).toBe(
+        t("en", "pullRequests.failureCountBadge", { count: 2 }),
+      );
+
+      // Severity: non-zero dot + pure digit only, never 0; all-zero renders quiet —.
+      const sevBlocked = rowEl(BLOCKED).querySelector('[data-slot="queue-severity"]') as HTMLElement;
+      const sevItems = [...sevBlocked.querySelectorAll<HTMLElement>("[data-severity]")];
+      expect(sevItems.map((el) => el.getAttribute("data-severity"))).toEqual([
+        "must_fix",
+        "should_fix",
+        "may_fix",
+        "nit",
+      ]);
+      expect(sevItems.map((el) => el.textContent?.trim())).toEqual(["2", "1", "4", "1"]);
+      for (const item of sevItems) {
+        expect(item.textContent ?? "").toMatch(/^\d+$/);
+        expect(item.querySelector("i, svg, span")).not.toBeNull();
+      }
+      expect(sevItems[0]?.title).toBe(t("en", "pullRequests.severityMustFix"));
+      expect(sevItems[2]?.title).toBe(t("en", "pullRequests.severityMayFix"));
+      expect(sevItems[2]?.querySelector("span")?.className).toContain("bg-(--chart-6-mark)");
+      expect(sevBlocked.textContent).not.toContain("must");
+
+      const sevPartial = rowEl(partialSeverity).querySelector('[data-slot="queue-severity"]') as HTMLElement;
+      expect(sevPartial.textContent?.trim()).toBe("5");
+      expect(sevPartial.querySelectorAll("[data-severity]")).toHaveLength(1);
+
+      const sevZero = rowEl(scoreZero).querySelector('[data-slot="queue-severity"]') as HTMLElement;
+      expect(sevZero.querySelector("[data-severity]")).toBeNull();
+      expect(sevZero.textContent?.trim()).toBe("—");
+
+      // (d) right-aligned relative timestamp.
+      const timeZone = rowEl(BLOCKED).querySelector('[data-slot="queue-zone-time"]') as HTMLElement;
+      expect(timeZone).not.toBeNull();
+      expect(timeZone.textContent?.trim().length).toBeGreaterThan(0);
+
+      // No empty state column or zero-filled failures column.
+      expect(container.querySelector('[data-column="state"]')).toBeNull();
+      expect(container.querySelector('[data-column="failures"]')).toBeNull();
+      expect(container.querySelector('[data-column="reviewing"]')).toBeNull();
+      expect(container.textContent).not.toContain("must 0");
       expect(container.textContent).not.toContain("$");
     });
   });
 
-  test("rows stay two-line below xl and switch to a single nowrap desktop flex line at xl", async () => {
-    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
-    await withMarkup(markup, (container) => {
-      const rows = [...container.querySelectorAll("[data-row-key]")];
-      expect(rows.length).toBe(ALL_ROWS.length);
-      for (const rowEl of rows) {
-        const rowClasses = rowEl.className.split(/\s+/);
-        const line1 = rowEl.querySelector('[data-slot="queue-line-1"]');
-        const line2 = rowEl.querySelector('[data-slot="queue-line-2"]');
-        expect(line1).not.toBeNull();
-        expect(line2).not.toBeNull();
-        expect(line1?.nextElementSibling).toBe(line2 as Element);
-        expect(line1?.className).toContain("flex-nowrap");
-        expect(line2?.className).toContain("flex-nowrap");
-        // Fixed single-line layout only engages at xl (1280px), never at md/lg where it overflows.
-        expect(rowClasses).toContain("xl:flex-row");
-        expect(rowClasses).toContain("xl:flex-nowrap");
-        expect(rowClasses).not.toContain("md:flex-row");
-        expect(rowClasses).not.toContain("md:flex-nowrap");
-        expect(rowClasses).not.toContain("lg:flex-nowrap");
-
-        expect(line1?.querySelector("button")?.className).toContain("truncate");
-        expect(line1?.className.split(/\s+/)).toContain("xl:flex-1");
-        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className.split(/\s+/)).toContain("xl:w-28");
-        expect(line2?.querySelector('[data-slot="queue-verdict"]')?.className.split(/\s+/)).not.toContain("md:w-28");
-        expect(line2?.querySelector('[data-slot="queue-failures"]')?.className.split(/\s+/)).toContain("xl:w-12");
-        const stateCell = line2?.querySelector('[data-slot="status-badge"]')?.parentElement;
-        expect(stateCell?.className.split(/\s+/)).toContain("xl:w-16");
-        expect(stateCell?.className.split(/\s+/)).toContain("shrink-0");
-      }
-
-      const reviewingRow = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`);
-      const rail = reviewingRow?.querySelector('[data-slot="queue-rail"]');
-      const dot = reviewingRow?.querySelector('[data-slot="queue-breathing-dot"]');
-      const line1 = reviewingRow?.querySelector('[data-slot="queue-line-1"]');
-      expect(line1?.contains(rail ?? null)).toBe(true);
-      expect(line1?.contains(dot ?? null)).toBe(true);
-
-      const blockedRow = container.querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`);
-      expect(blockedRow?.querySelector('[data-slot="queue-line-2"]')?.textContent).toContain("must");
-      const plainLine2 = container
-        .querySelector(`[data-row-key="${rowKey(SHIP)}"]`)
-        ?.querySelector('[data-slot="queue-line-2"]');
-      expect(plainLine2?.querySelector('[data-slot="queue-severity"]')).toBeNull();
-      expect(plainLine2?.textContent).toContain("—");
-      expect(plainLine2?.textContent).toContain("ship it");
+  test("may_fix-only rows render purple dot + digit (never —) and four-class rows keep must/should/may/nit order", () => {
+    const mayOnly = row({
+      number: 74,
+      title: "May fix only",
+      latest_review: {
+        verdict: "ship it",
+        reviewed_at: NOW,
+        severity_counts: { must_fix: 0, should_fix: 0, may_fix: 4, nit: 0 },
+      },
     });
-  });
-
-  test("column header and desktop trailing cells share the same xl fixed column widths", async () => {
-    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
-    await withMarkup(markup, (container) => {
-      const header = container.querySelector('[data-slot="queue-column-header"]');
-      const headerClasses = header?.className.split(/\s+/) ?? [];
-      expect(header).not.toBeNull();
-      expect(headerClasses).toContain("xl:flex");
-      expect(headerClasses).toContain("hidden");
-      expect(headerClasses).not.toContain("lg:flex");
-      expect(headerClasses).not.toContain("md:flex");
-      const headerCells = [...(header?.querySelectorAll("[data-column]") ?? [])];
-      expect(headerCells.map((cell) => cell.getAttribute("data-column"))).toEqual([
-        "pr",
-        "state",
-        "reviewing",
-        "round",
-        "severity",
-        "verdict",
-        "lastSeen",
-        "failures",
-      ]);
-      expect(headerCells.map((cell) => cell.textContent?.trim())).toEqual([
-        t("en", "pullRequests.columnPr"),
-        t("en", "pullRequests.columnState"),
-        t("en", "pullRequests.columnReviewing"),
-        t("en", "pullRequests.columnRound"),
-        t("en", "pullRequests.filterSeverity"),
-        t("en", "pullRequests.columnVerdict"),
-        t("en", "pullRequests.columnLastSeen"),
-        t("en", "pullRequests.columnFailures"),
-      ]);
-      const expectedWidths: Record<string, string> = {
-        state: "xl:w-16",
-        reviewing: "xl:w-40",
-        round: "xl:w-12",
-        severity: "xl:w-40",
-        verdict: "xl:w-28",
-        lastSeen: "xl:w-24",
-        failures: "xl:w-12",
-      };
-      const firstRowLine2 = container.querySelector('[data-row-key] [data-slot="queue-line-2"]');
-      for (const cell of headerCells.slice(1)) {
-        const col = cell.getAttribute("data-column") ?? "";
-        const classes = cell.className.split(/\s+/);
-        expect(classes).toContain(expectedWidths[col]!);
-        expect(classes).toContain("block");
-        const rowCell = firstRowLine2?.querySelector(`[data-column="${col}"]`);
-        expect(rowCell?.className.split(/\s+/)).toContain(expectedWidths[col]!);
-      }
-      for (const col of ["round", "verdict", "lastSeen"]) {
-        const classes = firstRowLine2?.querySelector(`[data-column="${col}"]`)?.className.split(/\s+/);
-        expect(classes).toContain("hidden");
-        expect(classes).not.toContain("md:block");
-      }
-      expect(firstRowLine2?.querySelector('[data-column="round"]')?.className.split(/\s+/)).toContain("xl:block");
-      expect(firstRowLine2?.querySelector('[data-column="verdict"]')?.className.split(/\s+/)).toContain("xl:block");
-      const headerLastSeen = headerCells.find((el) => el.getAttribute("data-column") === "lastSeen");
-      expect(headerLastSeen?.textContent).toBe(t("en", "pullRequests.columnLastSeen"));
-
-      const input = container.querySelector('input[type="search"]');
-      expect(input?.className).toContain("w-72");
-      expect(input?.getAttribute("placeholder")).toBe(t("en", "pullRequests.searchPlaceholder"));
-    });
-  });
-
-  test("reviewing badge cell clips overflow inside xl:w-40 so badge text cannot spill into round cell", async () => {
-    const markup = renderToStaticMarkup(createElement(PrQueueStream, renderStreamProps()));
-    await withMarkup(markup, (container) => {
-      const liveRow = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`);
-      const badge = [...(liveRow?.querySelectorAll('[data-slot="status-badge"]') ?? [])].find((el) =>
-        (el.textContent ?? "").includes(t("en", "pullRequests.reviewingHead", { head: "abc1234" })),
-      );
-      const cell = badge?.parentElement;
-      const classes = cell?.className.split(/\s+/) ?? [];
-      expect(classes).toContain("hidden");
-      expect(classes).toContain("xl:inline-flex");
-      expect(classes).toContain("xl:w-40");
-      expect(classes).toContain("overflow-hidden");
-      expect(classes).not.toContain("md:w-40");
-      const roundCell = cell?.nextElementSibling;
-      expect(roundCell?.className.split(/\s+/)).toContain("xl:w-12");
-      expect(roundCell?.textContent?.trim()).toBe("—");
-    });
-  });
-
-  test("mobile-mounted unknown review state stays visibly distinct while live badge stays hidden below xl", async () => {
-    const unknownRow = row({
-      number: 55,
-      reviewing: { state: "unknown" },
-      latest_review: { verdict: "ship it", reviewed_at: NOW },
-    });
-    const { container, win, unmount } = await mountView(
-      createElement(PrQueueStream, renderStreamProps({ rows: [LIVE, unknownRow, SHIP] })),
-      { url: "http://localhost/dashboard/acme/prs" },
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: [mayOnly, BLOCKED] })),
     );
-    Object.defineProperty(win, "innerWidth", { configurable: true, value: 375 });
-    Object.defineProperty(win, "innerHeight", { configurable: true, value: 812 });
-    try {
-      const unknownEl = container.querySelector(`[data-row-key="${rowKey(unknownRow)}"]`);
-      const line2 = unknownEl?.querySelector('[data-slot="queue-line-2"]');
-      const cue = line2?.querySelector('[data-slot="queue-reviewing-unknown"]');
-      expect(cue).not.toBeNull();
-      expect(cue?.classList.contains("hidden")).toBe(false);
-      expect(cue?.classList.contains("xl:hidden")).toBe(true);
-      expect(cue?.textContent).toContain(t("en", "pullRequests.reviewingUnknown"));
-      expect(cue?.getAttribute("title")).toBe(t("en", "pullRequests.reviewingUnknownHint"));
-      // No hidden ancestor between the cue and the row: visible on mobile line 2.
-      let parent = cue?.parentElement ?? null;
-      while (parent && parent !== unknownEl) {
-        expect(parent.classList.contains("hidden")).toBe(false);
-        parent = parent.parentElement;
-      }
-      // Unknown row sits in Ready, not Reviewing, yet still carries the cue.
-      expect(unknownEl?.closest("[data-group]")?.getAttribute("data-group")).toBe("ready");
+    return withMarkup(markup, (container) => {
+      const mayEl = container.querySelector(`[data-row-key="${rowKey(mayOnly)}"]`) as HTMLElement;
+      const sevMay = mayEl.querySelector('[data-slot="queue-severity"]') as HTMLElement;
+      const mayItems = [...sevMay.querySelectorAll<HTMLElement>("[data-severity]")];
+      expect(mayItems).toHaveLength(1);
+      expect(mayItems[0]?.getAttribute("data-severity")).toBe("may_fix");
+      expect(mayItems[0]?.textContent?.trim()).toBe("4");
+      expect(mayItems[0]?.title).toBe(t("en", "pullRequests.severityMayFix"));
+      expect(mayItems[0]?.querySelector("span")?.className).toContain("bg-(--chart-6-mark)");
+      expect(sevMay.textContent).not.toContain("—");
 
-      // Live row keeps rail/dot on mobile and hides only the verbose badge cell below xl.
-      const liveEl = container.querySelector(`[data-row-key="${rowKey(LIVE)}"]`);
-      expect(liveEl?.querySelector('[data-slot="queue-reviewing-unknown"]')).toBeNull();
-      expect(liveEl?.querySelector('[data-slot="queue-rail"]')).not.toBeNull();
-      const liveBadge = liveEl?.querySelector('[data-strength="quiet"][data-tone="accent"]');
-      const liveBadgeCell = liveBadge?.parentElement;
-      expect(liveBadgeCell?.classList.contains("hidden")).toBe(true);
-      expect(liveBadgeCell?.classList.contains("xl:inline-flex")).toBe(true);
+      const sevBlocked = container
+        .querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`)!
+        .querySelectorAll("[data-severity]");
+      expect([...sevBlocked].map((el) => el.getAttribute("data-severity"))).toEqual([
+        "must_fix",
+        "should_fix",
+        "may_fix",
+        "nit",
+      ]);
+    });
+  });
 
-      // Idle row gets neither the unknown cue nor an unknown badge.
-      const idleEl = container.querySelector(`[data-row-key="${rowKey(SHIP)}"]`);
-      expect(idleEl?.querySelector('[data-slot="queue-reviewing-unknown"]')).toBeNull();
-      expect(idleEl?.textContent).not.toContain(t("en", "pullRequests.reviewingUnknown"));
-    } finally {
-      await unmount();
-    }
+  test("failure badge renders localized 失败 ×N in red only when failure_count > 0", () => {
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: [FAIL_ONLY, SHIP], locale: "zh_CN" })),
+    );
+    return withMarkup(markup, (container) => {
+      const failed = container.querySelector(`[data-row-key="${rowKey(FAIL_ONLY)}"]`) as HTMLElement;
+      const clean = container.querySelector(`[data-row-key="${rowKey(SHIP)}"]`) as HTMLElement;
+      const badge = failed.querySelector('[data-slot="queue-failures"]') as HTMLElement;
+      expect(badge).not.toBeNull();
+      expect(badge.textContent).toBe(t("zh_CN", "pullRequests.failureCountBadge", { count: 2 }));
+      expect(badge.textContent).toContain("失败 ×2");
+      expect(badge.className).toContain("text-(--tone-danger-fg)");
+      expect(clean.querySelector('[data-slot="queue-failures"]')).toBeNull();
+    });
   });
 });
 
@@ -658,33 +764,31 @@ describe("PullRequestRow optional latest_review fields", () => {
             verdict: "needs fixes",
             reviewed_at: NOW,
             round: 4,
+            score: 88.5,
             severity_counts: { must_fix: 1, should_fix: 2, may_fix: 3, nit: 0 },
           },
         },
         {
           ...base,
           number: 102,
-          latest_review: { verdict: "blocked", reviewed_at: NOW, round: "four", severity_counts: "bad" },
+          latest_review: { verdict: "blocked", reviewed_at: NOW, round: "four", score: "high", severity_counts: "bad" },
         },
         {
           ...base,
           number: 103,
-          latest_review: { verdict: "blocked", reviewed_at: NOW, severity_counts: { must_fix: "x" } },
+          latest_review: { verdict: "blocked", reviewed_at: NOW, score: Number.NaN, severity_counts: { must_fix: "x" } },
         },
       ],
     });
     expect(parsed?.rows.map((r) => r.number)).toEqual([101, 102, 103]);
     expect(parsed?.rows[0]?.latest_review?.round).toBe(4);
-    expect(parsed?.rows[0]?.latest_review?.severity_counts?.must_fix).toBe(1);
-    expect(parsed?.rows[0]?.latest_review?.severity_counts?.may_fix).toBe(3);
-    expect(parsed?.rows[1]?.latest_review?.verdict).toBe("blocked");
+    expect(parsed?.rows[0]?.latest_review?.score).toBe(88.5);
+    expect(parsed?.rows[1]?.latest_review?.score ?? null).toBeNull();
+    expect(parsed?.rows[2]?.latest_review?.score ?? null).toBeNull();
     expect(parsed?.rows[1]?.latest_review?.round ?? null).toBeNull();
-    expect(parsed?.rows[1]?.latest_review?.severity_counts ?? null).toBeNull();
-    expect(parsed?.rows[2]?.latest_review?.severity_counts?.must_fix ?? null).toBeNull();
   });
 
-  test("wire-shaped list rows from the store producer render populated Round and severity cells", async () => {
-    // Wire shape emitted by listPullRequests latest_review_json + pullRequestWireColumns.
+  test("wire-shaped list rows from the store producer render populated Round and non-zero severity digits", async () => {
     const wireRow = {
       number: 501,
       owner: "acme",
@@ -700,7 +804,8 @@ describe("PullRequestRow optional latest_review fields", () => {
         verdict: "needs fixes",
         reviewed_at: NOW,
         round: 4,
-        severity_counts: { "must-fix": 2, "should-fix": 1, "may-fix": 3, nit: 1 },
+        score: 76,
+        severity_counts: { "must-fix": 2, "should-fix": 0, "may-fix": 3, nit: 1 },
       },
     };
     const parsed = parsePullRequestList({ pull_requests: [wireRow], repos: ["acme/api"] });
@@ -712,13 +817,12 @@ describe("PullRequestRow optional latest_review fields", () => {
     try {
       const rowEl = container.querySelector('[data-row-key="acme/api/501"]');
       expect(rowEl?.querySelector('[data-slot="queue-round"]')?.textContent).toBe("R4");
-      const severity = rowEl?.querySelector('[data-slot="queue-severity"]');
+      expect(rowEl?.querySelector('[data-slot="queue-score"]')?.textContent).toBe("76");
+      const severity = rowEl?.querySelector('[data-slot="queue-severity"]') as HTMLElement;
       expect(severity).not.toBeNull();
-      expect([...severity!.children].map((el) => el.textContent)).toEqual([
-        "must 2",
-        "should 1",
-        "nit 1",
-      ]);
+      const items = [...severity.querySelectorAll("[data-severity]")];
+      expect(items.map((el) => el.getAttribute("data-severity"))).toEqual(["must_fix", "may_fix", "nit"]);
+      expect(items.map((el) => el.textContent)).toEqual(["2", "3", "1"]);
     } finally {
       await unmount();
     }

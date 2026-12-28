@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { HTMLElement as DomHTMLElement } from "happy-dom";
-import { t } from "../../src/i18n";
+import type { HTMLElement as DomHTMLElement, Window as HappyWindow } from "happy-dom";
+import { t, type Locale } from "../../src/i18n";
 import {
   AppInsightsTab,
   InsightsRecordsView,
@@ -19,6 +19,7 @@ import {
   type TokenUsagePayload,
 } from "../../src/spa/pages/data";
 import { installDom, withMarkup } from "./dom";
+import { toCsv } from "../../src/spa/components/charts/csv-export";
 
 const USAGE: TokenUsagePayload = {
   window_days: 30,
@@ -63,13 +64,14 @@ const EMPTY: TokenUsagePayload = {
 const json = (body: unknown): Response =>
   new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 
-type SectionProps = { scope: ReadScope; windowDays: string; repo?: string };
+type SectionProps = { scope: ReadScope; windowDays: string; repo?: string; locale?: Locale };
 
 async function mount(
   props: SectionProps,
   respond: (url: string) => Response | Promise<Response>,
 ): Promise<{
   container: DomHTMLElement;
+  win: HappyWindow;
   calls: string[];
   rerender: (next: SectionProps) => Promise<void>;
   close: () => Promise<void>;
@@ -89,7 +91,7 @@ async function mount(
     await act(async () =>
       root.render(
         createElement(TokenUsageSection, {
-          locale: "en",
+          locale: next.locale ?? "en",
           scope: next.scope,
           windowDays: next.windowDays,
           repo: next.repo ?? "",
@@ -101,6 +103,7 @@ async function mount(
   await render(props);
   return {
     container,
+    win,
     calls,
     rerender: render,
     close: async () => {
@@ -131,11 +134,9 @@ describe("scopedTokenUsageUrl", () => {
   });
 });
 
-/** The provider/model table rows — the table NOT inside the chart-data <details>. */
+/** The provider/model table rows (the only remaining Token usage table). */
 const providerRows = (container: DomHTMLElement) =>
-  [...container.querySelectorAll("table")]
-    .filter((table) => table.closest("details") === null)
-    .flatMap((table) => [...table.querySelectorAll("tbody tr")]);
+  [...container.querySelectorAll("table")].flatMap((table) => [...table.querySelectorAll("tbody tr")]);
 
 describe("TokenUsageSection", () => {
   test("target scope: table rows, charts, and the attempt summary from one read", async () => {
@@ -238,22 +239,136 @@ describe("TokenUsageSection", () => {
     }
   });
 
-  test("the collapsible chart-data table exposes every bucket value accessibly", async () => {
+  test("renders no <details> or raw chart-data table and puts a 4-cell KPI strip above a 2-col chart grid with CSV buttons", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
+      const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30", locale }, () => json(USAGE));
+      try {
+        const kpis = page.container.querySelector('[data-slot="token-usage-kpis"]');
+        expect(kpis).not.toBeNull();
+        const cells = [...page.container.querySelectorAll('[data-slot="token-usage-kpi"]')];
+        expect(cells).toHaveLength(4);
+        expect(cells[0]?.getAttribute("title")).toContain("235");
+        expect(cells[1]?.getAttribute("title")).toBe(String(USAGE.total.cost_usd));
+        expect(cells[2]?.getAttribute("title")).toBe(String(USAGE.total.total / USAGE.attempts));
+        expect(cells[2]?.getAttribute("title")).toBe("58.75");
+        expect(cells[3]?.getAttribute("title")).toBe(String(USAGE.total.cost_usd / USAGE.attempts));
+        expect(cells[3]?.getAttribute("title")).toBe("0.21875");
+        expect(kpis?.textContent).toContain(t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: 4 }));
+
+        const firstChart = page.container.querySelector('[data-slot="charts-grid"]');
+        expect(firstChart).not.toBeNull();
+        expect(kpis!.compareDocumentPosition(firstChart!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+        expect(page.container.querySelector("details")).toBeNull();
+        expect(page.container.textContent).not.toContain(t(locale, "insights.tokenUsage.viewData"));
+        expect(page.container.querySelectorAll("table")).toHaveLength(1);
+
+        expect(firstChart?.className).toContain("grid-cols-1");
+        expect(firstChart?.className).toContain("lg:grid-cols-2");
+        const csvButtons = [...firstChart!.querySelectorAll('[data-slot="chart-csv"]')];
+        expect(csvButtons).toHaveLength(2);
+        for (const button of csvButtons) {
+          expect(button.getAttribute("aria-label")).toBe(t(locale, "insights.downloadCsv"));
+          expect(button.getAttribute("title")).toBe(t(locale, "insights.downloadCsv"));
+        }
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  test("chart CSV button click downloads a Blob whose parsed rows match the rendered token chart data (S-004)", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
+    const blobs: Blob[] = [];
+    const downloads: string[] = [];
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const originalClick = page.win.HTMLAnchorElement.prototype.click;
+    URL.createObjectURL = ((blob: Blob) => {
+      blobs.push(blob);
+      return "blob:mock-token-csv";
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+    page.win.HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    };
     try {
-      const details = page.container.querySelector("details");
-      expect(details).not.toBeNull();
-      expect(details?.querySelector("summary")?.textContent).toBe(t("en", "insights.tokenUsage.viewData"));
-      const rows = [...(details?.querySelectorAll("tbody tr") ?? [])];
-      expect(rows).toHaveLength(2);
-      const cells = rows.map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent));
-      expect(cells[0]).toEqual(["2026-08-17", "100", "8", "4", "40", "152", "3", "$0.5000"]);
-      expect(cells[1]).toEqual(["2026-08-18", "57", "2", "1", "23", "83", "1", "$0.3750"]);
-      const headers = [...(details?.querySelectorAll("thead th") ?? [])].map((th) => th.textContent);
-      expect(headers).toContain(t("en", "insights.tokenUsage.attemptsRecorded"));
+      const grid = page.container.querySelector('[data-slot="charts-grid"]') as unknown as HTMLElement;
+      const tokenSection = grid.children[0] as HTMLElement;
+      expect(tokenSection.querySelector("h3")?.textContent).toBe(t("en", "insights.tokenUsage.tokensHeading"));
+      const button = tokenSection.querySelector<HTMLButtonElement>('[data-slot="chart-csv"]');
+      expect(button).not.toBeNull();
+
+      await act(async () => {
+        button!.click();
+      });
+
+      expect(blobs).toHaveLength(1);
+      expect(blobs[0]?.type).toBe("text/csv;charset=utf-8");
+      expect(downloads).toEqual(["token-usage.csv"]);
+      const rawText = new TextDecoder().decode(await blobs[0]!.arrayBuffer()).replace(/^\uFEFF/, "");
+      const csvRows = rawText.split("\r\n").map((line) => line.split(","));
+      for (const row of csvRows) expect(row.some((cell) => cell.includes('"'))).toBe(false);
+
+      const renderedLegend = [...tokenSection.querySelectorAll(".chart-legend-label")].map(
+        (el) => el.textContent ?? "",
+      );
+      expect(csvRows[0]).toEqual([
+        t("en", "insights.tokenUsage.date"),
+        ...renderedLegend,
+        t("en", "insights.tokenUsage.total"),
+      ]);
+      const expectedRows = [
+        [
+          t("en", "insights.tokenUsage.date"),
+          t("en", "insights.tokenUsage.input"),
+          t("en", "insights.tokenUsage.cacheRead"),
+          t("en", "insights.tokenUsage.cacheWrite"),
+          t("en", "insights.tokenUsage.output"),
+          t("en", "insights.tokenUsage.total"),
+        ],
+        ...USAGE.trend.buckets.map((point) => [
+          point.bucket_start,
+          String(point.input),
+          String(point.cache_read),
+          String(point.cache_write),
+          String(point.output),
+          String(point.total),
+        ]),
+      ];
+      expect(csvRows).toEqual(expectedRows);
+      expect(rawText).toBe(toCsv(expectedRows).replace(/^\uFEFF/, ""));
     } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      page.win.HTMLAnchorElement.prototype.click = originalClick;
       await page.close();
     }
+  });
+
+  test("severity and trend charts also pair inside a 2-column charts-grid with CSV buttons", () => {
+    const data: InsightsSummary = {
+      window_days: 7,
+      reviews_total: 3,
+      findings_by_severity: [{ severity: "must-fix", count: 2 }],
+      verdict_distribution: [],
+      weekly_trend: [],
+      daily_trend: [{ day_start: "2026-09-10", reviews: 3, findings: 2 }],
+      findings_distribution: [
+        {
+          bucket_start: "2026-09-10",
+          granularity: "day",
+          by_severity: { "must-fix": 2, "should-fix": 0, "may-fix": 0, nit: 0 },
+        } as InsightsSummary["findings_distribution"][number],
+      ],
+    };
+    const html = renderToStaticMarkup(createElement(InsightsRecordsView, { locale: "en", data }));
+    return withMarkup(html, (container) => {
+      const grid = container.querySelector('[data-slot="charts-grid"]');
+      expect(grid).not.toBeNull();
+      expect(grid?.className).toContain("lg:grid-cols-2");
+      expect(grid?.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
+    });
   });
 
   test("both charts render a 64px YAxis — 7-digit token counts and $x.xxxx ticks fit", async () => {

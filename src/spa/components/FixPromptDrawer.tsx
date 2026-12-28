@@ -26,6 +26,7 @@ import {
 } from "../pages/data";
 import {
   buildPrFixPrompt,
+  findingSelectKey,
   type PrFixPromptFormat,
   type PrFixPromptScope,
 } from "../pages/pr-fix-prompt";
@@ -43,6 +44,8 @@ export type FixPromptDrawerProps = {
   locale: SpaBoot["locale"];
   pr: { owner: string; repo: string; number: number; headSha?: string | null };
   scope?: ReadScope;
+  selectedFindings?: readonly PullRequestFinding[];
+  selectionOverrides?: Readonly<Record<string, boolean>>;
 };
 
 type CopyOutcome = "copied" | "failed" | "selected";
@@ -53,6 +56,8 @@ export function FixPromptDrawer({
   locale,
   pr,
   scope,
+  selectedFindings,
+  selectionOverrides,
 }: FixPromptDrawerProps) {
   const effectiveScope = scope ?? WORKSPACE_SCOPE;
   const scopeKey = readScopeKey(effectiveScope);
@@ -60,7 +65,7 @@ export function FixPromptDrawer({
   scopeRef.current = effectiveScope;
 
   const [status, setStatus] = useState<"loading" | "error" | "ready">("loading");
-  const [findings, setFindings] = useState<PullRequestFinding[]>([]);
+  const [findings, setFindings] = useState<readonly PullRequestFinding[]>([]);
   const [retryNonce, setRetryNonce] = useState(0);
   const [fixScope, setFixScope] = useState<PrFixPromptScope>("all");
   const [fixFormat, setFixFormat] = useState<PrFixPromptFormat>("markdown");
@@ -79,6 +84,12 @@ export function FixPromptDrawer({
 
   useEffect(() => {
     if (!open) return;
+    if (selectedFindings !== undefined && selectionOverrides === undefined) {
+      setFindings(selectedFindings);
+      setStatus("ready");
+      setCopyOutcome(null);
+      return;
+    }
     let cancelled = false;
     setStatus("loading");
     setFindings([]);
@@ -107,7 +118,11 @@ export function FixPromptDrawer({
           if (page.items.length === 0 || all.length >= page.total) break;
         }
         if (cancelled || !mountedRef.current) return;
-        setFindings(all);
+        setFindings(
+          selectionOverrides === undefined
+            ? all
+            : all.filter((finding) => selectionOverrides[findingSelectKey(finding)] ?? true),
+        );
         setStatus("ready");
       } catch {
         if (!cancelled && mountedRef.current) setStatus("error");
@@ -117,7 +132,7 @@ export function FixPromptDrawer({
     return () => {
       cancelled = true;
     };
-  }, [open, retryNonce, pr.owner, pr.repo, pr.number, scopeKey]);
+  }, [open, retryNonce, pr.owner, pr.repo, pr.number, scopeKey, selectedFindings, selectionOverrides]);
 
   const prompt = useMemo(
     () =>
@@ -126,10 +141,11 @@ export function FixPromptDrawer({
             pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.headSha ?? undefined },
             findings,
             scope: fixScope,
+            includeNit: (selectedFindings !== undefined || selectionOverrides !== undefined) && fixScope === "all",
             format: fixFormat,
           })
         : null,
-    [status, findings, fixScope, fixFormat, pr.owner, pr.repo, pr.number, pr.headSha],
+    [status, findings, fixScope, fixFormat, selectedFindings, selectionOverrides, pr.owner, pr.repo, pr.number, pr.headSha],
   );
 
   const announceOutcome = (outcome: CopyOutcome): void => {

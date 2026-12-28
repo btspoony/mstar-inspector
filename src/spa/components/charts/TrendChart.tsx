@@ -4,6 +4,7 @@ import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
 import { chartClasses } from "./chartSlots";
 import { formatDateLabel } from "./dateLabel";
+import { stackedXAxisInterval } from "./StackedBarChart";
 import { useContainerWidth } from "./useContainerWidth";
 
 export interface TrendPoint {
@@ -18,7 +19,6 @@ const PAD_TOP = 4;
 const PAD_R = 8;
 const AXIS_H = 20;
 const Y_AXIS_W = 28;
-const X_LABEL_MAX_VISIBLE = 8;
 
 const REVIEWS = chartClasses(5);
 const FINDINGS = chartClasses(3);
@@ -61,7 +61,7 @@ export const TrendChart = memo(function TrendChart({
       >
         <XAxis
           dataKey="week"
-          interval={points.length > X_LABEL_MAX_VISIBLE ? 1 : 0}
+          interval={stackedXAxisInterval(points.length, width, Y_AXIS_W, PAD_R)}
           tickFormatter={(week: string) => formatDateLabel(week)}
           tickLine={false}
           height={AXIS_H}
