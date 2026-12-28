@@ -1,0 +1,365 @@
+import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoot } from "react-dom/client";
+import { t, type Locale } from "../../src/i18n";
+import {
+  parseInsights,
+  parseInsightsCalibration,
+  parseRecordPage,
+  type AppDetailSearch,
+  type InsightsSummary,
+} from "../../src/spa/pages/data";
+import { AppInsightsTab, CalibrationSummary, QualityMetricsSection } from "../../src/spa/pages/AppInsightsTab";
+import { PullRequestDetailView } from "../../src/spa/pages/PullRequestDetail";
+import type { QualityMetrics } from "../../src/spa/pages/insights-quality-data";
+import { installDom, withMarkup } from "./dom";
+import { page, recordsOf, scene } from "./pull-request-fixtures";
+
+const SUMMARY: InsightsSummary = {
+  window_days: 30,
+  reviews_total: 14,
+  findings_by_severity: [{ severity: "must-fix", count: 3 }],
+  verdict_distribution: [{ verdict: "approve", count: 12 }],
+  weekly_trend: [],
+  daily_trend: [{ day_start: "2026-12-01", reviews: 14, findings: 3 }],
+  findings_distribution: [
+    {
+      bucket_start: "2026-12-01",
+      granularity: "day",
+      by_severity: { "must-fix": 3 },
+    },
+  ],
+  repos: ["acme/web"],
+};
+
+const WIRE_CALIBRATION = {
+  reviews_total: 14,
+  scored_reviews: 12,
+  legacy_v1_reviews: 2,
+  confidence_reviews: 12,
+  confidence_missing: 0,
+  confidence_unrecognized: 2,
+  confidence_high: 6,
+  confidence_medium: 4,
+  confidence_low: 2,
+  avg_score_pct: 86,
+  avg_confidence_pct: 84,
+  high_confidence_share: 0.75,
+  by_calibration_status: { beta: 3, calibrated: 9, legacy_unversioned: 2 },
+  dimensions: {
+    correctness: { applicable_count: 12, avg_score: 88 },
+    security_contracts: { applicable_count: 0, avg_score: null },
+    spec_alignment: { applicable_count: 10, avg_score: 0 },
+    verification_hygiene: { applicable_count: 11, avg_score: 76 },
+  },
+  trend: [],
+};
+
+const METRICS: QualityMetrics = {
+  total_findings: 10,
+  addressed_count: 6,
+  dismissed_count: 2,
+  open_count: 2,
+  addressed_rate: 0.6,
+  dismissal_rate: 0.2,
+  by_merge_class: {
+    "must-fix": { total: 4, addressed: 3, dismissed: 0, open: 1 },
+    "should-fix": { total: 3, addressed: 2, dismissed: 1, open: 0 },
+    "may-fix": { total: 2, addressed: 1, dismissed: 1, open: 0 },
+    nit: { total: 1, addressed: 0, dismissed: 0, open: 1 },
+  },
+  verified_fix_count: 5,
+  non_fix_dismissal_count: 2,
+  unverifiable_count: 3,
+  unverifiable_by_reason: { timeout: 2 },
+  top_categories: [{ category: "correctness", count: 4 }],
+  hotspot_files: [{ file_path: "src/a.ts", total: 5, addressed: 3, open: 2 }],
+  total_credit_micros: 15_000_000,
+  cost_per_addressed_finding_micros: 2_500_000,
+  by_bot: [],
+  feedback_summary: {
+    total_feedback: 12,
+    helpful_count: 6,
+    false_positive_count: 4,
+    intentional_count: 1,
+    noisy_style_count: 1,
+    precision_rate: 0.6,
+    top_false_positive_categories: [{ category: "correctness", count: 4 }],
+  },
+};
+
+function renderPrReviews(wireItems: Array<Record<string, unknown>>, locale: Locale = "en"): string {
+  const parsed = parseRecordPage("reviews", { items: wireItems, total: wireItems.length, limit: 50 });
+  if (parsed === null) throw new Error("reviews page failed to parse");
+  const built = scene(
+    { findings: page([]), failures: page([]), reviews: page(parsed.items, parsed.total) },
+    {},
+    { verdict: "ship it", reviewed_at: "2026-11-01 09:00:00" },
+  );
+  return renderToStaticMarkup(
+    createElement(PullRequestDetailView, {
+      locale,
+      detail: built.detail,
+      records: recordsOf(built.pages),
+      onEnsureSection: () => {},
+      onLoadPage: () => {},
+    }),
+  );
+}
+
+async function mountAppInsightsWithSummary(
+  summaryBody: Record<string, unknown>,
+  locale: Locale = "en",
+): Promise<{ text: () => string; html: () => string; close: () => Promise<void> }> {
+  const { win, cleanup } = installDom("http://localhost/dashboard/ws_one/apps/1");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify(summaryBody), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as unknown as typeof fetch;
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  const search: AppDetailSearch = { tab: "settings", window: "30", repo: "", pr: "", section: "trends" };
+  await act(async () => {
+    root.render(
+      createElement(AppInsightsTab, {
+        locale,
+        scope: { kind: "target", targetId: "t-1" },
+        search,
+        onSearch: () => {},
+      }),
+    );
+  });
+  await act(async () => {});
+  return {
+    text: () => container.textContent ?? "",
+    html: () => container.innerHTML,
+    close: async () => {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    },
+  };
+}
+
+describe("AC-6 Scoring V2 live UI finishing", () => {
+  test("paged reviews parser preserves 0 score/confidence and drops malformed values without faking fields", () => {
+    const base = {
+      verdict: "ship it",
+      model: "m",
+      provider: "p",
+      reviewed_at: "2026-11-01 09:00:00",
+      head_sha: "aaa111b",
+      round: 1,
+      duration_ms: 1000,
+      severity_counts: "{}",
+    };
+    const parsed = parseRecordPage("reviews", {
+      items: [
+        { ...base, score: 0, confidence_pct: 0 },
+        { ...base, head_sha: "bbb222c", score: 86 },
+        { ...base, head_sha: "ccc333d", confidence_pct: 0 },
+        { ...base, head_sha: "ddd444d", score: -1, confidence_pct: 120 },
+        { ...base, head_sha: "eee555e", score: "91", confidence_pct: Number.NaN },
+        { ...base, head_sha: "fff666f" },
+      ],
+      total: 6,
+    });
+    expect(parsed?.items).toHaveLength(6);
+    expect(parsed?.items[0]).toMatchObject({ score: 0, confidence_pct: 0 });
+    expect(parsed?.items[1]?.score).toBe(86);
+    expect("confidence_pct" in (parsed?.items[1] ?? {})).toBe(false);
+    expect(parsed?.items[2]?.confidence_pct).toBe(0);
+    expect("score" in (parsed?.items[2] ?? {})).toBe(false);
+    expect("score" in (parsed?.items[3] ?? {})).toBe(false);
+    expect("confidence_pct" in (parsed?.items[3] ?? {})).toBe(false);
+    expect("score" in (parsed?.items[4] ?? {})).toBe(false);
+    expect("score" in (parsed?.items[5] ?? {})).toBe(false);
+  });
+
+  test("PR detail reviews rows render semantic score + optional confidence pill, preserving 0 and omitting absent fields", async () => {
+    const base = {
+      verdict: "ship it",
+      model: "m",
+      provider: "p",
+      reviewed_at: "2026-11-01 09:00:00",
+      head_sha: "aaa111b",
+      round: 1,
+      duration_ms: 1000,
+      severity_counts: JSON.stringify({}),
+    };
+    const html = renderPrReviews([
+      { ...base, score: 0, confidence_pct: 0 },
+      { ...base, head_sha: "bbb222c", score: 85, confidence_pct: null },
+      { ...base, head_sha: "ccc333d", score: 65, confidence_pct: 72 },
+      { ...base, head_sha: "ddd444d" },
+    ]);
+    await withMarkup(html, (container) => {
+      const rows = [...container.querySelectorAll("li")].filter(
+        (li) => li.querySelector('[data-slot="review-head"]') !== null,
+      );
+      expect(rows).toHaveLength(4);
+
+      const r0Score = rows[0]?.querySelector('[data-slot="review-score"]');
+      expect(r0Score?.textContent).toBe("0");
+      expect(r0Score?.getAttribute("data-tone")).toBe("danger");
+      expect(rows[0]?.querySelector('[data-slot="review-confidence"]')?.textContent).toContain("0%");
+
+      expect(rows[1]?.querySelector('[data-slot="review-score"]')?.textContent).toBe("85");
+      expect(rows[1]?.querySelector('[data-slot="review-score"]')?.getAttribute("data-tone")).toBe("success");
+      expect(rows[1]?.querySelector('[data-slot="review-confidence"]')).toBeNull();
+
+      expect(rows[2]?.querySelector('[data-slot="review-score"]')?.getAttribute("data-tone")).toBe("warn");
+      expect(rows[2]?.querySelector('[data-slot="review-confidence"]')?.textContent).toContain("72%");
+
+      expect(rows[3]?.querySelector('[data-slot="review-scores"]')).toBeNull();
+      expect(rows[3]?.querySelector('[data-slot="review-score"]')).toBeNull();
+      expect(rows[3]?.querySelector('[data-slot="review-confidence"]')).toBeNull();
+    });
+  });
+
+  test("parseInsightsCalibration parses status counts and dimensions defensively, preserving 0 and rejecting bad shapes", () => {
+    const parsed = parseInsights({ ...SUMMARY, calibration: WIRE_CALIBRATION });
+    expect(parsed?.calibration).toMatchObject({
+      avg_score_pct: 86,
+      avg_confidence_pct: 84,
+      high_confidence_share: 0.75,
+      by_calibration_status: { beta: 3, calibrated: 9, legacy_unversioned: 2 },
+      dimensions: {
+        correctness: { applicable_count: 12, avg_score: 88 },
+        security_contracts: { applicable_count: 0, avg_score: null },
+        spec_alignment: { applicable_count: 10, avg_score: 0 },
+        verification_hygiene: { applicable_count: 11, avg_score: 76 },
+      },
+    });
+
+    const zero = parseInsightsCalibration({ avg_score_pct: 0, avg_confidence_pct: 0, high_confidence_share: 0 });
+    expect(zero?.avg_score_pct).toBe(0);
+    expect(zero?.avg_confidence_pct).toBe(0);
+    expect(zero?.high_confidence_share).toBe(0);
+
+    const degraded = parseInsightsCalibration({
+      avg_score_pct: 70,
+      by_calibration_status: { beta: "3", calibrated: -1, legacy_unversioned: 0 },
+      dimensions: {
+        correctness: { applicable_count: -2, avg_score: 90 },
+        security_contracts: { applicable_count: 4, avg_score: 101 },
+        spec_alignment: "bad",
+      },
+    });
+    expect(degraded?.by_calibration_status).toBeUndefined();
+    expect(degraded?.dimensions).toEqual({
+      correctness: { applicable_count: 0, avg_score: null },
+      security_contracts: { applicable_count: 0, avg_score: null },
+      spec_alignment: { applicable_count: 0, avg_score: null },
+      verification_hygiene: { applicable_count: 0, avg_score: null },
+    });
+    expect(parseInsights({ ...SUMMARY, calibration: { avg_score_pct: "86" } })?.calibration).toBeUndefined();
+  });
+
+  test("AppInsightsTab renders Calibration summary only when data.calibration is present, with Beta/Calibrated and N/A dimensions", async () => {
+    const without = await mountAppInsightsWithSummary(SUMMARY, "en");
+    expect(without.html()).not.toContain('data-slot="insights-calibration"');
+    expect(without.text()).not.toContain("Avg delivery score");
+    await without.close();
+
+    const withCalibration = await mountAppInsightsWithSummary(
+      { ...SUMMARY, calibration: WIRE_CALIBRATION },
+      "en",
+    );
+    try {
+      const section = withCalibration.html();
+      expect(section).toContain('data-slot="insights-calibration"');
+      const text = withCalibration.text();
+      expect(text).toContain("Avg delivery score");
+      expect(text).toContain("86");
+      expect(text).toContain("Avg confidence");
+      expect(text).toContain("84%");
+      expect(text).toContain("High-conf share");
+      expect(text).toContain("75%");
+      expect(text).toContain("Beta · 3");
+      expect(text).toContain("Calibrated · 9");
+      expect(text).toContain(t("en", "pullRequests.dimensionCorrectness"));
+      expect(text).toContain(t("en", "pullRequests.dimensionSecurityContracts"));
+      expect(text).toContain(t("en", "pullRequests.dimensionSpecAlignment"));
+      expect(text).toContain(t("en", "pullRequests.dimensionVerificationHygiene"));
+      expect(text).toContain("N/A");
+      expect(text).not.toContain("NaN");
+    } finally {
+      await withCalibration.close();
+    }
+  });
+
+  test("CalibrationSummary renders N/A for zero-applicable even when avg_score is non-null, 0 averages, and only real status pills", async () => {
+    const html = renderToStaticMarkup(
+      createElement(CalibrationSummary, {
+        locale: "zh_CN",
+        calibration: {
+          avg_score_pct: 0,
+          avg_confidence_pct: 0,
+          high_confidence_share: 0,
+          by_calibration_status: { beta: 4, calibrated: 0, legacy_unversioned: 10 },
+          dimensions: {
+            correctness: { applicable_count: 0, avg_score: 90 },
+            security_contracts: { applicable_count: 5, avg_score: 0 },
+            spec_alignment: { applicable_count: 3, avg_score: 81 },
+            verification_hygiene: { applicable_count: 0, avg_score: null },
+          },
+        },
+      }),
+    );
+    await withMarkup(html, (container) => {
+      const section = container.querySelector('[data-slot="insights-calibration"]');
+      expect(section?.textContent).toContain("平均交付分");
+      expect(section?.textContent).toContain("0%");
+      expect(section?.querySelector('[data-status="beta"]')?.textContent).toBe("Beta · 4");
+      expect(section?.querySelector('[data-status="calibrated"]')).toBeNull();
+      const dims = [...section!.querySelectorAll('[data-slot="calibration-dimension"]')].map((el) => ({
+        key: el.getAttribute("data-dimension"),
+        value: el.querySelector('[data-slot="calibration-dimension-value"]')?.textContent,
+      }));
+      expect(dims).toEqual([
+        { key: "correctness", value: "N/A" },
+        { key: "security_contracts", value: "0" },
+        { key: "spec_alignment", value: "81" },
+        { key: "verification_hygiene", value: "N/A" },
+      ]);
+      expect(section?.textContent).not.toContain("90");
+    });
+  });
+
+  test("Quality KPI subtitles keep each · segment unbreakable so 之 / 证 never orphan on their own line", async () => {
+    for (const locale of ["zh_CN", "en"] as const) {
+      const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale, metrics: METRICS }));
+      await withMarkup(html, (container) => {
+        const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
+        expect(kpis).toHaveLength(5);
+        const contexts = kpis.map((kpi) => kpi.querySelector('[data-slot="insights-quality-kpi-context"]'));
+        expect(contexts.every((el) => el !== null && el.className.includes("text-pretty"))).toBe(true);
+
+        const recheck = contexts[2]!;
+        expect(recheck.textContent).toBe(
+          t(locale, "insights.quality.recheckContext", { verified: 5, nonFix: 2, unverifiable: 3 }),
+        );
+        const precision = contexts[4]!;
+        expect(precision.textContent).toBe(
+          t(locale, "insights.quality.precisionContext", { helpful: 6, falsePositive: 4, noisy: 1, intentional: 1 }),
+        );
+
+        for (const [ctx, expectedLast] of [
+          [recheck, locale === "zh_CN" ? "无法验证" : "unverifiable"],
+          [precision, locale === "zh_CN" ? "有意为之" : "intentional"],
+        ] as const) {
+          const segments = [...ctx.querySelectorAll("span")];
+          expect(segments.every((seg) => seg.className.includes("whitespace-nowrap"))).toBe(true);
+          const last = segments[segments.length - 1];
+          expect(last?.textContent?.endsWith(expectedLast)).toBe(true);
+          expect(segments.some((seg) => seg.textContent === "之" || seg.textContent === "证")).toBe(false);
+        }
+      });
+    }
+  });
+});

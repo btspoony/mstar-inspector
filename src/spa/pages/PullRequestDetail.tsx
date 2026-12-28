@@ -1609,10 +1609,21 @@ export function PullRequestDetailView({
                           </span>,
                         );
                       }
+                      const score =
+                        typeof review.score === "number" && Number.isFinite(review.score) ? review.score : null;
+                      const scoreTone =
+                        score === null ? null : score >= 80 ? "success" : score >= 60 ? "warn" : "danger";
+                      const confidencePct =
+                        typeof review.confidence_pct === "number" &&
+                        Number.isFinite(review.confidence_pct) &&
+                        review.confidence_pct >= 0 &&
+                        review.confidence_pct <= 100
+                          ? review.confidence_pct
+                          : null;
                       return (
                         <li
                           key={`${review.reviewed_at}-${review.head_sha}-${index}`}
-                          className="flex items-center gap-(--spacing-4) border-b border-(--border-subtle) py-3 last:border-b-0"
+                          className="flex flex-wrap items-center gap-(--spacing-4) border-b border-(--border-subtle) py-3 last:border-b-0"
                         >
                           <div className="flex min-w-0 flex-1 flex-col gap-1">
                             <div
@@ -1670,6 +1681,38 @@ export function PullRequestDetailView({
                               </div>
                             )}
                           </div>
+                          {score === null && confidencePct === null ? null : (
+                            <div
+                              data-slot="review-scores"
+                              className="flex shrink-0 flex-wrap items-center justify-end gap-1.5"
+                            >
+                              {score === null || scoreTone === null ? null : (
+                                <span
+                                  data-slot="review-score"
+                                  data-tone={scoreTone}
+                                  title={t(locale, "pullRequests.scoreLabel")}
+                                  className={
+                                    scoreTone === "success"
+                                      ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums"
+                                      : scoreTone === "warn"
+                                        ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-warn-fg) tabular-nums"
+                                        : "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-danger-fg) tabular-nums"
+                                  }
+                                >
+                                  {score}
+                                </span>
+                              )}
+                              {confidencePct === null ? null : (
+                                <span
+                                  data-slot="review-confidence"
+                                  title={t(locale, "pullRequests.confidenceLabel")}
+                                  className="inline-flex items-center rounded-full border border-(--border-subtle) bg-(--surface-recessed) px-2 py-0.5 font-mono text-xs text-(--text-secondary) tabular-nums"
+                                >
+                                  {t(locale, "pullRequests.confidenceLabel")} {confidencePct}%
+                                </span>
+                              )}
+                            </div>
+                          )}
                           <div
                             data-slot="review-time"
                             className="flex w-20 shrink-0 items-center justify-center self-stretch tabular-nums text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-faint)"
