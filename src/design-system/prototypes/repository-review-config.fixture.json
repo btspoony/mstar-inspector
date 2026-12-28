@@ -5,8 +5,8 @@
     "order": ["pull-requests", "insights", "settings", "connection"],
     "default": "pull-requests",
     "labels": {
-      "en": ["Pull requests", "Insights", "Review configuration", "Repository configuration"],
-      "zh_CN": ["拉取请求", "洞察", "评审配置", "仓库配置"]
+      "en": ["Pull requests", "Insights", "Review configuration", "Repository settings"],
+      "zh_CN": ["拉取请求", "洞察", "评审配置", "仓库设置"]
     },
     "deepLinks": {
       "settings": "?tab=settings",

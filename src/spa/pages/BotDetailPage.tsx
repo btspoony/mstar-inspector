@@ -9,7 +9,6 @@ import {
   DialogHeader,
   DialogTitle,
   FlowSection,
-  Input,
   StatusBadge,
   Tabs,
   TabsContent,
@@ -17,10 +16,11 @@ import {
   TabsTrigger,
 } from "@design-system";
 import { t } from "../../i18n";
-import { fetchJson, patchJson } from "../api";
+import { fetchJson, patchJson, postForm } from "../api";
 import type { SpaBoot } from "../boot";
 import { MetricBand, type Metric } from "../components/MetricBand";
 import { PageHeader } from "../components/PageHeader";
+import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
 import { useActivatedTabs } from "../components/use-activated-tabs";
@@ -37,7 +37,9 @@ import {
 } from "./data";
 import { effectiveMultiplier } from "./credits";
 import { BotPricingSection, BotSettingsView } from "./BotSettingsPage";
+import { ChainEditor } from "./SettingsPage";
 import { NoticeRegion, PageNotice, type OpNotice } from "./PageNotice";
+import { settingsOpOutcome } from "./settings-helpers";
 function botApiPath(botId: string): string {
   return `${apiBase()}/api/review-bots/${encodeURIComponent(botId)}`;
 }
@@ -53,8 +55,8 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
   const isActivated = useActivatedTabs(tab);
   const sequenceRef = useRef(0);
   const chainsEditorRef = useRef<HTMLDivElement>(null);
-  const [chainFocusRequest, setChainFocusRequest] = useState(0);
   const base = apiBase();
+  const [defaultChainEditing, setDefaultChainEditing] = useState(false);
   const loadModels = useCallback(async (): Promise<void> => {
     const sequence = sequenceRef.current;
     setModelsLoading(true);
@@ -123,17 +125,13 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
   // The model options belong to the config tab: nothing reads them while the
   // page opens on 概览, and the provider catalog stays behind the same gate.
   const configActivated = isActivated("config");
-  // A section re-read keeps the same ownership facts, so it never re-issues
-  // the options read; only opening the config face does.
+  // Opening the config face still preloads the model options; the top strip's
+  // inline default-chain editor loads them on demand when opened first.
   const canReadModels = payload?.owned === true && payload.can_manage === true;
   useEffect(() => {
     if (!configActivated || !canReadModels) return;
     void loadModels();
   }, [configActivated, canReadModels, loadModels]);
-  useEffect(() => {
-    if (tab !== "config" || chainFocusRequest === 0) return;
-    chainsEditorRef.current?.focus();
-  }, [tab, chainFocusRequest]);
   if (state === "loading") {
     return <PageSkeleton locale={locale} kind="forms" />;
   }
@@ -186,32 +184,73 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
         }
         metrics={<MetricBand metrics={metrics} />}
       />
-      <div
-        data-slot="bot-default-chain"
-        className="flex flex-wrap items-center justify-between gap-3 border-b border-(--border-subtle) pb-4 text-sm"
-      >
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="text-muted-foreground">{t(locale, "settings.defaultChain")}</span>
-          <span data-slot="bot-default-chain-value" className="font-mono">
-            {defaultChain.length === 0 ? t(locale, "bots.capabilityChainUnset") : defaultChain.join(" → ")}
-          </span>
-        </div>
-        {isOwner ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setTab("config");
-              setChainFocusRequest((count) => count + 1);
-            }}
-          >
-            {t(locale, "botDetail.editDefaultChain")}
-          </Button>
-        ) : null}
+      <div data-slot="bot-default-chain">
+        <SettingsRow
+          locale={locale}
+          id="bot-default-chain-row"
+          title={t(locale, "settings.defaultChain")}
+          description={t(locale, "botSettings.defaultChainHint")}
+          value={
+            <span data-slot="bot-default-chain-value" className="font-mono">
+              {defaultChain.length === 0 ? t(locale, "bots.capabilityChainUnset") : defaultChain.join(" → ")}
+            </span>
+          }
+          editing={isOwner ? defaultChainEditing : undefined}
+          onEdit={
+            isOwner
+              ? () => {
+                  setDefaultChainEditing(true);
+                  void loadModels();
+                }
+              : undefined
+          }
+          onCancel={() => setDefaultChainEditing(false)}
+          editorActions={false}
+          editor={
+            isOwner ? (
+              <ChainEditor
+                locale={locale}
+                groups={groups}
+                stored={overview?.default_chain ?? payload.model_chain}
+                onSave={async (chain) => {
+                  const outcome = await submitDefaultChain(app.id, chain);
+                  if (outcome.kind === "success") setDefaultChainEditing(false);
+                  return outcome;
+                }}
+                actions={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setDefaultChainEditing(false)}
+                  >
+                    {t(locale, "common.cancel")}
+                  </Button>
+                }
+              />
+            ) : undefined
+          }
+        />
       </div>
     </>
   );
+  async function submitDefaultChain(botId: string, chain: string): Promise<OpNotice> {
+    let res: { status: number; body: string };
+    try {
+      res = await postForm(`${base}/review-bots/${encodeURIComponent(botId)}/settings`, {
+        op: "save-chain",
+        model_chain: chain,
+      });
+    } catch {
+      return { kind: "error", message: t(locale, "common.saveFailed") };
+    }
+    const outcome = settingsOpOutcome(locale, res.status, res.body);
+    if (outcome.kind !== "success") return outcome;
+    const reloaded = await reloadSection();
+    return reloaded
+      ? outcome
+      : { kind: "warn", message: `${outcome.message} ${t(locale, "bots.staleAfterSave")}` };
+  }
   const readOnlySections = (
     <>
       <BotUsageSection locale={locale} payload={payload} owned={owned} rpPerCredit={rpPerCredit} />
@@ -282,6 +321,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
                   notice={null}
                   onReload={reloadSection}
                   chainsEditorRef={chainsEditorRef}
+                  showDefaultChain={false}
                 />
               </fieldset>
               {archived ? null : (
@@ -396,67 +436,61 @@ function BotProfileEditor({
   onReload: () => Promise<boolean>;
 }) {
   const { app } = payload;
-  const [name, setName] = useState(app.name ?? "");
   const [description, setDescription] = useState(app.description ?? "");
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<OpNotice | null>(null);
   useEffect(() => {
-    setName(app.name ?? "");
     setDescription(app.description ?? "");
-  }, [app.name, app.description]);
-  async function save(): Promise<void> {
-    const trimmed = name.trim();
-    if (trimmed.length === 0 || busy) return;
-    setBusy(true);
-    setNotice(null);
+  }, [app.description]);
+  async function saveProfile(nextName: string, nextDescription: string | null): Promise<SettingsRowSaveResult> {
     try {
       const { status } = await patchJson(`${botApiPath(app.id)}/profile`, {
-        name: trimmed,
-        description: description.trim() === "" ? null : description,
+        name: nextName,
+        description: nextDescription,
       });
       if (status < 200 || status >= 300) {
-        setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
-        return;
+        return { ok: false, message: t(locale, "common.saveFailed") };
       }
       const reloaded = await onReload();
-      setNotice(
-        reloaded
-          ? { kind: "success", message: t(locale, "settings.changesSaved") }
-          : { kind: "warn", message: `${t(locale, "settings.changesSaved")} ${t(locale, "bots.staleAfterSave")}` },
-      );
+      return {
+        ok: true,
+        message: reloaded
+          ? t(locale, "settings.changesSaved")
+          : `${t(locale, "settings.changesSaved")} ${t(locale, "bots.staleAfterSave")}`,
+      };
     } catch {
-      setNotice({ kind: "error", message: t(locale, "common.saveFailed") });
-    } finally {
-      setBusy(false);
+      return { ok: false, message: t(locale, "common.saveFailed") };
     }
   }
   return (
     <FlowSection title={t(locale, "botDetail.identity.title")}>
-      <div className="flex flex-col gap-3">
-        <label className="flex flex-col gap-1 text-sm">
-          <span className="text-muted-foreground">{t(locale, "botDetail.identity.name")}</span>
-          <Input
-            aria-label={t(locale, "botDetail.identity.name")}
-            value={name}
-            required
-            onChange={(event) => setName(event.target.value)}
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-sm">
-          <span className="text-muted-foreground">{t(locale, "botDetail.identity.description")}</span>
-          <textarea
-            aria-label={t(locale, "botDetail.identity.description")}
-            className="min-h-20 w-full rounded-sm border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-          />
-        </label>
-        <div className="flex items-center gap-3">
-          <Button type="button" disabled={busy || name.trim().length === 0} onClick={() => void save()}>
-            {t(locale, "common.save")}
-          </Button>
-          <NoticeRegion notice={notice} />
-        </div>
+      <div className="flex flex-col">
+        <SettingsRow
+          locale={locale}
+          id="bot-profile-name"
+          title={t(locale, "botDetail.identity.name")}
+          description={t(locale, "botSettings.nameDescription")}
+          inputLabel={t(locale, "botDetail.identity.name")}
+          value={app.name ?? ""}
+          onSave={(next) => saveProfile(next, app.description ?? null)}
+        />
+        <SettingsRow
+          locale={locale}
+          id="bot-profile-description"
+          title={t(locale, "botDetail.identity.description")}
+          description={t(locale, "botSettings.descriptionDescription")}
+          value={app.description || t(locale, "bots.monthNone")}
+          onCancel={() => setDescription(app.description ?? "")}
+          onEditorSave={() =>
+            saveProfile(app.name ?? "", description.trim() === "" ? null : description)
+          }
+          editor={
+            <textarea
+              aria-label={t(locale, "botDetail.identity.description")}
+              className="min-h-20 w-full rounded-sm border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+            />
+          }
+        />
       </div>
     </FlowSection>
   );

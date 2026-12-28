@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { type Element as DomElement } from "happy-dom";
+import { type Element as DomElement, type Window as DomWindow } from "happy-dom";
 import { appAvatarUrl } from "../../src/contracts/app-avatar";
 import { isDictionaryKey, t, type DictionaryKey } from "../../src/i18n";
 import { composeModelOptions } from "../../src/dashboard/model-membership";
@@ -19,6 +19,8 @@ import {
 import {
   AppCredentialsTable,
   AppInfoSection,
+  ChainEditor,
+  ChainsSection,
   DraftChainPanel,
   OpsSection,
   RuntimeHarnessEditor,
@@ -38,6 +40,7 @@ import { AppDetailPage, AppDetailView } from "../../src/spa/pages/AppDetailPage"
 import { BotSettingsView } from "../../src/spa/pages/BotSettingsPage";
 import { withLocation } from "./browser-stub";
 import { installDom } from "./dom";
+import { isMcpAllowedForPlanSpa } from "../../src/spa/pages/settings-helpers";
 
 const readSettingsSource = () =>
   readFileSync(join(import.meta.dir, "../../src/spa/pages/SettingsPage.tsx"), "utf8") +
@@ -764,7 +767,7 @@ describe("discard inline with the save row (A4/A5 / AD-552)", () => {
       const doc = win.document;
       const button = (key: DictionaryKey): DomElement | null =>
         [...doc.querySelectorAll("button")].find((node) => node.textContent === t("en", key)) ?? null;
-      const picker = doc.querySelector('[role="combobox"]');
+      const picker = doc.querySelector('input[role="combobox"]');
       const add = button("settings.addToChain");
       const save = button("common.save");
       const discard = button("settings.discardChain");
@@ -774,7 +777,8 @@ describe("discard inline with the save row (A4/A5 / AD-552)", () => {
       expect(discard).not.toBeNull();
 
       const editor = doc.body.firstElementChild!;
-      const pickerSlot = picker!.parentElement!;
+      const pickerSlot = picker!.closest('[data-slot="searchable-combobox"]')!;
+      expect(pickerSlot).not.toBeNull();
       const row = add!.parentElement!;
       const controls: DomElement[] = [pickerSlot, add!, save!, discard!];
       expect(row).not.toBe(editor);
@@ -818,6 +822,119 @@ describe("discard inline with the save row (A4/A5 / AD-552)", () => {
     );
     expect(manage).toContain(t("en", "common.save"));
     expect(manage).not.toContain(t("en", "settings.discardChain"));
+  });
+});
+
+describe("SearchableCombobox chain and model selectors", () => {
+  async function typeInput(win: DomWindow, input: HTMLInputElement, value: string): Promise<void> {
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      input.focus();
+      input.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }) as unknown as Event);
+      setter?.call(input, value);
+      input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+    });
+  }
+  async function pressKey(win: DomWindow, input: HTMLInputElement, key: string): Promise<void> {
+    await act(async () => {
+      input.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event);
+    });
+  }
+
+  test("model picker filters flat selector options, adds to the chain, and saves", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
+    const host = win.document.createElement("div");
+    win.document.body.appendChild(host);
+    const root = createRoot(host as unknown as Element);
+    const saved: string[] = [];
+    try {
+      await act(async () =>
+        root.render(
+          createElement(ChainEditor, {
+            locale: "en",
+            groups: [{ provider: "openai", source: "verified", selectors: ["openai/gpt-4o", "openai/o3"] }],
+            stored: "openai/o3",
+            onSave: async (chain) => {
+              saved.push(chain);
+              return { kind: "success", message: "Saved" };
+            },
+          }),
+        ),
+      );
+      const input = host.querySelector(
+        `input[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`,
+      ) as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      expect(input?.placeholder).toBe(t("en", "settings.pickModel"));
+      await typeInput(win, input!, "gpt-4o");
+      const options = [...host.querySelectorAll('[role="option"]')].map((node) => node.textContent);
+      expect(options).toEqual(["openai/gpt-4o"]);
+      await pressKey(win, input!, "ArrowDown");
+      await pressKey(win, input!, "Enter");
+      expect(input?.value).toBe("openai/gpt-4o");
+
+      const addButton = [...host.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "settings.addToChain"),
+      ) as unknown as HTMLButtonElement;
+      await act(async () => addButton.click());
+      expect([...host.querySelectorAll("li .font-mono")].map((node) => node.textContent)).toEqual([
+        "openai/o3",
+        "openai/gpt-4o",
+      ]);
+      const saveButton = [...host.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "common.save"),
+      ) as unknown as HTMLButtonElement;
+      expect(saveButton.disabled).toBe(false);
+      await act(async () => saveButton.click());
+      expect(saved).toEqual(["openai/o3, openai/gpt-4o"]);
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
+  });
+
+  test("chain tab selector is a SearchableCombobox switching the active chain panel", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
+    const host = win.document.createElement("div");
+    win.document.body.appendChild(host);
+    const root = createRoot(host as unknown as Element);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(ChainsSection, {
+            locale: "en",
+            payload: {
+              ...detailPayload(),
+              model_chain: "openai/o3",
+              model_chains: [
+                { name: "deep", chain: "openai/o3", is_default: false, created_at: "t", updated_at: "t" },
+              ],
+            },
+            groups: [{ provider: "openai", source: "verified", selectors: ["openai/gpt-4o"] }],
+            onSettings: async () => ({ kind: "success" as const, message: "Saved" }),
+            onCreateDraft: async () => ({ kind: "success" as const, message: "Created" }),
+            onRemoveChain: () => {},
+            notice: null,
+            onOutcome: () => {},
+          }),
+        ),
+      );
+      const input = host.querySelector(
+        `input[role="combobox"][aria-label="${t("en", "settings.modelChains")}"]`,
+      ) as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      expect(input?.value).toBe(t("en", "settings.defaultChain"));
+      await typeInput(win, input!, "deep");
+      await pressKey(win, input!, "ArrowDown");
+      await pressKey(win, input!, "Enter");
+      expect(input?.value).toBe("deep");
+      const panels = host.querySelectorAll('[data-slot="tabs-content"]');
+      expect(panels.length).toBeGreaterThanOrEqual(2);
+      expect(panels[0]?.getAttribute("data-state")).toBe("inactive");
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
   });
 });
 
@@ -873,6 +990,7 @@ describe("seat assignment section", () => {
         ) as HTMLButtonElement | undefined;
       expect(saveButton()?.disabled).toBe(true);
       const trigger = container.querySelectorAll('[role="combobox"]')[0]!;
+      expect(trigger.tagName).toBe("INPUT");
       await act(async () => {
         trigger.dispatchEvent(
           new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }),
@@ -1101,8 +1219,8 @@ describe("App workflow boundaries", () => {
       "utf8",
     );
     expect(deliveryTab).toContain('aria-label={t(locale, "appDetail.delivery.filterRepo")}');
-    expect(source).toContain('aria-label={t(locale, "settings.runtimeHarness")}');
-    expect(source).toContain('aria-label={t(locale, "settings.modelChainField")}');
+    expect(source).toContain('ariaLabel={t(locale, "settings.runtimeHarness")}');
+    expect(source).toContain('ariaLabel={t(locale, "settings.modelChainField")}');
   });
 
   test("empty states stay honest: unconfigured provider", () => {
@@ -1216,6 +1334,16 @@ describe("section-scoped op feedback", () => {
         act(async () => {
           save().dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
         });
+      const openRow = async () => {
+        const edit = [...container.querySelectorAll("button")].find(
+          (node) => node.getAttribute("data-slot") === "settings-row-edit",
+        ) as unknown as HTMLButtonElement;
+        expect(edit).toBeDefined();
+        await act(async () => {
+          edit.click();
+        });
+      };
+      await openRow();
       const pick = async (label: string) => {
         const trigger = container.querySelector('[role="combobox"]')!;
         await act(async () => {
@@ -1242,6 +1370,7 @@ describe("section-scoped op feedback", () => {
       await act(async () => {
         cancel().dispatchEvent(new win.MouseEvent("click", { bubbles: true }) as unknown as Event);
       });
+      await openRow();
       expect(save().disabled).toBe(true);
       await pick("omp");
       expect(save().disabled).toBe(false);
@@ -1259,6 +1388,7 @@ describe("section-scoped op feedback", () => {
       expect(alert()).toBeUndefined();
       await act(async () => settle?.({ kind: "success", message: "Changes saved." }));
       expect(container.querySelector('[role="status"]')?.textContent).toBe("Changes saved.");
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("omp");
 
       await act(async () => root.unmount());
     } finally {
@@ -1773,5 +1903,17 @@ describe("save label vocabulary", () => {
       expect(t(locale, "admin.runtime.sweepSave")).toBe(expected);
       expect(t(locale, "admin.workspaces.slugSave")).toBe(expected);
     }
+  });
+});
+
+describe("isMcpAllowedForPlanSpa", () => {
+  test("mirrors the server MCP entitlement across Free, Pro, Unlimited, and Self-Hosted", () => {
+    expect(isMcpAllowedForPlanSpa("free", "saas")).toBe(false);
+    expect(isMcpAllowedForPlanSpa("pro", "saas")).toBe(true);
+    expect(isMcpAllowedForPlanSpa("unlimited", "saas")).toBe(true);
+    expect(isMcpAllowedForPlanSpa(null, "saas")).toBe(false);
+    expect(isMcpAllowedForPlanSpa(undefined, "saas")).toBe(false);
+    expect(isMcpAllowedForPlanSpa("free", "self-hosted")).toBe(true);
+    expect(isMcpAllowedForPlanSpa(null, "self-hosted")).toBe(true);
   });
 });

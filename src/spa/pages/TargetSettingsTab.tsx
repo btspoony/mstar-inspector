@@ -2,17 +2,12 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import {
   Button,
-  cn,
   Input,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   StatusBadge,
   ToggleGroup,
   ToggleGroupItem,
 } from "@design-system";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import { postJson } from "../api";
 import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
@@ -26,6 +21,7 @@ import {
 import { ReviewRulesCard } from "./ReviewRulesCard";
 import { reviewDepthOptions } from "./SettingsPage";
 import { settingsOpOutcome } from "./settings-helpers";
+import { SettingsRow } from "../components/SettingsRow";
 /**
  * The policy answers as the server states them — `effective` and `defaults`
  * share this shape. `effective.review_level: null` is a stored legacy override
@@ -221,91 +217,63 @@ function RepositorySettingRow({
     !isRepository && settingKey === "paused"
       ? "targets.settings.pausedDescShared"
       : SETTING_DESC_KEYS[settingKey];
-  const editLabel = t(locale, "common.edit");
+  const editLabel = t(locale, "settingsRow.edit");
   const collapseLabel = t(locale, "targets.settings.collapse");
   const restoreLabel = t(locale, "targets.settings.restore");
   return (
-    <div
-      data-slot="repo-config-row"
-      data-setting={settingKey}
-      data-state={
+    <SettingsRow
+      rowSlot="repo-config-row"
+      dataSetting={settingKey}
+      dataState={
         unreadable ? "unreadable" : !isRepository ? "shared" : overridden ? "overridden" : "inherited"
       }
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && editing) {
-          event.stopPropagation();
-          onCancel();
-        }
-      }}
-      className={cn(
-        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-4 last:border-b-0 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4",
-        unreadable && "border-l-2 border-l-(--tone-danger-fg) pl-3",
-      )}
-    >
-      <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <h3 className="text-sm font-semibold text-(--text-primary)">{title}</h3>
-          {unreadable ? (
-            <StatusBadge tone="danger" strength="quiet">
-              {t(locale, "targets.settings.unreadableBadge")}
-            </StatusBadge>
-          ) : null}
-          {isRepository ? (
-            <StatusBadge tone={overridden ? "warn" : "neutral"} strength="quiet">
-              {t(locale, overridden ? "targets.settings.overriddenBadge" : "targets.settings.inheritedBadge")}
-            </StatusBadge>
-          ) : null}
-        </div>
-        <p className="mt-1 text-xs text-(--text-muted)">
-          {description ?? t(locale, descKey)}
-        </p>
-      </div>
-      <div className="min-w-0 md:border-l md:border-(--border-subtle) md:pl-4">
-        <span className="sr-only">{t(locale, "targets.settings.currentValue")}: </span>
-        {value}
-      </div>
-      <div className="flex flex-col items-start justify-center gap-1.5 md:items-end">
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            ref={registerEditButton}
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={readOnly || unreadable}
-            title={unreadable ? t(locale, "targets.settings.unreadableLocked") : undefined}
-            aria-label={`${editing ? collapseLabel : editLabel}: ${title}`}
-            aria-expanded={editing}
-            onClick={editing ? onCancel : onEdit}
-          >
-            {editing ? collapseLabel : editLabel}
-          </Button>
-          {isRepository && (overridden || unreadable) ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={readOnly || unreadable}
-              title={unreadable ? t(locale, "targets.settings.unreadableLocked") : undefined}
-              aria-label={`${restoreLabel}: ${title}`}
-              onClick={onRestore}
-            >
-              {restoreLabel}
-            </Button>
-          ) : null}
-        </div>
-        {unreadable ? (
-          <p className="text-xs text-(--tone-danger-fg)">
+      valueLabel={t(locale, "targets.settings.currentValue")}
+      locale={locale}
+      id={`repo-policy-${settingKey}`}
+      title={title}
+      description={description ?? t(locale, descKey)}
+      value={value}
+      badge={
+        unreadable || isRepository ? (
+          <>
+            {unreadable ? (
+              <StatusBadge tone="danger" strength="quiet">
+                {t(locale, "targets.settings.unreadableBadge")}
+              </StatusBadge>
+            ) : null}
+            {isRepository ? (
+              <StatusBadge tone={overridden ? "warn" : "neutral"} strength="quiet">
+                {t(locale, overridden ? "targets.settings.overriddenBadge" : "targets.settings.inheritedBadge")}
+              </StatusBadge>
+            ) : null}
+          </>
+        ) : undefined
+      }
+      className={unreadable ? "border-l-2 border-l-(--tone-danger-fg) pl-3" : undefined}
+      action={
+        unreadable ? (
+          <p className="w-full text-xs text-(--tone-danger-fg)">
             {t(locale, "targets.settings.unreadableLocked")}
           </p>
-        ) : null}
-        {error && !editing ? (
-          <p role="alert" className="text-xs text-destructive">
-            {error}
-          </p>
-        ) : null}
-      </div>
-      {children}
-    </div>
+        ) : undefined
+      }
+      editor={children}
+      editorActions={false}
+      editing={editing}
+      onEdit={onEdit}
+      onCancel={onCancel}
+      disabled={readOnly || unreadable}
+      collapseLabel={collapseLabel}
+      editAriaLabel={`${editing ? collapseLabel : editLabel}: ${title}`}
+      editTitle={unreadable ? t(locale, "targets.settings.unreadableLocked") : undefined}
+      registerEditButton={registerEditButton}
+      onRestore={isRepository && (overridden || unreadable) ? onRestore : undefined}
+      restoreLabel={restoreLabel}
+      restoreDisabled={readOnly || unreadable}
+      restoreTitle={unreadable ? t(locale, "targets.settings.unreadableLocked") : undefined}
+      restoreAriaLabel={`${restoreLabel}: ${title}`}
+      error={editing ? null : error}
+    />
   );
 }
 
@@ -381,7 +349,7 @@ function RepositorySettingEditor({
       ref={containerRef}
       data-slot="repo-config-editor"
       data-setting={settingKey}
-      className="flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-4 md:col-span-3"
+      className="flex flex-col gap-3"
     >
       {presentation === "repository" ? (
         <p className="text-xs text-(--text-muted)">
@@ -409,27 +377,21 @@ function RepositorySettingEditor({
           </ToggleGroup>
         ) : null}
         {settingKey === "depth" ? (
-          <Select
+          <SearchableCombobox
+            locale={locale}
+            options={levelOptions}
             value={depthPending ? "" : depth}
-            disabled={busy}
-            onValueChange={(value) => {
-              setDepth(value as ReviewLevel);
-              setDepthTouched(true);
+            onChange={(value) => {
+              if (isReviewLevel(value)) {
+                setDepth(value);
+                setDepthTouched(true);
+              }
             }}
-          >
-            <SelectTrigger aria-label={t(locale, "settings.reviewDepth")} className="max-w-full">
-              <SelectValue placeholder={t(locale, "targets.settings.depthOperatorDefault")}>
-                {levelOptions.find((option) => option.value === depth)?.label}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              {levelOptions.map((option) => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            placeholder={t(locale, "targets.settings.depthOperatorDefault")}
+            ariaLabel={t(locale, "settings.reviewDepth")}
+            disabled={busy}
+            className="max-w-xs"
+          />
         ) : null}
         {settingKey === "gate" ? (
           <>
@@ -801,7 +763,7 @@ export function TargetSettingsTab({
   const { effective, overrides } = payload;
   const gateUnreadable = !effective.check_pass_verdicts_readable;
   const path = `${apiBase()}/api/targets/${encodeURIComponent(payload.target.target_id)}`;
-  const defaultsHref = `${apiBase()}/repos/all?tab=settings`;
+  const defaultsHref = `${apiBase()}/settings?tab=review-policy`;
 
   const isOverridden = (key: RepositorySettingKey): boolean =>
     SETTING_RESTORE_KEYS[key].some((wireKey) => overrides[wireKey]);

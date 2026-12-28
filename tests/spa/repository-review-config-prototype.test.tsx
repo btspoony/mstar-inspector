@@ -608,6 +608,8 @@ describe("review configuration card contracts against fixture scenarios", () => 
       const rows = [...view.container.querySelectorAll('[data-slot="repo-config-row"]')];
       expect(rows.map((row) => row.getAttribute("data-setting"))).toEqual([...SETTING_KEYS]);
       expect(rows.every((row) => row.getAttribute("data-state") === "shared")).toBe(true);
+      expect(rows.every((row) => row.className.includes("md:grid-cols-"))).toBe(true);
+      expect(view.container.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
       expect(rows.every((row) => !row.className.includes("tone-warn-solid"))).toBe(true);
       expect(view.container.textContent).not.toContain(t("en", "targets.settings.inheritedBadge"));
       expect(view.container.textContent).not.toContain(t("en", "targets.settings.overriddenBadge"));
@@ -747,7 +749,7 @@ describe("single-value review configuration UX (shared contract)", () => {
           expect(readSpaRowValue(row!, "zh_CN"), `${id}/${key} current value`).toBe(
             expectedRowValueText(key, scenario, "zh_CN"),
           );
-          const edit = view.rowButton(key, t("zh_CN", "common.edit" as DictionaryKey));
+          const edit = view.rowButton(key, t("zh_CN", "settingsRow.edit" as DictionaryKey));
           if (scenario.expected.editable.includes(key)) {
             expect(edit?.hasAttribute("disabled"), `edit ${key}`).toBe(false);
           } else {

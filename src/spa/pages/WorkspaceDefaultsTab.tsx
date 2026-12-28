@@ -1,4 +1,4 @@
-import type { Locale } from "../../i18n";
+import { t, type Locale } from "../../i18n";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
 import { ReviewRulesCard } from "./ReviewRulesCard";
@@ -55,21 +55,38 @@ export function WorkspaceDefaultsTab({
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
 }) {
   return (
-    <div className="flex flex-col">
-      <ReviewSettingsCards
-        locale={locale}
-        presentation="shared"
-        settings={payload.defaults}
-        path={`${apiBase()}/api/targets/defaults`}
-        readOnly={!canManage}
-        onReload={onReload}
-      />
-      <ReviewRulesCard
-        locale={locale}
-        mode="workspace"
-        canManage={canManage}
-        onReload={onReload}
-      />
+    <div className="flex flex-col gap-(--spacing-4)">
+      <section
+        data-slot="workspace-default-policies-group"
+        aria-label={t(locale, "workspace.reviewPolicyGroupDefaults")}
+        className="flex flex-col"
+      >
+        <div className="border-b border-(--border-subtle) py-3">
+          <h2 className="text-sm font-semibold text-(--text-primary)">
+            {t(locale, "workspace.reviewPolicyGroupDefaults")}
+          </h2>
+        </div>
+        <ReviewSettingsCards
+          locale={locale}
+          presentation="shared"
+          settings={payload.defaults}
+          path={`${apiBase()}/api/targets/defaults`}
+          readOnly={!canManage}
+          onReload={onReload}
+        />
+      </section>
+      <section
+        data-slot="workspace-default-rules-group"
+        aria-label={t(locale, "workspace.reviewPolicyGroupRules")}
+        className="flex flex-col"
+      >
+        <ReviewRulesCard
+          locale={locale}
+          mode="workspace"
+          canManage={canManage}
+          onReload={onReload}
+        />
+      </section>
     </div>
   );
 }

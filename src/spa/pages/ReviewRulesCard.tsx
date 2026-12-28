@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { Button, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, putJson } from "../api";
+import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import { apiBase } from "../workspace-base";
 
 // Mirror pure validation bounds/rules from packages/shared/src/review-rules.ts
@@ -236,13 +238,15 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
-function sameRules(a: ReviewRulesValues, b: ReviewRulesValues): boolean {
-  return (
-    a.customRules === b.customRules &&
-    a.outputLanguage === b.outputLanguage &&
-    sameStringList(a.pathIgnoreGlobs, b.pathIgnoreGlobs) &&
-    sameStringList(a.targetBranches, b.targetBranches)
-  );
+function isFieldDirty(
+  field: ReviewRuleField,
+  draft: ReviewRulesValues,
+  baseline: ReviewRulesValues,
+): boolean {
+  if (field === "customRules") return draft.customRules !== baseline.customRules;
+  if (field === "pathIgnoreGlobs") return !sameStringList(draft.pathIgnoreGlobs, baseline.pathIgnoreGlobs);
+  if (field === "targetBranches") return !sameStringList(draft.targetBranches, baseline.targetBranches);
+  return draft.outputLanguage !== baseline.outputLanguage;
 }
 
 function parseJsonText(text: string): unknown {
@@ -268,62 +272,19 @@ function isRedirectApiError(err: unknown): boolean {
   );
 }
 
-function RulesFieldHeader({
-  locale,
-  mode,
-  field,
-  labelKey,
-  idPrefix,
-  overridden,
-  canManage,
-  busy,
-  restoring,
-  onRestore,
-}: {
-  locale: Locale;
-  mode: "workspace" | "repository";
-  field: ReviewRuleField;
-  labelKey: DictionaryKey;
-  idPrefix: string;
-  overridden: boolean;
-  canManage: boolean;
-  busy: boolean;
-  restoring: ReviewRuleField | null;
-  onRestore: () => void;
-}) {
-  const label = t(locale, labelKey);
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <label
-          htmlFor={`${idPrefix}-${FIELD_IDS[field]}`}
-          className="text-xs font-medium text-(--text-secondary)"
-        >
-          {label}
-        </label>
-        {mode === "repository" ? (
-          <StatusBadge tone={overridden ? "warn" : "neutral"} strength="quiet">
-            {t(locale, overridden ? "reviewRules.overriddenBadge" : "reviewRules.inheritedBadge")}
-          </StatusBadge>
-        ) : null}
-      </div>
-      {mode === "repository" && overridden ? (
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          disabled={!canManage || busy || restoring !== null}
-          aria-label={t(locale, "reviewRules.restoreFieldAria", { field: label })}
-          onClick={onRestore}
-        >
-          {restoring === field
-            ? t(locale, "reviewRules.restoring")
-            : t(locale, "reviewRules.restoreAction")}
-        </Button>
-      ) : null}
-    </div>
-  );
-}
+const FIELD_LABEL_KEYS: Record<ReviewRuleField, DictionaryKey> = {
+  customRules: "reviewRules.customRulesLabel",
+  pathIgnoreGlobs: "reviewRules.pathIgnoreGlobsLabel",
+  targetBranches: "reviewRules.targetBranchesLabel",
+  outputLanguage: "reviewRules.outputLanguageLabel",
+};
+
+const FIELD_DESC_KEYS: Record<ReviewRuleField, DictionaryKey> = {
+  customRules: "reviewRules.customRulesDescription",
+  pathIgnoreGlobs: "reviewRules.globsDescription",
+  targetBranches: "reviewRules.branchesDescription",
+  outputLanguage: "reviewRules.languageDescription",
+};
 
 export function ReviewRulesCard({
   locale,
@@ -357,13 +318,10 @@ export function ReviewRulesCard({
 
   const [saving, setSaving] = useState(false);
   const [restoring, setRestoring] = useState<ReviewRuleField | null>(null);
-  const [mutationError, setMutationError] = useState<{
-    kind: "save" | "restore";
-    message: string | null;
-  } | null>(null);
-  const [savedCopy, setSavedCopy] = useState<"saved" | "restored" | null>(null);
+  const [restoreFeedback, setRestoreFeedback] = useState<
+    { field: ReviewRuleField; kind: "restored" } | { field: ReviewRuleField; kind: "error"; message: string } | null
+  >(null);
   const aliveRef = useRef(true);
-  const draftRevisionRef = useRef(0);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -379,9 +337,11 @@ export function ReviewRulesCard({
     setLanguage(values.outputLanguage);
   }
 
-  function clearFeedback(): void {
-    setMutationError(null);
-    setSavedCopy(null);
+  function applyFieldDraft(field: ReviewRuleField, values: ReviewRulesValues): void {
+    if (field === "customRules") setCustomRulesText(values.customRules);
+    if (field === "pathIgnoreGlobs") setGlobsText(values.pathIgnoreGlobs.join("\n"));
+    if (field === "targetBranches") setBranchesText(values.targetBranches.join("\n"));
+    if (field === "outputLanguage") setLanguage(values.outputLanguage);
   }
 
   useEffect(() => {
@@ -392,8 +352,7 @@ export function ReviewRulesCard({
     setOverrides(null);
     setSaving(false);
     setRestoring(null);
-    setMutationError(null);
-    setSavedCopy(null);
+    setRestoreFeedback(null);
     void (async () => {
       try {
         const raw = await fetchJson(url);
@@ -430,7 +389,6 @@ export function ReviewRulesCard({
   }, [url, reloadTick, mode, canManage]);
 
   const parsedDraft = parseDraft(customRulesText, globsText, branchesText, language);
-  const draftValues = parsedDraft.issues.length === 0 ? parsedDraft.values : null;
   const issueByField = new Map<ReviewRuleField, DraftIssue>();
   for (const issue of parsedDraft.issues) {
     if (!issueByField.has(issue.field)) issueByField.set(issue.field, issue);
@@ -440,140 +398,260 @@ export function ReviewRulesCard({
     return issue === undefined ? null : t(locale, issue.key, issue.params);
   };
 
-  const busy = saving || restoring !== null;
-  const dirty =
-    baseline !== null && draftValues !== null && !sameRules(baseline, draftValues);
-  const saveDisabled =
+  const fieldSaveDisabled = (field: ReviewRuleField): boolean =>
     !canManage ||
+    saving ||
+    restoring !== null ||
     phase !== "ready" ||
-    busy ||
     baseline === null ||
-    draftValues === null ||
-    !dirty;
+    fieldError(field) !== null ||
+    !isFieldDirty(field, parsedDraft.values, baseline);
 
-  function applyRestoredField(field: ReviewRuleField, effective: ReviewRulesValues): void {
-    if (field === "customRules") setCustomRulesText(effective.customRules);
-    if (field === "pathIgnoreGlobs") setGlobsText(effective.pathIgnoreGlobs.join("\n"));
-    if (field === "targetBranches") setBranchesText(effective.targetBranches.join("\n"));
-    if (field === "outputLanguage") setLanguage(effective.outputLanguage);
-  }
-
-  async function handleSave(): Promise<void> {
-    if (saveDisabled || baseline === null || draftValues === null) return;
-    let body: Record<string, unknown>;
-    if (mode === "workspace") {
-      body = {
-        customRules: draftValues.customRules,
-        pathIgnoreGlobs: draftValues.pathIgnoreGlobs,
-        targetBranches: draftValues.targetBranches,
-        outputLanguage: draftValues.outputLanguage,
-      };
-    } else {
-      body = {};
-      if (draftValues.customRules !== baseline.customRules) {
-        body.customRules = draftValues.customRules;
-      }
-      if (!sameStringList(draftValues.pathIgnoreGlobs, baseline.pathIgnoreGlobs)) {
-        body.pathIgnoreGlobs = draftValues.pathIgnoreGlobs;
-      }
-      if (!sameStringList(draftValues.targetBranches, baseline.targetBranches)) {
-        body.targetBranches = draftValues.targetBranches;
-      }
-      if (draftValues.outputLanguage !== baseline.outputLanguage) {
-        body.outputLanguage = draftValues.outputLanguage;
-      }
-      if (Object.keys(body).length === 0) return;
+  async function handleSaveField(field: ReviewRuleField): Promise<SettingsRowSaveResult> {
+    if (fieldSaveDisabled(field) || baseline === null) {
+      return { ok: false, message: fieldError(field) ?? t(locale, "reviewRules.saveFailed") };
     }
-    const requestRevision = draftRevisionRef.current;
+    const value = parsedDraft.values;
+    const body: Record<string, unknown> =
+      field === "customRules"
+        ? { customRules: value.customRules }
+        : field === "pathIgnoreGlobs"
+          ? { pathIgnoreGlobs: value.pathIgnoreGlobs }
+          : field === "targetBranches"
+            ? { targetBranches: value.targetBranches }
+            : { outputLanguage: value.outputLanguage };
+
     setSaving(true);
-    setMutationError(null);
-    setSavedCopy(null);
+    setRestoreFeedback(null);
     try {
       const { status, body: rawText } = await putJson(url, body);
-      if (!aliveRef.current) return;
+      if (!aliveRef.current) return { ok: false, message: "" };
       const responseBody = parseJsonText(rawText);
       if (status < 200 || status >= 300) {
-        setMutationError({ kind: "save", message: readServerError(responseBody) });
-        return;
+        return {
+          ok: false,
+          message: readServerError(responseBody) ?? t(locale, "reviewRules.saveFailed"),
+        };
       }
       if (mode === "workspace") {
         const parsed = parseRulesValues(responseBody);
         if (parsed === null) {
-          setMutationError({ kind: "save", message: null });
-          return;
+          return { ok: false, message: t(locale, "reviewRules.saveFailed") };
         }
         setBaseline(parsed);
-        if (draftRevisionRef.current === requestRevision) applyDraft(parsed);
+        applyFieldDraft(field, parsed);
       } else {
         const parsed = parseRepositoryPayload(responseBody);
         if (parsed === null) {
-          setMutationError({ kind: "save", message: null });
-          return;
+          return { ok: false, message: t(locale, "reviewRules.saveFailed") };
         }
         setBaseline(parsed.effective);
         setOverrides(parsed.overrides);
-        if (draftRevisionRef.current === requestRevision) applyDraft(parsed.effective);
+        applyFieldDraft(field, parsed.effective);
       }
-      setSavedCopy("saved");
       if (mode === "workspace" && onReload !== undefined) {
         void onReload({ background: true }).catch(() => {});
       }
+      return { ok: true, message: t(locale, "reviewRules.saved") };
     } catch (err) {
-      if (!aliveRef.current || isRedirectApiError(err)) return;
-      setMutationError({ kind: "save", message: null });
+      if (isRedirectApiError(err)) {
+        return { ok: false, message: t(locale, "reviewRules.saveFailed") };
+      }
+      return { ok: false, message: t(locale, "reviewRules.saveFailed") };
     } finally {
       if (aliveRef.current) setSaving(false);
     }
   }
 
   async function handleRestore(field: ReviewRuleField): Promise<void> {
-    if (mode !== "repository" || !canManage || busy || phase !== "ready") return;
+    if (mode !== "repository" || !canManage || saving || restoring !== null || phase !== "ready") return;
     if (overrides === null || !overrides[field]) return;
-    const requestRevision = draftRevisionRef.current;
     setRestoring(field);
-    setMutationError(null);
-    setSavedCopy(null);
+    setRestoreFeedback(null);
     try {
       const { status, body: rawText } = await putJson(url, { [field]: null });
       if (!aliveRef.current) return;
       const responseBody = parseJsonText(rawText);
       if (status < 200 || status >= 300) {
-        setMutationError({ kind: "restore", message: readServerError(responseBody) });
+        setRestoreFeedback({
+          field,
+          kind: "error",
+          message: readServerError(responseBody) ?? t(locale, "reviewRules.restoreFailed"),
+        });
         return;
       }
       const parsed = parseRepositoryPayload(responseBody);
       if (parsed === null) {
-        setMutationError({ kind: "restore", message: null });
+        setRestoreFeedback({
+          field,
+          kind: "error",
+          message: t(locale, "reviewRules.restoreFailed"),
+        });
         return;
       }
       setBaseline(parsed.effective);
       setOverrides(parsed.overrides);
-      if (draftRevisionRef.current === requestRevision) {
-        applyRestoredField(field, parsed.effective);
-      }
-      setSavedCopy("restored");
+      applyFieldDraft(field, parsed.effective);
+      setRestoreFeedback({ field, kind: "restored" });
     } catch (err) {
       if (!aliveRef.current || isRedirectApiError(err)) return;
-      setMutationError({ kind: "restore", message: null });
+      setRestoreFeedback({
+        field,
+        kind: "error",
+        message: t(locale, "reviewRules.restoreFailed"),
+      });
     } finally {
       if (aliveRef.current) setRestoring(null);
     }
   }
 
-  const customRulesError = fieldError("customRules");
-  const globsError = fieldError("pathIgnoreGlobs");
-  const branchesError = fieldError("targetBranches");
-  const overriddenFor = (field: ReviewRuleField): boolean =>
-    mode === "repository" && overrides !== null && overrides[field];
-  const inputsDisabled = !canManage || busy;
-  const mutationMessage =
-    mutationError === null
-      ? null
-      : (mutationError.message ??
-        t(
-          locale,
-          mutationError.kind === "restore" ? "reviewRules.restoreFailed" : "reviewRules.saveFailed",
-        ));
+  function summaryFor(field: ReviewRuleField, values: ReviewRulesValues): ReactNode {
+    if (field === "customRules") {
+      const text = values.customRules.trim();
+      if (text.length === 0) {
+        return <span className="font-normal text-(--text-muted)">{t(locale, "reviewRules.customRulesEmpty")}</span>;
+      }
+      const firstLine = text.split(/\r?\n/)[0] ?? text;
+      return (
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="line-clamp-1 break-words">{firstLine}</span>
+          <span className="text-xs font-normal text-(--text-muted)">
+            {t(locale, "reviewRules.customRulesSummaryChars", { count: text.length })}
+          </span>
+        </div>
+      );
+    }
+    if (field === "pathIgnoreGlobs") {
+      if (values.pathIgnoreGlobs.length === 0) {
+        return <span className="font-normal text-(--text-muted)">{t(locale, "reviewRules.globsEmpty")}</span>;
+      }
+      const preview = values.pathIgnoreGlobs.slice(0, 3).join(", ");
+      return (
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="break-words font-mono text-xs">{preview}</span>
+          <span className="text-xs font-normal text-(--text-muted)">
+            {t(locale, "reviewRules.globsCount", { count: values.pathIgnoreGlobs.length })}
+          </span>
+        </div>
+      );
+    }
+    if (field === "targetBranches") {
+      if (values.targetBranches.length === 0) {
+        return <span className="font-normal text-(--text-muted)">{t(locale, "reviewRules.branchesAll")}</span>;
+      }
+      const preview = values.targetBranches.slice(0, 3).join(", ");
+      return (
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="break-words font-mono text-xs">{preview}</span>
+          <span className="text-xs font-normal text-(--text-muted)">
+            {t(locale, "reviewRules.branchesCount", { count: values.targetBranches.length })}
+          </span>
+        </div>
+      );
+    }
+    return t(locale, LANGUAGE_LABEL_KEYS[values.outputLanguage]);
+  }
+
+  function renderEditor(
+    field: ReviewRuleField,
+    busy: boolean,
+  ): ReactNode {
+    const controlId = `${idPrefix}-${FIELD_IDS[field]}`;
+    const errorMessage = fieldError(field);
+    const inputDisabled = !canManage || busy || restoring !== null;
+    const hint =
+      field === "customRules"
+        ? t(locale, "reviewRules.customRulesHint", { max: CUSTOM_RULES_MAX_CHARS })
+        : field === "pathIgnoreGlobs"
+          ? t(locale, "reviewRules.pathIgnoreGlobsHint", {
+              max: PATH_IGNORE_GLOBS_MAX,
+              maxLen: PATH_IGNORE_GLOB_MAX_CHARS,
+            })
+          : field === "targetBranches"
+            ? t(locale, "reviewRules.targetBranchesHint", {
+                max: TARGET_BRANCHES_MAX,
+                maxLen: TARGET_BRANCH_MAX_CHARS,
+              })
+            : t(locale, "reviewRules.outputLanguageHint");
+    return (
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor={controlId} className="text-xs font-medium text-(--text-secondary)">
+          {t(locale, FIELD_LABEL_KEYS[field])}
+        </label>
+        {field === "customRules" ? (
+          <textarea
+            id={controlId}
+            value={customRulesText}
+            disabled={inputDisabled}
+            aria-invalid={errorMessage !== null ? true : undefined}
+            aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
+            placeholder={t(locale, "reviewRules.customRulesPlaceholder")}
+            onChange={(event) => {
+              setCustomRulesText(event.target.value);
+              setRestoreFeedback(null);
+            }}
+            className="min-h-24 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
+          />
+        ) : null}
+        {field === "pathIgnoreGlobs" ? (
+          <textarea
+            id={controlId}
+            value={globsText}
+            disabled={inputDisabled}
+            aria-invalid={errorMessage !== null ? true : undefined}
+            aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
+            placeholder={t(locale, "reviewRules.pathIgnoreGlobsPlaceholder")}
+            onChange={(event) => {
+              setGlobsText(event.target.value);
+              setRestoreFeedback(null);
+            }}
+            className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
+          />
+        ) : null}
+        {field === "targetBranches" ? (
+          <textarea
+            id={controlId}
+            value={branchesText}
+            disabled={inputDisabled}
+            aria-invalid={errorMessage !== null ? true : undefined}
+            aria-describedby={errorMessage !== null ? `${controlId}-error` : undefined}
+            placeholder={t(locale, "reviewRules.targetBranchesPlaceholder")}
+            onChange={(event) => {
+              setBranchesText(event.target.value);
+              setRestoreFeedback(null);
+            }}
+            className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
+          />
+        ) : null}
+        {field === "outputLanguage" ? (
+          <SearchableCombobox
+            inputId={controlId}
+            locale={locale}
+            options={REVIEW_OUTPUT_LANGUAGES.map((code) => ({
+              value: code,
+              label: t(locale, LANGUAGE_LABEL_KEYS[code]),
+            }))}
+            value={language}
+            onChange={(next) => {
+              if (isOutputLanguage(next)) setLanguage(next);
+              setRestoreFeedback(null);
+            }}
+            ariaLabel={t(locale, "reviewRules.outputLanguageLabel")}
+            disabled={inputDisabled}
+            className="max-w-xs"
+          />
+        ) : null}
+        <p className="text-xs text-(--text-muted)">{hint}</p>
+      </div>
+    );
+  }
+
+  const fields: ReviewRuleField[] = [
+    "customRules",
+    "pathIgnoreGlobs",
+    "targetBranches",
+    "outputLanguage",
+  ];
 
   return (
     <section
@@ -618,212 +696,68 @@ export function ReviewRulesCard({
             {t(locale, "reviewRules.retry")}
           </Button>
         </div>
-      ) : (
-        <form
-          className="flex flex-col gap-4"
-          onSubmit={(event: SubmitEvent<HTMLFormElement>) => {
-            event.preventDefault();
-            void handleSave();
-          }}
-        >
-          <div data-review-field="customRules" className="flex flex-col gap-1.5">
-            <RulesFieldHeader
-              locale={locale}
-              mode={mode}
-              field="customRules"
-              labelKey="reviewRules.customRulesLabel"
-              idPrefix={idPrefix}
-              overridden={overriddenFor("customRules")}
-              canManage={canManage}
-              busy={busy}
-              restoring={restoring}
-              onRestore={() => void handleRestore("customRules")}
-            />
-            <textarea
-              id={`${idPrefix}-${FIELD_IDS.customRules}`}
-              value={customRulesText}
-              disabled={inputsDisabled}
-              aria-invalid={customRulesError !== null ? true : undefined}
-              aria-describedby={
-                customRulesError !== null ? `${idPrefix}-custom-rules-error` : undefined
-              }
-              placeholder={t(locale, "reviewRules.customRulesPlaceholder")}
-              onChange={(event) => {
-                draftRevisionRef.current += 1;
-                setCustomRulesText(event.target.value);
-                clearFeedback();
-              }}
-              className="min-h-24 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-            />
-            <p className="text-xs text-(--text-muted)">
-              {t(locale, "reviewRules.customRulesHint", { max: CUSTOM_RULES_MAX_CHARS })}
-            </p>
-            {customRulesError !== null ? (
-              <p
-                id={`${idPrefix}-custom-rules-error`}
-                role="alert"
-                className="text-xs text-(--tone-danger-fg)"
-              >
-                {customRulesError}
-              </p>
-            ) : null}
-          </div>
-
-          <div data-review-field="pathIgnoreGlobs" className="flex flex-col gap-1.5">
-            <RulesFieldHeader
-              locale={locale}
-              mode={mode}
-              field="pathIgnoreGlobs"
-              labelKey="reviewRules.pathIgnoreGlobsLabel"
-              idPrefix={idPrefix}
-              overridden={overriddenFor("pathIgnoreGlobs")}
-              canManage={canManage}
-              busy={busy}
-              restoring={restoring}
-              onRestore={() => void handleRestore("pathIgnoreGlobs")}
-            />
-            <textarea
-              id={`${idPrefix}-${FIELD_IDS.pathIgnoreGlobs}`}
-              value={globsText}
-              disabled={inputsDisabled}
-              aria-invalid={globsError !== null ? true : undefined}
-              aria-describedby={globsError !== null ? `${idPrefix}-path-ignore-globs-error` : undefined}
-              placeholder={t(locale, "reviewRules.pathIgnoreGlobsPlaceholder")}
-              onChange={(event) => {
-                draftRevisionRef.current += 1;
-                setGlobsText(event.target.value);
-                clearFeedback();
-              }}
-              className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-            />
-            <p className="text-xs text-(--text-muted)">
-              {t(locale, "reviewRules.pathIgnoreGlobsHint", {
-                max: PATH_IGNORE_GLOBS_MAX,
-                maxLen: PATH_IGNORE_GLOB_MAX_CHARS,
-              })}
-            </p>
-            {globsError !== null ? (
-              <p
-                id={`${idPrefix}-path-ignore-globs-error`}
-                role="alert"
-                className="text-xs text-(--tone-danger-fg)"
-              >
-                {globsError}
-              </p>
-            ) : null}
-          </div>
-
-          <div data-review-field="targetBranches" className="flex flex-col gap-1.5">
-            <RulesFieldHeader
-              locale={locale}
-              mode={mode}
-              field="targetBranches"
-              labelKey="reviewRules.targetBranchesLabel"
-              idPrefix={idPrefix}
-              overridden={overriddenFor("targetBranches")}
-              canManage={canManage}
-              busy={busy}
-              restoring={restoring}
-              onRestore={() => void handleRestore("targetBranches")}
-            />
-            <textarea
-              id={`${idPrefix}-${FIELD_IDS.targetBranches}`}
-              value={branchesText}
-              disabled={inputsDisabled}
-              aria-invalid={branchesError !== null ? true : undefined}
-              aria-describedby={
-                branchesError !== null ? `${idPrefix}-target-branches-error` : undefined
-              }
-              placeholder={t(locale, "reviewRules.targetBranchesPlaceholder")}
-              onChange={(event) => {
-                draftRevisionRef.current += 1;
-                setBranchesText(event.target.value);
-                clearFeedback();
-              }}
-              className="min-h-20 w-full max-w-2xl rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-            />
-            <p className="text-xs text-(--text-muted)">
-              {t(locale, "reviewRules.targetBranchesHint", {
-                max: TARGET_BRANCHES_MAX,
-                maxLen: TARGET_BRANCH_MAX_CHARS,
-              })}
-            </p>
-            {branchesError !== null ? (
-              <p
-                id={`${idPrefix}-target-branches-error`}
-                role="alert"
-                className="text-xs text-(--tone-danger-fg)"
-              >
-                {branchesError}
-              </p>
-            ) : null}
-          </div>
-
-          <div data-review-field="outputLanguage" className="flex flex-col gap-1.5">
-            <RulesFieldHeader
-              locale={locale}
-              mode={mode}
-              field="outputLanguage"
-              labelKey="reviewRules.outputLanguageLabel"
-              idPrefix={idPrefix}
-              overridden={overriddenFor("outputLanguage")}
-              canManage={canManage}
-              busy={busy}
-              restoring={restoring}
-              onRestore={() => void handleRestore("outputLanguage")}
-            />
-            <select
-              id={`${idPrefix}-${FIELD_IDS.outputLanguage}`}
-              value={language}
-              disabled={inputsDisabled}
-              onChange={(event) => {
-                const next = event.target.value;
-                if (isOutputLanguage(next)) {
-                  draftRevisionRef.current += 1;
-                  setLanguage(next);
-                }
-                clearFeedback();
-              }}
-              className="h-(--control-h-md) w-full max-w-xs rounded-sm border border-(--border-default) bg-(--surface-card) px-3 text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {REVIEW_OUTPUT_LANGUAGES.map((code) => (
-                <option key={code} value={code}>
-                  {t(locale, LANGUAGE_LABEL_KEYS[code])}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-(--text-muted)">
-              {t(locale, "reviewRules.outputLanguageHint")}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <Button
-              type="submit"
-              size="sm"
-              disabled={saveDisabled}
-              status={saving ? "loading" : undefined}
-            >
-              {t(locale, "common.save")}
-            </Button>
-            {saving ? (
-              <span role="status" className="sr-only">
-                {t(locale, "common.saving")}
-              </span>
-            ) : null}
-            {savedCopy !== null ? (
-              <p role="status" className="text-xs text-(--tone-success-fg)">
-                {t(locale, savedCopy === "saved" ? "reviewRules.saved" : "reviewRules.restored")}
-              </p>
-            ) : null}
-          </div>
-          {mutationMessage !== null ? (
-            <p role="alert" className="text-xs text-(--tone-danger-fg)">
-              {mutationMessage}
-            </p>
-          ) : null}
-        </form>
-      )}
+      ) : baseline !== null ? (
+        <div className="flex flex-col">
+          {fields.map((field) => {
+            const overridden = mode === "repository" && overrides !== null && overrides[field];
+            const label = t(locale, FIELD_LABEL_KEYS[field]);
+            const restoreMessage =
+              restoreFeedback?.field === field && restoreFeedback.kind === "error"
+                ? restoreFeedback.message
+                : null;
+            return (
+              <div key={field} data-review-field={field}>
+                <SettingsRow
+                  locale={locale}
+                  id={`${idPrefix}-${FIELD_IDS[field]}`}
+                  title={label}
+                  description={t(locale, FIELD_DESC_KEYS[field])}
+                  value={summaryFor(field, baseline)}
+                  badge={
+                    mode === "repository" ? (
+                      <StatusBadge tone={overridden ? "warn" : "neutral"} strength="quiet">
+                        {t(
+                          locale,
+                          overridden ? "reviewRules.overriddenBadge" : "reviewRules.inheritedBadge",
+                        )}
+                      </StatusBadge>
+                    ) : undefined
+                  }
+                  editor={({ busy }) => renderEditor(field, busy)}
+                  onEditorSave={() => handleSaveField(field)}
+                  saveDisabled={fieldSaveDisabled(field)}
+                  error={fieldError(field) ?? restoreMessage}
+                  statusMessage={
+                    restoreFeedback?.field === field && restoreFeedback.kind === "restored"
+                      ? t(locale, "reviewRules.restored")
+                      : null
+                  }
+                  disabled={!canManage || restoring !== null}
+                  onEdit={() => {
+                    applyFieldDraft(field, baseline);
+                    setRestoreFeedback(null);
+                  }}
+                  onCancel={() => {
+                    applyFieldDraft(field, baseline);
+                    setRestoreFeedback(null);
+                  }}
+                  onRestore={
+                    mode === "repository" && overridden
+                      ? () => void handleRestore(field)
+                      : undefined
+                  }
+                  restoreLabel={
+                    restoring === field
+                      ? t(locale, "reviewRules.restoring")
+                      : t(locale, "reviewRules.restoreAction")
+                  }
+                  restoreAriaLabel={t(locale, "reviewRules.restoreFieldAria", { field: label })}
+                />
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
     </section>
   );
 }

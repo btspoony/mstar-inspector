@@ -191,8 +191,9 @@ export function settingsTabRedirect(pathname: string, _search: string): string |
  * never matches here.
  *
  * The repository overview is `/dashboard/<workspaceRef>/repos`, and one
- * repository is `…/repos/:targetId` — a target UUID, or `all` for the
- * workspace-defaults entry. The two dashboard roots are redirects
+ * repository is `…/repos/:targetId` — a target UUID, or the legacy `all`
+ * compatibility address (matched here, redirected client-side by
+ * `TargetDetailPage`). The two dashboard roots are redirects
  * ({@link DASHBOARD_ROOT_PATHS}), never pages.
  */
 export function matchSpaRoute(pathname: string): SpaRoute | null {

@@ -57,6 +57,7 @@ import {
   type TargetPolicyPayload,
 } from "./TargetSettingsTab";
 import { TargetConnectionTab } from "./TargetConnectionTab";
+import { LOCATION_UPDATED_EVENT } from "../shell";
 import {
   ADD_REPOSITORY_LIMIT,
   authorizationRedirectHref,
@@ -77,7 +78,6 @@ import {
 } from "./data";
 import {
   parseWorkspaceDefaults,
-  WorkspaceDefaultsTab,
   type WorkspaceDefaultsPayload,
 } from "./WorkspaceDefaultsTab";
 
@@ -138,7 +138,7 @@ export type RepositoryAppsRead = {
 export async function loadRepositoryApps(base: string): Promise<RepositoryAppsRead | null> {
   return parseRepositoryApps(await fetchJson(`${base}/api/apps`));
 }
-/** The fixed first row's count pill. */
+/** A formatted repository count pill. */
 export function repositoryCountLabel(locale: SpaBoot["locale"], count: number): string {
   return count === 1
     ? t(locale, "targets.repositoryCountOne")
@@ -162,12 +162,9 @@ export function targetRepositoryName(target: RepositoryIdentity): string {
   if (target.repo_owner === null || target.repo_name === null) return "";
   return `${target.repo_owner}/${target.repo_name}`;
 }
-type RepositoryTableRow =
-  | { kind: "all" }
-  | { kind: "target"; target: TargetListRow };
 /**
- * The loaded face of the list — exported so SSR pins the fixed first row, the
- * per-repository rows, the count pill and the empty state without a DOM runner.
+ * The loaded face of the list — exported so SSR pins the per-repository rows
+ * and the empty state without a DOM runner.
  *
  * The table speaks the Apps list's vocabulary (name composite cell, status
  * badge, right-aligned figures). Its ORDER is the server's: review-descending
@@ -212,7 +209,6 @@ export function TargetsView({
 }) {
   const all = targets ?? [];
   const base = apiBase();
-  const allHref = `${base}/repos/all`;
   const appsHref = `${base}/apps`;
   const isSelfHosted = deploymentMode === "self-hosted";
   const onboardingInstallHref = onboarding?.installHref ?? null;
@@ -244,67 +240,36 @@ export function TargetsView({
   const rows = showUninstalled
     ? all.filter((target) => target.repo_id === null)
     : all.filter((target) => target.repo_id !== null);
-  const reviewsTotal = all.reduce((sum, target) => sum + target.reviews_total, 0);
-  const reviews7d = all.reduce((sum, target) => sum + target.reviews_7d, 0);
-  const latestReview = all.reduce<string | null>(
-    (latest, target) =>
-      target.last_reviewed_at !== null && (latest === null || target.last_reviewed_at > latest)
-        ? target.last_reviewed_at
-        : latest,
-    null,
-  );
-  const columns: DataTableColumn<RepositoryTableRow>[] = [
+  const columns: DataTableColumn<TargetListRow>[] = [
     {
       header: t(locale, "targets.columnRepository"),
       cell: (row) => {
-        if (row.kind === "all") {
-          return (
-            <a
-              className="font-mono text-sm font-medium text-(--text-primary) no-underline hover:underline"
-              href={allHref}
-              onClick={(event) => spaClick(allHref, event)}
-              onMouseEnter={() => prefetchApiJson(`${base}/api/targets/all`)}
-              onFocus={() => prefetchApiJson(`${base}/api/targets/all`)}
-              onBlur={() => cancelPrefetchApiJson(`${base}/api/targets/all`)}
-            >
-              {t(locale, "targets.allRepositories")}
-            </a>
-          );
-        }
-        const href = `${base}/repos/${row.target.target_id}`;
+        const href = `${base}/repos/${row.target_id}`;
         return (
           <a
             className="font-mono text-sm font-medium text-(--text-primary) no-underline hover:underline"
             href={href}
             onClick={(event) => spaClick(href, event)}
             onMouseEnter={() =>
-              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target_id)}`)
             }
             onFocus={() =>
-              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+              prefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target_id)}`)
             }
             onBlur={() =>
-              cancelPrefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target.target_id)}`)
+              cancelPrefetchApiJson(`${base}/api/targets/${encodeURIComponent(row.target_id)}`)
             }
           >
-            {targetRepositoryName(row.target) || "—"}
+            {targetRepositoryName(row) || "—"}
           </a>
         );
       },
-      meta: (row) =>
-        row.kind === "all" ? t(locale, "targets.allRepositoriesMeta") : row.target.app_name,
+      meta: (row) => row.app_name,
     },
     {
       header: t(locale, "targets.columnState"),
       cell: (row) => {
-        if (row.kind === "all") {
-          return (
-            <span className="font-mono text-xs text-(--text-muted) tabular-nums">
-              {repositoryCountLabel(locale, all.length)}
-            </span>
-          );
-        }
-        const pill = targetStatusPill(locale, row.target);
+        const pill = targetStatusPill(locale, row);
         return <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>;
       },
     },
@@ -312,32 +277,24 @@ export function TargetsView({
       header: t(locale, "targets.columnReviews"),
       align: "right",
       cell: (row) => (
-        <span className="font-mono text-(--text-primary) tabular-nums">
-          {row.kind === "all" ? reviewsTotal : row.target.reviews_total}
-        </span>
+        <span className="font-mono text-(--text-primary) tabular-nums">{row.reviews_total}</span>
       ),
     },
     {
       header: t(locale, "targets.columnReviews7d"),
       align: "right",
       cell: (row) => (
-        <span className="font-mono text-(--text-primary) tabular-nums">
-          {row.kind === "all" ? reviews7d : row.target.reviews_7d}
-        </span>
+        <span className="font-mono text-(--text-primary) tabular-nums">{row.reviews_7d}</span>
       ),
     },
     {
       header: t(locale, "targets.columnLastReview"),
       cell: (row) => (
         <span className="font-mono text-xs text-(--text-muted) tabular-nums">
-          {formatRelativeTime(row.kind === "all" ? latestReview : row.target.last_reviewed_at, locale)}
+          {formatRelativeTime(row.last_reviewed_at, locale)}
         </span>
       ),
     },
-  ];
-  const tableRows: RepositoryTableRow[] = [
-    { kind: "all" },
-    ...rows.map((target): RepositoryTableRow => ({ kind: "target", target })),
   ];
   return (
     <div className="flex flex-col gap-6">
@@ -366,14 +323,11 @@ export function TargetsView({
           ) : null}
           <DataTable
             columns={columns}
-            rows={tableRows}
-            rowKey={(row) => (row.kind === "all" ? "all" : row.target.target_id)}
+            rows={rows}
+            rowKey={(row) => row.target_id}
             rowProps={(row) => {
-              const href = row.kind === "all" ? allHref : `${base}/repos/${row.target.target_id}`;
-              const read =
-                row.kind === "all"
-                  ? `${base}/api/targets/all`
-                  : `${base}/api/targets/${encodeURIComponent(row.target.target_id)}`;
+              const href = `${base}/repos/${row.target_id}`;
+              const read = `${base}/api/targets/${encodeURIComponent(row.target_id)}`;
               return {
                 className: "cursor-pointer",
                 onClick: (event) => spaClick(href, event),
@@ -1766,7 +1720,7 @@ export async function loadTargetDetail(
     await cachedApiJson<unknown>(`${base}/api/targets/${encodeURIComponent(targetId)}`, options).promise,
   );
 }
-/** The 所有仓库 entry's read: the workspace defaults themselves plus the live count. */
+/** The workspace shared defaults read (`GET /api/targets/all`). */
 export async function loadWorkspaceDefaults(
   base: string,
   options?: { force?: boolean },
@@ -1775,57 +1729,66 @@ export async function loadWorkspaceDefaults(
     await cachedApiJson<unknown>(`${base}/api/targets/all`, options).promise,
   );
 }
-type TargetDetailData =
-  | { kind: "target"; payload: TargetPolicyPayload }
-  | { kind: "all"; payload: WorkspaceDefaultsPayload };
-function cachedTargetDetail(base: string, targetId: string, all: boolean): TargetDetailData | null {
-  const url = all
-    ? `${base}/api/targets/all`
-    : `${base}/api/targets/${encodeURIComponent(targetId)}`;
-  const raw = cachedApiJson<unknown>(url).snapshot;
-  if (all) {
-    const payload = parseWorkspaceDefaults(raw);
-    return payload === null ? null : { kind: "all", payload };
-  }
-  const payload = parseTargetPolicyPayload(raw);
-  return payload === null ? null : { kind: "target", payload };
+function cachedTargetDetail(base: string, targetId: string): TargetPolicyPayload | null {
+  const raw = cachedApiJson<unknown>(
+    `${base}/api/targets/${encodeURIComponent(targetId)}`,
+  ).snapshot;
+  return parseTargetPolicyPayload(raw);
 }
 const ALL_TARGETS = "all";
 /**
- * The repository detail page, one component for BOTH variants:
- * - `/dashboard/<ref>/repos/<uuid>` — one target's per-setting policy
- *   overrides and effective values, read from `GET /api/targets/<uuid>`;
- * - `/dashboard/<ref>/repos/all` — the fixed 所有仓库 row: the workspace
- *   defaults (which every inheriting target runs with) and the live count,
- *   read from `GET /api/targets/all`, with no inheritance switch or pause.
- *
- * The individual variant carries one tab the 所有仓库 row does not: 仓库配置
- * (`?tab=connection`) — the bound App identity and the destructive detach,
- * which need a target of their own. The other tabs are the same on both,
- * and the active one lives in the address bar (`?tab=insights|settings|
- * connection`; the bare path is 拉取请求), so a reload keeps the operator
- * where they were.
+ * The repository detail page at `/dashboard/<ref>/repos/<uuid>` — one
+ * target's per-setting policy overrides and effective values, read from
+ * `GET /api/targets/<uuid>`. Its four tabs are 拉取请求 (bare-path default),
+ * 洞察, 评审配置 and 仓库设置 (`?tab=connection` — the bound App identity and
+ * destructive detach). The legacy `/repos/all` address only performs
+ * compatibility redirects and never mounts this detail.
  *
  * Data plane: the page owns the read and the background reload. A background
  * failure rides the page notice so the loaded tab tree never unmounts under a
  * save, which would destroy the gate's typed draft.
  */
 export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: string }) {
+  if (targetId === ALL_TARGETS) return <AllTargetsRedirect locale={boot.locale} />;
+  return <SingleTargetDetailPage boot={boot} targetId={targetId} />;
+}
+
+function AllTargetsRedirect({ locale }: { locale: SpaBoot["locale"] }) {
+  const base = apiBase();
+  useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    const href =
+      tab === "settings"
+        ? `${base}/settings?tab=review-policy`
+        : tab === "insights"
+          ? `${base}/insights`
+          : `${base}/prs`;
+    window.history.replaceState(null, "", href);
+    window.dispatchEvent(new window.PopStateEvent("popstate"));
+    window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
+  }, [base]);
+  return (
+    <TargetDetailShell locale={locale}>
+      <PageSkeleton locale={locale} kind="forms" />
+    </TargetDetailShell>
+  );
+}
+
+function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: string }) {
   const locale = boot.locale;
   const base = apiBase();
   const liveMemberships = useLiveMemberships(boot) ?? [];
-  const all = targetId === ALL_TARGETS;
-  const [data, setData] = useState<TargetDetailData | null>(() =>
-    cachedTargetDetail(base, targetId, all),
+  const [data, setData] = useState<TargetPolicyPayload | null>(() =>
+    cachedTargetDetail(base, targetId),
   );
   const [state, setState] = useState<"loading" | "ok" | "missing" | "error">(
     data === null ? "loading" : "ok",
   );
   const [notice, setNotice] = useState<OpNotice | null>(null);
-  const requestKey = `${base}\u0000${all ? "all" : targetId}`;
+  const requestKey = `${base}\u0000${targetId}`;
   // Warm data belongs to the address that produced it; a target switch must not
   // present A's payload as B's.
-  const loaded = useRef<{ key: string; data: TargetDetailData } | null>(
+  const loaded = useRef<{ key: string; data: TargetPolicyPayload } | null>(
     data === null ? null : { key: requestKey, data },
   );
   const [tab, setTab] = useState<TargetDetailTab>(() =>
@@ -1842,7 +1805,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
   const load = useCallback(
     async ({ background = false, force = background }: { background?: boolean; force?: boolean } = {}): Promise<boolean> => {
       const stamp = ++requestRef.current;
-      const snapshot = cachedTargetDetail(base, targetId, all);
+      const snapshot = cachedTargetDetail(base, targetId);
       if (snapshot !== null) {
         loaded.current = { key: requestKey, data: snapshot };
         setData(snapshot);
@@ -1852,13 +1815,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
         setState("loading");
       }
       try {
-        const next: TargetDetailData | null = all
-          ? await loadWorkspaceDefaults(base, { force }).then((payload) =>
-              payload === null ? null : { kind: "all" as const, payload },
-            )
-          : await loadTargetDetail(base, targetId, { force }).then((payload) =>
-              payload === null ? null : { kind: "target" as const, payload },
-            );
+        const next = await loadTargetDetail(base, targetId, { force });
         if (stamp !== requestRef.current) return false;
         if (next === null) {
           if (background || snapshot !== null || loaded.current?.key === requestKey) {
@@ -1874,7 +1831,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       } catch (error) {
         if (stamp !== requestRef.current) return false;
         const warm = snapshot !== null || loaded.current?.key === requestKey;
-        if (!background && !all && error instanceof ApiError && error.status === 404 && !warm) {
+        if (!background && error instanceof ApiError && error.status === 404 && !warm) {
           setState("missing");
         } else if (background || warm) {
           setNotice({ kind: "error", message: t(locale, "common.loadFailed") });
@@ -1884,7 +1841,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
         return false;
       }
     },
-    [base, targetId, all, locale, requestKey],
+    [base, targetId, locale, requestKey],
   );
   useEffect(() => {
     void load();
@@ -1927,21 +1884,11 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
       </TargetDetailShell>
     );
   }
-  let title: string;
-  let description: string | undefined;
-  if (warmData.kind === "all") {
-    title = t(locale, "targets.allRepositories");
-    description = repositoryCountLabel(locale, warmData.payload.target_count);
-  } else {
-    const { target } = warmData.payload;
-    const name = targetRepositoryName(target);
-    title = name === "" ? t(locale, "targets.status.uninstalled") : name;
-    description = target.app_name ?? undefined;
-  }
-  const scope: ReadScope =
-    warmData.kind === "all"
-      ? { kind: "workspace" }
-      : { kind: "target", targetId: warmData.payload.target.target_id };
+  const { target } = warmData;
+  const name = targetRepositoryName(target);
+  const title = name === "" ? t(locale, "targets.status.uninstalled") : name;
+  const description = target.app_name ?? undefined;
+  const scope: ReadScope = { kind: "target", targetId: target.target_id };
   const canManage = canManageHere(boot);
   const addressedRef = workspaceRefOf(window.location.pathname) ?? boot.workspaceRef;
   const billingMembership =
@@ -1968,9 +1915,7 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
             <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
             <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
             <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
-            {all ? null : (
-              <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
-            )}
+            <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
           </TabsList>
           <div
             data-slot="tabs-scroll-cue"
@@ -1999,35 +1944,24 @@ export function TargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: 
           ) : null}
         </TabsContent>
         <TabsContent value="settings" forceMount>
-          {warmData.kind === "all" ? (
-            <WorkspaceDefaultsTab
-              locale={locale}
-              payload={warmData.payload}
-              canManage={canManage}
-              onReload={load}
-            />
-          ) : (
-            <TargetSettingsTab
-              locale={locale}
-              payload={warmData.payload}
-              canManage={canManage}
-              onReload={load}
-            />
-          )}
+          <TargetSettingsTab
+            locale={locale}
+            payload={warmData}
+            canManage={canManage}
+            onReload={load}
+          />
         </TabsContent>
-        {warmData.kind === "target" ? (
-          <TabsContent value="connection" forceMount>
-            {tab === "connection" ? (
-              <TargetConnectionTab
-                locale={locale}
-                payload={warmData.payload}
-                canManage={canManage}
-                onNotice={setNotice}
-                onRemoved={() => navigate(`${apiBase()}/repos`)}
-              />
-            ) : null}
-          </TabsContent>
-        ) : null}
+        <TabsContent value="connection" forceMount>
+          {tab === "connection" ? (
+            <TargetConnectionTab
+              locale={locale}
+              payload={warmData}
+              canManage={canManage}
+              onNotice={setNotice}
+              onRemoved={() => navigate(`${apiBase()}/repos`)}
+            />
+          ) : null}
+        </TabsContent>
       </Tabs>
     </div>
   );

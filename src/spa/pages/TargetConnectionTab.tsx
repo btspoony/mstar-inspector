@@ -18,7 +18,7 @@ import type { OpNotice } from "./PageNotice";
 import type { TargetPolicyPayload } from "./TargetSettingsTab";
 
 /**
- * The 仓库管理 tab: the bound App's identity (read-only) and the destructive
+ * The 仓库设置 tab: the bound App's identity (read-only) and the destructive
  * detach. Unlike the settings tab the server enforces, this tab gates the
  * danger zone client-side too — a member never sees the action, and the
  * server still re-checks on POST. Detach success is reported by the page:

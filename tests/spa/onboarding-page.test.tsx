@@ -1541,7 +1541,7 @@ describe("onboarding-visual harness fixtures", () => {
       expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).toBeNull();
       expect(doc.querySelector('a[href="/dashboard/ws_synth_visual/repos/target-1"]')).not.toBeNull();
       expect(doc.body.textContent).toContain("repo-1");
-      expect(doc.body.textContent).toContain(t("en", "targets.allRepositories"));
+      expect(doc.body.textContent).not.toContain(t("en", "targets.allRepositories"));
     });
   });
 

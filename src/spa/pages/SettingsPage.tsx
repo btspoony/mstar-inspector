@@ -5,18 +5,10 @@ import {
   Button,
   FlowSection,
   Input,
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectTrigger,
-  SelectValue,
   Tabs,
   TabsContent,
-  TabsList,
-  TabsTrigger,
 } from "@design-system";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import { AppAvatar } from "../components/AppAvatar";
 import { AppInstallIdentity, appInstallHref } from "../components/AppInstallIdentity";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
@@ -29,7 +21,6 @@ import { apiBase, currentOrigin } from "../workspace-base";
 import { formatRelativeTime } from "../relative-time";
 import { useRenameMembership } from "../workspace-memberships";
 import {
-  activeChainTabId,
   appDisplayName,
   DEFAULT_CHAIN_NAME,
   isPaused,
@@ -649,13 +640,16 @@ export function RuntimeHarnessEditor({
   onSettings: (fields: Record<string, string>) => Promise<OpNotice>;
 }) {
   const stored = payload.app.sandbox_image_id;
+  const [currentId, setCurrentId] = useState(stored);
   const [selected, setSelected] = useState(stored);
+  const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState<OpNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const signal = useSaveSignal();
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const dirty = selected !== stored;
   useEffect(() => {
+    setCurrentId(payload.app.sandbox_image_id);
     setSelected(payload.app.sandbox_image_id);
   }, [payload.app.sandbox_image_id]);
   function cancel(): void {
@@ -663,6 +657,7 @@ export function RuntimeHarnessEditor({
     setSelected(stored);
     setNotice(null);
     setSavedCopy(null);
+    setEditing(false);
   }
   async function save(): Promise<void> {
     if (busy || !dirty) return;
@@ -672,8 +667,10 @@ export function RuntimeHarnessEditor({
     try {
       const outcome = await onSettings({ op: "save-sandbox-image", sandbox_image_id: selected });
       if (outcome.kind === "success") {
+        setCurrentId(selected);
         setSavedCopy(outcome.message);
         signal.succeed();
+        setEditing(false);
       } else {
         setNotice(outcome);
         if (outcome.kind === "error") signal.fail();
@@ -683,49 +680,54 @@ export function RuntimeHarnessEditor({
     }
   }
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="w-fit max-w-xs">
-          <Select
-            value={selected}
-            onValueChange={(value) => {
-              setSelected(value);
-              setNotice(null);
-              setSavedCopy(null);
-            }}
-          >
-            <SelectTrigger aria-label={t(locale, "settings.runtimeHarness")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {payload.sandbox_images.map((image) => (
-                <SelectItem key={image.id} value={image.id}>
-                  {image.id}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+    <SettingsRow
+      locale={locale}
+      id="runtime-harness"
+      title={t(locale, "settings.runtimeHarness")}
+      description={t(locale, "settings.runtimeHarnessCopy")}
+      value={currentId}
+      editing={editing}
+      onEdit={() => {
+        setSelected(stored);
+        setNotice(null);
+        setSavedCopy(null);
+        setEditing(true);
+      }}
+      onCancel={cancel}
+      statusMessage={savedCopy}
+      editorActions={false}
+      editor={
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <SearchableCombobox
+              locale={locale}
+              options={payload.sandbox_images.map((image) => ({ value: image.id, label: image.id }))}
+              value={selected}
+              onChange={(value) => {
+                setSelected(value);
+                setNotice(null);
+              }}
+              ariaLabel={t(locale, "settings.runtimeHarness")}
+              disabled={busy}
+              className="w-56 max-w-full"
+            />
+            <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+              {t(locale, "common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              disabled={busy || !dirty}
+              onClick={() => void save()}
+              status={signal.status === "idle" ? undefined : signal.status}
+            >
+              {t(locale, "common.save")}
+            </Button>
+            <SaveInFlight show={signal.status === "loading"} locale={locale} />
+          </div>
+          <NoticeRegion notice={notice} />
         </div>
-        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
-          {t(locale, "common.cancel")}
-        </Button>
-        <Button
-          type="button"
-          disabled={busy || !dirty}
-          onClick={() => void save()}
-          status={signal.status === "idle" ? undefined : signal.status}
-        >
-          {t(locale, "common.save")}
-        </Button>
-        <SaveInFlight show={signal.status === "loading"} locale={locale} />
-        {signal.status === "success" && savedCopy !== null ? (
-          <span role="status" className="sr-only">
-            {savedCopy}
-          </span>
-        ) : null}
-      </div>
-      <NoticeRegion notice={notice} />
-    </div>
+      }
+    />
   );
 }
 /**
@@ -952,6 +954,7 @@ export function ChainsSection({
   onRemoveChain,
   notice,
   onOutcome,
+  showDefaultChain = true,
 }: {
   locale: SpaBoot["locale"];
   payload: BotConfigSections;
@@ -961,13 +964,21 @@ export function ChainsSection({
   onRemoveChain: (name: string) => void;
   notice: OpNotice | null;
   onOutcome: (notice: OpNotice) => void;
+  showDefaultChain?: boolean;
 }) {
-  const [selectedTab, setSelectedTab] = useState<string>(DEFAULT_CHAIN_NAME);
+  const [selectedTab, setSelectedTab] = useState<string>(
+    showDefaultChain ? DEFAULT_CHAIN_NAME : "",
+  );
   const [draftOpen, setDraftOpen] = useState(false);
   const [draftName, setDraftName] = useState("");
-  const storedTabs = modelChainTabs(payload.model_chains);
+  const allStoredTabs = modelChainTabs(payload.model_chains);
+  const storedTabs = showDefaultChain
+    ? allStoredTabs
+    : allStoredTabs.filter((tab) => !tab.isDefault);
   const draft = draftOpen ? DRAFT_CHAIN_TAB : null;
   const tabs = draft ? [...storedTabs, draft] : storedTabs;
+  const activeTabId =
+    tabs.find((tab) => tab.id === selectedTab)?.id ?? tabs[0]?.id ?? "";
   const namedTabs = storedTabs.filter((tab) => !tab.isDefault);
   function openDraft(): void {
     setDraftOpen(true);
@@ -979,31 +990,39 @@ export function ChainsSection({
       subtitle={t(locale, "settings.modelChainsCopy")}
     >
       <div className="flex flex-col gap-6">
-        <Tabs value={activeChainTabId(tabs, selectedTab)} onValueChange={setSelectedTab}>
+        <Tabs value={activeTabId} onValueChange={setSelectedTab}>
           <div className="flex items-center gap-2">
-            <TabsList aria-label={t(locale, "settings.modelChains")}>
-              {storedTabs.map((tab) => (
-                <TabsTrigger key={tab.id} value={tab.id}>
-                  {tab.isDefault ? t(locale, "settings.defaultChain") : tab.id}
-                </TabsTrigger>
-              ))}
-              {draft ? (
-                <TabsTrigger value={DRAFT_CHAIN_TAB_ID}>{draftChainTabLabel(draftName, locale)}</TabsTrigger>
-              ) : null}
-            </TabsList>
+            <SearchableCombobox
+              locale={locale}
+              options={[
+                ...storedTabs.map((tab) => ({
+                  value: tab.id,
+                  label: tab.isDefault ? t(locale, "settings.defaultChain") : tab.id,
+                })),
+                ...(draft
+                  ? [{ value: DRAFT_CHAIN_TAB_ID, label: draftChainTabLabel(draftName, locale) }]
+                  : []),
+              ]}
+              value={activeTabId}
+              onChange={setSelectedTab}
+              ariaLabel={t(locale, "settings.modelChains")}
+              className="w-56 max-w-full"
+            />
             <Button type="button" variant="outline" size="sm" onClick={openDraft}>
               <Plus aria-hidden="true" />
               {t(locale, "settings.addChain")}
             </Button>
           </div>
-          <TabsContent forceMount value={DEFAULT_CHAIN_NAME}>
-            <ChainEditor
-              locale={locale}
-              groups={groups}
-              stored={payload.model_chain}
-              onSave={(chain) => onSettings({ op: "save-chain", model_chain: chain })}
-            />
-          </TabsContent>
+          {showDefaultChain ? (
+            <TabsContent forceMount value={DEFAULT_CHAIN_NAME} data-default-chain-panel="true">
+              <ChainEditor
+                locale={locale}
+                groups={groups}
+                stored={payload.model_chain}
+                onSave={(chain) => onSettings({ op: "save-chain", model_chain: chain })}
+              />
+            </TabsContent>
+          ) : null}
           {namedTabs.map((tab) => (
             <TabsContent key={tab.id} forceMount value={tab.id}>
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -1119,22 +1138,18 @@ export function SeatsSection({
               <span>
                 {role} — {roleHint(role)}
               </span>
-              <Select
+              <SearchableCombobox
+                locale={locale}
+                options={[
+                  { value: DEFAULT_CHAIN_NAME, label: t(locale, "settings.useDefaultChain") },
+                  ...namedTabs.map((tab) => ({ value: tab.id, label: tab.id })),
+                ]}
                 value={seatSelectValue(tabs, seats[role])}
-                onValueChange={(value) => setSeats((current) => ({ ...current, [role]: value }))}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={DEFAULT_CHAIN_NAME}>{t(locale, "settings.useDefaultChain")}</SelectItem>
-                  {namedTabs.map((tab) => (
-                    <SelectItem key={tab.id} value={tab.id}>
-                      {tab.id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onChange={(value) => setSeats((current) => ({ ...current, [role]: value }))}
+                ariaLabel={role}
+                disabled={busy}
+                className="w-56 max-w-full"
+              />
             </label>
           ))}
         </div>
@@ -1242,7 +1257,7 @@ export function DraftChainPanel({
     </div>
   );
 }
-function ChainEditor({
+export function ChainEditor({
   locale,
   groups,
   stored,
@@ -1368,27 +1383,18 @@ function ChainEditor({
       )}
       <div className="flex flex-wrap items-center justify-end gap-2">
         <span className="text-sm font-medium">{t(locale, "settings.modelChainField")}</span>
-        <div className="w-fit max-w-xs min-w-0">
-          <Select value={pick} onValueChange={setPick}>
-            <SelectTrigger className="max-w-full" aria-label={t(locale, "settings.modelChainField")}>
-              <SelectValue placeholder={t(locale, "settings.pickModel")} />
-            </SelectTrigger>
-            <SelectContent>
-              {groups.map((group) =>
-                group.selectors.length === 0 ? null : (
-                  <SelectGroup key={group.provider}>
-                    <SelectLabel>{group.provider}</SelectLabel>
-                    {group.selectors.map((selector) => (
-                      <SelectItem key={selector} value={selector}>
-                        {selector}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                ),
-              )}
-            </SelectContent>
-          </Select>
-        </div>
+        <SearchableCombobox
+          locale={locale}
+          options={groups.flatMap((group) =>
+            group.selectors.map((selector) => ({ value: selector, label: selector })),
+          )}
+          value={pick ?? ""}
+          onChange={setPick}
+          placeholder={t(locale, "settings.pickModel")}
+          ariaLabel={t(locale, "settings.modelChainField")}
+          disabled={busy}
+          className="w-56 max-w-full"
+        />
         <Button
           type="button"
           variant="secondary"

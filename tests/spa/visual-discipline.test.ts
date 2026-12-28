@@ -284,4 +284,11 @@ describe("visual discipline guard", () => {
     const message = violations.map((v) => `${v.file}:${v.line}: [${v.rule}] ${v.text}`).join("\n");
     expect(violations, `visual discipline violations:\n${message}`).toEqual([]);
   });
+
+  test("src/spa sources never reference prefers-color-scheme (Dawn Brass theme comes from data-theme)", () => {
+    const hits = SPA_TARGETS.filter((file) =>
+      readFileSync(file, "utf8").includes("prefers-color-scheme"),
+    ).map((file) => relative(REPO, file));
+    expect(hits).toEqual([]);
+  });
 });

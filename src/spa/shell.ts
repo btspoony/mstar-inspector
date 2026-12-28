@@ -137,10 +137,9 @@ export function buildBreadcrumbModel(
       { label: `#${ref.number}`, current: true },
     ];
   }
-  if (route?.page === "repos" && route.targetId !== undefined) {
-    const current =
-      params.get("repo") ||
-      (route.targetId === "all" ? t(locale, "targets.allRepositories") : route.targetId);
+  // `/repos/all` only lives to redirect into workspace destinations; never label it.
+  if (route?.page === "repos" && route.targetId !== undefined && route.targetId !== "all") {
+    const current = params.get("repo") || route.targetId;
     return [
       { label: t(locale, "nav.targets"), href: navHref("/dashboard/repos", wsRef), current: false },
       { label: current, current: true },

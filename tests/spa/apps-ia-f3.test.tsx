@@ -614,7 +614,7 @@ const PRO_BOOT: SpaBoot = {
 };
 
 async function pickDefaultApp(win: DomWindow, label: string): Promise<void> {
-  const trigger = win.document.querySelector('[role="combobox"]');
+  const trigger = win.document.querySelector('[data-slot="default-app"] input[role="combobox"]');
   await act(async () => {
     trigger?.dispatchEvent(
       new win.PointerEvent("pointerdown", {
@@ -672,7 +672,8 @@ async function mountApps(
   return {
     win,
     sent,
-    trigger: (): string => container.querySelector('[role="combobox"]')?.textContent ?? "",
+    trigger: (): string =>
+      (container.querySelector('[data-slot="default-app"] input[role="combobox"]') as unknown as { value: string } | null)?.value ?? "",
     text: (): string => container.textContent ?? "",
     pick: (label: string): Promise<void> => pickDefaultApp(win, label),
     unmount: async (): Promise<void> => {
@@ -983,10 +984,10 @@ describe("default-App selector (mounted)", () => {
  * workspace offers a choice, or the single-App static rule's statement.
  */
 function defaultAppText(container: {
-  querySelector(selector: string): { textContent: string | null } | null;
+  querySelector(selector: string): { textContent: string | null; value?: string } | null;
 }): string {
   return (
-    container.querySelector('[data-slot="default-app"] [role="combobox"]')?.textContent ??
+    container.querySelector('[data-slot="default-app"] input[role="combobox"]')?.value ??
     container.querySelector('[data-slot="default-app-single"]')?.textContent ??
     ""
   );

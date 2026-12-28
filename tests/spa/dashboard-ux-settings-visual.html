@@ -1,0 +1,39 @@
+<!doctype html>
+<!--
+  Deterministic query-driven U4 settings and bots visual harness.
+  Mounts real product components (Layout, WorkspaceSettingsPage, TargetsPage, TargetDetailPage,
+  ReviewRulesCard, BotDetailPage, BotsPage, AppsPage, SearchableCombobox) with synthetic
+  in-memory fixtures and [data-overflow-probe] boundaries. Zero real network/auth traffic.
+
+  Query parameters:
+    view=settings-plan | settings-review-policy | settings-mcp | settings-members | settings-general
+         | repos | repo-settings | review-rules | bot-detail | bots | apps   (default settings-plan)
+    theme=dark | light                                                       (default dark)
+    locale=en | zh_CN                                                        (default en)
+    viewport=1440x900 | 375x812                                              (default 1440x900)
+
+  Serving without touching repo config (configFile:false so ./fallback is not stubbed and root is worktree):
+    bun -e 'import { createServer } from "vite"; import react from "@vitejs/plugin-react"; import tailwindcss from "@tailwindcss/vite"; import path from "node:path"; const r = process.cwd(); const s = await createServer({ configFile: false, root: r, plugins: [react(), tailwindcss()], resolve: { alias: [{ find: /^@design-system$/, replacement: path.join(r, "src/design-system/index.ts") }, { find: /^@\//, replacement: path.join(r, "src/spa") + "/" }] }, server: { host: "127.0.0.1", port: 0 } }); await s.listen(); console.log(s.resolvedUrls?.local?.[0] + "tests/spa/dashboard-ux-settings-visual.html");'
+  Then set headless Chromium viewport to the viewport param, navigate to that URL with the query
+  parameters above, wait for document.documentElement.dataset.harnessReady === "true", and call
+  window.__DASHBOARD_UX_SETTINGS_HARNESS__.measure():
+    { documentOverflow, containerOverflows: [{ slot, overflow }] }
+-->
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>U4 Settings & Bots — Visual Harness</title>
+    <link rel="stylesheet" href="../../src/spa/styles/fonts.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/tokens.css" />
+    <link rel="stylesheet" href="../../src/spa/styles/shadcn-theme.css" />
+    <style>
+      html, body { margin: 0; min-height: 100%; }
+      body { font-family: var(--font-sans); background: var(--surface-page); color: var(--text-primary); }
+    </style>
+  </head>
+  <body>
+    <div id="harness-root"></div>
+    <script type="module" src="./dashboard-ux-settings-visual.tsx"></script>
+  </body>
+</html>

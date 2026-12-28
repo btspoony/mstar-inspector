@@ -136,6 +136,7 @@ export function WorkspaceMcpTokensRow({
   workspaceRef: string | null;
 }) {
   const [label, setLabel] = useState("");
+  const [activeClient, setActiveClient] = useState<"claude-code" | "cursor" | "codex">("claude-code");
   const [minting, setMinting] = useState(false);
   const [mintError, setMintError] = useState<string | null>(null);
   const [mintedSecret, setMintedSecret] = useState<string | null>(null);
@@ -167,7 +168,11 @@ export function WorkspaceMcpTokensRow({
   const mintDisabled = minting || labelInvalid;
   const endpointId = "workspace-mcp-tokens-endpoint";
   const labelId = "workspace-mcp-token-label";
-  const connectSnippets = [
+  const connectSnippets: Array<{
+    id: "claude-code" | "cursor" | "codex";
+    label: string;
+    text: string;
+  }> = [
     {
       id: "claude-code",
       label: t(locale, "workspace.mcpTokensConnectClaudeLabel"),
@@ -184,6 +189,8 @@ export function WorkspaceMcpTokensRow({
       text: `URL: ${endpointUrl}\nAuthorization: Bearer <token>`,
     },
   ];
+  const activeSnippet =
+    connectSnippets.find((snippet) => snippet.id === activeClient) ?? connectSnippets[0]!;
 
   async function loadTokens(): Promise<void> {
     const seq = ++loadSeqRef.current;
@@ -299,95 +306,148 @@ export function WorkspaceMcpTokensRow({
 
   return (
     <div
-      data-slot="settings-row"
+      data-slot="workspace-mcp-panel"
       data-setting="workspace-mcp-tokens"
-      className="grid gap-4 border-b border-(--border-subtle) py-5 last:border-b-0 md:grid-cols-12 md:items-start md:gap-6"
+      className="flex flex-col gap-6"
     >
-      <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
+      <p className="text-xs leading-relaxed text-(--text-muted)">
+        {t(locale, "workspace.mcpTokensDescription")}
+      </p>
+
+      <section
+        data-slot="mcp-endpoint-section"
+        aria-label={t(locale, "workspace.mcpTokensEndpointLabel")}
+        className="flex flex-col gap-3 rounded-sm border border-(--border-default) bg-(--surface-card) p-4"
+      >
         <h3 className="text-sm font-medium text-(--text-primary)">
-          {t(locale, "workspace.mcpTokensHeading")}
+          {t(locale, "workspace.mcpTokensEndpointLabel")}
         </h3>
-        <p className="text-xs leading-relaxed text-(--text-muted)">
-          {t(locale, "workspace.mcpTokensDescription")}
+        <div className="flex flex-wrap items-center gap-2">
+          <code
+            id={endpointId}
+            className="min-w-0 rounded-sm border border-(--border-default) px-3 py-1.5 font-mono text-xs break-all text-(--text-primary)"
+          >
+            {endpointUrl}
+          </code>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void copyText("endpoint", endpointUrl)}
+          >
+            {copyOutcome?.target === "endpoint" && copyOutcome.ok
+              ? t(locale, "workspace.mcpTokensCopied")
+              : t(locale, "workspace.mcpTokensCopy")}
+          </Button>
+        </div>
+        <p className="text-xs text-(--text-muted)">
+          {t(locale, "workspace.mcpTokensEndpointHint")}
         </p>
-      </div>
-      <div className="flex flex-col gap-5 md:col-span-8">
-        <div className="flex flex-col gap-1.5">
-          <span className="text-xs font-medium text-(--text-secondary)">
-            {t(locale, "workspace.mcpTokensEndpointLabel")}
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <code
-              id={endpointId}
-              className="min-w-0 rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-1.5 font-mono text-xs break-all text-(--text-primary)"
-            >
-              {endpointUrl}
-            </code>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void copyText("endpoint", endpointUrl)}
-            >
-              {copyOutcome?.target === "endpoint" && copyOutcome.ok
-                ? t(locale, "workspace.mcpTokensCopied")
-                : t(locale, "workspace.mcpTokensCopy")}
-            </Button>
+      </section>
+
+      {entitlementKnown && mcpAllowed ? (
+        <section
+          data-slot="mcp-token-connect-guide"
+          className="flex flex-col gap-3 rounded-sm border border-(--border-default) bg-(--surface-card) p-4"
+        >
+          <div className="flex flex-col gap-1">
+            <h3 className="text-sm font-medium text-(--text-primary)">
+              {t(locale, "workspace.mcpTokensConnectHeading")}
+            </h3>
+            <p className="text-xs leading-relaxed text-(--text-secondary)">
+              {t(locale, "workspace.mcpTokensConnectOauthDescription", { endpoint: endpointUrl })}
+            </p>
           </div>
-          <p className="text-xs text-(--text-muted)">
-            {t(locale, "workspace.mcpTokensEndpointHint")}
+          <div
+            role="tablist"
+            aria-label={t(locale, "workspace.mcpTokensConnectHeading")}
+            className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-sm bg-(--surface-inset) p-1"
+          >
+            {connectSnippets.map((snippet, index) => {
+              const selected = snippet.id === activeSnippet.id;
+              return (
+                <button
+                  key={snippet.id}
+                  id={`mcp-client-tab-${snippet.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls="mcp-client-tabpanel"
+                  onClick={() => setActiveClient(snippet.id)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+                    event.preventDefault();
+                    const delta = event.key === "ArrowRight" ? 1 : -1;
+                    const next =
+                      connectSnippets[
+                        (index + delta + connectSnippets.length) % connectSnippets.length
+                      ]!;
+                    setActiveClient(next.id);
+                    event.currentTarget.ownerDocument
+                      .getElementById(`mcp-client-tab-${next.id}`)
+                      ?.focus();
+                  }}
+                  className={
+                    selected
+                      ? "rounded-sm bg-(--surface-card) px-3 py-1.5 text-xs font-medium text-(--text-primary)"
+                      : "rounded-sm px-3 py-1.5 text-xs font-medium text-(--text-muted) hover:text-(--text-primary)"
+                  }
+                >
+                  {snippet.label}
+                </button>
+              );
+            })}
+          </div>
+          <div
+            role="tabpanel"
+            id="mcp-client-tabpanel"
+            aria-labelledby={`mcp-client-tab-${activeSnippet.id}`}
+          >
+            <div data-snippet={activeSnippet.id} className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-default) px-3 py-2">
+                <pre className="min-w-0 font-mono text-xs break-all whitespace-pre-wrap text-(--text-primary)">
+                  {activeSnippet.text}
+                </pre>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-label={t(locale, "workspace.mcpTokensConnectCopyAria", { client: activeSnippet.label })}
+                  onClick={() => void copyText(`connect-${activeSnippet.id}`, activeSnippet.text)}
+                >
+                  {copyOutcome?.target === `connect-${activeSnippet.id}` && copyOutcome.ok
+                    ? t(locale, "workspace.mcpTokensCopied")
+                    : t(locale, "workspace.mcpTokensCopy")}
+                </Button>
+              </div>
+              {activeSnippet.id === "codex" ? (
+                <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensConnectHttpHint")}</p>
+              ) : null}
+              <div className="flex flex-col gap-1 pt-1">
+                <span className="text-xs font-medium text-(--text-secondary)">
+                  {t(locale, "workspace.mcpTokensConnectSamplePromptLabel")}
+                </span>
+                <p data-slot="mcp-token-connect-sample-prompt" className="text-xs leading-relaxed text-(--text-primary)">
+                  {t(locale, "workspace.mcpTokensConnectSamplePrompt")}
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      <section
+        data-slot="mcp-api-key-section"
+        className="flex flex-col gap-4 rounded-sm border border-(--border-default) bg-(--surface-card) p-4"
+      >
+        <div className="flex flex-col gap-1">
+          <h3 className="text-sm font-medium text-(--text-primary)">
+            {t(locale, "workspace.mcpTokensApiKeyHeading")}
+          </h3>
+          <p className="text-xs leading-relaxed text-(--text-secondary)">
+            {t(locale, "workspace.mcpTokensApiKeyDescription")}
           </p>
         </div>
-
-        {entitlementKnown && mcpAllowed ? (
-          <div data-slot="mcp-token-connect-guide" className="flex flex-col gap-3 rounded-sm border border-(--border-default) bg-(--surface-card) p-3">
-            <div className="flex flex-col gap-1">
-              <h4 className="text-sm font-medium text-(--text-primary)">
-                {t(locale, "workspace.mcpTokensConnectHeading")}
-              </h4>
-              <p className="text-xs leading-relaxed text-(--text-secondary)">
-                {t(locale, "workspace.mcpTokensConnectOauthDescription", { endpoint: endpointUrl })}
-              </p>
-            </div>
-            <div className="flex flex-col gap-3">
-              {connectSnippets.map((snippet) => {
-                const copyTarget = `connect-${snippet.id}`;
-                return (
-                  <div key={snippet.id} data-snippet={snippet.id} className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-(--text-secondary)">{snippet.label}</span>
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-default) px-3 py-2">
-                      <pre className="min-w-0 font-mono text-xs break-all whitespace-pre-wrap text-(--text-primary)">
-                        {snippet.text}
-                      </pre>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        aria-label={t(locale, "workspace.mcpTokensConnectCopyAria", { client: snippet.label })}
-                        onClick={() => void copyText(copyTarget, snippet.text)}
-                      >
-                        {copyOutcome?.target === copyTarget && copyOutcome.ok
-                          ? t(locale, "workspace.mcpTokensCopied")
-                          : t(locale, "workspace.mcpTokensCopy")}
-                      </Button>
-                    </div>
-                    {snippet.id === "codex" ? (
-                      <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensConnectHttpHint")}</p>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="flex flex-col gap-1">
-              <span className="text-xs font-medium text-(--text-secondary)">
-                {t(locale, "workspace.mcpTokensConnectSamplePromptLabel")}
-              </span>
-              <p data-slot="mcp-token-connect-sample-prompt" className="text-xs leading-relaxed text-(--text-primary)">
-                {t(locale, "workspace.mcpTokensConnectSamplePrompt")}
-              </p>
-            </div>
-          </div>
-        ) : null}
 
         {entitlementKnown && mcpAllowed ? (
           <form className="flex flex-col gap-3" onSubmit={(event) => void mint(event)}>
@@ -610,7 +670,7 @@ export function WorkspaceMcpTokensRow({
             )
           ) : null}
         </div>
-      </div>
+      </section>
     </div>
   );
 }

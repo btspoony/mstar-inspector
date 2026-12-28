@@ -1,15 +1,15 @@
-import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t, type Locale } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
 import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from "@design-system";
 import { ApiError, fetchJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
-import { SettingsRow } from "../components/SettingsRow";
+import { SearchableCombobox } from "../components/SearchableCombobox";
+import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
 import { matchSpaRoute, workspaceRefOf } from "../routes";
 import { LOCATION_UPDATED_EVENT, workspaceMembershipForRef } from "../shell";
-import { spaClick } from "../spa-click";
 import { apiBase } from "../workspace-base";
 import { useLiveMemberships } from "../workspace-memberships";
 import { WorkspacePlanUsage } from "./WorkspacePlanUsage";
@@ -19,8 +19,20 @@ import { WorkspaceDeleteCard } from "./WorkspaceDeleteCard";
 import { WorkspaceMcpTokensRow } from "./WorkspaceMcpTokensRow";
 import { WorkspaceRerunBadgeRow } from "./WorkspaceRerunBadgeRow";
 import { MembersPage } from "./MembersPage";
+import { loadWorkspaceDefaults } from "./TargetsPage";
+import {
+  WorkspaceDefaultsTab,
+  type WorkspaceDefaultsPayload,
+} from "./WorkspaceDefaultsTab";
+import { isMcpAllowedForPlanSpa } from "./settings-helpers";
 
-export type WorkspaceSettingsTab = "plan-usage" | "billing" | "configuration" | "members";
+export type WorkspaceSettingsTab =
+  | "plan-usage"
+  | "billing"
+  | "review-policy"
+  | "mcp"
+  | "members"
+  | "configuration";
 
 // Mirror pure validation bounds/rules from src/store/workspace-bot-pr-policy.ts
 // to avoid importing the store module into tsconfig.spa.json.
@@ -160,8 +172,6 @@ function WorkspaceBotPrPolicyRow({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const aliveRef = useRef(true);
 
@@ -177,8 +187,6 @@ function WorkspaceBotPrPolicyRow({
     const url = `${apiBase()}/api/settings/bot-pr-policy`;
     setLoading(true);
     setLoadFailed(false);
-    setSaveError(null);
-    setSavedCopy(null);
     setBaseline(null);
     void (async () => {
       try {
@@ -216,14 +224,20 @@ function WorkspaceBotPrPolicyRow({
   const saveDisabled =
     loading || saving || loadFailed || baseline === null || !dirty || validationError !== null;
   const loadError = loadFailed ? t(locale, "workspace.botPrPolicyLoadFailed") : null;
-  const shownError = saveError ?? validationError;
   const modeSelectId = "workspace-bot-pr-policy-mode";
   const allowlistId = "workspace-bot-pr-policy-allowlist";
-  const allowlistErrorId = "workspace-bot-pr-policy-allowlist-error";
+  const allowlistErrorId = "workspace-bot-pr-policy-error";
 
-  async function submit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (saveDisabled || baseline === null) return;
+  function resetDraft(policy: BotPrPolicy | null): void {
+    if (policy === null) return;
+    setMode(policy.mode);
+    setAllowlistText(policy.allowlist.join("\n"));
+  }
+
+  async function savePolicy(): Promise<SettingsRowSaveResult | undefined> {
+    if (saveDisabled || baseline === null) {
+      return { ok: false, message: validationError ?? t(locale, "workspace.botPrPolicySaveFailed") };
+    }
     const payloadAllowlist =
       mode === "allow_list"
         ? draftAllowlist !== null && draftAllowlist.ok
@@ -231,55 +245,57 @@ function WorkspaceBotPrPolicyRow({
           : []
         : baseline.allowlist;
     setSaving(true);
-    setSaveError(null);
-    setSavedCopy(null);
     try {
       const { status, body: rawText } = await putJson(`${apiBase()}/api/settings/bot-pr-policy`, {
         mode,
         allowlist: payloadAllowlist,
       });
-      if (!aliveRef.current) return;
+      if (!aliveRef.current) return undefined;
       const body = parseJsonText(rawText);
       if (status < 200 || status >= 300) {
-        setSaveError(readServerError(body) ?? t(locale, "workspace.botPrPolicySaveFailed"));
-        return;
+        return {
+          ok: false,
+          message: readServerError(body) ?? t(locale, "workspace.botPrPolicySaveFailed"),
+        };
       }
       const parsed = parseBotPrPolicyResponse(body);
       if (parsed === null) {
-        setSaveError(t(locale, "workspace.botPrPolicySaveFailed"));
-        return;
+        return { ok: false, message: t(locale, "workspace.botPrPolicySaveFailed") };
       }
       setBaseline(parsed);
       setMode(parsed.mode);
       setAllowlistText(parsed.allowlist.join("\n"));
-      setSavedCopy(t(locale, "workspace.botPrPolicySaved"));
+      return { ok: true, message: t(locale, "workspace.botPrPolicySaved") };
     } catch (err) {
-      if (!aliveRef.current || isRedirectApiError(err)) return;
-      setSaveError(t(locale, "workspace.botPrPolicySaveFailed"));
+      if (!aliveRef.current || isRedirectApiError(err)) return undefined;
+      return { ok: false, message: t(locale, "workspace.botPrPolicySaveFailed") };
     } finally {
       if (aliveRef.current) setSaving(false);
     }
   }
 
-  return (
-    <div
-      data-slot="settings-row"
-      data-setting="workspace-bot-pr-policy"
-      className="grid gap-4 border-b border-(--border-subtle) py-5 last:border-b-0 md:grid-cols-12 md:items-start md:gap-6"
-    >
-      <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
-        <h3 className="text-sm font-medium text-(--text-primary)">
-          {t(locale, "workspace.botPrPolicyHeading")}
-        </h3>
-        <p className="text-xs leading-relaxed text-(--text-muted)">
-          {t(locale, "workspace.botPrPolicyDescription")}
-        </p>
-      </div>
-      {loadError !== null ? (
-        <div className="flex flex-wrap items-center gap-3 md:col-span-8">
-          <p role="alert" className="text-xs text-(--tone-danger-fg)">
+  const title = t(locale, "workspace.botPrPolicyHeading");
+  const description = t(locale, "workspace.botPrPolicyDescription");
+  const modeLabel = (value: BotPrPolicyMode): string =>
+    value === "ignore"
+      ? t(locale, "workspace.botPrPolicyModeIgnore")
+      : value === "allow_list"
+        ? t(locale, "workspace.botPrPolicyModeAllowList")
+        : t(locale, "workspace.botPrPolicyModeAll");
+
+  if (loadError !== null) {
+    return (
+      <SettingsRow
+        locale={locale}
+        id="workspace-bot-pr-policy"
+        title={title}
+        description={description}
+        value={
+          <span role="alert" className="text-xs text-(--tone-danger-fg)">
             {loadError}
-          </p>
+          </span>
+        }
+        action={
           <Button
             type="button"
             variant="outline"
@@ -288,31 +304,60 @@ function WorkspaceBotPrPolicyRow({
           >
             {t(locale, "workspace.botPrPolicyRetry")}
           </Button>
+        }
+      />
+    );
+  }
+
+  if (baseline === null) {
+    return (
+      <SettingsRow
+        locale={locale}
+        id="workspace-bot-pr-policy"
+        title={title}
+        description={description}
+        value={t(locale, "settingsRow.loading")}
+      />
+    );
+  }
+
+  return (
+    <SettingsRow
+      locale={locale}
+      id="workspace-bot-pr-policy"
+      title={title}
+      description={description}
+      value={
+        <div className="flex flex-col gap-0.5">
+          <span>{modeLabel(baseline.mode)}</span>
+          <span className="text-xs font-normal text-(--text-muted)">
+            {baseline.allowlist.length === 0
+              ? t(locale, "workspace.botPrPolicyAllowlistNone")
+              : t(locale, "workspace.botPrPolicyAllowlistSummary", {
+                  count: baseline.allowlist.length,
+                  preview: baseline.allowlist.slice(0, 3).join(", "),
+                })}
+          </span>
         </div>
-      ) : (
-        <form className="flex flex-col gap-4 md:col-span-8" onSubmit={(event) => void submit(event)}>
+      }
+      disabled={loading || saving}
+      editor={({ busy }) => (
+        <div className="flex flex-col gap-4">
           <div className="flex max-w-sm flex-col gap-1.5">
             <label htmlFor={modeSelectId} className="text-xs font-medium text-(--text-secondary)">
               {t(locale, "workspace.botPrPolicyModeLabel")}
             </label>
-            <select
-              id={modeSelectId}
+            <SearchableCombobox
+              locale={locale}
+              inputId={modeSelectId}
+              ariaLabel={t(locale, "workspace.botPrPolicyModeLabel")}
+              options={BOT_PR_POLICY_MODES.map((value) => ({ value, label: modeLabel(value) }))}
               value={mode}
-              disabled={loading || saving}
-              onChange={(event) => {
-                const next = event.target.value;
-                if (isBotPrPolicyMode(next)) {
-                  setMode(next);
-                  setSaveError(null);
-                  setSavedCopy(null);
-                }
+              disabled={loading || saving || busy}
+              onChange={(next) => {
+                if (isBotPrPolicyMode(next)) setMode(next);
               }}
-              className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <option value="ignore">{t(locale, "workspace.botPrPolicyModeIgnore")}</option>
-              <option value="allow_list">{t(locale, "workspace.botPrPolicyModeAllowList")}</option>
-              <option value="all">{t(locale, "workspace.botPrPolicyModeAll")}</option>
-            </select>
+            />
           </div>
           {mode === "allow_list" ? (
             <div className="flex flex-col gap-1.5">
@@ -322,15 +367,11 @@ function WorkspaceBotPrPolicyRow({
               <textarea
                 id={allowlistId}
                 value={allowlistText}
-                disabled={loading || saving}
+                disabled={loading || saving || busy}
                 placeholder={t(locale, "workspace.botPrPolicyAllowlistPlaceholder")}
                 aria-invalid={validationError !== null ? true : undefined}
                 aria-describedby={validationError !== null ? allowlistErrorId : undefined}
-                onChange={(event) => {
-                  setAllowlistText(event.target.value);
-                  setSaveError(null);
-                  setSavedCopy(null);
-                }}
+                onChange={(event) => setAllowlistText(event.target.value)}
                 className="min-h-24 w-full max-w-md rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
               />
               <p className="text-xs text-(--text-muted)">
@@ -340,33 +381,114 @@ function WorkspaceBotPrPolicyRow({
               </p>
             </div>
           ) : null}
-          {shownError !== null ? (
-            <p id={allowlistErrorId} role="alert" className="text-xs text-(--tone-danger-fg)">
-              {shownError}
-            </p>
-          ) : null}
-          <div className="flex flex-wrap items-center gap-3">
-            <Button
-              type="submit"
-              size="sm"
-              disabled={saveDisabled}
-              status={saving ? "loading" : undefined}
-            >
-              {t(locale, "common.save")}
-            </Button>
-            {saving ? (
-              <span role="status" className="sr-only">
-                {t(locale, "common.saving")}
-              </span>
-            ) : null}
-            {savedCopy !== null ? (
-              <p role="status" className="text-xs text-(--tone-success-fg)">
-                {savedCopy}
-              </p>
-            ) : null}
-          </div>
-        </form>
+        </div>
       )}
+      onEditorSave={savePolicy}
+      saveDisabled={saveDisabled}
+      error={validationError}
+      onEdit={() => resetDraft(baseline)}
+      onCancel={() => resetDraft(baseline)}
+    />
+  );
+}
+
+function WorkspaceReviewPolicyPanel({
+  locale,
+  workspaceRef,
+  canManage,
+}: {
+  locale: Locale;
+  workspaceRef: string | null;
+  canManage: boolean;
+}) {
+  const base = apiBase();
+  const [payload, setPayload] = useState<WorkspaceDefaultsPayload | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const aliveRef = useRef(true);
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  async function reloadDefaults(): Promise<boolean> {
+    const seq = ++seqRef.current;
+    setLoadFailed(false);
+    try {
+      const next = await loadWorkspaceDefaults(base, { force: true });
+      if (!aliveRef.current || seq !== seqRef.current) return false;
+      if (next === null) {
+        setLoadFailed(true);
+        return false;
+      }
+      setPayload(next);
+      return true;
+    } catch (err) {
+      if (!aliveRef.current || seq !== seqRef.current || isRedirectApiError(err)) return false;
+      setLoadFailed(true);
+      return false;
+    }
+  }
+
+  useEffect(() => {
+    if (canManage) void reloadDefaults();
+  }, [base, reloadTick, canManage]);
+
+  if (!canManage) {
+    return <p className="text-sm text-(--text-muted)">{t(locale, "workspace.settingsOwnerOnly")}</p>;
+  }
+
+  const retryButton = (
+    <Button type="button" variant="outline" size="sm" onClick={() => setReloadTick((tick) => tick + 1)}>
+      {t(locale, "common.retry")}
+    </Button>
+  );
+
+  return (
+    <div data-slot="workspace-review-policy" className="flex flex-col gap-(--spacing-4)">
+      <p className="text-xs leading-relaxed text-(--text-muted)">
+        {t(locale, "workspace.reviewPolicySummary")}
+      </p>
+      {loadFailed ? (
+        <div
+          data-slot="workspace-review-policy-error"
+          className="flex flex-wrap items-center gap-3"
+        >
+          <p role="alert" className="text-xs text-(--tone-danger-fg)">
+            {t(locale, "workspace.reviewPolicyLoadFailed")}
+          </p>
+          {retryButton}
+        </div>
+      ) : null}
+      {payload !== null ? (
+        <WorkspaceDefaultsTab
+          locale={locale}
+          payload={payload}
+          canManage={canManage}
+          onReload={reloadDefaults}
+        />
+      ) : !loadFailed ? (
+        <p role="status" className="text-xs text-(--text-muted)">
+          {t(locale, "settingsRow.loading")}
+        </p>
+      ) : null}
+      <section
+        data-slot="workspace-behavior-policy"
+        aria-label={t(locale, "workspace.reviewPolicyGroupBehavior")}
+        className="flex flex-col"
+      >
+        <div className="border-b border-(--border-subtle) py-3">
+          <h2 className="text-sm font-semibold text-(--text-primary)">
+            {t(locale, "workspace.reviewPolicyGroupBehavior")}
+          </h2>
+        </div>
+        <WorkspaceBotPrPolicyRow locale={locale} workspaceRef={workspaceRef} />
+        <WorkspaceRerunBadgeRow locale={locale} workspaceRef={workspaceRef} />
+      </section>
     </div>
   );
 }
@@ -399,10 +521,17 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   const membership = workspaceMembershipForRef(live, ref);
   const isOwner = membership?.role === "owner";
   const canManage = isOwner || membership?.role === "admin";
-  const allowedTabs: readonly WorkspaceSettingsTab[] =
-    boot.deploymentMode !== "self-hosted" && membership !== null && membership.planId !== "unlimited"
-      ? ["plan-usage", "billing", "configuration", "members"]
-      : ["plan-usage", "configuration", "members"];
+  const billingAllowed =
+    boot.deploymentMode !== "self-hosted" && membership !== null && membership.planId !== "unlimited";
+  const mcpAllowed = isMcpAllowedForPlanSpa(membership?.planId ?? null, boot.deploymentMode);
+  const allowedTabs: readonly WorkspaceSettingsTab[] = [
+    "plan-usage",
+    ...(billingAllowed ? (["billing"] as const) : []),
+    "review-policy",
+    ...(mcpAllowed ? (["mcp"] as const) : []),
+    "members",
+    "configuration",
+  ];
   const allowedRef = useRef(allowedTabs);
   allowedRef.current = allowedTabs;
   const [tab, setTab] = useState<WorkspaceSettingsTab>(() =>
@@ -410,7 +539,6 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
   );
   const activeTab = allowedTabs.includes(tab) ? tab : "plan-usage";
   const isActivated = useActivatedTabs(activeTab);
-  const policyHref = `${apiBase()}/repos/all?tab=settings`;
 
   useEffect(() => {
     const onPopState = () => {
@@ -461,8 +589,12 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
           {allowedTabs.includes("billing") ? (
             <TabsTrigger value="billing">{t(boot.locale, "workspace.tabBilling")}</TabsTrigger>
           ) : null}
-          <TabsTrigger value="configuration">{t(boot.locale, "workspace.tabConfiguration")}</TabsTrigger>
+          <TabsTrigger value="review-policy">{t(boot.locale, "workspace.tabReviewPolicy")}</TabsTrigger>
+          {allowedTabs.includes("mcp") ? (
+            <TabsTrigger value="mcp">{t(boot.locale, "workspace.tabMcp")}</TabsTrigger>
+          ) : null}
           <TabsTrigger value="members">{t(boot.locale, "workspace.tabMembers")}</TabsTrigger>
+          <TabsTrigger value="configuration">{t(boot.locale, "workspace.tabConfiguration")}</TabsTrigger>
         </TabsList>
         <TabsContent value="plan-usage" forceMount>
           {isActivated("plan-usage") ? (
@@ -489,6 +621,29 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
             ) : null}
           </TabsContent>
         ) : null}
+        <TabsContent value="review-policy" forceMount>
+          {isActivated("review-policy") ? (
+            <WorkspaceReviewPolicyPanel
+              key={ref ?? ""}
+              locale={boot.locale}
+              workspaceRef={ref}
+              canManage={canManage}
+            />
+          ) : null}
+        </TabsContent>
+        {allowedTabs.includes("mcp") ? (
+          <TabsContent value="mcp" forceMount>
+            {isActivated("mcp") ? (
+              canManage ? (
+                <WorkspaceMcpTokensRow key={ref ?? ""} locale={boot.locale} workspaceRef={ref} />
+              ) : (
+                <p className="text-sm text-(--text-muted)">
+                  {t(boot.locale, "workspace.settingsOwnerOnly")}
+                </p>
+              )
+            ) : null}
+          </TabsContent>
+        ) : null}
         <TabsContent value="configuration" forceMount>
           {isActivated("configuration") ? (
             <div
@@ -503,25 +658,6 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                     className="flex flex-col border-b border-(--border-subtle)"
                   >
                     {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
-                    <SettingsRow
-                      locale={boot.locale}
-                      id="workspace-default-policy"
-                      title={t(boot.locale, "workspace.defaultPolicyHeading")}
-                      description={t(boot.locale, "workspace.defaultPolicyDescription")}
-                      value={t(boot.locale, "targets.allRepositories")}
-                      action={
-                        <a
-                          href={policyHref}
-                          onClick={(event) => spaClick(policyHref, event)}
-                          className="text-sm font-medium text-(--focus-ring) hover:underline"
-                        >
-                          {t(boot.locale, "workspace.defaultPolicyLink")}
-                        </a>
-                      }
-                    />
-                    <WorkspaceBotPrPolicyRow locale={boot.locale} workspaceRef={ref} />
-                    <WorkspaceRerunBadgeRow locale={boot.locale} workspaceRef={ref} />
-                    <WorkspaceMcpTokensRow locale={boot.locale} workspaceRef={ref} />
                   </section>
                   {isOwner ? (
                     <section

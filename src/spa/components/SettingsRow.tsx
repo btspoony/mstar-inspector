@@ -7,7 +7,7 @@ import {
   type SubmitEvent,
 } from "react";
 import { t, type Locale } from "../../i18n";
-import { Button, Input } from "@design-system";
+import { Button, cn, Input } from "@design-system";
 
 /**
  * The outcome of one inline save. A conflict keeps the draft open beside its
@@ -17,23 +17,63 @@ export type SettingsRowSaveResult =
   | { ok: true; message: string; value?: string }
   | { ok: false; message: string; conflict?: boolean };
 
-type SettingsRowProps = {
+export type SettingsRowEditorApi = {
+  close: () => void;
+  cancel: () => void;
+  busy: boolean;
+};
+
+export type SettingsRowProps = {
   locale: Locale;
-  /** DOM id of the inline input; also marks the row for tests. */
+  /** DOM id of the inline text input (or row prefix for custom editors); also marks the row. */
   id: string;
   title: string;
   description: string;
-  value: string;
-  /** Omit for a read-only row (for example the policy link row). */
+  value: ReactNode;
+  badge?: ReactNode;
+  /** Omit for a read-only row or pass a custom `editor` + `onEditorSave`. */
   onSave?: (next: string) => Promise<SettingsRowSaveResult>;
   /** Copy for an invalid trimmed draft, or null when it is valid. */
   validate?: (next: string) => string | null;
   inputLabel?: string;
   maxLength?: number;
   disabled?: boolean;
-  /** Trailing content for a read-only row (for example a link). */
+  /** Trailing summary content for a read-only row (for example a link). */
   action?: ReactNode;
+  /** Custom inline editor content or render callback; rendered below the 3 summary columns. */
+  editor?: ReactNode | ((api: SettingsRowEditorApi) => ReactNode);
+  /** Save handler for `editor`; returning `{ ok: true }` closes the editor, `{ ok: false }` shows its message. */
+  onEditorSave?: () => Promise<SettingsRowSaveResult | void> | SettingsRowSaveResult | void;
+  /** Disables the shell's custom-editor Save button. */
+  saveDisabled?: boolean;
+  /** Set false when the custom editor renders its own save/cancel buttons and errors. */
+  editorActions?: boolean;
+  /** External error copy shown inside an open editor, or below the summary while closed. */
+  error?: string | null;
+  /** External confirmation copy (for example after a restore). */
+  statusMessage?: string | null;
+  /** Controlled open state; omit for uncontrolled open state. */
+  editing?: boolean;
+  onEdit?: () => void;
+  onCancel?: () => void;
+  onRestore?: () => void;
+  restoreLabel?: ReactNode;
+  restoreDisabled?: boolean;
+  restoreAriaLabel?: string;
+  restoreTitle?: string;
+  editAriaLabel?: string;
+  editTitle?: string;
+  collapseLabel?: string;
+  rowSlot?: string;
+  valueLabel?: string;
+  dataSetting?: string;
+  dataState?: string;
+  className?: string;
+  registerEditButton?: (node: HTMLButtonElement | null) => void;
 };
+
+const EDITOR_FOCUSABLE =
+  'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [role="combobox"]:not([disabled])';
 
 export function SettingsRow({
   locale,
@@ -41,210 +81,397 @@ export function SettingsRow({
   title,
   description,
   value,
+  badge,
   onSave,
   validate,
   inputLabel,
   maxLength,
   disabled = false,
   action,
+  editor,
+  onEditorSave,
+  saveDisabled = false,
+  editorActions = true,
+  error,
+  statusMessage,
+  editing: controlledEditing,
+  onEdit,
+  onCancel,
+  onRestore,
+  restoreLabel,
+  restoreDisabled = false,
+  restoreAriaLabel,
+  restoreTitle,
+  editAriaLabel,
+  editTitle,
+  collapseLabel,
+  rowSlot = "settings-row",
+  valueLabel,
+  dataSetting,
+  dataState,
+  className,
+  registerEditButton,
 }: SettingsRowProps) {
-  const [current, setCurrent] = useState(value);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(value);
-  const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null);
+  const [currentText, setCurrentText] = useState(typeof value === "string" ? value : "");
+  const [draft, setDraft] = useState(typeof value === "string" ? value : "");
+  const [internalEditing, setInternalEditing] = useState(false);
+  const [internalError, setInternalError] = useState<{ message: string; conflict: boolean } | null>(null);
   const [savedCopy, setSavedCopy] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [internalBusy, setInternalBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const customEditorRef = useRef<HTMLElement | null>(null);
   const editRef = useRef<HTMLButtonElement | null>(null);
-  const restoreFocus = useRef(false);
-  const restoreInputFocus = useRef(false);
+  const wasEditing = useRef(false);
+  const refocusAfterBusy = useRef(false);
+
+  const editing = controlledEditing ?? internalEditing;
+  const isCustom = editor !== undefined;
+  const editable = onSave !== undefined || isCustom || controlledEditing !== undefined || onEdit !== undefined;
+  const busy = internalBusy;
+  const trimmed = draft.trim();
+  const validation = !isCustom && validate ? validate(trimmed) : null;
+  const invalid = trimmed.length === 0 || validation !== null;
+  const dirty = trimmed !== currentText.trim();
+  const textSaveDisabled = busy || disabled || !dirty || invalid;
+  const textError =
+    internalError ??
+    (error !== undefined && error !== null
+      ? { message: error, conflict: false }
+      : trimmed.length > 0 && validation !== null
+        ? { message: validation, conflict: false }
+        : null);
+  const customError = internalError?.message ?? error ?? null;
+  const shownStatus = statusMessage ?? savedCopy;
+  const errorId = `${id}-error`;
 
   useEffect(() => {
-    setCurrent(value);
+    if (typeof value === "string") setCurrentText(value);
   }, [value]);
 
   useEffect(() => {
-    if (!editing) {
-      if (restoreFocus.current) {
-        restoreFocus.current = false;
-        editRef.current?.focus();
+    if (editing && !busy) {
+      if (!wasEditing.current) {
+        if (isCustom) {
+          customEditorRef.current?.querySelector<HTMLElement>(EDITOR_FOCUSABLE)?.focus();
+        } else {
+          inputRef.current?.focus();
+          inputRef.current?.select();
+        }
+      } else if (refocusAfterBusy.current) {
+        refocusAfterBusy.current = false;
+        if (isCustom) {
+          customEditorRef.current?.querySelector<HTMLElement>(EDITOR_FOCUSABLE)?.focus();
+        } else {
+          inputRef.current?.focus();
+        }
       }
-      return;
     }
-    if (busy) return;
-    if (restoreInputFocus.current) {
-      restoreInputFocus.current = false;
-      inputRef.current?.focus();
-      return;
+    if (!editing && wasEditing.current) {
+      editRef.current?.focus();
     }
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, [editing, busy]);
+    wasEditing.current = editing;
+  }, [editing, busy, isCustom]);
 
-  const editable = onSave !== undefined;
-  const trimmed = draft.trim();
-  const validation = validate ? validate(trimmed) : null;
-  const invalid = trimmed.length === 0 || validation !== null;
-  const dirty = trimmed !== current.trim();
-  const saveDisabled = busy || disabled || !dirty || invalid;
-  const shownError =
-    error ??
-    (trimmed.length > 0 && validation !== null ? { message: validation, conflict: false } : null);
-  const errorId = `${id}-error`;
+  function setOpen(next: boolean): void {
+    if (controlledEditing === undefined) setInternalEditing(next);
+  }
+
+  function closeCustom(): void {
+    setInternalError(null);
+    setOpen(false);
+    if (controlledEditing !== undefined) onCancel?.();
+  }
 
   function startEdit(): void {
-    setDraft(current);
-    setError(null);
+    if (busy) return;
+    setDraft(currentText);
+    setInternalError(null);
     setSavedCopy(null);
-    setEditing(true);
+    setOpen(true);
+    onEdit?.();
   }
 
   function cancelEdit(): void {
     if (busy) return;
-    restoreFocus.current = true;
-    setDraft(current);
-    setError(null);
-    setEditing(false);
+    setDraft(currentText);
+    setInternalError(null);
+    setOpen(false);
+    onCancel?.();
   }
 
-  async function submit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+  async function submitText(event: SubmitEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (onSave === undefined || busy) return;
     if (invalid) {
-      setError({ message: validation ?? t(locale, "common.required"), conflict: false });
+      setInternalError({ message: validation ?? t(locale, "common.required"), conflict: false });
       inputRef.current?.focus();
       return;
     }
     if (!dirty || disabled) return;
-    setBusy(true);
-    setError(null);
+    setInternalBusy(true);
+    setInternalError(null);
     setSavedCopy(null);
     try {
       const result = await onSave(trimmed);
       if (result.ok) {
-        setCurrent(result.value ?? trimmed);
+        const next = result.value ?? trimmed;
+        setCurrentText(next);
+        setDraft(next);
         setSavedCopy(result.message);
-        restoreFocus.current = true;
-        setEditing(false);
+        setOpen(false);
       } else {
-        setError({ message: result.message, conflict: result.conflict === true });
-        restoreInputFocus.current = true;
+        setInternalError({ message: result.message, conflict: result.conflict === true });
+        refocusAfterBusy.current = true;
       }
     } catch {
-      setError({ message: t(locale, "common.saveFailed"), conflict: false });
-      restoreInputFocus.current = true;
+      setInternalError({ message: t(locale, "common.saveFailed"), conflict: false });
+      refocusAfterBusy.current = true;
     } finally {
-      setBusy(false);
+      setInternalBusy(false);
     }
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLFormElement>): void {
+  async function runCustomSave(): Promise<void> {
+    if (onEditorSave === undefined || busy || disabled || saveDisabled) return;
+    setInternalBusy(true);
+    setInternalError(null);
+    setSavedCopy(null);
+    try {
+      const result = await onEditorSave();
+      if (result === undefined) return;
+      if (result.ok) {
+        setSavedCopy(result.message);
+        setOpen(false);
+      } else {
+        setInternalError({ message: result.message, conflict: result.conflict === true });
+        refocusAfterBusy.current = true;
+      }
+    } catch {
+      setInternalError({ message: t(locale, "common.saveFailed"), conflict: false });
+      refocusAfterBusy.current = true;
+    } finally {
+      setInternalBusy(false);
+    }
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLElement>): void {
     if (event.key !== "Escape" || busy) return;
+    event.preventDefault();
     event.stopPropagation();
     cancelEdit();
   }
 
+  const editorApi: SettingsRowEditorApi = {
+    close: closeCustom,
+    cancel: cancelEdit,
+    busy,
+  };
+  const editorNode = typeof editor === "function" ? editor(editorApi) : editor;
+  const editorBoxClass =
+    "col-span-full flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-4";
+  const customFooter = (
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="button" variant="outline" size="sm" disabled={busy || disabled} onClick={cancelEdit}>
+        {t(locale, "common.cancel")}
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        disabled={busy || disabled || saveDisabled || onEditorSave === undefined}
+        status={busy ? "loading" : undefined}
+        onClick={() => void runCustomSave()}
+      >
+        {t(locale, "common.save")}
+      </Button>
+      {busy ? (
+        <span role="status" className="sr-only">
+          {t(locale, "common.saving")}
+        </span>
+      ) : null}
+    </div>
+  );
+
   return (
     <div
-      data-slot="settings-row"
-      data-setting={id}
-      data-state={editing ? (shownError?.conflict ? "conflict" : "editing") : disabled ? "disabled" : "view"}
-      className="grid gap-4 border-b border-(--border-subtle) py-5 last:border-b-0 md:grid-cols-12 md:items-start md:gap-6"
+      data-slot={rowSlot}
+      data-setting={dataSetting ?? id}
+      data-state={
+        dataState ??
+        (editing
+          ? textError?.conflict || internalError?.conflict
+            ? "conflict"
+            : "editing"
+          : disabled
+            ? "disabled"
+            : "view")
+      }
+      className={cn(
+        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-4 last:border-b-0 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4",
+        className,
+      )}
     >
-      {editing ? (
-        <>
-          <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
-            <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
-            <p className="text-xs leading-relaxed text-(--text-muted)">{description}</p>
-          </div>
-          <form
-            className="flex flex-col gap-3 md:col-span-8"
-            onSubmit={(event) => void submit(event)}
-            onKeyDown={handleKeyDown}
+      <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
+          {badge}
+        </div>
+        <p className="text-xs leading-relaxed text-(--text-muted)">{description}</p>
+      </div>
+      <div className="flex min-w-0 flex-wrap items-center gap-3 md:border-l md:border-(--border-subtle) md:pl-4">
+        <span className="sr-only">{valueLabel ?? t(locale, "settingsRow.currentValue")}: </span>
+        <div data-slot="settings-row-value" className="min-w-0 text-sm font-medium text-(--text-primary)">
+          {isCustom || typeof value !== "string" ? value : currentText}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 md:justify-end">
+        {action}
+        {editable ? (
+          <Button
+            ref={(node) => {
+              editRef.current = node;
+              registerEditButton?.(node);
+            }}
+            data-slot="settings-row-edit"
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={disabled}
+            aria-label={editAriaLabel}
+            aria-expanded={editing}
+            title={editTitle}
+            onClick={editing ? cancelEdit : startEdit}
           >
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-medium text-(--text-secondary)" htmlFor={id}>
-                {inputLabel ?? title}
-              </label>
-              <Input
-                ref={inputRef}
-                id={id}
-                className="w-full max-w-sm"
-                autoComplete="off"
-                maxLength={maxLength}
-                required
-                disabled={busy || disabled}
-                value={draft}
-                aria-invalid={shownError ? true : undefined}
-                aria-describedby={shownError ? errorId : undefined}
-                onChange={(event) => {
-                  setDraft(event.target.value);
-                  setError(null);
-                }}
-              />
-              {shownError ? (
-                <p id={errorId} role="alert" className="text-xs text-(--tone-danger-fg)">
-                  {shownError.message}
-                </p>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy || disabled}
-                onClick={cancelEdit}
-              >
-                {t(locale, "common.cancel")}
-              </Button>
-              <Button
-                type="submit"
-                size="sm"
-                disabled={saveDisabled}
-                status={busy ? "loading" : undefined}
-              >
-                {t(locale, "common.save")}
-              </Button>
-              {busy ? (
-                <span role="status" className="sr-only">
-                  {t(locale, "common.saving")}
-                </span>
-              ) : null}
-            </div>
+            {editing ? (collapseLabel ?? t(locale, "settingsRow.collapse")) : t(locale, "settingsRow.edit")}
+          </Button>
+        ) : null}
+        {onRestore !== undefined ? (
+          <Button
+            data-slot="settings-row-restore"
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={disabled || busy || restoreDisabled}
+            aria-label={restoreAriaLabel}
+            title={restoreTitle}
+            onClick={onRestore}
+          >
+            {restoreLabel ?? t(locale, "settingsRow.restoreDefault")}
+          </Button>
+        ) : null}
+      </div>
+
+      {editing && isCustom ? (
+        editorActions && onEditorSave !== undefined ? (
+          <form
+            ref={(node) => {
+              customEditorRef.current = node;
+            }}
+            data-slot="settings-row-editor"
+            className={editorBoxClass}
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!saveDisabled) void runCustomSave();
+            }}
+            onKeyDown={handleKeyDown}
+            onChange={() => {
+              if (internalError !== null) setInternalError(null);
+            }}
+          >
+            {editorNode}
+            {customError !== null ? (
+              <p id={errorId} role="alert" className="text-xs text-(--tone-danger-fg)">
+                {customError}
+              </p>
+            ) : null}
+            {customFooter}
           </form>
-        </>
-      ) : (
-        <>
-          <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
-            <h3 className="text-sm font-medium text-(--text-primary)">{title}</h3>
-            <p className="text-xs leading-relaxed text-(--text-muted)">{description}</p>
+        ) : (
+          <div
+            ref={(node) => {
+              customEditorRef.current = node;
+            }}
+            data-slot="settings-row-editor"
+            className={editorBoxClass}
+            onKeyDown={handleKeyDown}
+            onChange={() => {
+              if (internalError !== null) setInternalError(null);
+            }}
+          >
+            {editorNode}
+            {customError !== null ? (
+              <p id={errorId} role="alert" className="text-xs text-(--tone-danger-fg)">
+                {customError}
+              </p>
+            ) : null}
+            {editorActions ? customFooter : null}
           </div>
-          <div className="flex flex-wrap items-center gap-3 md:col-span-8">
-            <span data-slot="settings-row-value" className="text-sm font-medium text-(--text-primary)">
-              {current}
-            </span>
-            {action}
-            {editable ? (
-              <Button
-                ref={editRef}
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={disabled}
-                onClick={startEdit}
-              >
-                {t(locale, "common.edit")}
-              </Button>
+        )
+      ) : null}
+
+      {editing && !isCustom ? (
+        <form
+          data-slot="settings-row-editor"
+          className={editorBoxClass}
+          onSubmit={(event) => void submitText(event)}
+          onKeyDown={handleKeyDown}
+        >
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs font-medium text-(--text-secondary)" htmlFor={id}>
+              {inputLabel ?? title}
+            </label>
+            <Input
+              ref={inputRef}
+              id={id}
+              className="w-full max-w-sm"
+              autoComplete="off"
+              maxLength={maxLength}
+              required
+              disabled={busy || disabled}
+              value={draft}
+              aria-invalid={textError ? true : undefined}
+              aria-describedby={textError ? errorId : undefined}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setInternalError(null);
+              }}
+            />
+            {textError ? (
+              <p id={errorId} role="alert" className="text-xs text-(--tone-danger-fg)">
+                {textError.message}
+              </p>
             ) : null}
           </div>
-          {savedCopy !== null ? (
-            <p role="status" className="text-xs text-(--tone-success-fg) md:col-span-8 md:col-start-5">
-              {savedCopy}
-            </p>
-          ) : null}
-        </>
-      )}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" disabled={busy || disabled} onClick={cancelEdit}>
+              {t(locale, "common.cancel")}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              disabled={textSaveDisabled}
+              status={busy ? "loading" : undefined}
+            >
+              {t(locale, "common.save")}
+            </Button>
+            {busy ? (
+              <span role="status" className="sr-only">
+                {t(locale, "common.saving")}
+              </span>
+            ) : null}
+          </div>
+        </form>
+      ) : null}
+
+      {!editing && error !== undefined && error !== null && (!isCustom || editorActions) ? (
+        <p role="alert" className="col-span-full text-xs text-(--tone-danger-fg)">
+          {error}
+        </p>
+      ) : null}
+      {!busy && shownStatus !== null ? (
+        <p role="status" className="col-span-full text-xs text-(--tone-success-fg)">
+          {shownStatus}
+        </p>
+      ) : null}
     </div>
   );
 }

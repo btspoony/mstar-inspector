@@ -138,18 +138,24 @@ describe("F14 — BotDetailPage keeps a models failure visible and retries it", 
       expect(retry).toBeDefined();
       const callsBeforeRetry = modelsCalls;
 
-      // 2b. TYPE A DRAFT into the identity editor — the retry must not discard it.
-      const nameInput = container.querySelector('input[aria-label]');
+      // 2b. OPEN the identity name row's inline editor and TYPE A DRAFT — the
+      //     retry must not discard it.
+      const nameRow = [...container.querySelectorAll('[data-slot="settings-row"]')].find(
+        (row) => row.querySelector("h3")?.textContent === t("en", "botDetail.identity.name"),
+      ) as HTMLElement | undefined;
+      expect(nameRow).toBeDefined();
+      const editName = nameRow!.querySelector("button[data-slot='settings-row-edit']") as HTMLButtonElement;
+      await act(async () => {
+        editName.click();
+      });
+      const nameInput = nameRow!.querySelector("input") as HTMLInputElement;
       expect(nameInput).not.toBeNull();
-      const inputEl = nameInput as unknown as { value: string; dispatchEvent: (e: unknown) => void };
-      const proto = Object.getPrototypeOf(nameInput) as object;
-      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      setter?.call(nameInput, "Renamed in progress");
-      inputEl.dispatchEvent(new win.Event("input", { bubbles: true }));
-      await act(async () => {});
-      expect((container.querySelector('input[aria-label]') as unknown as { value: string }).value).toBe(
-        "Renamed in progress",
-      );
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+        setter?.call(nameInput, "Renamed in progress");
+        nameInput.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      expect(nameInput.value).toBe("Renamed in progress");
       const botGetsBefore = botGets;
 
       // 3. RETRY RE-READS THE OPTIONS ONLY and, this time, succeeds: the error
@@ -167,9 +173,7 @@ describe("F14 — BotDetailPage keeps a models failure visible and retries it", 
       expect(container.textContent).toContain("Team bot");
       // THE CONTRACT: no second bot GET, and the typed draft survived the retry.
       expect(botGets).toBe(botGetsBefore);
-      expect((container.querySelector('input[aria-label]') as unknown as { value: string }).value).toBe(
-        "Renamed in progress",
-      );
+      expect(nameInput.value).toBe("Renamed in progress");
     } finally {
       await act(async () => root.unmount());
       globalThis.fetch = realFetch;

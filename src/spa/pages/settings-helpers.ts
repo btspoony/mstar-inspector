@@ -2,6 +2,16 @@ import { isDictionaryKey, t, type DictionaryKey, type Locale } from "../../i18n"
 import { removeChanged } from "./data";
 import type { OpNotice } from "./PageNotice";
 
+/**
+ * SPA mirror of the server `isMcpAllowedForPlan` rule (no src/dashboard imports in SPA).
+ */
+export function isMcpAllowedForPlanSpa(
+  planId: string | null | undefined,
+  mode: string | null | undefined,
+): boolean {
+  return mode === "self-hosted" ? true : planId != null && planId !== "free";
+}
+
 function isParamValue(value: unknown): value is string | number {
   return typeof value === "string" || typeof value === "number";
 }

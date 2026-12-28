@@ -105,6 +105,30 @@ describe("two sections, not a filter", () => {
     expect(html).not.toContain('data-slot="bots-filter"');
   });
 
+  test("zh_CN keeps 自有机器人 and 共享机器人 band headers with rows in their own bands", async () => {
+    const html = render(payload([OWNED, OWNED_BOT, SHARED]), true, "zh_CN");
+    await withMarkup(html, (container) => {
+      const groups = [...container.querySelectorAll('[data-slot="table-group-row"]')];
+      expect(groups.map((row) => row.textContent)).toEqual([
+        `${t("zh_CN", "bots.list.ownedSection")}2`,
+        `${t("zh_CN", "bots.list.sharedSection")}1`,
+      ]);
+      const ownedText: string[] = [];
+      for (let node = groups[0]!.nextElementSibling; node !== null && node !== groups[1]; node = node.nextElementSibling) {
+        ownedText.push(node.textContent ?? "");
+      }
+      const sharedText: string[] = [];
+      for (let node = groups[1]!.nextElementSibling; node !== null; node = node.nextElementSibling) {
+        sharedText.push(node.textContent ?? "");
+      }
+      expect(ownedText.join(" ")).toContain(OWNED.name);
+      expect(ownedText.join(" ")).toContain(OWNED_BOT.name);
+      expect(ownedText.join(" ")).not.toContain(SHARED.name);
+      expect(sharedText).toHaveLength(1);
+      expect(sharedText[0]).toContain(SHARED.name);
+    });
+  });
+
   test("the description rides the row and the name links to the detail page", () => {
     const html = render(payload());
     expect(html).toContain(OWNED.description);
