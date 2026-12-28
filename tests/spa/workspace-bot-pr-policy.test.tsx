@@ -83,13 +83,24 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 6; i += 1) await act(async () => {});
 }
 
-async function changeSelect(win: Window, select: HTMLSelectElement | null, value: string): Promise<void> {
-  const setValue = Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, "value")?.set;
-  await act(async () => {
-    setValue?.call(select, value);
-    select?.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
-  });
-  await flush();
+const MODE_LABELS = {
+  ignore: () => t("en", "workspace.botPrPolicyModeIgnore"),
+  allow_list: () => t("en", "workspace.botPrPolicyModeAllowList"),
+  all: () => t("en", "workspace.botPrPolicyModeAll"),
+};
+
+async function chooseMode(
+  win: Window,
+  combobox: HTMLInputElement | null,
+  label: string,
+): Promise<void> {
+  if (combobox === null) throw new Error("mode combobox missing");
+  await click(win, combobox);
+  const option = [...win.document.querySelectorAll('[role="option"]')].find(
+    (node) => node.textContent === label,
+  );
+  if (option === undefined) throw new Error(`mode option missing: ${label}`);
+  await click(win, option as unknown as Element);
 }
 
 async function typeTextarea(
@@ -147,7 +158,7 @@ async function mountConfig(options: {
     },
     row: () => (raw as unknown as Element).querySelector('[data-setting="workspace-bot-pr-policy"]'),
     modeSelect: () =>
-      (raw as unknown as Element).querySelector("#workspace-bot-pr-policy-mode") as HTMLSelectElement | null,
+      (raw as unknown as Element).querySelector("#workspace-bot-pr-policy-mode") as HTMLInputElement | null,
     allowlist: () =>
       (raw as unknown as Element).querySelector(
         "#workspace-bot-pr-policy-allowlist",
@@ -214,22 +225,24 @@ describe("workspace bot-PR policy row", () => {
       expect(page.allowlist()).toBeNull();
       expect(page.row()?.querySelector('[data-slot="settings-row-value"]')?.textContent).toContain("dependabot");
       await openPolicyEditor(page.win, page.row());
-      expect(page.modeSelect()?.value).toBe("allow_list");
+      expect(page.row()?.querySelector("select")).toBeNull();
+      expect(page.modeSelect()?.getAttribute("role")).toBe("combobox");
+      expect(page.modeSelect()?.value).toBe(MODE_LABELS.allow_list());
       expect(page.allowlist()?.value).toBe("dependabot\nrenovate");
       expect(page.row()?.textContent).toContain(
         t("en", "workspace.botPrPolicyAllowlistHint", { max: 50 }),
       );
       expect(page.saveButton()?.disabled).toBe(true);
 
-      await changeSelect(page.win, page.modeSelect(), "ignore");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.ignore());
       expect(page.allowlist()).toBeNull();
       expect(page.saveButton()?.disabled).toBe(false);
 
-      await changeSelect(page.win, page.modeSelect(), "all");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.all());
       expect(page.allowlist()).toBeNull();
       expect(page.saveButton()?.disabled).toBe(false);
 
-      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.allow_list());
       expect(page.allowlist()?.value).toBe("dependabot\nrenovate");
       expect(page.saveButton()?.disabled).toBe(true);
     } finally {
@@ -243,7 +256,7 @@ describe("workspace bot-PR policy row", () => {
     const page = await mountConfig();
     try {
       await openPolicyEditor(page.win, page.row());
-      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.allow_list());
 
       await typeTextarea(page.win, page.allowlist(), "bad_bot!");
       expect(page.saveButton()?.disabled).toBe(true);
@@ -265,7 +278,7 @@ describe("workspace bot-PR policy row", () => {
       );
 
       // Switching away from allow_list lets the user save ignore/all without being blocked by hidden draft.
-      await changeSelect(page.win, page.modeSelect(), "all");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.all());
       expect(page.row()?.querySelector('[role="alert"]')).toBeNull();
       expect(page.saveButton()?.disabled).toBe(false);
     } finally {
@@ -284,7 +297,7 @@ describe("workspace bot-PR policy row", () => {
     const page = await mountConfig();
     try {
       await openPolicyEditor(page.win, page.row());
-      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.allow_list());
       await typeTextarea(
         page.win,
         page.allowlist(),
@@ -324,7 +337,7 @@ describe("workspace bot-PR policy row", () => {
     const page = await mountConfig();
     try {
       await openPolicyEditor(page.win, page.row());
-      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.allow_list());
       await typeTextarea(page.win, page.allowlist(), "dependabot[bot]");
       await submit(page.win, page.row()?.querySelector("form") ?? null);
 
@@ -371,7 +384,7 @@ describe("workspace bot-PR policy row", () => {
       await click(page.win, retry);
       expect(page.row()?.querySelector('[role="alert"]')).toBeNull();
       await openPolicyEditor(page.win, page.row());
-      expect(page.modeSelect()?.value).toBe("all");
+      expect(page.modeSelect()?.value).toBe(MODE_LABELS.all());
     } finally {
       await page.close();
       fetchStub.restore();
@@ -399,7 +412,7 @@ describe("workspace bot-PR policy row", () => {
       expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.botPrPolicyHeading"));
       expect(page.modeSelect()).toBeNull();
       await openPolicyEditor(page.win, page.row());
-      expect(page.modeSelect()?.value).toBe("ignore");
+      expect(page.modeSelect()?.value).toBe(t("zh_CN", "workspace.botPrPolicyModeIgnore"));
       expect(page.allowlist()).toBeNull();
 
       await act(async () => {
@@ -409,7 +422,7 @@ describe("workspace bot-PR policy row", () => {
       await flush();
 
       await openPolicyEditor(page.win, page.row());
-      expect(page.modeSelect()?.value).toBe("allow_list");
+      expect(page.modeSelect()?.value).toBe(t("zh_CN", "workspace.botPrPolicyModeAllowList"));
       expect(page.allowlist()?.value).toBe("renovate");
       expect(
         fetchStub.calls.some((call) => call.url === "/dashboard/ws_beta/api/settings/bot-pr-policy"),
@@ -467,7 +480,7 @@ describe("workspace bot-PR policy row", () => {
       ).toHaveLength(1);
 
       await openPolicyEditor(page.win, page.row());
-      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.allow_list());
       await typeTextarea(page.win, page.allowlist(), "dependabot[bot]");
 
       await page.rerender("zh_CN");
@@ -476,7 +489,7 @@ describe("workspace bot-PR policy row", () => {
         fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/bot-pr-policy")),
       ).toHaveLength(1);
       expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.botPrPolicyHeading"));
-      expect(page.modeSelect()?.value).toBe("allow_list");
+      expect(page.modeSelect()?.value).toBe(t("zh_CN", "workspace.botPrPolicyModeAllowList"));
       expect(page.allowlist()?.value).toBe("dependabot[bot]");
       expect(page.saveButton("zh_CN")?.disabled).toBe(false);
     } finally {
@@ -490,7 +503,7 @@ describe("workspace bot-PR policy row", () => {
     const page = await mountConfig();
     try {
       await openPolicyEditor(page.win, page.row());
-      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await chooseMode(page.win, page.modeSelect(), MODE_LABELS.allow_list());
       await typeTextarea(page.win, page.allowlist(), "dependabot[bot]");
       const editor = page.row()?.querySelector('[data-slot="settings-row-editor"]')!;
       await act(async () => {
@@ -504,7 +517,7 @@ describe("workspace bot-PR policy row", () => {
       expect(fetchStub.calls.some((call) => call.method === "PUT")).toBe(false);
 
       await openPolicyEditor(page.win, page.row());
-      expect(page.modeSelect()?.value).toBe("ignore");
+      expect(page.modeSelect()?.value).toBe(t("en", "workspace.botPrPolicyModeIgnore"));
       expect(page.allowlist()).toBeNull();
     } finally {
       await page.close();

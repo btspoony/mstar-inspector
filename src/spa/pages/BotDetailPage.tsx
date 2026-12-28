@@ -321,6 +321,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
                   notice={null}
                   onReload={reloadSection}
                   chainsEditorRef={chainsEditorRef}
+                  showDefaultChain={false}
                 />
               </fieldset>
               {archived ? null : (

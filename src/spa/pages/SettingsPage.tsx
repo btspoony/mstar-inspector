@@ -21,7 +21,6 @@ import { apiBase, currentOrigin } from "../workspace-base";
 import { formatRelativeTime } from "../relative-time";
 import { useRenameMembership } from "../workspace-memberships";
 import {
-  activeChainTabId,
   appDisplayName,
   DEFAULT_CHAIN_NAME,
   isPaused,
@@ -955,6 +954,7 @@ export function ChainsSection({
   onRemoveChain,
   notice,
   onOutcome,
+  showDefaultChain = true,
 }: {
   locale: SpaBoot["locale"];
   payload: BotConfigSections;
@@ -964,13 +964,21 @@ export function ChainsSection({
   onRemoveChain: (name: string) => void;
   notice: OpNotice | null;
   onOutcome: (notice: OpNotice) => void;
+  showDefaultChain?: boolean;
 }) {
-  const [selectedTab, setSelectedTab] = useState<string>(DEFAULT_CHAIN_NAME);
+  const [selectedTab, setSelectedTab] = useState<string>(
+    showDefaultChain ? DEFAULT_CHAIN_NAME : "",
+  );
   const [draftOpen, setDraftOpen] = useState(false);
   const [draftName, setDraftName] = useState("");
-  const storedTabs = modelChainTabs(payload.model_chains);
+  const allStoredTabs = modelChainTabs(payload.model_chains);
+  const storedTabs = showDefaultChain
+    ? allStoredTabs
+    : allStoredTabs.filter((tab) => !tab.isDefault);
   const draft = draftOpen ? DRAFT_CHAIN_TAB : null;
   const tabs = draft ? [...storedTabs, draft] : storedTabs;
+  const activeTabId =
+    tabs.find((tab) => tab.id === selectedTab)?.id ?? tabs[0]?.id ?? "";
   const namedTabs = storedTabs.filter((tab) => !tab.isDefault);
   function openDraft(): void {
     setDraftOpen(true);
@@ -982,7 +990,7 @@ export function ChainsSection({
       subtitle={t(locale, "settings.modelChainsCopy")}
     >
       <div className="flex flex-col gap-6">
-        <Tabs value={activeChainTabId(tabs, selectedTab)} onValueChange={setSelectedTab}>
+        <Tabs value={activeTabId} onValueChange={setSelectedTab}>
           <div className="flex items-center gap-2">
             <SearchableCombobox
               locale={locale}
@@ -995,7 +1003,7 @@ export function ChainsSection({
                   ? [{ value: DRAFT_CHAIN_TAB_ID, label: draftChainTabLabel(draftName, locale) }]
                   : []),
               ]}
-              value={activeChainTabId(tabs, selectedTab)}
+              value={activeTabId}
               onChange={setSelectedTab}
               ariaLabel={t(locale, "settings.modelChains")}
               className="w-56 max-w-full"
@@ -1005,14 +1013,16 @@ export function ChainsSection({
               {t(locale, "settings.addChain")}
             </Button>
           </div>
-          <TabsContent forceMount value={DEFAULT_CHAIN_NAME}>
-            <ChainEditor
-              locale={locale}
-              groups={groups}
-              stored={payload.model_chain}
-              onSave={(chain) => onSettings({ op: "save-chain", model_chain: chain })}
-            />
-          </TabsContent>
+          {showDefaultChain ? (
+            <TabsContent forceMount value={DEFAULT_CHAIN_NAME} data-default-chain-panel="true">
+              <ChainEditor
+                locale={locale}
+                groups={groups}
+                stored={payload.model_chain}
+                onSave={(chain) => onSettings({ op: "save-chain", model_chain: chain })}
+              />
+            </TabsContent>
+          ) : null}
           {namedTabs.map((tab) => (
             <TabsContent key={tab.id} forceMount value={tab.id}>
               <div className="mb-2 flex items-center justify-between gap-2">

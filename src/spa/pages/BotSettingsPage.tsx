@@ -346,6 +346,7 @@ export function BotSettingsView({
   notice,
   onReload,
   chainsEditorRef,
+  showDefaultChain = true,
 }: {
   locale: SpaBoot["locale"];
   base: string;
@@ -355,6 +356,7 @@ export function BotSettingsView({
   notice: { kind: NoticeKind; message: string } | null;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   chainsEditorRef?: RefObject<HTMLDivElement | null>;
+  showDefaultChain?: boolean;
 }) {
   const { app } = payload;
   const botApiPath = `${base}/api/review-bots/${encodeURIComponent(app.id)}`;
@@ -479,6 +481,7 @@ export function BotSettingsView({
               onRemoveChain={(name) => setPending({ kind: "remove-chain", name })}
               notice={chainsNotice}
               onOutcome={setChainsNotice}
+              showDefaultChain={showDefaultChain}
             />
           )}
         </div>

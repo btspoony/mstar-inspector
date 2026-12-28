@@ -473,6 +473,70 @@ describe("the identity default chain strip", () => {
     }
   });
 
+  test("a committed default-chain save whose reload fails keeps the stale warning visible", async () => {
+    const chain = "anthropic/claude, openai/gpt-5";
+    const initial = botPayload({
+      model_chain: chain,
+      overview: { ...(botPayload().overview as Record<string, unknown>), default_chain: chain },
+    });
+    const { win, cleanup } = installDom("https://worker.local/dashboard/acme/bots/bot-1");
+    const realFetch = globalThis.fetch;
+    let committed = false;
+    let postCount = 0;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/review-bots/bot-1/settings") && init?.method === "POST") {
+        postCount += 1;
+        committed = true;
+        return Response.json({ ok: true });
+      }
+      if (url.includes("/api/review-bots/bot-1/bot")) {
+        if (committed) return new Response("unavailable", { status: 503 });
+        return Response.json(initial);
+      }
+      if (url.endsWith("/api/review-bots/bot-1/models")) return Response.json({ groups: [] });
+      if (url.includes("/api/provider-catalog")) {
+        return Response.json({ provider_catalog: [], model_limits_snapshot: "fixture-snapshot" });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => root.render(createElement(BotDetailPage, { boot: BOOT, botId: "bot-1" })));
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      const strip = container.querySelector('[data-slot="bot-default-chain"]') as unknown as HTMLElement;
+      const edit = strip.querySelector('[data-slot="settings-row-edit"]') as HTMLButtonElement;
+      await act(async () => edit.click());
+      const editor = strip.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
+      const down = editor.querySelector(
+        `button[aria-label="${t("en", "settings.moveChainDown")}"]`,
+      ) as HTMLButtonElement;
+      await act(async () => down.click());
+      const save = [...editor.querySelectorAll("button")].find(
+        (node) => node.textContent === t("en", "common.save"),
+      ) as HTMLButtonElement;
+      await act(async () => save.click());
+      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+
+      expect(postCount).toBe(1);
+      const openEditor = strip.querySelector('[data-slot="settings-row-editor"]');
+      expect(openEditor).not.toBeNull();
+      expect(openEditor!.textContent).toContain(t("en", "settings.changesSaved"));
+      expect(openEditor!.textContent).toContain(t("en", "bots.staleAfterSave"));
+      const warning = [...openEditor!.querySelectorAll('[role="status"]')].find((node) =>
+        node.textContent?.includes(t("en", "bots.staleAfterSave")),
+      );
+      expect(warning).toBeDefined();
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.fetch = realFetch;
+      cleanup();
+    }
+  });
+
   test("bot scalar settings render unified settings-row summaries without flat inputs and edit inline", async () => {
     const face = await mountBot(
       botPayload({

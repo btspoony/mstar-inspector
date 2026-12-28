@@ -244,10 +244,18 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   resolveColor("var(--text-secondary)"),
                   surfaceCard,
                 );
-                return { measure, primaryContrast, secondaryContrast };
+                return {
+                  measure,
+                  primaryContrast,
+                  secondaryContrast,
+                  unmatchedRequests: [...harness.unmatchedRequests],
+                };
               });
 
-              const { measure, primaryContrast, secondaryContrast } = measured;
+              const { measure, primaryContrast, secondaryContrast, unmatchedRequests } = measured;
+              for (const unmatched of unmatchedRequests) {
+                failures.push(`${label}: unmatched fixture request ${unmatched}`);
+              }
               summary.measuredCells += 1;
               summary.totalProbes += measure.containerOverflows.length;
               summary.maxDocumentOverflow = Math.max(summary.maxDocumentOverflow, measure.documentOverflow);

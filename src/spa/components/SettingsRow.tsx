@@ -179,6 +179,7 @@ export function SettingsRow({
   function closeCustom(): void {
     setInternalError(null);
     setOpen(false);
+    if (controlledEditing !== undefined) onCancel?.();
   }
 
   function startEdit(): void {

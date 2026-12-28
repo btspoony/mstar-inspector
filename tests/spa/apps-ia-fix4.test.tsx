@@ -237,14 +237,28 @@ describe("reload race — a landed write survives a failed follow-up read", () =
         }
       });
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
-      // The payload names the bot on the page, and the editable region exists
-      // only because `can_manage` is true.
+      // The payload names the bot on the page, and the config tab renders
+      // named chains only — no second default-chain editor.
       expect(container.textContent).toContain("Shared bot");
-      const buttons = [...container.querySelectorAll("button")].map((b) => b.textContent ?? "");
-      expect(buttons).toContain(t("en", "common.save"));
+      const configPanel = [...container.querySelectorAll('[role="tabpanel"]')].find(
+        (node) => node.getAttribute("data-state") === "active",
+      ) as unknown as Element | undefined;
+      expect(configPanel).toBeDefined();
+      expect(configPanel!.querySelector('[data-default-chain-panel]')).toBeNull();
 
-      expect(container.querySelector(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) === null).toBe(true);
-      const trigger = container.querySelector(
+      // Exercise the single default-chain editor on the top identity strip.
+      const chainSection = container.querySelector('[data-slot="bot-default-chain"]') as unknown as Element;
+      expect(chainSection).not.toBeNull();
+      expect(container.querySelectorAll('[data-default-chain-panel]')).toHaveLength(0);
+      const editButton = chainSection.querySelector('[data-slot="settings-row-edit"]') as unknown as DomElement | null;
+      if (editButton === null) throw new Error("default-chain edit button missing");
+      await act(async () => {
+        editButton.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+
+      expect(chainSection.querySelector(`[role="combobox"][aria-label="${t("en", "settings.runtimeHarness")}"]`) === null).toBe(true);
+      const trigger = chainSection.querySelector(
         `[role="combobox"][aria-label="${t("en", "settings.modelChainField")}"]`,
       ) as unknown as DomElement | null;
       if (trigger === null) throw new Error("model chain combobox missing");
@@ -261,7 +275,6 @@ describe("reload race — a landed write survives a failed follow-up read", () =
         option.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
       });
 
-      const chainSection = trigger.closest('[data-slot="flow-section"]') as unknown as Element;
       const addToChain = [...chainSection.querySelectorAll("button")].find(
         (button) => button.textContent === t("en", "settings.addToChain"),
       ) as unknown as DomElement | undefined;
@@ -286,9 +299,11 @@ describe("reload race — a landed write survives a failed follow-up read", () =
 
       // The write landed and is reported as a SUCCESS, not a failed save.
       expect(seen.filter((line) => line.startsWith("POST"))).toHaveLength(1);
-      expect(container.textContent).toContain(t("en", "settings.changesSaved"));
-      // The failed follow-up read surfaces as a stale-data notice.
-      expect(container.textContent).toContain(t("en", "bots.staleAfterSave"));
+      expect(chainSection.textContent).toContain(t("en", "settings.changesSaved"));
+      // The failed follow-up read surfaces as a stale-data notice that stays
+      // visible inside the still-open editor.
+      expect(chainSection.textContent).toContain(t("en", "bots.staleAfterSave"));
+      expect(chainSection.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
       // The bot payload WAS re-read once (section-only), but the models read —
       // the full load's other half — was NOT re-issued.
       expect(botReads).toBeGreaterThanOrEqual(2);

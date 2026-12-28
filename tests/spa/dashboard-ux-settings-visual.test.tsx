@@ -22,7 +22,12 @@ import {
   targetUrlForView,
 } from "./dashboard-ux-settings-visual";
 
-type HarnessHandle = { config?: unknown; measure: () => DashboardUxSettingsMeasure; ready: boolean };
+type HarnessHandle = {
+  config?: unknown;
+  measure: () => DashboardUxSettingsMeasure;
+  unmatchedRequests: string[];
+  ready: boolean;
+};
 
 async function mountScenario(
   entry: (typeof DASHBOARD_UX_SETTINGS_SCENARIO_TABLE)[number],
@@ -172,6 +177,8 @@ describe("dashboard-ux-settings visual scenario table and measure contract", () 
         expectMeasureShape(measure);
         expectMeasureShape(harnessWindow.__DASHBOARD_UX_SETTINGS_HARNESS__!.measure());
         expect(harnessWindow.__DASHBOARD_UX_SETTINGS_HARNESS__!.measure()).toEqual(measure);
+        expect(env.unmatchedRequests, cellLabel).toEqual([]);
+        expect(harnessWindow.__DASHBOARD_UX_SETTINGS_HARNESS__!.unmatchedRequests, cellLabel).toEqual([]);
 
         const locale = entry.locale;
         if (
@@ -284,6 +291,20 @@ describe("dashboard-ux-settings visual scenario table and measure contract", () 
     }
   }, 30_000);
 
+  test("fetch stub fails closed with 404 and records unmatched API paths", async () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/atelier-synth/settings");
+    let env: DashboardUxSettingsEnvironment | null = null;
+    try {
+      env = installDashboardUxSettingsEnvironment("?view=settings-plan");
+      const res = await win.fetch("/dashboard/atelier-synth/api/unmatched-probe");
+      expect(res.status).toBe(404);
+      expect(env.unmatchedRequests).toEqual(["GET /dashboard/atelier-synth/api/unmatched-probe"]);
+    } finally {
+      env?.restore();
+      cleanup();
+    }
+  });
+
   test("Manage expands one provider summary row to its single-key list without touching the second provider", async () => {
     const entry = DASHBOARD_UX_SETTINGS_SCENARIO_TABLE.find(
       (item) => item.view === "bot-detail" && item.locale === "zh_CN" && item.theme === "dark",
@@ -299,6 +320,7 @@ describe("dashboard-ux-settings visual scenario table and measure contract", () 
       expect(firstGroup.querySelector('[data-slot="providers-keys"]')).not.toBeNull();
       expect(firstGroup.querySelectorAll('[data-slot="providers-keys"] [data-slot="list-row"]')).toHaveLength(1);
       expect(secondGroup.querySelector('[data-slot="providers-keys"]')).toBeNull();
+      expect(mounted.env.unmatchedRequests).toEqual([]);
     } finally {
       await mounted.close();
     }

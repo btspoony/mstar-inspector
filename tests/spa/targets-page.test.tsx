@@ -3513,7 +3513,7 @@ describe("target settings tab (static SSR)", () => {
     expect(markup).not.toContain(t("en", "targets.settings.restore"));
     expect(markup).not.toContain("Following the workspace defaults");
     expect(markup).not.toContain(t("en", "targets.connection.boundApp"));
-    expect(markup).toContain('href="/dashboard/acme/repos/all?tab=settings"');
+    expect(markup).toContain('href="/dashboard/acme/settings?tab=review-policy"');
     // Closed rows render no editor inputs; only the per-row Edit buttons exist.
     expect(markup).not.toContain('type="number"');
   });
@@ -3996,10 +3996,10 @@ describe("repository review configuration rows (mounted)", () => {
       const trigger = editor()?.querySelector('input[role="combobox"]') as unknown as HTMLInputElement | null;
       expect(trigger?.tagName).toBe("INPUT");
       expect(trigger?.getAttribute("role")).toBe("combobox");
-      expect(trigger?.value).toBe(t("en", "targets.settings.depthOperatorDefault"));
+      expect(trigger?.value).toBe("");
+      expect(trigger?.placeholder).toBe(t("en", "targets.settings.depthOperatorDefault"));
       await press(view.win, trigger);
       expect(depthOptions().map((node) => node.textContent)).toEqual([
-        t("en", "targets.settings.depthOperatorDefault"),
         "Quick — fast, single-pass review",
         "Standard — balanced depth (recommended)",
         "Deep — most thorough, slower",

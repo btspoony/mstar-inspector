@@ -385,11 +385,8 @@ function RepositorySettingEditor({
               if (isReviewLevel(value)) {
                 setDepth(value);
                 setDepthTouched(true);
-              } else {
-                setDepthTouched(false);
               }
             }}
-            allLabel={t(locale, "targets.settings.depthOperatorDefault")}
             placeholder={t(locale, "targets.settings.depthOperatorDefault")}
             ariaLabel={t(locale, "settings.reviewDepth")}
             disabled={busy}
@@ -766,7 +763,7 @@ export function TargetSettingsTab({
   const { effective, overrides } = payload;
   const gateUnreadable = !effective.check_pass_verdicts_readable;
   const path = `${apiBase()}/api/targets/${encodeURIComponent(payload.target.target_id)}`;
-  const defaultsHref = `${apiBase()}/repos/all?tab=settings`;
+  const defaultsHref = `${apiBase()}/settings?tab=review-policy`;
 
   const isOverridden = (key: RepositorySettingKey): boolean =>
     SETTING_RESTORE_KEYS[key].some((wireKey) => overrides[wireKey]);

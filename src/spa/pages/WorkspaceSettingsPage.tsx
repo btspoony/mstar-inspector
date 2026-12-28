@@ -4,6 +4,7 @@ import { PageHeader } from "@/components/PageHeader";
 import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from "@design-system";
 import { ApiError, fetchJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
+import { SearchableCombobox } from "../components/SearchableCombobox";
 import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
@@ -346,20 +347,17 @@ function WorkspaceBotPrPolicyRow({
             <label htmlFor={modeSelectId} className="text-xs font-medium text-(--text-secondary)">
               {t(locale, "workspace.botPrPolicyModeLabel")}
             </label>
-            <select
-              id={modeSelectId}
+            <SearchableCombobox
+              locale={locale}
+              inputId={modeSelectId}
+              ariaLabel={t(locale, "workspace.botPrPolicyModeLabel")}
+              options={BOT_PR_POLICY_MODES.map((value) => ({ value, label: modeLabel(value) }))}
               value={mode}
               disabled={loading || saving || busy}
-              onChange={(event) => {
-                const next = event.target.value;
+              onChange={(next) => {
                 if (isBotPrPolicyMode(next)) setMode(next);
               }}
-              className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <option value="ignore">{t(locale, "workspace.botPrPolicyModeIgnore")}</option>
-              <option value="allow_list">{t(locale, "workspace.botPrPolicyModeAllowList")}</option>
-              <option value="all">{t(locale, "workspace.botPrPolicyModeAll")}</option>
-            </select>
+            />
           </div>
           {mode === "allow_list" ? (
             <div className="flex flex-col gap-1.5">

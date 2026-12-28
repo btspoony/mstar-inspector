@@ -53,6 +53,7 @@ export type DashboardUxSettingsMeasure = {
 export type DashboardUxSettingsEnvironment = {
   config: DashboardUxSettingsConfig;
   boot: SpaBoot;
+  unmatchedRequests: string[];
   restore: () => void;
 };
 
@@ -61,6 +62,7 @@ declare global {
     __DASHBOARD_UX_SETTINGS_HARNESS__?: {
       config: DashboardUxSettingsConfig;
       measure: () => DashboardUxSettingsMeasure;
+      unmatchedRequests: string[];
       ready: boolean;
     };
   }
@@ -568,7 +570,8 @@ export function installDashboardUxSettingsEnvironment(search: string): Dashboard
   Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
   Object.defineProperty(window, "innerHeight", { configurable: true, value: height });
 
-  const fetchImpl = (async (input: RequestInfo | URL) => {
+  const unmatchedRequests: string[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const raw = typeof input === "string" || input instanceof URL ? String(input) : input.url;
     const path = new URL(raw, "http://127.0.0.1").pathname;
     if (path.endsWith("/api/settings/review-usage")) return json(USAGE_BODY);
@@ -604,6 +607,7 @@ export function installDashboardUxSettingsEnvironment(search: string): Dashboard
     if (path.includes("/api/billing/ledger") || path.includes("/api/billing/lots")) {
       return json({ items: [], nextCursor: null });
     }
+    if (path.endsWith("/api/pull-requests")) return json({ pull_requests: [], repos: [] });
     if (path.endsWith("/api/targets")) return json(TARGETS_BODY);
     if (path.endsWith(`/api/targets/${TARGET_ID}`)) return json(TARGET_DETAIL_BODY);
     if (path.includes("/api/provider-catalog")) return json(PROVIDER_CATALOG_BODY);
@@ -611,7 +615,8 @@ export function installDashboardUxSettingsEnvironment(search: string): Dashboard
     if (path.endsWith(`/api/review-bots/${BOT_ID}/bot`)) return json(BOT_DETAIL_BODY);
     if (path.endsWith("/api/review-bots")) return json(USABLE_BOTS_BODY);
     if (path.endsWith("/api/apps")) return json(APPS_BODY);
-    return json({});
+    unmatchedRequests.push(`${init?.method ?? "GET"} ${path}`);
+    return json({ error: "unmatched visual fixture path" }, 404);
   }) as typeof fetch;
 
   const prevWindowFetch = window.fetch;
@@ -622,12 +627,14 @@ export function installDashboardUxSettingsEnvironment(search: string): Dashboard
   window.__DASHBOARD_UX_SETTINGS_HARNESS__ = {
     config,
     measure: () => measureDashboardUxSettings(),
+    unmatchedRequests,
     ready: false,
   };
 
   return {
     config,
     boot,
+    unmatchedRequests,
     restore() {
       window.fetch = prevWindowFetch;
       globalThis.fetch = prevGlobalFetch;

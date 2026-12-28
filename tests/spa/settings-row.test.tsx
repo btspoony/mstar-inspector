@@ -436,6 +436,42 @@ describe("SettingsRow", () => {
       cleanup();
     }
 
+    let apiCloseCancelled = 0;
+    function ApiCloseHarness() {
+      const [open, setOpen] = useState(false);
+      return createElement(SettingsRow, {
+        locale: "en",
+        id: "api-close-row",
+        title: "API close setting",
+        description: "Controlled close via editor API",
+        value: "Stored",
+        editing: open,
+        onEdit: () => setOpen(true),
+        onCancel: () => {
+          apiCloseCancelled += 1;
+          setOpen(false);
+        },
+        editor: ({ close }) =>
+          createElement("button", { type: "button", id: "editor-api-close", onClick: close }, "Close via API"),
+      });
+    }
+    const apiDom = installDom("http://localhost/dashboard/ws_acme/settings");
+    const apiHost = apiDom.win.document.createElement("div");
+    apiDom.win.document.body.appendChild(apiHost);
+    const apiContainer = apiHost as unknown as Element;
+    const apiRoot = createRoot(apiHost as unknown as Element);
+    await act(async () => apiRoot.render(createElement(ApiCloseHarness)));
+    try {
+      await click(apiDom.win, button(apiContainer, t("en", "common.edit")));
+      expect(apiContainer.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
+      await click(apiDom.win, apiContainer.querySelector("#editor-api-close"));
+      expect(apiCloseCancelled).toBe(1);
+      expect(apiContainer.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+    } finally {
+      await act(async () => apiRoot.unmount());
+      apiDom.cleanup();
+    }
+
     let fail = true;
     const row = await mountRow({
       editor: createElement("input", { id: "async-custom-input" }),
