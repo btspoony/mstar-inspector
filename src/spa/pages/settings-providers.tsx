@@ -129,11 +129,9 @@ export function LoadedProvidersSection({
 
   return (
     <FlowSection
-      title={t(locale, "settings.providers.title")}
-      subtitle={t(locale, "settings.providersCopy")}
-    >
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-end">
+      title={
+        <span className="flex flex-wrap items-center justify-between gap-3">
+          <span>{t(locale, "settings.providers.title")}</span>
           <Button
             type="button"
             variant="outline"
@@ -144,7 +142,11 @@ export function LoadedProvidersSection({
             <Plus aria-hidden="true" />
             {t(locale, "settings.addProvider")}
           </Button>
-        </div>
+        </span>
+      }
+      subtitle={t(locale, "settings.providersCopy")}
+    >
+      <div className="flex flex-col gap-3">
         <NoticeRegion notice={notice} />
         <NoticeRegion notice={orphanRemoveNotice} />
         {groups.length === 0 ? (

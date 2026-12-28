@@ -2150,6 +2150,117 @@ describe("save label vocabulary", () => {
   });
 });
 
+describe("bot settings action alignment and 375px draft Remove spacing (AC-4)", () => {
+  test("Add provider sits inside the FlowSection header row on a wrapping justify-between line", () => {
+    const payload: ProviderManagementPayload = {
+      ...detailPayload(),
+      provider_catalog: [],
+      model_limits_snapshot: "fixture-snapshot",
+    };
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
+    try {
+      win.document.body.innerHTML = renderToStaticMarkup(
+        createElement(LoadedProvidersSection, {
+          locale: "zh_CN",
+          base: "/dashboard/acme",
+          payload,
+          onVerify: noopSave,
+          onSettings: noopSave,
+          onPending: () => {},
+          notice: null,
+          removeOutcome: null,
+          onOutcome: () => {},
+          onReload: async () => {},
+        }),
+      );
+      const doc = win.document;
+      const section = doc.querySelector('[data-slot="flow-section"]')!;
+      const header = section.querySelector('[data-slot="flow-section-header"]')!;
+      const add = [...header.querySelectorAll("button")].find(
+        (node) => node.textContent === t("zh_CN", "settings.addProvider"),
+      );
+      expect(add).toBeDefined();
+      const row = add!.parentElement!;
+      expect(row.tagName.toLowerCase()).toBe("span");
+      expect(row.classList.contains("flex-wrap")).toBe(true);
+      expect(row.classList.contains("justify-between")).toBe(true);
+      expect(header.contains(add!)).toBe(true);
+      expect(section.querySelectorAll("h2").length).toBe(1);
+      expect(section.querySelectorAll("button")).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("Add chain sits inside the FlowSection header row on a wrapping justify-between line", () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
+    try {
+      win.document.body.innerHTML = renderToStaticMarkup(
+        createElement(ChainsSection, {
+          locale: "zh_CN",
+          payload: detailPayload(),
+          groups: [],
+          onSettings: async (): Promise<OpNotice> => ({ kind: "success", message: "ok" }),
+          onCreateDraft: async (): Promise<OpNotice> => ({ kind: "success", message: "ok" }),
+          onRemoveChain: () => {},
+          notice: null,
+          onOutcome: () => {},
+        }),
+      );
+      const doc = win.document;
+      const section = doc.querySelector('[data-slot="flow-section"]')!;
+      const header = section.querySelector('[data-slot="flow-section-header"]')!;
+      const add = [...header.querySelectorAll("button")].find(
+        (node) => node.textContent === t("zh_CN", "settings.addChain"),
+      );
+      expect(add).toBeDefined();
+      expect(add!.getAttribute("aria-expanded")).toBe("false");
+      const row = add!.parentElement!;
+      expect(row.classList.contains("flex-wrap")).toBe(true);
+      expect(row.classList.contains("justify-between")).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("draft chain rows wrap long English selectors and Remove buttons clear the right border", () => {
+    const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
+    try {
+      win.document.body.innerHTML = renderToStaticMarkup(
+        createElement(ChainEditor, {
+          locale: "en",
+          groups: [
+            {
+              provider: "anthropic",
+              source: "verified",
+              selectors: ["anthropic/claude-sonnet-4-5-20250929"],
+            },
+          ],
+          stored: "anthropic/claude-sonnet-4-5-20250929",
+          onSave: async (): Promise<OpNotice> => ({ kind: "success", message: "ok" }),
+        }),
+      );
+      const doc = win.document;
+      const remove = [...doc.querySelectorAll("button")].find(
+        (node) => node.textContent === "Remove",
+      );
+      expect(remove).toBeDefined();
+      const group = remove!.parentElement!;
+      expect(group.classList.contains("flex-wrap")).toBe(true);
+      expect(group.classList.contains("gap-1.5")).toBe(true);
+      const row = remove!.closest("li")!;
+      expect(row.classList.contains("flex-wrap")).toBe(true);
+      expect(row.classList.contains("justify-between")).toBe(true);
+      expect(row.classList.contains("px-3")).toBe(true);
+      const selector = row.querySelector("span.font-mono")!;
+      expect(selector.classList.contains("min-w-0")).toBe(true);
+      expect(selector.classList.contains("break-all")).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
 describe("isMcpAllowedForPlanSpa", () => {
   test("mirrors the server MCP entitlement across Free, Pro, Unlimited, and Self-Hosted", () => {
     expect(isMcpAllowedForPlanSpa("free", "saas")).toBe(false);

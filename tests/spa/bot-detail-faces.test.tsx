@@ -491,17 +491,41 @@ describe("the identity default chain strip", () => {
     }
   });
 
-  test("owner overview go-to-config switches to config without saving or changing route", async () => {
+  test("owner tab bar uses line tabs with go-to-config right-aligned in the header row and a 2-column overview grid", async () => {
     const face = await mountBot(botPayload(), { openConfig: false });
     try {
       const pathname = face.win.location.pathname;
+      const tabList = face.container.querySelector('[role="tablist"]')!;
+      expect(tabList.getAttribute("data-variant")).toBe("line");
+      expect(tabList.className).not.toContain("bg-muted");
+
+      const tabHeader = face.container.querySelector('[data-slot="bot-detail-tab-header"]')!;
+      expect(tabHeader).not.toBeNull();
+      expect(tabHeader.className.split(/\s+/)).toContain("justify-between");
+      expect(tabHeader.contains(tabList)).toBe(true);
+
       const overviewPanel = [...face.container.querySelectorAll('[role="tabpanel"]')].find(
         (node) => node.getAttribute("data-state") === "active",
+      )!;
+      const grid = overviewPanel.querySelector('[data-slot="bot-overview-grid"]')!;
+      expect(grid).not.toBeNull();
+      const gridClasses = grid.className.split(/\s+/);
+      expect(gridClasses).toContain("grid-cols-1");
+      expect(gridClasses).toContain("md:grid-cols-2");
+      const sectionTitles = [...grid.querySelectorAll('[data-slot="flow-section"] h2')].map(
+        (node) => node.textContent,
       );
-      const goToConfig = [...(overviewPanel?.querySelectorAll("button") ?? [])].find(
+      expect(sectionTitles).toEqual([
+        t("en", "botDetail.usage.title"),
+        t("en", "bots.fieldMounted"),
+        t("en", "bots.fieldCapability"),
+      ]);
+
+      const goToConfig = [...tabHeader.querySelectorAll("button")].find(
         (button) => button.textContent === t("en", "botDetail.goToConfig"),
       );
       expect(goToConfig).toBeDefined();
+      expect(overviewPanel.contains(goToConfig!)).toBe(false);
       await act(async () => goToConfig!.click());
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
 
@@ -514,6 +538,15 @@ describe("the identity default chain strip", () => {
       expect(face.settingsPosts).toEqual([]);
       expect(face.win.location.pathname).toBe(pathname);
       expect(face.container.querySelector('[data-slot="bot-default-chain"] button')).toBeNull();
+
+      const backToOverview = [...tabHeader.querySelectorAll("button")].find(
+        (button) => button.textContent === t("en", "botDetail.backToOverview"),
+      );
+      expect(backToOverview).toBeDefined();
+      await act(async () => backToOverview!.click());
+      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(overviewTab?.getAttribute("data-state")).toBe("active");
+      expect(face.win.location.pathname).toBe(pathname);
     } finally {
       await face.close();
     }

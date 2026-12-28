@@ -189,12 +189,16 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
       </div>
     </>
   );
-  const readOnlySections = (
-    <>
-      <BotUsageSection locale={locale} payload={payload} owned={owned} rpPerCredit={rpPerCredit} />
-      <BotCapabilitySection locale={locale} payload={payload} namedChains={namedChains} />
-      <BotMountsSection locale={locale} overview={overview} />
-    </>
+  const overviewGrid = (
+    <div data-slot="bot-overview-grid" className="grid grid-cols-1 gap-6 md:grid-cols-2">
+      <div className="flex flex-col gap-6">
+        <BotUsageSection locale={locale} payload={payload} owned={owned} rpPerCredit={rpPerCredit} />
+        <BotMountsSection locale={locale} overview={overview} />
+      </div>
+      <div className="flex flex-col gap-6">
+        <BotCapabilitySection locale={locale} payload={payload} namedChains={namedChains} />
+      </div>
+    </div>
   );
   if (!isOwner) {
     return (
@@ -204,7 +208,7 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
         {owned ? null : (
           <p className="text-sm text-muted-foreground">{t(locale, "botDetail.consumer.readOnlyNotice")}</p>
         )}
-        {readOnlySections}
+        {overviewGrid}
       </div>
     );
   }
@@ -220,17 +224,27 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
         />
       ) : null}
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList>
-          <TabsTrigger value="overview">{t(locale, "botDetail.tab.overview")}</TabsTrigger>
-          <TabsTrigger value="config">{t(locale, "botDetail.tab.config")}</TabsTrigger>
-        </TabsList>
+        <div
+          data-slot="bot-detail-tab-header"
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-(--border-subtle)"
+        >
+          <TabsList variant="line" className="border-b-0">
+            <TabsTrigger value="overview">{t(locale, "botDetail.tab.overview")}</TabsTrigger>
+            <TabsTrigger value="config">{t(locale, "botDetail.tab.config")}</TabsTrigger>
+          </TabsList>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setTab(tab === "overview" ? "config" : "overview")}
+          >
+            {tab === "overview"
+              ? t(locale, "botDetail.goToConfig")
+              : t(locale, "botDetail.backToOverview")}
+          </Button>
+        </div>
         <TabsContent value="overview" forceMount className="flex flex-col gap-6 pt-4">
-          <div className="flex justify-end">
-            <Button type="button" variant="ghost" size="sm" onClick={() => setTab("config")}>
-              {t(locale, "botDetail.goToConfig")}
-            </Button>
-          </div>
-          {readOnlySections}
+          {overviewGrid}
           <FlowSection title={t(locale, "bots.fieldSharing")}>
             <p>
               <StatusBadge tone={shared ? "accent" : "neutral"}>

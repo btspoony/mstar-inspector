@@ -1004,11 +1004,9 @@ export function ChainsSection({
 
   return (
     <FlowSection
-      title={t(locale, "settings.modelChains")}
-      subtitle={t(locale, "settings.modelChainsCopy")}
-    >
-      <div className="flex flex-col gap-4">
-        <div className="flex justify-end">
+      title={
+        <span className="flex flex-wrap items-center justify-between gap-3">
+          <span>{t(locale, "settings.modelChains")}</span>
           <Button
             type="button"
             variant="outline"
@@ -1019,7 +1017,11 @@ export function ChainsSection({
             <Plus aria-hidden="true" />
             {draftOpen ? t(locale, "settings.closeNewChain") : t(locale, "settings.addChain")}
           </Button>
-        </div>
+        </span>
+      }
+      subtitle={t(locale, "settings.modelChainsCopy")}
+    >
+      <div className="flex flex-col gap-4">
         {draftOpen ? (
           <DraftChainPanel
             locale={locale}
@@ -1423,10 +1425,10 @@ export function ChainEditor({
           {chain.map((selector, index) => (
             <li
               key={chainRowKey(chain, index)}
-              className="flex items-center justify-between gap-2 rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-2"
+              className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-2"
             >
-              <span className="font-mono text-sm">{selector}</span>
-              <div className="flex items-center gap-1">
+              <span className="min-w-0 break-all font-mono text-sm">{selector}</span>
+              <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   type="button"
                   variant="outline"

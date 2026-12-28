@@ -255,6 +255,7 @@ export const zhCN: WorkspaceDictionary = {
     editDefaultChain: "编辑默认链",
     defaultChainReadonly: "默认链：{models}",
     goToConfig: "前往配置 →",
+    backToOverview: "← 返回概览",
     identity: {
       title: "基本信息",
       name: "名称",
