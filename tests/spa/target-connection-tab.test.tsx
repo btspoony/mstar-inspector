@@ -175,6 +175,47 @@ const openConnectionTab = async (view: MountedDetail) => {
 const dialogText = (view: MountedDetail) =>
   view.win.document.querySelector('[role="dialog"]')?.textContent ?? "";
 
+describe("repository detail tab naming", () => {
+  test("single-repo tabs read 评审配置 / 仓库设置 (zh) and Review configuration / Repository settings (en), with no 连接/Connection copy", async () => {
+    for (const [locale, settingsLabel, repoLabel] of [
+      ["zh_CN", "评审配置", "仓库设置"],
+      ["en", "Review configuration", "Repository settings"],
+    ] as const) {
+      const view = await mountDetail(
+        { ...BOOT, locale },
+        (wire) =>
+          wire.url.endsWith("/api/targets/t-1") ? wireJson(payload()) : wireJson({}, 500),
+        "http://localhost/dashboard/acme/repos/t-1?tab=connection",
+      );
+      try {
+        const tabs = [...view.win.document.querySelectorAll('[role="tab"]')].map(
+          (node) => node.textContent ?? "",
+        );
+        expect(tabs).toContain(settingsLabel);
+        expect(tabs).toContain(repoLabel);
+        for (const label of tabs) {
+          expect(label).not.toContain("连接");
+          expect(label).not.toContain("Connection");
+          expect(label).not.toContain("仓库配置");
+          expect(label).not.toContain("Repository configuration");
+        }
+        expect(t(locale, "targets.connection.heading")).toBe(repoLabel);
+        // ?tab=connection stays live: bound App and remove repository render immediately.
+        expect(view.win.document.querySelector('[role="tab"][data-state="active"]')?.textContent).toBe(
+          repoLabel,
+        );
+        expect(view.container.textContent ?? "").toContain(t(locale, "targets.connection.boundApp"));
+        expect(view.container.textContent ?? "").toContain("Acme Inspector");
+        expect(view.container.textContent ?? "").toContain(
+          t(locale, "targets.connection.removeAction"),
+        );
+      } finally {
+        await view.unmount();
+      }
+    }
+  });
+});
+
 describe("target connection tab (mounted)", () => {
   test("opening the tab renders both sections and cancel sends nothing", async () => {
     const view = await mountDetail(BOOT, (wire) =>

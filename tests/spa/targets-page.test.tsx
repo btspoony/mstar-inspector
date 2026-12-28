@@ -194,20 +194,18 @@ describe("repository list (static SSR)", () => {
       ),
     );
 
-  test("the fixed 所有仓库 aggregate row leads, and each live target gets one row", () => {
+  test("each live target gets one row and there is no pinned 所有仓库 row", () => {
     const markup = renderView([
       row({ target_id: "t-1", repo_name: "api", last_reviewed_at: "2026-01-01 00:00:00" }),
       row({ target_id: "t-2", repo_id: 502, repo_name: "web", review_enabled: 0 }),
     ]);
-    expect(markup.indexOf(t("en", "targets.allRepositories"))).toBeLessThan(markup.indexOf("acme/api"));
-    expect(markup).toContain(t("en", "targets.allRepositoriesMeta"));
-    expect(markup).toContain("2 repositories");
-    expect(markup).toContain('href="/dashboard/acme/repos/all"');
+    expect(markup).not.toContain(t("en", "targets.allRepositories"));
+    expect(markup).not.toContain('href="/dashboard/acme/repos/all"');
     expect(markup).toContain('href="/dashboard/acme/repos/t-1"');
     expect(markup).toContain('href="/dashboard/acme/repos/t-2"');
     expect(markup).toContain(t("en", "targets.status.reviewable"));
     expect(markup).toContain(t("en", "targets.status.paused"));
-    expect(markup).toContain("cursor-pointer");
+    expect(markup.match(/cursor-pointer/g)).toHaveLength(2);
   });
 
   test("a blocked target renders the blocked danger pill instead of Reviewable", () => {
@@ -234,10 +232,10 @@ describe("repository list (static SSR)", () => {
     expect(targetRow).toContain(">2<");
   });
 
-  test("an empty workspace keeps the fixed row and states the empty case", () => {
+  test("an empty workspace states the empty case without a pinned 所有仓库 row", () => {
     const markup = renderView([], () => {});
-    expect(markup).toContain(t("en", "targets.allRepositories"));
-    expect(markup).toContain("0 repositories");
+    expect(markup).not.toContain(t("en", "targets.allRepositories"));
+    expect(markup).not.toContain('href="/dashboard/acme/repos/all"');
     expect(markup).toContain(t("en", "targets.emptyTitle"));
     expect(markup).toContain(t("en", "targets.emptyDescription"));
     // R5: the empty state's single call to action is 添加仓库.
@@ -296,7 +294,7 @@ describe("repository list (static SSR)", () => {
     expect(markup).not.toContain('data-slot="metric"');
   });
 
-  test("a load failure shows the error face with the fixed row still reachable", () => {
+  test("a load failure shows the error face", () => {
     const markup = withLocation("/dashboard/acme/repos", () =>
       renderToStaticMarkup(
         createElement(TargetsView, { locale: "en", state: "error", targets: null, onRetry: () => {} }),
@@ -342,8 +340,8 @@ describe("the 待安装 filter (mounted)", () => {
       const pendingRow = rowMarkup(container.innerHTML, "acme/web");
       expect(pendingRow).toContain(t("en", "targets.status.uninstalled"));
       expect(pendingRow).toContain('data-tone="warn"');
-      expect(text).toContain(t("en", "targets.allRepositories"));
-      expect(text.indexOf(t("en", "targets.allRepositories"))).toBeLessThan(text.indexOf("acme/web"));
+      expect(text).not.toContain(t("en", "targets.allRepositories"));
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
 
       const all = [...container.querySelectorAll("button")].find(
         (node) => node.textContent === t("en", "targets.filterAvailable"),
@@ -465,15 +463,14 @@ describe("the zero-target onboarding card (Task 3)", () => {
       ),
     );
 
-  test("renders the 2-step card alongside the fixed row and the existing EmptyState semantics", () => {
+  test("renders the 2-step card alongside the existing EmptyState semantics", () => {
     const raw = renderEmpty({ installHref: installUrl, canManage: true });
     const markup = raw.replaceAll("&amp;", "&").replaceAll("&lt;", "<");
     expect(markup).toContain('data-slot="repos-onboarding-card"');
     expect(markup).toContain(`aria-label="${t("en", "targets.emptyOnboarding.stepGroupLabel")}"`);
     expect(markup).toContain(t("en", "targets.emptyOnboarding.stepInstall"));
     expect(markup).toContain(t("en", "targets.emptyOnboarding.stepConfigure"));
-    expect(markup).toContain(t("en", "targets.allRepositories"));
-    expect(markup).toContain("0 repositories");
+    expect(markup).not.toContain(t("en", "targets.allRepositories"));
     expect(markup).toContain(t("en", "targets.emptyTitle"));
     expect(markup).toContain(t("en", "targets.emptyDescription"));
     const primary = /<a [^>]*data-slot="repos-onboarding-primary"[^>]*>/.exec(markup);
@@ -3759,16 +3756,21 @@ describe("repository detail page (mounted)", () => {
     const staleRead = new Promise<Response>((resolve) => {
       releaseStale = () => resolve(wireJson(targetPayload(1)));
     });
+    const basePayload = targetPayload(0);
+    const other = {
+      ...basePayload,
+      target: { ...basePayload.target, target_id: "t-2", repo_name: "web" },
+    };
     const view = await mountDetail((wire) =>
-      wire.url.endsWith("/api/targets/t-1") ? staleRead : wireJson(workspaceDefaults()),
+      wire.url.endsWith("/api/targets/t-1") ? staleRead : wireJson(other),
     );
     try {
-      await view.rerender("all");
-      expect(view.text()).toContain(t("en", "targets.allRepositories"));
+      await view.rerender("t-2");
+      expect(view.text()).toContain("acme/web");
 
       releaseStale();
       for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-      expect(view.text()).toContain(t("en", "targets.allRepositories"));
+      expect(view.text()).toContain("acme/web");
       expect(view.text()).not.toContain("acme/api");
     } finally {
       await view.unmount();
@@ -4139,301 +4141,45 @@ describe("repository review configuration rows (mounted)", () => {
   });
 });
 
-const workspaceDefaults = (overrides: Record<string, unknown> = {}) => ({
-  defaults: {
-    trigger_mode: "open" as const,
-    review_level: "default" as const,
-    check_min_score: 60,
-    check_pass_verdicts: ["ship it", "blocked"],
-    check_pass_verdicts_readable: true,
-    review_drafts: true,
-    review_enabled: true,
-    ...overrides,
-  },
-  target_count: 3,
-});
-
-describe("all-repositories detail (mounted)", () => {
-  test("renders the shared five-card settings without inheritance presentation, plus the workspace tabs and live count", async () => {
-    const view = await mountDetail(
-      (wire) => (wire.url.endsWith("/api/targets/all") ? wireJson(workspaceDefaults()) : wireJson({}, 500)),
-      { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
-    );
-    try {
-      expect(view.text()).toContain(t("en", "targets.allRepositories"));
-      expect(view.text()).toContain(t("en", "targets.repositoryCountMany", { count: 3 }));
-      expect(view.tabs()).toEqual([
-        t("en", "targets.tabPullRequests"),
-        t("en", "targets.tabInsights"),
-        t("en", "targets.settings.heading"),
-      ]);
-      expect(view.tabs()).not.toContain(t("en", "targets.connection.heading"));
-      const rows = [...view.win.document.querySelectorAll('[data-slot="repo-config-row"]')];
-      expect(rows.map((row) => row.getAttribute("data-setting"))).toEqual([
-        "trigger",
-        "depth",
-        "gate",
-        "drafts",
-        "paused",
-      ]);
-      expect(view.text()).toContain(t("en", "settings.triggerModeOpen"));
-      expect(view.text()).toContain(t("en", "settings.pauseReviews"));
-      expect(view.text()).toContain(t("en", "settings.reviewDrafts"));
-      expect(view.text()).toContain("Standard — balanced depth (recommended)");
-      expect(view.text()).toContain(t("en", "targets.settings.gateScoreValue", { score: 60 }));
-      expect(view.text()).not.toContain("Follow workspace defaults");
-      expect(view.text()).not.toContain(t("en", "targets.settings.inheritedBadge"));
-      expect(view.text()).not.toContain(t("en", "targets.settings.overriddenBadge"));
-      expect(view.text()).not.toContain(t("en", "targets.settings.restore"));
-      expect(view.win.document.querySelector('[data-state="inherited"]')).toBeNull();
-      expect(view.win.document.querySelector('[data-state="overridden"]')).toBeNull();
-      expect(rows.every((row) => !row.className.includes("tone-warn-solid"))).toBe(true);
-
-      expect(view.win.document.querySelector('input[type="number"]')).toBeNull();
-      await press(view.win, rows[2]?.querySelector('button[aria-label^="Edit:"]') as unknown as Element);
-      const score = view.win.document.querySelector(
-        '[data-slot="repo-config-editor"] input[type="number"]',
-      ) as unknown as HTMLInputElement | null;
-      expect(score?.value).toBe("60");
-      expect(score?.disabled).toBe(false);
-      expect(view.text()).not.toContain(t("en", "targets.settings.editHintInherited"));
-      expect(view.text()).not.toContain(t("en", "targets.settings.editHintOverridden"));
-    } finally {
-      await view.unmount();
-    }
-  });
-
-  test("a member's bare All repositories route turns the list 403 into a link to shared Review configuration", async () => {
-    const memberBoot: SpaBoot = {
-      ...BOOT,
-      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member", plan: "Free", planId: "free" }],
-    };
-    const view = await mountDetail(
-      (wire) => {
-        if (wire.url.endsWith("/api/targets/all")) return wireJson(workspaceDefaults());
-        if (wire.url.endsWith("/api/pull-requests")) return wireJson({ error: "forbidden" }, 403);
-        return wireJson({}, 500);
-      },
-      { path: "/dashboard/acme/repos/all", targetId: "all", boot: memberBoot },
-    );
-    const scope = globalThis as unknown as Record<string, unknown>;
-    const prevPopState = scope.PopStateEvent;
-    scope.PopStateEvent = view.win.PopStateEvent;
-    try {
-      expect(view.activeTab()).toBe(t("en", "targets.tabPullRequests"));
-      expect(view.text()).toContain(t("en", "pullRequests.forbiddenTitle"));
-      expect(view.text()).not.toContain(t("en", "common.retry"));
-      const link = [...view.win.document.querySelectorAll('[data-slot="empty-state"] a')].find(
-        (node) => node.textContent === t("en", "pullRequests.openReviewConfig"),
-      ) as unknown as Element | undefined;
-      expect(link?.getAttribute("href")).toBe("/dashboard/acme/repos/all?tab=settings");
-      await press(view.win, link);
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
-      expect(view.activeTab()).toBe(t("en", "targets.settings.heading"));
-      const editButtons = [
-        ...view.win.document.querySelectorAll('[data-slot="repo-config-row"] button[aria-label^="Edit:"]'),
-      ] as unknown as HTMLButtonElement[];
-      expect(editButtons).toHaveLength(5);
-      expect(editButtons.every((button) => button.disabled)).toBe(true);
-    } finally {
-      if (prevPopState === undefined) delete scope.PopStateEvent;
-      else scope.PopStateEvent = prevPopState;
-      await view.unmount();
-    }
-  });
-
-  test("a non-manager gets the same defaults read-only", async () => {
-    const member = {
-      ...BOOT,
-      memberships: [{ id: "acme", slug: "acme", name: "Acme", role: "member" as const, plan: "Free", planId: "free" }],
-    };
-    const { win, cleanup } = installDom("http://localhost/dashboard/acme/repos/all?tab=settings");
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = (async () => wireJson(workspaceDefaults())) as unknown as typeof fetch;
-    const container = win.document.createElement("div");
-    win.document.body.appendChild(container);
-    const root = createRoot(container as unknown as Element);
-    const settle = async () => {
-      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-    };
-    await act(async () =>
-      root.render(createElement(TargetDetailPage, { boot: member, targetId: "all" })),
-    );
-    await settle();
-    try {
-      const editButtons = [
-        ...win.document.querySelectorAll('[data-slot="repo-config-row"] button[aria-label^="Edit:"]'),
-      ] as unknown as HTMLButtonElement[];
-      expect(editButtons).toHaveLength(5);
-      expect(editButtons.every((button) => button.disabled)).toBe(true);
-      for (const button of editButtons) await press(win, button as unknown as Element);
-      expect(win.document.querySelector('[data-slot="repo-config-editor"]')).toBeNull();
-      expect(win.document.querySelector('[data-state="inherited"]')).toBeNull();
-      expect(win.document.querySelector('[data-state="overridden"]')).toBeNull();
-      expect(container.textContent).not.toContain(t("en", "targets.settings.restore"));
-    } finally {
-      await act(async () => root.unmount());
-      globalThis.fetch = realFetch;
-      cleanup();
-    }
-  });
-
-  test("a card edit posts the picked field to the defaults route, reloads, and closes the editor", async () => {
-    let mode = "open";
-    const view = await mountDetail(
-      (wire) => {
-        if (wire.method === "POST") {
-          expect(wire.url).toBe("/dashboard/acme/api/targets/defaults");
-          expect(JSON.parse(wire.body ?? "null")).toEqual({ trigger_mode: "manual" });
-          mode = "manual";
-          return wireJson({ defaults: workspaceDefaults().defaults });
-        }
-        return wire.url.endsWith("/api/targets/all")
-          ? wireJson(workspaceDefaults({ trigger_mode: mode }))
-          : wireJson({}, 500);
-      },
-      { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
-    );
-    try {
-      const row = () =>
-        view.win.document.querySelector('[data-slot="repo-config-row"][data-setting="trigger"]');
-      const edit = () => row()?.querySelector('button[aria-label^="Edit:"]') as unknown as Element | undefined;
-      const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"]');
-      await press(view.win, edit());
-      const manual = [...(editor()?.querySelectorAll("button") ?? [])].find(
-        (node) => node.textContent === t("en", "settings.triggerModeManual"),
+describe("/repos/all compatibility redirects (mounted)", () => {
+  const cases = [
+    { path: "/dashboard/acme/repos/all", target: "/dashboard/acme/prs" },
+    { path: "/dashboard/acme/repos/all?tab=unknown", target: "/dashboard/acme/prs" },
+    { path: "/dashboard/acme/repos/all?tab=connection", target: "/dashboard/acme/prs" },
+    {
+      path: "/dashboard/acme/repos/all?tab=settings",
+      target: "/dashboard/acme/settings?tab=review-policy",
+    },
+    { path: "/dashboard/acme/repos/all?tab=insights", target: "/dashboard/acme/insights" },
+  ];
+  for (const { path, target } of cases) {
+    test(`${path} redirects to ${target} without reading the retired aggregate endpoint`, async () => {
+      const view = await mountDetail(
+        () => wireJson({ error: "unexpected fetch" }, 500),
+        { path, targetId: "all" },
       );
-      await press(view.win, manual as unknown as Element);
-      const save = [...(editor()?.querySelectorAll("button") ?? [])].find(
-        (node) => node.textContent === t("en", "common.save"),
-      );
-      await press(view.win, save as unknown as Element);
-      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-
-      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(1);
-      expect(view.sent.filter((wire) => wire.url.endsWith("/api/targets/all"))).toHaveLength(2);
-      expect(editor()).toBeNull();
-      expect(row()?.textContent).toContain(t("en", "settings.triggerModeManual"));
-      expect(row()?.getAttribute("data-state")).toBe("shared");
-      expect(view.win.document.activeElement as unknown).toBe(edit());
-    } finally {
-      await view.unmount();
-    }
-  });
-
-  test("shared gate edit validates inline, keeps a refused draft open, and cancel restores focus without a second write", async () => {
-    const view = await mountDetail(
-      (wire) =>
-        wire.method === "POST"
-          ? wireJson({ error: "review_gate_unreadable" }, 400)
-          : wire.url.endsWith("/api/targets/all")
-            ? wireJson(workspaceDefaults())
-            : wireJson({}, 500),
-      { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
-    );
-    const editor = () => view.win.document.querySelector('[data-slot="repo-config-editor"]');
-    const editorButton = (label: string) =>
-      [...(editor()?.querySelectorAll("button") ?? [])].find(
-        (node) => node.textContent === label,
-      ) as unknown as Element | undefined;
-    const fillScore = async (value: string) => {
-      const input = editor()?.querySelector('input[type="number"]') as unknown as HTMLInputElement;
-      const setValue = Object.getOwnPropertyDescriptor(view.win.HTMLInputElement.prototype, "value")?.set;
-      await act(async () => {
-        setValue?.call(input, value);
-        input.dispatchEvent(new view.win.Event("input", { bubbles: true }) as unknown as Event);
-      });
-    };
-    try {
-      const edit = view.win.document.querySelector(
-        '[data-slot="repo-config-row"][data-setting="gate"] button[aria-label^="Edit:"]',
-      ) as unknown as Element;
-      await press(view.win, edit);
-      expect(editor()?.textContent).not.toContain(t("en", "targets.settings.editHintInherited"));
-
-      await fillScore("120");
-      await press(view.win, editorButton(t("en", "common.save")));
-      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(0);
-      expect(editor()?.querySelector('[role="alert"]')?.textContent).toBe(t("en", "targets.settings.scoreError"));
-
-      await fillScore("75");
-      await press(view.win, editorButton(t("en", "common.save")));
-      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
-      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(1);
-      expect(JSON.parse(view.sent.find((wire) => wire.method === "POST")?.body ?? "null")).toEqual({
-        check_min_score: 75,
-        check_pass_verdicts: ["ship it", "blocked"],
-      });
-      expect(editor()).not.toBeNull();
-      expect((editor()?.querySelector('input[type="number"]') as unknown as HTMLInputElement).value).toBe("75");
-      expect(editor()?.querySelector('[role="alert"]')?.textContent).toBe(t("en", "common.saveFailed"));
-
-      await press(view.win, editorButton(t("en", "common.cancel")));
-      expect(editor()).toBeNull();
-      expect(view.win.document.activeElement as unknown).toBe(edit);
-      expect(view.sent.filter((wire) => wire.method === "POST")).toHaveLength(1);
-    } finally {
-      await view.unmount();
-    }
-  });
-
-  test("an unreadable shared gate locks its row edit without rendering a score editor or restore action", async () => {
-    const view = await mountDetail(
-      (wire) =>
-        wire.url.endsWith("/api/targets/all")
-          ? wireJson(workspaceDefaults({ check_pass_verdicts_readable: false, check_pass_verdicts: [] }))
-          : wireJson({}, 500),
-      { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
-    );
-    try {
-      const gate = view.win.document.querySelector('[data-slot="repo-config-row"][data-setting="gate"]');
-      expect(gate?.getAttribute("data-state")).toBe("unreadable");
-      const edit = gate?.querySelector('button[aria-label^="Edit:"]') as unknown as HTMLButtonElement;
-      expect(edit.disabled).toBe(true);
-      expect(view.win.document.querySelector('input[type="number"]')).toBeNull();
-      expect(gate?.querySelector('button[aria-label^="Restore"]')).toBeNull();
-    } finally {
-      await view.unmount();
-    }
-  });
-
-  test("?tab=insights opens the insights tab, and picking a tab writes it to the address", async () => {
-    const view = await mountDetail(
-      (wire) => (wire.url.endsWith("/api/targets/all") ? wireJson(workspaceDefaults()) : wireJson({}, 500)),
-      { path: "/dashboard/acme/repos/all?tab=insights", targetId: "all" },
-    );
-    try {
-      expect(view.activeTab()).toBe(t("en", "targets.tabInsights"));
-      const prs = [...view.win.document.querySelectorAll('[role="tab"]')].find(
-        (node) => node.textContent === t("en", "targets.tabPullRequests"),
-      );
-      await act(async () => {
-        prs?.dispatchEvent(
-          new view.win.MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }),
-        );
-        prs?.dispatchEvent(
-          new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
-        );
-      });
-      await act(async () => {});
-      // Pull requests is the default tab, so selecting it clears the query param.
-      expect(view.win.location.search).toBe("");
-    } finally {
-      await view.unmount();
-    }
-  });
+      try {
+        expect(`${view.win.location.pathname}${view.win.location.search}`).toBe(target);
+        expect(view.sent.some((wire) => wire.url.includes("/api/targets"))).toBe(false);
+        expect(view.text()).not.toContain(t("en", "common.error.notFoundTitle"));
+        expect(view.text()).not.toContain(t("en", "common.loadFailed"));
+      } finally {
+        await view.unmount();
+      }
+    });
+  }
 });
 
 describe("repository detail tab activation", () => {
   test("the hidden data tabs are not mounted, and a visited tab stays mounted", async () => {
     const view = await mountDetail(
       (wire) => {
-        if (wire.url.endsWith("/api/targets/all")) return wireJson(workspaceDefaults());
-        if (wire.url.includes("/api/pull-requests")) return wireJson({ pull_requests: [], repos: [] });
-        if (wire.url.includes("/api/insights")) return wireJson({}, 500);
+        if (wire.url.endsWith("/api/targets/t-1")) return wireJson(targetPayload(1));
+        if (wire.url.includes("/pull-requests")) return wireJson({ pull_requests: [], repos: [] });
+        if (wire.url.includes("insights")) return wireJson({}, 500);
         return wireJson({}, 500);
       },
-      { path: "/dashboard/acme/repos/all?tab=settings", targetId: "all" },
+      { path: "/dashboard/acme/repos/t-1?tab=settings" },
     );
     const reads = (needle: string) => view.sent.filter((wire) => wire.url.includes(needle)).length;
     const tab = (label: string) =>
@@ -4441,29 +4187,29 @@ describe("repository detail tab activation", () => {
         (node) => node.textContent === label,
       );
     const open = async (label: string) => {
-      const node = tab(label);
-      await act(async () => {
-        node?.dispatchEvent(new view.win.MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
-        node?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      for (let flush = 0; flush < 6; flush += 1) await act(async () => {});
+      await press(view.win, tab(label) as unknown as Element | undefined);
+      for (let flush = 0; flush < 4; flush += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        });
+      }
     };
     try {
       // Opening the settings face runs neither hidden tab's reads.
-      expect(reads("/api/insights")).toBe(0);
-      expect(reads("/api/pull-requests")).toBe(0);
+      expect(reads("/insights")).toBe(0);
+      expect(reads("/pull-requests")).toBe(0);
 
       await open(t("en", "targets.tabInsights"));
-      const insightsReads = reads("/api/insights");
+      const insightsReads = reads("/insights");
       expect(insightsReads).toBeGreaterThan(0);
 
       await open(t("en", "targets.tabPullRequests"));
-      expect(reads("/api/pull-requests")).toBeGreaterThan(0);
+      expect(reads("/pull-requests")).toBeGreaterThan(0);
 
       await open(t("en", "targets.settings.heading"));
       await open(t("en", "targets.tabInsights"));
       // Keep-alive: returning to a visited tab reads nothing again.
-      expect(reads("/api/insights")).toBe(insightsReads);
+      expect(reads("/insights")).toBe(insightsReads);
     } finally {
       await view.unmount();
     }

@@ -285,8 +285,8 @@ describe("App detail IA copy", () => {
     expect(t("zh_CN", "targets.tabPullRequests")).toBe("拉取请求");
     expect(t("en", "targets.settings.heading")).toBe("Review configuration");
     expect(t("zh_CN", "targets.settings.heading")).toBe("评审配置");
-    expect(t("en", "targets.connection.heading")).toBe("Repository configuration");
-    expect(t("zh_CN", "targets.connection.heading")).toBe("仓库配置");
+    expect(t("en", "targets.connection.heading")).toBe("Repository settings");
+    expect(t("zh_CN", "targets.connection.heading")).toBe("仓库设置");
     expect(t("en", "targets.settings.restore")).toBe("Restore inheritance");
     expect(t("zh_CN", "targets.settings.restore").length).toBeGreaterThan(0);
     expect(t("zh_CN", "common.edit")).toBe("修改");

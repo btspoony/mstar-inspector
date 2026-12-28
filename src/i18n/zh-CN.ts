@@ -535,7 +535,7 @@ export const zhCN: WorkspaceDictionary = {
       gateDesc: "设定 PR Check 通过的最低分数与结论；不选结论则默认失败。",
     },
     connection: {
-      heading: "仓库配置",
+      heading: "仓库设置",
       boundApp: "绑定应用",
       dangerTitle: "危险操作",
       dangerBody:
@@ -571,7 +571,6 @@ export const zhCN: WorkspaceDictionary = {
       readOnly: "需要工作区 Owner 或 Admin 权限才能安装 GitHub App。",
     },
     allRepositories: "所有仓库",
-    allRepositoriesMeta: "工作区默认配置 · 全局洞察与 PR",
     repositoryCount: "0 个仓库",
     repositoryCountOne: "1 个仓库",
     repositoryCountMany: "{count} 个仓库",

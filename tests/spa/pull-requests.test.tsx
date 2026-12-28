@@ -436,6 +436,56 @@ describe("pull requests tab (mounted)", () => {
     }
   });
 
+  test("a workspace-scope 403 links to workspace Review configuration; a target-scope 403 links to target settings", async () => {
+    const workspaceView = await mountView(
+      createElement(AppPullRequestsTab, {
+        locale: "en",
+        scope: { kind: "workspace" },
+        search: { tab: "settings", window: "30", repo: "", pr: "" },
+        onSearch: () => {},
+      }),
+      {
+        fetch: (async () =>
+          jsonResponse({ error: "forbidden" }, 403)) as unknown as typeof fetch,
+        url: "http://localhost/dashboard/acme-403-ws/prs",
+      },
+    );
+    try {
+      const link = [...workspaceView.container.querySelectorAll("a")].find(
+        (node) => node.textContent === t("en", "pullRequests.openReviewConfig"),
+      );
+      expect(link?.getAttribute("href")).toBe(
+        "/dashboard/acme-403-ws/settings?tab=review-policy",
+      );
+    } finally {
+      await workspaceView.unmount();
+    }
+
+    const targetView = await mountView(
+      createElement(AppPullRequestsTab, {
+        locale: "en",
+        scope: { kind: "target", targetId: "tgt-403-unique" },
+        search: { tab: "settings", window: "30", repo: "", pr: "" },
+        onSearch: () => {},
+      }),
+      {
+        fetch: (async () =>
+          jsonResponse({ error: "forbidden" }, 403)) as unknown as typeof fetch,
+        url: "http://localhost/dashboard/acme/repos/tgt-403-unique",
+      },
+    );
+    try {
+      const link = [...targetView.container.querySelectorAll("a")].find(
+        (node) => node.textContent === t("en", "pullRequests.openReviewConfig"),
+      );
+      expect(link?.getAttribute("href")).toBe(
+        "/dashboard/acme/repos/tgt-403-unique?tab=settings",
+      );
+    } finally {
+      await targetView.unmount();
+    }
+  });
+
   test("the failure cell carries the row's failure count", async () => {
     const { container, unmount } = await mountView(
       createElement(PullRequestsListView, { locale: "en", rows: [ROW_OPEN, ROW_CLOSED], onOpen: noSearch }),

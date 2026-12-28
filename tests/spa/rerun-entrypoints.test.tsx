@@ -353,6 +353,7 @@ describe("WorkspaceRerunBadgeRow", () => {
       const row = page.container.querySelector('[data-setting="workspace-rerun-badge"]');
       expect(row).not.toBeNull();
       expect(row?.textContent).toContain("Suppress the rerun badge on public repositories");
+      await click(page.win, findButton(row as HTMLElement, t("en", "common.edit")));
       const checkbox = row?.querySelector('input[type="checkbox"]') as unknown as HTMLInputElement;
       expect(checkbox.checked).toBe(false);
 
@@ -365,7 +366,7 @@ describe("WorkspaceRerunBadgeRow", () => {
       expect(puts).toHaveLength(1);
       expect(JSON.parse(puts[0]!.body)).toEqual({ suppressPublicRepoBadge: true });
       expect(row?.textContent).toContain(en.workspace.rerunBadgeSaved);
-      expect(checkbox.checked).toBe(true);
+      expect(row?.textContent).toContain(en.workspace.rerunBadgeStateDisabled);
     } finally {
       await page.close();
     }
@@ -400,6 +401,7 @@ describe("WorkspaceRerunBadgeRow", () => {
         '[data-slot="workspace-configuration"] [data-setting="workspace-rerun-badge"]',
       );
       expect(row).not.toBeNull();
+      await click(page.win, findButton(row as HTMLElement, t("en", "common.edit")));
       const checkbox = row?.querySelector('input[type="checkbox"]') as unknown as HTMLInputElement;
       expect(checkbox.checked).toBe(true);
     } finally {

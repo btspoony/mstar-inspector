@@ -240,6 +240,22 @@ describe("shell models", () => {
     expect(buildBreadcrumbModel("en", "/dashboard/acme/repos", "").map((seg) => seg.label)).toEqual(["Repositories"]);
   });
 
+  test("/repos/all stays matched for redirect and its breadcrumb never renders the retired 所有仓库 label", () => {
+    expect(matchSpaRoute("/dashboard/acme/repos/all")).toMatchObject({
+      page: "repos",
+      targetId: "all",
+      workspaceRef: "acme",
+    });
+    for (const search of ["", "?tab=settings", "?tab=insights"]) {
+      for (const locale of ["en", "zh_CN"] as const) {
+        const segments = buildBreadcrumbModel(locale, "/dashboard/acme/repos/all", search);
+        expect(segments.map((seg) => seg.label)).toEqual([t(locale, "nav.targets")]);
+        expect(segments.map((seg) => seg.label)).not.toContain(t("zh_CN", "targets.allRepositories"));
+        expect(segments.map((seg) => seg.label)).not.toContain("All repositories");
+      }
+    }
+  });
+
   test("reviewing count counts only live rows and exposes the refresh event name", () => {
     expect(PULL_REQUESTS_UPDATED_EVENT).toBe("mstar:pull-requests-updated");
     expect(

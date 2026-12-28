@@ -586,7 +586,7 @@ export const en = {
       gateDesc: "Set the minimum score and passing verdicts for PR Checks; no verdict fails closed.",
     },
     connection: {
-      heading: "Repository configuration",
+      heading: "Repository settings",
       boundApp: "Bound app",
       dangerTitle: "Danger zone",
       dangerBody:
@@ -622,7 +622,6 @@ export const en = {
       readOnly: "Workspace Owner or Admin permission is required to install a GitHub App.",
     },
     allRepositories: "All repositories",
-    allRepositoriesMeta: "Workspace defaults · global insights and PRs",
     repositoryCount: "0 repositories",
     repositoryCountOne: "1 repository",
     repositoryCountMany: "{count} repositories",

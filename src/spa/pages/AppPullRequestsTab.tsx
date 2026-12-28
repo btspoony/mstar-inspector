@@ -215,7 +215,10 @@ export function AppPullRequestsTab({
     );
   }
   if (current.kind === "forbidden") {
-    const reviewConfigHref = `${apiBase()}/repos/${scope.kind === "target" ? encodeURIComponent(scope.targetId) : "all"}?tab=settings`;
+    const reviewConfigHref =
+      scope.kind === "target"
+        ? `${apiBase()}/repos/${encodeURIComponent(scope.targetId)}?tab=settings`
+        : `${apiBase()}/settings?tab=review-policy`;
     return (
       <EmptyState
         icon={<LockKeyhole aria-hidden="true" />}
