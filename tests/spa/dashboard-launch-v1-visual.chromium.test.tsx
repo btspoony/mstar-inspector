@@ -234,6 +234,20 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 await settle.promise;
               });
 
+              if (cell.group.startsWith("insights-")) {
+                const section = cell.group.slice("insights-".length);
+                await page
+                  .waitForFunction(
+                    (sec) => {
+                      const el = document.querySelector(`[role="tab"][data-section="${sec}"]`);
+                      if (!el) return false;
+                      return parseFloat(getComputedStyle(el, "::after").opacity) === 1;
+                    },
+                    { timeout: 5_000 },
+                    section,
+                  )
+                  .catch(() => {});
+              }
               const check = await page.evaluate((expected) => {
                 const problems: string[] = [];
                 const doc = document;
@@ -270,6 +284,27 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 if (root.lang !== expectedLang) problems.push(`lang=${root.lang} expected=${expectedLang}`);
 
                 const group = expected.group;
+                if (group.startsWith("pr-detail")) {
+                  const current = doc.querySelector('[data-slot="topbar-breadcrumb"] [aria-current="page"]');
+                  if (expected.viewport === "375x812") {
+                    if (!current || current.textContent?.trim() !== "#418") {
+                      problems.push(`375px PR detail current breadcrumb missing #418: ${current?.textContent}`);
+                    } else {
+                      const rect = current.getBoundingClientRect();
+                      const navRect = current.closest("nav")!.getBoundingClientRect();
+                      if (
+                        current.scrollWidth > current.clientWidth ||
+                        rect.width < 15 ||
+                        rect.left < navRect.left - 0.5 ||
+                        rect.right > navRect.right + 0.5
+                      ) {
+                        problems.push(
+                          `375px #418 truncated: cw=${current.clientWidth} sw=${current.scrollWidth} w=${rect.width} rect=${rect.left}..${rect.right} nav=${navRect.left}..${navRect.right}`,
+                        );
+                      }
+                    }
+                  }
+                }
                 if (group === "pr-detail-score-94" || group === "pr-detail-score-54") {
                   const expectedScore = group === "pr-detail-score-94" ? "94" : "54";
                   const bar = doc.querySelector('[data-slot="score-gate-bar"]');
@@ -306,6 +341,16 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   if (active?.getAttribute("aria-selected") !== "true") {
                     problems.push(`insights tab ${section} not selected`);
                   }
+                  if (active) {
+                    const after = getComputedStyle(active, "::after");
+                    const underlineW = parseFloat(after.width);
+                    const underlineH = parseFloat(after.height);
+                    if (!(underlineW > 0) || !(underlineH >= 2) || parseFloat(after.opacity) !== 1) {
+                      problems.push(
+                        `insights active underline invisible: w=${after.width} h=${after.height} opacity=${after.opacity} bottom=${after.bottom}`,
+                      );
+                    }
+                  }
                 } else if (group === "command-palette") {
                   const dialog = doc.querySelector('[data-slot="command-palette-dialog"]');
                   const rect = dialog?.getBoundingClientRect();
@@ -322,7 +367,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 }
 
                 return { problems, documentOverflow, maxContainerOverflow, scrollContainerOverflow };
-              }, { group: cell.group, theme: cell.theme, locale: cell.locale });
+              }, { group: cell.group, theme: cell.theme, locale: cell.locale, viewport: cell.viewport });
 
               measuredCells += 1;
               maxDocumentOverflow = Math.max(maxDocumentOverflow, check.documentOverflow);

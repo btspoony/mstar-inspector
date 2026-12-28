@@ -268,6 +268,24 @@ describe("shell models", () => {
     expect(unresolvedBot.map((seg) => seg.label).join(" ")).not.toContain("bot-");
   });
 
+  test("bot breadcrumb never leaks app_*, bot_*, tgt_* or UUID ids while unresolved, and resolves cached names", () => {
+    for (const botId of ["app_dash_primary", "bot_primary_1", "tgt_bot_9", "550e8400-e29b-41d4-a716-446655440000"]) {
+      for (const locale of ["en", "zh_CN"] as const) {
+        for (const botLabel of [undefined, null, botId] as const) {
+          const cold = buildBreadcrumbModel(locale, `/dashboard/acme/bots/${encodeURIComponent(botId)}`, "", { botLabel });
+          const text = cold.map((seg) => seg.label).join(" ");
+          expect(text).not.toContain(botId);
+          expect(text).not.toMatch(/(?:app_|bot[-_]|tgt_|[0-9a-f]{8}-[0-9a-f]{4}-)/i);
+          expect(cold.map((seg) => seg.label)).toEqual([t(locale, "nav.bots")]);
+        }
+        const resolved = buildBreadcrumbModel(locale, `/dashboard/acme/bots/${encodeURIComponent(botId)}`, "", {
+          botLabel: "Dawn Brass Primary",
+        });
+        expect(resolved.map((seg) => seg.label)).toEqual([t(locale, "nav.bots"), "Dawn Brass Primary"]);
+      }
+    }
+  });
+
   test("/repos/all stays matched for redirect and its breadcrumb never renders the retired 所有仓库 label", () => {
     expect(matchSpaRoute("/dashboard/acme/repos/all")).toMatchObject({
       page: "repos",

@@ -175,6 +175,79 @@ describe("Task 2 shell, breadcrumb labels and 375px switcher", () => {
     expect(fetchCalls.filter((url) => url.endsWith(botsListUrl)).length).toBe(botFetchesBefore);
   });
 
+  test("cold-load bot breadcrumb resolves Dawn Brass Primary from /bot read and never flashes opaque id", async () => {
+    const pathname = "/dashboard/acme/bots/app_dash_primary";
+    const { win, cleanup } = installDom(`http://localhost${pathname}`);
+    const realFetch = globalThis.fetch;
+    clearQueryCache();
+    const { promise: botGate, resolve: releaseBot } = Promise.withResolvers<unknown>();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const href = String(input);
+      if (href.endsWith("/api/review-bots/app_dash_primary/bot")) return json(await botGate);
+      return json({});
+    }) as typeof fetch;
+
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root: Root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(Layout, {
+            boot: baseBoot({ locale: "en" }),
+            pathname,
+            flash: null,
+            children: createElement("h1", null, "Dawn Brass Primary"),
+          }),
+        );
+      });
+      await act(async () => Bun.sleep(0));
+      const loadingText = win.document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent ?? "";
+      expect(loadingText).not.toContain("app_dash_primary");
+      expect(loadingText).not.toContain("app_");
+
+      await act(async () => releaseBot?.({ app: { id: "app_dash_primary", name: "Dawn Brass Primary" } }));
+      await settle();
+      const crumb = win.document.querySelector('[data-slot="topbar-breadcrumb"]');
+      expect(crumb?.textContent).toContain("Dawn Brass Primary");
+      expect(crumb?.textContent).not.toContain("app_dash_primary");
+
+      // Failing bot read stays on the clean list-label fallback without leaking bot_* ids.
+      await act(async () => root.unmount());
+      clearQueryCache();
+      const failPath = "/dashboard/acme/bots/bot_missing_1";
+      win.history.replaceState(null, "", failPath);
+      globalThis.fetch = (async (input: RequestInfo | URL) =>
+        String(input).endsWith("/api/review-bots/bot_missing_1/bot")
+          ? new Response("not found", { status: 404 })
+          : json({})) as typeof fetch;
+      const failRoot: Root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          failRoot.render(
+            createElement(Layout, {
+              boot: baseBoot({ locale: "en" }),
+              pathname: failPath,
+              flash: null,
+              children: createElement("p", null, "body"),
+            }),
+          );
+        });
+        await settle();
+        for (const node of win.document.querySelectorAll('[data-slot="topbar-breadcrumb"]')) {
+          expect(node.textContent ?? "").not.toContain("bot_missing_1");
+          expect(node.textContent ?? "").not.toContain("bot_");
+        }
+      } finally {
+        await act(async () => failRoot.unmount());
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+      clearQueryCache();
+      cleanup();
+    }
+  });
+
   test("375px switcher keeps the workspace name visible and hides the trigger plan chip", async () => {
     const { win } = await mountNode(
       createElement(Layout, { boot: baseBoot(), pathname: "/dashboard/acme/repos", flash: null, children: createElement("p", null, "body") }),

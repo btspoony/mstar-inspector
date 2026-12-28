@@ -80,6 +80,8 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(html).toContain('role="tablist"');
     const [tablistTag = ""] = html.match(/<div[^>]*role="tablist"[^>]*>/) ?? [];
     expect(tablistTag).toContain('data-variant="line"');
+    expect(tablistTag).toContain('data-orientation="horizontal"');
+    expect(tablistTag).toContain("group/tabs");
     expect(tablistTag).toContain("border-b-0");
     expect(tablistTag).toContain("border-(--border-subtle)");
 

@@ -160,7 +160,8 @@ export function AppInsightsTab({
           role="tablist"
           aria-label={t(locale, "insights.sectionLabel")}
           data-variant="line"
-          className={cn(tabsListVariants({ variant: "line" }), "max-w-full flex-wrap overflow-x-auto border-b-0")}
+          data-orientation="horizontal"
+          className={cn(tabsListVariants({ variant: "line" }), "group/tabs max-w-full flex-wrap overflow-x-auto border-b-0")}
         >
           {INSIGHTS_SECTIONS.map((section, index) => {
             const selected = activeSection === section;

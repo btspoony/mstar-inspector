@@ -97,10 +97,35 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     entityLabels = {
       botLabel:
         pushedLabels.bots[botId] ??
-        botNameLabelOf(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot, botId),
+        botNameLabelOf(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot, botId) ??
+        botNameLabelOf(
+          cachedApiJson<unknown>(`${base}/api/review-bots/${encodeURIComponent(botId)}/bot`).snapshot,
+          botId,
+        ),
     };
   }
   const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search, entityLabels);
+  const botDetailId = routeMatch?.page === "bot-detail" ? routeMatch.botId : null;
+  const botLabelResolved = entityLabels.botLabel != null && entityLabels.botLabel !== "";
+
+  useEffect(() => {
+    if (botDetailId === null || botLabelResolved) return;
+    let active = true;
+    const url = `${base}/api/review-bots/${encodeURIComponent(botDetailId)}/bot`;
+    cachedApiJson<unknown>(url).promise.then(
+      (data) => {
+        if (!active) return;
+        const label = botNameLabelOf(data, botDetailId);
+        if (label !== null) {
+          setPushedLabels((prev) => ({ ...prev, bots: { ...prev.bots, [botDetailId]: label } }));
+        }
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [base, botDetailId, botLabelResolved]);
   const collapseLabel = t(
     boot.locale,
     sidebarCollapsed ? "nav.expandSidebar" : "nav.collapseSidebar",
@@ -291,7 +316,7 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                     {breadcrumb.map((segment, index) => (
                       <Fragment key={`${segment.label}-${index}`}>
                         {index > 0 ? (
-                          <span aria-hidden="true" className="shrink-0 text-(--text-faint)">
+                          <span aria-hidden="true" className="hidden shrink-0 text-(--text-faint) sm:inline">
                             /
                           </span>
                         ) : null}
@@ -299,14 +324,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                           <a
                             href={segment.href}
                             onClick={(event) => spaClick(segment.href ?? "", event)}
-                            className="min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+                            className="hidden min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) sm:block"
                           >
                             {segment.label}
                           </a>
                         ) : (
                           <span
                             aria-current={segment.current ? "page" : undefined}
-                            className="min-w-0 truncate font-medium text-(--text-primary)"
+                            className="max-w-full min-w-0 shrink-0 truncate font-medium text-(--text-primary)"
                           >
                             {segment.label}
                           </span>
@@ -327,9 +352,6 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                       aria-hidden="true"
                       className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-accent-solid) motion-reduce:animate-none"
                     />
-                    <span className="truncate tabular-nums sm:hidden">
-                      {t(boot.locale, "nav.reviewingShort", { count: reviewingCount })}
-                    </span>
                     <span className="hidden truncate tabular-nums sm:inline">
                       {t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
                     </span>

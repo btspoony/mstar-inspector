@@ -134,9 +134,9 @@ const BREADCRUMB_LABELS: Record<SpaPageId, DictionaryKey> = {
 
 const UUID_LIKE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Internal opaque ids (`tgt_*`, `bot-*` slugs, UUIDs) never render raw in the topbar breadcrumb. */
+/** Internal opaque ids (`tgt_*`, `app_*`/`bot-*`/`bot_*` slugs, UUIDs) never render raw in the topbar breadcrumb. */
 function isOpaqueEntityId(value: string): boolean {
-  return /^tgt_/i.test(value) || /^bot[-_]/i.test(value) || UUID_LIKE.test(value);
+  return /^tgt_/i.test(value) || /^bot[-_]/i.test(value) || /^app_/i.test(value) || UUID_LIKE.test(value);
 }
 
 export function buildBreadcrumbModel(
@@ -192,7 +192,9 @@ export function buildBreadcrumbModel(
   }
   if (route?.page === "bot-detail") {
     const botLabel =
-      entityLabels?.botLabel != null && entityLabels.botLabel !== ""
+      entityLabels?.botLabel != null &&
+      entityLabels.botLabel !== "" &&
+      !isOpaqueEntityId(entityLabels.botLabel)
         ? entityLabels.botLabel
         : isOpaqueEntityId(route.botId)
           ? null
