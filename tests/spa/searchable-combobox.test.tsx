@@ -125,6 +125,24 @@ describe("SearchableCombobox", () => {
     expect(t("zh_CN", "combobox.noResults")).not.toBe(t("en", "combobox.noResults"));
   });
 
+  test("selects the current label on focus so typing starts a fresh query", async () => {
+    const { view } = await mountCombobox();
+    const input = inputOf(view.container);
+    expect(input.value).toBe("acme/API");
+
+    await focusInput(view.win, input);
+    expect(input.value).toBe("acme/API");
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe("acme/API".length);
+
+    // Replace the selected text with a new query, as a browser keypress does.
+    const start = input.selectionStart ?? 0;
+    const end = input.selectionEnd ?? 0;
+    await typeText(view.win, input, input.value.slice(0, start) + "other" + input.value.slice(end));
+    expect(input.value).toBe("other");
+    expect(optionsOf(view.container).map((o) => o.textContent)).toEqual(["other/web"]);
+  });
+
   test("supports ArrowDown, ArrowUp, Enter selection and Escape close", async () => {
     const { view, changes } = await mountCombobox();
     const input = inputOf(view.container);

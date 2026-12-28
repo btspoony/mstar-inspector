@@ -113,7 +113,7 @@ describe("FixPromptDrawer contract", () => {
     const s = scene();
     const fetchImpl = (async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/findings")) return findingsFetch(MIXED, urls)(input);
+      if (url.pathname.endsWith("/findings")) return findingsFetch(s.pages.findings.items, urls)(input);
       return jsonResponse({});
     }) as typeof fetch;
 
@@ -161,6 +161,7 @@ describe("FixPromptDrawer contract", () => {
       expect(textarea?.value).toBe(expected ?? "");
       expect(textarea?.value).toContain(s.pages.findings.items[0]!.title);
       expect(textarea?.value).toContain(s.pages.findings.items[2]!.title);
+      expect(urls.length).toBeGreaterThan(0);
       for (const url of urls) {
         expect(url.searchParams.get("limit")).toBe("50");
         expect(url.searchParams.has("severity")).toBe(false);
@@ -538,6 +539,52 @@ describe("FixPromptDrawer contract", () => {
       const narrowed = textareaOf(win)?.value ?? "";
       expect(narrowed).toContain("Must fix query");
       expect(narrowed).not.toContain("Nit wording");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("selectionOverrides fetches all pages and filters by override keys with default selected", async () => {
+    const items = Array.from({ length: 60 }, (_, i) =>
+      findingRow({
+        finding_id: i === 56 ? "" : `f-${i}`,
+        severity: i === 58 ? "nit" : "must-fix",
+        title: `Override finding ${String(i).padStart(2, "0")}`,
+      }),
+    );
+    const urls: URL[] = [];
+    const selectionOverrides = { "f-1": false, "f-55": false, "finding-56": false };
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: [items[0]!],
+        selectionOverrides,
+      }),
+      { fetch: findingsFetch(items, urls) },
+    );
+    try {
+      await flush();
+      expect(urls.map((url) => url.searchParams.get("offset"))).toEqual(["0", "50"]);
+      for (const url of urls) {
+        expect(url.searchParams.get("limit")).toBe("50");
+        expect(url.searchParams.has("severity")).toBe(false);
+      }
+      const expectedFindings = items.filter((_, index) => index !== 1 && index !== 55 && index !== 56);
+      const expected = buildPrFixPrompt({
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        findings: expectedFindings,
+        scope: "all",
+        includeNit: true,
+        format: "markdown",
+      });
+      expect(textareaOf(win)?.value).toBe(expected ?? "");
+      expect(textareaOf(win)?.value).toContain(items[58]!.title);
+      expect(textareaOf(win)?.value).not.toContain("Override finding 01");
+      expect(textareaOf(win)?.value).not.toContain("Override finding 55");
+      expect(textareaOf(win)?.value).not.toContain("Override finding 56");
     } finally {
       await unmount();
     }

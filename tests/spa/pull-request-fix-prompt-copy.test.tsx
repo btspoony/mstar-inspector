@@ -229,7 +229,7 @@ describe("PR detail Copy Fix Prompt action", () => {
     }
   });
 
-  test("multi-page PR drawer uses the loaded selected set without fetching unselected pages and orders by severity", async () => {
+  test("multi-page PR drawer fetches all pages for the override selection and orders by severity", async () => {
     const items = [
       ...Array.from({ length: 45 }, (_, i) =>
         findingRow({ finding_id: `may-${i}`, severity: "may-fix", title: `may title ${i}` }),
@@ -259,19 +259,21 @@ describe("PR detail Copy Fix Prompt action", () => {
         configurable: true,
         value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
       });
-      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (50)");
+      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (60)");
       const doc = await openDrawer(win, container);
       expect(written).toHaveLength(0);
       await press(win, drawerCopyButton(doc));
       await flush();
 
-      expect(requests).toHaveLength(0);
+      expect(requests.map((url) => url.searchParams.get("offset"))).toEqual(["0", "50"]);
 
       expect(written).toHaveLength(1);
       const prompt = written[0]!;
       const expectedOrder = [
+        ...Array.from({ length: 5 }, (_, i) => `must page two ${i}`),
         "should page one A",
         "should page one B",
+        ...Array.from({ length: 5 }, (_, i) => `should page two ${i}`),
         ...Array.from({ length: 45 }, (_, i) => `may title ${i}`),
         "nit title 0",
         "nit title 1",
@@ -283,15 +285,13 @@ describe("PR detail Copy Fix Prompt action", () => {
         expect(index).toBeGreaterThan(previous);
         previous = index;
       }
-      expect(prompt).not.toContain("must page two");
-      expect(prompt).not.toContain("should page two");
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).toBe("copied");
     } finally {
       await unmount();
     }
   });
 
-  test("nit-only current page/filter still offers copy and the drawer uses only the selected set", async () => {
+  test("nit-only current page/filter fetches unfiltered findings and applies selectionOverrides", async () => {
     const currentNit = findingRow({ finding_id: "n-page", severity: "nit", title: "Filtered page nit" });
     const s = scene({ findings: page([currentNit], 5) }, {}, undefined, 2);
     const records = recordsOf(s.pages, 0, "nit");
@@ -318,27 +318,34 @@ describe("PR detail Copy Fix Prompt action", () => {
         value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
       });
       expect(copyButton(container)).not.toBeNull();
-      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (1)");
+      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (5)");
+      const checkbox = container.querySelector<HTMLInputElement>('[data-slot="finding-select"]');
+      expect(checkbox?.checked).toBe(true);
+      await act(async () => {
+        checkbox!.click();
+      });
+      await flush();
+      expect(checkbox?.checked).toBe(false);
+      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (4)");
+
       const doc = await openDrawer(win, container);
       expect(doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]')).toBeNull();
       const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
-      expect(textarea?.value ?? "").toContain("Filtered page nit");
+      expect(textarea?.value ?? "").not.toContain("Filtered page nit");
+      expect(textarea?.value ?? "").toContain("Other nit");
       expect(textarea?.value ?? "").toContain("[nit]");
-      expect(textarea?.value ?? "").not.toContain("Other nit");
+      expect(textarea?.value ?? "").toContain("Hidden must fix");
+      expect(textarea?.value ?? "").toContain("Hidden should fix");
+      expect(textarea?.value ?? "").toContain("Hidden may fix");
       await press(win, drawerCopyButton(doc));
       await flush();
 
-      expect(requests).toHaveLength(0);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.searchParams.has("severity")).toBe(false);
       expect(written).toHaveLength(1);
       expect(written[0]).toBe(textarea?.value ?? "");
-      expect(written[0]).toContain("Filtered page nit");
-      // Selected count (1) matches prompt items (1 selected finding block).
-      expect(written[0]).not.toContain("Hidden must fix");
-      expect(written[0]).not.toContain("Hidden should fix");
-      expect(written[0]).not.toContain("Hidden may fix");
-      expect(doc.body.textContent ?? "").not.toContain("Hidden must fix");
-      expect(doc.body.textContent ?? "").not.toContain("Hidden should fix");
-      expect(doc.body.textContent ?? "").not.toContain("Hidden may fix");
+      expect(written[0]).not.toContain("Filtered page nit");
+      expect(written[0]).toContain("Hidden must fix");
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).toBe("copied");
     } finally {
       await unmount();
@@ -484,6 +491,7 @@ describe("PR detail Copy Fix Prompt action", () => {
       });
 
       const doc = await openDrawer(win, container);
+      expect(requests).toHaveLength(1);
       const textareaValue = () =>
         doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]')?.value ?? "";
 
@@ -516,7 +524,7 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(lines[2]).toContain(FINDINGS[1]!.title);
       expect(written[1]).not.toContain(FINDINGS[2]!.title);
       expect(written[1]).not.toContain("String interpolation reaches the SQL engine.");
-      expect(requests).toHaveLength(0);
+      expect(requests).toHaveLength(1);
     } finally {
       await unmount();
     }

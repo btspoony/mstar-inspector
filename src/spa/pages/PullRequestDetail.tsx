@@ -1039,14 +1039,15 @@ export function PullRequestDetailView({
   const baseId = useId();
   const findingsPage = records.findings.page;
   const findingsItems = findingsPage?.items;
+  const findingsOffset = records.findings.offset ?? 0;
   // Open findings default to selected unless the user explicitly toggled them;
   // accumulated by key so selections survive pagination and severity filters.
   const seenFindingsRef = useRef(new Map<string, PullRequestFinding>());
   useMemo(() => {
     (findingsItems ?? []).forEach((finding, index) => {
-      seenFindingsRef.current.set(findingSelectKey(finding, index), finding);
+      seenFindingsRef.current.set(findingSelectKey(finding, index + findingsOffset), finding);
     });
-  }, [findingsItems]);
+  }, [findingsItems, findingsOffset]);
   const selectedFindings = useMemo(
     () =>
       [...seenFindingsRef.current].flatMap(([key, finding]) =>
@@ -1054,6 +1055,8 @@ export function PullRequestDetailView({
       ),
     [selectionOverrides, findingsItems],
   );
+  const unselectedCount = Object.values(selectionOverrides).filter((value) => value === false).length;
+  const fixPromptCount = findingsPage === null ? 0 : Math.max(0, findingsPage.total - unselectedCount);
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
   const pendingSettlements = records.failures.pending ?? [];
@@ -1244,12 +1247,12 @@ export function PullRequestDetailView({
             variant="default"
             size="sm"
             className="w-full sm:w-auto"
-            disabled={selectedFindings.length === 0}
+            disabled={fixPromptCount === 0}
             aria-label={t(locale, "pullRequests.fixPrompt.label")}
             onClick={() => setFixDrawerOpen(true)}
           >
             <Copy aria-hidden="true" />
-            {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: selectedFindings.length })}
+            {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: fixPromptCount })}
           </Button>
         ) : null}
       </div>
@@ -1401,7 +1404,7 @@ export function PullRequestDetailView({
                       <ul className="flex flex-col border-t border-(--border-subtle)">
                         {group.items.map(({ finding, index }, position) => {
                           const findingKey = `${finding.finding_id || "finding"}-${index}`;
-                          const selectKey = findingSelectKey(finding, index);
+                          const selectKey = findingSelectKey(finding, index + findingsOffset);
                           const selected = selectionOverrides[selectKey] ?? true;
                           const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
                           const location =
@@ -2071,6 +2074,7 @@ export function PullRequestDetailView({
         pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
         scope={scope}
         selectedFindings={findingsPage !== null ? selectedFindings : undefined}
+        selectionOverrides={findingsPage !== null ? selectionOverrides : undefined}
       />
     </div>
   );

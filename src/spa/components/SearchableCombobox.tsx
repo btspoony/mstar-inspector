@@ -151,8 +151,11 @@ export function SearchableCombobox({
           placeholder={placeholder}
           value={draft ?? selectedLabel}
           className="min-w-0 flex-1 border-0 bg-transparent text-sm text-(--field-fg) outline-none placeholder:text-(--field-placeholder) disabled:cursor-not-allowed"
-          onFocus={() => {
-            if (!disabled) setOpen(true);
+          onFocus={(event) => {
+            if (!disabled) {
+              setOpen(true);
+              event.currentTarget.select();
+            }
           }}
           onClick={() => {
             if (!disabled) setOpen(true);

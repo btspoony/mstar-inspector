@@ -2090,7 +2090,7 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
     }
   });
 
-  test("keeps parseRecordPage-backed selection across pages by stable key and passes only the selected set to the drawer prompt", async () => {
+  test("keeps cross-page overrides by stable key and fetches all pages filtered by overrides for the drawer prompt", async () => {
     const pageTwoWire = [wireRow("sel-p2", "should-fix", "Page two delta issue")];
     const pageTwoItems = parsedPage(pageTwoWire).items;
     const pageTwoItem = pageTwoItems[0]!;
@@ -2122,11 +2122,23 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
         }),
       );
     }
-    const view = await mountView(createElement(PagerHarness));
+    const allWire = [...wireItems, ...pageTwoWire];
+    const view = await mountView(createElement(PagerHarness), {
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        return jsonResponse({
+          items: allWire.slice(offset, offset + limit),
+          total: allWire.length,
+          limit,
+        });
+      }) as typeof fetch,
+    });
     try {
-      // All 3 page-1 rows start selected; uncheck openB so openA + thirdC remain (2).
+      // Total is 4 across pages: unchecking page-1 openB leaves 3 selected.
       await clickBox(view.win, boxFor(view.container, openB));
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
 
       const nextBtn = view.container.querySelector('[data-slot="test-next-page"]')!;
       await press(view.win, nextBtn);
@@ -2134,8 +2146,12 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       expect(boxFor(view.container, pageTwoItem).checked).toBe(true);
       expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
 
+      await clickBox(view.win, boxFor(view.container, pageTwoItem));
+      expect(boxFor(view.container, pageTwoItem).checked).toBe(false);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+
       await press(view.win, nextBtn);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
       expect(boxFor(view.container, openA).checked).toBe(true);
       expect(boxFor(view.container, openB).checked).toBe(false);
       expect(boxFor(view.container, thirdC).checked).toBe(true);
@@ -2152,7 +2168,7 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
           number: detail.pull_request.number,
           headSha: detail.pull_request.head_sha,
         },
-        findings: [openA, thirdC, pageTwoItem],
+        findings: [openA, thirdC],
         scope: "all",
         includeNit: true,
         format: "markdown",
@@ -2160,7 +2176,7 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       expect(textarea?.value).toBe(expected ?? "");
       expect(textarea?.value).toContain(openA.title);
       expect(textarea?.value).toContain(thirdC.title);
-      expect(textarea?.value).toContain(pageTwoItem.title);
+      expect(textarea?.value).not.toContain(pageTwoItem.title);
       expect(textarea?.value).not.toContain(openB.title);
     } finally {
       await view.unmount();

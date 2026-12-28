@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HTMLElement as DomHTMLElement, Window as HappyWindow } from "happy-dom";
-import { t } from "../../src/i18n";
+import { t, type Locale } from "../../src/i18n";
 import {
   AppInsightsTab,
   InsightsRecordsView,
@@ -64,7 +64,7 @@ const EMPTY: TokenUsagePayload = {
 const json = (body: unknown): Response =>
   new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 
-type SectionProps = { scope: ReadScope; windowDays: string; repo?: string };
+type SectionProps = { scope: ReadScope; windowDays: string; repo?: string; locale?: Locale };
 
 async function mount(
   props: SectionProps,
@@ -91,7 +91,7 @@ async function mount(
     await act(async () =>
       root.render(
         createElement(TokenUsageSection, {
-          locale: "en",
+          locale: next.locale ?? "en",
           scope: next.scope,
           windowDays: next.windowDays,
           repo: next.repo ?? "",
@@ -241,7 +241,7 @@ describe("TokenUsageSection", () => {
 
   test("renders no <details> or raw chart-data table and puts a 4-cell KPI strip above a 2-col chart grid with CSV buttons", async () => {
     for (const locale of ["en", "zh_CN"] as const) {
-      const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
+      const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30", locale }, () => json(USAGE));
       try {
         const kpis = page.container.querySelector('[data-slot="token-usage-kpis"]');
         expect(kpis).not.toBeNull();
@@ -253,7 +253,7 @@ describe("TokenUsageSection", () => {
         expect(cells[2]?.getAttribute("title")).toBe("58.75");
         expect(cells[3]?.getAttribute("title")).toBe(String(USAGE.total.cost_usd / USAGE.attempts));
         expect(cells[3]?.getAttribute("title")).toBe("0.21875");
-        expect(kpis?.textContent).toContain("4 attempts with recorded usage");
+        expect(kpis?.textContent).toContain(t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: 4 }));
 
         const firstChart = page.container.querySelector('[data-slot="charts-grid"]');
         expect(firstChart).not.toBeNull();
@@ -269,8 +269,8 @@ describe("TokenUsageSection", () => {
         const csvButtons = [...firstChart!.querySelectorAll('[data-slot="chart-csv"]')];
         expect(csvButtons).toHaveLength(2);
         for (const button of csvButtons) {
-          expect(button.getAttribute("aria-label")).toContain(t("en", "insights.downloadCsv"));
-          expect(button.getAttribute("title")).toContain(t("en", "insights.downloadCsv"));
+          expect(button.getAttribute("aria-label")).toBe(t(locale, "insights.downloadCsv"));
+          expect(button.getAttribute("title")).toBe(t(locale, "insights.downloadCsv"));
         }
       } finally {
         await page.close();
