@@ -761,6 +761,8 @@ export const zhCN: WorkspaceDictionary = {
     copyFailed: "复制失败",
     fixPrompt: {
       label: "复制 AI 修复提示词",
+      labelWithCount: "复制 AI 修复提示词 ({count})",
+      selectFinding: "选择问题：{title}",
       copied: "已复制修复提示词",
       failed: "未能复制修复提示词，请重试",
       scopeLabel: "修复范围",

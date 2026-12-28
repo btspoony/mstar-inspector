@@ -43,6 +43,7 @@ export type FixPromptDrawerProps = {
   locale: SpaBoot["locale"];
   pr: { owner: string; repo: string; number: number; headSha?: string | null };
   scope?: ReadScope;
+  selectedFindings?: readonly PullRequestFinding[];
 };
 
 type CopyOutcome = "copied" | "failed" | "selected";
@@ -53,6 +54,7 @@ export function FixPromptDrawer({
   locale,
   pr,
   scope,
+  selectedFindings,
 }: FixPromptDrawerProps) {
   const effectiveScope = scope ?? WORKSPACE_SCOPE;
   const scopeKey = readScopeKey(effectiveScope);
@@ -60,7 +62,7 @@ export function FixPromptDrawer({
   scopeRef.current = effectiveScope;
 
   const [status, setStatus] = useState<"loading" | "error" | "ready">("loading");
-  const [findings, setFindings] = useState<PullRequestFinding[]>([]);
+  const [findings, setFindings] = useState<readonly PullRequestFinding[]>([]);
   const [retryNonce, setRetryNonce] = useState(0);
   const [fixScope, setFixScope] = useState<PrFixPromptScope>("all");
   const [fixFormat, setFixFormat] = useState<PrFixPromptFormat>("markdown");
@@ -79,6 +81,12 @@ export function FixPromptDrawer({
 
   useEffect(() => {
     if (!open) return;
+    if (selectedFindings !== undefined) {
+      setFindings(selectedFindings);
+      setStatus("ready");
+      setCopyOutcome(null);
+      return;
+    }
     let cancelled = false;
     setStatus("loading");
     setFindings([]);
@@ -117,7 +125,7 @@ export function FixPromptDrawer({
     return () => {
       cancelled = true;
     };
-  }, [open, retryNonce, pr.owner, pr.repo, pr.number, scopeKey]);
+  }, [open, retryNonce, pr.owner, pr.repo, pr.number, scopeKey, selectedFindings]);
 
   const prompt = useMemo(
     () =>

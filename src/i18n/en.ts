@@ -821,6 +821,8 @@ export const en = {
     copyFailed: "Copy failed",
     fixPrompt: {
       label: "Copy Fix Prompt",
+      labelWithCount: "Copy Fix Prompt ({count})",
+      selectFinding: "Select finding: {title}",
       copied: "Fix prompt copied",
       failed: "Could not copy fix prompt",
       scopeLabel: "Fix scope",

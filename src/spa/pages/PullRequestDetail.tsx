@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight, Copy, ExternalLink } from "lucide-react";
 import { MUST_FIX_SEVERITY } from "../../contracts/finding-severity";
 import { QUOTA_BOT_SKIP_REASON, QUOTA_STAGE } from "../../contracts/failure-stages";
@@ -54,6 +54,7 @@ import {
   type PromotionKind,
   type PromotionScope,
   type PullRequestDetail,
+  type PullRequestFinding,
   type PullRequestRef,
   type ReadScope,
   type RecordPage,
@@ -1032,8 +1033,26 @@ export function PullRequestDetailView({
   const pill = pullRequestStatePill(locale, pr.state);
   const [family, setFamily] = useState<RecordFamily>(() => defaultFamily(counts));
   const [openFindings, setOpenFindings] = useState<Readonly<Record<string, boolean>>>({});
+  const [selectionOverrides, setSelectionOverrides] = useState<Readonly<Record<string, boolean>>>({});
+  const [selectionTouched, setSelectionTouched] = useState(false);
   const baseId = useId();
   const findingsPage = records.findings.page;
+  const findingsItems = findingsPage?.items;
+  // Open findings default to selected unless the user explicitly toggled them;
+  // accumulated by key so selections survive pagination and severity filters.
+  const seenFindingsRef = useRef(new Map<string, PullRequestFinding>());
+  useMemo(() => {
+    (findingsItems ?? []).forEach((finding, index) => {
+      seenFindingsRef.current.set(findingSelectKey(finding, index), finding);
+    });
+  }, [findingsItems]);
+  const selectedFindings = useMemo(
+    () =>
+      [...seenFindingsRef.current].flatMap(([key, finding]) =>
+        (selectionOverrides[key] ?? isOpenFinding(finding)) ? [finding] : [],
+      ),
+    [selectionOverrides, findingsItems],
+  );
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
   const pendingSettlements = records.failures.pending ?? [];
@@ -1224,11 +1243,12 @@ export function PullRequestDetailView({
             variant="default"
             size="sm"
             className="w-full sm:w-auto"
+            disabled={selectedFindings.length === 0}
             aria-label={t(locale, "pullRequests.fixPrompt.label")}
             onClick={() => setFixDrawerOpen(true)}
           >
             <Copy aria-hidden="true" />
-            {t(locale, "pullRequests.fixPrompt.label")}
+            {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: selectedFindings.length })}
           </Button>
         ) : null}
       </div>
@@ -1380,6 +1400,8 @@ export function PullRequestDetailView({
                       <ul className="flex flex-col border-t border-(--border-subtle)">
                         {group.items.map(({ finding, index }, position) => {
                           const findingKey = `${finding.finding_id || "finding"}-${index}`;
+                          const selectKey = findingSelectKey(finding, index);
+                          const selected = selectionOverrides[selectKey] ?? isOpenFinding(finding);
                           const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
                           const location =
                             finding.file_path === ""
@@ -1396,6 +1418,20 @@ export function PullRequestDetailView({
                               )}
                             >
                               <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                                <input
+                                  type="checkbox"
+                                  data-slot="finding-select"
+                                  checked={selected}
+                                  aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
+                                  className="size-4 shrink-0 self-center"
+                                  onChange={() => {
+                                    setSelectionTouched(true);
+                                    setSelectionOverrides((previous) => ({
+                                      ...previous,
+                                      [selectKey]: !(previous[selectKey] ?? isOpenFinding(finding)),
+                                    }));
+                                  }}
+                                />
                                 <span className="min-w-0 flex-1 text-sm font-medium text-(--text-primary)">{finding.title}</span>
                                 {location === "" ? null : (
                                   <span
@@ -2034,7 +2070,18 @@ export function PullRequestDetailView({
         locale={locale}
         pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
         scope={scope}
+        selectedFindings={selectionTouched ? selectedFindings : undefined}
       />
     </div>
   );
+}
+
+function findingSelectKey(finding: PullRequestFinding, index: number): string {
+  return finding.finding_id !== "" ? finding.finding_id : `finding-${index}`;
+}
+
+function isOpenFinding(finding: PullRequestFinding): boolean {
+  if ("state" in finding) return finding.state === "open";
+  if ("status" in finding) return finding.status === "open";
+  return true;
 }

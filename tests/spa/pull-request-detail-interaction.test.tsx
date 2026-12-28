@@ -6,7 +6,14 @@ import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import type { SpaBoot } from "../../src/spa/boot";
 import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
-import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src/spa/pages/PullRequestDetail";
+import {
+  currentDetailRead,
+  PullRequestDetail,
+  PullRequestDetailView,
+  type DetailRead,
+  type RecordSections,
+} from "../../src/spa/pages/PullRequestDetail";
+import { buildPrFixPrompt } from "../../src/spa/pages/pr-fix-prompt";
 import { AppPullRequestsTab } from "../../src/spa/pages/AppPullRequestsTab";
 import type { AppDetailSearch } from "../../src/spa/pages/data";
 import { cachedApiJson } from "../../src/spa/query-cache";
@@ -24,6 +31,7 @@ import {
   press,
   quotaRefusalFailure,
   QUOTA_BOT_REFUSAL_REASON,
+  recordsOf,
   scene,
   type DetailScene,
 } from "./pull-request-fixtures";
@@ -1949,4 +1957,153 @@ describe("PullRequestDetail Top-Up quota failure rescue", () => {
       }
     });
   }
+});
+
+describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
+  const row = (id: string, severity: string, title: string, extra: Record<string, unknown> = {}) =>
+    ({
+      finding_id: id,
+      severity,
+      title,
+      file_path: `src/${id}.ts`,
+      line: 3,
+      body: `Body of ${title}.`,
+      review_round: 1,
+      ...extra,
+    }) as PullRequestFinding;
+
+  const openA = row("sel-a", "must-fix", "Selected alpha bug");
+  const openB = row("sel-b", "should-fix", "Selected beta risk");
+  const resolvedC = row("sel-c", "must-fix", "Resolved gamma bug", { state: "resolved" });
+  const selectionRows = [openA, openB, resolvedC];
+
+  const boxesOf = (container: HTMLElement) =>
+    [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')];
+  const boxFor = (container: HTMLElement, item: PullRequestFinding) =>
+    boxesOf(container).find((box) => box.getAttribute("aria-label")?.includes(item.title))!;
+  const buttonOf = (container: HTMLElement) =>
+    container.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
+  async function clickBox(win: Window, box: HTMLInputElement): Promise<void> {
+    void win;
+    await act(async () => {
+      box.click();
+    });
+    for (let i = 0; i < 3; i += 1) await act(async () => {});
+  }
+
+  test("renders a labelled checkbox per finding, default-checks open only, and updates live N with 0 disabling the button", async () => {
+    const built = scene({ findings: page(selectionRows) });
+    const { container, win, unmount } = await mountView(
+      createElement(PullRequestDetailView, {
+        locale: "en",
+        detail: built.detail,
+        scope: { kind: "target", targetId: "1" },
+        records: recordsOf(built.pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+      }),
+    );
+    try {
+      const boxes = boxesOf(container);
+      expect(boxes).toHaveLength(3);
+      expect(boxes.every((box) => box.type === "checkbox")).toBe(true);
+      for (const item of selectionRows) {
+        expect(boxFor(container, item), `checkbox labelled with ${item.title}`).toBeDefined();
+      }
+      expect(boxFor(container, openA).checked).toBe(true);
+      expect(boxFor(container, openB).checked).toBe(true);
+      expect(boxFor(container, resolvedC).checked).toBe(false);
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      expect(buttonOf(container).disabled).toBe(false);
+
+      await clickBox(win, boxFor(container, openA));
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+      await clickBox(win, boxFor(container, openB));
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (0)");
+      expect(buttonOf(container).disabled).toBe(true);
+
+      // Once unchecked, toggling other rows never auto-rechecks earlier rows.
+      await clickBox(win, boxFor(container, openA));
+      expect(boxFor(container, openA).checked).toBe(true);
+      expect(boxFor(container, openB).checked).toBe(false);
+      expect(boxFor(container, resolvedC).checked).toBe(false);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("keeps selection across pages by stable key and passes only the selected set to the drawer prompt", async () => {
+    const pageOne = [openA, openB, resolvedC];
+    const pageTwoItem = row("sel-p2", "should-fix", "Page two delta issue");
+    const built = scene({ findings: page(pageOne, 4) }, {}, undefined, 2);
+    const base = recordsOf(built.pages);
+    const detail = built.detail;
+    function PagerHarness() {
+      const [pageIndex, setPageIndex] = useState(0);
+      const items = pageIndex === 0 ? pageOne : [pageTwoItem];
+      const records: RecordSections = {
+        ...base,
+        findings: { ...base.findings, offset: pageIndex === 0 ? 0 : 3, page: page(items, 4) },
+      };
+      return createElement(
+        "div",
+        null,
+        createElement(
+          "button",
+          { type: "button", "data-slot": "test-next-page", onClick: () => setPageIndex((v) => (v + 1) % 2) },
+          "next",
+        ),
+        createElement(PullRequestDetailView, {
+          locale: "en",
+          detail,
+          scope: { kind: "target", targetId: "1" },
+          records,
+          onEnsureSection: () => {},
+          onLoadPage: () => {},
+        }),
+      );
+    }
+    const view = await mountView(createElement(PagerHarness));
+    try {
+      // Default count is 2 open on page 1; uncheck openB so only openA stays selected.
+      await clickBox(view.win, boxFor(view.container, openB));
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+
+      const nextBtn = view.container.querySelector('[data-slot="test-next-page"]')!;
+      await press(view.win, nextBtn);
+      expect(boxesOf(view.container)).toHaveLength(1);
+      expect(boxFor(view.container, pageTwoItem).checked).toBe(true);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+
+      await press(view.win, nextBtn);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      expect(boxFor(view.container, openA).checked).toBe(true);
+      expect(boxFor(view.container, openB).checked).toBe(false);
+      expect(boxFor(view.container, resolvedC).checked).toBe(false);
+
+      await press(view.win, buttonOf(view.container));
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+      const doc = view.win.document as unknown as Document;
+      const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
+      expect(textarea).not.toBeNull();
+      const expected = buildPrFixPrompt({
+        pr: {
+          owner: detail.pull_request.owner,
+          repo: detail.pull_request.repo,
+          number: detail.pull_request.number,
+          headSha: detail.pull_request.head_sha,
+        },
+        findings: [openA, pageTwoItem],
+        scope: "all",
+        format: "markdown",
+      });
+      expect(textarea?.value).toBe(expected ?? "");
+      expect(textarea?.value).toContain(openA.title);
+      expect(textarea?.value).toContain(pageTwoItem.title);
+      expect(textarea?.value).not.toContain(openB.title);
+      expect(textarea?.value).not.toContain(resolvedC.title);
+    } finally {
+      await view.unmount();
+    }
+  });
 });

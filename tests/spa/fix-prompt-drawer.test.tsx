@@ -448,6 +448,94 @@ describe("FixPromptDrawer contract", () => {
     }
   });
 
+  test("selectedFindings drives the prompt from the selected set with scope/format selectors and zero fetches", async () => {
+    const urls: URL[] = [];
+    const chosen = [MIXED[1]!, MIXED[0]!]; // should-fix + must-fix, no may-fix
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: chosen,
+      }),
+      { fetch: findingsFetch(MIXED, urls) },
+    );
+    try {
+      await flush();
+      expect(urls).toHaveLength(0);
+      const promptFor = (scope: "all" | "must-fix" | "should-fix", format: "markdown" | "checklist" | "json") =>
+        buildPrFixPrompt({
+          pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+          findings: chosen,
+          scope,
+          format,
+        }) ?? "";
+      expect(textareaOf(win)?.value).toBe(promptFor("all", "markdown"));
+      expect(textareaOf(win)?.value).toContain("Must fix query");
+      expect(textareaOf(win)?.value).toContain("Should fix cookie");
+      expect(textareaOf(win)?.value).not.toContain("May fix naming");
+
+      await chooseOption(win, t("en", "pullRequests.fixPrompt.formatLabel"), t("en", "pullRequests.fixPrompt.formatJson"));
+      expect(textareaOf(win)?.value).toBe(promptFor("all", "json"));
+      expect(urls).toHaveLength(0);
+
+      // Scope selector filters WITHIN the selected set (may-fix was never selected).
+      const partial = [MIXED[2]!, MIXED[1]!]; // may-fix + should-fix
+      const second = await mountView(
+        createElement(FixPromptDrawer, {
+          open: true,
+          onOpenChange: () => {},
+          locale: "en",
+          pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+          selectedFindings: partial,
+        }),
+        { fetch: findingsFetch(MIXED, urls) },
+      );
+      try {
+        await flush();
+        await chooseOption(second.win, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeMustFix"));
+        expect(emptyOf(second.win)?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
+        expect(textareaOf(second.win)?.value).toBe("");
+        expect(copyPromptButton(second.win)?.disabled).toBe(true);
+        expect(selectAllButton(second.win)?.disabled).toBe(true);
+
+        await chooseOption(second.win, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeShouldFix"));
+        expect(emptyOf(second.win)).toBeNull();
+        expect(textareaOf(second.win)?.value).toContain("Should fix cookie");
+        expect(textareaOf(second.win)?.value).not.toContain("May fix naming");
+      } finally {
+        await second.unmount();
+      }
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("empty selectedFindings renders emptyScope safely without fetching or copying", async () => {
+    const urls: URL[] = [];
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: [],
+      }),
+      { fetch: findingsFetch(MIXED, urls) },
+    );
+    try {
+      await flush();
+      expect(urls).toHaveLength(0);
+      expect(emptyOf(win)?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
+      expect(textareaOf(win)?.value).toBe("");
+      expect(copyPromptButton(win)?.disabled).toBe(true);
+      expect(selectAllButton(win)?.disabled).toBe(true);
+    } finally {
+      await unmount();
+    }
+  });
+
   test("closing while the first page is pending stops issuing remaining page requests and keeps Select all disabled", async () => {
     const items = Array.from({ length: 120 }, (_, i) =>
       findingRow({ finding_id: `pending-${i}`, severity: "must-fix" }),
