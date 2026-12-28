@@ -2182,4 +2182,93 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       await view.unmount();
     }
   });
+
+  test("uses unfiltered PR total under severity filter and keeps empty-finding_id overrides across pages", async () => {
+    const untagged = parsedPage([
+      wireRow("", "nit", "Untagged nit defect", { file_path: "src/untagged.ts", line: 9 }),
+    ]).items[0]!;
+    const otherA = parsedPage([wireRow("nit-a", "nit", "Other nit alpha")]).items[0]!;
+    const otherB = parsedPage([wireRow("nit-b", "nit", "Other nit beta")]).items[0]!;
+    const hiddenMust = parsedPage([wireRow("must-hidden", "must-fix", "Hidden must defect")]).items[0]!;
+    const unfiltered = [hiddenMust, untagged, otherA, otherB];
+    const built = scene({ findings: parsedPage(wireItems, 25) }, {}, undefined, 2);
+    const detail = { ...built.detail, counts: { ...built.detail.counts, findings: 25 } };
+    const base = recordsOf(built.pages, 20, "nit");
+
+    function FilteredHarness() {
+      const [pageIndex, setPageIndex] = useState(0);
+      const pageItems = pageIndex === 0 ? [otherA, untagged] : [untagged, otherB];
+      const records: RecordSections = {
+        ...base,
+        findings: {
+          ...base.findings,
+          offset: 20 + pageIndex,
+          severity: "nit",
+          page: parsedPage(pageItems, 12),
+        },
+      };
+      return createElement(
+        "div",
+        null,
+        createElement(
+          "button",
+          { type: "button", "data-slot": "test-next-page", onClick: () => setPageIndex((v) => (v + 1) % 2) },
+          "next",
+        ),
+        createElement(PullRequestDetailView, {
+          locale: "en",
+          detail,
+          scope: { kind: "target", targetId: "1" },
+          records,
+          onEnsureSection: () => {},
+          onLoadPage: () => {},
+        }),
+      );
+    }
+
+    const view = await mountView(createElement(FilteredHarness), {
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        return jsonResponse({ items: unfiltered.slice(offset, offset + limit), total: unfiltered.length, limit });
+      }) as typeof fetch,
+    });
+    try {
+      // Severity filter shows total=12 nits, but unfiltered PR total is 25.
+      expect(view.container.querySelector('[data-slot="copy-fix-prompt"]')).not.toBeNull();
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (25)");
+      await clickBox(view.win, boxFor(view.container, untagged));
+      expect(boxFor(view.container, untagged).checked).toBe(false);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (24)");
+
+      await press(view.win, view.container.querySelector('[data-slot="test-next-page"]'));
+      expect(boxFor(view.container, untagged).checked).toBe(false);
+      expect(boxFor(view.container, otherB).checked).toBe(true);
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (24)");
+
+      await press(view.win, buttonOf(view.container));
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+      const doc = view.win.document as unknown as Document;
+      const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
+      const expected = buildPrFixPrompt({
+        pr: {
+          owner: detail.pull_request.owner,
+          repo: detail.pull_request.repo,
+          number: detail.pull_request.number,
+          headSha: detail.pull_request.head_sha,
+        },
+        findings: [hiddenMust, otherA, otherB],
+        scope: "all",
+        includeNit: true,
+        format: "markdown",
+      });
+      expect(textarea?.value).toBe(expected ?? "");
+      expect(textarea?.value).not.toContain(untagged.title);
+      expect(textarea?.value).toContain(otherA.title);
+      expect(textarea?.value).toContain(otherB.title);
+    } finally {
+      await view.unmount();
+    }
+  });
 });

@@ -102,9 +102,14 @@ function pickChromeExecutable(): string | null {
 
 const CHROME_EXECUTABLE = pickChromeExecutable();
 
-test.skipIf(CHROME_EXECUTABLE === null)(
+test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
   "real Chromium layout matrix: zero overflow for 40 base + 8 member + 8 single-repo + 8 bot-fallback cells",
   async () => {
+    if (CHROME_EXECUTABLE === null) {
+      throw new Error(
+        `No local Chrome/Chromium executable found for the visual overflow matrix. Searched paths:\n${chromeCandidates().searched.join("\n")}`,
+      );
+    }
     expect(DASHBOARD_UX_V2_SCENARIO_TABLE).toHaveLength(40);
     expect(DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE).toHaveLength(8);
     expect(DASHBOARD_UX_V2_SINGLE_REPO_TABLE).toHaveLength(8);
@@ -116,7 +121,7 @@ test.skipIf(CHROME_EXECUTABLE === null)(
       ...DASHBOARD_UX_V2_BOT_FALLBACK_TABLE,
     ];
 
-    const executablePath = CHROME_EXECUTABLE!;
+    const executablePath = CHROME_EXECUTABLE;
     const server = await createServer({
       configFile: false,
       root: ROOT,

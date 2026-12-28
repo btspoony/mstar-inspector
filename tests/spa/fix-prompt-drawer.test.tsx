@@ -553,7 +553,7 @@ describe("FixPromptDrawer contract", () => {
       }),
     );
     const urls: URL[] = [];
-    const selectionOverrides = { "f-1": false, "f-55": false, "finding-56": false };
+    const selectionOverrides = { "f-1": false, "f-55": false, "finding-src/a.ts:12:Override finding 56": false };
     const { win, unmount } = await mountView(
       createElement(FixPromptDrawer, {
         open: true,

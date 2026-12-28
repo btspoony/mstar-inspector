@@ -26,6 +26,7 @@ import {
 } from "../pages/data";
 import {
   buildPrFixPrompt,
+  findingSelectKey,
   type PrFixPromptFormat,
   type PrFixPromptScope,
 } from "../pages/pr-fix-prompt";
@@ -120,10 +121,7 @@ export function FixPromptDrawer({
         setFindings(
           selectionOverrides === undefined
             ? all
-            : all.filter((finding, index) => {
-                const key = finding.finding_id !== "" ? finding.finding_id : `finding-${index}`;
-                return selectionOverrides[key] ?? true;
-              }),
+            : all.filter((finding) => selectionOverrides[findingSelectKey(finding)] ?? true),
         );
         setStatus("ready");
       } catch {

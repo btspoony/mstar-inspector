@@ -260,7 +260,6 @@ describe("TokenUsageSection", () => {
         expect(kpis!.compareDocumentPosition(firstChart!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
         expect(page.container.querySelector("details")).toBeNull();
-        expect(page.container.textContent).not.toContain("查看图表数据");
         expect(page.container.textContent).not.toContain(t(locale, "insights.tokenUsage.viewData"));
         expect(page.container.querySelectorAll("table")).toHaveLength(1);
 

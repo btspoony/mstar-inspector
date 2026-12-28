@@ -293,7 +293,11 @@ describe("PR detail Copy Fix Prompt action", () => {
 
   test("nit-only current page/filter fetches unfiltered findings and applies selectionOverrides", async () => {
     const currentNit = findingRow({ finding_id: "n-page", severity: "nit", title: "Filtered page nit" });
-    const s = scene({ findings: page([currentNit], 5) }, {}, undefined, 2);
+    const baseScene = scene({ findings: page([currentNit], 5) }, {}, undefined, 2);
+    const s: DetailScene = {
+      ...baseScene,
+      detail: { ...baseScene.detail, counts: { ...baseScene.detail.counts, findings: 20 } },
+    };
     const records = recordsOf(s.pages, 0, "nit");
     const all = [
       currentNit,
@@ -318,7 +322,9 @@ describe("PR detail Copy Fix Prompt action", () => {
         value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
       });
       expect(copyButton(container)).not.toBeNull();
-      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (5)");
+      expect(records.findings.severity).toBe("nit");
+      expect(records.findings.page?.total).toBe(5);
+      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (20)");
       const checkbox = container.querySelector<HTMLInputElement>('[data-slot="finding-select"]');
       expect(checkbox?.checked).toBe(true);
       await act(async () => {
@@ -326,7 +332,7 @@ describe("PR detail Copy Fix Prompt action", () => {
       });
       await flush();
       expect(checkbox?.checked).toBe(false);
-      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (4)");
+      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (19)");
 
       const doc = await openDrawer(win, container);
       expect(doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]')).toBeNull();

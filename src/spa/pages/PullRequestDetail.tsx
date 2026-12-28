@@ -61,6 +61,7 @@ import {
   type RecordPageItems,
   type RecordSection,
 } from "./data";
+import { findingSelectKey } from "./pr-fix-prompt";
 import {
   COPY_OUTCOME_MS,
   copyOutcomeLabel,
@@ -1039,15 +1040,14 @@ export function PullRequestDetailView({
   const baseId = useId();
   const findingsPage = records.findings.page;
   const findingsItems = findingsPage?.items;
-  const findingsOffset = records.findings.offset ?? 0;
   // Open findings default to selected unless the user explicitly toggled them;
   // accumulated by key so selections survive pagination and severity filters.
   const seenFindingsRef = useRef(new Map<string, PullRequestFinding>());
   useMemo(() => {
-    (findingsItems ?? []).forEach((finding, index) => {
-      seenFindingsRef.current.set(findingSelectKey(finding, index + findingsOffset), finding);
+    (findingsItems ?? []).forEach((finding) => {
+      seenFindingsRef.current.set(findingSelectKey(finding), finding);
     });
-  }, [findingsItems, findingsOffset]);
+  }, [findingsItems]);
   const selectedFindings = useMemo(
     () =>
       [...seenFindingsRef.current].flatMap(([key, finding]) =>
@@ -1056,7 +1056,7 @@ export function PullRequestDetailView({
     [selectionOverrides, findingsItems],
   );
   const unselectedCount = Object.values(selectionOverrides).filter((value) => value === false).length;
-  const fixPromptCount = findingsPage === null ? 0 : Math.max(0, findingsPage.total - unselectedCount);
+  const fixPromptCount = Math.max(0, counts.findings - unselectedCount);
   const reviewsPage = records.reviews.page;
   const failuresPage = records.failures.page;
   const pendingSettlements = records.failures.pending ?? [];
@@ -1404,7 +1404,7 @@ export function PullRequestDetailView({
                       <ul className="flex flex-col border-t border-(--border-subtle)">
                         {group.items.map(({ finding, index }, position) => {
                           const findingKey = `${finding.finding_id || "finding"}-${index}`;
-                          const selectKey = findingSelectKey(finding, index + findingsOffset);
+                          const selectKey = findingSelectKey(finding);
                           const selected = selectionOverrides[selectKey] ?? true;
                           const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
                           const location =
@@ -2078,8 +2078,4 @@ export function PullRequestDetailView({
       />
     </div>
   );
-}
-
-function findingSelectKey(finding: PullRequestFinding, index: number): string {
-  return finding.finding_id !== "" ? finding.finding_id : `finding-${index}`;
 }
