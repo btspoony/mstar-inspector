@@ -2780,7 +2780,7 @@ describe("SSR views honor the stored theme (F-13)", () => {
       "--surface-raised: #fffdf8",
       "--text-primary: #13233a",
       "--text-secondary: #34445a",
-      "--border-default: #13233a24",
+      "--border-default: #ccc4b3",
       "--tone-danger-fg: #a82239",
       "--tone-warn-fg: #764e00",
     ]) {

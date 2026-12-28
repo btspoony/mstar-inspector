@@ -150,7 +150,7 @@ describe("pull requests list face (static SSR)", () => {
     expect(markup).toContain("acme/web");
     expect(markup).toContain(t("en", "pullRequests.state.open"));
     expect(markup).toContain(t("en", "pullRequests.state.closed"));
-    expect(markup).toContain("ship it");
+    expect(markup).toContain(t("en", "pullRequests.verdictShipIt"));
     expect(markup).toContain("Revert the cache change");
     expect(markup).toContain(t("en", "pullRequests.columnFailures"));
     expect(markup).toContain('data-group="ready"');
@@ -173,11 +173,11 @@ describe("pull requests list face (static SSR)", () => {
     expect(verdictTone("82 · Pass")).toBe("success");
     expect(verdictTone("76 · Fix Prompt")).toBe("warn");
 
-    const expectedClasses: readonly (readonly [string, string])[] = [
-      ["Ship It", "text-(--tone-success-fg)"],
+    const expectedClasses: readonly (readonly [string, string, string?])[] = [
+      ["Ship It", "text-(--tone-success-fg)", "Ship it"],
       ["Pass", "text-(--tone-success-fg)"],
       ["Fix Prompt", "text-(--tone-warn-fg)"],
-      ["needs fixes", "text-(--tone-danger-fg)"],
+      ["needs fixes", "text-(--tone-danger-fg)", "Needs fixes"],
       ["comment", "text-(--text-secondary)"],
       ["94 · Ship It", "text-(--tone-success-fg)"],
       ["54 · Fix Prompt", "text-(--tone-danger-fg)"],
@@ -194,12 +194,12 @@ describe("pull requests list face (static SSR)", () => {
         createElement(PullRequestsListView, { locale: "en", rows, onOpen: noSearch }),
       );
       await withMarkup(markup, (container) => {
-        for (const [verdict, toneClass] of expectedClasses) {
+        for (const [verdict, toneClass, expectedLabel] of expectedClasses) {
           const rowEl = [...container.querySelectorAll("[data-row-key]")].find((el) =>
             (el.textContent ?? "").includes(`Row for ${verdict}`),
           );
           const verdictEl = rowEl?.querySelector('[data-slot="queue-verdict"]');
-          expect(verdictEl?.textContent).toBe(verdict);
+          expect(verdictEl?.textContent).toBe(expectedLabel ?? verdict);
           expect(verdictEl?.className).toContain(toneClass);
         }
       });

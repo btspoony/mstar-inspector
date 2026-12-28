@@ -56,7 +56,11 @@ describe("shell models", () => {
     ]);
 
     const sidebar = buildSidebarModel(admin, "/dashboard/acme/prs");
-    expect(sidebar.groups?.map((group) => group.label)).toEqual(["Review", "Configure"]);
+    expect(sidebar.groups?.map((group) => group.label)).toEqual(["审查", "配置"]);
+    expect(buildSidebarModel(member, "/dashboard/acme/prs").groups?.map((group) => group.label)).toEqual([
+      "Review",
+      "Configure",
+    ]);
     expect(sidebar.groups?.map((group) => group.items.map((item) => item.label))).toEqual([
       ["PR 队列", "质量洞察"],
       ["仓库", "机器人", "应用", "设置"],
@@ -238,6 +242,50 @@ describe("shell models", () => {
     expect(members[0]?.href).toBe("/dashboard/acme/settings");
     expect(buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", "?tab=billing").map((seg) => seg.label)).toEqual(["设置"]);
     expect(buildBreadcrumbModel("en", "/dashboard/acme/repos", "").map((seg) => seg.label)).toEqual(["Repositories"]);
+  });
+
+  test("breadcrumbs prefer human repo and bot labels and never leak opaque tgt_* or bot-* ids", () => {
+    const repoSegments = buildBreadcrumbModel("zh_CN", "/dashboard/acme/repos/tgt_web", "", {
+      repoLabel: "acme/web",
+    });
+    expect(repoSegments.map((seg) => seg.label)).toEqual(["仓库", "acme/web"]);
+    expect(repoSegments[0]?.href).toBe("/dashboard/acme/repos");
+
+    const repoPr = buildBreadcrumbModel("zh_CN", "/dashboard/acme/repos/tgt_web", "?pr=acme%2Fweb%2F42", {
+      repoLabel: "acme/web",
+    });
+    expect(repoPr.map((seg) => seg.label)).toEqual(["仓库", "acme/web", "#42"]);
+
+    const unresolvedRepo = buildBreadcrumbModel("zh_CN", "/dashboard/acme/repos/tgt_web", "");
+    expect(unresolvedRepo.map((seg) => seg.label)).toEqual(["仓库"]);
+    expect(unresolvedRepo.map((seg) => seg.label).join(" ")).not.toContain("tgt_");
+
+    const botSegments = buildBreadcrumbModel("zh_CN", "/dashboard/acme/bots/bot-synth", "", {
+      botLabel: "Atelier Reviewer",
+    });
+    expect(botSegments.map((seg) => seg.label)).toEqual(["机器人", "Atelier Reviewer"]);
+    const unresolvedBot = buildBreadcrumbModel("zh_CN", "/dashboard/acme/bots/bot-synth", "");
+    expect(unresolvedBot.map((seg) => seg.label).join(" ")).not.toContain("bot-");
+  });
+
+  test("bot breadcrumb never leaks app_*, bot_*, tgt_* or UUID ids while unresolved, and resolves cached names", () => {
+    for (const botId of ["app_dash_primary", "bot_primary_1", "tgt_bot_9", "550e8400-e29b-41d4-a716-446655440000"]) {
+      for (const locale of ["en", "zh_CN"] as const) {
+        for (const botLabel of [undefined, null, botId] as const) {
+          const cold = buildBreadcrumbModel(locale, `/dashboard/acme/bots/${encodeURIComponent(botId)}`, "", { botLabel });
+          const text = cold.map((seg) => seg.label).join(" ");
+          expect(text).not.toContain(botId);
+          expect(text).not.toMatch(/(?:app_|bot[-_]|tgt_|[0-9a-f]{8}-[0-9a-f]{4}-)/i);
+          expect(cold.map((seg) => seg.label)).toEqual([t(locale, "nav.bots"), t(locale, "nav.botDetailFallback")]);
+          expect(cold[0]).toMatchObject({ current: false, href: "/dashboard/acme/bots" });
+          expect(cold[1]).toMatchObject({ current: true });
+        }
+        const resolved = buildBreadcrumbModel(locale, `/dashboard/acme/bots/${encodeURIComponent(botId)}`, "", {
+          botLabel: "Dawn Brass Primary",
+        });
+        expect(resolved.map((seg) => seg.label)).toEqual([t(locale, "nav.bots"), "Dawn Brass Primary"]);
+      }
+    }
   });
 
   test("/repos/all stays matched for redirect and its breadcrumb never renders the retired 所有仓库 label", () => {

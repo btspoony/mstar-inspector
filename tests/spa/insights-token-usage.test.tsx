@@ -203,7 +203,7 @@ describe("TokenUsageSection", () => {
     }
   });
 
-  test("renders the token and cost charts plus the attempt summary and estimate note", async () => {
+  test("renders the token and cost charts plus the estimate note without duplicate KPI summary paragraphs", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
     try {
       const charts = [...page.container.querySelectorAll('svg[role="img"]')];
@@ -212,13 +212,12 @@ describe("TokenUsageSection", () => {
       for (const key of ["input", "cacheRead", "cacheWrite", "output"] as const) {
         expect(text).toContain(t("en", `insights.tokenUsage.${key}`));
       }
-      expect(text).toContain(
+      // Exact totals stay in the detail table instead of a duplicate paragraph below the charts.
+      expect(text).not.toContain(
         t("en", "insights.tokenUsage.chartSummary", { tokens: 235, cost: "0.8750", attempts: 4 }),
       );
-      // 235 tokens / 4 attempts ≈ 59; $0.875 / 4 = $0.2188
-      expect(text).toContain(
-        t("en", "insights.tokenUsage.perAttempt", { tokens: 59, cost: "0.2188" }),
-      );
+      expect(text).not.toContain("Per attempt with recorded usage:");
+      expect(text).toContain(t("en", "insights.tokenUsage.totalSummary", { tokens: 235, cost: "0.8750" }));
       expect(text).toContain(t("en", "insights.tokenUsage.estimateNote"));
     } finally {
       await page.close();
@@ -232,7 +231,6 @@ describe("TokenUsageSection", () => {
       // Failed/interrupted attempts may leave no usage row, so every attempt
       // mention says "recorded usage" rather than claiming all attempts.
       expect(text).toContain("4 attempts with recorded usage");
-      expect(text).toContain("Per attempt with recorded usage:");
       expect(text).not.toMatch(/(?<!recorded usage(?::| · ))\battempts\b(?! with recorded usage)/);
     } finally {
       await page.close();
@@ -419,13 +417,14 @@ describe("TokenUsageSection", () => {
     }
   });
 
-  test("a $0 estimate renders as $0.0000, not a hidden or fabricated value", async () => {
+  test("a $0 estimate renders as $0.00 KPI and $0.0000 exact value, not a hidden or fabricated value", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "7" }, () => json(ZERO_COST));
     try {
       const text = page.container.textContent ?? "";
-      expect(text).toContain(
-        t("en", "insights.tokenUsage.chartSummary", { tokens: 15, cost: "0.0000", attempts: 1 }),
-      );
+      expect(text).toContain("$0.00");
+      expect(text).toContain("$0.0000");
+      const cells = [...page.container.querySelectorAll('[data-slot="token-usage-kpi"]')];
+      expect(cells[1]?.getAttribute("title")).toBe("0");
     } finally {
       await page.close();
     }

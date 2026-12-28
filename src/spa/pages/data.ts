@@ -62,6 +62,14 @@ export type FindingsDistributionBucket = {
   granularity: "day" | "week";
   by_severity: Record<string, number>;
 };
+export type InsightsCalibration = {
+  /** 0–100 average delivery score, rendered directly. */
+  avg_score_pct: number | null;
+  /** 0–100 average confidence percentage; converted to a ratio via `/ 100`. */
+  avg_confidence_pct: number | null;
+  /** Ratio in [0, 1]. */
+  high_confidence_share: number | null;
+};
 export type InsightsSummary = {
   window_days: number;
   repo?: string;
@@ -72,6 +80,7 @@ export type InsightsSummary = {
   daily_trend: Array<{ day_start: string; reviews: number; findings: number }>;
   findings_distribution: FindingsDistributionBucket[];
   repos?: string[];
+  calibration?: InsightsCalibration;
 };
 /** Radix Select forbids empty-string item values — "all" maps to no repo filter. */
 export const INSIGHTS_REPO_ALL = "all";
@@ -1495,6 +1504,21 @@ function isDailyTrendList(
     )
   );
 }
+/** Optional Scoring V2 calibration summary; keeps the summary when at least one metric is valid. */
+export function parseInsightsCalibration(value: unknown): InsightsCalibration | undefined {
+  if (!isRecord(value)) return undefined;
+  const pct = (raw: unknown): number | null =>
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 100 ? raw : null;
+  const share = (raw: unknown): number | null =>
+    typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : null;
+  const avg_score_pct = pct(value.avg_score_pct);
+  const avg_confidence_pct = pct(value.avg_confidence_pct);
+  const high_confidence_share = share(value.high_confidence_share);
+  if (avg_score_pct === null && avg_confidence_pct === null && high_confidence_share === null) {
+    return undefined;
+  }
+  return { avg_score_pct, avg_confidence_pct, high_confidence_share };
+}
 export function parseInsights(data: unknown): InsightsSummary | null {
   if (!isRecord(data) || typeof data.window_days !== "number" || typeof data.reviews_total !== "number") return null;
   if (
@@ -1507,7 +1531,9 @@ export function parseInsights(data: unknown): InsightsSummary | null {
   if (!isDistributionList(data.findings_distribution)) return null;
   if (!isDailyTrendList(data.daily_trend)) return null;
   if (data.repos !== undefined && !isStringArray(data.repos)) return null;
-  return data as InsightsSummary;
+  const { calibration: rawCalibration, ...rest } = data;
+  const calibration = parseInsightsCalibration(rawCalibration);
+  return { ...(rest as unknown as InsightsSummary), ...(calibration !== undefined ? { calibration } : {}) };
 }
 /**
  * Segmented window options (days) for the insights window ToggleGroup — a
@@ -1525,10 +1551,28 @@ export function parseInsightsSection(search: string): InsightsSection {
   const raw = params.get("section");
   return (INSIGHTS_SECTIONS as readonly string[]).includes(raw ?? "") ? (raw as InsightsSection) : "trends";
 }
-/** One-line verdict distribution for the summary card. */
-export function verdictLine(data: InsightsSummary): string {
-  return data.verdict_distribution.map((row) => `${row.verdict} ${row.count}`).join(" · ");
+const VERDICT_LABEL_KEYS = {
+  "ship it": "pullRequests.verdictShipIt",
+  "needs fixes": "pullRequests.verdictNeedsFixes",
+  "needs-fixes": "pullRequests.verdictNeedsFixes",
+  blocked: "pullRequests.verdictBlocked",
+  incomplete: "pullRequests.verdictIncomplete",
+} as const;
+
+/** Localizes the closed review verdict vocabulary in zh_CN; EN keeps the concise wire token. */
+export function formatVerdictLabel(locale: Locale, verdict: string): string {
+  if (locale === "zh_CN") {
+    const key = VERDICT_LABEL_KEYS[verdict.trim().toLowerCase() as keyof typeof VERDICT_LABEL_KEYS];
+    if (key !== undefined) return t(locale, key);
+  }
+  return verdict;
 }
+
+/** One-line verdict distribution for the summary card. */
+export function verdictLine(data: InsightsSummary, locale: Locale = "en"): string {
+  return data.verdict_distribution.map((row) => `${formatVerdictLabel(locale, row.verdict)} ${row.count}`).join(" · ");
+}
+
 /** One trend-bucket row the trend card renders — a day (day windows) or a Monday (week windows). */
 export type InsightsTrendPoint = { bucket_start: string; reviews: number; findings: number };
 /**
@@ -1715,6 +1759,9 @@ export type PullRequestRow = PullRequestHead & {
     round?: number | null;
     score?: number | null;
     severity_counts?: PullRequestRowSeverityCounts | null;
+    confidence_pct?: number | null;
+    confidence_tier?: string | null;
+    calibration_status?: string | null;
   } | null;
   failure_count: number;
 };
@@ -1734,12 +1781,23 @@ export type PullRequestReview = {
  * belong to the paged reviews section, which is the only payload that counts
  * them.
  */
+export type PullRequestScoreDimension = {
+  score: number | null;
+  weight?: number;
+  applicable?: boolean;
+};
+export type PullRequestScoreDimensions = Record<string, PullRequestScoreDimension>;
 export type PullRequestLatestReview = {
   verdict: string;
   model: string;
   provider: string;
   reviewed_at: string;
   head_sha: string;
+  score?: number | null;
+  confidence_pct?: number | null;
+  confidence_tier?: string | null;
+  calibration_status?: string | null;
+  dimensions?: PullRequestScoreDimensions | null;
 };
 /**
  * One review-failure log row — the diagnostic payload this tab exists for.
@@ -1788,6 +1846,7 @@ export type PullRequestFinding = {
   body: string;
   review_round: number | null;
   review_finding_id?: string;
+  fix?: string;
 };
 
 export type FindingFeedbackSignal = "helpful" | "false_positive" | "intentional" | "noisy_style";
@@ -1959,12 +2018,30 @@ function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
   }
   const hasCounts = Object.keys(severityCounts).length > 0;
   const score = typeof value.score === "number" && Number.isFinite(value.score) ? value.score : null;
+  const confidencePct =
+    typeof value.confidence_pct === "number" &&
+    Number.isFinite(value.confidence_pct) &&
+    value.confidence_pct >= 0 &&
+    value.confidence_pct <= 100
+      ? value.confidence_pct
+      : null;
+  const confidenceTier =
+    typeof value.confidence_tier === "string" && value.confidence_tier.trim() !== ""
+      ? value.confidence_tier.trim()
+      : null;
+  const calibrationStatus =
+    typeof value.calibration_status === "string" && value.calibration_status.trim() !== ""
+      ? value.calibration_status.trim()
+      : null;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     reviewed_at: value.reviewed_at,
     ...(round !== null ? { round } : {}),
     ...(score !== null ? { score } : {}),
     ...(isRecord(value.severity_counts) && hasCounts ? { severity_counts: severityCounts } : {}),
+    ...(confidencePct !== null ? { confidence_pct: confidencePct } : {}),
+    ...(confidenceTier !== null ? { confidence_tier: confidenceTier } : {}),
+    ...(calibrationStatus !== null ? { calibration_status: calibrationStatus } : {}),
   };
 }
 function positiveInteger(value: unknown): number | null {
@@ -2052,6 +2129,7 @@ export function parsePullRequestFinding(value: unknown): PullRequestFinding | nu
     body: typeof value.body === "string" ? value.body : "",
     review_round: positiveInteger(value.review_round),
     ...(typeof value.review_finding_id === "string" ? { review_finding_id: value.review_finding_id } : {}),
+    ...(typeof value.fix === "string" && value.fix.trim() !== "" ? { fix: value.fix } : {}),
   };
 }
 
@@ -2199,16 +2277,77 @@ export function parsePullRequestList(
     : [];
   return { rows: data.pull_requests.map(parsePullRequestRow).filter(present), repos };
 }
+const SCORE_DIMENSION_KEYS = [
+  "correctness",
+  "security_contracts",
+  "spec_alignment",
+  "verification_hygiene",
+] as const;
+/** Track 1 projects `dimensions` as JSON text on the detail head, but tolerate an already-parsed object. */
+function parseScoreDimensions(raw: unknown): PullRequestScoreDimensions | null {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!isRecord(value)) return null;
+  const dimensions: PullRequestScoreDimensions = {};
+  for (const key of SCORE_DIMENSION_KEYS) {
+    const entry = value[key];
+    if (!isRecord(entry)) continue;
+    const score = entry.score === null ? null : finiteCount(entry.score);
+    if (score === null && entry.score !== null) continue;
+    if (score !== null && (score < 0 || score > 100)) continue;
+    const weight = finiteCount(entry.weight);
+    dimensions[key] = {
+      score,
+      ...(weight !== null ? { weight } : {}),
+      ...(typeof entry.applicable === "boolean" ? { applicable: entry.applicable } : {}),
+    };
+  }
+  return Object.keys(dimensions).length > 0 ? dimensions : null;
+}
 function parseLatestReview(value: unknown): PullRequestLatestReview | null {
   if (!isRecord(value) || typeof value.reviewed_at !== "string" || typeof value.head_sha !== "string") {
     return null;
   }
+  const score =
+    typeof value.score === "number" &&
+    Number.isFinite(value.score) &&
+    value.score >= 0 &&
+    value.score <= 100
+      ? value.score
+      : null;
+  const confidencePct =
+    typeof value.confidence_pct === "number" &&
+    Number.isFinite(value.confidence_pct) &&
+    value.confidence_pct >= 0 &&
+    value.confidence_pct <= 100
+      ? value.confidence_pct
+      : null;
+  const confidenceTier =
+    typeof value.confidence_tier === "string" && value.confidence_tier.trim() !== ""
+      ? value.confidence_tier.trim()
+      : null;
+  const calibrationStatus =
+    typeof value.calibration_status === "string" && value.calibration_status.trim() !== ""
+      ? value.calibration_status.trim()
+      : null;
+  const dimensions = parseScoreDimensions(value.dimensions);
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     model: typeof value.model === "string" ? value.model : "",
     provider: typeof value.provider === "string" ? value.provider : "",
     reviewed_at: value.reviewed_at,
     head_sha: value.head_sha,
+    ...(score !== null ? { score } : {}),
+    ...(confidencePct !== null ? { confidence_pct: confidencePct } : {}),
+    ...(confidenceTier !== null ? { confidence_tier: confidenceTier } : {}),
+    ...(calibrationStatus !== null ? { calibration_status: calibrationStatus } : {}),
+    ...(dimensions !== null ? { dimensions } : {}),
   };
 }
 /**
@@ -2927,6 +3066,44 @@ export function parseTargets(data: unknown): TargetListRow[] | null {
   return rows;
 }
 /**
+ * Human `owner/repo` label for one target from an already-read payload (the
+ * target list or the target detail), derived defensively field by field so a
+ * partial or legacy row never throws. Never calls the network.
+ */
+export function targetRepoLabelOf(data: unknown, targetId: string): string | null {
+  if (!isRecord(data)) return null;
+  const rows: unknown[] = Array.isArray(data.targets)
+    ? data.targets.filter((row) => isRecord(row) && row.target_id === targetId)
+    : [];
+  if (isRecord(data.target) && data.target.target_id === targetId) rows.push(data.target);
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const { repo_owner: owner, repo_name: name } = row;
+    if (typeof owner === "string" && owner.trim() !== "" && typeof name === "string" && name.trim() !== "") {
+      return `${owner}/${name}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Human bot display name for `botId` from an already-read bot list or bot
+ * settings payload; null when no readable name is present.
+ */
+export function botNameLabelOf(data: unknown, botId: string): string | null {
+  if (!isRecord(data)) return null;
+  const rows: unknown[] = Array.isArray(data.bots)
+    ? data.bots.filter((row) => isRecord(row) && row.id === botId)
+    : [];
+  if (isRecord(data.app)) rows.push(data.app);
+  for (const row of rows) {
+    if (!isRecord(row) || row.id !== botId) continue;
+    if (typeof row.name === "string" && row.name.trim() !== "") return row.name;
+    if (typeof row.github_name === "string" && row.github_name.trim() !== "") return row.github_name;
+  }
+  return null;
+}
+/**
  * The installation-repositories face. `degraded` says some installation failed
  * while the rest answered, so the dialog can offer what it has and say so.
  * `claimed` is the bot-wide duplicate predicate the insert will apply: a
@@ -3477,11 +3654,18 @@ function isSandboxImageList(value: unknown): value is Array<{ id: string; enable
     value.every((row) => isRecord(row) && typeof row.id === "string" && typeof row.enabled === "boolean")
   );
 }
+interface BreadcrumbEventGlobal {
+  CustomEvent?: new (type: string, init?: { detail: unknown }) => unknown;
+  dispatchEvent?: (event: unknown) => boolean;
+}
+
 /**
  * The bot page's payload: the bot-owned sections plus `can_manage`. Validated
  * field by field like {@link parseSettings} — a payload that cannot round-trip
  * fails the parse instead of rendering a control the server would refuse.
  */
+export const BREADCRUMB_LABELS_EVENT = "mstar:breadcrumb-labels";
+
 export function parseBotSettings(data: unknown): BotSettingsPayload | null {
   if (!isRecord(data)) return null;
   if (!isRecord(data.app)) return null;
@@ -3542,6 +3726,21 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
       data.client_secret_github_app_id <= 0)
   ) {
     return null;
+  }
+  const globalScope = globalThis as unknown as BreadcrumbEventGlobal & {
+    document?: { defaultView?: BreadcrumbEventGlobal | null } | null;
+  };
+  const eventGlobal = globalScope.document?.defaultView ?? globalScope;
+  if (typeof eventGlobal.dispatchEvent === "function" && typeof eventGlobal.CustomEvent === "function") {
+    const rawLabel = (typeof app.name === "string" ? app.name : null) ?? app.github_name ?? app.github_slug;
+    const botLabel = rawLabel?.trim() ?? "";
+    if (app.id.trim() !== "" && botLabel !== "") {
+      eventGlobal.dispatchEvent(
+        new eventGlobal.CustomEvent(BREADCRUMB_LABELS_EVENT, {
+          detail: { botId: app.id, botLabel },
+        }),
+      );
+    }
   }
   return {
     ...(data as BotSettingsPayload),

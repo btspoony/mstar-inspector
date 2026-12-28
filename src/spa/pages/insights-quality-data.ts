@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { t, type Locale } from "../../i18n";
 import { formatCreditMicros } from "./data";
 
 const mergeClassCountsSchema = z.object({
@@ -92,4 +93,61 @@ export function topUnverifiableReasons(
     .sort(([aReason, aCount], [bReason, bCount]) => bCount - aCount || (aReason < bReason ? -1 : aReason > bReason ? 1 : 0))
     .slice(0, limit)
     .map(([reason, count]) => ({ reason, count }));
+}
+
+// Engine PR_REVIEW_CATEGORIES plus its published aliases (review-qc).
+const CATEGORY_LABEL_KEYS = {
+  correctness: "insights.quality.categoryLabels.correctness",
+  bug: "insights.quality.categoryLabels.correctness",
+  bugs: "insights.quality.categoryLabels.correctness",
+  security: "insights.quality.categoryLabels.security",
+  sec: "insights.quality.categoryLabels.security",
+  perf: "insights.quality.categoryLabels.performance",
+  performance: "insights.quality.categoryLabels.performance",
+  tests: "insights.quality.categoryLabels.tests",
+  test: "insights.quality.categoryLabels.tests",
+  coverage: "insights.quality.categoryLabels.tests",
+  "tech-debt": "insights.quality.categoryLabels.techDebt",
+  debt: "insights.quality.categoryLabels.techDebt",
+  tech_debt: "insights.quality.categoryLabels.techDebt",
+  migration: "insights.quality.categoryLabels.migration",
+  dep: "insights.quality.categoryLabels.migration",
+  deps: "insights.quality.categoryLabels.migration",
+  dependency: "insights.quality.categoryLabels.migration",
+  dependencies: "insights.quality.categoryLabels.migration",
+  dx: "insights.quality.categoryLabels.dx",
+  docs: "insights.quality.categoryLabels.docs",
+  doc: "insights.quality.categoryLabels.docs",
+  documentation: "insights.quality.categoryLabels.docs",
+  reliability: "insights.quality.categoryLabels.reliability",
+  style: "insights.quality.categoryLabels.style",
+  testing: "insights.quality.categoryLabels.tests",
+  maintainability: "insights.quality.categoryLabels.maintainability",
+  architecture: "insights.quality.categoryLabels.architecture",
+  other: "insights.quality.categoryLabels.other",
+} as const;
+
+export function formatCategoryLabel(locale: Locale, category: string): string {
+  const key = CATEGORY_LABEL_KEYS[category.trim().toLowerCase() as keyof typeof CATEGORY_LABEL_KEYS];
+  if (key !== undefined) return t(locale, key);
+  return locale === "zh_CN" ? t(locale, "insights.quality.categoryLabels.other") : category;
+}
+
+const UNVERIFIABLE_REASON_LABEL_KEYS = {
+  sandbox_unavailable: "insights.quality.reasonLabels.sandboxUnavailable",
+  timeout: "insights.quality.reasonLabels.timeout",
+  conflict: "insights.quality.reasonLabels.conflict",
+  "identity-drift": "insights.quality.reasonLabels.identityDrift",
+  "no-evidence": "insights.quality.reasonLabels.noEvidence",
+  omitted: "insights.quality.reasonLabels.omitted",
+  "invalid-output": "insights.quality.reasonLabels.invalidOutput",
+  budget: "insights.quality.reasonLabels.budget",
+  "context-incomplete": "insights.quality.reasonLabels.contextIncomplete",
+  "stale-head": "insights.quality.reasonLabels.staleHead",
+  unknown: "insights.quality.reasonLabels.unknown",
+} as const;
+
+export function formatUnverifiableReason(locale: Locale, reason: string): string {
+  const key = UNVERIFIABLE_REASON_LABEL_KEYS[reason as keyof typeof UNVERIFIABLE_REASON_LABEL_KEYS];
+  return key === undefined ? reason : t(locale, key);
 }

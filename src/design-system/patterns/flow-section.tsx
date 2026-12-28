@@ -17,7 +17,7 @@ export function FlowSection({
     <section
       data-slot="flow-section"
       className={cn(
-        "flex flex-col gap-3 border-b border-(--border-subtle) pt-4 pb-4 first:pt-1 last:border-b-0 last:pb-0",
+        "flex flex-col gap-3 border-b border-(--border-subtle) pt-4 pb-4 first:pt-1 last:border-b-0 last:pb-0 [&>:last-child]:border-b-0",
         className,
       )}
     >

@@ -26,6 +26,7 @@ import { formatRelativeTime } from "../relative-time";
 import { apiBase } from "../workspace-base";
 import { FixPromptDrawer } from "../components/FixPromptDrawer";
 import { LongListPagination } from "../components/LongListPagination";
+import { ScoreGateBar } from "../components/ScoreGateBar";
 import type { Metric } from "../components/MetricBand";
 import { ErrorState } from "../components/state/ErrorState";
 import { useOptionalWorkspaceBilling } from "../workspace-billing";
@@ -33,6 +34,7 @@ import { PageNotice, type NoticeKind } from "./PageNotice";
 import { ReviewingBadge } from "./ReviewingBadge";
 import {
   formatCredits,
+  formatVerdictLabel,
   githubCommitUrl,
   githubPullRequestUrl,
   githubRepoUrl,
@@ -850,77 +852,79 @@ export function PullRequestDetail({
     }
   };
   const headSha = current !== null && current.kind === "ok" ? current.data.pull_request.head_sha : "";
-  const rerunPanel = (
-      <section
-        data-slot="pr-rerun-panel"
-        className="flex flex-col gap-3 rounded-md border border-(--border-subtle) bg-(--surface-card) p-4"
-      >
-        {rerunPrompt ? (
-          canManage === false ? (
-            <div data-slot="rerun-refusal-banner" className="flex flex-col gap-2">
-              {headSha === "" ? null : (
-                <p className="text-xs text-(--text-muted)">
-                  {t(locale, "pullRequests.headSha")}{" "}
-                  <code className="font-mono text-(--text-primary)" data-slot="rerun-head-sha">
-                    {headSha}
-                  </code>
-                </p>
-              )}
-              <PageNotice
-                kind="warn"
-                message={t(locale, commentTrigger ? "pullRequests.rerunRefusedComment" : "pullRequests.rerunRefused")}
-              />
-            </div>
-          ) : (
-            <div data-slot="rerun-confirmation-banner" className="flex flex-col gap-3">
-              <h3 className="text-sm font-medium text-(--text-primary)">
-                {t(locale, "pullRequests.rerunBannerTitle")}
-              </h3>
-              {headSha === "" ? null : (
-                <p className="text-xs text-(--text-muted)">
-                  {t(locale, "pullRequests.headSha")}{" "}
-                  <code className="font-mono text-(--text-primary)" data-slot="rerun-head-sha">
-                    {headSha}
-                  </code>
-                </p>
-              )}
-              <p className="text-xs leading-relaxed text-(--text-muted)">
-                {t(locale, "pullRequests.rerunBillingDisclosure")}
-              </p>
-              <div>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => void runRerun()}
-                  disabled={rerunBusy}
-                  status={rerunBusy ? "loading" : undefined}
-                >
-                  {t(locale, "pullRequests.rerunConfirmButton")}
-                </Button>
-              </div>
-            </div>
-          )
-        ) : (
-          <div data-slot="pr-rerun-action" className="flex flex-col gap-2">
-            <div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => void runRerun()}
-                disabled={rerunBusy}
-                status={rerunBusy ? "loading" : undefined}
-              >
-                {t(locale, "pullRequests.rerunAction")}
-              </Button>
-            </div>
-            <p className="text-xs leading-relaxed text-(--text-muted)">
-              {t(locale, "pullRequests.rerunBillingDisclosure")}
+  const rerunNoticeNode =
+    rerunNotice === null ? null : <PageNotice kind={rerunNotice.kind} message={rerunNotice.message} />;
+  // Normal mode is a bare action-bar button (no card box); `?rerun=1` keeps the full-width confirmation/refusal banner.
+  const rerunPanel = rerunPrompt ? (
+    <section
+      data-slot="pr-rerun-panel"
+      className="flex flex-col gap-3 rounded-lg border border-(--border-subtle) bg-(--surface-card) p-4"
+    >
+      {canManage === false ? (
+        <div data-slot="rerun-refusal-banner" className="flex flex-col gap-2">
+          {headSha === "" ? null : (
+            <p className="text-xs text-(--text-muted)">
+              {t(locale, "pullRequests.headSha")}{" "}
+              <code className="font-mono text-(--text-primary)" data-slot="rerun-head-sha">
+                {headSha}
+              </code>
             </p>
+          )}
+          <PageNotice
+            kind="warn"
+            message={t(locale, commentTrigger ? "pullRequests.rerunRefusedComment" : "pullRequests.rerunRefused")}
+          />
+        </div>
+      ) : (
+        <div data-slot="rerun-confirmation-banner" className="flex flex-col gap-3">
+          <h3 className="text-sm font-medium text-(--text-primary)">
+            {t(locale, "pullRequests.rerunBannerTitle")}
+          </h3>
+          {headSha === "" ? null : (
+            <p className="text-xs text-(--text-muted)">
+              {t(locale, "pullRequests.headSha")}{" "}
+              <code className="font-mono text-(--text-primary)" data-slot="rerun-head-sha">
+                {headSha}
+              </code>
+            </p>
+          )}
+          <p className="text-xs leading-relaxed text-(--text-muted)">
+            {t(locale, "pullRequests.rerunBillingDisclosure")}
+          </p>
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void runRerun()}
+              disabled={rerunBusy}
+              status={rerunBusy ? "loading" : undefined}
+            >
+              {t(locale, "pullRequests.rerunConfirmButton")}
+            </Button>
           </div>
-        )}
-        {rerunNotice === null ? null : <PageNotice kind={rerunNotice.kind} message={rerunNotice.message} />}
-      </section>
+        </div>
+      )}
+      {rerunNoticeNode}
+    </section>
+  ) : (
+    <div data-slot="pr-rerun-panel" className="flex min-w-0 flex-col gap-1.5">
+      <div data-slot="pr-rerun-action" className="flex items-center gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => void runRerun()}
+          disabled={rerunBusy}
+          status={rerunBusy ? "loading" : undefined}
+        >
+          {t(locale, "pullRequests.rerunAction")}
+        </Button>
+      </div>
+      <p className="m-0 max-w-2xl text-xs leading-relaxed text-(--text-muted)">
+        {t(locale, "pullRequests.rerunBillingDisclosure")}
+      </p>
+      {rerunNoticeNode}
+    </div>
   );
   return (
     <div className="flex flex-col gap-6">
@@ -948,7 +952,8 @@ export function PullRequestDetail({
             onToggleFeedback={(reviewFindingId, signal) => void toggleFeedback(reviewFindingId, signal)}
             onPromoteFeedback={promoteFeedback}
             feedbackNotice={feedbackNotice}
-            actionSlot={rerunPanel}
+            actionSlot={rerunPrompt ? undefined : rerunPanel}
+            bannerSlot={rerunPrompt ? rerunPanel : undefined}
           />
         ) : current !== null && current.kind === "error" ? (
           <ErrorState locale={locale} onRetry={retry} />
@@ -972,6 +977,11 @@ const SEVERITY_RULE: Record<SeverityTone, string> = {
   danger: "border-l-(--tone-danger-fg)",
   warn: "border-l-(--tone-warn-fg)",
   neutral: "border-l-(--border-strong)",
+};
+const SEVERITY_META_TEXT: Record<SeverityTone, string> = {
+  danger: "text-(--tone-danger-fg)",
+  warn: "text-(--tone-warn-fg)",
+  neutral: "text-(--text-secondary)",
 };
 const TIMELINE_DOT: Record<ActivityTone, string> = {
   danger: "bg-(--tone-danger-fg)",
@@ -1008,6 +1018,7 @@ export function PullRequestDetailView({
   onPromoteFeedback,
   feedbackNotice,
   actionSlot,
+  bannerSlot,
 }: {
   locale: SpaBoot["locale"];
   detail: PullRequestDetail;
@@ -1025,6 +1036,7 @@ export function PullRequestDetailView({
   onPromoteFeedback?: FeedbackPromoteHandler;
   feedbackNotice?: { kind: NoticeKind; message: string } | null;
   actionSlot?: ReactNode;
+  bannerSlot?: ReactNode;
 }) {
   const billingContext = useOptionalWorkspaceBilling();
   const rescueDeploymentMode = deploymentMode ?? billingContext?.deploymentMode;
@@ -1111,7 +1123,7 @@ export function PullRequestDetailView({
             <span className="sr-only">{t(locale, "pullRequests.noVerdict")}</span>
           </>
         ) : (
-          latestVerdict
+          formatVerdictLabel(locale, latestVerdict)
         ),
       tone: verdictTone(latestVerdict) === "danger" ? "danger" : undefined,
     },
@@ -1255,6 +1267,14 @@ export function PullRequestDetailView({
             {t(locale, "pullRequests.fixPrompt.labelWithCount", { count: fixPromptCount })}
           </Button>
         ) : null}
+      </div>
+      {bannerSlot === undefined ? null : (
+        <div data-slot="pr-rerun-banner-slot" className="mt-(--spacing-4)">
+          {bannerSlot}
+        </div>
+      )}
+      <div data-slot="score-gate-region" className="mt-(--spacing-4)">
+        <ScoreGateBar locale={locale} review={latestReview} />
       </div>
       <div className="mt-(--spacing-6)">
         <div
@@ -1421,13 +1441,13 @@ export function PullRequestDetailView({
                                 SEVERITY_RULE[group.tone],
                               )}
                             >
-                              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                              <div className="flex items-start gap-2.5">
                                 <input
                                   type="checkbox"
                                   data-slot="finding-select"
                                   checked={selected}
                                   aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
-                                  className="size-4 shrink-0 self-center"
+                                  className="mt-0.5 size-4 shrink-0"
                                   onChange={() => {
                                     setSelectionOverrides((previous) => ({
                                       ...previous,
@@ -1435,15 +1455,31 @@ export function PullRequestDetailView({
                                     }));
                                   }}
                                 />
-                                <span className="min-w-0 flex-1 text-sm font-medium text-(--text-primary)">{finding.title}</span>
-                                {location === "" ? null : (
+                                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                                  <div data-slot="finding-meta" className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      data-slot="finding-severity"
+                                      className={cn("shrink-0 text-xs font-medium", SEVERITY_META_TEXT[group.tone])}
+                                    >
+                                      {group.label}
+                                    </span>
+                                    {location === "" ? null : (
+                                      <span
+                                        data-slot="finding-location"
+                                        className="shrink-0 max-w-full whitespace-normal break-all rounded border border-(--border-subtle) bg-(--surface-recessed) px-1.5 py-0.5 font-mono text-xs text-(--text-secondary)"
+                                        title={location}
+                                      >
+                                        {location}
+                                      </span>
+                                    )}
+                                  </div>
                                   <span
-                                    className="max-w-56 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs text-(--text-muted)"
-                                    title={location}
+                                    data-slot="finding-title"
+                                    className="break-words text-sm font-medium text-(--text-primary)"
                                   >
-                                    {location}
+                                    {finding.title}
                                   </span>
-                                )}
+                                </div>
                               </div>
                               <p
                                 id={id}
@@ -1452,6 +1488,21 @@ export function PullRequestDetailView({
                               >
                                 {finding.body}
                               </p>
+                              {finding.fix === undefined || finding.fix === "" ? null : (
+                                <details
+                                  data-slot="finding-fix"
+                                  open
+                                  hidden={!open}
+                                  className="rounded-md border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2"
+                                >
+                                  <summary className="cursor-pointer text-xs font-medium uppercase text-(--text-secondary)">
+                                    {t(locale, "pullRequests.fixSuggestion")}
+                                  </summary>
+                                  <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-(--text-primary)">
+                                    {finding.fix}
+                                  </pre>
+                                </details>
+                              )}
                               <div data-slot="finding-actions" className="flex flex-wrap items-center gap-2">
                                 <Button
                                   type="button"

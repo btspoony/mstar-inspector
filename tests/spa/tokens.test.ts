@@ -257,7 +257,7 @@ describe("DESIGN.md theme and version contract", () => {
   test("dotted version, matching change-note, dark default, manual toggle", async () => {
     const fm = await loadFrontmatter();
     const version = String(fm.version);
-    expect(version).toBe("0.7");
+    expect(version).toBe("0.8");
     expect(version).toMatch(/^\d+\.\d+(?:\.\d+)?$/);
     expect(fm.description).toContain(`v${version}`);
     expect(fm.defaultTheme).toBe("dark");
@@ -638,50 +638,40 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     );
   });
 
-  test("the destructive hover is a distinct face in both themes, and keeps its label readable", async () => {
-    const bridgeVars = cssCustomProperties(extractBlock(await Bun.file(BRIDGE).text(), ":root {"));
+  test("destructive and disabled button states paint semantic component tokens with >= 4.5:1 labels in both themes", async () => {
     const tokens = await Bun.file(TOKENS_CSS).text();
     const dark = cssCustomProperties(extractBlock(tokens, ":root {"));
     const light = { ...dark, ...cssCustomProperties(extractBlock(tokens, ':root[data-theme="light"] {')) };
-    const destructiveVariant = /destructive:\s*\n?\s*"([^"]+)"/.exec(await Bun.file(join(PRIMITIVES_DIR, "button.tsx")).text())?.[1];
-    if (destructiveVariant === undefined) throw new Error("button.tsx declares no destructive variant");
-    const fillClass = /(?:^|\s)bg-([a-z][a-z0-9-]*)(?=\s|$)/.exec(destructiveVariant)?.[1];
-    const labelClass = /(?:^|\s)text-([a-z][a-z0-9-]*)(?=\s|$)/.exec(destructiveVariant)?.[1];
-    expect(fillClass, "destructive variant must paint a token fill").toBeDefined();
-    expect(labelClass, "destructive variant must paint a token label").toBeDefined();
-    expect(
-      destructiveVariant,
-      "no authored `dark:` split — the token cascade is the one theme mechanism; the variant would follow data-theme but still bypass the tokens",
-    ).not.toContain("dark:");
+    const source = await Bun.file(join(PRIMITIVES_DIR, "button.tsx")).text();
+    const base = /const buttonVariants = cva\(\s*"([^"]+)"/.exec(source)?.[1];
+    const destructiveVariant = /destructive:\s*\n?\s*"([^"]+)"/.exec(source)?.[1];
+    const destructiveOutline = /"destructive-outline":\s*\n?\s*"([^"]+)"/.exec(source)?.[1];
+    if (!base || !destructiveVariant || !destructiveOutline) throw new Error("button variants are missing");
 
-    const hoverExpression =
-      cssCustomProperties(
-        extractBlock(await Bun.file(BRIDGE).text(), "@supports (color: color-mix(in srgb, red, blue)) {"),
-      )["destructive-hover"]!;
-    const weightPercent = /color-mix\(in srgb,\s*var\(--tone-danger-solid\)\s+(\d+)%,\s*var\(--text-primary\)\)/
-      .exec(hoverExpression)?.[1];
-    expect(weightPercent, "destructive hover must derive from the solid and the label face").toBeDefined();
-    expect(bridgeVars["destructive"]).toBe("var(--tone-danger-solid)");
-    expect(bridgeVars["destructive-hover"]).toBe("var(--tone-danger-solid)");
+    expect(destructiveVariant).toContain("bg-(--button-danger-bg)");
+    expect(destructiveVariant).toContain("text-(--button-danger-fg)");
+    expect(destructiveVariant).toContain("border-(--button-danger-border)");
+    expect(destructiveVariant).not.toContain("bg-destructive");
+    expect(destructiveOutline).toContain("bg-transparent");
+    expect(destructiveOutline).toContain("text-(--button-danger-fg)");
+    expect(base).toContain("disabled:bg-(--button-disabled-bg)");
+    expect(base).toContain("disabled:text-(--button-disabled-fg)");
+    expect(base).toContain("disabled:opacity-100");
+    expect(base).not.toContain("disabled:opacity-50");
+    for (const face of [base, destructiveVariant, destructiveOutline]) {
+      expect(face).not.toContain("dark:");
+    }
 
-    const blend = (solid: string, label: string, weight: number): string => {
-      const [s, t] = [srgb(solid), srgb(label)];
-      return `#${s
-        .map((c, i) => Math.round((c * weight + t[i]! * (1 - weight)) * 255).toString(16).padStart(2, "0"))
-        .join("")}`;
-    };
-
-    for (const vars of [dark, light]) {
-      const chain = { ...vars, ...bridgeVars };
-      expect(chain[fillClass!], `bg-${fillClass} must name a bridge key`).toBeDefined();
-      expect(chain[labelClass!], `text-${labelClass} must name a bridge key`).toBeDefined();
-      const solid = resolve(chain, fillClass!);
-      const label = resolve(chain, labelClass!);
-      expect(label, `${labelClass} must resolve to a colour`).toMatch(/^#[0-9a-f]{3,8}$/i);
-      const hover = blend(solid, resolve(vars, "text-primary"), Number(weightPercent) / 100);
-      expect(hover, "hover must differ from the resting fill").not.toBe(solid);
-      expect(contrast(label, solid), `${labelClass} on the resting ${fillClass} face`).toBeGreaterThanOrEqual(4.5);
-      expect(contrast(label, hover), `${labelClass} on the hover face ${hover}`).toBeGreaterThanOrEqual(4.5);
+    for (const [theme, vars] of [["dark", dark], ["light", light]] as const) {
+      const dangerBg = resolve(vars, "button-danger-bg");
+      const dangerFg = resolve(vars, "button-danger-fg");
+      const disabledBg = resolve(vars, "button-disabled-bg");
+      const disabledFg = resolve(vars, "button-disabled-fg");
+      for (const colour of [dangerBg, dangerFg, disabledBg, disabledFg]) {
+        expect(colour, `${theme} button token`).toMatch(/^#[0-9a-f]{3,8}$/i);
+      }
+      expect(contrast(dangerFg, dangerBg), `${theme} danger fg on soft danger bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(disabledFg, disabledBg), `${theme} disabled fg on disabled bg`).toBeGreaterThanOrEqual(4.5);
     }
   });
 

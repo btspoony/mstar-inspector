@@ -355,7 +355,8 @@ describe("pull request detail face (static SSR)", () => {
       expect(copyAction.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.label"));
       expect(copyAction.className).toContain("w-full");
       expect(copyAction.className).toContain("sm:w-auto");
-      const band = actionbar.nextElementSibling?.querySelector<HTMLElement>('[data-slot="metric-band"]');
+      expect(actionbar.nextElementSibling?.querySelector('[data-slot="score-gate-bar"], [data-slot="verdict-summary"]')).not.toBeNull();
+      const band = container.querySelector<HTMLElement>('[data-slot="metric-band"]');
       expect(band).not.toBeNull();
       expect(band!.className).toContain("grid-cols-2");
       expect(band!.className).toContain("sm:grid-cols-4");

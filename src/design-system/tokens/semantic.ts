@@ -95,16 +95,17 @@ export const reducedMotionDurations: Readonly<Record<string, string>> = {
 };
 
 const darkSemantics = {
+  "surface-recessed": "#08101c",
   "surface-page": v("background-100"),
   "surface-shell": "#111d2f",
   "surface-raised": v("background-200"),
-  "surface-card": v("background-200"),
+  "surface-card": "#111d2f",
   "surface-inset": v("gray-200"),
   "surface-overlay": v("background-300"),
 
   "surface-scrim": "#0b1524ad",
 
-  "border-subtle": "#f5f1e814",
+  "border-subtle": "#1f3046",
   "border-default": v("gray-alpha-400"),
   "border-strong": v("gray-alpha-500"),
 
@@ -134,12 +135,12 @@ const darkSemantics = {
   "tone-danger-fg": v("red-700"),
   "tone-danger-solid": v("red-700"),
 
-  "chart-1": v("brand-600"),
-  "chart-2": "#16a34a",
-  "chart-3": "#d97706",
-  "chart-4": "#e63946",
-  "chart-5": "#4a8fd4",
-  "chart-6": "#a855f7",
+  "chart-1": "#b8b1eb",
+  "chart-2": "#52cfa3",
+  "chart-3": "#ebb065",
+  "chart-4": "#f07b8a",
+  "chart-5": "#7aa2f7",
+  "chart-6": "#b794f4",
   "chart-1-mark": v("brand-700"),
   "chart-2-mark": v("green-700"),
   "chart-3-mark": v("amber-700"),
@@ -161,15 +162,16 @@ type SemanticColorName = keyof typeof darkSemantics;
 export type SemanticName = SemanticColorName | keyof typeof commonSemantics;
 
 const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
+  "surface-recessed": "#eae4d8",
   "surface-page": v("background-100"),
-  "surface-shell": "#ece7dc",
+  "surface-shell": "#efeae0",
   "surface-raised": v("background-200"),
   "surface-card": v("background-200"),
   "surface-inset": v("gray-200"),
   "surface-overlay": v("background-300"),
   "surface-scrim": "#13233a52",
 
-  "border-subtle": "#13233a0f",
+  "border-subtle": "#ddd6c7",
   "border-default": v("gray-alpha-400"),
   "border-strong": v("gray-alpha-500"),
 
@@ -199,12 +201,12 @@ const lightSemantics: Readonly<Record<SemanticColorName, string>> = {
   "tone-danger-fg": v("red-700"),
   "tone-danger-solid": v("red-700"),
 
-  "chart-1": "#34445a",
-  "chart-2": "#15803d",
-  "chart-3": "#b45309",
-  "chart-4": "#e63946",
-  "chart-5": "#2563a8",
-  "chart-6": "#9333ea",
+  "chart-1": "#3d3f7d",
+  "chart-2": "#0f7256",
+  "chart-3": "#9a5b08",
+  "chart-4": "#b92b43",
+  "chart-5": "#2e5fa8",
+  "chart-6": "#5b3e96",
   "chart-1-mark": v("brand-700"),
   "chart-2-mark": v("green-700"),
   "chart-3-mark": v("amber-700"),

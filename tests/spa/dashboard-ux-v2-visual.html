@@ -14,6 +14,11 @@
     member=1                                                        (optional; only for view=pr-queue-empty: renders the member read-only notice instead of the owner onboarding card)
     repo=<owner/repo>                                               (optional; only for view=insights: preselects the single-repo filter, hiding hotspot repo column)
     botFallback=1                                                   (optional; only for view=insights: serves bot rows without bot_name so bot_id fallback renders)
+    score=<0..100>                                                  (optional; only for view=pr-detail: serves latest_review.score with confidence/dimensions for ScoreGateBar)
+    rerun=1                                                         (optional; only for view=pr-detail: keeps ?rerun=1 in URL so rerun-confirmation-banner renders)
+    section=trends | quality | usage                                (optional; only for view=insights: opens and waits for the named section)
+    palette=1                                                       (optional: opens the CommandPalette via its topbar trigger before signaling ready)
+    drawer=0                                                        (optional; only for view=pr-detail: skips auto-opening FixPromptDrawer so the hero is visible)
 
   Serving without touching repo config (configFile:false so ./fallback is not stubbed and root is worktree):
     bun -e 'import { createServer } from "vite"; import react from "@vitejs/plugin-react"; import tailwindcss from "@tailwindcss/vite"; import path from "node:path"; const r = process.cwd(); const s = await createServer({ configFile: false, root: r, plugins: [react(), tailwindcss()], resolve: { alias: [{ find: /^@design-system$/, replacement: path.join(r, "src/design-system/index.ts") }, { find: /^@\//, replacement: path.join(r, "src/spa") + "/" }] }, server: { host: "127.0.0.1", port: 0 } }); await s.listen(); console.log(s.resolvedUrls?.local?.[0] + "tests/spa/dashboard-ux-v2-visual.html");'

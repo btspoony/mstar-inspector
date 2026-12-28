@@ -57,13 +57,14 @@ import {
   type TargetPolicyPayload,
 } from "./TargetSettingsTab";
 import { TargetConnectionTab } from "./TargetConnectionTab";
-import { LOCATION_UPDATED_EVENT } from "../shell";
+import { BREADCRUMB_LABELS_EVENT, LOCATION_UPDATED_EVENT } from "../shell";
 import {
   ADD_REPOSITORY_LIMIT,
   INSIGHTS_WINDOWS,
   authorizationRedirectHref,
   parseInsightsSearch,
   parseInsightsSection,
+  pullRequestRefOf,
   parseInstallationRepositories,
   parseRepositoryApps,
   parseTargetCreate,
@@ -1779,13 +1780,14 @@ function AllTargetsRedirect({ locale }: { locale: SpaBoot["locale"] }) {
 
 function parseTargetInsightsSearch(searchString: string): AppDetailSearch {
   const insights = parseInsightsSearch(searchString);
+  const rawPr = new URLSearchParams(searchString).get("pr");
   return {
     tab: "settings",
     window: (INSIGHTS_WINDOWS as readonly string[]).includes(insights.window)
       ? (insights.window as AppDetailSearch["window"])
       : "30",
     repo: insights.repo,
-    pr: "",
+    pr: rawPr !== null && pullRequestRefOf(rawPr) !== null ? rawPr : "",
     section: parseInsightsSection(searchString),
   };
 }
@@ -1869,6 +1871,17 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+  useEffect(() => {
+    const current = loaded.current?.key === requestKey ? data : null;
+    if (current === null) return;
+    const repoLabel = targetRepositoryName(current.target);
+    if (repoLabel === "") return;
+    window.dispatchEvent(
+      new window.CustomEvent(BREADCRUMB_LABELS_EVENT, {
+        detail: { targetId: current.target.target_id, repoLabel },
+      }),
+    );
+  }, [data, requestKey]);
   function commitTab(next: string): void {
     const resolved = parseTargetDetailTab(`?tab=${next}`);
     const params = new URLSearchParams(window.location.search);
@@ -1877,6 +1890,7 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
     const tabQuery = params.toString();
     window.history.replaceState(null, "", `${window.location.pathname}${tabQuery === "" ? "" : `?${tabQuery}`}`);
     setTab(resolved);
+    window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
   }
   function commitSearch(next: AppDetailSearch): void {
     const params = new URLSearchParams(window.location.search);
@@ -1889,6 +1903,18 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
     const query = params.toString();
     window.history.replaceState(null, "", `${window.location.pathname}${query === "" ? "" : `?${query}`}`);
     setSearch(next);
+    window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
+  }
+  function commitPullRequestSearch(next: AppDetailSearch): void {
+    const currentParams = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams();
+    if (next.pr !== "") params.set("pr", next.pr);
+    const rerun = currentParams.get("rerun");
+    if (rerun !== null) params.set("rerun", rerun);
+    const query = params.toString();
+    window.history.replaceState(null, "", `${window.location.pathname}${query === "" ? "" : `?${query}`}`);
+    setSearch(next);
+    window.dispatchEvent(new window.Event(LOCATION_UPDATED_EVENT));
   }
   if (state === "missing") {
     return (
@@ -1958,7 +1984,7 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
               locale={locale}
               scope={scope}
               search={search}
-              onSearch={setSearch}
+              onSearch={commitPullRequestSearch}
               deploymentMode={boot.deploymentMode}
               planId={billingMembership?.planId ?? null}
               canManage={billingCanManage}

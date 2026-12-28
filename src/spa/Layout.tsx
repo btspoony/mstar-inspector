@@ -1,19 +1,22 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Sun } from "lucide-react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Menu, Moon, PanelLeftClose, PanelLeftOpen, Sun } from "lucide-react";
 import { Button, Sheet, SheetTrigger, SidebarInset, SidebarProvider } from "@design-system";
 import { t } from "../i18n";
 import type { SpaBoot } from "./boot";
 import { AppSidebar, AppSidebarSheet, MobileTopUpStrip } from "./components/AppSidebar";
+import { AccountMenu } from "./components/AccountMenu";
+import { CommandPalette } from "./components/CommandPalette";
 import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
 import { SupportNotice } from "./components/SupportNotice";
 import { TopUpCreditsModal } from "./components/TopUpCreditsModal";
 import type { FlashKind } from "./flash";
 import { PageNotice } from "./pages/PageNotice";
-import { parsePullRequestList, scopedPullRequestsUrl } from "./pages/data";
+import { botNameLabelOf, parsePullRequestList, scopedPullRequestsUrl, targetRepoLabelOf } from "./pages/data";
 import { documentFaceOf, pageDocumentTitle } from "./document-title";
 import { matchSpaRoute, workspaceRefOf } from "./routes";
-import { cachedApiJson, clearQueryCache } from "./query-cache";
+import { cachedApiJson } from "./query-cache";
 import {
+  BREADCRUMB_LABELS_EVENT,
   buildBreadcrumbModel,
   buildNavbarModel,
   buildSidebarModel,
@@ -22,6 +25,7 @@ import {
   LOCATION_UPDATED_EVENT,
   PULL_REQUESTS_UPDATED_EVENT,
   workspaceMembershipForRef,
+  type BreadcrumbLabelsEventDetail,
 } from "./shell";
 import { isShortcutSuppressed } from "./shortcuts";
 import { spaClick } from "./spa-click";
@@ -52,7 +56,8 @@ function LoginChrome({ children }: { children: ReactNode }) {
 
 function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const sidebar = buildSidebarModel(boot, pathname);
-  const page = matchSpaRoute(pathname)?.page ?? null;
+  const routeMatch = matchSpaRoute(pathname);
+  const page = routeMatch?.page ?? null;
   const proseFace = boot.needsWorkspace === true || boot.supportOnly === true;
   const memberships = useLiveMemberships(boot);
   const switcher = buildWorkspaceSwitcherModel({ ...boot, memberships }, pathname);
@@ -64,6 +69,11 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
   const [search, setSearch] = useState(() => (typeof window === "undefined" ? "" : window.location.search));
   const [reviewingCount, setReviewingCount] = useState(0);
   const openedPathname = useRef(pathname);
+  const localeFormRef = useRef<HTMLFormElement>(null);
+  const [pushedLabels, setPushedLabels] = useState<{
+    repos: Record<string, string>;
+    bots: Record<string, string>;
+  }>({ repos: {}, bots: {} });
 
   const workspaceRef = workspaceRefOf(pathname);
   const membership = workspaceMembershipForRef(
@@ -71,8 +81,26 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     workspaceRef ?? boot.workspaceRef ?? null,
   );
   const canManage = membership?.role === "owner" || membership?.role === "admin";
-  const listUrl = scopedPullRequestsUrl(apiBase(pathname), { kind: "workspace" });
-  const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search);
+  const base = apiBase(pathname);
+  const listUrl = scopedPullRequestsUrl(base, { kind: "workspace" });
+  let entityLabels: { repoLabel?: string | null; botLabel?: string | null } = {};
+  if (routeMatch?.page === "repos" && routeMatch.targetId !== undefined) {
+    const targetId = routeMatch.targetId;
+    entityLabels = {
+      repoLabel:
+        pushedLabels.repos[targetId] ??
+        targetRepoLabelOf(cachedApiJson<unknown>(`${base}/api/targets/${encodeURIComponent(targetId)}`).snapshot, targetId) ??
+        targetRepoLabelOf(cachedApiJson<unknown>(`${base}/api/targets`).snapshot, targetId),
+    };
+  } else if (routeMatch?.page === "bot-detail") {
+    const botId = routeMatch.botId;
+    entityLabels = {
+      botLabel:
+        pushedLabels.bots[botId] ??
+        botNameLabelOf(cachedApiJson<unknown>(`${base}/api/review-bots`).snapshot, botId),
+    };
+  }
+  const breadcrumb = buildBreadcrumbModel(boot.locale, pathname, search, entityLabels);
   const collapseLabel = t(
     boot.locale,
     sidebarCollapsed ? "nav.expandSidebar" : "nav.collapseSidebar",
@@ -88,6 +116,25 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
       window.removeEventListener(LOCATION_UPDATED_EVENT, onLocationChange);
     };
   }, [pathname]);
+
+  useEffect(() => {
+    const onLabels = (event: Event) => {
+      const detail = (event as CustomEvent<BreadcrumbLabelsEventDetail>).detail;
+      if (!detail) return;
+      setPushedLabels((prev) => ({
+        repos:
+          detail.targetId !== undefined && detail.repoLabel
+            ? { ...prev.repos, [detail.targetId]: detail.repoLabel }
+            : prev.repos,
+        bots:
+          detail.botId !== undefined && detail.botLabel
+            ? { ...prev.bots, [detail.botId]: detail.botLabel }
+            : prev.bots,
+      }));
+    };
+    window.addEventListener(BREADCRUMB_LABELS_EVENT, onLabels);
+    return () => window.removeEventListener(BREADCRUMB_LABELS_EVENT, onLabels);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -161,12 +208,19 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
     return () => mql.removeEventListener("change", closeOnDesktop);
   }, [navOpen]);
 
-  function toggleTheme() {
-    const next: Theme = theme === "dark" ? "light" : "dark";
+  const applyTheme = useCallback((next: Theme) => {
     setTheme(next);
     document.documentElement.dataset.theme = next;
     persistTheme(next);
+  }, []);
+
+  function toggleTheme() {
+    applyTheme(theme === "dark" ? "light" : "dark");
   }
+
+  const switchLocale = useCallback(() => {
+    localeFormRef.current?.requestSubmit();
+  }, []);
 
   return (
     <WorkspaceBillingProvider boot={boot} workspaceRef={workspaceRefOf(pathname)}>
@@ -225,19 +279,22 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                 >
                   {sidebarCollapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
                 </Button>
-                <div className="w-20 min-w-0 shrink sm:w-32 md:w-28 lg:w-48 xl:w-64 [&_button]:w-full [&_button]:max-w-full">
+                <div className="w-36 min-w-0 shrink sm:w-48 md:w-52 lg:w-64 [&_button]:w-full [&_button]:max-w-full">
                   <WorkspaceSwitcher model={switcher} boot={boot} />
                 </div>
                 {breadcrumb.length > 1 ? (
                   <nav
                     data-slot="topbar-breadcrumb"
                     aria-label={t(boot.locale, "nav.breadcrumbLabel")}
-                    className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm"
+                    // Keep the PR `#N` current crumb on mobile per the 375px
+                    // contract; other trails collapse like p1 so the switcher
+                    // never squeezes or clips the current crumb.
+                    className={`${breadcrumb[breadcrumb.length - 1]?.label.startsWith("#") ? "flex" : "hidden sm:flex"} min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs whitespace-nowrap sm:gap-1.5 md:text-sm`}
                   >
                     {breadcrumb.map((segment, index) => (
                       <Fragment key={`${segment.label}-${index}`}>
                         {index > 0 ? (
-                          <span aria-hidden="true" className="shrink-0 text-(--text-faint)">
+                          <span aria-hidden="true" className="hidden shrink-0 text-(--text-faint) sm:inline">
                             /
                           </span>
                         ) : null}
@@ -245,14 +302,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                           <a
                             href={segment.href}
                             onClick={(event) => spaClick(segment.href ?? "", event)}
-                            className="min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring)"
+                            className="hidden min-w-0 truncate text-(--text-muted) no-underline hover:text-(--text-primary) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--focus-ring) sm:block"
                           >
                             {segment.label}
                           </a>
                         ) : (
                           <span
                             aria-current={segment.current ? "page" : undefined}
-                            className="min-w-0 truncate font-medium text-(--text-primary)"
+                            className="max-w-full min-w-0 shrink-0 truncate font-medium text-(--text-primary)"
                           >
                             {segment.label}
                           </span>
@@ -273,18 +330,23 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                       aria-hidden="true"
                       className="size-1.5 shrink-0 animate-pulse rounded-full bg-(--tone-accent-solid) motion-reduce:animate-none"
                     />
-                    <span className="truncate tabular-nums sm:hidden">
-                      {t(boot.locale, "nav.reviewingShort", { count: reviewingCount })}
-                    </span>
                     <span className="hidden truncate tabular-nums sm:inline">
                       {t(boot.locale, "nav.reviewingCount", { count: reviewingCount })}
                     </span>
                   </span>
                 ) : null}
+                <CommandPalette
+                  boot={boot}
+                  pathname={pathname}
+                  theme={theme}
+                  onThemeChange={applyTheme}
+                  onSwitchLocale={switchLocale}
+                />
                 <Button type="button" variant="ghost" size="sm" className="px-1.5 has-[>svg]:px-1.5 sm:px-3 sm:has-[>svg]:px-2.5" onClick={toggleTheme} aria-label={t(boot.locale, "nav.themeToggleAria", { mode: t(boot.locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"), target: t(boot.locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark") })}>
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
                 <form
+                  ref={localeFormRef}
                   className="m-0"
                   method="post"
                   action="/dashboard/locale"
@@ -295,16 +357,8 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                     {navbar.languageLabel}
                   </Button>
                 </form>
-                {navbar.accountLabel ? (
-                  <span className="hidden max-w-48 truncate text-sm text-muted-foreground xl:inline">{navbar.accountLabel}</span>
-                ) : null}
                 {boot.login ? (
-                  <Button asChild variant="ghost" size="sm" className="px-1.5 has-[>svg]:px-1.5 sm:px-3 sm:has-[>svg]:px-2.5">
-                    <a href="/dashboard/logout" aria-label={navbar.logoutLabel} onClick={() => clearQueryCache()}>
-                      <LogOut aria-hidden="true" className="sm:hidden" />
-                      <span className="hidden sm:inline">{navbar.logoutLabel}</span>
-                    </a>
-                  </Button>
+                  <AccountMenu locale={boot.locale} login={boot.login} name={boot.name} />
                 ) : null}
               </div>
             </header>

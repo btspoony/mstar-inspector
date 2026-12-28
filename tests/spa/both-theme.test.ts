@@ -68,9 +68,7 @@ const tokenValue = (theme: ThemeName, name: string): string | undefined => {
   return layer[name] ?? (target === null ? undefined : layer[target]);
 };
 
-const THEME_FIXED: Readonly<Record<string, true>> = {
-  "chart-4": true,
-};
+const THEME_FIXED: Readonly<Record<string, true>> = {};
 
 const TOKEN_REF = /--([a-z][a-z0-9-]*)\)/g;
 const INLINE_DECL = /--([a-z][a-z0-9-]*):/g;

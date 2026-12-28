@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Bar as RBar, BarChart as RBarChart, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar as RBar, BarChart as RBarChart, CartesianGrid, Tooltip, XAxis, YAxis } from "recharts";
 import "./charts.css";
 import { CHART_FRAME_HEIGHT } from "./chartMetrics";
 import { chartClasses } from "./chartSlots";
@@ -59,6 +59,7 @@ export const TrendChart = memo(function TrendChart({
         {...{ "aria-label": ariaLabel }}
         title={ariaLabel}
       >
+        <CartesianGrid vertical={false} strokeDasharray="3 3" />
         <XAxis
           dataKey="week"
           interval={stackedXAxisInterval(points.length, width, Y_AXIS_W, PAD_R)}
@@ -78,11 +79,12 @@ export const TrendChart = memo(function TrendChart({
           labelStyle={{ color: "var(--text-primary)", fontWeight: 500 }}
           itemStyle={{ color: "var(--text-secondary)" }}
         />
-        <RBar dataKey="reviews" name={seriesLabels.reviews} className={REVIEWS.fill} isAnimationActive={false} />
+        <RBar dataKey="reviews" name={seriesLabels.reviews} className={REVIEWS.fill} radius={[4, 4, 0, 0]} isAnimationActive={false} />
         <RBar
           dataKey="findings"
           name={seriesLabels.findings}
           className={FINDINGS.fill}
+          radius={[4, 4, 0, 0]}
           isAnimationActive={false}
         />
       </RBarChart>

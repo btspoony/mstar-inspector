@@ -7,17 +7,17 @@ import { Slot } from "@radix-ui/react-slot"
 import { cn } from "../cn"
 
 const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-2 rounded-sm text-sm font-medium whitespace-nowrap transition-[color,background-color,border-color,box-shadow,transform,opacity] duration-(--duration-base) ease-(--ease-in-out) outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "inline-flex shrink-0 items-center justify-center gap-2 rounded-sm text-sm font-medium whitespace-nowrap transition-[color,background-color,border-color,box-shadow,transform,opacity] duration-(--duration-base) ease-(--ease-in-out) outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:border-(--button-disabled-border) disabled:bg-(--button-disabled-bg) disabled:text-(--button-disabled-fg) disabled:opacity-100 aria-invalid:border-destructive aria-invalid:ring-destructive/20 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
         default: "bg-primary text-primary-foreground hover:bg-primary-hover active:bg-primary-hover",
         destructive:
-          "bg-destructive text-destructive-foreground hover:bg-destructive-hover active:bg-destructive-hover focus-visible:ring-destructive/20",
+          "border border-(--button-danger-border) bg-(--button-danger-bg) text-(--button-danger-fg) hover:border-(--tone-danger-fg) active:border-(--tone-danger-fg) focus-visible:ring-(--tone-danger-fg)/30 disabled:border-(--button-disabled-border)",
         outline:
           "border border-(--border-default) bg-background hover:border-(--border-strong) hover:bg-accent hover:text-accent-foreground active:border-(--border-strong) active:bg-accent active:text-accent-foreground",
         "destructive-outline":
-          "border border-destructive bg-background text-destructive hover:bg-destructive/10 focus-visible:border-destructive focus-visible:ring-destructive/20",
+          "border border-(--button-danger-border) bg-transparent text-(--button-danger-fg) hover:border-(--tone-danger-fg) hover:bg-(--button-danger-bg) active:bg-(--button-danger-bg) focus-visible:border-(--button-danger-border) focus-visible:ring-(--tone-danger-fg)/30 disabled:border-(--button-disabled-border)",
         secondary:
           "bg-secondary text-secondary-foreground hover:bg-secondary-hover active:bg-secondary-hover",
         ghost:

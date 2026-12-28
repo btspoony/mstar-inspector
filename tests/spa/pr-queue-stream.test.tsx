@@ -828,3 +828,180 @@ describe("PullRequestRow optional latest_review fields", () => {
     }
   });
 });
+
+describe("AC-4 PR Queue hero polish", () => {
+  test("score pill preserves 0 and maps 0/59/60/79/80/94 to danger/danger/warn/warn/success/success semantic faces", () => {
+    const scores = [0, 59, 60, 79, 80, 94] as const;
+    const expectedTones = ["danger", "danger", "warn", "warn", "success", "success"] as const;
+    const rows = [
+      ...scores.map((score, index) =>
+        row({
+          number: 900 + index,
+          latest_review: { verdict: "ship it", reviewed_at: NOW, score },
+        }),
+      ),
+      row({ number: 999, latest_review: { verdict: "ship it", reviewed_at: NOW, score: null } }),
+    ];
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows })),
+    );
+    return withMarkup(markup, (container) => {
+      scores.forEach((score, index) => {
+        const tone = expectedTones[index]!;
+        const el = container.querySelector(
+          `[data-row-key="acme/api/${900 + index}"] [data-slot="queue-score"]`,
+        ) as HTMLElement;
+        expect(el).not.toBeNull();
+        expect(el.textContent).toBe(String(score));
+        expect(el.getAttribute("data-tone")).toBe(tone);
+        expect(el.className).toContain(`bg-(--tone-${tone}-bg)`);
+        expect(el.className).toContain(`border-(--tone-${tone}-border)`);
+        expect(el.className).toContain(`text-(--tone-${tone}-fg)`);
+        expect(el.className).not.toContain("truncate");
+      });
+      expect(
+        container.querySelector('[data-row-key="acme/api/999"] [data-slot="queue-score"]'),
+      ).toBeNull();
+    });
+  });
+
+  test("verdict labels localize to 可合并/需修复/阻断/未完成 in zh_CN and concise English in en", () => {
+    const verdicts = ["ship it", "needs fixes", "blocked", "incomplete"] as const;
+    const rows = verdicts.map((verdict, index) =>
+      row({ number: 910 + index, latest_review: { verdict, reviewed_at: NOW } }),
+    );
+    const labelsFor = (locale: "en" | "zh_CN") => {
+      const markup = renderToStaticMarkup(
+        createElement(PrQueueStream, renderStreamProps({ rows, locale })),
+      );
+      return withMarkup(markup, (container) =>
+        verdicts.map(
+          (_, index) =>
+            container.querySelector(
+              `[data-row-key="acme/api/${910 + index}"] [data-slot="queue-verdict"]`,
+            )?.textContent,
+        ),
+      );
+    };
+    return Promise.all([labelsFor("zh_CN"), labelsFor("en")]).then(([zh, en]) => {
+      expect(zh).toEqual(["可合并", "需修复", "阻断", "未完成"]);
+      expect(en).toEqual(["Ship it", "Needs fixes", "Blocked", "Incomplete"]);
+    });
+  });
+
+  test("confidence pill renders only when confidence_pct or confidence_tier is present", () => {
+    const reviewBase = { verdict: "ship it", reviewed_at: NOW };
+    const rows = [
+      row({ number: 920, latest_review: { ...reviewBase, confidence_pct: 92, confidence_tier: "high" } }),
+      row({ number: 921, latest_review: { ...reviewBase, confidence_pct: 0, confidence_tier: "low" } }),
+      row({ number: 922, latest_review: { ...reviewBase, confidence_pct: 88 } }),
+      row({ number: 923, latest_review: { ...reviewBase, confidence_tier: "medium" } }),
+      row({ number: 924, latest_review: { ...reviewBase } }),
+      row({ number: 925, latest_review: null }),
+    ];
+    const renderLabels = (locale: "en" | "zh_CN") => {
+      const markup = renderToStaticMarkup(
+        createElement(PrQueueStream, renderStreamProps({ rows, locale })),
+      );
+      return withMarkup(markup, (container) =>
+        [920, 921, 922, 923, 924, 925].map(
+          (number) =>
+            container.querySelector(
+              `[data-row-key="acme/api/${number}"] [data-slot="queue-confidence"]`,
+            )?.textContent ?? null,
+        ),
+      );
+    };
+    return Promise.all([renderLabels("en"), renderLabels("zh_CN")]).then(([en, zh]) => {
+      expect(en).toEqual(["High · 92%", "Low · 0%", "88%", "Medium", null, null]);
+      expect(zh).toEqual(["高 · 92%", "低 · 0%", "88%", "中", null, null]);
+    });
+  });
+
+  test("parser defensively handles confidence_pct / confidence_tier / calibration_status without throwing or faking", () => {
+    const wire = (number: number, latest: Record<string, unknown>) => ({
+      ...LIVE,
+      number,
+      latest_review: { verdict: "ship it", reviewed_at: NOW, ...latest },
+    });
+    const parsed = parsePullRequestList({
+      pull_requests: [
+        wire(930, { confidence_pct: 76, confidence_tier: "mid", calibration_status: "calibrated" }),
+        wire(931, {}),
+        wire(932, { confidence_pct: "76", confidence_tier: 12, calibration_status: { ok: 1 } }),
+        wire(933, { confidence_pct: Number.NaN, confidence_tier: "   ", calibration_status: "" }),
+        wire(934, { confidence_pct: -1 }),
+        wire(935, { confidence_pct: 101 }),
+        wire(936, { confidence_pct: Number.POSITIVE_INFINITY }),
+      ],
+    });
+
+    const rows = parsed!.rows;
+    expect(rows.map((r) => r.number)).toEqual([930, 931, 932, 933, 934, 935, 936]);
+    expect(rows[0]?.latest_review).toMatchObject({
+      confidence_pct: 76,
+      confidence_tier: "mid",
+      calibration_status: "calibrated",
+    });
+    for (const r of rows.slice(1)) {
+      expect(r.latest_review).not.toBeNull();
+      expect(r.latest_review?.confidence_pct ?? null).toBeNull();
+      expect(r.latest_review?.confidence_tier ?? null).toBeNull();
+      expect(r.latest_review?.calibration_status ?? null).toBeNull();
+    }
+
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows })),
+    );
+    return withMarkup(markup, (container) => {
+      expect(container.querySelector('[data-row-key="acme/api/930"] [data-slot="queue-confidence"]')).not.toBeNull();
+      for (const number of [931, 932, 933, 934, 935, 936]) {
+        expect(
+          container.querySelector(`[data-row-key="acme/api/${number}"] [data-slot="queue-confidence"]`),
+        ).toBeNull();
+      }
+    });
+  });
+
+  test("375px rows keep 4 zones with no truncation and wrap safely around long content", async () => {
+    const longRow = row({
+      number: 940,
+      owner: "very-long-organization-name",
+      repo: "an-extremely-long-repository-slug-for-pr-queue",
+      title: "A very long pull request title that must wrap cleanly on a 375px viewport without truncation",
+      failure_count: 12,
+      latest_review: {
+        verdict: "needs fixes",
+        reviewed_at: NOW,
+        round: 12,
+        score: 59,
+        confidence_pct: 48,
+        confidence_tier: "low",
+        severity_counts: { must_fix: 10, should_fix: 12, may_fix: 30, nit: 40 },
+      },
+    });
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ rows: [longRow], locale: "zh_CN" })),
+    );
+    Object.defineProperty(win, "innerWidth", { value: 375, configurable: true });
+    try {
+      const rowEl = container.querySelector('[data-row-key="very-long-organization-name/an-extremely-long-repository-slug-for-pr-queue/940"]') as HTMLElement;
+      expect(rowEl).not.toBeNull();
+      for (const zone of ["queue-zone-pr", "queue-zone-summary", "queue-zone-severity", "queue-zone-time"]) {
+        const zoneEl = rowEl.querySelector(`[data-slot="${zone}"]`) as HTMLElement;
+        expect(zoneEl).not.toBeNull();
+        expect(zoneEl.className).toContain("min-w-0");
+      }
+      expect(rowEl.querySelectorAll(".truncate")).toHaveLength(0);
+      expect(rowEl.className).toContain("flex-wrap");
+      expect(rowEl.querySelector('[data-slot="queue-zone-summary"]')?.className).toContain("flex-wrap");
+      expect(rowEl.querySelector('[data-slot="queue-line-1"]')?.className).toContain("flex-wrap");
+      const titleButton = rowEl.querySelector('[data-slot="queue-line-2"] button') as HTMLButtonElement;
+      expect(titleButton.className).toContain("break-words");
+      expect(titleButton.textContent).toBe(longRow.title);
+      expect(container.querySelector('[data-slot="pr-queue-stream"]')?.className).toContain("min-w-0");
+    } finally {
+      await unmount();
+    }
+  });
+});
