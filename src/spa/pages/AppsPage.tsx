@@ -576,18 +576,17 @@ export function AppsView({
   // The read says which platform App this workspace resolves to; no row and no
   // platform block is a state to state, never a card to invent.
   const platformMissing = defaultAppUnavailable(loaded);
-  const creationEntry =
-    canCreate ? (
-      <form
-        method="post"
-        action={`${apiBase()}/manifest/start`}
-        data-slot="create-app-form"
-        className="flex flex-wrap items-center gap-x-3 gap-y-1"
-      >
-        <Button type="submit">{t(locale, "apps.create")}</Button>
-        <span className="text-xs text-muted-foreground">{t(locale, "apps.createFormHint")}</span>
-      </form>
-    ) : createBlock === "plan" ? (
+  const createForm = (
+    <form
+      method="post"
+      action={`${apiBase()}/manifest/start`}
+      data-slot="create-app-form"
+    >
+      <Button type="submit" size="sm">{t(locale, "apps.create")}</Button>
+    </form>
+  );
+  const creationGate =
+    createBlock === "plan" ? (
       <div
         data-slot="upgrade-notice"
         className="border-y border-(--border-subtle) py-4 text-center"
@@ -647,8 +646,16 @@ export function AppsView({
               </ul>
             )}
           </FlowSection>
-          <FlowSection title={t(locale, "apps.createdTitle")}>
-            {creationEntry}
+          <FlowSection
+            title={
+              <span className="flex flex-wrap items-center justify-between gap-3">
+                <span>{t(locale, "apps.createdTitle")}</span>
+                {canCreate ? createForm : null}
+              </span>
+            }
+            subtitle={canCreate ? t(locale, "apps.createFormHint") : undefined}
+          >
+            {canCreate ? null : creationGate}
             {ownedApps.length === 0 ? (
               createBlock === "plan" ? null : (
                 <p data-slot="created-empty" className="text-sm text-muted-foreground">

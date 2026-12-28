@@ -1124,7 +1124,7 @@ export const en = {
       emptyMineTitle: "No bot created by this workspace",
       emptySharedTitle: "No shared bot",
     },
-    cardOwner: "by {workspace}",
+    cardOwner: "Provided by {workspace}",
     cardPlatform: "Platform",
     cardInstall: "Install",
     cardContinue: "Continue",
@@ -1255,7 +1255,7 @@ export const en = {
       save: "Set as default",
       saved: "Saved.",
     },
-    appId: "App id {id}",
+    appId: "App ID {id}",
     by: "by {login}",
     status: {
       active: "active",

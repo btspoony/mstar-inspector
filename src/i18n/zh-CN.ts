@@ -1060,7 +1060,7 @@ export const zhCN: WorkspaceDictionary = {
       emptyMineTitle: "本工作区还没有创建机器人",
       emptySharedTitle: "没有共享机器人",
     },
-    cardOwner: "所属 {workspace}",
+    cardOwner: "由 {workspace} 提供",
     cardPlatform: "平台",
     cardInstall: "安装",
     cardContinue: "继续",
@@ -1184,7 +1184,7 @@ export const zhCN: WorkspaceDictionary = {
       save: "设为默认应用",
       saved: "已保存。",
     },
-    appId: "App id {id}",
+    appId: "App ID {id}",
     by: "创建者 {login}",
     status: {
       active: "活跃",
