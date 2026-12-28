@@ -364,32 +364,70 @@ describe("PrQueuePage zero-repository onboarding", () => {
       const links = [...card!.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? "");
       expect(links.some((href) => href.includes("/repos"))).toBe(true);
       expect(card?.textContent).toContain(t("en", "pullRequests.zeroRepoStepApp"));
+      expect(container.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
     } finally {
       await unmount();
       clearQueryCache();
     }
   });
 
-  test("0 targets + plain member renders read-only notice with no management link/button", async () => {
+  test("0 targets + plain member renders only read-only notice (AppPullRequestsTab never mounts even on member 403)", async () => {
     clearQueryCache();
     const slug = "zero-member";
+    const baseFetch = workspaceFetch([]);
+    const memberForbiddenFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/api/targets")) return jsonResponse({ targets: [] });
+      if (url.pathname.endsWith("/api/pull-requests")) {
+        return jsonResponse({ error: "forbidden", code: "manager_required" }, 403);
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
     const { container, unmount } = await mountView(
       createElement(PrQueuePage, { boot: onboardingBoot(slug, "member") }),
-      { fetch: onboardingFetch(() => jsonResponse({ targets: [] })), url: `http://localhost/dashboard/${slug}/prs` },
+      { fetch: memberForbiddenFetch, url: `http://localhost/dashboard/${slug}/prs` },
     );
     try {
       for (let i = 0; i < 15 && container.querySelector('[data-slot="zero-repo-readonly-notice"]') === null; i += 1) {
         await act(async () => Bun.sleep(0));
       }
+      for (let tick = 0; tick < 8; tick += 1) await act(async () => Bun.sleep(0));
       expect(container.querySelector('[data-slot="zero-repo-onboarding"]')).toBeNull();
       const notice = container.querySelector('[data-slot="zero-repo-readonly-notice"]');
       expect(notice).not.toBeNull();
       expect(notice?.textContent?.trim().length).toBeGreaterThan(0);
+      expect(container.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
+      expect(container.textContent ?? "").not.toContain(t("en", "pullRequests.forbiddenTitle"));
+      expect(container.querySelector('a[href*="tab=settings"]')).toBeNull();
+      expect(container.querySelectorAll("a").length).toBe(0);
       expect(notice?.querySelectorAll('a[href*="repos"]').length).toBe(0);
       expect(notice?.querySelectorAll("button").length).toBe(0);
     } finally {
       await unmount();
       clearQueryCache();
+    }
+  });
+
+  test("deep-linked ?pr= keeps PR detail working even when repoCount is 0 (member and owner)", async () => {
+    for (const role of ["member", "owner"] as const) {
+      clearQueryCache();
+      const slug = `zero-deep-${role}`;
+      const { container, unmount } = await mountView(
+        createElement(PrQueuePage, { boot: onboardingBoot(slug, role) }),
+        {
+          fetch: onboardingFetch(() => jsonResponse({ targets: [] })),
+          url: `http://localhost/dashboard/${slug}/prs?pr=acme%2Fapi%2F418`,
+        },
+      );
+      try {
+        for (let tick = 0; tick < 10; tick += 1) await act(async () => Bun.sleep(0));
+        expect(container.textContent ?? "").toContain("Deep linked PR");
+        expect(container.querySelector('[data-slot="zero-repo-onboarding"]')).toBeNull();
+        expect(container.querySelector('[data-slot="zero-repo-readonly-notice"]')).toBeNull();
+      } finally {
+        await unmount();
+        clearQueryCache();
+      }
     }
   });
 

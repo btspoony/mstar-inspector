@@ -175,7 +175,7 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(written).toHaveLength(1);
       expect(written[0]).toContain("[must-fix]");
       expect(written[0]).toContain(FINDINGS[0]!.title);
-      expect(written[0]).not.toContain(FINDINGS[2]!.title);
+      expect(written[0]).toContain(FINDINGS[2]!.title);
       expect(written[0]).toContain("acme/web#133");
 
       const feedback = feedbackNode(doc);
@@ -273,6 +273,9 @@ describe("PR detail Copy Fix Prompt action", () => {
         "should page one A",
         "should page one B",
         ...Array.from({ length: 45 }, (_, i) => `may title ${i}`),
+        "nit title 0",
+        "nit title 1",
+        "nit title 2",
       ];
       let previous = -1;
       for (const title of expectedOrder) {
@@ -282,7 +285,6 @@ describe("PR detail Copy Fix Prompt action", () => {
       }
       expect(prompt).not.toContain("must page two");
       expect(prompt).not.toContain("should page two");
-      for (let i = 0; i < 3; i += 1) expect(prompt).not.toContain(`nit title ${i}`);
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).toBe("copied");
     } finally {
       await unmount();
@@ -318,20 +320,26 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(copyButton(container)).not.toBeNull();
       expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (1)");
       const doc = await openDrawer(win, container);
-      expect(doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]')?.textContent).toBe(
-        t("en", "pullRequests.fixPrompt.emptyScope"),
-      );
+      expect(doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]')).toBeNull();
+      const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
+      expect(textarea?.value ?? "").toContain("Filtered page nit");
+      expect(textarea?.value ?? "").toContain("[nit]");
+      expect(textarea?.value ?? "").not.toContain("Other nit");
       await press(win, drawerCopyButton(doc));
       await flush();
 
       expect(requests).toHaveLength(0);
-      expect(written).toHaveLength(0);
-      const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
-      expect(textarea?.value).toBe("");
+      expect(written).toHaveLength(1);
+      expect(written[0]).toBe(textarea?.value ?? "");
+      expect(written[0]).toContain("Filtered page nit");
+      // Selected count (1) matches prompt items (1 selected finding block).
+      expect(written[0]).not.toContain("Hidden must fix");
+      expect(written[0]).not.toContain("Hidden should fix");
+      expect(written[0]).not.toContain("Hidden may fix");
       expect(doc.body.textContent ?? "").not.toContain("Hidden must fix");
       expect(doc.body.textContent ?? "").not.toContain("Hidden should fix");
       expect(doc.body.textContent ?? "").not.toContain("Hidden may fix");
-      expect(doc.body.textContent ?? "").not.toContain(t("en", "pullRequests.fixPrompt.copied"));
+      expect(feedbackNode(doc)?.getAttribute("data-outcome")).toBe("copied");
     } finally {
       await unmount();
     }
@@ -389,19 +397,29 @@ describe("PR detail Copy Fix Prompt action", () => {
     }
   });
 
-  test("nit-only fetch result shows emptyScope in the drawer and never copies", async () => {
+  test("fetch-mode drawer (no selectedFindings) nit-only fetch result shows emptyScope and never copies", async () => {
     const nit = findingRow({ finding_id: "only-nit", severity: "nit" });
     const s = scene({ findings: page([nit], 1) });
-    const { container, win, unmount } = await mountViewWithFetch(s, () =>
-      jsonResponse({ items: [nit], total: 1, limit: 50 }),
+    const prRef = s.detail.pull_request;
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: prRef.owner, repo: prRef.repo, number: prRef.number, headSha: prRef.head_sha },
+        scope: { kind: "target", targetId: "1" },
+      }),
+      { fetch: (async () => jsonResponse({ items: [nit], total: 1, limit: 50 })) as unknown as typeof fetch },
     );
     try {
+      await flush();
       const written: string[] = [];
       Object.defineProperty(win.navigator, "clipboard", {
         configurable: true,
         value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
       });
-      const doc = await openDrawer(win, container);
+      const doc = docOf(win);
+      expect(drawerNode(doc)).not.toBeNull();
       const empty = doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]');
       expect(empty?.textContent).toBe(t("en", "pullRequests.fixPrompt.emptyScope"));
       const copy = drawerCopyButton(doc);
@@ -438,7 +456,7 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(written[0]).toBe(textarea?.value ?? "");
       expect(written[0]).toContain("[must-fix]");
       expect(written[0]).toContain(FINDINGS[0]!.title);
-      expect(written[0]).not.toContain(FINDINGS[2]!.title);
+      expect(written[0]).toContain(FINDINGS[2]!.title);
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).toBe("copied");
     } finally {
       await unmount();

@@ -432,19 +432,19 @@ export function TokenUsageCharts({
     {
       label: t(locale, "insights.tokenUsage.totalCostKpi"),
       value: formatUsd(usage.total.cost_usd),
-      title: formatUsd(usage.total.cost_usd),
+      title: String(usage.total.cost_usd),
       context: null,
     },
     {
       label: t(locale, "insights.tokenUsage.avgTokensKpi"),
       value: avgTokens,
-      title: String(avgTokens),
+      title: String(attempts === 0 ? 0 : usage.total.total / attempts),
       context: null,
     },
     {
       label: t(locale, "insights.tokenUsage.avgCostKpi"),
       value: formatUsd(avgCost),
-      title: formatUsd(avgCost),
+      title: String(avgCost),
       context: null,
     },
   ];

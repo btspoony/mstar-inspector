@@ -134,7 +134,8 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
     }
   });
 
-  // happy-dom has no layout boxes; real overflow/geometry is asserted by the headless Chromium matrix run.
+  // happy-dom has no layout boxes: shape-only measure() checks here are NOT overflow evidence.
+  // Zero document/container overflow is asserted in dashboard-ux-v2-visual.chromium.test.tsx.
   test("every scenario in the 40-cell matrix plus 8 member read-only variants mounts product DOM and exposes stable measure()", async () => {
     for (const entry of [...DASHBOARD_UX_V2_SCENARIO_TABLE, ...DASHBOARD_UX_V2_MEMBER_EMPTY_TABLE]) {
       const mounted = await mountScenario(entry);

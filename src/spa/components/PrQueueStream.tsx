@@ -45,8 +45,8 @@ const GROUP_LABEL_KEY = {
 } as const;
 
 export function prQueueGroupOf(row: PullRequestRow): PrQueueGroupId {
-  if (row.reviewing.state === "live") return "reviewing";
   if (row.state !== "open") return "done";
+  if (row.reviewing.state === "live") return "reviewing";
   const verdict = (row.latest_review?.verdict ?? "").toLowerCase();
   if (
     verdict.includes("blocked") ||
@@ -340,6 +340,15 @@ export function PrQueueStream({
                         value: severity.should_fix,
                         textClass: "text-(--tone-warn-fg)",
                         dotClass: "bg-(--tone-warn-fg)",
+                      });
+                    }
+                    if (typeof severity.may_fix === "number" && severity.may_fix > 0) {
+                      severityParts.push({
+                        key: "may_fix",
+                        title: t(locale, "pullRequests.severityMayFix"),
+                        value: severity.may_fix,
+                        textClass: "text-(--text-secondary)",
+                        dotClass: "bg-(--chart-6-mark)",
                       });
                     }
                     if (typeof severity.nit === "number" && severity.nit > 0) {

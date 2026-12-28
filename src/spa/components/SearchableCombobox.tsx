@@ -165,6 +165,7 @@ export function SearchableCombobox({
           }}
           onKeyDown={(event) => {
             if (disabled) return;
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               if (filtered.length === 0) {

@@ -159,6 +159,59 @@ describe("SearchableCombobox", () => {
     expect(changes).toEqual(["acme/api"]);
   });
 
+  test("ignores ArrowUp, ArrowDown and Enter while IME composition is active (isComposing or keyCode 229)", async () => {
+    const { view, changes } = await mountCombobox();
+    const input = inputOf(view.container);
+    await focusInput(view.win, input);
+
+    await act(async () => {
+      input.dispatchEvent(new view.win.CompositionEvent("compositionstart", { bubbles: true }) as unknown as Event);
+    });
+    const keyComposing = async (key: string, init: Record<string, unknown> = {}) => {
+      await act(async () => {
+        const event = new view.win.KeyboardEvent("keydown", {
+          key,
+          bubbles: true,
+          cancelable: true,
+          isComposing: true,
+          ...init,
+        });
+        input.dispatchEvent(event as unknown as Event);
+      });
+      await act(async () => {});
+    };
+
+    await keyComposing("ArrowDown");
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    expect(changes).toEqual([]);
+    expect(listboxOf(view.container)).not.toBeNull();
+
+    // keyCode 229 fallback when isComposing is false (legacy IME browsers).
+    await keyComposing("Enter", { isComposing: false, keyCode: 229 });
+    expect(changes).toEqual([]);
+    expect(listboxOf(view.container)).not.toBeNull();
+
+    // Non-composing arrow navigation still works after composition ends, and
+    // a composing Enter on an active option still cannot select it.
+    await keydown(view.win, input, "ArrowDown");
+    await keydown(view.win, input, "ArrowDown");
+    const activeBefore = input.getAttribute("aria-activedescendant");
+    expect(activeBefore).toBeTruthy();
+    await keyComposing("ArrowDown");
+    await keyComposing("ArrowUp");
+    expect(input.getAttribute("aria-activedescendant")).toBe(activeBefore);
+    await keyComposing("Enter");
+    expect(changes).toEqual([]);
+    expect(listboxOf(view.container)).not.toBeNull();
+
+    await act(async () => {
+      input.dispatchEvent(new view.win.CompositionEvent("compositionend", { bubbles: true }) as unknown as Event);
+    });
+    await keydown(view.win, input, "Enter");
+    expect(changes).toEqual(["acme/api"]);
+    expect(listboxOf(view.container)).toBeNull();
+  });
+
   test("closes on outside interaction and never opens when disabled", async () => {
     const { view } = await mountCombobox();
     const outside = view.win.document.createElement("button");

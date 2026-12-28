@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { HTMLElement as DomHTMLElement } from "happy-dom";
+import type { HTMLElement as DomHTMLElement, Window as HappyWindow } from "happy-dom";
 import { t } from "../../src/i18n";
 import {
   AppInsightsTab,
@@ -19,6 +19,7 @@ import {
   type TokenUsagePayload,
 } from "../../src/spa/pages/data";
 import { installDom, withMarkup } from "./dom";
+import { toCsv } from "../../src/spa/components/charts/csv-export";
 
 const USAGE: TokenUsagePayload = {
   window_days: 30,
@@ -70,6 +71,7 @@ async function mount(
   respond: (url: string) => Response | Promise<Response>,
 ): Promise<{
   container: DomHTMLElement;
+  win: HappyWindow;
   calls: string[];
   rerender: (next: SectionProps) => Promise<void>;
   close: () => Promise<void>;
@@ -101,6 +103,7 @@ async function mount(
   await render(props);
   return {
     container,
+    win,
     calls,
     rerender: render,
     close: async () => {
@@ -245,9 +248,11 @@ describe("TokenUsageSection", () => {
         const cells = [...page.container.querySelectorAll('[data-slot="token-usage-kpi"]')];
         expect(cells).toHaveLength(4);
         expect(cells[0]?.getAttribute("title")).toContain("235");
-        expect(cells[1]?.getAttribute("title")).toBe("$0.8750");
-        expect(cells[2]?.getAttribute("title")).toBe("59");
-        expect(cells[3]?.getAttribute("title")).toBe("$0.2188");
+        expect(cells[1]?.getAttribute("title")).toBe(String(USAGE.total.cost_usd));
+        expect(cells[2]?.getAttribute("title")).toBe(String(USAGE.total.total / USAGE.attempts));
+        expect(cells[2]?.getAttribute("title")).toBe("58.75");
+        expect(cells[3]?.getAttribute("title")).toBe(String(USAGE.total.cost_usd / USAGE.attempts));
+        expect(cells[3]?.getAttribute("title")).toBe("0.21875");
         expect(kpis?.textContent).toContain("4 attempts with recorded usage");
 
         const firstChart = page.container.querySelector('[data-slot="charts-grid"]');
@@ -270,6 +275,75 @@ describe("TokenUsageSection", () => {
       } finally {
         await page.close();
       }
+    }
+  });
+
+  test("chart CSV button click downloads a Blob whose parsed rows match the rendered token chart data (S-004)", async () => {
+    const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
+    const blobs: Blob[] = [];
+    const downloads: string[] = [];
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const originalClick = page.win.HTMLAnchorElement.prototype.click;
+    URL.createObjectURL = ((blob: Blob) => {
+      blobs.push(blob);
+      return "blob:mock-token-csv";
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+    page.win.HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    };
+    try {
+      const grid = page.container.querySelector('[data-slot="charts-grid"]') as unknown as HTMLElement;
+      const tokenSection = grid.children[0] as HTMLElement;
+      expect(tokenSection.querySelector("h3")?.textContent).toBe(t("en", "insights.tokenUsage.tokensHeading"));
+      const button = tokenSection.querySelector<HTMLButtonElement>('[data-slot="chart-csv"]');
+      expect(button).not.toBeNull();
+
+      await act(async () => {
+        button!.click();
+      });
+
+      expect(blobs).toHaveLength(1);
+      expect(blobs[0]?.type).toBe("text/csv;charset=utf-8");
+      expect(downloads).toEqual(["token-usage.csv"]);
+      const rawText = new TextDecoder().decode(await blobs[0]!.arrayBuffer()).replace(/^\uFEFF/, "");
+      const csvRows = rawText.split("\r\n").map((line) => line.split(","));
+      for (const row of csvRows) expect(row.some((cell) => cell.includes('"'))).toBe(false);
+
+      const renderedLegend = [...tokenSection.querySelectorAll(".chart-legend-label")].map(
+        (el) => el.textContent ?? "",
+      );
+      expect(csvRows[0]).toEqual([
+        t("en", "insights.tokenUsage.date"),
+        ...renderedLegend,
+        t("en", "insights.tokenUsage.total"),
+      ]);
+      const expectedRows = [
+        [
+          t("en", "insights.tokenUsage.date"),
+          t("en", "insights.tokenUsage.input"),
+          t("en", "insights.tokenUsage.cacheRead"),
+          t("en", "insights.tokenUsage.cacheWrite"),
+          t("en", "insights.tokenUsage.output"),
+          t("en", "insights.tokenUsage.total"),
+        ],
+        ...USAGE.trend.buckets.map((point) => [
+          point.bucket_start,
+          String(point.input),
+          String(point.cache_read),
+          String(point.cache_write),
+          String(point.output),
+          String(point.total),
+        ]),
+      ];
+      expect(csvRows).toEqual(expectedRows);
+      expect(rawText).toBe(toCsv(expectedRows).replace(/^\uFEFF/, ""));
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      page.win.HTMLAnchorElement.prototype.click = originalClick;
+      await page.close();
     }
   });
 

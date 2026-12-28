@@ -5,6 +5,7 @@ import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import type { SpaBoot } from "../../src/spa/boot";
+import { parseRecordPage } from "../../src/spa/pages/data";
 import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
 import {
   currentDetailRead,
@@ -1678,6 +1679,45 @@ describe("PR detail Escape shortcut (queue return vs drawer priority)", () => {
       await view.unmount();
     }
   });
+
+  test("Esc with an open severity Select dropdown closes only the dropdown and stays on PR detail", async () => {
+    const view = await mountOpenPr();
+    try {
+      for (let i = 0; i < 20 && view.container.querySelector<HTMLButtonElement>('[data-slot="severity-filter"] [role="combobox"]')?.disabled !== false; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      const trigger = view.container.querySelector<HTMLButtonElement>('[data-slot="severity-filter"] [role="combobox"]');
+      expect(trigger).not.toBeNull();
+      expect(trigger?.disabled).toBe(false);
+
+      await press(view.win, trigger);
+      for (let i = 0; i < 10 && view.win.document.querySelector('[data-slot="select-content"]') === null; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      const content = view.win.document.querySelector('[data-slot="select-content"]');
+      expect(content).not.toBeNull();
+
+      // Dispatch from the focused popup node so Radix's bubble-phase Escape runs first.
+      const target = view.win.document.activeElement ?? content!;
+      await act(async () => {
+        target.dispatchEvent(
+          new view.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as never,
+        );
+      });
+      for (let i = 0; i < 8; i += 1) await act(async () => Bun.sleep(0));
+
+      expect(view.searches.some((next) => next.pr === "")).toBe(false);
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      const afterContent = view.win.document.querySelector('[data-slot="select-content"]');
+      expect(afterContent === null || afterContent.getAttribute("data-state") !== "open").toBe(true);
+
+      // No popup anymore: the next Esc returns to the queue.
+      await pressEscape(view.win);
+      expect(view.searches.at(-1)?.pr).toBe("");
+    } finally {
+      await view.unmount();
+    }
+  });
 });
 
 describe("PullRequestDetail Top-Up quota failure rescue", () => {
@@ -1965,22 +2005,31 @@ describe("PullRequestDetail Top-Up quota failure rescue", () => {
 });
 
 describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
-  const row = (id: string, severity: string, title: string, extra: Record<string, unknown> = {}) =>
-    ({
-      finding_id: id,
-      severity,
-      title,
-      file_path: `src/${id}.ts`,
-      line: 3,
-      body: `Body of ${title}.`,
-      review_round: 1,
-      ...extra,
-    }) as PullRequestFinding;
+  const wireRow = (id: string, severity: string, title: string, extra: Record<string, unknown> = {}) => ({
+    finding_id: id,
+    severity,
+    title,
+    file_path: `src/${id}.ts`,
+    line: 3,
+    body: `Body of ${title}.`,
+    review_round: 1,
+    ...extra,
+  });
 
-  const openA = row("sel-a", "must-fix", "Selected alpha bug");
-  const openB = row("sel-b", "should-fix", "Selected beta risk");
-  const resolvedC = row("sel-c", "must-fix", "Resolved gamma bug", { state: "resolved" });
-  const selectionRows = [openA, openB, resolvedC];
+  const parsedPage = (items: readonly unknown[], total = items.length) => {
+    const parsed = parseRecordPage("findings", { items, total, limit: 50 });
+    expect(parsed).not.toBeNull();
+    return parsed!;
+  };
+
+  const wireItems = [
+    wireRow("sel-a", "must-fix", "Selected alpha bug"),
+    wireRow("sel-b", "should-fix", "Selected beta risk"),
+    // Extra wire fields never survive parsePullRequestFinding; server list rows are open by contract.
+    wireRow("sel-c", "must-fix", "Third gamma bug", { state: "resolved", status: "resolved" }),
+  ];
+  const pageOne = parsedPage(wireItems, 3).items;
+  const [openA, openB, thirdC] = pageOne as [PullRequestFinding, PullRequestFinding, PullRequestFinding];
 
   const boxesOf = (container: HTMLElement) =>
     [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')];
@@ -1996,8 +2045,11 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
     for (let i = 0; i < 3; i += 1) await act(async () => {});
   }
 
-  test("renders a labelled checkbox per finding, default-checks open only, and updates live N with 0 disabling the button", async () => {
-    const built = scene({ findings: page(selectionRows) });
+  test("parses wire rows via parseRecordPage, default-checks every server-provided open finding, and updates live N with 0 disabling", async () => {
+    expect(thirdC).not.toHaveProperty("state");
+    expect(thirdC).not.toHaveProperty("status");
+    const built = scene({ findings: parsedPage(wireItems, 3) });
+    const selectionRows = built.pages.findings.items;
     const { container, win, unmount } = await mountView(
       createElement(PullRequestDetailView, {
         locale: "en",
@@ -2014,16 +2066,16 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       expect(boxes.every((box) => box.type === "checkbox")).toBe(true);
       for (const item of selectionRows) {
         expect(boxFor(container, item), `checkbox labelled with ${item.title}`).toBeDefined();
+        expect(boxFor(container, item).checked).toBe(true);
       }
-      expect(boxFor(container, openA).checked).toBe(true);
-      expect(boxFor(container, openB).checked).toBe(true);
-      expect(boxFor(container, resolvedC).checked).toBe(false);
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
       expect(buttonOf(container).disabled).toBe(false);
 
       await clickBox(win, boxFor(container, openA));
-      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
       await clickBox(win, boxFor(container, openB));
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+      await clickBox(win, boxFor(container, thirdC));
       expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (0)");
       expect(buttonOf(container).disabled).toBe(true);
 
@@ -2031,24 +2083,26 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       await clickBox(win, boxFor(container, openA));
       expect(boxFor(container, openA).checked).toBe(true);
       expect(boxFor(container, openB).checked).toBe(false);
-      expect(boxFor(container, resolvedC).checked).toBe(false);
+      expect(boxFor(container, thirdC).checked).toBe(false);
+      expect(buttonOf(container).disabled).toBe(false);
     } finally {
       await unmount();
     }
   });
 
-  test("keeps selection across pages by stable key and passes only the selected set to the drawer prompt", async () => {
-    const pageOne = [openA, openB, resolvedC];
-    const pageTwoItem = row("sel-p2", "should-fix", "Page two delta issue");
-    const built = scene({ findings: page(pageOne, 4) }, {}, undefined, 2);
+  test("keeps parseRecordPage-backed selection across pages by stable key and passes only the selected set to the drawer prompt", async () => {
+    const pageTwoWire = [wireRow("sel-p2", "should-fix", "Page two delta issue")];
+    const pageTwoItems = parsedPage(pageTwoWire).items;
+    const pageTwoItem = pageTwoItems[0]!;
+    const built = scene({ findings: parsedPage(wireItems, 4) }, {}, undefined, 2);
     const base = recordsOf(built.pages);
     const detail = built.detail;
     function PagerHarness() {
       const [pageIndex, setPageIndex] = useState(0);
-      const items = pageIndex === 0 ? pageOne : [pageTwoItem];
+      const items = pageIndex === 0 ? wireItems : pageTwoWire;
       const records: RecordSections = {
         ...base,
-        findings: { ...base.findings, offset: pageIndex === 0 ? 0 : 3, page: page(items, 4) },
+        findings: { ...base.findings, offset: pageIndex === 0 ? 0 : 3, page: parsedPage(items, 4) },
       };
       return createElement(
         "div",
@@ -2070,21 +2124,21 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
     }
     const view = await mountView(createElement(PagerHarness));
     try {
-      // Default count is 2 open on page 1; uncheck openB so only openA stays selected.
+      // All 3 page-1 rows start selected; uncheck openB so openA + thirdC remain (2).
       await clickBox(view.win, boxFor(view.container, openB));
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
 
       const nextBtn = view.container.querySelector('[data-slot="test-next-page"]')!;
       await press(view.win, nextBtn);
       expect(boxesOf(view.container)).toHaveLength(1);
       expect(boxFor(view.container, pageTwoItem).checked).toBe(true);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
 
       await press(view.win, nextBtn);
-      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+      expect(buttonOf(view.container).textContent?.trim()).toBe("Copy Fix Prompt (3)");
       expect(boxFor(view.container, openA).checked).toBe(true);
       expect(boxFor(view.container, openB).checked).toBe(false);
-      expect(boxFor(view.container, resolvedC).checked).toBe(false);
+      expect(boxFor(view.container, thirdC).checked).toBe(true);
 
       await press(view.win, buttonOf(view.container));
       for (let i = 0; i < 6; i += 1) await act(async () => {});
@@ -2098,15 +2152,16 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
           number: detail.pull_request.number,
           headSha: detail.pull_request.head_sha,
         },
-        findings: [openA, pageTwoItem],
+        findings: [openA, thirdC, pageTwoItem],
         scope: "all",
+        includeNit: true,
         format: "markdown",
       });
       expect(textarea?.value).toBe(expected ?? "");
       expect(textarea?.value).toContain(openA.title);
+      expect(textarea?.value).toContain(thirdC.title);
       expect(textarea?.value).toContain(pageTwoItem.title);
       expect(textarea?.value).not.toContain(openB.title);
-      expect(textarea?.value).not.toContain(resolvedC.title);
     } finally {
       await view.unmount();
     }

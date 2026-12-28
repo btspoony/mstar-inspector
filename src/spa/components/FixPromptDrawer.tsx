@@ -134,10 +134,11 @@ export function FixPromptDrawer({
             pr: { owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.headSha ?? undefined },
             findings,
             scope: fixScope,
+            includeNit: selectedFindings !== undefined && fixScope === "all",
             format: fixFormat,
           })
         : null,
-    [status, findings, fixScope, fixFormat, pr.owner, pr.repo, pr.number, pr.headSha],
+    [status, findings, fixScope, fixFormat, selectedFindings, pr.owner, pr.repo, pr.number, pr.headSha],
   );
 
   const announceOutcome = (outcome: CopyOutcome): void => {

@@ -563,20 +563,22 @@ export function PullRequestDetail({
     };
   }, []);
   useEffect(() => {
-    // Capture phase: an open drawer/dialog consumes Esc itself before React
-    // can unmount its DOM, so Esc never bounces detail straight back to queue.
+    // Bubble phase: popup handlers (Select/listbox/Sheet) get Esc first, and
+    // an open popup keeps detail mounted even when it does not preventDefault.
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== "Escape" || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
       if (
-        document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="sheet-content"]') !== null
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [data-slot="sheet-content"], [role="listbox"], [data-slot="select-content"]',
+        ) !== null
       ) {
         return;
       }
       event.preventDefault();
       onBack();
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [onBack]);
   const current = currentDetailRead(read, prKey);
   const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
@@ -1048,7 +1050,7 @@ export function PullRequestDetailView({
   const selectedFindings = useMemo(
     () =>
       [...seenFindingsRef.current].flatMap(([key, finding]) =>
-        (selectionOverrides[key] ?? isOpenFinding(finding)) ? [finding] : [],
+        selectionOverrides[key] === false ? [] : [finding],
       ),
     [selectionOverrides, findingsItems],
   );
@@ -1400,7 +1402,7 @@ export function PullRequestDetailView({
                         {group.items.map(({ finding, index }, position) => {
                           const findingKey = `${finding.finding_id || "finding"}-${index}`;
                           const selectKey = findingSelectKey(finding, index);
-                          const selected = selectionOverrides[selectKey] ?? isOpenFinding(finding);
+                          const selected = selectionOverrides[selectKey] ?? true;
                           const open = openFindings[findingKey] ?? finding.severity === MUST_FIX_SEVERITY;
                           const location =
                             finding.file_path === ""
@@ -1426,7 +1428,7 @@ export function PullRequestDetailView({
                                   onChange={() => {
                                     setSelectionOverrides((previous) => ({
                                       ...previous,
-                                      [selectKey]: !(previous[selectKey] ?? isOpenFinding(finding)),
+                                      [selectKey]: !(previous[selectKey] ?? true),
                                     }));
                                   }}
                                 />
@@ -2076,10 +2078,4 @@ export function PullRequestDetailView({
 
 function findingSelectKey(finding: PullRequestFinding, index: number): string {
   return finding.finding_id !== "" ? finding.finding_id : `finding-${index}`;
-}
-
-function isOpenFinding(finding: PullRequestFinding): boolean {
-  if ("state" in finding) return finding.state === "open";
-  if ("status" in finding) return finding.status === "open";
-  return true;
 }

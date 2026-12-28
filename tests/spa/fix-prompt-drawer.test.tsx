@@ -155,11 +155,12 @@ describe("FixPromptDrawer contract", () => {
         },
         findings: s.pages.findings.items,
         scope: "all",
+        includeNit: true,
         format: "markdown",
       });
       expect(textarea?.value).toBe(expected ?? "");
       expect(textarea?.value).toContain(s.pages.findings.items[0]!.title);
-      expect(textarea?.value).not.toContain("Nit wording");
+      expect(textarea?.value).toContain(s.pages.findings.items[2]!.title);
       for (const url of urls) {
         expect(url.searchParams.get("limit")).toBe("50");
         expect(url.searchParams.has("severity")).toBe(false);
@@ -469,6 +470,7 @@ describe("FixPromptDrawer contract", () => {
           pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
           findings: chosen,
           scope,
+          includeNit: scope === "all",
           format,
         }) ?? "";
       expect(textareaOf(win)?.value).toBe(promptFor("all", "markdown"));
@@ -507,6 +509,35 @@ describe("FixPromptDrawer contract", () => {
       } finally {
         await second.unmount();
       }
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("selectedFindings scope=all includes selected nit items so prompt count matches Copy Fix Prompt (N)", async () => {
+    const chosen = [MIXED[0]!, MIXED[3]!]; // must-fix + nit
+    const { win, unmount } = await mountView(
+      createElement(FixPromptDrawer, {
+        open: true,
+        onOpenChange: () => {},
+        locale: "en",
+        pr: { owner: PR.owner, repo: PR.repo, number: PR.number, headSha: PR.headSha },
+        selectedFindings: chosen,
+      }),
+      { fetch: findingsFetch(MIXED, []) },
+    );
+    try {
+      await flush();
+      const text = textareaOf(win)?.value ?? "";
+      expect(emptyOf(win)).toBeNull();
+      expect(text).toContain("Must fix query");
+      expect(text).toContain("Nit wording");
+      expect(text).not.toContain("Should fix cookie");
+
+      await chooseOption(win, t("en", "pullRequests.fixPrompt.scopeLabel"), t("en", "pullRequests.fixPrompt.scopeShouldFix"));
+      const narrowed = textareaOf(win)?.value ?? "";
+      expect(narrowed).toContain("Must fix query");
+      expect(narrowed).not.toContain("Nit wording");
     } finally {
       await unmount();
     }

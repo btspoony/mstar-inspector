@@ -179,6 +179,57 @@ describe("Atelier Stream grouping (pure)", () => {
     expect(prQueueGroupOf({ ...SHIP, number: 9, state: "closed", latest_review: null })).toBe("done");
   });
 
+  test("merged/closed rows with a stale live lock always group into done and keep active/group counts consistent", async () => {
+    const lock = { state: "live" as const, head_sha: "stale-live-sha", acquired_at: NOW };
+    const mergedLive = row({
+      number: 70,
+      state: "merged",
+      title: "Merged with retained live lock",
+      reviewing: lock,
+      latest_review: { verdict: "Blocked", reviewed_at: NOW },
+    });
+    const closedLive = row({
+      number: 71,
+      state: "closed",
+      title: "Closed with retained live lock",
+      reviewing: lock,
+    });
+    expect(prQueueGroupOf(mergedLive)).toBe("done");
+    expect(prQueueGroupOf(closedLive)).toBe("done");
+
+    const rows = [LIVE, BLOCKED, SHIP, mergedLive, closedLive];
+    const { container, win, unmount } = await mountView(
+      createElement(PrQueueStream, renderStreamProps({ rows })),
+    );
+    try {
+      const count = (id: string) =>
+        container.querySelector(`[data-filter="${id}"] [data-slot="filter-count"]`)?.textContent;
+      expect(count("all")).toBe("5");
+      expect(count("active")).toBe("3");
+      expect(count("reviewing")).toBe("1");
+      expect(count("attention")).toBe("1");
+      expect(count("ready")).toBe("1");
+      expect(count("done")).toBe("2");
+      expect([...container.querySelectorAll("[data-group]")].map((s) => s.getAttribute("data-group"))).toEqual([
+        "reviewing",
+        "attention",
+        "ready",
+        "done",
+      ]);
+      for (const ended of [mergedLive, closedLive]) {
+        const els = container.querySelectorAll(`[data-row-key="${rowKey(ended)}"]`);
+        expect(els).toHaveLength(1);
+        expect(els[0]?.closest("[data-group]")?.getAttribute("data-group")).toBe("done");
+      }
+      await press(win, container.querySelector('[data-filter="reviewing"]'));
+      expect(rowKeys(container)).toEqual([rowKey(LIVE)]);
+      await press(win, container.querySelector('[data-filter="done"]'));
+      expect(rowKeys(container).sort()).toEqual([rowKey(mergedLive), rowKey(closedLive)].sort());
+    } finally {
+      await unmount();
+    }
+  });
+
   test("groupPrQueueRows orders Reviewing -> Attention -> Ready -> Done and drops empty groups", () => {
     const groups = groupPrQueueRows([SHIP, MERGED_NEEDS_FIXES, BLOCKED, CLOSED_FAILURES, LIVE, NEEDS_FIXES, EMPTY_VERDICT]);
     expect(groups.map((g) => g.id)).toEqual(["reviewing", "attention", "ready", "done"]);
@@ -610,12 +661,20 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       // Severity: non-zero dot + pure digit only, never 0; all-zero renders quiet —.
       const sevBlocked = rowEl(BLOCKED).querySelector('[data-slot="queue-severity"]') as HTMLElement;
       const sevItems = [...sevBlocked.querySelectorAll<HTMLElement>("[data-severity]")];
-      expect(sevItems.map((el) => el.getAttribute("data-severity"))).toEqual(["must_fix", "should_fix", "nit"]);
+      expect(sevItems.map((el) => el.getAttribute("data-severity"))).toEqual([
+        "must_fix",
+        "should_fix",
+        "may_fix",
+        "nit",
+      ]);
+      expect(sevItems.map((el) => el.textContent?.trim())).toEqual(["2", "1", "4", "1"]);
       for (const item of sevItems) {
         expect(item.textContent ?? "").toMatch(/^\d+$/);
         expect(item.querySelector("i, svg, span")).not.toBeNull();
       }
       expect(sevItems[0]?.title).toBe(t("en", "pullRequests.severityMustFix"));
+      expect(sevItems[2]?.title).toBe(t("en", "pullRequests.severityMayFix"));
+      expect(sevItems[2]?.querySelector("span")?.className).toContain("bg-(--chart-6-mark)");
       expect(sevBlocked.textContent).not.toContain("must");
 
       const sevPartial = rowEl(partialSeverity).querySelector('[data-slot="queue-severity"]') as HTMLElement;
@@ -637,6 +696,42 @@ describe("Atelier Stream keyboard triage and field honesty", () => {
       expect(container.querySelector('[data-column="reviewing"]')).toBeNull();
       expect(container.textContent).not.toContain("must 0");
       expect(container.textContent).not.toContain("$");
+    });
+  });
+
+  test("may_fix-only rows render purple dot + digit (never —) and four-class rows keep must/should/may/nit order", () => {
+    const mayOnly = row({
+      number: 74,
+      title: "May fix only",
+      latest_review: {
+        verdict: "ship it",
+        reviewed_at: NOW,
+        severity_counts: { must_fix: 0, should_fix: 0, may_fix: 4, nit: 0 },
+      },
+    });
+    const markup = renderToStaticMarkup(
+      createElement(PrQueueStream, renderStreamProps({ rows: [mayOnly, BLOCKED] })),
+    );
+    return withMarkup(markup, (container) => {
+      const mayEl = container.querySelector(`[data-row-key="${rowKey(mayOnly)}"]`) as HTMLElement;
+      const sevMay = mayEl.querySelector('[data-slot="queue-severity"]') as HTMLElement;
+      const mayItems = [...sevMay.querySelectorAll<HTMLElement>("[data-severity]")];
+      expect(mayItems).toHaveLength(1);
+      expect(mayItems[0]?.getAttribute("data-severity")).toBe("may_fix");
+      expect(mayItems[0]?.textContent?.trim()).toBe("4");
+      expect(mayItems[0]?.title).toBe(t("en", "pullRequests.severityMayFix"));
+      expect(mayItems[0]?.querySelector("span")?.className).toContain("bg-(--chart-6-mark)");
+      expect(sevMay.textContent).not.toContain("—");
+
+      const sevBlocked = container
+        .querySelector(`[data-row-key="${rowKey(BLOCKED)}"]`)!
+        .querySelectorAll("[data-severity]");
+      expect([...sevBlocked].map((el) => el.getAttribute("data-severity"))).toEqual([
+        "must_fix",
+        "should_fix",
+        "may_fix",
+        "nit",
+      ]);
     });
   });
 
@@ -726,8 +821,8 @@ describe("PullRequestRow optional latest_review fields", () => {
       const severity = rowEl?.querySelector('[data-slot="queue-severity"]') as HTMLElement;
       expect(severity).not.toBeNull();
       const items = [...severity.querySelectorAll("[data-severity]")];
-      expect(items.map((el) => el.getAttribute("data-severity"))).toEqual(["must_fix", "nit"]);
-      expect(items.map((el) => el.textContent)).toEqual(["2", "1"]);
+      expect(items.map((el) => el.getAttribute("data-severity"))).toEqual(["must_fix", "may_fix", "nit"]);
+      expect(items.map((el) => el.textContent)).toEqual(["2", "3", "1"]);
     } finally {
       await unmount();
     }

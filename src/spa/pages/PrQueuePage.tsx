@@ -200,15 +200,17 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
           </div>
         )
       ) : null}
-      <AppPullRequestsTab
-        locale={locale}
-        scope={{ kind: "workspace" }}
-        search={search}
-        onSearch={onSearch}
-        deploymentMode={boot.deploymentMode}
-        planId={membership?.planId ?? null}
-        canManage={canManage}
-      />
+      {search.pr === "" && repoCount === 0 ? null : (
+        <AppPullRequestsTab
+          locale={locale}
+          scope={{ kind: "workspace" }}
+          search={search}
+          onSearch={onSearch}
+          deploymentMode={boot.deploymentMode}
+          planId={membership?.planId ?? null}
+          canManage={canManage}
+        />
+      )}
     </div>
   );
 }
