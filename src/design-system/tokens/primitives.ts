@@ -33,8 +33,8 @@ const survivorDark = {
   "gray-900": "#c9ced8",
   "gray-1000": "#f5f1e8",
 
-  "gray-alpha-400": "#f5f1e824",
-  "gray-alpha-500": "#f5f1e836",
+  "gray-alpha-400": "#2e3f57",
+  "gray-alpha-500": "#3d5270",
 
   "brand-600": "#c9ced8",
   "brand-700": "#bdb6ee",
@@ -65,7 +65,7 @@ type SurvivorColors = Readonly<Record<SurvivorStep, string>>;
 const survivorLight: SurvivorColors = {
   "background-100": "#f6f3ec",
   "background-200": "#fffdf8",
-  "background-300": "#f2ede3",
+  "background-300": "#ece7dc",
 
   "gray-200": "#e3ddd0",
   "gray-600": "#4a5463",
@@ -73,8 +73,8 @@ const survivorLight: SurvivorColors = {
   "gray-900": "#34445a",
   "gray-1000": "#13233a",
 
-  "gray-alpha-400": "#13233a24",
-  "gray-alpha-500": "#13233a36",
+  "gray-alpha-400": "#ccc4b3",
+  "gray-alpha-500": "#b3aa96",
 
   "brand-600": "#34445a",
   "brand-700": "#474889",

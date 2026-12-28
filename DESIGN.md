@@ -1,7 +1,7 @@
 ---
-version: "0.7"
+version: "0.8"
 name: mstar-inspector Console
-description: "Dawn Brass dual-theme design system for the mstar-inspector developer dashboard. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.7 migrates the palette and semantic tokens to Dawn Brass on the generated fixture: the D14 band-rule palette (the 26 surviving steps, recolored from the 17-role dual-theme table), a 130-token semantic layer (51 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively, and a component layer composed from it. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
+description: "Dawn Brass v0.8 dual-theme design system for the mstar-inspector developer dashboard, aligned with inspector.mstar.page. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a deep recessed well plane (surface-recessed), solid slate and warm-stone hairlines, a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.8 retunes the surface ladder, opaque hairline ladder and six harmonious chart fills (all distinct from chart marks, >=4.01:1 on page/card/inset) while keeping the D14 26-survivor palette and the 131-token semantic layer (52 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
 
 # Runtime default = dark. Top-level colors: mirrors themes.dark.colors so
 # {colors.X} component refs resolve to the console default. Light values
@@ -19,8 +19,8 @@ colors:
   gray-700: "#a3aec0"
   gray-900: "#c9ced8"
   gray-1000: "#f5f1e8"
-  gray-alpha-400: "#f5f1e824"
-  gray-alpha-500: "#f5f1e836"
+  gray-alpha-400: "#2e3f57"
+  gray-alpha-500: "#3d5270"
   brand-600: "#c9ced8"
   brand-700: "#bdb6ee"
   blue-700: "#ada3f5"
@@ -38,22 +38,23 @@ colors:
   green-800: "#6fddb4"
   purple-700: "#c4b5fd"
   # semantic — surfaces
+  surface-recessed: "#08101c"
   surface-page: "#0b1524"
   surface-shell: "#111d2f"
   surface-raised: "#17263b"
-  surface-card: "#17263b"
+  surface-card: "#111d2f"
   surface-inset: "#1e2e45"
   surface-overlay: "#20324b"
   surface-scrim: "#0b1524ad"
-  border-subtle: "#f5f1e814"
-  border-default: "#f5f1e824"
-  border-strong: "#f5f1e836"
+  border-subtle: "#1f3046"
+  border-default: "#2e3f57"
+  border-strong: "#3d5270"
   text-primary: "#f5f1e8"
   text-secondary: "#c9ced8"
   text-muted: "#a3aec0"
   text-faint: "#a3aec0"
   tone-neutral-bg: "#1e2e45"
-  tone-neutral-border: "#f5f1e824"
+  tone-neutral-border: "#2e3f57"
   tone-neutral-fg: "#c9ced8"
   tone-neutral-solid: "#a3aec0"
   tone-accent-bg: "#24213f"
@@ -72,12 +73,12 @@ colors:
   tone-danger-border: "#7a3a45"
   tone-danger-fg: "#ff8f9c"
   tone-danger-solid: "#ff8f9c"
-  chart-1: "#c9ced8"
-  chart-2: "#16a34a"
-  chart-3: "#d97706"
-  chart-4: "#e63946"
-  chart-5: "#4a8fd4"
-  chart-6: "#a855f7"
+  chart-1: "#b8b1eb"
+  chart-2: "#52cfa3"
+  chart-3: "#ebb065"
+  chart-4: "#f07b8a"
+  chart-5: "#7aa2f7"
+  chart-6: "#b794f4"
   chart-1-mark: "#bdb6ee"
   chart-2-mark: "#6fddb4"
   chart-3-mark: "#ffb86a"
@@ -111,8 +112,8 @@ themes:
       gray-700: "#a3aec0"
       gray-900: "#c9ced8"
       gray-1000: "#f5f1e8"
-      gray-alpha-400: "#f5f1e824"
-      gray-alpha-500: "#f5f1e836"
+      gray-alpha-400: "#2e3f57"
+      gray-alpha-500: "#3d5270"
       brand-600: "#c9ced8"
       brand-700: "#bdb6ee"
       blue-700: "#ada3f5"
@@ -130,22 +131,23 @@ themes:
       green-800: "#6fddb4"
       purple-700: "#c4b5fd"
       # semantic — surfaces
+      surface-recessed: "#08101c"
       surface-page: "#0b1524"
       surface-shell: "#111d2f"
       surface-raised: "#17263b"
-      surface-card: "#17263b"
+      surface-card: "#111d2f"
       surface-inset: "#1e2e45"
       surface-overlay: "#20324b"
       surface-scrim: "#0b1524ad"
-      border-subtle: "#f5f1e814"
-      border-default: "#f5f1e824"
-      border-strong: "#f5f1e836"
+      border-subtle: "#1f3046"
+      border-default: "#2e3f57"
+      border-strong: "#3d5270"
       text-primary: "#f5f1e8"
       text-secondary: "#c9ced8"
       text-muted: "#a3aec0"
       text-faint: "#a3aec0"
       tone-neutral-bg: "#1e2e45"
-      tone-neutral-border: "#f5f1e824"
+      tone-neutral-border: "#2e3f57"
       tone-neutral-fg: "#c9ced8"
       tone-neutral-solid: "#a3aec0"
       tone-accent-bg: "#24213f"
@@ -164,12 +166,12 @@ themes:
       tone-danger-border: "#7a3a45"
       tone-danger-fg: "#ff8f9c"
       tone-danger-solid: "#ff8f9c"
-      chart-1: "#c9ced8"
-      chart-2: "#16a34a"
-      chart-3: "#d97706"
-      chart-4: "#e63946"
-      chart-5: "#4a8fd4"
-      chart-6: "#a855f7"
+      chart-1: "#b8b1eb"
+      chart-2: "#52cfa3"
+      chart-3: "#ebb065"
+      chart-4: "#f07b8a"
+      chart-5: "#7aa2f7"
+      chart-6: "#b794f4"
       chart-1-mark: "#bdb6ee"
       chart-2-mark: "#6fddb4"
       chart-3-mark: "#ffb86a"
@@ -186,14 +188,14 @@ themes:
       # survivor — surface planes (Dawn Brass alabaster ladder)
       background-100: "#f6f3ec"
       background-200: "#fffdf8"
-      background-300: "#f2ede3"
+      background-300: "#ece7dc"
       gray-200: "#e3ddd0"
       gray-600: "#4a5463"
       gray-700: "#4a5463"
       gray-900: "#34445a"
       gray-1000: "#13233a"
-      gray-alpha-400: "#13233a24"
-      gray-alpha-500: "#13233a36"
+      gray-alpha-400: "#ccc4b3"
+      gray-alpha-500: "#b3aa96"
       brand-600: "#34445a"
       brand-700: "#474889"
       blue-700: "#4f4fa8"
@@ -211,22 +213,23 @@ themes:
       green-800: "#00654a"
       purple-700: "#6d4fa8"
       # semantic — surfaces
+      surface-recessed: "#eae4d8"
       surface-page: "#f6f3ec"
-      surface-shell: "#ece7dc"
+      surface-shell: "#efeae0"
       surface-raised: "#fffdf8"
       surface-card: "#fffdf8"
       surface-inset: "#e3ddd0"
-      surface-overlay: "#f2ede3"
+      surface-overlay: "#ece7dc"
       surface-scrim: "#13233a52"
-      border-subtle: "#13233a0f"
-      border-default: "#13233a24"
-      border-strong: "#13233a36"
+      border-subtle: "#ddd6c7"
+      border-default: "#ccc4b3"
+      border-strong: "#b3aa96"
       text-primary: "#13233a"
       text-secondary: "#34445a"
       text-muted: "#4a5463"
       text-faint: "#4a5463"
       tone-neutral-bg: "#e3ddd0"
-      tone-neutral-border: "#13233a24"
+      tone-neutral-border: "#ccc4b3"
       tone-neutral-fg: "#4a5463"
       tone-neutral-solid: "#4a5463"
       tone-accent-bg: "#ecebf7"
@@ -245,12 +248,12 @@ themes:
       tone-danger-border: "#e3a6b0"
       tone-danger-fg: "#a82239"
       tone-danger-solid: "#a82239"
-      chart-1: "#34445a"
-      chart-2: "#15803d"
-      chart-3: "#b45309"
-      chart-4: "#e63946"
-      chart-5: "#2563a8"
-      chart-6: "#9333ea"
+      chart-1: "#3d3f7d"
+      chart-2: "#0f7256"
+      chart-3: "#9a5b08"
+      chart-4: "#b92b43"
+      chart-5: "#2e5fa8"
+      chart-6: "#5b3e96"
       chart-1-mark: "#474889"
       chart-2-mark: "#00654a"
       chart-3-mark: "#764e00"
@@ -494,12 +497,15 @@ accent, and the two-tier radius — never by sacrificing density, scannability,
 or dual-theme legibility. The audience is the operator who deployed the
 inspector — not a marketing surface.
 
-**v0.7** migrates this document and the token source from Deep Navy + Gold to
-Dawn Brass onto the generated fixture. The palette keeps the D14 band-rule
-reduction's 26 surviving step names (recolored from the 17-role dual-theme
-table), the semantic layer is the vocabulary every component consumes, and this
-file states what the machine truth already holds: where the two disagree, the
-fixture wins and this document is wrong.
+**v0.7** migrated this document and the token source from Deep Navy + Gold to
+Dawn Brass onto the generated fixture. **v0.8** aligns the console with
+`inspector.mstar.page` Dawn Brass v0.8: a deeper `surface-recessed` well plane,
+dark `surface-card` settled on the shell slate (`#111d2f`), opaque slate and
+warm-stone hairlines in place of milky alpha edges, and a harmonious 6-slot
+chart palette distinct from every mark. The palette keeps the D14 band-rule
+reduction's 26 surviving step names, the semantic layer is the vocabulary every
+component consumes, and this file states what the machine truth already holds:
+where the two disagree, the fixture wins and this document is wrong.
 
 ## Upstream direction — baseline → tokens → fixture → this document
 
@@ -638,7 +644,7 @@ one file under `themes:`.
 | Layer | Count | Contains | May reference |
 |-------|-------|----------|---------------|
 | primitive | 32 | 26 palette steps, 2 font stacks, 4 breakpoints | nothing — raw values only |
-| semantic | 130 | 51 colour tokens, 5 control/row heights, 3 radii, 9 spacing steps, 55 typography properties, 5 motion values, 2 shadows | the primitive layer |
+| semantic | 131 | 52 colour tokens, 5 control/row heights, 3 radii, 9 spacing steps, 55 typography properties, 5 motion values, 2 shadows | the primitive layer |
 | component | 33 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the monochrome solid hover step: `#c9ced8` in dark, `#34445a` in light, distinct from the ivory/midnight `tone-accent-solid` fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md`, `field-padding`) are literals, not tokens |
 
 The boundary rule is a **fact** of the tree as of 2026-11-01 (the console
@@ -679,12 +685,12 @@ survivors; survivors decide the palette:
 |------|------|
 | Surface planes | the neutral solids ladder: `background-100/200/300`, `gray-200` |
 | Text | `gray-600` (faint) → `gray-700` (muted) → `gray-900` (secondary) → `gray-1000` (primary) |
-| Hairlines | `gray-alpha-400/500` plus the literal subtle edge `border-subtle` |
+| Hairlines | `gray-alpha-400/500` (solid slate/warm stone in v0.8: `#2e3f57` / `#ccc4b3` at 400, `#3d5270` / `#b3aa96` at 500; D14 step names kept) plus the literal subtle edge `border-subtle` |
 | Tone background | the family 100 step |
 | Tone border | the family 300–400 band |
 | Tone foreground | family 700 in dark; 700–800 in light where 700 fails 4.5:1 on the tone background — `green-800` is the one survivor kept for exactly this pair (in Dawn Brass it carries the same `#00654a` as light `green-700`) |
 | Tone solid | family 700; light may take the 600 step (`amber-600`) — except the monochrome accent solid (`#ede5d3` / `#13233a`), which is the approved literal CTA fill |
-| Chart slot | a closed pair: fill = the large-area fill (`chart-4` is the theme-fixed literal `#e63946`; dark `chart-1` references `brand-600` `#c9ced8`, light `chart-1` is the accessible slate literal `#34445a`, and the remaining fills carry per-theme literals that clear 3:1 on page, card and inset), mark = the family 700 step |
+| Chart slot | a closed pair: fill = a per-theme calibrated literal for large-area fills and swatches (six harmonious hues, every one ≥4.01:1 at 2-dp rounding on page, card and inset in v0.8, zero theme-fixed slots), mark = the family 700 step (strictly distinct from every fill in its theme) |
 
 **Survivors (26):** `background-100/200/300`; `gray-200/600/700/900/1000`;
 `gray-alpha-400/500`; `brand-600/700`; `blue-700`; `red-100/400/700`;
@@ -698,7 +704,10 @@ In v0.7 `brand-600` carries the monochrome solid hover step (`#c9ced8` dark /
 (`#bdb6ee` / `#474889`); the neutral ladder carries midnight navy in dark and
 warm alabaster in light; `blue-700` carries the focus role (`#ada3f5` /
 `#4f4fa8`), and the brass `star` role lives in `brand-mark-gold` (`#ebcb84` /
-`#946a1c`) alone.
+`#946a1c`) alone. In v0.8 `gray-alpha-400/500` keep their survivor names but
+carry opaque hairline solids (`#2e3f57` / `#ccc4b3` and `#3d5270` / `#b3aa96`),
+so `border-default` and `border-strong` paint solid slate or warm stone instead
+of ivory or navy alpha washes.
 
 Every removed step recorded the D14 zero-reference search before it left
 (`grep -rnF "(--<step>)" src tests scripts` and the declaration-site search
@@ -745,14 +754,14 @@ loophole.
 
 A semantic colour references a primitive step when its value equals that step
 in that theme; otherwise it carries the **approved literal** — never a nearby
-step re-snapped to fit. The literals include `surface-shell`, `surface-scrim`,
+step re-snapped to fit. The literals include `surface-recessed`, dark `surface-card`, `surface-shell`, `surface-scrim`,
 `border-subtle`, the accent tone faces (`tone-accent-bg`, `tone-accent-border`
-and the monochrome `tone-accent-solid`), most chart fills and the brand-mark
+and the monochrome `tone-accent-solid`), all chart fills and the brand-mark
 tokens. Carve-outs keep the rule honest:
 
-- **Chart fills mix links and literals by slot.** Dark `chart-1` links to
-  `brand-600` (`#c9ced8`); light `chart-1` (`#34445a`) and the calibrated slot
-  fills are literals — see the chart split section below.
+- **Chart fills are all literals in v0.8.** Every `chart-1..6` fill is a per-theme
+  calibrated literal, while every `chart-*-mark` stays linked to its family 700
+  step — see the chart split section below.
 - **`on-brand` is a per-theme label face**, not a palette reference: midnight
   ink `#0b1524` on the ivory dark `tone-accent-solid` (`#ede5d3`) and warm
   white `#faf7f0` on the midnight light `tone-accent-solid` (`#13233a`). Its
@@ -774,16 +783,28 @@ tokens. Carve-outs keep the rule honest:
 
 ### Surfaces
 
-`surface-page` (the canvas) → `surface-shell` (the nav band) →
-`surface-raised` / `surface-card` (dark `#17263b`, light `#fffdf8`) →
-`surface-overlay` (a derived elevation and hover step: dark `#20324b`, light
-`#f2ede3`, kept distinct from `surface-raised` so secondary-button hover and
-overlay states remain visible) → `surface-inset` (wells, inputs-in-card, quiet
-rows: dark `#1e2e45`, light `#e3ddd0`). Dark steps the planes apart with
-midnight navy (`#0b1524` → `#111d2f` → `#17263b` → `#20324b` → `#1e2e45`);
-light steps them with warm alabaster (`#f6f3ec` → `#ece7dc` → `#fffdf8` →
-`#f2ede3` → `#e3ddd0`), where the raised plane is brighter than the page — a
-card reads by its hairline, radius and brighter fill, not by elevation.
+- `surface-recessed` — the sunken well plane (code wells, finding `fix` wells,
+  `ScoreGateBar` gate tracks): dark `#08101c`, light `#eae4d8`. In dark it drops
+  below `surface-page` (`#0b1524`) for deep-cut wells; in light it is a warm
+  recessed stone reserved for sunken wells and tracks, distinct from the page
+  canvas and the brighter `#fffdf8` card plane.
+- `surface-page` (the canvas: dark `#0b1524`, light `#f6f3ec`) →
+  `surface-shell` (sidebar and topbar band: dark `#111d2f`, light `#efeae0`).
+- `surface-card` (bounded data/chart cards, summary cards: dark `#111d2f` on
+  the shell slate, light `#fffdf8`) and `surface-raised` (popovers, `⌘K` panel,
+  floating rows: dark `#17263b`, light `#fffdf8`). Dark cards deliberately share
+  the shell slate so bounded blocks read by their hairline, radius and content
+  rather than a milky elevated wash; `surface-overlay` (secondary hover and
+  overlay step: dark `#20324b`, light `#ece7dc`) stays distinct from both
+  `surface-card` and `surface-raised` so hover and overlay states remain visible.
+- `surface-inset` — inner input wells, secondary capsules and quiet rows: dark
+  `#1e2e45`, light `#e3ddd0`.
+
+Container grammar (Goal Contract §3.3): unframed Atelier hairline sections are
+the default for top-level groups and settings rows; `1px solid border-subtle`
+(or `border-default` for emphasis) on `surface-card` is reserved for data
+charts, code wells, summary cards, dialogs and onboarding cards — never stacked
+two or three bordered frames deep.
 
 `surface-scrim` is not a plane but the veil under an overlay: a midnight navy veil
 (`#0b1524ad`) in dark and a midnight-navy-tinted veil (`#13233a52`) in light. It is one
@@ -794,18 +815,21 @@ never a literal.
 
 ### Borders
 
-`border-subtle` (dividers inside a surface) → `border-default` (the standard
-hairline) → `border-strong` (emphasis edges, secondary-button outline). Dark
-wears the ivory alpha ladder (`#f5f1e8`: `#f5f1e814`, `#f5f1e824`,
-`#f5f1e836`); light tints the alphas with the midnight `#13233a` base
-(`#13233a0f`, `#13233a24`, `#13233a36`) so hairlines sit quietly inside the
-palette.
+`border-subtle` (dividers inside a surface: dark `#1f3046`, light `#ddd6c7`) →
+`border-default` (the standard hairline: dark `#2e3f57`, light `#ccc4b3`) →
+`border-strong` (emphasis edges, secondary-button outline: dark `#3d5270`,
+light `#b3aa96`). In v0.8 all three are **opaque solid steps**, never alpha
+washes: dark hairlines are solid midnight slate that stay crisp on `#111d2f`
+cards without the milky haze of ivory alpha, and light hairlines are solid warm
+stone (`#ddd6c7` → `#ccc4b3` → `#b3aa96`) on warm alabaster planes. `border-default`
+and `border-strong` still reference `gray-alpha-400/500`, whose D14 survivor
+names are kept even though their values are now opaque solids.
 
 ### Text ladder
 
 `text-primary` → `text-secondary` → `text-muted` → `text-faint`. Faint is the
 quietest step of the ladder (timestamps, placeholders, disabled labels) and
-meets WCAG AA ≥4.5:1 in both themes on `surface-card` (6.81 dark, 7.54 light),
+meets WCAG AA ≥4.5:1 in both themes on `surface-card` (7.55 dark, 7.54 light),
 `surface-page` (8.17 / 6.92) and `surface-inset` (6.12 / 5.67) — see Appendix A.
 In Dawn Brass `text-muted` and `text-faint` resolve to the same role in both
 themes, so the last two steps are equal by value and distinguished by hierarchy
@@ -846,27 +870,35 @@ paint and the legend swatch so the legend always matches the bars.
 `chart-{1..6}-mark` is the family 700 **mark** face declared in the token
 layer for future emphasis or stroke faces, not the current legend swatch.
 
-In v0.7 only `chart-4` (`#e63946`) is theme-fixed across dark and light. Dark
-`chart-1` follows `brand-600` (`#c9ced8`), while light `chart-1` is the
-accessible slate literal `#34445a` (the light `#c9ced8` fill would not clear
-3:1 on light's pale planes). Dark and light `chart-5` also split (`#4a8fd4` vs
-`#2563a8`), as do dark `chart-2` (`#16a34a`) / `chart-3` (`#d97706`) against
-their lighter counterparts (`#15803d` / `#b45309`), so every fill clears the
-non-text bar on every backdrop.
+In v0.8 all twelve chart fills are per-theme calibrated **literals** — zero
+theme-fixed slots (dark and light `chart-1..6` differ in all six slots) and
+zero links to `brand-600` or other palette steps on fills, so a palette step
+retune never moves a chart series. Marks stay linked to family 700.
 
-No chart slot shares a fill with its mark in either theme: every
-`chart-{1..6}` differs from its `chart-{1..6}-mark` in both themes. The
-literal fills are not linked to palette steps — a later change to a palette
-step must not move a chart slot.
+| Slot | Dark fill | Light fill | Semantic role |
+|------|-----------|------------|---------------|
+| `chart-1` | `#b8b1eb` | `#3d3f7d` | primary series / estimated cost (USD) / input tokens — twilight lavender / deep indigo |
+| `chart-2` | `#52cfa3` | `#0f7256` | pass / cache read / resolved — mint emerald |
+| `chart-3` | `#ebb065` | `#9a5b08` | suggest-fix / output tokens / findings — warm amber ochre |
+| `chart-4` | `#f07b8a` | `#b92b43` | must-fix / high severity — restrained coral rose (`#e63946` alarm red retired) |
+| `chart-5` | `#7aa2f7` | `#2e5fa8` | review count / cache write — periwinkle blue |
+| `chart-6` | `#b794f4` | `#5b3e96` | nit / optional improvement — soft violet |
 
-Dark `chart-5` is `#4a8fd4`, lifted above the shared `#2563a8` so blue clears
-the 3:1 bar with margin on the dark navy raised planes (5.380:1 on page,
-4.482:1 on card, 4.028:1 on inset); light keeps `#2563a8` (5.527:1 on page,
-6.025:1 on card, 4.526:1 on inset). The gate's `fills → surfaces` link
-(`CHART_PAIRS`) measures every one of the six fills on `surface-page`,
-`surface-card` and `surface-inset` in **both** themes (36 pairings), so a
-retune that erodes a margin below 3:1 on any declared plane fails the gate
-instead of passing silently.
+Rationale: v0.7's fills (grey `brand-600` `#c9ced8` for dark `chart-1`, harsh
+signal red `#e63946` for `chart-4` in both themes) read either as uncoloured
+chrome or as an alarming error wall on a cost chart. v0.8 gives `chart-1` the
+twilight lavender family (and insights `costSeries` moves to `slot: 1`), retunes
+`chart-4` to a restrained coral rose that still reads as the highest-severity
+slot beside amber `chart-3`, and spaces all six hues so adjacent series stay
+separable without neon saturation.
+
+Every fill is strictly distinct from **every** `chart-{1..6}-mark` in its theme
+(not merely from its own slot's mark). The gate's `fills → surfaces` link
+(`CHART_PAIRS`, `CHART_CONTRAST_MIN` = 3) measures every one of the six fills on
+`surface-page`, `surface-card` and `surface-inset` in **both** themes (36
+pairings). On top of that 3:1 gate bar, v0.8 holds all 36 pairings at **≥4.01:1
+(2-dp rounded)** — the tightest pair is light `chart-3` on `surface-inset` at
+4.006:1 (4.01 at 2 dp), comfortably above WCAG 1.4.11's 3:1 non-text floor.
 
 ## The ops surface variant (D15)
 
@@ -928,16 +960,17 @@ that differ by more than value:
   accent solid is labelled with `on-brand` (see Appendix A).
 - **`surface-card` lifts off the page**: light `surface-page` is warm alabaster
   `#f6f3ec`, `surface-card` / `surface-raised` are `#fffdf8`, `surface-overlay`
-  is the derived elevation/hover step `#f2ede3`, `surface-shell` is `#ece7dc`,
-  and `surface-inset` is `#e3ddd0`. A card reads by its hairline, radius and
-  brighter fill rather than by elevation.
+  is the derived elevation/hover step `#ece7dc`, `surface-shell` is `#efeae0`,
+  `surface-recessed` is the sunken well plane `#eae4d8`, and `surface-inset` is
+  `#e3ddd0`. A card reads by its hairline, radius and brighter fill rather than
+  by elevation.
 - **Brand mark tokens follow the theme**: `brand-mark-navy` is `#0b1524` and
   `brand-mark-gold` is `#946a1c` in light (dark `#111d2f` / `#ebcb84`),
   keeping brass confined to the star mark.
-- **Charts**: only `chart-4` (`#e63946`) is theme-fixed; light `chart-1`
-  (`#34445a`), `chart-2` (`#15803d`) and `chart-3` (`#b45309`) carry calibrated
-  literals, and no fill shares a colour with its mark (see the chart split
-  above).
+- **Charts**: light fills are deep, ink-rich literals (`#3d3f7d`, `#0f7256`,
+  `#9a5b08`, `#b92b43`, `#2e5fa8`, `#5b3e96`) calibrated for pale warm planes,
+  so every fill clears ≥4.01:1 (2-dp rounded) on page, card and inset and none
+  shares a colour with a mark (see the chart split above).
 
 ## Typography
 
@@ -1614,35 +1647,36 @@ face (all tone fg pairs ≥5.67), and the accent solid's real label is `on-brand
 
 | Mark | Dark | Light | Disposition |
 |------|------|-------|-------------|
-| `chart-1-mark` | 8.05 | 8.08 | passes |
-| `chart-2-mark` | 9.21 | 6.98 | passes |
-| `chart-3-mark` | 8.95 | 7.22 | passes |
-| `chart-4-mark` | 7.02 | 7.00 | passes |
-| `chart-5-mark` | 6.78 | 6.85 | passes |
-| `chart-6-mark` | 8.26 | 6.20 | passes |
+| `chart-1-mark` | 8.94 | 8.08 | passes |
+| `chart-2-mark` | 10.22 | 6.98 | passes |
+| `chart-3-mark` | 9.93 | 7.22 | passes |
+| `chart-4-mark` | 7.79 | 7.00 | passes |
+| `chart-5-mark` | 7.52 | 6.85 | passes |
+| `chart-6-mark` | 9.17 | 6.20 | passes |
 
-### Chart fills vs surfaces (page / card / inset, non-text bar ≥ 3:1)
+### Chart fills vs surfaces (page / card / inset, non-text bar ≥ 3:1 gate, v0.8 ≥ 4.01:1 at 2 dp)
 
 Measured by `chartFillContrast` over all 36 `CHART_PAIRS` pairings — every
-fill clears 3:1 on every plane in both themes:
+fill clears 3:1 on every plane in both themes, and every 2-dp-rounded ratio is
+≥ 4.01 (minimum: light `chart-3` on `surface-inset`, 4.006 unrounded):
 
 | Fill | Dark page / card / inset | Light page / card / inset |
 |------|--------------------------|---------------------------|
-| `chart-1` | 11.599 / 9.662 / 8.684 | 8.937 / 9.742 / 7.319 |
-| `chart-2` | 5.555 / 4.628 / 4.159 | 4.526 / 4.934 / 3.707 |
-| `chart-3` | 5.747 / 4.788 / 4.303 | 4.531 / 4.940 / 3.711 |
-| `chart-4` | 4.393 / 3.659 / 3.289 | 3.761 / 4.100 / 3.080 |
-| `chart-5` | 5.380 / 4.482 / 4.028 | 5.527 / 6.025 / 4.526 |
-| `chart-6` | 4.627 / 3.855 / 3.465 | 4.856 / 5.294 / 3.977 |
+| `chart-1` | 9.178 / 8.485 / 6.871 | 8.592 / 9.366 / 7.037 |
+| `chart-2` | 9.427 / 8.716 / 7.058 | 5.321 / 5.800 / 4.357 |
+| `chart-3` | 9.530 / 8.810 / 7.135 | 4.892 / 5.332 / 4.006 |
+| `chart-4` | 6.892 / 6.372 / 5.160 | 5.431 / 5.920 / 4.448 |
+| `chart-5` | 7.270 / 6.721 / 5.443 | 5.710 / 6.225 / 4.677 |
+| `chart-6` | 7.459 / 6.896 / 5.585 | 7.361 / 8.025 / 6.029 |
 
 ### Text ladder vs `surface-card` (page in parentheses; text bar)
 
 | Token | Dark | Light | Disposition |
 |-------|------|-------|-------------|
-| `text-primary` | 13.53 (16.24) | 15.54 (14.26) | passes |
-| `text-secondary` | 9.66 (11.60) | 9.74 (8.94) | passes |
-| `text-muted` | 6.81 (8.17) | 7.54 (6.92) | passes |
-| `text-faint` | 6.81 (8.17) | 7.54 (6.92) | passes AA in both themes — also 6.12 on dark inset and 5.67 on light inset; tertiary marks by hierarchy, no longer a contrast exception |
+| `text-primary` | 15.02 (16.24) | 15.54 (14.26) | passes |
+| `text-secondary` | 10.72 (11.60) | 9.74 (8.94) | passes |
+| `text-muted` | 7.55 (8.17) | 7.54 (6.92) | passes |
+| `text-faint` | 7.55 (8.17) | 7.54 (6.92) | passes AA in both themes — also 6.12 on dark inset and 5.67 on light inset; tertiary marks by hierarchy, no longer a contrast exception |
 
 In Dawn Brass `text-muted` and `text-faint` resolve to the same role in both
 themes, so their ratios match. Light `surface-card` is `#fffdf8` and
@@ -1667,4 +1701,4 @@ belonged to the pre-v0.6 direction (AD-571). v0.6 replaced them with Deep Navy
 <!-- LEVEL3_PLACEHOLDER: DESIGN.dark.md dual-file parity remains the only
 unimplemented Level 3 item (intentionally deferred — themes live in one
 file). Elevation, Motion, Shapes, and Voice & Content are in place as of
-v0.7. See mstar-design-md completeness-checklist § Level 3. -->
+v0.8. See mstar-design-md completeness-checklist § Level 3. -->

@@ -95,10 +95,10 @@ describe("theme parity", () => {
     expect(light?.component).toEqual(dark?.component);
   });
 
-  test("the r3 semantic vocabulary is present verbatim", () => {
+  test("the semantic vocabulary including surface-recessed is present verbatim", () => {
     const semantic = new Set(tokenNames().semantic);
     const expected = [
-      ...["page", "shell", "raised", "card", "inset", "overlay"].map((n) => `surface-${n}`),
+      ...["recessed", "page", "shell", "raised", "card", "inset", "overlay"].map((n) => `surface-${n}`),
       ...["subtle", "default", "strong"].map((n) => `border-${n}`),
       ...["primary", "secondary", "muted", "faint"].map((n) => `text-${n}`),
       ...["neutral", "accent", "success", "warn", "danger"].flatMap((tone) =>
@@ -269,15 +269,56 @@ describe("chart fill/mark split", () => {
     expect([1, 2, 3, 4, 5, 6].map((i) => `chart-${i}`).filter((slot) => dark[slot] === dark[`${slot}-mark`])).toEqual([]);
   });
 
-  test("dark chart-1 follows brand-600, light chart-1 is a literal slate, and only chart-4 is theme-fixed", () => {
+  test("v0.8 chart fills are calibrated per-theme literals, none theme-fixed, none matching a mark", () => {
     const dark = resolveTheme("dark").semantic;
     const light = resolveTheme("light").semantic;
-    expect(dark["chart-1"]?.toLowerCase()).toBe(resolveTheme("dark").primitive["brand-600"]?.toLowerCase());
-    expect(light["chart-1"]?.toLowerCase()).toBe("#34445a");
-    const themeFixed = [1, 2, 3, 4, 5, 6]
-      .map((i) => `chart-${i}`)
-      .filter((slot) => dark[slot] === light[slot]);
-    expect(themeFixed).toEqual(["chart-4"]);
+    const slots = [1, 2, 3, 4, 5, 6].map((i) => `chart-${i}`);
+    expect(slots.map((slot) => dark[slot])).toEqual([
+      "#b8b1eb",
+      "#52cfa3",
+      "#ebb065",
+      "#f07b8a",
+      "#7aa2f7",
+      "#b794f4",
+    ]);
+    expect(slots.map((slot) => light[slot])).toEqual([
+      "#3d3f7d",
+      "#0f7256",
+      "#9a5b08",
+      "#b92b43",
+      "#2e5fa8",
+      "#5b3e96",
+    ]);
+    expect(slots.filter((slot) => dark[slot] === light[slot])).toEqual([]);
+    for (const resolved of [dark, light]) {
+      const marks = new Set(slots.map((slot) => resolved[`${slot}-mark`]?.toLowerCase()));
+      for (const slot of slots) {
+        expect(marks.has(resolved[slot]?.toLowerCase() ?? ""), `${slot} fill collides with a mark`).toBe(false);
+      }
+    }
+  });
+});
+
+describe("v0.8 surface and hairline ladder", () => {
+  test("recessed, surface and border tokens resolve to the inspector.mstar.page ladder", () => {
+    const dark = resolveTheme("dark").semantic;
+    const light = resolveTheme("light").semantic;
+    const expected: Record<string, readonly [string, string]> = {
+      "surface-recessed": ["#08101c", "#eae4d8"],
+      "surface-page": ["#0b1524", "#f6f3ec"],
+      "surface-shell": ["#111d2f", "#efeae0"],
+      "surface-card": ["#111d2f", "#fffdf8"],
+      "surface-raised": ["#17263b", "#fffdf8"],
+      "surface-inset": ["#1e2e45", "#e3ddd0"],
+      "surface-overlay": ["#20324b", "#ece7dc"],
+      "border-subtle": ["#1f3046", "#ddd6c7"],
+      "border-default": ["#2e3f57", "#ccc4b3"],
+      "border-strong": ["#3d5270", "#b3aa96"],
+    };
+    for (const [name, [darkHex, lightHex]] of Object.entries(expected)) {
+      expect(dark[name], `dark ${name}`).toBe(darkHex);
+      expect(light[name], `light ${name}`).toBe(lightHex);
+    }
   });
 });
 
