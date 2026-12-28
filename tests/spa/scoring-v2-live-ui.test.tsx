@@ -251,13 +251,91 @@ describe("AC-6 Scoring V2 live UI finishing", () => {
       },
     });
     expect(degraded?.by_calibration_status).toBeUndefined();
-    expect(degraded?.dimensions).toEqual({
-      correctness: { applicable_count: 0, avg_score: null },
-      security_contracts: { applicable_count: 0, avg_score: null },
-      spec_alignment: { applicable_count: 0, avg_score: null },
-      verification_hygiene: { applicable_count: 0, avg_score: null },
+    expect(degraded?.dimensions).toBeUndefined();
+
+    const partial = parseInsightsCalibration({
+      avg_score_pct: 70,
+      dimensions: {
+        correctness: { applicable_count: 0, avg_score: null },
+        security_contracts: { applicable_count: -1, avg_score: 50 },
+        spec_alignment: { applicable_count: 3 },
+        verification_hygiene: { applicable_count: 2, avg_score: 0 },
+      },
     });
+    expect(partial?.dimensions).toEqual({
+      correctness: { applicable_count: 0, avg_score: null },
+      verification_hygiene: { applicable_count: 2, avg_score: 0 },
+    });
+    expect(parseInsightsCalibration({ avg_score_pct: 50, dimensions: {} })?.dimensions).toBeUndefined();
+    expect(parseInsightsCalibration({ dimensions: {} })).toBeUndefined();
     expect(parseInsights({ ...SUMMARY, calibration: { avg_score_pct: "86" } })?.calibration).toBeUndefined();
+  });
+
+  test("partial valid dimensions render only present entries, never N/A for omitted invalid ones", async () => {
+    const parsed = parseInsightsCalibration({
+      avg_score_pct: 70,
+      dimensions: {
+        correctness: { applicable_count: 4, avg_score: 0 },
+        security_contracts: { applicable_count: "4", avg_score: 50 },
+      },
+    });
+    expect(parsed?.dimensions).toEqual({ correctness: { applicable_count: 4, avg_score: 0 } });
+    const html = renderToStaticMarkup(
+      createElement(CalibrationSummary, { locale: "en", calibration: parsed! }),
+    );
+    await withMarkup(html, (container) => {
+      const rendered = [...container.querySelectorAll('[data-slot="calibration-dimension"]')].map(
+        (el) => el.getAttribute("data-dimension"),
+      );
+      expect(rendered).toEqual(["correctness"]);
+      expect(container.querySelector('[data-dimension="security_contracts"]')).toBeNull();
+      expect(container.textContent).not.toContain("N/A");
+    });
+  });
+
+  test("null headline averages with valid status/dimensions keep calibration and render Beta/Calibrated and all-N/A dims", async () => {
+    const zeroAverages = {
+      ...WIRE_CALIBRATION,
+      scored_reviews: 0,
+      avg_score_pct: null,
+      avg_confidence_pct: null,
+      high_confidence_share: null,
+      by_calibration_status: { beta: 2, calibrated: 3, legacy_unversioned: 5 },
+      dimensions: {
+        correctness: { applicable_count: 0, avg_score: null },
+        security_contracts: { applicable_count: 0, avg_score: null },
+        spec_alignment: { applicable_count: 0, avg_score: null },
+        verification_hygiene: { applicable_count: 0, avg_score: null },
+      },
+    };
+    const parsed = parseInsightsCalibration(zeroAverages);
+    expect(parsed?.by_calibration_status).toEqual({ beta: 2, calibrated: 3, legacy_unversioned: 5 });
+    expect(
+      parseInsightsCalibration({
+        avg_score_pct: null,
+        avg_confidence_pct: null,
+        high_confidence_share: null,
+        by_calibration_status: { beta: -1, calibrated: 0, legacy_unversioned: 0 },
+        dimensions: {},
+      }),
+    ).toBeUndefined();
+
+    const mounted = await mountAppInsightsWithSummary({ ...SUMMARY, calibration: zeroAverages }, "en");
+    try {
+      await withMarkup(mounted.html(), (container) => {
+        const section = container.querySelector('[data-slot="insights-calibration"]');
+        expect(section).not.toBeNull();
+        expect(section?.querySelectorAll('[data-slot="insights-calibration-kpi"]')).toHaveLength(0);
+        expect(section?.querySelector('[data-status="beta"]')?.textContent).toBe("Beta · 2");
+        expect(section?.querySelector('[data-status="calibrated"]')?.textContent).toBe("Calibrated · 3");
+        const dims = [...section!.querySelectorAll('[data-slot="calibration-dimension-value"]')].map(
+          (el) => el.textContent,
+        );
+        expect(dims).toEqual(["N/A", "N/A", "N/A", "N/A"]);
+      });
+    } finally {
+      await mounted.close();
+    }
   });
 
   test("AppInsightsTab renders Calibration summary only when data.calibration is present, with Beta/Calibrated and N/A dimensions", async () => {

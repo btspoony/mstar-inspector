@@ -249,6 +249,8 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
       let maxScrollContainerOverflow = 0;
       let minPrimaryContrast = Number.POSITIVE_INFINITY;
       let minSecondaryContrast = Number.POSITIVE_INFINITY;
+      let minStepNumberContrast = Number.POSITIVE_INFINITY;
+      let sheenCellsVerified = 0;
       let screenshotsWritten = 0;
 
       const allCells = LAUNCH_V2_MATRIX_CELLS;
@@ -419,11 +421,24 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   problems.push("missing __DASHBOARD_LAUNCH_V2_HARNESS__ handle");
                 }
 
+                let sheenVerified = false;
                 if (exp.group === "login" || exp.group === "home") {
                   const r = exp.rLogin;
                   for (const line of [r.title, r.subtitle, r.primary, r.trust, r.footer]) {
                     if (!visibleText.includes(line)) problems.push(`missing R-LOGIN copy: ${line}`);
                     if (line.includes("—")) problems.push(`em-dash in R-LOGIN copy: ${line}`);
+                  }
+                  let hero: HTMLElement | null =
+                    exp.group === "home" ? doc.querySelector<HTMLElement>('[data-slot="home-hero"]') : null;
+                  if (exp.group === "login") {
+                    let node = doc.querySelector('form[action="/dashboard/login"]')?.parentElement ?? null;
+                    while (node && getComputedStyle(node).backgroundImage === "none") node = node.parentElement;
+                    hero = node;
+                  }
+                  const sheenImage = hero ? getComputedStyle(hero).backgroundImage : "none";
+                  sheenVerified = sheenImage !== "none";
+                  if (!sheenVerified) {
+                    problems.push(`${exp.group} dawnBrassHero computed backgroundImage is "${sheenImage}"`);
                   }
                 }
 
@@ -454,6 +469,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 }
 
                 const group = exp.group;
+                let stepNumberContrast: number | null = null;
                 if (group === "login") {
                   const form = doc.querySelector<HTMLFormElement>('form[action="/dashboard/login"]');
                   if (!form || form.method.toLowerCase() !== "post") {
@@ -483,6 +499,22 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     }
                     if (visibleText.includes(exp.emptyQueueTitle)) {
                       problems.push("duplicate empty PR title still rendered in 0-repo state");
+                    }
+                    const stepNumber = card.querySelector<HTMLElement>('[data-slot="zero-repo-step-number"]');
+                    const stepSurface = stepNumber?.closest("li");
+                    if (!stepNumber || !stepSurface) {
+                      problems.push("zero-repo step number missing");
+                    } else {
+                      const ratio = contrastRatio(
+                        resolveColor(getComputedStyle(stepNumber).color),
+                        resolveColor(getComputedStyle(stepSurface).backgroundColor),
+                      );
+                      stepNumberContrast = ratio;
+                      if (ratio < 4.5) {
+                        problems.push(
+                          `zero-repo step number contrast=${ratio.toFixed(2)} < 4.5 on --surface-recessed`,
+                        );
+                      }
                     }
                   }
                   if (doc.querySelectorAll('[role="combobox"]').length !== 0) {
@@ -605,18 +637,27 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   if (!editor) {
                     problems.push("bot-chains-editor missing");
                   } else {
-                    const addButton = Array.from(editor.querySelectorAll<HTMLButtonElement>("h2 button")).find(
+                    const addButton = Array.from(
+                      editor.querySelectorAll<HTMLButtonElement>('[data-slot="flow-section-header"] button'),
+                    ).find(
                       (b) =>
                         b.textContent?.trim() === exp.addChain ||
                         b.textContent?.trim() === exp.closeNewChain,
                     );
                     if (!addButton) {
-                      problems.push("Add chain action missing from section header h2");
-                    } else if (
-                      addButton.parentElement &&
-                      getComputedStyle(addButton.parentElement).justifyContent !== "space-between"
-                    ) {
-                      problems.push("Chains header row is not justify-between");
+                      problems.push("Add chain action missing from section header row");
+                    } else {
+                      if (addButton.closest("h2")) {
+                        problems.push("Add chain action is still inside h2");
+                      }
+                      const header = addButton.closest('[data-slot="flow-section-header"]');
+                      const heading = header?.querySelector("h2");
+                      if (heading?.textContent?.trim() !== exp.modelChainsTitle) {
+                        problems.push(`Chains h2 heading text polluted: "${heading?.textContent}"`);
+                      }
+                      if (header && getComputedStyle(header).justifyContent !== "space-between") {
+                        problems.push("Chains header row is not justify-between");
+                      }
                     }
                     const lis = Array.from(editor.querySelectorAll("li")).filter((li) =>
                       Array.from(li.querySelectorAll("button")).some(
@@ -652,20 +693,25 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   }
                   const sections = Array.from(doc.querySelectorAll<HTMLElement>('section[data-slot="flow-section"]'));
                   const titles = sections.map(
-                    (s) => s.querySelector('[data-slot="flow-section-header"] h2')?.textContent ?? "",
+                    (s) => s.querySelector('[data-slot="flow-section-header"] h2')?.textContent?.trim() ?? "",
                   );
-                  if (!titles.some((title) => title.includes(exp.availableTitle)) || !titles.some((title) => title.includes(exp.createdTitle))) {
+                  if (!titles.includes(exp.availableTitle) || !titles.includes(exp.createdTitle)) {
                     problems.push(`Apps 2-section IA headings missing: ${titles.join(" | ")}`);
                   }
-                  const createdSection = sections.find((s) =>
-                    (s.querySelector("h2")?.textContent ?? "").includes(exp.createdTitle),
+                  const createdSection = sections.find(
+                    (s) => (s.querySelector("h2")?.textContent?.trim() ?? "") === exp.createdTitle,
                   );
-                  const createForm = createdSection?.querySelector('h2 [data-slot="create-app-form"]');
+                  const createForm = createdSection?.querySelector(
+                    '[data-slot="flow-section-header"] [data-slot="create-app-form"]',
+                  );
                   if (!createForm) {
-                    problems.push("Create GitHub App form not aligned in created section header");
+                    problems.push("Create GitHub App form not in created section header row");
                   } else {
-                    const row = createForm.parentElement;
-                    if (row && getComputedStyle(row).justifyContent !== "space-between") {
+                    if (createForm.closest("h2")) {
+                      problems.push("Create GitHub App form is still inside h2");
+                    }
+                    const header = createForm.closest('[data-slot="flow-section-header"]');
+                    if (!header || getComputedStyle(header).justifyContent !== "space-between") {
                       problems.push("Apps created header action row is not justify-between");
                     }
                   }
@@ -758,6 +804,8 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                   scrollContainerOverflow: overflow.scrollContainerOverflow,
                   primaryContrast,
                   secondaryContrast,
+                  stepNumberContrast,
+                  sheenVerified,
                   unmatchedRequests: harnessHandle ? [...harnessHandle.unmatchedRequests] : ["no-handle"],
                 };
               }, expected);
@@ -768,6 +816,10 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
               maxScrollContainerOverflow = Math.max(maxScrollContainerOverflow, check.scrollContainerOverflow);
               minPrimaryContrast = Math.min(minPrimaryContrast, check.primaryContrast);
               minSecondaryContrast = Math.min(minSecondaryContrast, check.secondaryContrast);
+              if (check.stepNumberContrast !== null) {
+                minStepNumberContrast = Math.min(minStepNumberContrast, check.stepNumberContrast);
+              }
+              if (check.sheenVerified) sheenCellsVerified += 1;
               for (const problem of check.problems) failures.push(`${cell.label}: ${problem}`);
               for (const unmatched of check.unmatchedRequests) {
                 failures.push(`${cell.label}: unmatched fixture request ${unmatched}`);
@@ -802,6 +854,8 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
         maxScrollContainerOverflow,
         minPrimaryContrast: Number(minPrimaryContrast.toFixed(2)),
         minSecondaryContrast: Number(minSecondaryContrast.toFixed(2)),
+        minStepNumberContrast: Number(minStepNumberContrast.toFixed(2)),
+        sheenCellsVerified,
         screenshotsWritten,
         failures,
       };
@@ -813,6 +867,8 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
       expect(maxScrollContainerOverflow).toBe(0);
       expect(minPrimaryContrast).toBeGreaterThanOrEqual(4.5);
       expect(minSecondaryContrast).toBeGreaterThanOrEqual(4.5);
+      expect(minStepNumberContrast).toBeGreaterThanOrEqual(4.5);
+      expect(sheenCellsVerified).toBe(16);
       if (screenshotDir !== null) expect(screenshotsWritten).toBe(104);
     } finally {
       if (browser !== null) await browser.close();

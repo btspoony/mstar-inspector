@@ -97,3 +97,46 @@
       transparent 68%
     );
 }
+
+/* Hairline FlowSection plane with a sibling right-aligned header action so the
+   h2 stays text-only. */
+.flowActionSection {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.flowActionSection:first-child {
+  padding-top: 0.25rem;
+}
+.flowActionSection:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.flowActionSection > :last-child {
+  border-bottom: 0;
+}
+.flowActionHeaderText {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.flowActionTitle {
+  margin: 0;
+  font-size: var(--typo-heading-16-size);
+  line-height: var(--typo-heading-16-line);
+  letter-spacing: var(--typo-heading-16-tracking);
+  font-weight: var(--typo-heading-16-weight);
+  color: var(--text-primary);
+}
+.flowActionSubtitle {
+  margin: 0;
+  font-size: var(--typo-label-12-size);
+  line-height: var(--typo-label-12-line);
+  letter-spacing: var(--typo-label-12-tracking);
+  font-weight: var(--typo-label-12-weight);
+  color: var(--text-muted);
+}

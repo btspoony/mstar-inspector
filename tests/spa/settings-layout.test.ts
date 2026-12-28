@@ -2151,7 +2151,7 @@ describe("save label vocabulary", () => {
 });
 
 describe("bot settings action alignment and 375px draft Remove spacing (AC-4)", () => {
-  test("Add provider sits inside the FlowSection header row on a wrapping justify-between line", () => {
+  test("Add provider sits beside the h2 in the right-aligned FlowSection header row, outside h2", () => {
     const payload: ProviderManagementPayload = {
       ...detailPayload(),
       provider_catalog: [],
@@ -2180,19 +2180,24 @@ describe("bot settings action alignment and 375px draft Remove spacing (AC-4)", 
         (node) => node.textContent === t("zh_CN", "settings.addProvider"),
       );
       expect(add).toBeDefined();
-      const row = add!.parentElement!;
-      expect(row.tagName.toLowerCase()).toBe("span");
-      expect(row.classList.contains("flex-wrap")).toBe(true);
-      expect(row.classList.contains("justify-between")).toBe(true);
+      expect(add!.closest("h2")).toBeNull();
+      expect(header.classList.contains("flex-wrap")).toBe(true);
+      expect(header.classList.contains("justify-between")).toBe(true);
       expect(header.contains(add!)).toBe(true);
-      expect(section.querySelectorAll("h2").length).toBe(1);
+      const slot = add!.parentElement!;
+      expect(slot.parentElement).toBe(header);
+      expect(slot.classList.contains("ms-auto")).toBe(true);
+      expect(slot.classList.contains("justify-end")).toBe(true);
+      const headings = section.querySelectorAll("h2");
+      expect(headings).toHaveLength(1);
+      expect(headings[0]!.textContent).toBe(t("zh_CN", "settings.providers.title"));
       expect(section.querySelectorAll("button")).toHaveLength(1);
     } finally {
       cleanup();
     }
   });
 
-  test("Add chain sits inside the FlowSection header row on a wrapping justify-between line", () => {
+  test("Add chain sits beside the h2 in the right-aligned FlowSection header row, outside h2", () => {
     const { win, cleanup } = installDom("http://localhost/dashboard/apps/1/settings");
     try {
       win.document.body.innerHTML = renderToStaticMarkup(
@@ -2215,9 +2220,15 @@ describe("bot settings action alignment and 375px draft Remove spacing (AC-4)", 
       );
       expect(add).toBeDefined();
       expect(add!.getAttribute("aria-expanded")).toBe("false");
-      const row = add!.parentElement!;
+      expect(add!.closest("h2")).toBeNull();
+      const slot = add!.parentElement!;
+      const row = slot.parentElement!;
+      expect(row.getAttribute("data-slot")).toBe("flow-section-header");
+      expect(slot.classList.contains("ms-auto")).toBe(true);
+      expect(slot.classList.contains("justify-end")).toBe(true);
       expect(row.classList.contains("flex-wrap")).toBe(true);
       expect(row.classList.contains("justify-between")).toBe(true);
+      expect(section.querySelector("h2")?.textContent).toBe(t("zh_CN", "settings.modelChains"));
     } finally {
       cleanup();
     }

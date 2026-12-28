@@ -374,6 +374,12 @@ describe("PrQueuePage zero-repository onboarding", () => {
         expect(card?.textContent).not.toContain("mstar-inspector");
         expect(card?.querySelector("h1")?.textContent).toBe(t(locale, "pullRequests.zeroRepoTitle"));
         expect(card?.querySelectorAll("ol li").length).toBe(3);
+        const stepNumbers = [...(card?.querySelectorAll('[data-slot="zero-repo-step-number"]') ?? [])];
+        expect(stepNumbers).toHaveLength(3);
+        for (const stepNumber of stepNumbers) {
+          expect(stepNumber.className).toContain("text-(--tone-accent-fg)");
+          expect(stepNumber.className).not.toContain("brand-mark-gold");
+        }
         for (const key of [
           "zeroRepoStepApp",
           "zeroRepoStepAppDesc",

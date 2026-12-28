@@ -1,6 +1,7 @@
 import { useEffect, useState, type SubmitEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, ExternalLink, Plus } from "lucide-react";
 import { t, type DictionaryKey } from "../../i18n";
+import styles from "../pages.module.css";
 import {
   Button,
   FlowSection,
@@ -1003,10 +1004,13 @@ export function ChainsSection({
   }
 
   return (
-    <FlowSection
-      title={
-        <span className="flex flex-wrap items-center justify-between gap-3">
-          <span>{t(locale, "settings.modelChains")}</span>
+    <section data-slot="flow-section" className={styles.flowActionSection}>
+      <div data-slot="flow-section-header" className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <div className={styles.flowActionHeaderText}>
+          <h2 className={styles.flowActionTitle}>{t(locale, "settings.modelChains")}</h2>
+          <p className={styles.flowActionSubtitle}>{t(locale, "settings.modelChainsCopy")}</p>
+        </div>
+        <div className="ms-auto flex flex-wrap items-center justify-end gap-2">
           <Button
             type="button"
             variant="outline"
@@ -1017,10 +1021,8 @@ export function ChainsSection({
             <Plus aria-hidden="true" />
             {draftOpen ? t(locale, "settings.closeNewChain") : t(locale, "settings.addChain")}
           </Button>
-        </span>
-      }
-      subtitle={t(locale, "settings.modelChainsCopy")}
-    >
+        </div>
+      </div>
       <div className="flex flex-col gap-4">
         {draftOpen ? (
           <DraftChainPanel
@@ -1119,7 +1121,7 @@ export function ChainsSection({
         </div>
         <NoticeRegion notice={notice} />
       </div>
-    </FlowSection>
+    </section>
   );
 }
 export function SeatsSection({

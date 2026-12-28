@@ -83,7 +83,7 @@ export type InsightsCalibration = {
     calibrated: number;
     legacy_unversioned: number;
   };
-  dimensions?: Record<CalibrationDimensionKey, InsightsCalibrationDimension>;
+  dimensions?: Partial<Record<CalibrationDimensionKey, InsightsCalibrationDimension>>;
 };
 export type InsightsSummary = {
   window_days: number;
@@ -1525,7 +1525,7 @@ const CALIBRATION_DIMENSION_KEYS: readonly CalibrationDimensionKey[] = [
   "spec_alignment",
   "verification_hygiene",
 ];
-/** Optional Scoring V2 calibration summary; keeps the summary when at least one metric is valid. */
+/** Optional Scoring V2 calibration summary; kept when any average, status record, or dimension is valid. */
 export function parseInsightsCalibration(value: unknown): InsightsCalibration | undefined {
   if (!isRecord(value)) return undefined;
   const pct = (raw: unknown): number | null =>
@@ -1535,9 +1535,6 @@ export function parseInsightsCalibration(value: unknown): InsightsCalibration | 
   const avg_score_pct = pct(value.avg_score_pct);
   const avg_confidence_pct = pct(value.avg_confidence_pct);
   const high_confidence_share = share(value.high_confidence_share);
-  if (avg_score_pct === null && avg_confidence_pct === null && high_confidence_share === null) {
-    return undefined;
-  }
   let byCalibrationStatus: InsightsCalibration["by_calibration_status"];
   if (isRecord(value.by_calibration_status)) {
     const beta = nonNegativeInteger(value.by_calibration_status.beta);
@@ -1547,28 +1544,31 @@ export function parseInsightsCalibration(value: unknown): InsightsCalibration | 
       byCalibrationStatus = { beta, calibrated, legacy_unversioned: legacy };
     }
   }
-  let dimensions: InsightsCalibration["dimensions"];
+  const validDimensions: Partial<Record<CalibrationDimensionKey, InsightsCalibrationDimension>> = {};
   if (isRecord(value.dimensions)) {
     const rawDimensions = value.dimensions;
-    dimensions = Object.fromEntries(
-      CALIBRATION_DIMENSION_KEYS.map((key) => {
-        const entry = rawDimensions[key];
-        const count = isRecord(entry) ? nonNegativeInteger(entry.applicable_count) : null;
-        const avg = isRecord(entry) ? (entry.avg_score === null ? null : pct(entry.avg_score)) : null;
-        const validAvg = isRecord(entry) && (entry.avg_score === null || avg !== null);
-        return [
-          key,
-          count !== null && validAvg ? { applicable_count: count, avg_score: avg } : { applicable_count: 0, avg_score: null },
-        ];
-      }),
-    ) as Record<CalibrationDimensionKey, InsightsCalibrationDimension>;
+    for (const key of CALIBRATION_DIMENSION_KEYS) {
+      const entry = rawDimensions[key];
+      if (!isRecord(entry)) continue;
+      const count = nonNegativeInteger(entry.applicable_count);
+      const avg = entry.avg_score === null ? null : pct(entry.avg_score);
+      if (count !== null && (entry.avg_score === null || avg !== null)) {
+        validDimensions[key] = { applicable_count: count, avg_score: avg };
+      }
+    }
+  }
+  const hasDimensions = Object.keys(validDimensions).length > 0;
+  const hasAverage =
+    avg_score_pct !== null || avg_confidence_pct !== null || high_confidence_share !== null;
+  if (!hasAverage && byCalibrationStatus === undefined && !hasDimensions) {
+    return undefined;
   }
   return {
     avg_score_pct,
     avg_confidence_pct,
     high_confidence_share,
     ...(byCalibrationStatus !== undefined ? { by_calibration_status: byCalibrationStatus } : {}),
-    ...(dimensions !== undefined ? { dimensions } : {}),
+    ...(hasDimensions ? { dimensions: validDimensions } : {}),
   };
 }
 export function parseInsights(data: unknown): InsightsSummary | null {

@@ -175,7 +175,7 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
               key={item.step}
               className="flex flex-col gap-1 rounded-lg border border-(--border-subtle) bg-(--surface-recessed) p-3"
             >
-              <span className="font-mono text-xs font-semibold text-(--brand-mark-gold)">{item.step}</span>
+              <span data-slot="zero-repo-step-number" className="font-mono text-xs font-semibold text-(--tone-accent-fg)">{item.step}</span>
               <span className="text-sm font-medium text-(--text-primary)">{item.label}</span>
               <span className="text-xs text-(--text-muted)">{item.hint}</span>
             </li>

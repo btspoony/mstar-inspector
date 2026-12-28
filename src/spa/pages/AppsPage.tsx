@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
+import styles from "../pages.module.css";
 import {
   Button,
   FlowSection,
@@ -646,15 +647,18 @@ export function AppsView({
               </ul>
             )}
           </FlowSection>
-          <FlowSection
-            title={
-              <span className="flex flex-wrap items-center justify-between gap-3">
-                <span>{t(locale, "apps.createdTitle")}</span>
-                {canCreate ? createForm : null}
-              </span>
-            }
-            subtitle={canCreate ? t(locale, "apps.createFormHint") : undefined}
-          >
+          <section data-slot="flow-section" className={styles.flowActionSection}>
+            <div data-slot="flow-section-header" className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <div className={styles.flowActionHeaderText}>
+                <h2 className={styles.flowActionTitle}>{t(locale, "apps.createdTitle")}</h2>
+                {canCreate ? (
+                  <p className={styles.flowActionSubtitle}>{t(locale, "apps.createFormHint")}</p>
+                ) : null}
+              </div>
+              {canCreate ? (
+                <div className="ms-auto flex flex-wrap items-center justify-end gap-2">{createForm}</div>
+              ) : null}
+            </div>
             {canCreate ? null : creationGate}
             {ownedApps.length === 0 ? (
               createBlock === "plan" ? null : (
@@ -665,7 +669,7 @@ export function AppsView({
             ) : (
               <AppsList locale={locale} payload={{ ...loaded, apps: ownedApps }} origin="created" />
             )}
-          </FlowSection>
+          </section>
         </>
       ) : null}
     </div>

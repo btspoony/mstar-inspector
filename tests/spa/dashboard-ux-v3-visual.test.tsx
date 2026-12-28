@@ -257,8 +257,9 @@ describe("dashboard-ux-v3 visual scenario table and measure contract", () => {
           }
           // Retired chain-picker tab strip is gone; rows replace tabs.
           const chainsHeading = [...doc.querySelectorAll("h2")].find(
-            (h) => h.querySelector("span > span")?.textContent?.trim() === t(locale, "settings.modelChains"),
+            (h) => h.textContent?.trim() === t(locale, "settings.modelChains"),
           );
+          expect(chainsHeading?.querySelector("button")).toBeNull();
           const chainsSection = chainsHeading?.closest("section");
           expect(chainsSection).toBeDefined();
           expect(chainsSection!.querySelector('[role="tablist"]')).toBeNull();

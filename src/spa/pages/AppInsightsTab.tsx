@@ -942,7 +942,8 @@ export function CalibrationSummary({
         >
           {CALIBRATION_DIMENSION_LABELS.map(({ key, labelKey }) => {
             const dim = calibration.dimensions?.[key];
-            const value = dim !== undefined && dim.applicable_count > 0 && dim.avg_score !== null ? String(dim.avg_score) : "N/A";
+            if (dim === undefined) return null;
+            const value = dim.applicable_count > 0 && dim.avg_score !== null ? String(dim.avg_score) : "N/A";
             return (
               <div key={key} data-slot="calibration-dimension" data-dimension={key} className="flex flex-col gap-1">
                 <span className="text-xs text-(--text-muted)">{t(locale, labelKey)}</span>

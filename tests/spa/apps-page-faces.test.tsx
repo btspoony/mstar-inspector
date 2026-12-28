@@ -456,7 +456,7 @@ describe("the default selector sits inside the available section", () => {
         (node) => node.textContent === t("en", "apps.availableTitle"),
       );
       const createdHeading = [...page.win.document.querySelectorAll("h2")].find(
-        (node) => node.textContent?.includes(t("en", "apps.createdTitle")),
+        (node) => node.textContent === t("en", "apps.createdTitle"),
       );
       expect(availableHeading).toBeDefined();
       expect(createdHeading).toBeDefined();
@@ -503,7 +503,7 @@ describe("the default selector sits inside the available section", () => {
       await mount();
       const headings = [...host.querySelectorAll("h2")].map((node) => node.textContent ?? "");
       const availableAt = headings.indexOf(t("en", "apps.availableTitle"));
-      const createdAt = headings.findIndex((text) => text.includes(t("en", "apps.createdTitle")));
+      const createdAt = headings.indexOf(t("en", "apps.createdTitle"));
       expect(availableAt).toBeGreaterThanOrEqual(0);
       expect(createdAt).toBeGreaterThan(availableAt);
 
@@ -556,16 +556,21 @@ describe("Apps header action and copy polish", () => {
       expect(availableHeader.querySelector('form[data-slot="create-app-form"]')).toBeNull();
       expect(availableHeader.textContent).toContain(t("en", "apps.availableTitle"));
 
+      const heading = createdHeader.querySelector("h2")!;
+      expect(heading.textContent).toBe(t("en", "apps.createdTitle"));
       const form = createdHeader.querySelector('form[data-slot="create-app-form"]')!;
       expect(form).not.toBeNull();
+      expect(form.closest("h2")).toBeNull();
       expect(form.getAttribute("method")).toBe("post");
       expect(form.getAttribute("action")).toBe("/dashboard/acme/manifest/start");
       expect(form.querySelector('button[type="submit"]')?.textContent).toBe(t("en", "apps.create"));
-      const row = form.parentElement!;
-      expect(row.parentElement?.tagName.toLowerCase()).toBe("h2");
+      const slot = form.parentElement!;
+      const row = slot.parentElement!;
+      expect(row.getAttribute("data-slot")).toBe("flow-section-header");
+      expect(slot.classList.contains("ms-auto")).toBe(true);
+      expect(slot.classList.contains("justify-end")).toBe(true);
       expect(row.classList.contains("flex-wrap")).toBe(true);
       expect(row.classList.contains("justify-between")).toBe(true);
-      expect(row.firstElementChild?.textContent).toBe(t("en", "apps.createdTitle"));
       expect(container.querySelector('[data-slot="page-header"]')?.querySelector("form")).toBeNull();
       expect(container.querySelectorAll("section h2")).toHaveLength(2);
     });
