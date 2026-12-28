@@ -247,6 +247,14 @@ describe("TokenUsageSection", () => {
         expect(kpis).not.toBeNull();
         const cells = [...page.container.querySelectorAll('[data-slot="token-usage-kpi"]')];
         expect(cells).toHaveLength(4);
+        for (const cell of cells) {
+          expect(cell.className).toContain("items-center");
+          expect(cell.className).toContain("text-center");
+          expect(cell.className).toContain("px-(--spacing-4)");
+          for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+            expect(cell.className).not.toContain(banned);
+          }
+        }
         expect(cells[0]?.getAttribute("title")).toContain("235");
         expect(cells[1]?.getAttribute("title")).toBe(String(USAGE.total.cost_usd));
         expect(cells[2]?.getAttribute("title")).toBe(String(USAGE.total.total / USAGE.attempts));

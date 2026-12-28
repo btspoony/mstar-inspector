@@ -190,6 +190,23 @@ describe("QualityMetricsSection static render", () => {
     });
   }
 
+  test("quality KPI cells are centered with symmetric horizontal padding", async () => {
+    const html = renderToStaticMarkup(createElement(QualityMetricsSection, { locale: "en", metrics: METRICS }));
+    await withMarkup(html, (container) => {
+      const strip = container.querySelector('[data-slot="insights-quality-kpis"]')!;
+      const cells = [...strip.querySelectorAll('[data-slot="insights-quality-kpi"]')];
+      expect(cells).toHaveLength(4);
+      for (const cell of cells) {
+        expect(cell.className).toContain("items-center");
+        expect(cell.className).toContain("text-center");
+        expect(cell.className).toContain("px-(--spacing-4)");
+        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+          expect(cell.className).not.toContain(banned);
+        }
+      }
+    });
+  });
+
   test("recheck truthfulness renders verified share rate and — for zero denominator", async () => {
     const partial = renderToStaticMarkup(
       createElement(QualityMetricsSection, {
@@ -308,6 +325,25 @@ describe("QualityMetricsSection static render", () => {
 });
 
 describe("AppInsightsTab quality_metrics wiring", () => {
+  test("insights-kpi-strip cells are centered with symmetric padding and no asymmetric sm padding", async () => {
+    const page = await mountTab(SUMMARY);
+    try {
+      const strip = page.container.querySelector('[data-slot="insights-kpi-strip"]')!;
+      const cells = [...strip.querySelectorAll('[data-slot="insights-kpi"]')];
+      expect(cells).toHaveLength(3);
+      for (const cell of cells) {
+        expect(cell.className).toContain("items-center");
+        expect(cell.className).toContain("text-center");
+        expect(cell.className).toContain("px-(--spacing-4)");
+        for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+          expect(cell.className).not.toContain(banned);
+        }
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
   test("renders the quality section when quality_metrics is present and valid", async () => {
     const page = await mountTab({ ...SUMMARY, quality_metrics: METRICS });
     try {

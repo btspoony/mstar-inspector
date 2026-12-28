@@ -32,6 +32,19 @@ describe("MetricBand", () => {
     }
   });
 
+  test("metric cells are centered with symmetric horizontal padding", () => {
+    const cells = slotTags(render(four), "metric");
+    expect(cells).toHaveLength(4);
+    for (const tag of cells) {
+      expect(tag).toContain("items-center");
+      expect(tag).toContain("text-center");
+      expect(tag).toContain("px-(--spacing-4)");
+      for (const banned of ["items-start", "text-left", "first:pl-0", "last:pr-0", "sm:pl-4", "sm:pr-4"]) {
+        expect(tag).not.toContain(banned);
+      }
+    }
+  });
+
   test("four metrics render four separators, not five", () => {
     const html = render(four);
     expect(separators(html)).toHaveLength(4);

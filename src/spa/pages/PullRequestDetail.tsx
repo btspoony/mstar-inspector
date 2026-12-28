@@ -1265,7 +1265,7 @@ export function PullRequestDetailView({
             <div
               key={index}
               data-slot="metric"
-              className="flex min-w-0 flex-col items-start gap-1 py-(--spacing-3) text-left"
+              className="flex min-w-0 flex-col items-center gap-1 px-(--spacing-4) py-(--spacing-3) text-center"
             >
               <span
                 data-slot="metric-key"

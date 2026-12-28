@@ -480,7 +480,7 @@ export function TokenUsageCharts({
             key={cell.label}
             data-slot="token-usage-kpi"
             title={cell.title}
-            className="flex flex-col gap-1.5"
+            className="flex flex-col items-center gap-1.5 px-(--spacing-4) text-center"
           >
             <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
               {cell.label}
@@ -704,8 +704,8 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
             <div
               key={cell.label}
               data-slot="insights-kpi"
-              className={`flex flex-col gap-1.5 border-t border-(--border-subtle) py-3 sm:border-t-0 ${
-                index === 0 ? "sm:pr-4" : index === 1 ? "sm:border-l sm:pl-4 sm:pr-4" : "sm:border-l sm:pl-4"
+              className={`flex flex-col items-center gap-1.5 border-t border-(--border-subtle) px-(--spacing-4) py-3 text-center sm:border-t-0${
+                index > 0 ? " sm:border-l" : ""
               }`}
             >
               <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
@@ -899,7 +899,7 @@ export function QualityMetricsSection({
           className="grid grid-cols-1 gap-4 border-b border-(--border-subtle) pb-4 sm:grid-cols-2 lg:grid-cols-4"
         >
           {kpis.map((cell) => (
-            <div key={cell.label} data-slot="insights-quality-kpi" className="flex flex-col gap-1.5">
+            <div key={cell.label} data-slot="insights-quality-kpi" className="flex flex-col items-center gap-1.5 px-(--spacing-4) text-center">
               <span className="text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
                 {cell.label}
               </span>
