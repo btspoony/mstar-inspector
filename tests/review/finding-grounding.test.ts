@@ -923,6 +923,9 @@ describe("applyFindingGrounding", () => {
     });
     expect(envelope.verdict).toBe("blocked");
     expect(validateMstarReviewV1(envelope).ok).toBe(true);
+    const bugOneBefore = structuredClone(bugOne);
+    const bugTwoBefore = structuredClone(bugTwo);
+    const findingsBefore = structuredClone(envelope.findings);
 
     const { result, lines } = captureErrorEvents(() =>
       applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff() }),
@@ -959,9 +962,10 @@ describe("applyFindingGrounding", () => {
 
     // The input envelope and its findings are never mutated.
     expect(envelope.verdict).toBe("blocked");
-    expect(bugOne).not.toHaveProperty("file_path");
-    expect(bugTwo).not.toHaveProperty("file_path");
+    expect(bugOne).toEqual(bugOneBefore);
+    expect(bugTwo).toEqual(bugTwoBefore);
     expect(envelope.findings).toHaveLength(2);
+    expect(envelope.findings).toEqual(findingsBefore);
   });
 
   test("returns the original envelope unchanged when nothing is dropped", () => {
