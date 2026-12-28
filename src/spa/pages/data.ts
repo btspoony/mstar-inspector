@@ -3636,6 +3636,11 @@ function isSandboxImageList(value: unknown): value is Array<{ id: string; enable
     value.every((row) => isRecord(row) && typeof row.id === "string" && typeof row.enabled === "boolean")
   );
 }
+interface BreadcrumbEventGlobal {
+  CustomEvent?: new (type: string, init?: { detail: unknown }) => unknown;
+  dispatchEvent?: (event: unknown) => boolean;
+}
+
 /**
  * The bot page's payload: the bot-owned sections plus `can_manage`. Validated
  * field by field like {@link parseSettings} — a payload that cannot round-trip
@@ -3704,12 +3709,16 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
   ) {
     return null;
   }
-  if (typeof window !== "undefined" && typeof window.CustomEvent === "function") {
+  const globalScope = globalThis as unknown as BreadcrumbEventGlobal & {
+    document?: { defaultView?: BreadcrumbEventGlobal | null } | null;
+  };
+  const eventGlobal = globalScope.document?.defaultView ?? globalScope;
+  if (typeof eventGlobal.dispatchEvent === "function" && typeof eventGlobal.CustomEvent === "function") {
     const rawLabel = (typeof app.name === "string" ? app.name : null) ?? app.github_name ?? app.github_slug;
     const botLabel = rawLabel?.trim() ?? "";
     if (app.id.trim() !== "" && botLabel !== "") {
-      window.dispatchEvent(
-        new window.CustomEvent(BREADCRUMB_LABELS_EVENT, {
+      eventGlobal.dispatchEvent(
+        new eventGlobal.CustomEvent(BREADCRUMB_LABELS_EVENT, {
           detail: { botId: app.id, botLabel },
         }),
       );
