@@ -1,5 +1,9 @@
 
 import type { D1Like, ReviewCheckRow } from "../store/types";
+import { evaluateReviewGate, type ReviewGateDecision } from "@mstar-harness/engine/review-qc";
+
+export { evaluateReviewGate };
+export type { ReviewGateDecision };
 import {
   adoptReleasedCheckAttempt,
   attachCheckRunId,
@@ -1011,12 +1015,20 @@ export async function openPublicationFence(
 
 
 /**
- * The per-App review gate (spec §7.9): a published review satisfies it only
- * when its verdict is one of `passVerdicts` AND its score is at least
- * `minScore`. Both values come from the App row; `passVerdicts` is engine
- * `PR_VERDICTS` vocabulary, validated by the store before any write.
+ * The per-App review gate (spec §7.9): a published review passes only when
+ * its verdict is on `passVerdicts` (subject to the Override Invariant:
+ * `needs fixes`, `blocked` and `incomplete` never pass regardless of the
+ * list), its score is at least `minScore`, and, when `minConfidence` is set,
+ * its tally confidence meets that floor. `passVerdicts` is engine
+ * `PR_VERDICTS` vocabulary, validated by the store before any write; Stage 3a
+ * reads only `minScore`/`passVerdicts` from the App row.
  */
-export type ReviewGate = { minScore: number; passVerdicts: readonly string[] };
+export type ReviewGate = {
+  minScore: number;
+  passVerdicts: readonly string[];
+  /** Optional confidence floor, integer 0..100. undefined or null = disabled (legacy behavior). */
+  minConfidence?: number | null;
+};
 
 /**
  * Who produced a verdict, as a completed review's Check names it: the Review
@@ -1049,12 +1061,27 @@ const SUMMARY_MAX_CHARS = 2_000;
  * The executor sentence itself is bounded (`boundedText` caps each name at 240),
  * so the reserve always fits; the facts are short fixed templates.
  */
-function verdictSummary(facts: string, seatLine: string | undefined, executor: CheckExecutor | null): string {
+function verdictSummary(
+  facts: string,
+  seatLine: string | undefined,
+  executor: CheckExecutor | null,
+  confidenceNote = "",
+): string {
   const sentence = executorLine(executor);
   const raw = seatLine === undefined || seatLine === "" ? "" : ` ${seatLine}`;
-  const budget = Math.max(0, SUMMARY_MAX_CHARS - facts.length - sentence.length);
-  const coverage = raw.length <= budget ? raw : raw.slice(0, budget).trimEnd();
-  return `${facts}${coverage}${sentence}`;
+  if (confidenceNote === "") {
+    // Exact legacy behavior — zero change to existing summary strings.
+    const budget = Math.max(0, SUMMARY_MAX_CHARS - facts.length - sentence.length);
+    const coverage = raw.length <= budget ? raw : raw.slice(0, budget).trimEnd();
+    return `${facts}${coverage}${sentence}`;
+  }
+  // Priority order: facts + executorLine > seatLine > confidenceNote.
+  const head = facts.endsWith(".") ? facts.slice(0, -1) : facts;
+  const fixedBudget = Math.max(0, SUMMARY_MAX_CHARS - head.length - 1 - sentence.length);
+  const coverage = raw.length <= fixedBudget ? raw : raw.slice(0, fixedBudget).trimEnd();
+  const afterCoverage = Math.max(0, SUMMARY_MAX_CHARS - head.length - 1 - coverage.length - sentence.length);
+  const conf = confidenceNote.length <= afterCoverage ? confidenceNote : confidenceNote.slice(0, afterCoverage);
+  return `${head}${conf}.${coverage}${sentence}`;
 }
 
 function executorLine(executor: CheckExecutor | null): string {
@@ -1085,11 +1112,13 @@ export const CHECK_SUMMARIES = {
     gate: ReviewGate,
     executor: CheckExecutor | null,
     seatLine?: string,
+    confidenceNote?: string,
   ) =>
     verdictSummary(
       `Review gate met for ${sha7} (round ${round}): verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
       seatLine,
       executor,
+      confidenceNote ?? "",
     ),
   gateMissed: (
     sha7: string,
@@ -1098,11 +1127,13 @@ export const CHECK_SUMMARIES = {
     gate: ReviewGate,
     executor: CheckExecutor | null,
     seatLine?: string,
+    confidenceNote?: string,
   ) =>
     verdictSummary(
       `Review gate missed for ${sha7}: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
       seatLine,
       executor,
+      confidenceNote ?? "",
     ),
   inProgress: (sha7: string) => `Review started for ${sha7} — this run reports the review of this commit.`,
   /** The periodic in-progress relabel (spec §7.9): the head and the time spent so far, nothing else. */
@@ -1120,11 +1151,13 @@ export const CHECK_SUMMARIES = {
     gate: ReviewGate,
     executor: CheckExecutor | null,
     seatLine?: string,
+    confidenceNote?: string,
   ) =>
     verdictSummary(
       `No new changes at ${head7} (since ${base7}); the review gate result of ${base7} is inherited: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
       seatLine,
       executor,
+      confidenceNote ?? "",
     ),
   inheritedGateMissed: (
     head7: string,
@@ -1134,11 +1167,13 @@ export const CHECK_SUMMARIES = {
     gate: ReviewGate,
     executor: CheckExecutor | null,
     seatLine?: string,
+    confidenceNote?: string,
   ) =>
     verdictSummary(
       `No new changes at ${head7} (since ${base7}); the review gate of ${base7} was missed: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
       seatLine,
       executor,
+      confidenceNote ?? "",
     ),
   sameHeadInheritedGateMet: (
     sha7: string,
@@ -1147,11 +1182,13 @@ export const CHECK_SUMMARIES = {
     gate: ReviewGate,
     executor: CheckExecutor | null,
     seatLine?: string,
+    confidenceNote?: string,
   ) =>
     verdictSummary(
       `No new changes since the reviewed head ${sha7}; its own gate result is inherited: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
       seatLine,
       executor,
+      confidenceNote ?? "",
     ),
   sameHeadInheritedGateMissed: (
     sha7: string,
@@ -1160,11 +1197,13 @@ export const CHECK_SUMMARIES = {
     gate: ReviewGate,
     executor: CheckExecutor | null,
     seatLine?: string,
+    confidenceNote?: string,
   ) =>
     verdictSummary(
       `No new changes since the reviewed head ${sha7}; its own gate was missed: verdict "${boundedText(verdict, "unknown")}", score ${score} (floor ${gate.minScore}; allowed: ${verdictsText(gate)}).`,
       seatLine,
       executor,
+      confidenceNote ?? "",
     ),
   superseded: (sha7: string) =>
     `Review attempt was superseded by a newer commit; no review was published for ${sha7}.`,
@@ -1380,17 +1419,18 @@ export function decideConclusion(input: {
       return terminalFailure("unknown-failure");
     }
     const seatLine = partialSeatCoverageLine(review.seatCoverage);
-    const met = review.scorePct >= gate.minScore && gate.passVerdicts.includes(review.verdict);
+    const decision = evaluateReviewGate(gate, review);
+    const met = decision.pass;
     return met
       ? {
           desired: "success",
           title: CHECK_NAME,
-          summary: CHECK_SUMMARIES.gateMet(sha7, proof.round, review.verdict, review.scorePct, gate, input.executor, seatLine),
+          summary: CHECK_SUMMARIES.gateMet(sha7, proof.round, review.verdict, review.scorePct, gate, input.executor, seatLine, decision.confidenceNote),
         }
       : {
           desired: "failure",
           title: CHECK_NAME,
-          summary: CHECK_SUMMARIES.gateMissed(sha7, review.verdict, review.scorePct, gate, input.executor, seatLine),
+          summary: CHECK_SUMMARIES.gateMissed(sha7, review.verdict, review.scorePct, gate, input.executor, seatLine, decision.confidenceNote),
         };
   }
   if (inherited !== undefined) {
@@ -1401,21 +1441,22 @@ export function decideConclusion(input: {
       return terminalFailure("unknown-failure");
     }
     const seatLine = partialSeatCoverageLine(review.seatCoverage);
-    const met = review.scorePct >= gate.minScore && gate.passVerdicts.includes(review.verdict);
+    const decision = evaluateReviewGate(gate, review);
+    const met = decision.pass;
     return met
       ? {
           desired: "success",
           title: CHECK_NAME,
           summary: sameHead
-            ? CHECK_SUMMARIES.sameHeadInheritedGateMet(head7, review.verdict, review.scorePct, gate, input.executor, seatLine)
-            : CHECK_SUMMARIES.inheritedGateMet(head7, base7, review.verdict, review.scorePct, gate, input.executor, seatLine),
+            ? CHECK_SUMMARIES.sameHeadInheritedGateMet(head7, review.verdict, review.scorePct, gate, input.executor, seatLine, decision.confidenceNote)
+            : CHECK_SUMMARIES.inheritedGateMet(head7, base7, review.verdict, review.scorePct, gate, input.executor, seatLine, decision.confidenceNote),
         }
       : {
           desired: "failure",
           title: CHECK_NAME,
           summary: sameHead
-            ? CHECK_SUMMARIES.sameHeadInheritedGateMissed(head7, review.verdict, review.scorePct, gate, input.executor, seatLine)
-            : CHECK_SUMMARIES.inheritedGateMissed(head7, base7, review.verdict, review.scorePct, gate, input.executor, seatLine),
+            ? CHECK_SUMMARIES.sameHeadInheritedGateMissed(head7, review.verdict, review.scorePct, gate, input.executor, seatLine, decision.confidenceNote)
+            : CHECK_SUMMARIES.inheritedGateMissed(head7, base7, review.verdict, review.scorePct, gate, input.executor, seatLine, decision.confidenceNote),
         };
   }
   if (outcome === "skipped") {

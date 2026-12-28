@@ -139,7 +139,14 @@ export type CheckConclusion = {
  * when the row carries no readable tally — the caller treats that as an
  * unreadable gate input, never as a pass.
  */
-export type PublishedReview = { verdict: string; scorePct: number | null; seatCoverage?: ReviewCoverage | null };
+export type PublishedReviewConfidence = { pct: number; tier: "high" | "medium" | "low" };
+export type PublishedReview = {
+  verdict: string;
+  scorePct: number | null;
+  seatCoverage?: ReviewCoverage | null;
+  /** Validated tally.confidence snapshot, or null when the envelope lacks a valid confidence block. */
+  confidence?: PublishedReviewConfidence | null;
+};
 
 /** The §7.9 claim outcome union. */
 export type ClaimAttemptResult =
@@ -2500,7 +2507,7 @@ export async function readInheritedReview(
   if (row === null || row.envelope === null) return null;
   const envelope = recordOf(parseJson(row.envelope));
   if (envelope === null || typeof envelope.verdict !== "string") return null;
-  return { verdict: envelope.verdict, scorePct: tallyScore(envelope) };
+  return { verdict: envelope.verdict, scorePct: tallyScore(envelope), confidence: tallyConfidence(envelope) };
 }
 
 async function readPublicationReview(
@@ -2531,6 +2538,7 @@ async function readPublicationReview(
   return {
     verdict: envelope.verdict,
     scorePct: tallyScore(envelope),
+    confidence: tallyConfidence(envelope),
     ...(isReviewCoverage(coverage) ? { seatCoverage: coverage } : {}),
   };
 }
@@ -2555,4 +2563,16 @@ function tallyScore(envelope: unknown): number | null {
   if (tally === null) return null;
   const { scorePct } = tally;
   return typeof scorePct === "number" && Number.isInteger(scorePct) && scorePct >= 0 && scorePct <= 100 ? scorePct : null;
+}
+
+function tallyConfidence(envelope: unknown): PublishedReviewConfidence | null {
+  const tally = recordOf(recordOf(envelope)?.tally);
+  if (tally === null) return null;
+  const confidence = recordOf(tally.confidence);
+  if (confidence === null) return null;
+  const { pct, tier } = confidence;
+  if (typeof pct !== "number" || !Number.isInteger(pct) || pct < 0 || pct > 100) return null;
+  const expectedTier = pct >= 80 ? "high" : pct >= 60 ? "medium" : "low";
+  if (tier !== expectedTier) return null;
+  return { pct, tier: expectedTier };
 }

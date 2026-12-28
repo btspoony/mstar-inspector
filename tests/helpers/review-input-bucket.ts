@@ -202,6 +202,9 @@ export async function resolvedRunnerInput(
     recheck: prepared.recheckInput,
     recheckAssignmentMaxBytes: prepared.recheckAssignmentMaxBytes,
     prContext: prepared.prContext,
+    ...(prepared.captureFailed === true || prepared.pendingApplyFailed === true
+      ? { contextIncomplete: true }
+      : {}),
     seats: (prepared.seatSelection as { seats?: unknown } | undefined)?.seats,
   };
 }

@@ -1,6 +1,12 @@
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { REVIEW_EMOJI, renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
+import {
+  CALIBRATION_STATUSES,
+  REVIEW_EMOJI,
+  SCORING_V2_CALIBRATION_STATUS,
+  SCORING_V2_SCORE_VERSION,
+  renderReviewMarkdown,
+} from "@mstar-harness/engine/review-qc";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import {
   buildDashboardPrUrl,
@@ -3299,5 +3305,139 @@ describe("dashboard PR details URL", () => {
       batch: (statements) => db.batch(statements),
     };
     expect(await resolveDashboardPrUrlForScope(failing, "self-hosted", SCOPE)).toBeUndefined();
+  });
+});
+
+describe("Gate Card V1.1 placement and legacy V1 identity (contract §5)", () => {
+  const report: ReportDoc = {
+    schema: "mstar.report/v1",
+    headSha: "abc1234",
+    overview: "Adds an expiry guard to the auth path.",
+    linkedIssueAc: "Expiry rejected: met.",
+    verified: "- unit suite → green",
+    rejected: "**Retry loop**: rejected — the diff never touches it.",
+    planToFix: "1. Add the guard.\n2. Rerun the suite.",
+  };
+  const v2Output: ReviewOutput = {
+    schema: "mstar.review/v1",
+    verdict: "ship it",
+    summary_md: "One minor caching issue.",
+    findings: [
+      {
+        mergeClass: "may-fix",
+        category: "perf",
+        file_path: "src/cache/manifest.ts",
+        line_start: 42,
+        line_end: 42,
+        title: "Cache parsed manifest between invocations",
+        body: "Repeatedly parses the same manifest on warm calls.",
+      },
+    ],
+    tally: {
+      verdict: "ship it",
+      scorePct: 94,
+      tally: { mustFix: 0, shouldFix: 0, mayFix: 1, nit: 0 },
+      chatHeader: "ship it · 94% (mergeable)",
+      band: "mergeable",
+      confidence: { pct: 87, tier: "high" },
+      dimensions: {
+        correctness: { applicable: true, weight: 45, score: 94, factors: ["may-fix-finding"] },
+        security_contracts: { applicable: false, weight: 25, score: null, factors: [] },
+        spec_alignment: { applicable: true, weight: 15, score: 100, factors: [] },
+        verification_hygiene: { applicable: true, weight: 15, score: 100, factors: [] },
+      },
+      calibration_status: SCORING_V2_CALIBRATION_STATUS,
+      score_version: SCORING_V2_SCORE_VERSION,
+    },
+  };
+
+  test("Gate Card V1.1 keeps head/meta/table/breakdown intact and places the overview after </details>", () => {
+    const body = buildReviewBody(
+      v2Output,
+      0,
+      { report, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" },
+      REVIEW_BODY_LIMIT,
+      null,
+      undefined,
+      null,
+      { round: 2, headSha: "e7c109b123456789", gateFloor: 80 },
+    );
+    expect(body.startsWith("## ✅ Verdict: `ship it` · 94 / 100 · High confidence (87%)")).toBe(true);
+    expect(body).toContain("Round 2 · `e7c109b` · Gate 80 · Confidence 87% (High)");
+    expect(body).toContain("| 🔴 Must-fix | 🟠 Should-fix | 🟡 May-fix | ⚪ Nit |");
+    expect(body).toContain("<details><summary>Score breakdown</summary>");
+    expect(body).toContain(`- Review confidence: 87% (High), ${SCORING_V2_CALIBRATION_STATUS} calibration.`);
+    expect(CALIBRATION_STATUSES).toContain(SCORING_V2_CALIBRATION_STATUS);
+    expect(body).toContain("- Confidence limits: none.");
+    const detailsClose = body.indexOf("</details>");
+    const overviewAt = body.indexOf("**What this PR does**: Adds an expiry guard to the auth path.");
+    const findingsAt = body.indexOf("### Findings");
+    expect(overviewAt).toBeGreaterThan(detailsClose);
+    expect(overviewAt).toBeLessThan(findingsAt);
+    expect(body.split("\n").filter((line) => line === "### Findings")).toHaveLength(1);
+  });
+
+  test("legacy V1 output with confidence-free tally has no score breakdown and is byte-identical to the renderer", () => {
+    const legacy: ReviewOutput = {
+      schema: "mstar.review/v1",
+      verdict: "needs fixes",
+      summary_md: "Two issues found in the diff.",
+      findings: [finding("should-fix", "Fractional expiry comparison")],
+      tally: {
+        verdict: "needs fixes",
+        scorePct: 45,
+        tally: { mustFix: 0, shouldFix: 2, nit: 1 },
+        chatHeader: "unused here",
+      },
+    };
+    const body = buildReviewBody(legacy);
+    expect(body).toBe(renderReviewMarkdown(legacy));
+    expect(body).not.toContain("<details><summary>Score breakdown</summary>");
+  });
+
+  test("Gate Card V1.1 clamps under REVIEW_BODY_LIMIT while preserving markers and closing </details>", () => {
+    const headSha = "0123456789abcdef0123456789abcdef01234567";
+    const publicationMarker = buildPublicationMarker({
+      publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      headSha,
+      kind: "review",
+    });
+    const body = buildPreparedReviewBody({
+      output: { ...v2Output, summary_md: "x".repeat(REVIEW_BODY_LIMIT + 5_000) },
+      omittedFindings: 0,
+      round: 2,
+      headSha,
+      publicationMarker,
+      reportParts: { report, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" },
+      gateFloor: 80,
+    });
+    expect(body.length).toBeLessThanOrEqual(REVIEW_BODY_LIMIT);
+    expect(body.startsWith("<!-- mstar-inspector:review:v1 round=2 -->\n")).toBe(true);
+    expect(body.trimEnd().endsWith(publicationMarker)).toBe(true);
+    const opens = (body.match(/<details>/g) ?? []).length;
+    const closes = (body.match(/<\/details>/g) ?? []).length;
+    expect(opens).toBe(closes);
+  });
+
+  test("overview placement after </details> is deterministic for the empty-confidence/dimensions-less case (legacy byte-identical path)", () => {
+    const legacyWithReport = buildReviewBody(
+      {
+        schema: "mstar.review/v1",
+        verdict: "needs fixes",
+        summary_md: "Two issues found in the diff.",
+        findings: [finding("should-fix", "Fractional expiry comparison")],
+        tally: {
+          verdict: "needs fixes",
+          scorePct: 45,
+          tally: { mustFix: 0, shouldFix: 2, nit: 1 },
+          chatHeader: "unused here",
+        },
+      },
+      0,
+      { report, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" },
+    );
+    expect(legacyWithReport).not.toContain("<details><summary>Score breakdown</summary>");
+    expect(legacyWithReport.indexOf("**What this PR does**")).toBeGreaterThan(legacyWithReport.indexOf("| 0 | **2** | 0 | **1** |"));
+    expect(legacyWithReport.indexOf("**What this PR does**")).toBeLessThan(legacyWithReport.indexOf("### Findings"));
   });
 });

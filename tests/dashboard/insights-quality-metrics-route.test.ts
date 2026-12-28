@@ -58,6 +58,7 @@ const INSIGHTS_KEYS = [
   "findings_distribution",
   "repos",
   "quality_metrics",
+  "calibration",
 ].sort();
 
 function envFor(db: TestD1): Env {

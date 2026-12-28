@@ -177,6 +177,7 @@ describe("GET /dashboard/api/targets/:targetId/insights/summary", () => {
         "findings_distribution",
         "repos",
         "quality_metrics",
+        "calibration",
       ].sort(),
     );
     expect(body.window_days).toBe(30);

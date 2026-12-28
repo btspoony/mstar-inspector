@@ -4105,6 +4105,7 @@ export type RunReviewAttemptInput = {
   recheckAssignmentMaxBytes?: number;
   prContext?: PrContext;
   priorFindings?: PriorFinding[];
+  contextIncomplete?: boolean;
   observedChangedLines?: number | null;
   seats?: number;
   reviewPolicy?: ReviewPolicyInput;
@@ -4116,6 +4117,7 @@ export type RunReviewAttemptInput = {
     priorFindings?: PriorFinding[];
     reviewPolicy?: ReviewPolicyInput;
     seats: number | undefined;
+    contextIncomplete?: boolean;
   };
   /**
    * The admitted provider decision this callback resolved. Present on every
@@ -4182,6 +4184,7 @@ function reviewRunLegacyInput(input: RunReviewAttemptInput): RunReviewAttemptInp
           priorFindings: input.priorFindings,
           reviewPolicy: input.reviewPolicy,
           seats: input.seats,
+          ...(input.contextIncomplete === true ? { contextIncomplete: true } : {}),
         }
       : undefined)
   );
@@ -4445,6 +4448,7 @@ export async function launchReviewRunner(
       ...priorFindingsSnapshotField(legacyInput?.priorFindings, [token, ...progress.secretValues]),
       ...(legacyInput?.reviewPolicy !== undefined ? { reviewPolicy: legacyInput.reviewPolicy } : {}),
       ...(legacyInput?.seats !== undefined ? { seats: legacyInput.seats } : {}),
+      ...(legacyInput?.contextIncomplete === true ? { contextIncomplete: true } : {}),
     };
     runnerInputBytes = new TextEncoder().encode(JSON.stringify(runnerInput));
     if (runnerInputBytes.byteLength > RUNNER_DOCUMENT_MAX_BYTES) {

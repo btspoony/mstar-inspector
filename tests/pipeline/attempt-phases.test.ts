@@ -967,7 +967,7 @@ describe("same-attempt Check resumption after an isolate recycle (spec §7.9a)",
       db: db as never,
       nowMs: () => Date.now(),
       getAdapter: () => adapter,
-      getCheckGate: async () => ({ minScore: 0, passVerdicts: ["needs fixes"] }),
+      getCheckGate: async () => ({ minScore: 0, passVerdicts: ["ship it"] }),
     });
   }
 
@@ -978,10 +978,11 @@ describe("same-attempt Check resumption after an isolate recycle (spec §7.9a)",
     h.sandbox.resolvedSha = SHA;
     h.sandbox.runnerStdout = JSON.stringify({
       ...VALID_OUTPUT,
+      verdict: "ship it",
       tally: {
-        verdict: "needs fixes",
+        verdict: "ship it",
         scorePct: 90,
-        tally: { mustFix: 0, shouldFix: 1, nit: 0 },
+        tally: { mustFix: 0, shouldFix: 0, nit: 0 },
         chatHeader: "h",
       },
     });
@@ -1505,7 +1506,16 @@ describe("§7.9a condition 1 — a refused dispatch keeps the publication link",
     const payload = makePayload();
     registerGitOpsCommands(h.sandbox, payload);
     h.sandbox.resolvedSha = SHA;
-    h.sandbox.runnerStdout = JSON.stringify(VALID_OUTPUT);
+    h.sandbox.runnerStdout = JSON.stringify({
+      ...VALID_OUTPUT,
+      verdict: "ship it",
+      tally: {
+        verdict: "ship it",
+        scorePct: 92,
+        tally: { mustFix: 0, shouldFix: 0, nit: 0 },
+        chatHeader: "h",
+      },
+    });
     const ref = makeRef(payload);
     const step = await prepareAttempt(deps, ref);
     if (step.kind !== "prepared") throw new Error(`prepare did not hand off: ${step.kind}`);
@@ -1570,7 +1580,7 @@ describe("§7.9a condition 1 — a refused dispatch keeps the publication link",
       },
     } as ChecksOctokit;
     const adapter = createChecksAdapter({ db, nowMs: () => now, getOctokit: async () => octokit });
-    const gate = { minScore: 0, passVerdicts: ["needs fixes"] };
+    const gate = { minScore: 0, passVerdicts: ["ship it"] };
     const lifecycle = createCheckLifecycle({
       db,
       nowMs: () => now,
@@ -1614,9 +1624,9 @@ describe("§7.9a condition 1 — a refused dispatch keeps the publication link",
               payload: {
                 ...(staged.payload.artifact.payload as Record<string, unknown>),
                 tally: {
-                  verdict: "needs fixes",
+                  verdict: "ship it",
                   scorePct: 92,
-                  tally: { mustFix: 0, shouldFix: 1, nit: 0 },
+                  tally: { mustFix: 0, shouldFix: 0, nit: 0 },
                   chatHeader: "h",
                 },
               },

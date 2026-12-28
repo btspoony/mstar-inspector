@@ -311,12 +311,17 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
       [1, null],
     ]);
     expect(Object.keys(body.items[0]!).sort()).toEqual([
+      "calibration_status",
+      "confidence_pct",
+      "confidence_tier",
+      "dimensions",
       "duration_ms",
       "head_sha",
       "model",
       "provider",
       "reviewed_at",
       "round",
+      "score",
       "severity_counts",
       "verdict",
     ]);
@@ -391,6 +396,11 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
       provider: "",
       reviewed_at: "2026-01-02 00:00:00",
       head_sha: "sha-1",
+      score: null,
+      confidence_pct: null,
+      confidence_tier: null,
+      calibration_status: null,
+      dimensions: null,
     });
     expect(body.counts).toEqual({ findings: 2, reviews: 2, failures: 1, must_fix: 1 });
   });

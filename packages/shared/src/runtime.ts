@@ -131,6 +131,8 @@ export type AgentRuntimeRunInput = {
   prContext?: PrContext;
   priorFindings?: PriorFinding[];
   reviewPolicy?: ReviewPolicyInput;
+  /** Worker-prepared context was stale/incomplete (capture or pending journal apply failed). */
+  contextIncomplete?: boolean;
   signal?: AbortSignal;
   /** Called after every completed turn with the running per-(provider, model) total; the runner flushes it to TOKEN_USAGE_PATH. Never called after runReview settles. */
   onTokenUsage?: (buckets: TokenUsageBucket[]) => void;

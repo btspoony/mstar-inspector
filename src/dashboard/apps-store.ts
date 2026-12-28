@@ -371,6 +371,17 @@ export type PullRequestRetention = { days: number; cap: number };
 
 const PULL_REQUEST_LEDGER_ORDER = "last_seen_at DESC, pr_number DESC";
 
+const reviewScoreSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.scorePct') = 'integer' AND json_extract(${a}.envelope, '$.tally.scorePct') BETWEEN 0 AND 100 THEN json_extract(${a}.envelope, '$.tally.scorePct') ELSE NULL END`;
+const reviewConfidencePctSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.confidence.pct') = 'integer' AND json_extract(${a}.envelope, '$.tally.confidence.pct') BETWEEN 0 AND 100 THEN json_extract(${a}.envelope, '$.tally.confidence.pct') ELSE NULL END`;
+const reviewConfidenceTierSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.confidence.tier') = 'text' AND json_extract(${a}.envelope, '$.tally.confidence.tier') IN ('high', 'medium', 'low') THEN json_extract(${a}.envelope, '$.tally.confidence.tier') ELSE NULL END`;
+const reviewCalibrationStatusSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.calibration_status') = 'text' AND json_extract(${a}.envelope, '$.tally.calibration_status') IN ('beta', 'calibrated') THEN json_extract(${a}.envelope, '$.tally.calibration_status') ELSE NULL END`;
+const reviewDimensionsSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.dimensions') = 'object' THEN json_extract(${a}.envelope, '$.tally.dimensions') ELSE NULL END`;
+
 const PULL_REQUEST_REPO_PREDICATE = " AND owner = ? AND repo = ?";
 
 const PULL_REQUEST_HEAD_FAILURE_SQL = `AND f.head_sha <> '' AND f.head_sha = (
@@ -616,6 +627,9 @@ export type PullRequestRow = {
     reviewed_at: string;
     round: number | null;
     score: number | null;
+    confidence_pct?: number | null;
+    confidence_tier?: "high" | "medium" | "low" | null;
+    calibration_status?: "beta" | "calibrated" | null;
     severity_counts: {
       must_fix: number;
       should_fix: number;
@@ -3682,7 +3696,10 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                          'verdict', r.verdict,
                          'reviewed_at', r.reviewed_at,
                          'round', r.round,
-                         'score', CASE WHEN json_valid(r.envelope) AND json_type(r.envelope, '$.tally.scorePct') = 'integer' THEN json_extract(r.envelope, '$.tally.scorePct') ELSE NULL END,
+                         'score', ${reviewScoreSql("r")},
+                         'confidence_pct', ${reviewConfidencePctSql("r")},
+                         'confidence_tier', ${reviewConfidenceTierSql("r")},
+                         'calibration_status', ${reviewCalibrationStatusSql("r")},
                          'severity_counts',
                          (SELECT json_object(
                             'must_fix', COALESCE(SUM(CASE WHEN fd.severity = 'must-fix' THEN 1 ELSE 0 END), 0),
@@ -3754,7 +3771,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             .bind(...scopeBinds, owner, repo, prNumber),
           db
             .prepare(
-              `SELECT verdict, model, provider, reviewed_at, head_sha FROM reviews r
+              `SELECT verdict, model, provider, reviewed_at, head_sha,
+                      ${reviewScoreSql("r")} AS score,
+                      ${reviewConfidencePctSql("r")} AS confidence_pct,
+                      ${reviewConfidenceTierSql("r")} AS confidence_tier,
+                      ${reviewCalibrationStatusSql("r")} AS calibration_status,
+                      ${reviewDimensionsSql("r")} AS dimensions
+               FROM reviews r
                WHERE ${ledgerScopeSql("r", scope)} AND r.owner = ? AND r.repo = ? AND r.pr_number = ?
                ORDER BY reviewed_at DESC, rowid DESC LIMIT 1`,
             )
@@ -3831,7 +3854,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             .bind(...scopeBinds, owner, repo, prNumber),
           db
             .prepare(
-              `SELECT verdict, model, provider, reviewed_at, head_sha FROM reviews r
+              `SELECT verdict, model, provider, reviewed_at, head_sha,
+                      ${reviewScoreSql("r")} AS score,
+                      ${reviewConfidencePctSql("r")} AS confidence_pct,
+                      ${reviewConfidenceTierSql("r")} AS confidence_tier,
+                      ${reviewCalibrationStatusSql("r")} AS calibration_status,
+                      ${reviewDimensionsSql("r")} AS dimensions
+               FROM reviews r
                WHERE ${ledgerScopeSql("r", scope)} AND r.owner = ? AND r.repo = ? AND r.pr_number = ?
                ORDER BY reviewed_at DESC, rowid DESC LIMIT 1`,
             )
@@ -3956,11 +3985,17 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .prepare(
             `SELECT x.verdict, x.model, x.provider, x.reviewed_at, x.head_sha,
                     x.round, x.duration_ms,
+                    x.score, x.confidence_pct, x.confidence_tier, x.calibration_status, x.dimensions,
                     (SELECT json_group_object(f.severity, f.n)
                        FROM (SELECT severity, COUNT(*) AS n FROM findings
                               WHERE review_id = x.id GROUP BY severity) f) AS severity_counts
              FROM (SELECT r.id, r.rowid AS rid, r.verdict, r.model, r.provider, r.reviewed_at,
                           r.head_sha, r.duration_ms,
+                          ${reviewScoreSql("r")} AS score,
+                          ${reviewConfidencePctSql("r")} AS confidence_pct,
+                          ${reviewConfidenceTierSql("r")} AS confidence_tier,
+                          ${reviewCalibrationStatusSql("r")} AS calibration_status,
+                          ${reviewDimensionsSql("r")} AS dimensions,
                           COALESCE(
                             r.round,
                             ROW_NUMBER() OVER (ORDER BY r.reviewed_at ASC, r.rowid ASC)
@@ -5079,6 +5114,11 @@ export type PullRequestReviewDetailRow = {
   round: number;
   duration_ms: number | null;
   severity_counts: string;
+  score: number | null;
+  confidence_pct: number | null;
+  confidence_tier: string | null;
+  calibration_status: string | null;
+  dimensions: string | null;
 };
 
 /**
@@ -5141,9 +5181,15 @@ export type PullRequestHeadRow = PullRequestBaseRow & {
 
 export function parseLatestReview(raw: string | null): PullRequestRow["latest_review"] {
   if (raw === null) return null;
-  let parsed: Omit<NonNullable<PullRequestRow["latest_review"]>, "score"> & {
+  let parsed: Omit<
+    NonNullable<PullRequestRow["latest_review"]>,
+    "score" | "confidence_pct" | "confidence_tier" | "calibration_status"
+  > & {
     severity_counts?: unknown;
     score?: unknown;
+    confidence_pct?: unknown;
+    confidence_tier?: unknown;
+    calibration_status?: unknown;
   };
   try {
     parsed = JSON.parse(raw) as typeof parsed;
@@ -5167,11 +5213,30 @@ export function parseLatestReview(raw: string | null): PullRequestRow["latest_re
   const rawScore = parsed.score;
   const score =
     typeof rawScore === "number" && Number.isInteger(rawScore) && rawScore >= 0 && rawScore <= 100 ? rawScore : null;
+  const rawConfidencePct = parsed.confidence_pct;
+  const confidence_pct =
+    typeof rawConfidencePct === "number" &&
+    Number.isInteger(rawConfidencePct) &&
+    rawConfidencePct >= 0 &&
+    rawConfidencePct <= 100
+      ? rawConfidencePct
+      : null;
+  const rawConfidenceTier = parsed.confidence_tier;
+  const confidence_tier =
+    rawConfidenceTier === "high" || rawConfidenceTier === "medium" || rawConfidenceTier === "low"
+      ? rawConfidenceTier
+      : null;
+  const rawCalibrationStatus = parsed.calibration_status;
+  const calibration_status =
+    rawCalibrationStatus === "beta" || rawCalibrationStatus === "calibrated" ? rawCalibrationStatus : null;
   return {
     verdict: parsed.verdict,
     reviewed_at: parsed.reviewed_at,
     round: parsed.round ?? null,
     score,
+    confidence_pct,
+    confidence_tier,
+    calibration_status,
     severity_counts,
   };
 }

@@ -9,6 +9,8 @@
  */
 export const CHECK_MIN_SCORE_MIN = 0;
 export const CHECK_MIN_SCORE_MAX = 100;
+export const CHECK_MIN_CONFIDENCE_MIN = 0;
+export const CHECK_MIN_CONFIDENCE_MAX = 100;
 
 /** The floor a new App starts at when its workspace has not chosen one. */
 export const DEFAULT_CHECK_MIN_SCORE = 60;
@@ -20,5 +22,15 @@ export function isCheckMinScoreValue(value: unknown): value is number {
     Number.isInteger(value) &&
     value >= CHECK_MIN_SCORE_MIN &&
     value <= CHECK_MIN_SCORE_MAX
+  );
+}
+
+/** Integer 0..100 — optional minConfidence value guard shared by write faces and gate evaluation. */
+export function isCheckMinConfidenceValue(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= CHECK_MIN_CONFIDENCE_MIN &&
+    value <= CHECK_MIN_CONFIDENCE_MAX
   );
 }
