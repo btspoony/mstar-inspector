@@ -1430,7 +1430,7 @@ export function ChainEditor({
               className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-2"
             >
               <span className="min-w-0 break-all font-mono text-sm">{selector}</span>
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="ms-auto flex flex-wrap items-center gap-1.5">
                 <Button
                   type="button"
                   variant="outline"

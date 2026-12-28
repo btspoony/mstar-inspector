@@ -679,6 +679,29 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                       if (li.scrollWidth > li.clientWidth + 1) {
                         problems.push(`chain row internal horizontal overflow: ${li.scrollWidth} > ${li.clientWidth}`);
                       }
+                      if (exp.viewport === "375x812") {
+                        const selectorSpan = li.querySelector("span.font-mono");
+                        const spanRect = selectorSpan?.getBoundingClientRect();
+                        const panelRight = liRect.right;
+                        if (
+                          btnRect.width <= 0 ||
+                          btnRect.right > panelRight ||
+                          panelRight - btnRect.right > 24
+                        ) {
+                          problems.push(
+                            `375 Remove not right-aligned in model row: right=${btnRect.right} panelRight=${panelRight} gap=${panelRight - btnRect.right} width=${btnRect.width}`,
+                          );
+                        }
+                        if (
+                          spanRect &&
+                          spanRect.width > 0 &&
+                          !(btnRect.top >= spanRect.bottom - 1 || btnRect.left >= spanRect.right - 1)
+                        ) {
+                          problems.push(
+                            `375 Remove overlaps selector text: btnLeft=${btnRect.left} btnTop=${btnRect.top} spanRight=${spanRect.right} spanBottom=${spanRect.bottom}`,
+                          );
+                        }
+                      }
                     }
                   }
                 } else if (group === "apps") {
