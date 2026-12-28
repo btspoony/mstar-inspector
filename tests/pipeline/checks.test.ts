@@ -61,6 +61,9 @@ import {
 } from "../../src/pipeline/comment";
 import { syncSplitPair, createMigratedTestD1, mapAppToDefaultWorkspace, type TestD1, syncReviewBotColumn } from "../store/helpers";
 import { PUBLIC_ORIGIN_KEY } from "../../src/dashboard/runtime-config-store";
+import { isCheckMinConfidenceValue } from "../../src/contracts/review-gate";
+import { evaluateReviewGate } from "../../src/pipeline/checks";
+import type { PublishedReview } from "../../src/store/review-checks";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
 const GITHUB_APP_ID = 1001;
@@ -1760,11 +1763,18 @@ describe("decideConclusion — the §7.9 gate matrix from persisted proof", () =
     }
   });
 
-  test("a non-default gate is honored (any passing verdict at a lower floor)", () => {
+  test("Override Invariant: needs fixes never passes even when listed in passVerdicts", () => {
     const loose: ReviewGate = { minScore: 50, passVerdicts: ["ship it", "needs fixes"] };
     const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate: loose, review: review("needs fixes", 60) });
+    expect(decided.desired).toBe("failure");
+    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMissed(sha7, "needs fixes", 60, loose, null));
+  });
+
+  test("a lower minScore 50 lets ship it at 60 pass", () => {
+    const loose: ReviewGate = { minScore: 50, passVerdicts: ["ship it"] };
+    const decided = decideConclusion({ executor: null, proof: normal, outcome: "expired", gate: loose, review: review("ship it", 60) });
     expect(decided.desired).toBe("success");
-    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, normal.round, "needs fixes", 60, loose, null));
+    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, normal.round, "ship it", 60, loose, null));
   });
 
   test("every summary is bounded and carries no review-approval verbs", () => {
@@ -4985,5 +4995,288 @@ describe("begin stamps the executing Bot (migration 0126)", () => {
       executionDeadlineMs: T0 + CHECK_LEASE_MS,
     });
     expect(handle?.executorBotId).toBeNull();
+  });
+});
+
+describe("review-gate minConfidence domain (contract §4.1)", () => {
+  test("isCheckMinConfidenceValue admits only integer 0..100 and preserves 0", () => {
+    expect(isCheckMinConfidenceValue(0)).toBe(true);
+    expect(isCheckMinConfidenceValue(100)).toBe(true);
+    expect(isCheckMinConfidenceValue(70)).toBe(true);
+    for (const value of [-1, 101, 50.5, null, undefined, "80", NaN, Infinity, true, {}]) {
+      expect(isCheckMinConfidenceValue(value)).toBe(false);
+    }
+  });
+});
+
+describe("evaluateReviewGate — Scoring V2 confidence truth table (contract §4.3/§4.5)", () => {
+  const g = (minScore: number, minConfidence?: number | null, passVerdicts = ["ship it"]): ReviewGate => ({
+    minScore,
+    passVerdicts,
+    ...(minConfidence === undefined ? {} : { minConfidence }),
+  });
+  const r = (verdict: string, scorePct: number | null, confidence?: PublishedReview["confidence"]): PublishedReview => ({
+    verdict,
+    scorePct,
+    ...(confidence === undefined ? {} : { confidence }),
+  });
+
+  test("disabled minConfidence reports valid confidence and ignores a missing one", () => {
+    for (const minConfidence of [undefined, null]) {
+      const gate = g(80, minConfidence);
+      const met = evaluateReviewGate(gate, r("ship it", 80, { pct: 84, tier: "high" }));
+      expect(met.pass).toBe(true);
+      expect(met.reasons).toEqual([]);
+      expect(met.confidenceNote).toBe(", confidence 84% (high)");
+
+      const legacy = evaluateReviewGate(gate, r("ship it", 85));
+      expect(legacy.pass).toBe(true);
+      expect(legacy.confidenceNote).toBe("");
+    }
+  });
+
+  test("scorePct 0 is non-null and evaluated numerically; scorePct null fails", () => {
+    const low = evaluateReviewGate(g(80), r("ship it", 0));
+    expect(low.pass).toBe(false);
+    expect(low.reasons).toContain("score 0 is below minScore 80");
+    const zeroFloor = evaluateReviewGate(g(0, 0), r("ship it", 0, { pct: 0, tier: "low" }));
+    expect(zeroFloor.pass).toBe(true);
+    expect(zeroFloor.confidenceNote).toBe(", confidence 0% (low)");
+    const missing = evaluateReviewGate(g(0, 0), r("ship it", 90));
+    expect(missing.pass).toBe(false);
+    expect(missing.confidenceNote).toBe(", confidence missing (min 0)");
+    for (const scorePct of [null]) {
+      const unreadable = evaluateReviewGate(g(80), r("ship it", scorePct, { pct: 90, tier: "high" }));
+      expect(unreadable.pass).toBe(false);
+      expect(unreadable.reasons).toContain("score is missing (no integer tally.scorePct)");
+    }
+  });
+
+  test("minConfidence boundary is inclusive and below-boundary carries the readable note", () => {
+    const gate = g(80, 70);
+    const atBoundary = evaluateReviewGate(gate, r("ship it", 95, { pct: 70, tier: "medium" }));
+    expect(atBoundary.pass).toBe(true);
+    expect(atBoundary.confidenceNote).toBe(", confidence 70% (medium)");
+    const below = evaluateReviewGate(gate, r("ship it", 95, { pct: 69, tier: "medium" }));
+    expect(below.pass).toBe(false);
+    expect(below.reasons.some((line) => line.includes("below minConfidence 70"))).toBe(true);
+    expect(below.confidenceNote).toBe(", confidence 69% (medium) below min 70");
+    expect(below.confidenceNote.length).toBeLessThanOrEqual(45);
+    expect(/^[\x20-\x7e]*$/.test(below.confidenceNote)).toBe(true);
+  });
+
+  test("missing or malformed confidence fails closed when minConfidence is enabled", () => {
+    const gate = g(80, 70);
+    for (const confidence of [undefined, null, { pct: null, tier: "high" }, { pct: 90, tier: "High" }, { pct: 80, tier: "low" }] as unknown[]) {
+      const decision = evaluateReviewGate(gate, r("ship it", 95, confidence as PublishedReview["confidence"]));
+      expect(decision.pass).toBe(false);
+      expect(decision.confidenceNote).toBe(", confidence missing (min 70)");
+      expect(decision.reasons).toContain("confidence is missing on the envelope (minConfidence 70 requires confidence.pct)");
+    }
+  });
+
+  test("Override Invariant: needs fixes, blocked and incomplete never pass regardless of passVerdicts", () => {
+    for (const verdict of ["needs fixes", "blocked", "incomplete"]) {
+      const gate = g(0, 0, ["ship it", verdict]);
+      const decision = evaluateReviewGate(gate, r(verdict, 100, { pct: 100, tier: "high" }));
+      expect(decision.pass).toBe(false);
+      expect(decision.reasons).toContain(`verdict "${verdict}" cannot pass the review gate (override invariant)`);
+    }
+  });
+
+  test("invalid runtime minConfidence fails closed", () => {
+    for (const invalid of [120, 50.5, -1, "80"] as unknown[]) {
+      const decision = evaluateReviewGate(g(80, invalid as number), r("ship it", 95, { pct: 95, tier: "high" }));
+      expect(decision.pass).toBe(false);
+      expect(decision.confidenceNote).toBe(", invalid minConfidence gate");
+      expect(decision.confidenceNote.length).toBeLessThanOrEqual(45);
+    }
+  });
+
+  test("an unreadable review returns the unreadable reason", () => {
+    expect(evaluateReviewGate(g(80), null)).toEqual({
+      pass: false,
+      reasons: ["review is unreadable"],
+      confidenceNote: "",
+    });
+  });
+});
+
+describe("decideConclusion — minConfidence and confidenceNote wiring (contract §4.4/§4.5)", () => {
+  const sha7 = SHA.slice(0, 7);
+  const proof: PublicationProof = {
+    publicationId: crypto.randomUUID(),
+    scope: SCOPE,
+    headSha: SHA,
+    kind: "review",
+    round: 2,
+    commentId: 9001,
+    bodySha256: "b".repeat(64),
+    confirmedMs: T0,
+  };
+  const gate = (minScore: number, minConfidence?: number | null, passVerdicts = ["ship it"]): ReviewGate => ({
+    minScore,
+    passVerdicts,
+    ...(minConfidence === undefined ? {} : { minConfidence }),
+  });
+
+  test("a miss caused by missing confidence stays failure, names the min, and keeps the executor sentence last", () => {
+    const executor = { appId: APP_ID, appName: "acme-bot", botId: "bot-a", botName: "infra-review" };
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate: gate(80, 70),
+      review: { verdict: "ship it", scorePct: 95 },
+      executor,
+    });
+    expect(decided.desired).toBe("failure");
+    expect(decided.summary).toContain("confidence missing (min 70).");
+    expect(decided.summary.endsWith('published as GitHub App "acme-bot".')).toBe(true);
+  });
+
+  test("a pass with disabled minConfidence on a V2 envelope reports confidence in the summary", () => {
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate: gate(80),
+      review: { verdict: "ship it", scorePct: 97, confidence: { pct: 90, tier: "high" } },
+      executor: null,
+    });
+    expect(decided.desired).toBe("success");
+    expect(decided.summary).toBe(
+      CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 97, gate(80), null, undefined, ", confidence 90% (high)"),
+    );
+    expect(decided.summary).toContain(", confidence 90% (high).");
+  });
+
+  test("legacy summaries without confidenceNote stay byte-identical", () => {
+    const legacyGate = gate(80);
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate: legacyGate,
+      review: { verdict: "ship it", scorePct: 85 },
+      executor: null,
+    });
+    expect(decided.summary).toBe(CHECK_SUMMARIES.gateMet(sha7, proof.round, "ship it", 85, legacyGate, null));
+  });
+
+  test("inherited branch applies the same minConfidence floor", () => {
+    const base = "fedcba9876543210fedcba9876543210fedcba98";
+    const decided = decideConclusion({
+      proof: null,
+      outcome: "skipped",
+      gate: gate(80, 70),
+      review: { verdict: "ship it", scorePct: 85, confidence: { pct: 60, tier: "medium" } },
+      inherited: { headSha: SHA, reviewedHeadSha: base },
+      executor: null,
+    });
+    expect(decided.desired).toBe("failure");
+    expect(decided.summary).toContain(", confidence 60% (medium) below min 70.");
+    expect(CHECK_SUMMARIES.inheritedGateMissed(sha7, base.slice(0, 7), "ship it", 85, gate(80, 70), null, undefined, ", confidence 60% (medium) below min 70")).toBe(decided.summary);
+  });
+
+  test("scorePct null stays the terminal unknown-failure even with high confidence", () => {
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate: gate(80, 70),
+      review: { verdict: "ship it", scorePct: null, confidence: { pct: 90, tier: "high" } },
+      executor: null,
+    });
+    expect(decided.desired).toBe("failure");
+    expect(decided.failureStatus).toBe("unknown-failure");
+    expect(decided.summary).toBe(TERMINAL_FAILURE_TEXT["unknown-failure"]);
+  });
+
+  test("invalid runtime minConfidence fails closed through decideConclusion", () => {
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate: gate(80, 120),
+      review: { verdict: "ship it", scorePct: 95, confidence: { pct: 95, tier: "high" } },
+      executor: null,
+    });
+    expect(decided.desired).toBe("failure");
+    expect(decided.summary).toContain(", invalid minConfidence gate.");
+  });
+});
+
+describe("verdictSummary budget priority (contract §4.4)", () => {
+  const proof: PublicationProof = {
+    publicationId: crypto.randomUUID(),
+    scope: SCOPE,
+    headSha: SHA,
+    kind: "review",
+    round: 2,
+    commentId: 9001,
+    bodySha256: "e".repeat(64),
+    confirmedMs: T0,
+  };
+  const executor = { appId: APP_ID, appName: "acme-bot", botId: "bot-a", botName: "infra-review" };
+  const sentence = ` Executed by review bot "infra-review"; published as GitHub App "acme-bot".`;
+  const huge = (prefix: string) => {
+    const longPath = (n: number) => `src/${prefix}-${String(n).padStart(4, "0")}-${"a".repeat(240)}.ts`;
+    return {
+      seatsTotal: 9,
+      seatsCompleted: 1,
+      stoppedReason: "cap" as const,
+      unreviewed: [0, 1, 2].map((i) => ({
+        seat: `seat-${i}`,
+        scope: [longPath(i * 3), longPath(i * 3 + 1), longPath(i * 3 + 2)],
+        reason: "cap",
+      })),
+    };
+  };
+
+  test("a moderate coverage line keeps facts, coverage, confidence note and sentence intact", () => {
+    const coverage = {
+      seatsTotal: 2,
+      seatsCompleted: 1,
+      stoppedReason: "cap" as const,
+      unreviewed: [{ seat: "correctness", scope: ["src/a.ts"], reason: "cap" }],
+    };
+    const seatLine = partialSeatCoverageLine(coverage);
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate: { minScore: 80, passVerdicts: ["ship it"] },
+      review: { verdict: "ship it", scorePct: 93, seatCoverage: coverage, confidence: { pct: 84, tier: "high" } },
+      executor,
+    });
+    expect(decided.summary).toContain(", confidence 84% (high).");
+    expect(decided.summary).toContain(seatLine);
+    expect(decided.summary.endsWith(sentence)).toBe(true);
+    expect(decided.summary.length).toBeLessThanOrEqual(2_000);
+  });
+
+  test("a pathological coverage line yields before the sentence and keeps the cap <= 2_000", () => {
+    const decided = decideConclusion({
+      proof,
+      outcome: "expired",
+      gate: { minScore: 80, passVerdicts: ["ship it"] },
+      review: {
+        verdict: "ship it",
+        scorePct: 93,
+        seatCoverage: huge("c"),
+        confidence: { pct: 84, tier: "high" },
+      },
+      executor,
+    });
+    expect(decided.summary.length).toBeLessThanOrEqual(2_000);
+    expect(decided.summary.endsWith(sentence)).toBe(true);
+    expect(decided.summary).toContain('published as GitHub App "acme-bot".');
+    // Facts and the sentence survive; the confidence note is allocated before coverage yields.
+    expect(decided.summary.startsWith("Review gate met for ")).toBe(true);
+  });
+
+  test("legacy (no confidence) summaries remain byte-identical to the pre-change contract", () => {
+    const gate = { minScore: 80, passVerdicts: ["ship it"] };
+    expect(CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 2, "ship it", 90, gate, executor, undefined, "")).toBe(
+      `${CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 2, "ship it", 90, gate, executor, undefined)}`,
+    );
+    expect(CHECK_SUMMARIES.gateMissed(SHA.slice(0, 7), "needs fixes", 40, gate, executor, undefined, "")).toBe(
+      `${CHECK_SUMMARIES.gateMissed(SHA.slice(0, 7), "needs fixes", 40, gate, executor, undefined)}`,
+    );
   });
 });

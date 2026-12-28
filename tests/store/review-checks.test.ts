@@ -35,6 +35,8 @@ import {
   markCheckQueuedBehindInflight,
   type PublicationProof as _UnusedProof,
   readPublicationProof,
+  readPublishedReview,
+  readInheritedReview,
   recordCheckObservation,
   reenableChecksForApps,
   checkSuspensionKindOf,
@@ -56,7 +58,8 @@ import {
   suspensionCredentialOf,
 } from "../../src/store/review-checks";
 import { CHECK_SUMMARIES, readCheckExecutor } from "../../src/pipeline/checks";
-import { syncSplitPair, createMigratedTestD1, type TestD1 } from "./helpers";
+import { syncSplitPair, createMigratedTestD1, syncReviewBotColumn, type TestD1 } from "./helpers";
+import type { D1Like } from "../../src/store/types";
 
 const APP_ID = "11111111-2222-3333-4444-555555555555";
 const OTHER_APP_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -2410,5 +2413,119 @@ describe("executor_bot_id — the Bot a Check ran under (migration 0126)", () =>
     expect(
       CHECK_SUMMARIES.gateMet(SHA.slice(0, 7), 1, "ship it", 93, { minScore: 80, passVerdicts: ["ship it"] }, executor),
     ).toContain("Executed by review bot");
+  });
+});
+
+describe("published review confidence (Scoring V2 contract §4.2)", () => {
+  function countingD1(db: TestD1): { db: D1Like; prepares: () => number; batches: () => number } {
+    let prepares = 0;
+    let batches = 0;
+    return {
+      db: {
+        prepare(query: string) {
+          prepares += 1;
+          return db.prepare(query);
+        },
+        batch(statements) {
+          batches += 1;
+          return db.batch(statements);
+        },
+      },
+      prepares: () => prepares,
+      batches: () => batches,
+    };
+  }
+
+  function seedPublished(db: TestD1, envelope: unknown): string {
+    const publicationId = crypto.randomUUID();
+    db.raw
+      .prepare(
+        `INSERT INTO review_publications
+           (id, app_id, installation_id, owner, repo, pr_number, head_sha, kind, phase,
+            payload_json, created_ms, updated_ms)
+         VALUES (?, ?, 123, 'acme', 'widgets', 42, ?, 'review', 'confirmed', ?, ?, ?)`,
+      )
+      .run(
+        publicationId,
+        APP_ID,
+        SHA,
+        JSON.stringify({ version: 1, artifact: { payload: envelope } }),
+        T0,
+        T0,
+      );
+    return publicationId;
+  }
+
+  function seedInherited(db: TestD1, envelope: unknown): void {
+    db.raw
+      .prepare(
+        `INSERT INTO reviews (id, app_id, installation_id, owner, repo, pr_number, head_sha, verdict, envelope, reviewed_at)
+         VALUES (?, ?, 123, 'acme', 'widgets', 42, ?, ?, ?, datetime('now'))`,
+      )
+      .run(crypto.randomUUID(), APP_ID, SHA, (envelope as { verdict: string }).verdict, JSON.stringify(envelope));
+    syncReviewBotColumn(db);
+  }
+
+  test("readPublishedReview surfaces a valid confidence snapshot with zero extra queries", async () => {
+    const db = seededDb();
+    const id = seedPublished(db, {
+      verdict: "ship it",
+      tally: { scorePct: 94, confidence: { pct: 87, tier: "high" } },
+    });
+    const counted = countingD1(db);
+    const read = await readPublishedReview(counted.db, { scope: SCOPE, headSha: SHA, publicationId: id });
+    expect(read).toEqual({ verdict: "ship it", scorePct: 94, confidence: { pct: 87, tier: "high" } });
+    expect(counted.prepares()).toBe(1);
+    expect(counted.batches()).toBe(0);
+  });
+
+  test("readPublicationReview keeps pct 0 as non-null low confidence", async () => {
+    const db = seededDb();
+    const id = seedPublished(db, {
+      verdict: "ship it",
+      tally: { scorePct: 0, confidence: { pct: 0, tier: "low" } },
+    });
+    const read = await readPublishedReview(db, { scope: SCOPE, headSha: SHA, publicationId: id });
+    expect(read).toEqual({ verdict: "ship it", scorePct: 0, confidence: { pct: 0, tier: "low" } });
+  });
+
+  test("readPublishedReview returns null confidence for missing, out-of-range or tier-mismatched blocks", async () => {
+    const cases: unknown[] = [
+      { verdict: "ship it", tally: { scorePct: 90 } },
+      { verdict: "ship it", tally: { scorePct: 90, confidence: { pct: 87, tier: "low" } } },
+      { verdict: "ship it", tally: { scorePct: 90, confidence: { pct: 101, tier: "high" } } },
+      { verdict: "ship it", tally: { scorePct: 90, confidence: { pct: 87.5, tier: "high" } } },
+      { verdict: "ship it", tally: { scorePct: 90, confidence: { pct: "87", tier: "high" } } },
+    ];
+    for (const envelope of cases) {
+      const db = seededDb();
+      const id = seedPublished(db, envelope);
+      const read = await readPublishedReview(db, { scope: SCOPE, headSha: SHA, publicationId: id });
+      expect(read?.confidence, JSON.stringify(envelope)).toBeNull();
+    }
+  });
+
+  test("readInheritedReview surfaces the same confidence snapshot with zero extra queries", async () => {
+    const db = seededDb();
+    seedInherited(db, { verdict: "ship it", tally: { scorePct: 85, confidence: { pct: 60, tier: "medium" } } });
+    const counted = countingD1(db);
+    const read = await readInheritedReview(counted.db, { scope: SCOPE, headSha: SHA });
+    expect(read).toEqual({ verdict: "ship it", scorePct: 85, confidence: { pct: 60, tier: "medium" } });
+    expect(counted.prepares()).toBe(1);
+    expect(counted.batches()).toBe(0);
+  });
+
+  test("readInheritedReview keeps pct 0 and returns null for missing/mismatched confidence", async () => {
+    const db = seededDb();
+    seedInherited(db, { verdict: "ship it", tally: { scorePct: 80, confidence: { pct: 0, tier: "low" } } });
+    expect((await readInheritedReview(db, { scope: SCOPE, headSha: SHA }))?.confidence).toEqual({ pct: 0, tier: "low" });
+
+    const db2 = seededDb();
+    seedInherited(db2, { verdict: "ship it", tally: { scorePct: 80, confidence: { pct: 80, tier: "low" } } });
+    expect((await readInheritedReview(db2, { scope: SCOPE, headSha: SHA }))?.confidence).toBeNull();
+
+    const db3 = seededDb();
+    seedInherited(db3, { verdict: "ship it", tally: { scorePct: 80 } });
+    expect((await readInheritedReview(db3, { scope: SCOPE, headSha: SHA }))?.confidence).toBeNull();
   });
 });

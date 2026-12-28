@@ -3,6 +3,7 @@ import { Octokit } from "@octokit/rest";
 import {
   REVIEW_EMOJI,
   renderReviewMarkdown,
+  renderScoreBreakdown,
   renderTallyTable,
   renderVerdictHead,
   type RenderReviewMarkdownOptions,
@@ -523,6 +524,13 @@ function insertReportFields(
       if (tally !== "") {
         const at = body.indexOf(tally, head.length - 1);
         if (at >= 0) end = at + tally.length;
+      }
+      if (end >= 0 && options?.scoreBreakdown !== false) {
+        const breakdown = renderScoreBreakdown(review.tally);
+        if (breakdown !== "") {
+          const at = body.indexOf(breakdown, end);
+          if (at >= 0) end = at + breakdown.length;
+        }
       }
       if (end < 0) {
         end = head.length;
