@@ -312,6 +312,110 @@ describe("PrQueuePage", () => {
   });
 });
 
+const TARGET_LIST_ROW = {
+  target_id: "t-1",
+  repo_id: 123,
+  repo_owner: "acme",
+  repo_name: "api",
+  bot_id: "bot-1",
+  app_name: "mstar",
+  review_enabled: 1,
+  follow_workspace_defaults: 1,
+  last_reviewed_at: null,
+  reviews_total: 0,
+  reviews_7d: 0,
+  blocked: false,
+  blocked_reason: null,
+};
+
+function onboardingFetch(targetsResponse: () => Response): typeof fetch {
+  const base = workspaceFetch([]);
+  return (async (input: unknown) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname.endsWith("/api/targets")) return targetsResponse();
+    return base(input as RequestInfo);
+  }) as unknown as typeof fetch;
+}
+
+function onboardingBoot(slug: string, role: "owner" | "admin" | "member"): SpaBoot {
+  return {
+    locale: "en",
+    login: "dana",
+    name: "Dana",
+    workspaceRef: slug,
+    memberships: [{ id: slug, slug, name: slug, role, plan: "Free", planId: "free" }],
+  };
+}
+
+describe("PrQueuePage zero-repository onboarding", () => {
+  test("0 targets + admin renders data-slot=zero-repo-onboarding with a /repos link", async () => {
+    clearQueryCache();
+    const slug = "zero-admin";
+    const { container, unmount } = await mountView(
+      createElement(PrQueuePage, { boot: onboardingBoot(slug, "admin") }),
+      { fetch: onboardingFetch(() => jsonResponse({ targets: [] })), url: `http://localhost/dashboard/${slug}/prs` },
+    );
+    try {
+      for (let i = 0; i < 15 && container.querySelector('[data-slot="zero-repo-onboarding"]') === null; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      const card = container.querySelector('[data-slot="zero-repo-onboarding"]');
+      expect(card).not.toBeNull();
+      const links = [...card!.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? "");
+      expect(links.some((href) => href.includes("/repos"))).toBe(true);
+      expect(card?.textContent).toContain(t("en", "pullRequests.zeroRepoStepApp"));
+    } finally {
+      await unmount();
+      clearQueryCache();
+    }
+  });
+
+  test("0 targets + plain member renders read-only notice with no management link/button", async () => {
+    clearQueryCache();
+    const slug = "zero-member";
+    const { container, unmount } = await mountView(
+      createElement(PrQueuePage, { boot: onboardingBoot(slug, "member") }),
+      { fetch: onboardingFetch(() => jsonResponse({ targets: [] })), url: `http://localhost/dashboard/${slug}/prs` },
+    );
+    try {
+      for (let i = 0; i < 15 && container.querySelector('[data-slot="zero-repo-readonly-notice"]') === null; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      expect(container.querySelector('[data-slot="zero-repo-onboarding"]')).toBeNull();
+      const notice = container.querySelector('[data-slot="zero-repo-readonly-notice"]');
+      expect(notice).not.toBeNull();
+      expect(notice?.textContent?.trim().length).toBeGreaterThan(0);
+      expect(notice?.querySelectorAll('a[href*="repos"]').length).toBe(0);
+      expect(notice?.querySelectorAll("button").length).toBe(0);
+    } finally {
+      await unmount();
+      clearQueryCache();
+    }
+  });
+
+  test("non-zero targets or failed targets read never renders onboarding", async () => {
+    for (const [slug, fetchImpl] of [
+      ["has-repos", onboardingFetch(() => jsonResponse({ targets: [TARGET_LIST_ROW] }))],
+      ["targets-fail", onboardingFetch(() => jsonResponse({ error: "boom" }, 500))],
+    ] as const) {
+      clearQueryCache();
+      const { container, win, unmount } = await mountView(
+        createElement(PrQueuePage, { boot: onboardingBoot(slug, "owner") }),
+        { fetch: fetchImpl, url: `http://localhost/dashboard/${slug}/prs` },
+      );
+      try {
+        for (let i = 0; i < 10; i += 1) await act(async () => Bun.sleep(0));
+        expect(container.querySelector('[data-slot="zero-repo-onboarding"]')).toBeNull();
+        expect(container.querySelector('[data-slot="zero-repo-readonly-notice"]')).toBeNull();
+        expect(win.location.pathname).toBe(`/dashboard/${slug}/prs`);
+      } finally {
+        await unmount();
+        clearQueryCache();
+      }
+    }
+  });
+});
+
 describe("InsightsPage", () => {
   test("renders localized title and AppInsightsTab against the workspace scope URL with URL state", async () => {
     const calls: string[] = [];

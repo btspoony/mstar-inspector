@@ -26,6 +26,7 @@ import {
   parseInvites,
   parseInsightsSearch,
   parseMembers,
+  parsePullRequestList,
   parseQuickSetupCreate,
   parseQuickSetupVerify,
   parseReviewEstimates,
@@ -2092,5 +2093,44 @@ describe("onboarding contract parsers", () => {
     ]) {
       expect(parseSetupComplete(bad), JSON.stringify(bad)).toBeNull();
     }
+  });
+});
+
+describe("parsePullRequestList latest_review.score (optional B1 field)", () => {
+  function parseWithReview(latestReview: unknown) {
+    const parsed = parsePullRequestList({
+      pull_requests: [
+        {
+          number: 7,
+          owner: "acme",
+          repo: "api",
+          title: "Score parser",
+          state: "open",
+          head_sha: "sha7",
+          first_seen_at: "2026-12-28 08:00:00",
+          last_seen_at: "2026-12-28 09:00:00",
+          reviewing: { state: "none" },
+          failure_count: 0,
+          latest_review: latestReview,
+        },
+      ],
+      repos: ["acme/api"],
+    });
+    expect(parsed).not.toBeNull();
+    return parsed!.rows[0]?.latest_review ?? null;
+  }
+
+  test("finite scores (including 0) are kept; missing, null and invalid values are omitted safely", () => {
+    const base = { verdict: "ship it", reviewed_at: "2026-12-28 09:00:00" };
+    expect(parseWithReview({ ...base, score: 0 })?.score).toBe(0);
+    expect(parseWithReview({ ...base, score: 87.5 })?.score).toBe(87.5);
+    expect(parseWithReview(base)?.score).toBeUndefined();
+    expect(parseWithReview({ ...base, score: null })?.score ?? null).toBeNull();
+    for (const bad of ["90", Number.NaN, Number.POSITIVE_INFINITY, true, {}]) {
+      const review = parseWithReview({ ...base, score: bad });
+      expect(review?.score).toBeUndefined();
+      expect(review?.verdict).toBe("ship it");
+    }
+    expect(parseWithReview(null)).toBeNull();
   });
 });

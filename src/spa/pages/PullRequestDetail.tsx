@@ -561,6 +561,22 @@ export function PullRequestDetail({
       aliveRef.current = false;
     };
   }, []);
+  useEffect(() => {
+    // Capture phase: an open drawer/dialog consumes Esc itself before React
+    // can unmount its DOM, so Esc never bounces detail straight back to queue.
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) return;
+      if (
+        document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="sheet-content"]') !== null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onBack();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onBack]);
   const current = currentDetailRead(read, prKey);
   const [findings, loadFindings, ensureFindings] = useRecordSection("findings", (page) =>
     scopedPullRequestRecordsUrl(apiBase(), scope, prRef, "findings", page),

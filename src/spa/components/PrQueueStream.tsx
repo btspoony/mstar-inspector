@@ -1,60 +1,59 @@
-import { useEffect, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { GitMerge, GitPullRequest, GitPullRequestClosed, RefreshCw } from "lucide-react";
 import { t } from "../../i18n";
 import type { Locale } from "../../i18n";
-import {
-  Button,
-  Input,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-  Skeleton,
-  StatusBadge,
-  cn,
-} from "@design-system";
+import { Button, Input, Skeleton, cn } from "@design-system";
 import { EmptyState } from "./state/EmptyState";
+import { SearchableCombobox } from "./SearchableCombobox";
 import { formatRelativeTime } from "../relative-time";
 import { ReviewingBadge } from "../pages/ReviewingBadge";
 import { isShortcutSuppressed } from "../shortcuts";
 import { verdictTone } from "../pages/pullRequestDetailModel";
 import {
-  INSIGHTS_REPO_ALL,
-  insightsRepoFromSelect,
   insightsRepoOptions,
-  insightsRepoSelectValue,
   pullRequestStatePill,
   type PullRequestRow,
 } from "../pages/data";
 
-export type PrQueueGroupId = "reviewing" | "attention" | "ready";
-export type PrQueueStateFilter = "all" | PrQueueGroupId;
+export type PrQueueGroupId = "reviewing" | "attention" | "ready" | "done";
+export type PrQueueStateFilter = "all" | "active" | PrQueueGroupId;
 
-const GROUP_ORDER: readonly PrQueueGroupId[] = ["reviewing", "attention", "ready"];
-const STATE_FILTERS: readonly PrQueueStateFilter[] = ["all", "reviewing", "attention", "ready"];
+const GROUP_ORDER: readonly PrQueueGroupId[] = ["reviewing", "attention", "ready", "done"];
+const STATE_FILTERS: readonly PrQueueStateFilter[] = [
+  "all",
+  "active",
+  "reviewing",
+  "attention",
+  "ready",
+  "done",
+];
 
 const FILTER_LABEL_KEY = {
   all: "pullRequests.filterStateAll",
+  active: "pullRequests.filterStateActive",
   reviewing: "pullRequests.filterStateReviewing",
   attention: "pullRequests.filterStateAttention",
   ready: "pullRequests.filterStateReady",
+  done: "pullRequests.filterStateDone",
 } as const;
 
 const GROUP_LABEL_KEY = {
   reviewing: "pullRequests.groupReviewing",
   attention: "pullRequests.groupNeedsAttention",
   ready: "pullRequests.groupReady",
+  done: "pullRequests.groupDone",
 } as const;
 
 export function prQueueGroupOf(row: PullRequestRow): PrQueueGroupId {
   if (row.reviewing.state === "live") return "reviewing";
+  if (row.state !== "open") return "done";
   const verdict = (row.latest_review?.verdict ?? "").toLowerCase();
   if (
     verdict.includes("blocked") ||
     verdict.includes("needs fixes") ||
     verdict.includes("needs-fixes") ||
-    row.failure_count > 0
+    row.failure_count > 0 ||
+    row.reviewing.state === "unknown"
   ) {
     return "attention";
   }
@@ -76,26 +75,6 @@ function rowKey(row: PullRequestRow): string {
 function isButtonTarget(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest("button, a") !== null;
 }
-
-const QUEUE_COLUMN_WIDTH = {
-  state: "xl:w-16",
-  reviewing: "xl:w-40",
-  round: "xl:w-12",
-  severity: "xl:w-40",
-  verdict: "xl:w-28",
-  lastSeen: "xl:w-24",
-  failures: "xl:w-12",
-} as const;
-
-const QUEUE_HEADER_COLUMNS = [
-  { key: "state", labelKey: "pullRequests.columnState" },
-  { key: "reviewing", labelKey: "pullRequests.columnReviewing" },
-  { key: "round", labelKey: "pullRequests.columnRound" },
-  { key: "severity", labelKey: "pullRequests.filterSeverity" },
-  { key: "verdict", labelKey: "pullRequests.columnVerdict" },
-  { key: "lastSeen", labelKey: "pullRequests.columnLastSeen" },
-  { key: "failures", labelKey: "pullRequests.columnFailures" },
-] as const;
 
 function verdictClass(verdict: string): string {
   const tone = verdictTone(verdict);
@@ -132,16 +111,23 @@ export function PrQueueStream({
   const [query, setQuery] = useState("");
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const rowElements = useRef(new Map<string, HTMLDivElement>());
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const groupCounts: Record<PrQueueGroupId, number> = { reviewing: 0, attention: 0, ready: 0, done: 0 };
+  let activeCount = 0;
+  for (const row of rows) {
+    groupCounts[prQueueGroupOf(row)] += 1;
+    if (row.state === "open") activeCount += 1;
+  }
   const counts: Record<PrQueueStateFilter, number> = {
     all: rows.length,
-    reviewing: rows.filter((row) => prQueueGroupOf(row) === "reviewing").length,
-    attention: rows.filter((row) => prQueueGroupOf(row) === "attention").length,
-    ready: rows.filter((row) => prQueueGroupOf(row) === "ready").length,
+    active: activeCount,
+    ...groupCounts,
   };
   const normalizedQuery = query.trim().toLowerCase();
   const visibleRows = rows.filter((row) => {
-    if (stateFilter !== "all" && prQueueGroupOf(row) !== stateFilter) return false;
+    if (stateFilter === "active" && row.state !== "open") return false;
+    if (stateFilter !== "all" && stateFilter !== "active" && prQueueGroupOf(row) !== stateFilter) return false;
     if (normalizedQuery === "") return true;
     return (
       `#${row.number}`.includes(normalizedQuery) ||
@@ -158,6 +144,12 @@ export function PrQueueStream({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === "/") {
+        if (isShortcutSuppressed(event.target)) return;
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
       if (event.key !== "j" && event.key !== "k" && event.key !== "Enter") return;
       if (isShortcutSuppressed(event.target)) return;
       if (flatRows.length === 0) return;
@@ -196,9 +188,13 @@ export function PrQueueStream({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [flatRows, effectiveActiveKey, onOpen]);
 
-  const repoOptions = insightsRepoOptions(
-    [...repos, ...rows.map((row) => `${row.owner}/${row.repo}`)],
-    repoFilter,
+  const repoOptions = useMemo(
+    () =>
+      insightsRepoOptions(
+        [...repos, ...rows.map((row) => `${row.owner}/${row.repo}`)],
+        repoFilter,
+      ).map((repo) => ({ value: repo, label: repo })),
+    [repos, rows, repoFilter],
   );
 
   return (
@@ -225,7 +221,9 @@ export function PrQueueStream({
                 )}
               >
                 <span>{t(locale, FILTER_LABEL_KEY[id])}</span>
-                <span className="font-mono text-xs text-(--text-faint) tabular-nums">{counts[id]}</span>
+                <span data-slot="filter-count" className="font-mono text-xs text-(--text-faint) tabular-nums">
+                  {counts[id]}
+                </span>
               </button>
             ))}
           </div>
@@ -233,41 +231,30 @@ export function PrQueueStream({
         <div className="flex flex-wrap items-center gap-2">
           {suppressResults ? null : (
             <>
-              <span className="hidden text-xs text-(--text-faint) xl:inline">
+              <span className="hidden text-xs text-(--text-faint) 2xl:inline">
                 {t(locale, "pullRequests.kbdHint")}
               </span>
               <Input
+                ref={searchInputRef}
                 type="search"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder={t(locale, "pullRequests.searchPlaceholder")}
                 aria-label={t(locale, "pullRequests.searchPlaceholder")}
-                className="w-72 max-w-full"
+                className="w-64 max-w-full"
               />
             </>
           )}
-          <Select
-            value={insightsRepoSelectValue(repoFilter)}
-            onValueChange={(next) => onRepoFilterChange(insightsRepoFromSelect(next))}
-          >
-            <SelectTrigger
-              className="min-w-48"
-              size="sm"
-              aria-label={t(locale, "pullRequests.filterRepo")}
-            >
-              <SelectValue placeholder={t(locale, "pullRequests.filterRepoAll")} />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={INSIGHTS_REPO_ALL}>
-                {t(locale, "pullRequests.filterRepoAll")}
-              </SelectItem>
-              {repoOptions.map((repo) => (
-                <SelectItem key={repo} value={repo}>
-                  {repo}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          <SearchableCombobox
+            locale={locale}
+            options={repoOptions}
+            value={repoFilter}
+            onChange={onRepoFilterChange}
+            allLabel={t(locale, "pullRequests.filterRepoAll")}
+            ariaLabel={t(locale, "pullRequests.filterRepo")}
+            placeholder={t(locale, "pullRequests.filterRepoAll")}
+            className="w-56 max-w-full"
+          />
           {onRefresh === undefined ? null : (
             <Button
               type="button"
@@ -283,32 +270,7 @@ export function PrQueueStream({
         </div>
       </div>
 
-      {suppressResults ? null : (
-        <>
-      <div
-        data-slot="queue-column-header"
-        className="hidden min-w-0 items-center gap-3 px-2 text-xs whitespace-nowrap text-(--text-faint) xl:flex"
-      >
-        <span data-column="pr" className="min-w-0 flex-1 truncate">{t(locale, "pullRequests.columnPr")}</span>
-        <div className="flex shrink-0 items-center gap-3">
-          {QUEUE_HEADER_COLUMNS.map((col) => (
-            <span
-              key={col.key}
-              data-column={col.key}
-              title={t(locale, col.labelKey)}
-              className={cn(
-                "block shrink-0 truncate",
-                QUEUE_COLUMN_WIDTH[col.key],
-                col.key === "failures" ? "text-right" : "text-left",
-              )}
-            >
-              {t(locale, col.labelKey)}
-            </span>
-          ))}
-        </div>
-      </div>
-
-      {loading && rows.length === 0 ? (
+      {suppressResults ? null : loading && rows.length === 0 ? (
         <div data-slot="pr-list-skeleton" role="status" className="flex flex-col gap-2">
           <span className="sr-only">{t(locale, "common.loading")}</span>
           <div aria-hidden="true" className="flex flex-col gap-2">
@@ -330,7 +292,7 @@ export function PrQueueStream({
               aria-label={groupLabel}
               className="flex min-w-0 flex-col"
             >
-              <div className="flex items-center gap-2 border-b border-(--border-subtle) px-2 py-1.5 text-xs font-semibold uppercase tracking-wide text-(--text-muted)">
+              <div className="flex items-center gap-2 border-b border-(--border-subtle) px-2 py-1.5 text-xs font-semibold text-(--text-muted)">
                 <span>{groupLabel}</span>
                 <span className="font-mono font-normal tabular-nums text-(--text-faint)">
                   {group.rows.length}
@@ -340,35 +302,53 @@ export function PrQueueStream({
                 {group.rows.map((row) => {
                   const key = rowKey(row);
                   const isActive = key === effectiveActiveKey;
-                  const isReviewing = row.reviewing.state === "live";
+                  const isLive = row.reviewing.state === "live";
+                  const isUnknown = row.reviewing.state === "unknown";
                   const pill = pullRequestStatePill(locale, row.state);
+                  const StateIcon =
+                    row.state === "merged"
+                      ? GitMerge
+                      : row.state === "closed"
+                        ? GitPullRequestClosed
+                        : GitPullRequest;
                   const verdict = row.latest_review?.verdict ?? "";
                   const round = row.latest_review?.round ?? null;
+                  const score = row.latest_review?.score;
+                  const hasScore = typeof score === "number" && Number.isFinite(score);
                   const severity = row.latest_review?.severity_counts ?? null;
-                  const severityParts: Array<{ key: string; label: string; title: string; value: number }> = [];
+                  const severityParts: Array<{
+                    key: string;
+                    title: string;
+                    value: number;
+                    textClass: string;
+                    dotClass: string;
+                  }> = [];
                   if (severity !== null) {
-                    if (typeof severity.must_fix === "number") {
+                    if (typeof severity.must_fix === "number" && severity.must_fix > 0) {
                       severityParts.push({
                         key: "must_fix",
-                        label: "must",
                         title: t(locale, "pullRequests.severityMustFix"),
                         value: severity.must_fix,
+                        textClass: "text-(--tone-danger-fg)",
+                        dotClass: "bg-(--tone-danger-fg)",
                       });
                     }
-                    if (typeof severity.should_fix === "number") {
+                    if (typeof severity.should_fix === "number" && severity.should_fix > 0) {
                       severityParts.push({
                         key: "should_fix",
-                        label: "should",
                         title: t(locale, "pullRequests.severityShouldFix"),
                         value: severity.should_fix,
+                        textClass: "text-(--tone-warn-fg)",
+                        dotClass: "bg-(--tone-warn-fg)",
                       });
                     }
-                    if (typeof severity.nit === "number") {
+                    if (typeof severity.nit === "number" && severity.nit > 0) {
                       severityParts.push({
                         key: "nit",
-                        label: "nit",
                         title: t(locale, "pullRequests.severityNit"),
                         value: severity.nit,
+                        textClass: "text-(--text-muted)",
+                        dotClass: "border border-(--text-muted)",
                       });
                     }
                   }
@@ -391,41 +371,36 @@ export function PrQueueStream({
                         onOpen(row);
                       }}
                       className={cn(
-                        "flex min-w-0 cursor-pointer flex-col gap-y-1.5 border-b border-(--border-subtle) px-2 py-2 transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:bg-(--surface-raised) xl:flex-row xl:flex-nowrap xl:items-center xl:gap-3",
+                        "flex min-w-0 cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-(--border-subtle) px-2 py-2 transition-colors duration-(--duration-fast) ease-(--ease-in-out) hover:bg-(--surface-raised)",
                         isActive ? "bg-(--surface-raised)" : "",
                       )}
                     >
                       <div
-                        data-slot="queue-line-1"
-                        data-column="pr"
-                        className="flex min-w-0 flex-nowrap items-center gap-2 xl:flex-1"
+                        data-slot="queue-zone-pr"
+                        className="flex min-w-0 w-full items-center gap-2 xl:w-auto xl:flex-1"
                       >
                         <span
-                          aria-hidden="true"
-                          data-slot={isReviewing ? "queue-rail" : undefined}
-                          className={cn(
-                            "w-0.5 shrink-0 self-stretch rounded-full",
-                            isReviewing
-                              ? "animate-pulse bg-(--tone-accent-fg) motion-reduce:animate-none"
-                              : "bg-transparent",
-                          )}
-                        />
-                        <span
-                          aria-hidden="true"
-                          data-slot={isReviewing ? "queue-breathing-dot" : undefined}
-                          className={cn(
-                            "size-1.5 shrink-0 rounded-full",
-                            isReviewing
-                              ? "animate-pulse bg-(--tone-accent-fg) motion-reduce:animate-none"
-                              : "bg-(--tone-neutral-solid)",
-                          )}
-                        />
+                          data-slot="queue-state-icon"
+                          title={pill.label}
+                          className="inline-flex size-4 shrink-0 items-center justify-center text-(--text-muted)"
+                        >
+                          <StateIcon aria-hidden="true" className="size-3.5" />
+                          <span className="sr-only">{pill.label}</span>
+                        </span>
                         <span className="shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums">
-                          {`${row.owner}/${row.repo}`}
+                          {`${row.owner}/${row.repo} #${row.number}`}
                         </span>
-                        <span className="shrink-0 font-mono text-xs whitespace-nowrap text-(--text-faint) tabular-nums">
-                          {`#${row.number}`}
-                        </span>
+                        {isLive || isUnknown ? (
+                          <span data-slot="queue-inline-reviewing" className="inline-flex shrink-0 items-center gap-1.5">
+                            {isLive ? (
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 animate-pulse rounded-full bg-(--tone-accent-fg) motion-reduce:animate-none"
+                              />
+                            ) : null}
+                            <ReviewingBadge locale={locale} reviewing={row.reviewing} />
+                          </span>
+                        ) : null}
                         <button
                           type="button"
                           onClick={(event) => {
@@ -438,100 +413,67 @@ export function PrQueueStream({
                         </button>
                       </div>
                       <div
-                        data-slot="queue-line-2"
-                        className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden text-xs xl:ml-auto xl:shrink-0 xl:gap-3 xl:overflow-visible"
+                        data-slot="queue-zone-summary"
+                        className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs xl:shrink-0 xl:flex-nowrap"
                       >
-                        <span data-column="state" className={cn("flex shrink-0 items-center whitespace-nowrap", QUEUE_COLUMN_WIDTH.state)}>
-                          <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>
-                        </span>
-                        {row.reviewing.state === "unknown" ? (
-                          <span
-                            data-slot="queue-reviewing-unknown"
-                            title={t(locale, "pullRequests.reviewingUnknownHint")}
-                            className="inline-flex size-5 shrink-0 items-center justify-center rounded-(--radius-pill) border border-(--tone-neutral-border) font-mono text-xs leading-none text-(--tone-neutral-fg) xl:hidden"
-                          >
-                            <span aria-hidden="true">?</span>
-                            <span className="sr-only">{t(locale, "pullRequests.reviewingUnknown")}</span>
-                          </span>
-                        ) : null}
-                        <span data-column="reviewing" className={cn("hidden shrink-0 items-center overflow-hidden whitespace-nowrap xl:inline-flex", QUEUE_COLUMN_WIDTH.reviewing)}>
-                          <ReviewingBadge locale={locale} reviewing={row.reviewing} />
-                        </span>
-                        <span data-column="round" className={cn("hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-secondary) tabular-nums xl:block", QUEUE_COLUMN_WIDTH.round)}>
-                          {round !== null ? (
-                            <span data-slot="queue-round">{`R${round}`}</span>
-                          ) : (
-                            <span aria-hidden="true" className="text-(--text-faint)">
-                              —
-                            </span>
-                          )}
-                        </span>
-                        <span data-column="severity" className={cn("flex shrink-0 items-center whitespace-nowrap", QUEUE_COLUMN_WIDTH.severity)}>
-                          {severityParts.length > 0 ? (
-                            <span
-                              data-slot="queue-severity"
-                              className="flex items-center gap-1.5 font-mono text-xs whitespace-nowrap tabular-nums xl:gap-2"
-                            >
-                              {severityParts.map((part) => (
-                                <span
-                                  key={part.key}
-                                  title={part.title}
-                                  className={cn(
-                                    "whitespace-nowrap",
-                                    part.key === "must_fix"
-                                      ? "text-(--tone-danger-fg)"
-                                      : part.key === "should_fix"
-                                        ? "text-(--tone-warn-fg)"
-                                        : "text-(--text-muted)",
-                                  )}
-                                >
-                                  {`${part.label} ${part.value}`}
-                                </span>
-                              ))}
-                            </span>
-                          ) : (
-                            <span aria-hidden="true" className="font-mono text-xs text-(--text-faint)">
-                              —
-                            </span>
-                          )}
-                        </span>
                         <span
                           data-slot="queue-verdict"
-                          data-column="verdict"
-                          className={cn(
-                            "hidden shrink-0 truncate font-mono text-xs whitespace-nowrap xl:block",
-                            QUEUE_COLUMN_WIDTH.verdict,
-                            verdictClass(verdict),
-                          )}
+                          className={cn("max-w-40 truncate font-mono text-xs", verdictClass(verdict))}
                         >
-                          {verdict === "" ? (
+                          {verdict === "" ? "—" : verdict}
+                        </span>
+                        {round !== null ? (
+                          <span data-slot="queue-round" className="shrink-0 font-mono text-xs text-(--text-muted) tabular-nums">
+                            {`R${round}`}
+                          </span>
+                        ) : null}
+                        {hasScore ? (
+                          <span
+                            data-slot="queue-score"
+                            title={t(locale, "pullRequests.scoreLabel")}
+                            className="shrink-0 font-mono text-xs text-(--text-secondary) tabular-nums"
+                          >
+                            {score}
+                          </span>
+                        ) : null}
+                        {row.failure_count > 0 ? (
+                          <span
+                            data-slot="queue-failures"
+                            title={t(locale, "pullRequests.columnFailures")}
+                            className="shrink-0 whitespace-nowrap font-mono text-xs font-medium text-(--tone-danger-fg)"
+                          >
+                            {t(locale, "pullRequests.failureCountBadge", { count: row.failure_count })}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div data-slot="queue-zone-severity" className="flex min-w-0 shrink-0 items-center">
+                        <span data-slot="queue-severity" className="flex items-center gap-2 font-mono text-xs whitespace-nowrap tabular-nums">
+                          {severityParts.length > 0 ? (
+                            severityParts.map((part) => (
+                              <span
+                                key={part.key}
+                                data-severity={part.key}
+                                title={part.title}
+                                className={cn("inline-flex items-center gap-1", part.textClass)}
+                              >
+                                <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", part.dotClass)} />
+                                {part.value}
+                              </span>
+                            ))
+                          ) : (
                             <span aria-hidden="true" className="text-(--text-faint)">
                               —
                             </span>
-                          ) : (
-                            verdict
                           )}
-                        </span>
-                        <span
-                          data-column="lastSeen"
-                          className={cn("hidden shrink-0 font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:block", QUEUE_COLUMN_WIDTH.lastSeen)}
-                          title={row.last_seen_at}
-                        >
-                          {formatRelativeTime(row.last_seen_at, locale)}
-                        </span>
-                        <span
-                          data-slot="queue-failures"
-                          data-column="failures"
-                          title={t(locale, "pullRequests.columnFailures")}
-                          className={cn(
-                            "shrink-0 text-right font-mono text-xs whitespace-nowrap tabular-nums",
-                            QUEUE_COLUMN_WIDTH.failures,
-                            row.failure_count > 0 ? "text-(--tone-danger-fg)" : "text-(--text-muted)",
-                          )}
-                        >
-                          {row.failure_count}
                         </span>
                       </div>
+                      <span
+                        data-slot="queue-zone-time"
+                        title={row.last_seen_at}
+                        className="ml-auto shrink-0 text-right font-mono text-xs whitespace-nowrap text-(--text-muted) tabular-nums xl:ml-0"
+                      >
+                        {formatRelativeTime(row.last_seen_at, locale)}
+                      </span>
                     </div>
                   );
                 })}
@@ -539,8 +481,6 @@ export function PrQueueStream({
             </section>
           );
         })
-      )}
-        </>
       )}
     </div>
   );

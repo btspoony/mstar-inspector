@@ -1705,6 +1705,7 @@ export type PullRequestRow = PullRequestHead & {
     verdict: string;
     reviewed_at: string;
     round?: number | null;
+    score?: number | null;
     severity_counts?: PullRequestRowSeverityCounts | null;
   } | null;
   failure_count: number;
@@ -1949,10 +1950,12 @@ function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
     }
   }
   const hasCounts = Object.keys(severityCounts).length > 0;
+  const score = typeof value.score === "number" && Number.isFinite(value.score) ? value.score : null;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     reviewed_at: value.reviewed_at,
     ...(round !== null ? { round } : {}),
+    ...(score !== null ? { score } : {}),
     ...(isRecord(value.severity_counts) && hasCounts ? { severity_counts: severityCounts } : {}),
   };
 }

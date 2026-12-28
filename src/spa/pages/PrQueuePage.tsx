@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { t } from "../../i18n";
+import { Button } from "@design-system";
 import type { SpaBoot } from "../boot";
 import { PageHeader } from "../components/PageHeader";
 import {
   appDetailSearchQuery,
   parseAppDetailSearch,
   parsePullRequestList,
+  parseTargets,
   scopedPullRequestsUrl,
   type AppDetailSearch,
 } from "./data";
@@ -14,6 +16,7 @@ import { usePathname } from "../router";
 import { workspaceRefOf } from "../routes";
 import { cachedApiJson } from "../query-cache";
 import { apiBase } from "../workspace-base";
+import { spaClick } from "../spa-click";
 import {
   countLiveReviewing,
   LOCATION_UPDATED_EVENT,
@@ -39,7 +42,14 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
     workspaceRef,
   );
   const canManage = membership?.role === "owner" || membership?.role === "admin";
-  const listUrl = scopedPullRequestsUrl(apiBase(pathname), { kind: "workspace" });
+  const base = apiBase(pathname);
+  const listUrl = scopedPullRequestsUrl(base, { kind: "workspace" });
+  const targetsUrl = `${base}/api/targets`;
+  const reposHref = `${base}/repos`;
+  const [repoCount, setRepoCount] = useState<number | null>(() => {
+    const snapshot = parseTargets(cachedApiJson<unknown>(targetsUrl).snapshot);
+    return snapshot === null ? null : snapshot.length;
+  });
   const [summary, setSummary] = useState<QueueSummary | null>(() =>
     parseQueueSummary(cachedApiJson<unknown>(listUrl).snapshot),
   );
@@ -93,6 +103,26 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
     };
   }, [listUrl]);
 
+  useEffect(() => {
+    let active = true;
+    const cached = cachedApiJson<unknown>(targetsUrl);
+    const snapshot = parseTargets(cached.snapshot);
+    setRepoCount(snapshot === null ? null : snapshot.length);
+    cached.promise.then(
+      (raw) => {
+        if (!active) return;
+        const list = parseTargets(raw);
+        setRepoCount(list === null ? null : list.length);
+      },
+      () => {
+        if (active) setRepoCount(null);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [targetsUrl]);
+
   function onSearch(next: AppDetailSearch): void {
     window.history.replaceState(
       null,
@@ -119,6 +149,56 @@ export function PrQueuePage({ boot }: { boot: SpaBoot }) {
                 })
           }
         />
+      ) : null}
+      {search.pr === "" && repoCount === 0 ? (
+        canManage ? (
+          <section
+            data-slot="zero-repo-onboarding"
+            className="flex flex-col gap-4 rounded-lg border border-(--border-default) bg-(--surface-card) p-6"
+          >
+            <div className="flex flex-col gap-1.5">
+              <h2 className="text-base font-semibold text-(--text-primary)">
+                {t(locale, "pullRequests.zeroRepoTitle")}
+              </h2>
+              <p className="text-sm text-(--text-muted)">{t(locale, "pullRequests.zeroRepoBody")}</p>
+            </div>
+            <ol className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {[
+                { step: "01", label: t(locale, "pullRequests.zeroRepoStepApp") },
+                { step: "02", label: t(locale, "pullRequests.zeroRepoStepRepos") },
+                { step: "03", label: t(locale, "pullRequests.zeroRepoStepReview") },
+              ].map((item) => (
+                <li
+                  key={item.step}
+                  className="flex flex-col gap-1 rounded-md border border-(--border-subtle) bg-(--surface-inset) p-3"
+                >
+                  <span className="font-mono text-xs text-(--text-faint)">{item.step}</span>
+                  <span className="text-sm font-medium text-(--text-primary)">{item.label}</span>
+                </li>
+              ))}
+            </ol>
+            <div>
+              <Button asChild size="sm">
+                <a href={reposHref} onClick={(event) => spaClick(reposHref, event)}>
+                  {t(locale, "pullRequests.zeroRepoCta")}
+                </a>
+              </Button>
+            </div>
+          </section>
+        ) : (
+          <div
+            data-slot="zero-repo-readonly-notice"
+            role="status"
+            className="flex flex-col gap-1 rounded-lg border border-(--border-default) bg-(--surface-card) p-4"
+          >
+            <span className="text-sm font-medium text-(--text-primary)">
+              {t(locale, "pullRequests.zeroRepoReadonlyTitle")}
+            </span>
+            <p className="text-xs text-(--text-muted)">
+              {t(locale, "pullRequests.zeroRepoReadonlyBody")}
+            </p>
+          </div>
+        )
       ) : null}
       <AppPullRequestsTab
         locale={locale}

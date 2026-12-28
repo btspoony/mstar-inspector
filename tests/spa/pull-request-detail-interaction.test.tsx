@@ -1,11 +1,14 @@
 import { describe, expect, jest, test } from "bun:test";
-import { act, createElement, StrictMode } from "react";
+import { act, createElement, StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
+import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import { FAILURE_SUMMARIES } from "../../src/contracts/failure-codes";
 import type { SpaBoot } from "../../src/spa/boot";
 import type { PendingUnknownSettlement, PullRequestFailure, PullRequestFinding } from "../../src/spa/pages/data";
 import { currentDetailRead, PullRequestDetail, type DetailRead } from "../../src/spa/pages/PullRequestDetail";
+import { AppPullRequestsTab } from "../../src/spa/pages/AppPullRequestsTab";
+import type { AppDetailSearch } from "../../src/spa/pages/data";
 import { cachedApiJson } from "../../src/spa/query-cache";
 import { installDom } from "./dom";
 import {
@@ -1577,6 +1580,93 @@ describe("pull request detail warm revalidation", () => {
  *   `deploymentMode`, `planId`, `canManage`. Admin CTA text is `Top up Credits`
  *   (EN) / `补充 Credits` (ZH); modal opener comes from `WorkspaceBillingContext`.
  */
+describe("PR detail Escape shortcut (queue return vs drawer priority)", () => {
+  async function mountOpenPr() {
+    const detailScene = scene();
+    const head = detailScene.detail.pull_request;
+    const initialPr = `${head.owner}/${head.repo}/${head.number}`;
+    const searches: AppDetailSearch[] = [];
+    const stub = detailFetch(() => detailScene);
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (/\/pull-requests$/.test(url.pathname)) {
+        return jsonResponse({ pull_requests: [], repos: [] });
+      }
+      return stub.fetch(input, init);
+    }) as typeof fetch;
+    function Harness() {
+      const [search, setSearch] = useState<AppDetailSearch>({
+        tab: "settings",
+        window: "30",
+        repo: "",
+        pr: initialPr,
+      });
+      return createElement(AppPullRequestsTab, {
+        locale: "en",
+        scope: { kind: "target", targetId: "1" },
+        search,
+        onSearch: (next: AppDetailSearch) => {
+          searches.push(next);
+          setSearch(next);
+        },
+        canManage: true,
+      });
+    }
+    const mounted = await mountView(createElement(Harness), {
+      fetch: fetchImpl,
+      url: `http://localhost/dashboard/acme/prs?pr=${encodeURIComponent(initialPr)}`,
+    });
+    for (let i = 0; i < 10 && mounted.container.querySelector('[data-slot="pr-detail-actionbar"]') === null; i += 1) {
+      await act(async () => Bun.sleep(0));
+    }
+    return { ...mounted, searches };
+  }
+
+  async function pressEscape(win: Window): Promise<void> {
+    await act(async () => {
+      win.document.body.dispatchEvent(
+        new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as never,
+      );
+    });
+    for (let i = 0; i < 6; i += 1) await act(async () => Bun.sleep(0));
+  }
+
+  test("Esc with no drawer open returns to the queue via onSearch", async () => {
+    const view = await mountOpenPr();
+    try {
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      await pressEscape(view.win);
+      expect(view.searches.at(-1)?.pr).toBe("");
+      expect(view.container.querySelector('[data-slot="pr-queue-stream"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).toBeNull();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("Esc with Fix Prompt drawer open closes the drawer first and never navigates back", async () => {
+    const view = await mountOpenPr();
+    try {
+      const openBtn = view.container.querySelector('[data-slot="copy-fix-prompt"]');
+      expect(openBtn).not.toBeNull();
+      await press(view.win, openBtn);
+      for (let i = 0; i < 10 && view.win.document.querySelector('[data-slot="fix-prompt-drawer"]') === null; i += 1) {
+        await act(async () => Bun.sleep(0));
+      }
+      expect(view.win.document.querySelector('[data-slot="fix-prompt-drawer"]')).not.toBeNull();
+
+      await pressEscape(view.win);
+
+      expect(view.searches.some((next) => next.pr === "")).toBe(false);
+      expect(view.container.querySelector('[data-slot="pr-detail-actionbar"]')).not.toBeNull();
+      const drawer = view.win.document.querySelector('[data-slot="fix-prompt-drawer"]');
+      expect(drawer === null || drawer.getAttribute("data-state") !== "open").toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+});
+
 describe("PullRequestDetail Top-Up quota failure rescue", () => {
   const PR_URL =
     "http://localhost/dashboard/ws_acme/repos/1?tab=pull-requests&pr=octocat%2Fhello-world%2F7";
