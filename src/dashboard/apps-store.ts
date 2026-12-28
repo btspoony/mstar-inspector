@@ -381,6 +381,8 @@ const reviewCalibrationStatusSql = (a: string) =>
   `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.calibration_status') = 'text' AND json_extract(${a}.envelope, '$.tally.calibration_status') IN ('beta', 'calibrated') THEN json_extract(${a}.envelope, '$.tally.calibration_status') ELSE NULL END`;
 const reviewDimensionsSql = (a: string) =>
   `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.dimensions') = 'object' THEN json_extract(${a}.envelope, '$.tally.dimensions') ELSE NULL END`;
+const findingOriginalJsonSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.original_json) THEN ${a}.original_json ELSE NULL END`;
 
 const PULL_REQUEST_REPO_PREDICATE = " AND owner = ? AND repo = ?";
 
@@ -3944,11 +3946,18 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           .prepare(
             `SELECT rf.id AS review_finding_id,
                     rf.finding_id,
-                    json_extract(rf.original_json, '$.mergeClass') AS severity,
-                    json_extract(rf.original_json, '$.title') AS title,
-                    json_extract(rf.original_json, '$.filePath') AS file_path,
-                    json_extract(rf.original_json, '$.lineStart') AS line,
-                    json_extract(rf.original_json, '$.body') AS body,
+                    json_extract(${findingOriginalJsonSql("rf")}, '$.mergeClass') AS severity,
+                    json_extract(${findingOriginalJsonSql("rf")}, '$.title') AS title,
+                    json_extract(${findingOriginalJsonSql("rf")}, '$.filePath') AS file_path,
+                    json_extract(${findingOriginalJsonSql("rf")}, '$.lineStart') AS line,
+                    json_extract(${findingOriginalJsonSql("rf")}, '$.body') AS body,
+                    CASE
+                      WHEN json_valid(rf.original_json)
+                       AND json_type(rf.original_json, '$.fix') = 'text'
+                       AND TRIM(json_extract(rf.original_json, '$.fix'), ' ' || char(9) || char(10) || char(13)) <> ''
+                      THEN json_extract(rf.original_json, '$.fix')
+                      ELSE NULL
+                    END AS fix,
                     rf.first_seen_round AS review_round
              FROM review_findings rf
              WHERE ${ledgerScopeSql("rf", scope)}
@@ -5101,6 +5110,7 @@ export type PullRequestFindingRow = {
   file_path: string | null;
   line: number | null;
   body: string | null;
+  fix: string | null;
   review_round: number;
 };
 

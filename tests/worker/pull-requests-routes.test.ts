@@ -232,6 +232,8 @@ function seedFindings(
     mergeClass: string;
     filePath: string | null;
     lineStart: number | null;
+    fix?: unknown;
+    fixedJson?: string;
     firstSeenRound?: number;
     lastSeenRound?: number;
   }>,
@@ -255,16 +257,18 @@ function seedFindings(
       .run(
         entry.id,
         entry.findingId,
-        JSON.stringify({
-          title: `Finding ${entry.findingId}`,
-          body: "",
-          filePath: entry.filePath,
-          lineStart: entry.lineStart,
-          lineEnd: entry.lineStart,
-          mergeClass: entry.mergeClass,
-          category: null,
-          fingerprintHint: null,
-        }),
+        entry.fixedJson ??
+          JSON.stringify({
+            title: `Finding ${entry.findingId}`,
+            body: "",
+            filePath: entry.filePath,
+            lineStart: entry.lineStart,
+            lineEnd: entry.lineStart,
+            mergeClass: entry.mergeClass,
+            category: null,
+            fingerprintHint: null,
+            ...(entry.fix === undefined ? {} : { fix: entry.fix }),
+          }),
         entry.firstSeenRound ?? 1,
         entry.lastSeenRound ?? entry.firstSeenRound ?? 1,
       );
@@ -503,6 +507,31 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
     );
     expect(unknownPr.status).toBe(404);
     expect(await unknownPr.json()).toEqual({ error: "unknown pull request" });
+  });
+
+  test("findings items carry fix exact text or null across the negative cases", async () => {
+    const db = await fixture();
+    seedInstallation(db);
+    seedFindings(db, [
+      { id: "row-fix", findingId: "F-fix", mergeClass: "must-fix", filePath: "src/a.ts", lineStart: 3, fix: "  Swap the order  " },
+      { id: "row-absent", findingId: "F-absent", mergeClass: "nit", filePath: null, lineStart: null },
+      { id: "row-null", findingId: "F-null", mergeClass: "nit", filePath: null, lineStart: null, fix: null },
+      { id: "row-empty", findingId: "F-empty", mergeClass: "nit", filePath: null, lineStart: null, fix: "" },
+      { id: "row-blank", findingId: "F-blank", mergeClass: "nit", filePath: null, lineStart: null, fix: " \n\t " },
+      { id: "row-number", findingId: "F-number", mergeClass: "nit", filePath: null, lineStart: null, fix: 42 },
+      { id: "row-object", findingId: "F-object", mergeClass: "nit", filePath: null, lineStart: null, fix: { text: "no" } },
+      { id: "row-invalid", findingId: "F-invalid", mergeClass: "nit", filePath: null, lineStart: null, fixedJson: "{not json" },
+    ]);
+
+    const res = await getFace(sectionPath("findings"), db);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { items: Array<Record<string, unknown>>; total: number };
+    expect(body.total).toBe(8);
+    const fixes = new Map(body.items.map((item) => [item.finding_id, item.fix]));
+    expect(fixes.get("F-fix")).toBe("  Swap the order  ");
+    for (const id of ["F-absent", "F-null", "F-empty", "F-blank", "F-number", "F-object", "F-invalid"]) {
+      expect(fixes.get(id), id).toBeNull();
+    }
   });
 
   test("the catch-all filter selects rows outside the merge-class vocabulary", async () => {
