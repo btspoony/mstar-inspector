@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import type { Window } from "happy-dom";
@@ -282,6 +284,7 @@ describe("workspace MCP tokens row", () => {
       const gridRow = endpointCode?.parentElement?.parentElement;
       expect(gridRow).not.toBeNull();
       expect(gridRow?.className.split(/\s+/)).toContain("grid");
+      expect(gridRow?.className.split(/\s+/)).not.toContain("border-y");
       const cells = [...(gridRow?.children ?? [])];
       expect(cells).toHaveLength(3);
       expect(cells[0]?.querySelector("h3")?.textContent).toBe("Streamable HTTP");
@@ -525,7 +528,30 @@ describe("workspace MCP tokens row", () => {
     );
     const page = await mountConfig();
     try {
-      expect(findButton(page.row(), t("en", "workspace.mcpTokensMintAction"))?.disabled).toBe(true);
+      const mintButton = findButton(page.row(), t("en", "workspace.mcpTokensMintAction"));
+      expect(mintButton?.disabled).toBe(true);
+      const mintClasses = mintButton?.className.split(/\s+/) ?? [];
+      expect(mintClasses).toContain("disabled:bg-(--button-disabled-bg)");
+      expect(mintClasses).toContain("disabled:text-(--button-disabled-fg)");
+      expect(mintClasses).toContain("disabled:opacity-100");
+      const fixture = JSON.parse(
+        readFileSync(join(import.meta.dir, "../../src/design-system/fixture.json"), "utf8"),
+      ) as { themes: Record<"dark" | "light", { component: Record<string, string> }> };
+      const luminance = (hex: string): number => {
+        const channels = hex
+          .slice(1)
+          .match(/../g)!
+          .map((pair) => Number.parseInt(pair, 16) / 255)
+          .map((value) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
+      };
+      for (const theme of ["dark", "light"] as const) {
+        const tokens = fixture.themes[theme].component;
+        const fg = luminance(tokens["button-disabled-fg"]!);
+        const bg = luminance(tokens["button-disabled-bg"]!);
+        const contrast = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+        expect(contrast).toBeGreaterThanOrEqual(4.5);
+      }
       await typeInput(page.win, page.labelInput(), "   ");
       expect(findButton(page.row(), t("en", "workspace.mcpTokensMintAction"))?.disabled).toBe(true);
       await typeInput(page.win, page.labelInput(), "Valid label");
@@ -804,8 +830,15 @@ describe("workspace MCP tokens row", () => {
 
       const tablist = guide()?.querySelector('[role="tablist"]');
       expect(tablist?.className.split(/\s+/)).toContain("flex");
+      expect(tablist?.className.split(/\s+/)).toContain("flex-nowrap");
+      expect(tablist?.className.split(/\s+/)).not.toContain("flex-wrap");
       expect(tablist?.className.split(/\s+/)).not.toContain("flex-col");
       expect(tablist?.className).not.toContain("bg-(--surface-inset)");
+      expect(clientTab("Claude Code")?.className).toContain("border-(--tone-accent-fg)");
+      const commandWell = guide()?.querySelector('[data-snippet="claude-code"] pre')?.parentElement;
+      expect(commandWell?.className).toContain("bg-(--surface-recessed)");
+      expect(commandWell?.className).toContain("border-(--border-subtle)");
+      expect(commandWell?.className).not.toContain("bg-(--surface-inset)");
       const clientTabs = [...(guide()?.querySelectorAll('[role="tablist"] [role="tab"]') ?? [])];
       expect(clientTabs.map((tab) => tab.textContent?.trim())).toEqual([
         "Claude Code",

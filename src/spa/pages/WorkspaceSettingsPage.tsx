@@ -663,7 +663,7 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                     <section
                       data-slot="workspace-danger-zone"
                       aria-label={t(boot.locale, "workspace.deleteHeading")}
-                      className="border-b border-(--border-subtle) pb-4"
+                      className="flex flex-col"
                     >
                       <WorkspaceDeleteCard
                         locale={boot.locale}

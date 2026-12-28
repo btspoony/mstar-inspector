@@ -62,6 +62,15 @@ export type FindingsDistributionBucket = {
   granularity: "day" | "week";
   by_severity: Record<string, number>;
 };
+export type CalibrationDimensionKey =
+  | "correctness"
+  | "security_contracts"
+  | "spec_alignment"
+  | "verification_hygiene";
+export type InsightsCalibrationDimension = {
+  applicable_count: number;
+  avg_score: number | null;
+};
 export type InsightsCalibration = {
   /** 0–100 average delivery score, rendered directly. */
   avg_score_pct: number | null;
@@ -69,6 +78,12 @@ export type InsightsCalibration = {
   avg_confidence_pct: number | null;
   /** Ratio in [0, 1]. */
   high_confidence_share: number | null;
+  by_calibration_status?: {
+    beta: number;
+    calibrated: number;
+    legacy_unversioned: number;
+  };
+  dimensions?: Partial<Record<CalibrationDimensionKey, InsightsCalibrationDimension>>;
 };
 export type InsightsSummary = {
   window_days: number;
@@ -1504,7 +1519,13 @@ function isDailyTrendList(
     )
   );
 }
-/** Optional Scoring V2 calibration summary; keeps the summary when at least one metric is valid. */
+const CALIBRATION_DIMENSION_KEYS: readonly CalibrationDimensionKey[] = [
+  "correctness",
+  "security_contracts",
+  "spec_alignment",
+  "verification_hygiene",
+];
+/** Optional Scoring V2 calibration summary; kept when any average, status record, or dimension is valid. */
 export function parseInsightsCalibration(value: unknown): InsightsCalibration | undefined {
   if (!isRecord(value)) return undefined;
   const pct = (raw: unknown): number | null =>
@@ -1514,10 +1535,41 @@ export function parseInsightsCalibration(value: unknown): InsightsCalibration | 
   const avg_score_pct = pct(value.avg_score_pct);
   const avg_confidence_pct = pct(value.avg_confidence_pct);
   const high_confidence_share = share(value.high_confidence_share);
-  if (avg_score_pct === null && avg_confidence_pct === null && high_confidence_share === null) {
+  let byCalibrationStatus: InsightsCalibration["by_calibration_status"];
+  if (isRecord(value.by_calibration_status)) {
+    const beta = nonNegativeInteger(value.by_calibration_status.beta);
+    const calibrated = nonNegativeInteger(value.by_calibration_status.calibrated);
+    const legacy = nonNegativeInteger(value.by_calibration_status.legacy_unversioned);
+    if (beta !== null && calibrated !== null && legacy !== null) {
+      byCalibrationStatus = { beta, calibrated, legacy_unversioned: legacy };
+    }
+  }
+  const validDimensions: Partial<Record<CalibrationDimensionKey, InsightsCalibrationDimension>> = {};
+  if (isRecord(value.dimensions)) {
+    const rawDimensions = value.dimensions;
+    for (const key of CALIBRATION_DIMENSION_KEYS) {
+      const entry = rawDimensions[key];
+      if (!isRecord(entry)) continue;
+      const count = nonNegativeInteger(entry.applicable_count);
+      const avg = entry.avg_score === null ? null : pct(entry.avg_score);
+      if (count !== null && (entry.avg_score === null || avg !== null)) {
+        validDimensions[key] = { applicable_count: count, avg_score: avg };
+      }
+    }
+  }
+  const hasDimensions = Object.keys(validDimensions).length > 0;
+  const hasAverage =
+    avg_score_pct !== null || avg_confidence_pct !== null || high_confidence_share !== null;
+  if (!hasAverage && byCalibrationStatus === undefined && !hasDimensions) {
     return undefined;
   }
-  return { avg_score_pct, avg_confidence_pct, high_confidence_share };
+  return {
+    avg_score_pct,
+    avg_confidence_pct,
+    high_confidence_share,
+    ...(byCalibrationStatus !== undefined ? { by_calibration_status: byCalibrationStatus } : {}),
+    ...(hasDimensions ? { dimensions: validDimensions } : {}),
+  };
 }
 export function parseInsights(data: unknown): InsightsSummary | null {
   if (!isRecord(data) || typeof data.window_days !== "number" || typeof data.reviews_total !== "number") return null;
@@ -1774,6 +1826,8 @@ export type PullRequestReview = {
   round: number | null;
   duration_ms: number | null;
   severity_counts: Record<string, number>;
+  score?: number | null;
+  confidence_pct?: number | null;
 };
 /**
  * The detail head's newest review. The head read carries the attribution
@@ -2053,6 +2107,17 @@ function nonNegativeInteger(value: unknown): number | null {
 function parsePullRequestReview(value: unknown): PullRequestReview | null {
   if (!isRecord(value)) return null;
   if (typeof value.reviewed_at !== "string" || typeof value.head_sha !== "string") return null;
+  const score =
+    typeof value.score === "number" && Number.isFinite(value.score) && value.score >= 0 && value.score <= 100
+      ? value.score
+      : null;
+  const confidencePct =
+    typeof value.confidence_pct === "number" &&
+    Number.isFinite(value.confidence_pct) &&
+    value.confidence_pct >= 0 &&
+    value.confidence_pct <= 100
+      ? value.confidence_pct
+      : null;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     model: typeof value.model === "string" ? value.model : "",
@@ -2062,6 +2127,8 @@ function parsePullRequestReview(value: unknown): PullRequestReview | null {
     round: positiveInteger(value.round),
     duration_ms: nonNegativeInteger(value.duration_ms),
     severity_counts: parseSeverityCounts(value.severity_counts),
+    ...(score !== null ? { score } : {}),
+    ...(confidencePct !== null ? { confidence_pct: confidencePct } : {}),
   };
 }
 function parseSeverityCounts(raw: unknown): Record<string, number> {

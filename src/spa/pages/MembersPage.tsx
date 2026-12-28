@@ -216,7 +216,7 @@ export function MembersList({
   return (
     <GroupCard>
       <GroupCardHeader title={t(locale, "members.membersLabel")} />
-      <GroupCardBody>
+      <GroupCardBody className="px-0 pb-0">
         <ListRowGroup>
           {members.map((member) => {
             const isViewer =

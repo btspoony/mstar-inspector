@@ -661,7 +661,7 @@ function SaasPlanUsage({
         <section
           data-slot="plan-usage-estimate"
           aria-label={t(locale, "workspace.planUsageEstimateHeading")}
-          className="flex flex-col gap-(--spacing-4)"
+          className="flex flex-col gap-(--spacing-4) rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
         >
           {advantageMultiple !== null ? (
             <div className="flex flex-wrap items-center justify-between gap-2">

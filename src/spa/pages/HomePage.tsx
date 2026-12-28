@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import { Button } from "@design-system";
 import { t } from "../../i18n";
+import styles from "../pages.module.css";
 import type { SpaBoot } from "../boot";
 import { Logo } from "../components/AppSidebar";
 import { otherLocale } from "../shell";
@@ -22,7 +23,7 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
   }
 
   return (
-    <div data-slot="home-hero" className="flex min-h-svh flex-col bg-(--surface-page) text-(--text-primary)">
+    <div data-slot="home-hero" className={`flex min-h-svh flex-col text-(--text-primary) ${styles.dawnBrassHero}`}>
       <header className="flex items-center justify-end gap-2 px-6 py-4">
         <Button
           type="button"
@@ -52,12 +53,14 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
         <div className="flex w-full max-w-3xl flex-col items-center gap-6 text-center">
           <div className="flex items-center gap-3">
             <Logo />
-            <h1 className="text-2xl font-semibold tracking-tight">{t(locale, "nav.brand")}</h1>
+            <span className="text-base font-semibold tracking-tight">{t(locale, "nav.brand")}</span>
           </div>
+          <h1 className="text-balance text-2xl font-semibold tracking-tight sm:text-3xl">{t(locale, "login.title")}</h1>
           <p className="max-w-2xl text-base text-(--text-secondary)">{t(locale, "home.subtitle")}</p>
           <Button asChild size="lg">
             <a href="/dashboard">{t(locale, "home.enterDashboard")}</a>
           </Button>
+          <p className="text-xs leading-relaxed text-(--text-muted)">{t(locale, "login.trust")}</p>
           <section
             data-slot="home-summary-card"
             className="mt-4 w-full max-w-2xl rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-6 text-left shadow-(--shadow-card) sm:p-8"
@@ -84,6 +87,7 @@ export function HomePage({ boot }: { boot: SpaBoot }) {
               ))}
             </ul>
           </section>
+          <p className="text-xs leading-relaxed text-(--text-muted)">{t(locale, "login.openAccess")}</p>
         </div>
       </main>
     </div>

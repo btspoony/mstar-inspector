@@ -1,6 +1,7 @@
 import { useEffect, useState, type SubmitEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronUp, ExternalLink, Plus } from "lucide-react";
 import { t, type DictionaryKey } from "../../i18n";
+import styles from "../pages.module.css";
 import {
   Button,
   FlowSection,
@@ -1003,12 +1004,13 @@ export function ChainsSection({
   }
 
   return (
-    <FlowSection
-      title={t(locale, "settings.modelChains")}
-      subtitle={t(locale, "settings.modelChainsCopy")}
-    >
-      <div className="flex flex-col gap-4">
-        <div className="flex justify-end">
+    <section data-slot="flow-section" className={styles.flowActionSection}>
+      <div data-slot="flow-section-header" className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <div className={styles.flowActionHeaderText}>
+          <h2 className={styles.flowActionTitle}>{t(locale, "settings.modelChains")}</h2>
+          <p className={styles.flowActionSubtitle}>{t(locale, "settings.modelChainsCopy")}</p>
+        </div>
+        <div className="ms-auto flex flex-wrap items-center justify-end gap-2">
           <Button
             type="button"
             variant="outline"
@@ -1020,6 +1022,8 @@ export function ChainsSection({
             {draftOpen ? t(locale, "settings.closeNewChain") : t(locale, "settings.addChain")}
           </Button>
         </div>
+      </div>
+      <div className="flex flex-col gap-4">
         {draftOpen ? (
           <DraftChainPanel
             locale={locale}
@@ -1117,7 +1121,7 @@ export function ChainsSection({
         </div>
         <NoticeRegion notice={notice} />
       </div>
-    </FlowSection>
+    </section>
   );
 }
 export function SeatsSection({
@@ -1423,10 +1427,10 @@ export function ChainEditor({
           {chain.map((selector, index) => (
             <li
               key={chainRowKey(chain, index)}
-              className="flex items-center justify-between gap-2 rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-2"
+              className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-2"
             >
-              <span className="font-mono text-sm">{selector}</span>
-              <div className="flex items-center gap-1">
+              <span className="min-w-0 break-all font-mono text-sm">{selector}</span>
+              <div className="ms-auto flex flex-wrap items-center gap-1.5">
                 <Button
                   type="button"
                   variant="outline"

@@ -328,11 +328,17 @@ const TARGET_LIST_ROW = {
   blocked_reason: null,
 };
 
-function onboardingFetch(targetsResponse: () => Response): typeof fetch {
+function onboardingFetch(
+  targetsResponse: () => Response,
+  listRows: PullRequestRow[] = [],
+): typeof fetch {
   const base = workspaceFetch([]);
   return (async (input: unknown) => {
     const url = new URL(String(input), "http://localhost");
     if (url.pathname.endsWith("/api/targets")) return targetsResponse();
+    if (url.pathname.endsWith("/api/pull-requests")) {
+      return jsonResponse({ pull_requests: listRows, repos: [] });
+    }
     return base(input as RequestInfo);
   }) as unknown as typeof fetch;
 }
@@ -348,30 +354,62 @@ function onboardingBoot(slug: string, role: "owner" | "admin" | "member"): SpaBo
 }
 
 describe("PrQueuePage zero-repository onboarding", () => {
-  test("0 targets + admin renders data-slot=zero-repo-onboarding with a /repos link", async () => {
-    clearQueryCache();
-    const slug = "zero-admin";
-    const { container, unmount } = await mountView(
-      createElement(PrQueuePage, { boot: onboardingBoot(slug, "admin") }),
-      { fetch: onboardingFetch(() => jsonResponse({ targets: [] })), url: `http://localhost/dashboard/${slug}/prs` },
-    );
-    try {
-      for (let i = 0; i < 15 && container.querySelector('[data-slot="zero-repo-onboarding"]') === null; i += 1) {
-        await act(async () => Bun.sleep(0));
-      }
-      const card = container.querySelector('[data-slot="zero-repo-onboarding"]');
-      expect(card).not.toBeNull();
-      const links = [...card!.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? "");
-      expect(links.some((href) => href.includes("/repos"))).toBe(true);
-      expect(card?.textContent).toContain(t("en", "pullRequests.zeroRepoStepApp"));
-      expect(container.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
-    } finally {
-      await unmount();
+  test("0 targets + admin renders only the Morning Star Inspector 3-step card with a /repos CTA (en and zh_CN)", async () => {
+    for (const locale of ["en", "zh_CN"] as const) {
       clearQueryCache();
+      const slug = `zero-admin-${locale}`;
+      const boot: SpaBoot = { ...onboardingBoot(slug, "admin"), locale };
+      const { container, unmount } = await mountView(
+        createElement(PrQueuePage, { boot }),
+        { fetch: onboardingFetch(() => jsonResponse({ targets: [] })), url: `http://localhost/dashboard/${slug}/prs` },
+      );
+      try {
+        for (let i = 0; i < 15 && container.querySelector('[data-slot="zero-repo-onboarding"]') === null; i += 1) {
+          await act(async () => Bun.sleep(0));
+        }
+        for (let tick = 0; tick < 6; tick += 1) await act(async () => Bun.sleep(0));
+        const card = container.querySelector('[data-slot="zero-repo-onboarding"]');
+        expect(card).not.toBeNull();
+        expect(card?.textContent).toContain("Morning Star Inspector");
+        expect(card?.textContent).not.toContain("mstar-inspector");
+        expect(card?.querySelector("h1")?.textContent).toBe(t(locale, "pullRequests.zeroRepoTitle"));
+        expect(card?.querySelectorAll("ol li").length).toBe(3);
+        const stepNumbers = [...(card?.querySelectorAll('[data-slot="zero-repo-step-number"]') ?? [])];
+        expect(stepNumbers).toHaveLength(3);
+        for (const stepNumber of stepNumbers) {
+          expect(stepNumber.className).toContain("text-(--tone-accent-fg)");
+          expect(stepNumber.className).not.toContain("brand-mark-gold");
+        }
+        for (const key of [
+          "zeroRepoStepApp",
+          "zeroRepoStepAppDesc",
+          "zeroRepoStepRepos",
+          "zeroRepoStepReposDesc",
+          "zeroRepoStepReview",
+          "zeroRepoStepReviewDesc",
+        ] as const) {
+          expect(card?.textContent).toContain(t(locale, `pullRequests.${key}`));
+        }
+        const cta = card?.querySelector("a");
+        expect(cta?.getAttribute("href")).toBe(`/dashboard/${slug}/repos`);
+        expect(cta?.textContent?.trim()).toBe(t(locale, "pullRequests.zeroRepoCta"));
+        expect(cta?.textContent).toContain("GitHub App");
+        expect(card?.querySelector('[data-slot="zero-repo-readonly-notice"]')).toBeNull();
+
+        // Redundant 0-count filter bar, duplicate empty box and 0-count header summary are hidden.
+        expect(container.querySelector('[data-slot="page-header"]')).toBeNull();
+        expect(container.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
+        expect(container.querySelector("[data-filter]")).toBeNull();
+        expect(container.querySelectorAll('[data-slot="filter-count"]').length).toBe(0);
+        expect(container.textContent ?? "").not.toContain(t(locale, "pullRequests.emptyTitle"));
+      } finally {
+        await unmount();
+        clearQueryCache();
+      }
     }
   });
 
-  test("0 targets + plain member renders only read-only notice (AppPullRequestsTab never mounts even on member 403)", async () => {
+  test("0 targets + plain member renders 3-step card with read-only guidance and no CTA (AppPullRequestsTab never mounts even on member 403)", async () => {
     clearQueryCache();
     const slug = "zero-member";
     const baseFetch = workspaceFetch([]);
@@ -392,16 +430,23 @@ describe("PrQueuePage zero-repository onboarding", () => {
         await act(async () => Bun.sleep(0));
       }
       for (let tick = 0; tick < 8; tick += 1) await act(async () => Bun.sleep(0));
-      expect(container.querySelector('[data-slot="zero-repo-onboarding"]')).toBeNull();
+      const card = container.querySelector('[data-slot="zero-repo-onboarding"]');
+      expect(card).not.toBeNull();
+      expect(card?.querySelectorAll("ol li").length).toBe(3);
+      expect(card?.textContent).toContain("Morning Star Inspector");
       const notice = container.querySelector('[data-slot="zero-repo-readonly-notice"]');
       expect(notice).not.toBeNull();
-      expect(notice?.textContent?.trim().length).toBeGreaterThan(0);
+      expect(notice?.textContent).toContain(t("en", "pullRequests.zeroRepoReadonlyTitle"));
+      expect(notice?.textContent).toContain(t("en", "pullRequests.zeroRepoReadonlyBody"));
       expect(container.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
+      expect(container.querySelector("[data-filter]")).toBeNull();
+      expect(container.querySelector('[data-slot="page-header"]')).toBeNull();
+      expect(container.textContent ?? "").not.toContain(t("en", "pullRequests.emptyTitle"));
       expect(container.textContent ?? "").not.toContain(t("en", "pullRequests.forbiddenTitle"));
       expect(container.querySelector('a[href*="tab=settings"]')).toBeNull();
       expect(container.querySelectorAll("a").length).toBe(0);
-      expect(notice?.querySelectorAll('a[href*="repos"]').length).toBe(0);
-      expect(notice?.querySelectorAll("button").length).toBe(0);
+      expect(container.querySelectorAll("button").length).toBe(0);
+      expect(card?.textContent).not.toContain(t("en", "pullRequests.zeroRepoCta"));
     } finally {
       await unmount();
       clearQueryCache();
@@ -431,10 +476,10 @@ describe("PrQueuePage zero-repository onboarding", () => {
     }
   });
 
-  test("non-zero targets or failed targets read never renders onboarding", async () => {
+  test("non-zero targets renders normal queue (and failed targets read never renders onboarding)", async () => {
     for (const [slug, fetchImpl] of [
-      ["has-repos", onboardingFetch(() => jsonResponse({ targets: [TARGET_LIST_ROW] }))],
-      ["targets-fail", onboardingFetch(() => jsonResponse({ error: "boom" }, 500))],
+      ["has-repos", onboardingFetch(() => jsonResponse({ targets: [TARGET_LIST_ROW] }), [LIST_ROW])],
+      ["targets-fail", onboardingFetch(() => jsonResponse({ error: "boom" }, 500), [LIST_ROW])],
     ] as const) {
       clearQueryCache();
       const { container, win, unmount } = await mountView(
@@ -442,9 +487,18 @@ describe("PrQueuePage zero-repository onboarding", () => {
         { fetch: fetchImpl, url: `http://localhost/dashboard/${slug}/prs` },
       );
       try {
-        for (let i = 0; i < 10; i += 1) await act(async () => Bun.sleep(0));
+        for (let i = 0; i < 15 && container.querySelector('[data-slot="pr-queue-stream"]') === null; i += 1) {
+          await act(async () => Bun.sleep(0));
+        }
+        for (let tick = 0; tick < 6; tick += 1) await act(async () => Bun.sleep(0));
         expect(container.querySelector('[data-slot="zero-repo-onboarding"]')).toBeNull();
         expect(container.querySelector('[data-slot="zero-repo-readonly-notice"]')).toBeNull();
+        expect(container.querySelector('[data-slot="page-header"]')).not.toBeNull();
+        expect(container.querySelector('[data-slot="pr-queue-stream"]')).not.toBeNull();
+        if (slug === "has-repos") {
+          expect(container.textContent ?? "").toContain(LIST_ROW.title);
+          expect(container.querySelector('[data-filter="all"]')).not.toBeNull();
+        }
         expect(win.location.pathname).toBe(`/dashboard/${slug}/prs`);
       } finally {
         await unmount();

@@ -140,7 +140,6 @@ describe("settings section flow (r3 baseline § 5)", () => {
       ["export function AppInfoSection", "export function AppInstallSection", "settings.appInfo"],
       ["export function AppInstallSection", "export function AppInstallationsSection", "settings.install"],
       ["export function AppInstallationsSection", "export function RuntimeHarnessEditor", "settings.installations"],
-      ["export function ChainsSection", "export function SeatsSection", "settings.modelChains"],
       ["export function SeatsSection", "export function DraftChainPanel", "settings.seats"],
       ["function OpsSection", "export function WorkspaceNameCard", "settings.ops"],
     ] as const) {
@@ -149,6 +148,10 @@ describe("settings section flow (r3 baseline § 5)", () => {
       expect(body, section).toContain(titleKey);
       expect(body, section).not.toContain("<SectionCard tier");
     }
+    const chainsBody = sectionBlock("export function ChainsSection", "export function SeatsSection");
+    expect(chainsBody).toContain('data-slot="flow-section"');
+    expect(chainsBody).toContain("settings.modelChains");
+    expect(chainsBody).not.toContain("<SectionCard tier");
     expect(providersSource).toContain("<FlowSection");
     expect(providersSource).not.toContain("<SectionCard");
   });
@@ -237,7 +240,10 @@ describe("configuration sections (providers / chains / seats)", () => {
       const from = settingsTabSource.indexOf(section);
       expect(from, section).toBeGreaterThan(-1);
       const body = settingsTabSource.slice(from, settingsTabSource.indexOf(next, from));
-      expect(body, section).toContain("<FlowSection");
+      expect(
+        body.includes("<FlowSection") || body.includes('data-slot="flow-section"'),
+        section,
+      ).toBe(true);
       expect(body, section).not.toContain("<SectionCard tier");
     }
   });

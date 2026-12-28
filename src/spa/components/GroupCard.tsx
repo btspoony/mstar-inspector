@@ -14,7 +14,7 @@ export function GroupCard({ className, ...props }: ComponentProps<typeof Card>) 
     <Card
       data-slot="group-card"
       className={cn(
-        "gap-0 rounded-none border-0 border-b border-(--border-subtle) bg-transparent p-0",
+        "gap-0 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-0 text-(--text-primary)",
         className,
       )}
       {...props}
@@ -55,6 +55,12 @@ export function GroupCardHeader({
   );
 }
 
-export function GroupCardBody({ children }: { children: ReactNode }) {
-  return <CardContent className="px-4 pt-0 pb-3.5">{children}</CardContent>;
+export function GroupCardBody({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  return <CardContent className={cn("px-4 pt-0 pb-3.5", className)}>{children}</CardContent>;
 }

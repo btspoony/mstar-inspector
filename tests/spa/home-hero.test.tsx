@@ -121,9 +121,27 @@ describe("HomePage markup", () => {
         }
         expect(hero!.textContent).toContain(t(locale, "nav.brand"));
         expect(hero!.textContent).toContain(t(locale, "home.subtitle"));
+        expect(hero!.querySelector("h1")?.textContent).toBe(
+          locale === "en" ? "Score and Secure your delivery" : "量化并守护每次交付",
+        );
+        expect(t(locale, "home.subtitle")).toBe(
+          locale === "en"
+            ? "Autonomously reviews and secures every pull request with your own models."
+            : "使用自选模型，全自动审查并把关每一次 Pull Request。",
+        );
+        expect(hero!.textContent).toContain(
+          locale === "en"
+            ? "Read-only sandbox · Cross-round re-check · Your own models"
+            : "只读隔离沙箱 · 自动跨轮复验 · 自选模型",
+        );
+        expect(hero!.textContent).toContain(
+          locale === "en"
+            ? "Sign in with GitHub to create a workspace or join a team."
+            : "使用 GitHub 账号创建工作区或加入团队。",
+        );
         const cta = hero!.querySelector('a[href="/dashboard"]');
         expect(cta?.textContent).toBe(t(locale, "home.enterDashboard"));
-        expect(cta?.textContent).toBe(locale === "en" ? "Enter Dashboard →" : "进入 Dashboard →");
+        expect(cta?.textContent).toBe(locale === "en" ? "Enter Dashboard" : "进入控制台");
       });
     });
   }

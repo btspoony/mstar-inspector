@@ -1,8 +1,12 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { Moon, Sun } from "lucide-react";
 import { t } from "../../i18n";
 import styles from "../pages.module.css";
 import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@design-system";
 import { Logo } from "../components/AppSidebar";
+import { otherLocale } from "../shell";
+import { rememberLocaleChoice } from "../locale-sync";
+import { effectiveTheme, persistTheme, type Theme } from "../theme";
 import type { SpaBoot } from "../boot";
 
 export function GitHubMark({ className }: { className?: string }) {
@@ -14,43 +18,78 @@ export function GitHubMark({ className }: { className?: string }) {
 }
 
 /**
- * Login facade (clarify-locked form: centered-card reinforced).
- * The sidebar wordmark echoes above the card (same Logo silhouette +
- * `nav.brand`); the concise card title rides the DESIGN.md heading-32 step
- * ("login wordmark-scale titles"). The GitHub POST, the signed-in redirect,
- * and every dictionary key keep their original behavior — this is a face
- * change only.
+ * Login landing face (R-LOGIN copy + Dawn Brass v0.8 top-edge sheen).
+ * Keeps the GitHub POST form, the signed-in `/dashboard` redirect, and the
+ * theme/locale switches intact; `login.heading` remains the document title.
  */
 export function LoginPage({ boot }: { boot: SpaBoot }) {
   const locale = boot.locale;
+  const [theme, setTheme] = useState<Theme>(() => effectiveTheme());
 
   useEffect(() => {
     if (boot.login) window.location.replace("/dashboard");
   }, [boot.login]);
 
+  function toggleTheme(): void {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    persistTheme(next);
+  }
+
   return (
-    <div className="flex min-h-svh flex-col items-center justify-center gap-8 bg-(--surface-page) p-6 text-(--text-primary)">
-      <div className="flex items-center gap-2.5">
+    <div
+      className={`relative flex min-h-svh flex-col items-center justify-center px-6 py-16 text-(--text-primary) ${styles.dawnBrassHero}`}
+    >
+      <div className="absolute top-4 right-4 flex items-center gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={toggleTheme}
+          aria-label={t(locale, "nav.themeToggleAria", {
+            mode: t(locale, theme === "dark" ? "nav.themeDark" : "nav.themeLight"),
+            target: t(locale, theme === "dark" ? "nav.themeLight" : "nav.themeDark"),
+          })}
+        >
+          {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
+        </Button>
+        <form
+          className="m-0"
+          method="post"
+          action="/dashboard/locale"
+          onSubmit={() => rememberLocaleChoice(otherLocale(locale))}
+        >
+          <input type="hidden" name="locale" value={otherLocale(locale)} />
+          <Button type="submit" variant="ghost" size="sm">
+            {t(locale, "nav.language")}
+          </Button>
+        </form>
+      </div>
+      <div className="mb-8 flex items-center gap-3">
         <Logo />
-        <span className="text-sm font-semibold tracking-tight text-(--text-primary)">{t(locale, "nav.brand")}</span>
+        <span className="text-base font-semibold tracking-tight text-(--text-primary)">{t(locale, "nav.brand")}</span>
       </div>
       <Card
-        className={`w-full max-w-sm border-(--border-default) bg-(--surface-card) ${styles.loginEnter}`}
+        className={`w-full max-w-md border-(--border-default) bg-(--surface-card) ${styles.loginEnter}`}
       >
-        <CardHeader className="gap-2 border-b border-(--border-subtle)">
+        <CardHeader className="gap-3">
           <CardTitle className="text-(length:--typo-heading-32-size) leading-(--typo-heading-32-line) tracking-(--typo-heading-32-tracking)">
-            {t(locale, "login.heading")}
+            {t(locale, "login.title")}
           </CardTitle>
           <CardDescription className="text-(--text-muted)">{t(locale, "login.description")}</CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-col gap-4">
+        <CardContent className="flex flex-col gap-5">
           <form method="post" action="/dashboard/login">
             <Button type="submit" size="lg" className="w-full">
               <GitHubMark />
               {t(locale, "login.signIn")}
             </Button>
           </form>
-          <p className="text-xs leading-relaxed text-(--text-muted)">{t(locale, "login.openAccess")}</p>
+          <p className="border-t border-(--border-subtle) pt-4 text-center text-xs leading-relaxed text-(--text-secondary)">
+            {t(locale, "login.trust")}
+          </p>
+          <p className="text-center text-xs leading-relaxed text-(--text-muted)">{t(locale, "login.openAccess")}</p>
         </CardContent>
       </Card>
     </div>

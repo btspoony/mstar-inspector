@@ -161,15 +161,18 @@ export const en = {
   },
   login: {
     heading: "Sign in",
-    description: "Use your GitHub account to access the console.",
+    title: "Score and Secure your delivery",
+    description:
+      "Autonomously reviews and secures every pull request with your own models.",
     signIn: "Sign in with GitHub",
-    openAccess: "Any GitHub account can sign in — create a workspace, or accept an invitation.",
+    trust: "Read-only sandbox · Cross-round re-check · Your own models",
+    openAccess: "Sign in with GitHub to create a workspace or join a team.",
   },
   home: {
     documentTitle: "Home",
     subtitle:
-      "Multi-seat code review in isolated sandboxes, re-verified on every push — with findings ready to hand to your agent.",
-    enterDashboard: "Enter Dashboard →",
+      "Autonomously reviews and secures every pull request with your own models.",
+    enterDashboard: "Enter Dashboard",
     summary: {
       title: "From review to verified fix",
       description:
@@ -280,6 +283,7 @@ export const en = {
     editDefaultChain: "Edit default chain",
     defaultChainReadonly: "Default chain: {models}",
     goToConfig: "Go to config →",
+    backToOverview: "← Back to overview",
     identity: {
       title: "Basic info",
       name: "Name",
@@ -775,13 +779,16 @@ export const en = {
     calibrationBeta: "Beta",
     calibrationCalibrated: "Calibrated",
     failureCountBadge: "Failures ×{count}",
-    zeroRepoTitle: "Connect your first GitHub repository",
+    zeroRepoTitle: "Connect your first repository",
     zeroRepoBody:
-      "This workspace has no repositories yet. Install the GitHub App and choose target repositories so pull requests flow into the review queue.",
-    zeroRepoStepApp: "Install the GitHub App",
-    zeroRepoStepRepos: "Select repositories",
+      "Morning Star Inspector runs multi-round reviews in isolated read-only sandboxes.",
+    zeroRepoStepApp: "Install GitHub App",
+    zeroRepoStepAppDesc: "Grant read-only repo access.",
+    zeroRepoStepRepos: "Select target repos",
+    zeroRepoStepReposDesc: "Pick repos and bind a bot.",
     zeroRepoStepReview: "Trigger first review",
-    zeroRepoCta: "Install GitHub App / add repositories",
+    zeroRepoStepReviewDesc: "Open any PR for scored results.",
+    zeroRepoCta: "Install GitHub App / Add repository",
     zeroRepoReadonlyTitle: "No repositories connected yet",
     zeroRepoReadonlyBody:
       "This workspace has no connected repositories yet. Ask a workspace owner or admin to install the GitHub App and add repositories.",
@@ -1117,7 +1124,7 @@ export const en = {
       emptyMineTitle: "No bot created by this workspace",
       emptySharedTitle: "No shared bot",
     },
-    cardOwner: "by {workspace}",
+    cardOwner: "Provided by {workspace}",
     cardPlatform: "Platform",
     cardInstall: "Install",
     cardContinue: "Continue",
@@ -1248,7 +1255,7 @@ export const en = {
       save: "Set as default",
       saved: "Saved.",
     },
-    appId: "App id {id}",
+    appId: "App ID {id}",
     by: "by {login}",
     status: {
       active: "active",

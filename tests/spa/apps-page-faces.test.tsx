@@ -501,7 +501,7 @@ describe("the default selector sits inside the available section", () => {
     };
     try {
       await mount();
-      const headings = [...host.querySelectorAll("h2")].map((node) => node.textContent);
+      const headings = [...host.querySelectorAll("h2")].map((node) => node.textContent ?? "");
       const availableAt = headings.indexOf(t("en", "apps.availableTitle"));
       const createdAt = headings.indexOf(t("en", "apps.createdTitle"));
       expect(availableAt).toBeGreaterThanOrEqual(0);
@@ -542,6 +542,79 @@ describe("the default selector sits inside the available section", () => {
       await act(async () => root.unmount());
       cleanup();
     }
+  });
+});
+
+describe("Apps header action and copy polish", () => {
+  test("the manifest form and Create button sit in the created section header right slot", async () => {
+    const html = render(payload([card()], { apps: [appRow()] }));
+    await withMarkup(html, (container) => {
+      const sections = container.querySelectorAll('[data-slot="flow-section"]');
+      expect(sections).toHaveLength(2);
+      const availableHeader = sections[0]!.querySelector('[data-slot="flow-section-header"]')!;
+      const createdHeader = sections[1]!.querySelector('[data-slot="flow-section-header"]')!;
+      expect(availableHeader.querySelector('form[data-slot="create-app-form"]')).toBeNull();
+      expect(availableHeader.textContent).toContain(t("en", "apps.availableTitle"));
+
+      const heading = createdHeader.querySelector("h2")!;
+      expect(heading.textContent).toBe(t("en", "apps.createdTitle"));
+      const form = createdHeader.querySelector('form[data-slot="create-app-form"]')!;
+      expect(form).not.toBeNull();
+      expect(form.closest("h2")).toBeNull();
+      expect(form.getAttribute("method")).toBe("post");
+      expect(form.getAttribute("action")).toBe("/dashboard/acme/manifest/start");
+      expect(form.querySelector('button[type="submit"]')?.textContent).toBe(t("en", "apps.create"));
+      const slot = form.parentElement!;
+      const row = slot.parentElement!;
+      expect(row.getAttribute("data-slot")).toBe("flow-section-header");
+      expect(slot.classList.contains("ms-auto")).toBe(true);
+      expect(slot.classList.contains("justify-end")).toBe(true);
+      expect(row.classList.contains("flex-wrap")).toBe(true);
+      expect(row.classList.contains("justify-between")).toBe(true);
+      expect(container.querySelector('[data-slot="page-header"]')?.querySelector("form")).toBeNull();
+      expect(container.querySelectorAll("section h2")).toHaveLength(2);
+    });
+  });
+
+  test("gated creators keep their reason in the section body with no header form", async () => {
+    for (const [createBlock, slot] of [
+      ["plan", "upgrade-notice"],
+      ["role", "create-unavailable"],
+      ["workspace", "create-unavailable"],
+    ] as const) {
+      const html = render(payload([card()]), { canCreate: false, createBlock });
+      await withMarkup(html, (container) => {
+        const sections = container.querySelectorAll('[data-slot="flow-section"]');
+        expect(sections).toHaveLength(2);
+        expect(sections[1]!.querySelector('[data-slot="flow-section-header"] form')).toBeNull();
+        expect(sections[1]!.querySelector(`[data-slot="${slot}"]`)).not.toBeNull();
+      });
+    }
+  });
+
+  test("polished appId and cardOwner copy render naturally in both locales", async () => {
+    expect(t("zh_CN", "apps.appId", { id: 202 })).toBe("App ID 202");
+    expect(t("en", "apps.appId", { id: 202 })).toBe("App ID 202");
+    expect(t("zh_CN", "apps.cardOwner", { workspace: "Beta" })).toBe("由 Beta 提供");
+    expect(t("zh_CN", "apps.cardOwner", { workspace: "Beta" })).not.toContain("所属");
+    expect(t("en", "apps.cardOwner", { workspace: "Beta" })).toBe("Provided by Beta");
+
+    const zhHtml = withLocation("/dashboard/acme/apps", () =>
+      renderToStaticMarkup(
+        createElement(AppsView, {
+          locale: "zh_CN",
+          state: "ok",
+          payload: payload([card({ github_app_id: 202, owner_workspace_name: "Beta" })]),
+          canCreate: true,
+          onRetry: () => {},
+        }),
+      ),
+    );
+    expect(zhHtml).toContain("App ID 202");
+    expect(zhHtml).toContain("由 Beta 提供");
+    expect(zhHtml).toContain(t("zh_CN", "apps.availableTitle"));
+    expect(zhHtml).toContain(t("zh_CN", "apps.createdTitle"));
+    expect(zhHtml).toContain(t("zh_CN", "apps.create"));
   });
 });
 

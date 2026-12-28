@@ -29,20 +29,20 @@ const between = (from: string, to: string) => {
 };
 
 describe("GroupCard", () => {
-  test("root is a frameless editorial band with its padding handed to the slots", () => {
+  test("root is a restrained surface-card container with its padding handed to the slots", () => {
     const root = html.slice(0, html.indexOf(">"));
     const rootClasses = root.match(/class="([^"]*)"/)?.[1]?.split(" ") ?? [];
     expect(html).toContain('data-slot="group-card"');
     expect(rootClasses).toContain("gap-0");
     expect(rootClasses).toContain("p-0");
-    expect(rootClasses).toContain("rounded-none");
-    expect(rootClasses).toContain("border-0");
-    expect(rootClasses).toContain("border-b");
+    expect(rootClasses).toContain("rounded-(--radius-container)");
+    expect(rootClasses).toContain("border");
     expect(rootClasses).toContain("border-(--border-subtle)");
-    expect(rootClasses).toContain("bg-transparent");
-    expect(rootClasses).not.toContain("border");
+    expect(rootClasses).toContain("bg-(--surface-card)");
+    expect(rootClasses).not.toContain("bg-transparent");
+    expect(rootClasses).not.toContain("border-0");
     expect(rootClasses).not.toContain("bg-card");
-    expect(rootClasses.filter((name) => name.startsWith("rounded") && name !== "rounded-none")).toEqual([]);
+    expect(rootClasses).not.toContain("border-default");
     expect(root).not.toMatch(/shadow/);
   });
 

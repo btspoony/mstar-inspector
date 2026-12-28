@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
-import { t } from "../../i18n";
+import { t, type DictionaryKey } from "../../i18n";
 import { FlowSection, Skeleton, ToggleGroup, ToggleGroupItem, cn, tabsListVariants, tabsTriggerClasses } from "@design-system";
 import { fetchJson } from "../api";
 import { readBoot, type SpaBoot } from "../boot";
@@ -24,6 +24,7 @@ import {
   type TokenUsageBucket,
   verdictLine,
   type AppDetailSearch,
+  type CalibrationDimensionKey,
   type InsightsCalibration,
   type InsightsSection,
   type FindingsDistributionBucket,
@@ -847,6 +848,16 @@ export function InsightsRecordsView({ locale, data }: { locale: SpaBoot["locale"
   );
 }
 
+const CALIBRATION_DIMENSION_LABELS: ReadonlyArray<{
+  key: CalibrationDimensionKey;
+  labelKey: DictionaryKey;
+}> = [
+  { key: "correctness", labelKey: "pullRequests.dimensionCorrectness" },
+  { key: "security_contracts", labelKey: "pullRequests.dimensionSecurityContracts" },
+  { key: "spec_alignment", labelKey: "pullRequests.dimensionSpecAlignment" },
+  { key: "verification_hygiene", labelKey: "pullRequests.dimensionVerificationHygiene" },
+];
+
 /** Optional Scoring V2 calibration strip — mounted only when the wire carries a valid `calibration`. */
 export function CalibrationSummary({
   locale,
@@ -870,20 +881,83 @@ export function CalibrationSummary({
         }
       : null,
   ].filter((cell): cell is { label: string; value: string } => cell !== null);
+  const statuses = calibration.by_calibration_status;
+  const statusPills =
+    statuses === undefined
+      ? []
+      : [
+          statuses.beta > 0
+            ? {
+                status: "beta",
+                text: `${t(locale, "pullRequests.calibrationBeta")} · ${statuses.beta}`,
+              }
+            : null,
+          statuses.calibrated > 0
+            ? {
+                status: "calibrated",
+                text: `${t(locale, "pullRequests.calibrationCalibrated")} · ${statuses.calibrated}`,
+              }
+            : null,
+        ].filter((pill): pill is { status: string; text: string } => pill !== null);
 
   return (
     <section
       data-slot="insights-calibration"
       aria-label={t(locale, "insights.calibration.heading")}
-      className="mt-2 flex flex-wrap items-center justify-between gap-4 border-t border-(--border-subtle) pt-3"
+      className="mt-3 flex flex-col gap-3 border-t border-(--border-subtle) pt-4"
     >
-      <h3 className="text-xs font-medium text-(--text-muted)">{t(locale, "insights.calibration.heading")}</h3>
-      {cells.map((cell) => (
-        <div key={cell.label} className="flex items-center gap-2">
-          <span className="text-xs text-(--text-muted)">{cell.label}</span>
-          <strong className="font-mono text-sm tabular-nums text-(--text-primary)">{cell.value}</strong>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-medium text-(--text-muted)">{t(locale, "insights.calibration.heading")}</h3>
+        {statusPills.length === 0 ? null : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {statusPills.map((pill) => (
+              <span
+                key={pill.status}
+                data-slot="calibration-status"
+                data-status={pill.status}
+                className="inline-flex items-center rounded-full border border-(--border-subtle) bg-(--surface-recessed) px-2 py-0.5 font-mono text-xs text-(--text-secondary) tabular-nums"
+              >
+                {pill.text}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+      {cells.length === 0 ? null : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {cells.map((cell) => (
+            <div key={cell.label} data-slot="insights-calibration-kpi" className="flex flex-col gap-1">
+              <span className="text-xs text-(--text-muted)">{cell.label}</span>
+              <strong className="font-mono text-lg font-semibold tabular-nums text-(--text-primary)">
+                {cell.value}
+              </strong>
+            </div>
+          ))}
         </div>
-      ))}
+      )}
+      {calibration.dimensions === undefined ? null : (
+        <div
+          data-slot="insights-calibration-dimensions"
+          className="grid grid-cols-2 gap-3 border-t border-(--border-subtle) pt-3 sm:grid-cols-4"
+        >
+          {CALIBRATION_DIMENSION_LABELS.map(({ key, labelKey }) => {
+            const dim = calibration.dimensions?.[key];
+            if (dim === undefined) return null;
+            const value = dim.applicable_count > 0 && dim.avg_score !== null ? String(dim.avg_score) : "N/A";
+            return (
+              <div key={key} data-slot="calibration-dimension" data-dimension={key} className="flex flex-col gap-1">
+                <span className="text-xs text-(--text-muted)">{t(locale, labelKey)}</span>
+                <strong
+                  data-slot="calibration-dimension-value"
+                  className="font-mono text-sm font-semibold tabular-nums text-(--text-primary)"
+                >
+                  {value}
+                </strong>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
@@ -1025,7 +1099,17 @@ export function QualityMetricsSection({
               <span className="font-mono text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
                 {cell.value}
               </span>
-              <span className="font-mono text-xs text-(--text-muted) tabular-nums">{cell.context}</span>
+              <span
+                data-slot="insights-quality-kpi-context"
+                className="max-w-full text-pretty font-mono text-xs text-(--text-muted) tabular-nums"
+              >
+                {cell.context.split(" · ").map((part, index) => (
+                  <Fragment key={`${part}-${index}`}>
+                    {index === 0 ? null : " · "}
+                    <span className="whitespace-nowrap">{part}</span>
+                  </Fragment>
+                ))}
+              </span>
               {cell.detail !== null ? <span className="text-xs text-(--text-muted)">{cell.detail}</span> : null}
             </div>
           ))}

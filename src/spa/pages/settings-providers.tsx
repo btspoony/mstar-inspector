@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { Plus } from "lucide-react";
 import { t } from "../../i18n";
+import styles from "../pages.module.css";
 import { Button, FlowSection, StatusBadge, type StatusTone } from "@design-system";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
 import { ListRow, ListRowGroup } from "../components/ListRow";
@@ -128,12 +129,13 @@ export function LoadedProvidersSection({
       : removeOutcome.notice;
 
   return (
-    <FlowSection
-      title={t(locale, "settings.providers.title")}
-      subtitle={t(locale, "settings.providersCopy")}
-    >
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-end">
+    <section data-slot="flow-section" className={styles.flowActionSection}>
+      <div data-slot="flow-section-header" className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <div className={styles.flowActionHeaderText}>
+          <h2 className={styles.flowActionTitle}>{t(locale, "settings.providers.title")}</h2>
+          <p className={styles.flowActionSubtitle}>{t(locale, "settings.providersCopy")}</p>
+        </div>
+        <div className="ms-auto flex flex-wrap items-center justify-end gap-2">
           <Button
             type="button"
             variant="outline"
@@ -145,6 +147,8 @@ export function LoadedProvidersSection({
             {t(locale, "settings.addProvider")}
           </Button>
         </div>
+      </div>
+      <div className="flex flex-col gap-3">
         <NoticeRegion notice={notice} />
         <NoticeRegion notice={orphanRemoveNotice} />
         {groups.length === 0 ? (
@@ -194,7 +198,7 @@ export function LoadedProvidersSection({
         onVerify={onVerify}
         onOutcome={onOutcome}
       />
-    </FlowSection>
+    </section>
   );
 }
 

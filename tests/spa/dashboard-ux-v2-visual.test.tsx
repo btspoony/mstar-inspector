@@ -237,14 +237,21 @@ describe("dashboard-ux-v2 visual scenario table and measure contract", () => {
           expect(doc.querySelector('input[type="search"]')).not.toBeNull();
         } else if (entry.view === "pr-queue-empty") {
           expect(doc.querySelector('[data-slot="topbar-breadcrumb"]')).toBeNull();
+          expect(doc.querySelector('[data-slot="page-header"]')).toBeNull();
+          expect(doc.querySelector('[data-slot="pr-queue-stream"]')).toBeNull();
+          expect(doc.querySelector("[data-filter]")).toBeNull();
+          expect(doc.textContent ?? "").not.toContain(t(locale, "pullRequests.emptyTitle"));
+          const card = doc.querySelector('[data-slot="zero-repo-onboarding"]');
+          expect(card).not.toBeNull();
+          expect(card?.textContent).toContain("Morning Star Inspector");
+          expect(card?.textContent).not.toContain("mstar-inspector");
+          expect(card?.querySelectorAll("ol li").length).toBe(3);
           if (entry.member) {
-            expect(doc.querySelector('[data-slot="zero-repo-onboarding"]')).toBeNull();
-            const notice = doc.querySelector('[data-slot="zero-repo-readonly-notice"]');
+            const notice = card?.querySelector('[data-slot="zero-repo-readonly-notice"]');
             expect(notice).not.toBeNull();
             expect(notice?.textContent).toContain(t(locale, "pullRequests.zeroRepoReadonlyTitle"));
+            expect(card?.querySelector("a")).toBeNull();
           } else {
-            const card = doc.querySelector('[data-slot="zero-repo-onboarding"]');
-            expect(card).not.toBeNull();
             expect(doc.querySelector('[data-slot="zero-repo-readonly-notice"]')).toBeNull();
             const cta = card?.querySelector("a");
             expect(cta?.getAttribute("href")).toBe("/dashboard/atelier-synth/repos");
