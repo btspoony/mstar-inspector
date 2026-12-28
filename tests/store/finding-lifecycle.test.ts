@@ -1107,6 +1107,44 @@ describe("recurrence reopen and identity drift (spec §7.2)", () => {
   });
 });
 
+describe("optional finding fix persisted in original_json", () => {
+  test("applyRound persists a non-blank original fix into review_findings.original_json", async () => {
+    const db = createSeededTestD1();
+    const pay = payload({
+      lifecycle: lifecycleRound({
+        seen: [{ rowId: "row-1", findingId: "f-1", original: { ...originalFinding(), fix: "Use optional chaining." } }],
+      }),
+    });
+    const lease = await stageClaimProve(db, "pub-1", pay, 1000);
+    expect(await applyPublishedLifecycle(db, "pub-1", lease, 2000)).toBe(true);
+
+    const row = db.raw.prepare("SELECT original_json FROM review_findings WHERE id = 'row-1'").get() as {
+      original_json: string;
+    };
+    expect(JSON.parse(row.original_json)).toEqual({ ...originalFinding(), fix: "Use optional chaining." });
+  });
+
+  test("selectAssessmentTargets strips fix from RecheckTarget.original", async () => {
+    const db = createSeededTestD1();
+    await stagePublication(db, { id: "pub-1", payload: payload(), nowMs: 1000 });
+    db.raw
+      .prepare(
+        `INSERT INTO review_findings
+           (id, app_id, installation_id, owner, repo, pr_number, finding_id, original_json,
+            first_publication_id, last_publication_id, first_seen_sha, last_seen_sha,
+            first_seen_round, last_seen_round, state, created_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pub-1', 'pub-1', ?, ?, 1, 1, 'open', ?, ?)`,
+      )
+      .run("row-1", APP_ID, 123, "acme", "widgets", 42, "f-1", JSON.stringify({ ...originalFinding(), fix: "Use optional chaining." }), SHA, SHA, 1000, 1000);
+
+    const [target] = await selectAssessmentTargets(db, SCOPE, 25);
+    expect(target).toBeDefined();
+    expect("fix" in target!.original).toBe(false);
+    expect(target!.original).toEqual(originalFinding());
+    expect(Object.keys(target!.original).sort()).toEqual(Object.keys(originalFinding()).sort());
+  });
+});
+
 describe("fair rotation (spec §7.2)", () => {
   test("open rows select oldest-waiting first, capped at 25; applying a confirmed publication advances past the cap", async () => {
     const db = createSeededTestD1();

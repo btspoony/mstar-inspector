@@ -19,7 +19,7 @@ import {
   putAbandonClaim,
   type IdempotencyKey,
 } from "../contracts/idem";
-import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, capFindings, clampFindingSizes } from "../review/schema";
+import { dropAllSuggestionFences, dropRedactedSuggestions, parseReviewOutput, capFindings, clampFindingSizes, SUGGESTION_OMITTED } from "../review/schema";
 import type { BudgetExhaustedOutcome, ReviewFinding, ReviewOutput } from "../review/schema";
 import type { LimitedBy } from "../../packages/shared/src/budget-exhausted-wire";
 import type { LlmProxyPolicy } from "../../packages/shared/src/llm-proxy-policy";
@@ -160,6 +160,7 @@ import {
   type PublicationPayload,
   type PublicationPhase,
   type PublicationRow,
+  type StoredOriginalFinding,
   type VerifiedResolution,
 } from "../store/finding-lifecycle";
 import {
@@ -1902,7 +1903,7 @@ function buildEvidenceCatalog(
   return { slices, excludedTargets, catalogBudgetExcluded, sliceIdsByRowId };
 }
 
-function projectOriginalFinding(finding: ReviewFinding): OriginalFindingProjection {
+function projectOriginalFinding(finding: ReviewFinding): StoredOriginalFinding {
   return {
     title: finding.title,
     body: finding.body,
@@ -1912,10 +1913,11 @@ function projectOriginalFinding(finding: ReviewFinding): OriginalFindingProjecti
     mergeClass: finding.mergeClass,
     category: finding.category ?? null,
     fingerprintHint: finding.fingerprint_hint ?? null,
+    ...(typeof finding.fix === "string" && finding.fix.trim() !== "" && finding.fix !== SUGGESTION_OMITTED
+      ? { fix: finding.fix }
+      : {}),
   };
 }
-
-type OriginalFindingProjection = RecheckTarget["original"];
 
 function reconcileRecheckRound(input: {
   targets: RecheckTarget[];
@@ -6827,10 +6829,17 @@ async function collectPhase(
   const seatCoverage = parsed.coverage;
   const suggestionsDropped: ReviewOutput = {
     ...redacted,
-    findings: redacted.findings.map((finding) => ({
-      ...finding,
-      body: dropRedactedSuggestions(finding.body),
-    })),
+    findings: redacted.findings.map((finding) => {
+      const { fix, ...rest } = finding;
+      const droppedFix = fix === undefined ? undefined : dropRedactedSuggestions(fix);
+      return {
+        ...rest,
+        body: dropRedactedSuggestions(finding.body),
+        ...(droppedFix === undefined || droppedFix.trim() === "" || droppedFix === SUGGESTION_OMITTED
+          ? {}
+          : { fix: droppedFix }),
+      };
+    }),
   };
   const capped = capFindings(clampFindingSizes(suggestionsDropped));
   const output = capped.output;

@@ -9287,6 +9287,7 @@ const pullRequestRecordsRoute = async (
         file_path: finding.file_path ?? "",
         line: finding.line,
         body: finding.body ?? "",
+        fix: finding.fix ?? null,
         review_round: finding.review_round,
       })),
       total: page.total,

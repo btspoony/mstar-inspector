@@ -50,9 +50,11 @@ export type VerifiedResolution = {
   issueDigest: string; issueCoverage: Coverage;
 };
 
+export type StoredOriginalFinding = OriginalFinding & { fix?: string | null };
+
 export type LifecycleRound = {
   selectedRowIds: string[]; assessments: Assessment[];
-  seen: { rowId: string; findingId: string; original: OriginalFinding }[];
+  seen: { rowId: string; findingId: string; original: StoredOriginalFinding }[];
   resolutions: { associationId: string; verified: VerifiedResolution }[];
   coverage: { totalOpen: number; selected: number; assessed: number; omitted: number; capped: number; contextCoverage: Coverage };
 };
@@ -263,16 +265,19 @@ export async function selectAssessmentTargets(db: D1Like, scope: Scope, limit: n
     else list.push(thread.id);
   }
 
-  return found.map((row) => ({
-    rowId: row.id,
-    findingId: row.finding_id,
-    original: JSON.parse(row.original_json) as OriginalFinding,
-    firstSeenSha: row.first_seen_sha,
-    lastAssessment: row.last_assessment_json === null
-      ? null
-      : (JSON.parse(row.last_assessment_json) as Assessment),
-    associationIds: associations.get(row.id) ?? [],
-  }));
+  return found.map((row) => {
+    const { fix: _fix, ...recheckOriginal } = JSON.parse(row.original_json) as StoredOriginalFinding;
+    return {
+      rowId: row.id,
+      findingId: row.finding_id,
+      original: recheckOriginal,
+      firstSeenSha: row.first_seen_sha,
+      lastAssessment: row.last_assessment_json === null
+        ? null
+        : (JSON.parse(row.last_assessment_json) as Assessment),
+      associationIds: associations.get(row.id) ?? [],
+    };
+  });
 }
 
 /**

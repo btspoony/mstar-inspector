@@ -951,6 +951,7 @@ describe("pull request detail reads", () => {
         file_path: "src/a.ts",
         line: 12,
         body: "guard it",
+        fix: null,
         review_round: 1,
       },
     ]);
@@ -973,6 +974,78 @@ describe("pull request detail reads", () => {
         rp: null,
       },
     ]);
+  });
+
+  test("findings project fix text and null for absent, null, blank, non-text, or invalid JSON in one batch", async () => {
+    const db = await detailFixture();
+    db.raw
+      .prepare("UPDATE review_findings SET original_json = json_set(original_json, '$.fix', ?) WHERE finding_id = 'F-1'")
+      .run("  Replace the null guard  ");
+    const cases: Array<[string, string, string | null]> = [
+      ["row-absent", "F-absent", "{\"body\":\"b\"}"],
+      ["row-null", "F-null", "{\"body\":\"b\",\"fix\":null}"],
+      ["row-empty", "F-empty", "{\"body\":\"b\",\"fix\":\"\"}"],
+      ["row-blank", "F-blank", "{\"body\":\"b\",\"fix\":\"  \\n\\t \"}"],
+      ["row-number", "F-number", "{\"body\":\"b\",\"fix\":42}"],
+      ["row-object", "F-object", "{\"body\":\"b\",\"fix\":{\"text\":\"no\"}}"],
+      ["row-invalid", "F-invalid", "{not json"],
+    ];
+    for (const [rowId, findingId, originalJson] of cases) {
+      seedFinding(db, { findingId, mergeClass: "nit", title: findingId, filePath: "src/a.ts", lineStart: 1, body: "b" }, rowId);
+      db.raw.prepare("UPDATE review_findings SET original_json = ? WHERE id = ?").run(originalJson, rowId);
+    }
+    let statements = 0;
+    let waves = 0;
+    const counted = {
+      prepare(query: string) {
+        statements += 1;
+        return db.prepare(query);
+      },
+      async batch(list: Parameters<typeof db.batch>[0]) {
+        waves += 1;
+        return db.batch(list);
+      },
+    };
+    const page = await createReviewBotsStore(counted as never).listPullRequestFindings(SCOPE, "acme", "widgets", 131, {
+      offset: 0,
+      limit: 20,
+    });
+    expect(page!.total).toBe(8);
+    const fixes = new Map(page!.items.map((finding) => [finding.finding_id, finding.fix]));
+    expect(fixes.get("F-1")).toBe("  Replace the null guard  ");
+    for (const [, findingId] of cases) expect(fixes.get(findingId), findingId).toBeNull();
+    expect(statements).toBe(3);
+    expect(waves).toBe(1);
+  });
+
+  test("severity and unclassified filters do not throw on invalid original_json", async () => {
+    const db = await detailFixture();
+    seedFinding(
+      db,
+      { findingId: "F-bad", mergeClass: "nit", title: "bad", filePath: "src/a.ts", lineStart: 1, body: "b" },
+      "row-bad",
+    );
+    db.raw.prepare("UPDATE review_findings SET original_json = '{not json' WHERE id = 'row-bad'").run();
+    const store = createReviewBotsStore(db);
+    const page = { offset: 0, limit: 10 };
+
+    const mustFix = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, { ...page, severity: "must-fix" });
+    expect(mustFix).toEqual({
+      items: [expect.objectContaining({ finding_id: "F-1", fix: null })],
+      total: 1,
+    });
+
+    const unclassified = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, {
+      ...page,
+      unclassified: true,
+    });
+    expect(unclassified!.total).toBe(1);
+    expect(unclassified!.items).toEqual([
+      expect.objectContaining({ finding_id: "F-bad", severity: null, fix: null }),
+    ]);
+
+    const none = await store.listPullRequestFindings(SCOPE, "acme", "widgets", 131, { ...page, severity: "nit" });
+    expect(none).toEqual({ items: [], total: 0 });
   });
 
   test("a severity filter narrows the findings page and its total", async () => {
