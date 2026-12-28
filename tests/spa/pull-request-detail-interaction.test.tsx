@@ -14,7 +14,7 @@ import {
   type DetailRead,
   type RecordSections,
 } from "../../src/spa/pages/PullRequestDetail";
-import { buildPrFixPrompt } from "../../src/spa/pages/pr-fix-prompt";
+import { buildPrFixPrompt, findingSelectKey } from "../../src/spa/pages/pr-fix-prompt";
 import { AppPullRequestsTab } from "../../src/spa/pages/AppPullRequestsTab";
 import type { AppDetailSearch } from "../../src/spa/pages/data";
 import { cachedApiJson } from "../../src/spa/query-cache";
@@ -2269,6 +2269,77 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       expect(textarea?.value).toContain(otherB.title);
     } finally {
       await view.unmount();
+    }
+  });
+
+  test("disambiguates untagged findings sharing file/line/title by severity and excludes only the unchecked one", async () => {
+    const shared = { file_path: "src/same.ts", line: 5, review_round: 1 };
+    const untaggedMay = parsedPage([
+      { ...wireRow("", "may-fix", "Same untagged title", shared) },
+    ]).items[0]!;
+    const untaggedNit = parsedPage([
+      { ...wireRow("", "nit", "Same untagged title", shared) },
+    ]).items[0]!;
+    expect(findingSelectKey(untaggedMay)).not.toBe(findingSelectKey(untaggedNit));
+
+    const allItems = [untaggedMay, untaggedNit];
+    const built = scene({ findings: parsedPage(allItems, 2) });
+    const { container, win, unmount } = await mountView(
+      createElement(PullRequestDetailView, {
+        locale: "en",
+        detail: built.detail,
+        scope: { kind: "target", targetId: "1" },
+        records: recordsOf(built.pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+      }),
+      {
+        fetch: (async (input: RequestInfo | URL) => {
+          const url = new URL(String(input), "http://localhost");
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          const limit = Number(url.searchParams.get("limit") ?? "50");
+          return jsonResponse({ items: allItems.slice(offset, offset + limit), total: allItems.length, limit });
+        }) as typeof fetch,
+      },
+    );
+    try {
+      const mayBox = container.querySelector<HTMLInputElement>(
+        '[data-severity="may-fix"] [data-slot="finding-select"]',
+      );
+      const nitBox = container.querySelector<HTMLInputElement>(
+        '[data-severity="nit"] [data-slot="finding-select"]',
+      );
+      expect(mayBox?.checked).toBe(true);
+      expect(nitBox?.checked).toBe(true);
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (2)");
+
+      await clickBox(win, mayBox!);
+      expect(mayBox?.checked).toBe(false);
+      expect(nitBox?.checked).toBe(true);
+      expect(buttonOf(container).textContent?.trim()).toBe("Copy Fix Prompt (1)");
+
+      await press(win, buttonOf(container));
+      for (let i = 0; i < 6; i += 1) await act(async () => {});
+      const textarea = (win.document as unknown as Document).querySelector<HTMLTextAreaElement>(
+        '[data-slot="fix-prompt-textarea"]',
+      );
+      const expected = buildPrFixPrompt({
+        pr: {
+          owner: built.detail.pull_request.owner,
+          repo: built.detail.pull_request.repo,
+          number: built.detail.pull_request.number,
+          headSha: built.detail.pull_request.head_sha,
+        },
+        findings: [untaggedNit],
+        scope: "all",
+        includeNit: true,
+        format: "markdown",
+      });
+      expect(textarea?.value).toBe(expected ?? "");
+      expect(textarea?.value).toContain("[nit]");
+      expect(textarea?.value).not.toContain("[may-fix]");
+    } finally {
+      await unmount();
     }
   });
 });
