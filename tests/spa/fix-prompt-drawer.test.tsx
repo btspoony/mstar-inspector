@@ -153,12 +153,12 @@ describe("FixPromptDrawer contract", () => {
           number: s.detail.pull_request.number,
           headSha: s.detail.pull_request.head_sha,
         },
-        findings: MIXED,
+        findings: s.pages.findings.items,
         scope: "all",
         format: "markdown",
       });
       expect(textarea?.value).toBe(expected ?? "");
-      expect(textarea?.value).toContain("Must fix query");
+      expect(textarea?.value).toContain(s.pages.findings.items[0]!.title);
       expect(textarea?.value).not.toContain("Nit wording");
       for (const url of urls) {
         expect(url.searchParams.get("limit")).toBe("50");

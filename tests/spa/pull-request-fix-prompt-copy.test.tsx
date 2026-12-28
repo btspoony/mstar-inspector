@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
+import { FixPromptDrawer } from "../../src/spa/components/FixPromptDrawer";
 import type { PullRequestFinding } from "../../src/spa/pages/data";
 import {
   PullRequestDetailView,
@@ -157,6 +158,9 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(button).not.toBeNull();
       expect(button?.getAttribute("aria-label")).toBe(t("en", "pullRequests.fixPrompt.label"));
       expect(button?.textContent).toContain(t("en", "pullRequests.fixPrompt.label"));
+      expect(button?.textContent?.trim()).toBe(
+        t("en", "pullRequests.fixPrompt.labelWithCount", { count: FINDINGS.length }),
+      );
 
       await press(win, button);
       await flush();
@@ -225,7 +229,7 @@ describe("PR detail Copy Fix Prompt action", () => {
     }
   });
 
-  test("multi-page PR drawer fetches unfiltered pages and copies the full actionable set ordered by severity", async () => {
+  test("multi-page PR drawer uses the loaded selected set without fetching unselected pages and orders by severity", async () => {
     const items = [
       ...Array.from({ length: 45 }, (_, i) =>
         findingRow({ finding_id: `may-${i}`, severity: "may-fix", title: `may title ${i}` }),
@@ -255,25 +259,19 @@ describe("PR detail Copy Fix Prompt action", () => {
         configurable: true,
         value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
       });
+      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (50)");
       const doc = await openDrawer(win, container);
       expect(written).toHaveLength(0);
       await press(win, drawerCopyButton(doc));
       await flush();
 
-      expect(requests).toHaveLength(2);
-      expect(requests.map((url) => Number(url.searchParams.get("offset")))).toEqual([0, 50]);
-      for (const url of requests) {
-        expect(url.searchParams.get("limit")).toBe("50");
-        expect(url.searchParams.has("severity")).toBe(false);
-      }
+      expect(requests).toHaveLength(0);
 
       expect(written).toHaveLength(1);
       const prompt = written[0]!;
       const expectedOrder = [
-        ...[0, 1, 2, 3, 4].map((i) => `must page two ${i}`),
         "should page one A",
         "should page one B",
-        ...[0, 1, 2, 3, 4].map((i) => `should page two ${i}`),
         ...Array.from({ length: 45 }, (_, i) => `may title ${i}`),
       ];
       let previous = -1;
@@ -282,6 +280,8 @@ describe("PR detail Copy Fix Prompt action", () => {
         expect(index).toBeGreaterThan(previous);
         previous = index;
       }
+      expect(prompt).not.toContain("must page two");
+      expect(prompt).not.toContain("should page two");
       for (let i = 0; i < 3; i += 1) expect(prompt).not.toContain(`nit title ${i}`);
       expect(feedbackNode(doc)?.getAttribute("data-outcome")).toBe("copied");
     } finally {
@@ -289,7 +289,7 @@ describe("PR detail Copy Fix Prompt action", () => {
     }
   });
 
-  test("nit-only current page/filter still offers copy and the drawer fetches unfiltered findings", async () => {
+  test("nit-only current page/filter still offers copy and the drawer uses only the selected set", async () => {
     const currentNit = findingRow({ finding_id: "n-page", severity: "nit", title: "Filtered page nit" });
     const s = scene({ findings: page([currentNit], 5) }, {}, undefined, 2);
     const records = recordsOf(s.pages, 0, "nit");
@@ -316,18 +316,22 @@ describe("PR detail Copy Fix Prompt action", () => {
         value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
       });
       expect(copyButton(container)).not.toBeNull();
+      expect(copyButton(container)?.textContent?.trim()).toBe("Copy Fix Prompt (1)");
       const doc = await openDrawer(win, container);
+      expect(doc.querySelector<HTMLElement>('[data-slot="fix-prompt-empty"]')?.textContent).toBe(
+        t("en", "pullRequests.fixPrompt.emptyScope"),
+      );
       await press(win, drawerCopyButton(doc));
       await flush();
 
-      expect(requests).toHaveLength(1);
-      expect(requests[0]!.searchParams.has("severity")).toBe(false);
-      expect(written).toHaveLength(1);
-      expect(written[0]).toContain("Hidden must fix");
-      expect(written[0]).toContain("Hidden should fix");
-      expect(written[0]).toContain("Hidden may fix");
-      expect(written[0]).not.toContain("Filtered page nit");
-      expect(written[0]).not.toContain("Other nit");
+      expect(requests).toHaveLength(0);
+      expect(written).toHaveLength(0);
+      const textarea = doc.querySelector<HTMLTextAreaElement>('[data-slot="fix-prompt-textarea"]');
+      expect(textarea?.value).toBe("");
+      expect(doc.body.textContent ?? "").not.toContain("Hidden must fix");
+      expect(doc.body.textContent ?? "").not.toContain("Hidden should fix");
+      expect(doc.body.textContent ?? "").not.toContain("Hidden may fix");
+      expect(doc.body.textContent ?? "").not.toContain(t("en", "pullRequests.fixPrompt.copied"));
     } finally {
       await unmount();
     }
@@ -340,14 +344,32 @@ describe("PR detail Copy Fix Prompt action", () => {
       () => Promise.reject(new Error("network down")),
       () => Promise.resolve(jsonResponse({ items: "broken", total: "bad" })),
     ]) {
-      const { container, win, unmount } = await mountViewWithFetch(s, respond);
+      const prRef = s.detail.pull_request;
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        void input;
+        return respond();
+      }) as typeof fetch;
+      const { win, unmount } = await mountView(
+        createElement(FixPromptDrawer, {
+          open: true,
+          onOpenChange: () => {},
+          locale: "en",
+          pr: {
+            owner: prRef.owner,
+            repo: prRef.repo,
+            number: prRef.number,
+            headSha: prRef.head_sha,
+          },
+          scope: { kind: "target", targetId: "1" },
+        }),
+        { fetch: fetchImpl },
+      );
       try {
         const written: string[] = [];
         Object.defineProperty(win.navigator, "clipboard", {
           configurable: true,
           value: { writeText: (text: string) => (written.push(text), Promise.resolve()) },
         });
-        await press(win, copyButton(container));
         await flush();
 
         const doc = docOf(win);
@@ -423,7 +445,7 @@ describe("PR detail Copy Fix Prompt action", () => {
     }
   });
 
-  test("choosing scope and format in the drawer updates preview/copy while still fetching unfiltered pages once", async () => {
+  test("choosing scope and format in the drawer updates preview/copy without fetching extra pages", async () => {
     const items = [
       ...FINDINGS,
       findingRow({ finding_id: "m-extra", severity: "must-fix", title: "Extra must fix" }),
@@ -476,7 +498,7 @@ describe("PR detail Copy Fix Prompt action", () => {
       expect(lines[2]).toContain(FINDINGS[1]!.title);
       expect(written[1]).not.toContain(FINDINGS[2]!.title);
       expect(written[1]).not.toContain("String interpolation reaches the SQL engine.");
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(0);
     } finally {
       await unmount();
     }

@@ -1034,7 +1034,6 @@ export function PullRequestDetailView({
   const [family, setFamily] = useState<RecordFamily>(() => defaultFamily(counts));
   const [openFindings, setOpenFindings] = useState<Readonly<Record<string, boolean>>>({});
   const [selectionOverrides, setSelectionOverrides] = useState<Readonly<Record<string, boolean>>>({});
-  const [selectionTouched, setSelectionTouched] = useState(false);
   const baseId = useId();
   const findingsPage = records.findings.page;
   const findingsItems = findingsPage?.items;
@@ -1425,7 +1424,6 @@ export function PullRequestDetailView({
                                   aria-label={t(locale, "pullRequests.fixPrompt.selectFinding", { title: finding.title })}
                                   className="size-4 shrink-0 self-center"
                                   onChange={() => {
-                                    setSelectionTouched(true);
                                     setSelectionOverrides((previous) => ({
                                       ...previous,
                                       [selectKey]: !(previous[selectKey] ?? isOpenFinding(finding)),
@@ -2070,7 +2068,7 @@ export function PullRequestDetailView({
         locale={locale}
         pr={{ owner: pr.owner, repo: pr.repo, number: pr.number, headSha: pr.head_sha }}
         scope={scope}
-        selectedFindings={selectionTouched ? selectedFindings : undefined}
+        selectedFindings={findingsPage !== null ? selectedFindings : undefined}
       />
     </div>
   );
