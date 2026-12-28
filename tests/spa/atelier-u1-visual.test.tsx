@@ -76,8 +76,13 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
         }
 
         const sidebar = document.querySelector('[data-slot="sidebar"][data-collapsed]');
+        const hasBreadcrumb = view === "queue-detail" || view === "settings-members";
         expect(sidebar?.getAttribute("data-collapsed")).toBe(view === "sidebar-collapsed" ? "true" : "false");
-        expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();
+        if (hasBreadcrumb) {
+          expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();
+        } else {
+          expect(document.querySelector('[data-slot="topbar-breadcrumb"]')).toBeNull();
+        }
         expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
 
         if (view === "queue" || view === "sidebar-collapsed") {
@@ -85,14 +90,19 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           expect(document.querySelectorAll('[data-group="reviewing"] [data-row-key]').length).toBe(2);
           expect(document.querySelectorAll('[data-slot="queue-round"]').length).toBe(3);
           // Fixture row 414 carries the unknown review state cue for mobile probes.
-          expect(document.querySelectorAll('[data-slot="queue-reviewing-unknown"]').length).toBe(1);
+          const row414 = [...document.querySelectorAll("[data-row-key]")].find((row) =>
+            row.getAttribute("data-row-key")?.endsWith("/414"),
+          );
+          expect(row414?.querySelector('[data-slot="queue-inline-reviewing"]')?.textContent).toContain(
+            t("en", "pullRequests.reviewingUnknown"),
+          );
           expect(document.querySelector('[role="navigation"]')).not.toBeNull();
         }
         if (view === "queue") {
           const groups = [...document.querySelectorAll("[data-group]")].map((el) =>
             el.getAttribute("data-group"),
           );
-          expect(groups).toEqual(["reviewing", "attention", "ready"]);
+          expect(groups).toEqual(["reviewing", "attention", "done"]);
           expect(document.querySelector('[data-slot="page-header-title"]')?.textContent).toBe(
             t("en", "pullRequests.queueTitle"),
           );
@@ -100,21 +110,14 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           expect(subtitle).toContain("Atelier Synth Workspace");
           expect(subtitle).toContain("6");
           expect(subtitle).toContain("2");
-          const headerLabels = [
-            ...document.querySelectorAll('[data-slot="queue-column-header"] [data-column]'),
-          ].map((el) => el.textContent?.trim());
-          expect(headerLabels).toEqual([
-            t("en", "pullRequests.columnPr"),
-            t("en", "pullRequests.columnState"),
-            t("en", "pullRequests.columnReviewing"),
-            t("en", "pullRequests.columnRound"),
-            t("en", "pullRequests.filterSeverity"),
-            t("en", "pullRequests.columnVerdict"),
-            t("en", "pullRequests.columnLastSeen"),
-            t("en", "pullRequests.columnFailures"),
-          ]);
+          const filterIds = [...document.querySelectorAll("[data-filter]")].map((el) =>
+            el.getAttribute("data-filter"),
+          );
+          expect(filterIds).toEqual(["all", "active", "reviewing", "attention", "ready", "done"]);
+          expect(document.querySelector('[data-filter="all"]')?.getAttribute("aria-pressed")).toBe("true");
         } else if (view === "queue-detail") {
           expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent).toContain("#418");
+          expect(document.querySelector('[data-slot="topbar-breadcrumb"] a')).not.toBeNull();
           expect(container.textContent ?? "").toContain("Add workspace billing export filter");
         } else if (view === "sidebar-collapsed") {
           expect(document.querySelector('[data-slot="nav-reviewing-count"]')).not.toBeNull();
@@ -142,7 +145,7 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
         const hasQueueRows = view === "queue" || view === "sidebar-collapsed";
         const rows = [...container.querySelectorAll("[data-row-key]")];
         expect(rows).toHaveLength(hasQueueRows ? 6 : 0);
-        expect(document.querySelector('[data-slot="topbar-breadcrumb"]')).not.toBeNull();
+        expect(document.querySelector('[data-slot="topbar-breadcrumb"]') !== null).toBe(hasBreadcrumb);
         expect(document.querySelector('[data-slot="reviewing-pulse"]')).not.toBeNull();
         expect(sidebar?.getAttribute("data-collapsed")).toBe(
           view === "sidebar-collapsed" ? "true" : "false",
@@ -152,15 +155,11 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
           hasQueueRows ? 2 : 0,
         );
         for (const row of rows) {
-          const isLive = row.closest('[data-group="reviewing"]') !== null;
-          const rails = row.querySelectorAll('[data-slot="queue-rail"]');
-          expect(rails).toHaveLength(isLive ? 1 : 0);
-          expect(
-            row.querySelectorAll('[data-slot="queue-line-1"] > [data-slot="queue-rail"]'),
-          ).toHaveLength(isLive ? 1 : 0);
-          expect(
-            row.querySelectorAll('[data-slot="queue-line-1"] > [data-slot="queue-breathing-dot"]'),
-          ).toHaveLength(isLive ? 1 : 0);
+          for (const zone of ["queue-zone-pr", "queue-zone-summary", "queue-zone-severity", "queue-zone-time"]) {
+            expect(row.querySelector(`[data-slot="${zone}"]`)).not.toBeNull();
+          }
+          const key = row.getAttribute("data-row-key") ?? "";
+          expect(row.querySelector('[data-slot="queue-failures"]') !== null).toBe(key.endsWith("/416"));
         }
       } finally {
         await act(async () => root.unmount());
@@ -192,9 +191,9 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
       expect(document.querySelectorAll('[data-group="reviewing"] [data-row-key]').length).toBe(0);
       expect(document.querySelectorAll("[data-row-key]").length).toBe(0);
       expect(container.textContent).toContain(t("en", "pullRequests.forbiddenTitle"));
-      expect(document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent?.trim()).toBeTruthy();
+      expect(document.querySelector('[data-slot="topbar-breadcrumb"]')).toBeNull();
       const measure = measureAtelierU1();
-      expect(measure.breadcrumbVisible).toBe(true);
+      expect(measure.breadcrumbVisible).toBe(false);
       expect(measure.pulseVisible).toBe(false);
       expect(measure.sidebarReviewingCountVisible).toBe(false);
       expect(measure.reviewingCount).toBe(0);

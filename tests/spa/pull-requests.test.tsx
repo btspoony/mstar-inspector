@@ -153,8 +153,9 @@ describe("pull requests list face (static SSR)", () => {
     expect(markup).toContain("ship it");
     expect(markup).toContain("Revert the cache change");
     expect(markup).toContain(t("en", "pullRequests.columnFailures"));
-    expect(markup).toContain('data-group="attention"');
     expect(markup).toContain('data-group="ready"');
+    expect(markup).toContain('data-group="done"');
+    expect(markup).not.toContain('data-group="attention"');
   });
 
   test("display verdict strings map to their semantic tones and render tone classes in the verdict cell", async () => {
@@ -231,33 +232,37 @@ describe("reviewing-now badge on the list row (D11)", () => {
     withMarkup(markup, (container) =>
       [...container.querySelectorAll('[data-slot="status-badge"]')].map((badge) => badge.textContent ?? ""),
     );
+  const stateIconTitle = (markup: string): Promise<string | null | undefined> =>
+    withMarkup(markup, (container) =>
+      container.querySelector('[data-slot="queue-state-icon"]')?.getAttribute("title"),
+    );
 
   test("a live lock paints the badge carrying the attempt's head sha", async () => {
-    const texts = await badges(replay({ state: "live", head_sha: "abc1234def567", acquired_at: ACQUIRED_AT }));
-    expect(texts).toEqual([
-      t("en", "pullRequests.state.open"),
-      t("en", "pullRequests.reviewingHead", { head: "abc1234" }),
-    ]);
+    const markup = replay({ state: "live", head_sha: "abc1234def567", acquired_at: ACQUIRED_AT });
+    const texts = await badges(markup);
+    expect(await stateIconTitle(markup)).toBe(t("en", "pullRequests.state.open"));
+    expect(texts).toEqual([t("en", "pullRequests.reviewingHead", { head: "abc1234" })]);
   });
 
   test("a live lock with no head sha carries its acquisition time instead", async () => {
     const texts = await badges(replay({ state: "live", head_sha: "", acquired_at: ACQUIRED_AT }));
-    expect(texts[1]).toBe(
+    expect(texts[0]).toBe(
       t("en", "pullRequests.reviewingSince", { time: formatRelativeTime(ACQUIRED_AT, "en") }),
     );
   });
 
   test("no live lock leaves the state pill alone — no badge, no label of its own", async () => {
-    const texts = await badges(replay({ state: "none" }));
-    expect(texts).toEqual([t("en", "pullRequests.state.open")]);
+    const markup = replay({ state: "none" });
+    const texts = await badges(markup);
+    expect(await stateIconTitle(markup)).toBe(t("en", "pullRequests.state.open"));
+    expect(texts).toEqual([]);
   });
 
   test("an unreadable inflight read paints unknown — not reviewing, not idle", async () => {
-    const texts = await badges(replay({ state: "unknown" }));
-    expect(texts).toEqual([
-      t("en", "pullRequests.state.open"),
-      t("en", "pullRequests.reviewingUnknown"),
-    ]);
+    const markup = replay({ state: "unknown" });
+    const texts = await badges(markup);
+    expect(await stateIconTitle(markup)).toBe(t("en", "pullRequests.state.open"));
+    expect(texts).toEqual([t("en", "pullRequests.reviewingUnknown")]);
     expect(texts.join(" ")).not.toContain(t("en", "pullRequests.reviewingHead", { head: "abc1234" }));
   });
 });
@@ -439,7 +444,9 @@ describe("pull requests tab (mounted)", () => {
       const row = [...container.querySelectorAll("[data-row-key]")].find((el) =>
         (el.textContent ?? "").includes("Revert the cache change"),
       );
-      expect(row?.querySelector('[data-slot="queue-failures"]')?.textContent?.trim()).toBe("2");
+      expect(row?.querySelector('[data-slot="queue-failures"]')?.textContent?.trim()).toBe(
+        t("en", "pullRequests.failureCountBadge", { count: 2 }),
+      );
     } finally {
       await unmount();
     }
@@ -923,7 +930,7 @@ describe("pull requests tab (mounted)", () => {
       await act(async () => resolve("/targets/2/pull-requests", jsonResponse(payload)));
       await act(async () => {});
       expect(container.textContent ?? "").toContain("Add the export button");
-      expect(container.querySelector('[role="combobox"]')?.textContent ?? "").toContain(
+      expect(container.querySelector<HTMLInputElement>('[role="combobox"]')?.value).toBe(
         t("en", "pullRequests.filterRepoAll"),
       );
     } finally {
