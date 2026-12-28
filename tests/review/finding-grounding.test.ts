@@ -1276,6 +1276,60 @@ describe("applyFindingGrounding", () => {
     expect(validateMstarReviewV1(result).ok).toBe(true);
   });
 
+  test("preserves Scoring V2 tally and finding fields through enrichment and drop re-synthesis", () => {
+    const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
+    const scoring = { reviewLevel: "default" as const, hasSpec: true, hasExecutableChanges: true };
+    const valid = finding({
+      mergeClass: "should-fix",
+      file_path: "src/a.ts",
+      title: "Real",
+      body: "Real.",
+      confidence: "high",
+      evidence_tier: "executed",
+    });
+    const ghost = finding({
+      mergeClass: "nit",
+      file_path: "src/ghost.ts",
+      title: "Ghost",
+      body: "Ghost.",
+      confidence: "low",
+      evidence_tier: "single-file-static",
+    });
+    const envelope = synthesizeReview({ findings: [valid, ghost], scoring });
+    expect(envelope.tally?.confidence).toBeDefined();
+    const { result } = captureErrorEvents(() =>
+      applyFindingGrounding(envelope, { worktreePath: root, diffPath: missingDiff(), scoring }),
+    );
+    expect(result.findings).toEqual([valid]);
+    expect(result.tally?.confidence).toBeDefined();
+    expect(result.tally?.dimensions).toBeDefined();
+    expect(result.tally?.calibration_status).toBe("beta");
+    expect(result.tally?.score_version).toBe("scoring-v2.0-beta.2");
+    expect(result.tally?.band).toBeDefined();
+    expect(validateMstarReviewV1(result).ok).toBe(true);
+
+    const enrichOnly = {
+      ...synthesizeReview({ findings: [], scoring }),
+      findings: [
+        finding({
+          file_path: null,
+          title: "Fallback anchor",
+          body: "- **Evidence**: `src/a.ts:1` leaks a handle.",
+          confidence: "low",
+          evidence_tier: "single-file-static",
+        }),
+      ],
+    };
+    const enriched = captureErrorEvents(() =>
+      applyFindingGrounding(enrichOnly, { worktreePath: root, diffPath: missingDiff(), scoring }),
+    ).result;
+    expect(enriched.findings[0]!.confidence).toBe("low");
+    expect(enriched.findings[0]!.evidence_tier).toBe("single-file-static");
+    expect(enriched.tally?.confidence).toBeDefined();
+    expect(enriched.tally?.dimensions).toBeDefined();
+    expect(validateMstarReviewV1(enriched).ok).toBe(true);
+  });
+
   test("bounds droppedPaths to 10 entries of 200 chars and leaks no finding body text", () => {
     const root = makeWorktree({ "src/a.ts": "export const a = 1;\n" });
     const longPath = `src/${"a".repeat(240)}.ts`;

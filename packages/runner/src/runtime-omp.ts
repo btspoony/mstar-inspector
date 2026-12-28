@@ -16,12 +16,19 @@ import {
 } from "@oh-my-pi/pi-coding-agent";
 import { runStructuredSubagent, type StructuredSubagentResult } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import {
+  CALIBRATION_STATUSES,
+  DELIVERY_DIMENSION_KEYS,
+  DELIVERY_FACTOR_CODES,
+  FINDING_CONFIDENCES,
+  FINDING_EVIDENCE_TIERS,
   MERGE_CLASSES,
   PR_REVIEW_CATEGORIES,
   PR_REVIEW_NUDGE_CADENCE,
   PR_REVIEW_TIER_BUDGETS,
   PR_SCORE_BANDS,
   PR_VERDICTS,
+  REVIEW_CONFIDENCE_TIERS,
+  SCORING_V2_CAP_CODES,
   extractFilePathFromEvidence,
   normalizePrReviewCategory,
   prReviewSeatPrompt,
@@ -29,6 +36,8 @@ import {
   validateMstarReviewV1,
   type MstarReviewFinding,
   type MstarReviewV1,
+  type PrIncomplete,
+  type ScoringV2Signals,
 } from "@mstar-harness/engine/review-qc";
 import { PR_DIFF_PATH, REVIEW_SEATS, RUNNER_MAX_BUDGET_MS, type AgentRuntime, type AgentRuntimeRunInput, type ReviewLevel, type ReviewRunResult } from "../../shared/src/runtime";
 import {
@@ -47,7 +56,7 @@ import {
 } from "./report";
 import type { PrContext, ReportDoc } from "../../shared/src/report-wire";
 import type { ReviewCoverage } from "../../shared/src/coverage-wire";
-import { RECHECK_MIN_REMAINING_MS, type RecheckDoc } from "../../shared/src/recheck-wire";
+import { RECHECK_MIN_REMAINING_MS, type RecheckDoc, type RecheckInput } from "../../shared/src/recheck-wire";
 import { logRunnerEvent, runnerEventLine } from "./logging";
 import { applyFindingGrounding } from "./finding-grounding";
 import { formatPrContextFence } from "./pr-context-fence";
@@ -360,6 +369,32 @@ const REVIEW_FINDING_SCHEMA = {
     line_end: { type: ["integer", "null"] },
     fix: { type: "string" },
     fingerprint_hint: { type: "string" },
+    confidence: { enum: [...FINDING_CONFIDENCES] },
+    evidence_tier: { enum: [...FINDING_EVIDENCE_TIERS] },
+  },
+} as const;
+
+const DIMENSION_DETAIL_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["applicable", "weight", "score", "factors"],
+  properties: {
+    applicable: { type: "boolean" },
+    weight: { type: "integer" },
+    score: { type: ["integer", "null"] },
+    factors: { type: "array", items: { enum: [...DELIVERY_FACTOR_CODES] } },
+  },
+} as const;
+
+const DELIVERY_DIMENSIONS_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [...DELIVERY_DIMENSION_KEYS],
+  properties: {
+    correctness: DIMENSION_DETAIL_SCHEMA,
+    security_contracts: DIMENSION_DETAIL_SCHEMA,
+    spec_alignment: DIMENSION_DETAIL_SCHEMA,
+    verification_hygiene: DIMENSION_DETAIL_SCHEMA,
   },
 } as const;
 
@@ -419,6 +454,19 @@ const PARENT_OUTPUT_SCHEMA = {
         },
         chatHeader: { type: "string" },
         incomplete: INCOMPLETE_FACT_SCHEMA,
+        confidence: {
+          type: "object",
+          additionalProperties: false,
+          required: ["pct", "tier"],
+          properties: {
+            pct: { type: "integer" },
+            tier: { enum: [...REVIEW_CONFIDENCE_TIERS] },
+          },
+        },
+        dimensions: DELIVERY_DIMENSIONS_SCHEMA,
+        calibration_status: { enum: [...CALIBRATION_STATUSES] },
+        score_version: { type: "string" },
+        caps: { type: "array", items: { enum: [...SCORING_V2_CAP_CODES] } },
       },
     },
     target: {
@@ -967,7 +1015,98 @@ async function prepareReviewPolicy(input: AgentRuntimeRunInput): Promise<{
   };
 }
 
-export function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: MstarReviewFinding[]): MstarReviewV1 {
+const DOC_EXTENSION = /\.(?:md|mdx|rst|txt)$/i;
+const LOCKFILES: Record<string, true> = {
+  "bun.lock": true,
+  "bun.lockb": true,
+  "package-lock.json": true,
+  "pnpm-lock.yaml": true,
+  "yarn.lock": true,
+  "Cargo.lock": true,
+  "poetry.lock": true,
+  "uv.lock": true,
+  "Gemfile.lock": true,
+  "composer.lock": true,
+  "flake.lock": true,
+  "go.sum": true,
+};
+
+function isDocsOrLockfile(path: string): boolean {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  return DOC_EXTENSION.test(base) || LOCKFILES[base] === true || /(^|\/)docs\//.test(path);
+}
+
+export type ScoringSignalsInput = {
+  level: ReviewLevel;
+  reconFacts: readonly string[];
+  coverage?: ReviewCoverage | null;
+  truncatedScopes?: readonly string[];
+  prContext?: PrContext;
+  recheck?: RecheckInput;
+  settled?: RecheckSeatResult | null;
+  incomplete?: PrIncomplete;
+};
+
+/** Deterministic Scoring V2 signal mapping from runner facts (contract §3.6). */
+export function buildScoringSignals(input: ScoringSignalsInput): ScoringV2Signals {
+  const reviewable = parseChangedFiles(input.reconFacts).filter((file) => !isDocsOrLockfile(file.path));
+  const changedLines = reviewable.reduce((sum, file) => sum + file.lines, 0);
+  return {
+    reviewLevel: input.level,
+    ...(input.coverage === undefined || input.coverage === null ? {} : { coverage: input.coverage }),
+    ...(input.truncatedScopes !== undefined && input.truncatedScopes.length > 0
+      ? { truncatedScopes: input.truncatedScopes }
+      : {}),
+    hasSpec:
+      input.prContext !== undefined &&
+      (input.prContext.prBody.trim() !== "" || input.prContext.issues.length > 0),
+    hasExecutableChanges: reviewable.length > 0,
+    changeSize: { changedLines },
+    revalidationClosed:
+      input.recheck !== undefined &&
+      input.settled != null &&
+      input.settled.doc !== null &&
+      input.settled.status.outcome === "ok" &&
+      input.settled.status.rejected === 0,
+    ...(input.incomplete === undefined ? {} : { incomplete: input.incomplete }),
+  };
+}
+
+/**
+ * Give a deep parent yield coherent Scoring V2 tally fields when the model
+ * omitted `tally` and its verdict agrees with the count-derived one. A model
+ * tally (legacy or V2) and any explicit non-derivable verdict stay verbatim.
+ */
+function rescoreDeepYield(envelope: MstarReviewV1, input: AgentRuntimeRunInput): MstarReviewV1 {
+  if (envelope.tally !== undefined) return envelope;
+  const scoring = deepScoringFor(input, envelope);
+  const derived = synthesizeReview({
+    findings: envelope.findings,
+    ...(envelope.summary_md !== undefined ? { summary_md: envelope.summary_md } : {}),
+    ...(envelope.target !== undefined ? { target: envelope.target } : {}),
+    ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
+    ...(envelope.coverage_notes !== undefined ? { coverage_notes: envelope.coverage_notes } : {}),
+    ...(envelope.truncated_scopes !== undefined ? { truncated_scopes: envelope.truncated_scopes } : {}),
+    scoring,
+  });
+  return derived.verdict === envelope.verdict ? derived : envelope;
+}
+
+function deepScoringFor(input: AgentRuntimeRunInput, envelope: MstarReviewV1): ScoringV2Signals {
+  return buildScoringSignals({
+    level: input.level,
+    reconFacts: input.reconFacts,
+    prContext: input.prContext,
+    truncatedScopes: envelope.truncated_scopes,
+    incomplete: envelope.incomplete,
+  });
+}
+
+export function recomputeFilteredEnvelope(
+  envelope: MstarReviewV1,
+  findings: MstarReviewFinding[],
+  scoring?: ScoringV2Signals,
+): MstarReviewV1 {
   const coverageNotes = uniqueStrings([envelope.coverage_notes], isNonBlankString);
   const truncatedScopes = uniqueStrings([envelope.truncated_scopes], isSingleLineFact);
   return synthesizeReview({
@@ -977,6 +1116,7 @@ export function recomputeFilteredEnvelope(envelope: MstarReviewV1, findings: Mst
     ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
     ...(coverageNotes.length > 0 ? { coverage_notes: coverageNotes } : {}),
     ...(truncatedScopes.length > 0 ? { truncated_scopes: truncatedScopes } : {}),
+    ...(scoring === undefined ? {} : { scoring }),
   });
 }
 
@@ -1788,11 +1928,18 @@ async function runDeepReview(
           )
             .replace(/\s+/g, " ")
             .trim();
+          const stoppedIncomplete: PrIncomplete = { reason: cause, unscanned: [DEEP_STOP_UNSCANNED] };
           const stoppedEnvelope = synthesizeReview({
             findings: [],
             target: parseTarget(input.reconFacts),
-            incomplete: { reason: cause, unscanned: [DEEP_STOP_UNSCANNED] },
+            incomplete: stoppedIncomplete,
             ...(gathered.summary === undefined ? {} : { summary_md: gathered.summary }),
+            scoring: buildScoringSignals({
+              level: input.level,
+              reconFacts: input.reconFacts,
+              prContext: input.prContext,
+              incomplete: stoppedIncomplete,
+            }),
           });
           const stopGate = validateMstarReviewV1(stoppedEnvelope);
           if (!stopGate.ok) {
@@ -1813,7 +1960,7 @@ async function runDeepReview(
           const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");
           throw new Error(`deep parent yield failed mstar.review/v1 validation: ${detail}`);
         }
-        return normalizedYield as MstarReviewV1;
+        return rescoreDeepYield(normalizedYield as MstarReviewV1, input);
       };
 
       let parentRunning = true;
@@ -1868,15 +2015,16 @@ async function runDeepReview(
       }
       const preDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
       if (preDeepFilter.removed > 0) {
-        envelope = recomputeFilteredEnvelope(envelope, preDeepFilter.findings);
+        envelope = recomputeFilteredEnvelope(envelope, preDeepFilter.findings, deepScoringFor(input, envelope));
       }
       envelope = applyFindingGrounding(envelope, {
         worktreePath: input.worktreePath,
         diffPath: policy.filteredDiffPath ?? seatDiffFile(),
+        scoring: deepScoringFor(input, envelope),
       });
       const postDeepFilter = filterIgnoredFindings(envelope.findings, policy.globs);
       if (postDeepFilter.removed > 0) {
-        envelope = recomputeFilteredEnvelope(envelope, postDeepFilter.findings);
+        envelope = recomputeFilteredEnvelope(envelope, postDeepFilter.findings, deepScoringFor(input, envelope));
       }
       const groundedGate = validateMstarReviewV1(envelope);
       if (!groundedGate.ok) {
@@ -2312,19 +2460,30 @@ export const ompAgentRuntime: AgentRuntime = {
         outputs.map((output) => output.truncated_scopes),
         isSingleLineFact,
       );
+      const scoring = buildScoringSignals({
+        level: input.level,
+        reconFacts: input.reconFacts,
+        coverage,
+        truncatedScopes,
+        prContext: input.prContext,
+        recheck: input.recheck,
+        settled,
+      });
       const synthesized = synthesizeReview({
         findings: preFilter.findings,
         target: parseTarget(input.reconFacts),
         ...(coverageNotes.length > 0 ? { coverage_notes: coverageNotes } : {}),
         ...(truncatedScopes.length > 0 ? { truncated_scopes: truncatedScopes } : {}),
+        scoring,
       });
       const grounded = applyFindingGrounding(synthesized, {
         worktreePath: input.worktreePath,
         diffPath: prepared.runtime.filteredDiffPath ?? seatDiffFile(),
+        scoring,
       });
       const postFilter = filterIgnoredFindings(grounded.findings, prepared.runtime.globs);
       const envelope =
-        postFilter.removed > 0 ? recomputeFilteredEnvelope(grounded, postFilter.findings) : grounded;
+        postFilter.removed > 0 ? recomputeFilteredEnvelope(grounded, postFilter.findings, scoring) : grounded;
       const gate = validateMstarReviewV1(envelope);
       if (!gate.ok) {
         const detail = gate.violations.map((violation) => `${violation.code}: ${violation.message}`).join("; ");

@@ -26,20 +26,34 @@
  * (`findUnknownFindingKey`) runs AFTER the gate, so it cannot mask that code
  * (mapping spec §4.2: parse/validate failure → no post, no insert).
  *
- * The engine 4.1.2 envelope is CLOSED: `validateMstarReviewV1` refuses every
- * top-level key outside the envelope with `review.unknown-key`. Its findings
- * are not key-checked by the engine, so unknown finding keys are refused here
- * with the same code (`findUnknownFindingKey`) instead of being dropped
- * silently. Required keys stay required, and file_path / line_start /
- * line_end are OPTIONAL and nullable (envelope contract: a finding's location
- * is optional). title and body are required non-empty strings.
+ * The engine envelope is CLOSED: `validateMstarReviewV1` refuses every
+ * top-level key outside `ENVELOPE_KEYS` and every finding key outside
+ * `ENVELOPE_FINDING_KEYS` (all 11 keys, including Scoring V2 `confidence` and
+ * `evidence_tier`) with `review.unknown-key`. `findUnknownFindingKey` stays as
+ * the Inspector-side mirror derived from `findingSchema.shape`, so a finding
+ * key the zod shape does not know is never stripped silently. Scoring V2
+ * tally fields (`band`, `confidence`, `dimensions`, `calibration_status`,
+ * `score_version`, `caps`) are optional and preserved verbatim; legacy V1
+ * envelopes without them remain valid. Required keys stay required, and
+ * file_path / line_start / line_end are OPTIONAL and nullable (envelope
+ * contract: a finding's location is optional). title and body are required
+ * non-empty strings.
  */
 
 import {
+  CALIBRATION_STATUSES,
+  DELIVERY_FACTOR_CODES,
+  FINDING_CONFIDENCES,
+  FINDING_EVIDENCE_TIERS,
   MERGE_CLASSES,
   PR_REVIEW_CATEGORIES,
+  PR_SCORE_BANDS,
   PR_VERDICTS,
+  REVIEW_CONFIDENCE_TIERS,
+  SCORING_V2_CAP_CODES,
+  SCORING_V2_CAPS_MAX_ITEMS,
   validateMstarReviewV1,
+  type DeliveryDimensionsBreakdown,
   type MergeClass,
   type MstarReviewFinding,
   type MstarReviewV1,
@@ -83,6 +97,8 @@ const findingSchema = z.object({
   body: z.string().refine((body) => body.trim() !== "", "body must be a non-empty string"),
   fix: z.string().optional(),
   fingerprint_hint: z.string().optional(),
+  confidence: z.enum(FINDING_CONFIDENCES).optional(),
+  evidence_tier: z.enum(FINDING_EVIDENCE_TIERS).optional(),
 });
 
 const FINDING_KEYS = new Set(Object.keys(findingSchema.shape));
@@ -99,6 +115,20 @@ function findUnknownFindingKey(doc: unknown): string | null {
   return null;
 }
 
+const deliveryDimensionDetailSchema = z.object({
+  applicable: z.boolean(),
+  weight: z.number().int().min(1).max(100),
+  score: z.number().int().min(0).max(100).nullable(),
+  factors: z.array(z.enum(DELIVERY_FACTOR_CODES)).max(DELIVERY_FACTOR_CODES.length),
+});
+
+const deliveryDimensionsSchema: z.ZodType<DeliveryDimensionsBreakdown> = z.object({
+  correctness: deliveryDimensionDetailSchema,
+  security_contracts: deliveryDimensionDetailSchema,
+  spec_alignment: deliveryDimensionDetailSchema,
+  verification_hygiene: deliveryDimensionDetailSchema,
+});
+
 const tallySchema = z.object({
   verdict: verdictSchema,
   scorePct: z.number().int().min(0).max(100),
@@ -109,7 +139,21 @@ const tallySchema = z.object({
     nit: z.number().int().min(0),
   }),
   chatHeader: z.string(),
+  band: z.enum(PR_SCORE_BANDS).optional(),
   incomplete: incompleteSchema.optional(),
+  confidence: z
+    .object({
+      pct: z.number().int().min(0).max(100),
+      tier: z.enum(REVIEW_CONFIDENCE_TIERS),
+    })
+    .optional(),
+  dimensions: deliveryDimensionsSchema.optional(),
+  calibration_status: z.enum(CALIBRATION_STATUSES).optional(),
+  score_version: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9._-]{0,31}$/)
+    .optional(),
+  caps: z.array(z.enum(SCORING_V2_CAP_CODES)).max(SCORING_V2_CAPS_MAX_ITEMS).optional(),
 });
 
 const targetSchema = z.object({

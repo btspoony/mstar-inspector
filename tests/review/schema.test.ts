@@ -35,7 +35,13 @@ import {
   suggestionFenceSpans,
   type ReviewOutput,
 } from "../../src/review/schema";
-import type { PrTallyResult } from "@mstar-harness/engine/review-qc";
+import {
+  DELIVERY_FACTOR_CODES,
+  ENVELOPE_FINDING_KEYS,
+  ENVELOPE_KEYS,
+  ENVELOPE_TALLY_KEYS,
+  type PrTallyResult,
+} from "@mstar-harness/engine/review-qc";
 
 const VALID: ReviewOutput = {
   schema: "mstar.review/v1",
@@ -317,6 +323,133 @@ describe("parseReviewOutput", () => {
     }
   });
 
+  test("round-trips every engine envelope, tally, and finding key through parseReviewOutput", () => {
+    const full: ReviewOutput = {
+      schema: "mstar.review/v1",
+      verdict: "needs fixes",
+      summary_md: "Scoring V2 envelope.",
+      findings: [
+        {
+          mergeClass: "should-fix",
+          category: "bug",
+          file_path: "src/a.ts",
+          line_start: 1,
+          line_end: 2,
+          title: "Title",
+          body: "Body",
+          fix: "Fix",
+          fingerprint_hint: "fp-1",
+          confidence: "high",
+          evidence_tier: "cross-file-trace",
+        },
+      ],
+      incomplete: undefined,
+      tally: {
+        verdict: "needs fixes",
+        scorePct: 0,
+        tally: { mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 },
+        chatHeader: "needs fixes · 0% (fail)",
+        band: "fail",
+        confidence: { pct: 0, tier: "low" },
+        dimensions: {
+          correctness: { applicable: true, weight: 45, score: 0, factors: ["should-fix-finding"] },
+          security_contracts: { applicable: false, weight: 25, score: null, factors: [] },
+          spec_alignment: { applicable: false, weight: 15, score: null, factors: [] },
+          verification_hygiene: {
+            applicable: true,
+            weight: 15,
+            score: 100,
+            factors: [...DELIVERY_FACTOR_CODES],
+          },
+        },
+        calibration_status: "beta",
+        score_version: "scoring-v2.0-beta.2",
+        caps: ["partial-seat-coverage", "truncated-scopes"],
+      },
+      target: { owner: "acme", repo: "demo", pr: 3, head_sha: "abc1234" },
+      coverage_notes: ["Checked auth."],
+      truncated_scopes: ["src/big.ts (truncated)"],
+    };
+    const withoutUndefined: ReviewOutput = { ...full };
+    delete withoutUndefined.incomplete;
+    for (const key of ENVELOPE_KEYS) {
+      if (key === "incomplete") continue;
+      expect(Object.hasOwn(withoutUndefined, key)).toBe(true);
+    }
+    for (const key of ENVELOPE_TALLY_KEYS) {
+      if (key === "incomplete") continue;
+      expect(Object.hasOwn(withoutUndefined.tally!, key)).toBe(true);
+    }
+    for (const key of ENVELOPE_FINDING_KEYS) expect(Object.hasOwn(withoutUndefined.findings[0]!, key)).toBe(true);
+    expect(full.tally!.dimensions!.verification_hygiene.factors.length).toBe(DELIVERY_FACTOR_CODES.length);
+
+    const r = parseReviewOutput(JSON.stringify(withoutUndefined));
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.output).toEqual(withoutUndefined);
+      expect(r.output.tally?.scorePct).toBe(0);
+      expect(r.output.tally?.confidence?.pct).toBe(0);
+    }
+  });
+
+  test("accepts legacy V1 envelopes with no V2 fields", () => {
+    const r = parseReviewOutput(JSON.stringify(VALID));
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.output.tally).toBeUndefined();
+      expect(r.output.findings[0]).not.toHaveProperty("confidence");
+      expect(r.output.findings[0]).not.toHaveProperty("evidence_tier");
+    }
+  });
+
+  test.each([
+    [
+      "tally.confidence float pct",
+      { tally: { verdict: "ship it", scorePct: 100, tally: { mustFix: 0, shouldFix: 0, nit: 0 }, chatHeader: "h", confidence: { pct: 84.5, tier: "high" } } },
+      "review.tally-malformed",
+    ],
+    [
+      "tally.confidence tier mismatch",
+      { tally: { verdict: "ship it", scorePct: 100, tally: { mustFix: 0, shouldFix: 0, nit: 0 }, chatHeader: "h", confidence: { pct: 85, tier: "low" } } },
+      "review.tally-malformed",
+    ],
+    [
+      "tally.dimensions missing dimension",
+      { tally: { verdict: "ship it", scorePct: 100, tally: { mustFix: 0, shouldFix: 0, nit: 0 }, chatHeader: "h", dimensions: { correctness: { applicable: true, weight: 45, score: 100, factors: [] } } } },
+      "review.tally-malformed",
+    ],
+    [
+      "finding confidence invalid",
+      { findings: [{ ...VALID.findings[0]!, confidence: "HIGH" }] },
+      "review.invalid-finding-confidence",
+    ],
+    [
+      "finding evidence_tier invalid",
+      { findings: [{ ...VALID.findings[0]!, evidence_tier: "dynamic" }] },
+      "review.invalid-evidence-tier",
+    ],
+    [
+      "top-level confidence wrong level",
+      { confidence: { pct: 90, tier: "high" } },
+      "review.unknown-key",
+    ],
+    [
+      "finding dimensions wrong level",
+      { findings: [{ ...VALID.findings[0]!, dimensions: {} }] },
+      "review.unknown-key",
+    ],
+  ])("rejects malformed V2 shape: %s", (_label, patch, code) => {
+    const doc = {
+      schema: "mstar.review/v1",
+      verdict: "ship it",
+      findings: [],
+      ...patch,
+    };
+    const r = parseReviewOutput(JSON.stringify(doc));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain(code);
+  });
+
   test("rejects a non-string category", () => {
     const r = parseReviewOutput(
       JSON.stringify({ ...VALID, findings: [{ ...VALID.findings[0]!, category: 3 }] }),
@@ -359,8 +492,7 @@ describe("parseReviewOutput", () => {
       const r = parseReviewOutput(JSON.stringify({ ...VALID, tally: TALLY }));
       expect(r.ok).toBe(true);
       if (r.ok) {
-        const { band: _band, ...roundTripped } = TALLY;
-        expect(r.output.tally).toEqual(roundTripped);
+        expect(r.output.tally).toEqual(TALLY);
       }
     });
 

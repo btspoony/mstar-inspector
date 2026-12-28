@@ -15,6 +15,7 @@ import {
   synthesizeReview,
   type MstarReviewFinding,
   type MstarReviewV1,
+  type ScoringV2Signals,
 } from "@mstar-harness/engine/review-qc";
 import { PR_DIFF_PATH } from "../../shared/src/runtime";
 import { logRunnerEvent } from "./logging";
@@ -829,7 +830,7 @@ function validCoverageFields(
 
 export function applyFindingGrounding(
   envelope: MstarReviewV1,
-  opts: { worktreePath: string; diffPath?: string },
+  opts: { worktreePath: string; diffPath?: string; scoring?: ScoringV2Signals },
 ): MstarReviewV1 {
   const outcome = groundFindings(envelope.findings, opts);
   const enriched =
@@ -844,6 +845,7 @@ export function applyFindingGrounding(
       ...(envelope.target !== undefined ? { target: envelope.target } : {}),
       ...(envelope.incomplete !== undefined ? { incomplete: envelope.incomplete } : {}),
       ...coverageFields,
+      ...(opts.scoring === undefined ? {} : { scoring: opts.scoring }),
     });
   }
   const blockingCount = outcome.dropped.filter(
@@ -877,5 +879,13 @@ export function applyFindingGrounding(
     ...(envelope.target !== undefined ? { target: envelope.target } : {}),
     ...(incomplete !== undefined ? { incomplete } : {}),
     ...coverageFields,
+    ...(opts.scoring === undefined
+      ? {}
+      : {
+          scoring:
+            incomplete !== undefined && opts.scoring.incomplete === undefined
+              ? { ...opts.scoring, incomplete }
+              : opts.scoring,
+        }),
   });
 }
