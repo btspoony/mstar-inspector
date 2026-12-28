@@ -1,6 +1,12 @@
 import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
-import { REVIEW_EMOJI, renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
+import {
+  REVIEW_EMOJI,
+  renderReviewMarkdown,
+  renderTallyTable,
+  renderVerdictHead,
+  type RenderReviewMarkdownOptions,
+} from "@mstar-harness/engine/review-qc";
 import {
   FINDING_BODY_MAX,
   dropAllSuggestionFences,
@@ -279,6 +285,7 @@ export function buildReviewBody(
   seatCoverage?: ReviewCoverage | null,
   fixPrompt?: { pr: AgentFixPromptPr; includeNit?: boolean; secretValues?: readonly string[] },
   rerunBadge?: RerunBadge | null,
+  renderOptions?: RenderReviewMarkdownOptions,
 ): string {
   const badge = rerunBadge == null ? "" : buildRerunBadgeLine(rerunBadge);
   const badgeReserve = badge === "" ? 0 : badge.length + 2;
@@ -296,12 +303,16 @@ export function buildReviewBody(
   rendered = {
     ...rendered,
     summary_md: rendered.summary_md === undefined ? undefined : dropAllSuggestionFences(rendered.summary_md),
-    findings: rendered.findings.map((fnd) => ({ ...fnd, body: dropAllSuggestionFences(fnd.body) })),
+    findings: rendered.findings.map((fnd) => ({
+      ...fnd,
+      body: dropAllSuggestionFences(fnd.body),
+      ...(fnd.fix === undefined ? {} : { fix: dropAllSuggestionFences(fnd.fix) }),
+    })),
   };
   if (rendered.summary_md !== undefined) {
     rendered = { ...rendered, summary_md: truncateSummary(rendered.summary_md) };
   }
-  let core = renderReviewMarkdown(rendered);
+  let core = renderReviewMarkdown(rendered, renderOptions);
   const closure = reportParts === undefined ? "" : reportParts.revalidated;
   const seatLine = partialSeatCoverageLine(seatCoverage);
   const footer = omittedFindings > 0 ? `*(+${omittedFindings} more findings omitted)*` : "";
@@ -313,7 +324,7 @@ export function buildReviewBody(
       ? ""
       : buildReportTail(reportParts.report, limit - closureReserve - seatReserve - footerReserve);
   if (reportParts !== undefined) {
-    core = insertReportFields(core, reportParts.report);
+    core = insertReportFields(core, reportParts.report, rendered, renderOptions);
   }
   const reserved =
     closureReserve + seatReserve + footerReserve + (tail === "" ? 0 : tail.length + 2) + badgeReserve;
@@ -398,7 +409,6 @@ function priorFindingLines(rows: ClosureRow[]): string[] {
 }
 
 
-const REVIEW_HEADING = "## 📋 Review";
 const FINDINGS_HEADING = "### Findings";
 const REVALIDATED_OPEN = "<details><summary>Revalidated findings</summary>";
 const REVALIDATED_CLOSE = "</details>";
@@ -435,13 +445,7 @@ function planBlock(planToFix: string | null, budget = Number.POSITIVE_INFINITY):
   return `${prefix}${plan}${suffix}`;
 }
 
-function insertAfterHeading(body: string, anchor: string, block: string): string {
-  const lines = body.split("\n");
-  const index = lines.indexOf(anchor);
-  if (index < 0) throw new Error(`report anchor missing: ${anchor}`);
-  lines.splice(index + 1, 0, "", block);
-  return lines.join("\n");
-}
+
 
 const REPORT_STRUCTURE_LINE =
   /^( {0,3})(#{1,6}(?:\s|$)|(?=[^\n]*\|)(?=[^\n]*-)[-|: \t]*$|(?:[-*_][ \t]*){3,}$|(?:=+|-+)[ \t]*$|`{3,}|~{3,}|\||>|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/;
@@ -501,11 +505,39 @@ function neutralizeReportText(text: string): string {
     .join("\n");
 }
 
-function insertReportFields(rendered: string, report: ReportDoc | null): string {
+function insertReportFields(
+  rendered: string,
+  report: ReportDoc | null,
+  review: ReviewOutput,
+  options: RenderReviewMarkdownOptions | undefined,
+): string {
   let body = rendered;
   if (report !== null) {
     const overview = `**What this PR does**: ${neutralizeReportText(report.overview)}`;
-    body = insertAfterHeading(body, REVIEW_HEADING, overview);
+    // Gate Card V1: verdict head (+ metadata), incomplete facts, tally table,
+    // then summary_md / Findings; insert the overview before the latter two.
+    const head = renderVerdictHead(review, options);
+    const tally = renderTallyTable(review.tally);
+    let end = -1;
+    if (body.startsWith(head)) {
+      if (tally !== "") {
+        const at = body.indexOf(tally, head.length - 1);
+        if (at >= 0) end = at + tally.length;
+      }
+      if (end < 0) {
+        end = head.length;
+        if (review.incomplete !== undefined && body.startsWith("\n\n", head.length)) {
+          const next = body.indexOf("\n\n", head.length + 2);
+          end = next < 0 ? body.length : next;
+        }
+      }
+    }
+    if (end < 0) {
+      const findingsAt = body.indexOf(FINDINGS_HEADING);
+      end = findingsAt < 0 ? body.length : findingsAt;
+    }
+    const tail = body.slice(end).replace(/^\n+/, "");
+    body = tail === "" ? `${body}\n\n${overview}` : `${body.slice(0, end)}\n\n${overview}\n\n${tail}`;
   }
   if (body.split("\n").includes(FINDINGS_HEADING)) return body;
   return `${body}\n\n${FINDINGS_HEADING}\n\nnone`;
@@ -599,6 +631,8 @@ export function buildPreparedReviewBody(input: {
   pr?: { owner: string; repo: string; prNumber: number };
   fixPrompt?: { includeNit?: boolean; secretValues?: readonly string[] };
   rerunBadge?: RerunBadge | null;
+  gateFloor?: number;
+  emptyFindingsText?: string;
 }): string {
   const roundMarker = `<!-- mstar-inspector:review:v1 round=${input.round} -->`;
   const header =
@@ -614,6 +648,12 @@ export function buildPreparedReviewBody(input: {
           ...(input.fixPrompt?.includeNit === undefined ? {} : { includeNit: input.fixPrompt.includeNit }),
           ...(input.fixPrompt?.secretValues === undefined ? {} : { secretValues: input.fixPrompt.secretValues }),
         };
+  const renderOptions: RenderReviewMarkdownOptions = {
+    round: input.round,
+    headSha: input.headSha,
+    ...(input.gateFloor === undefined ? {} : { gateFloor: input.gateFloor }),
+    ...(input.emptyFindingsText === undefined ? {} : { emptyFindingsText: input.emptyFindingsText }),
+  };
   const core = stripInspectorMarkerSyntax(
     buildReviewBody(
       input.output,
@@ -623,6 +663,7 @@ export function buildPreparedReviewBody(input: {
       input.seatCoverage,
       fixPromptContext,
       input.rerunBadge,
+      renderOptions,
     ),
   );
   return `${roundMarker}\n\n${clampKeepingHead(core, budget)}\n\n${header}\n${input.publicationMarker}`;

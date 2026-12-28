@@ -174,7 +174,7 @@ describe("prior-findings recheck", () => {
     expect(body).toContain("### Linked-issue AC");
     expect(body).toContain("Expiry rejected: met.");
     expect(body).toContain("<details><summary>Expand fix plan</summary>");
-    expect(body.indexOf("## 📋 Review")).toBeLessThan(body.indexOf("**What this PR does**"));
+    expect(body.indexOf("## ⚠️ Verdict: `needs fixes`")).toBeLessThan(body.indexOf("**What this PR does**"));
     expect(body.indexOf("**What this PR does**")).toBeLessThan(
       body.indexOf("<summary>Revalidated findings</summary>"),
     );

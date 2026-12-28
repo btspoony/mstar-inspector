@@ -1,6 +1,6 @@
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
+import { REVIEW_EMOJI, renderReviewMarkdown } from "@mstar-harness/engine/review-qc";
 import type { ReportDoc } from "../../packages/shared/src/report-wire";
 import {
   buildDashboardPrUrl,
@@ -155,13 +155,11 @@ describe("buildReviewBody", () => {
   test("the engine renders the verdict head, the narrative and one finding block", () => {
     const body = buildReviewBody(output);
     expect(body.startsWith("## ⚠️ Verdict: `needs fixes`")).toBe(true);
-    expect(body).toContain("## 📋 Review\n\nTwo issues found in the diff.");
-    expect(body).toContain("### Findings");
-    expect(body).toContain("#### 🟠 Fractional expiry comparison");
-    expect(body).toContain("- **Evidence**: `Fractional expiry comparison` body.");
-    expect(body).toContain("- **Location**: `src/auth.ts:21`");
-    expect(body).toContain("- **Category**: bug");
-    expect(body).toContain("- **Merge class**: should-fix");
+    expect(body).not.toContain("## 📋 Review");
+    expect(body).toContain("## ⚠️ Verdict: `needs fixes`\n\nTwo issues found in the diff.\n\n### Findings");
+    expect(body).toContain("#### 🟠 `src/auth.ts:21` — Fractional expiry comparison");
+    expect(body).toContain("- **Why**: `Fractional expiry comparison` body. (`bug`)");
+    expect(body).toBe(renderReviewMarkdown(output));
   });
 
   test("a finding's suggestion fence renders only in the inline path, never in the summary", () => {
@@ -182,9 +180,57 @@ describe("buildReviewBody", () => {
     expect(body).toContain("Before the fence.");
     expect(body).toContain("After the fence.");
     expect(fenced.findings[0]!.body).toBe(stored.findings[0]!.body);
-    expect(buildReviewBody(output)).toBe(
-      "## \u26a0\ufe0f Verdict: \u0060needs fixes\u0060\n\n## \ud83d\udccb Review\n\nTwo issues found in the diff.\n\n### Findings\n\n#### \ud83d\udfe0 Fractional expiry comparison\n\n- **Evidence**: \u0060Fractional expiry comparison\u0060 body.\n- **Location**: \u0060src/auth.ts:21\u0060\n- **Category**: bug\n- **Merge class**: should-fix",
+    expect(buildReviewBody(output)).toBe(renderReviewMarkdown(output));
+  });
+
+  test("suggestion fences inside finding.fix are dropped like summary_md and finding.body", () => {
+    const bt = "```";
+    const fenced: ReviewOutput = {
+      ...output,
+      findings: [
+        {
+          ...finding("should-fix", "Fractional expiry comparison"),
+          fix: "Apply this.\n\n" + bt + "suggestion\nfixed code here\n" + bt + "\n\nDone.",
+        },
+      ],
+    };
+    const stored = JSON.parse(JSON.stringify(fenced)) as ReviewOutput;
+    const body = buildReviewBody(fenced);
+    expect(body).not.toContain(bt + "suggestion");
+    expect(body).not.toContain("fixed code here");
+    expect(body).toContain("- **Fix**:");
+    expect(body).toContain("Apply this.");
+    expect(body).toContain("Done.");
+    expect(fenced.findings[0]!.fix).toBe(stored.findings[0]!.fix);
+  });
+
+  test("REVIEW_EMOJI.nit is the Gate Card V1 neutral circle", () => {
+    expect(REVIEW_EMOJI.nit).toBe("\u26AA");
+  });
+
+  test("render options propagate round, headSha, gateFloor and emptyFindingsText", () => {
+    const body = buildReviewBody(
+      {
+        ...output,
+        findings: [],
+        tally: {
+          verdict: "needs fixes",
+          scorePct: 45,
+          tally: { mustFix: 0, shouldFix: 2, nit: 1 },
+          chatHeader: "unused here",
+        },
+      },
+      0,
+      undefined,
+      REVIEW_BODY_LIMIT,
+      null,
+      undefined,
+      null,
+      { round: 2, headSha: "0123456789abcdef", gateFloor: 60, emptyFindingsText: "No findings here." },
     );
+    expect(body).toContain("## ⚠️ Verdict: `needs fixes` · 45 / 100\n\nRound 2 · `0123456` · Gate 60");
+    expect(body).toContain("| 🔴 Must-fix | 🟠 Should-fix | 🟡 May-fix | ⚪ Nit |");
+    expect(body).toContain("### Findings\n\nNo findings here.");
   });
 
   test("an unclosed suggestion fence at the summary budget cannot swallow a following finding (qc re-check)", () => {
@@ -223,7 +269,7 @@ describe("buildReviewBody", () => {
       },
     });
     expect(body.match(/Verdict:/g)).toHaveLength(1);
-    expect(body.match(/Score 45%/g)).toHaveLength(1);
+    expect(body.match(/45 \/ 100/g)).toHaveLength(1);
     expect(body.match(/^#### .*Unbounded loop$/gm)).toHaveLength(1);
     expect(body.match(/^#### .*Naming$/gm)).toHaveLength(1);
     expect(body).not.toContain("**Tally:**");
@@ -248,11 +294,10 @@ describe("buildReviewBody", () => {
         chatHeader: "unused here",
       },
     });
-    expect(withTally).toContain("## ⚠️ Verdict: `needs fixes` · Score 45% (fail)");
-    expect(withTally).toContain("| Findings | Count |");
-    expect(withTally).toContain("| 🟠 should-fix | 2 |");
-    expect(withTally).toContain("| 🔵 nit | 1 |");
-    expect(buildReviewBody(output)).not.toContain("| Findings | Count |");
+    expect(withTally).toContain("## ⚠️ Verdict: `needs fixes` · 45 / 100");
+    expect(withTally).toContain("| 🔴 Must-fix | 🟠 Should-fix | 🟡 May-fix | ⚪ Nit |");
+    expect(withTally).toContain("| 0 | **2** | 0 | **1** |");
+    expect(buildReviewBody(output)).not.toContain("| 🔴 Must-fix |");
   });
 
   test("finding blocks keep the envelope's order, never re-sorted by merge class", () => {
@@ -264,9 +309,10 @@ describe("buildReviewBody", () => {
     expect(body.indexOf("Second by impact")).toBeGreaterThan(body.indexOf("First by impact"));
   });
 
-  test("no summary_md → the bare `## 📋 Review` heading, never a fabricated summary", () => {
+  test("no summary_md → the verdict head flows straight into `### Findings`, never a fabricated summary", () => {
     const body = buildReviewBody({ ...output, summary_md: undefined });
-    expect(body).toContain("## 📋 Review\n\n### Findings");
+    expect(body).toContain("## ⚠️ Verdict: `needs fixes`\n\n### Findings");
+    expect(body).not.toContain("## 📋 Review");
   });
 
   test("carries NO line-comment fields (overall review body only)", () => {
@@ -277,10 +323,10 @@ describe("buildReviewBody", () => {
     expect(body).not.toContain('"line"');
   });
 
-  test("empty findings → no findings section, the Review heading still present", () => {
+  test("empty findings → the always-present `### Findings` section carries the engine's empty text", () => {
     const body = buildReviewBody({ ...output, findings: [] });
-    expect(body).toContain("## 📋 Review");
-    expect(body).not.toContain("### Findings");
+    expect(body).not.toContain("## 📋 Review");
+    expect(body).toContain("### Findings\n\nNo open findings — all prior items are resolved.");
   });
 
   test("omitted-findings count renders as a footer after the engine body (B4)", () => {
@@ -455,7 +501,7 @@ describe("buildReviewBody", () => {
     expect(body.match(/^cause:/gm)).toHaveLength(1);
     expect(body.match(/^unscanned:/gm)).toHaveLength(1);
     expect(body.indexOf("Verdict: `incomplete`")).toBeLessThan(body.indexOf("cause: runner timed out"));
-    expect(body.indexOf("cause: runner timed out")).toBeLessThan(body.indexOf("## 📋 Review"));
+    expect(body.indexOf("cause: runner timed out")).toBeLessThan(body.indexOf("### Findings"));
   });
 
   test("other verdicts never gain the fact pair", () => {
@@ -472,7 +518,7 @@ describe("buildReviewBody", () => {
     expect(body).toContain(narrative);
     expect(body.match(/^cause: /gm)).toHaveLength(1);
     expect(body.match(/^unscanned: /gm)).toHaveLength(1);
-    expect(body.indexOf("cause: runner timed out")).toBeGreaterThan(body.indexOf("## 📋 Review"));
+    expect(body.indexOf("cause: runner timed out")).toBeGreaterThan(body.indexOf("Verdict: `needs fixes`"));
   });
 });
 
@@ -827,11 +873,11 @@ describe("report sections (mstar.report/v1 side document)", () => {
       { report, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" },
     );
     const order = [
-      "## 📋 Review",
+      "## ⚠️ Verdict: `needs fixes`",
       "**What this PR does**",
       "Two issues found.",
       "### Findings",
-      "#### 🟠 Fractional expiry",
+      "#### 🟠 `src/auth.ts:21` — Fractional expiry",
       "<summary>Revalidated findings</summary>",
       "### Linked-issue AC",
       "### ✅ Verified",
@@ -856,11 +902,12 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(body).toContain("`````md\n" + plan + "\n`````");
   });
 
-  test("a zero-finding envelope: the revalidated table self-adds the empty `### Findings`", () => {
+  test("a zero-finding envelope: the engine's `### Findings` stays before the revalidated table, exactly once", () => {
     const output: ReviewOutput = { schema: "mstar.review/v1", verdict: "ship it", findings: [] };
-    expect(renderReviewMarkdown(output)).not.toContain("### Findings");
+    expect(renderReviewMarkdown(output)).toContain("### Findings");
     const body = buildReviewBody(output, 0, { report, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" });
     expect(body).toContain("<summary>Revalidated findings</summary>");
+    expect(body.match(/^### Findings$/gm)).toHaveLength(1);
     expect(body.indexOf("### Findings")).toBeLessThan(body.indexOf("<summary>Revalidated findings</summary>"));
     expect(body).toContain("### Linked-issue AC");
   });
@@ -900,9 +947,8 @@ describe("report sections (mstar.report/v1 side document)", () => {
     const headings = body.split("\n").filter((line) => /^#{2,4} /.test(line));
     expect(headings).toEqual([
       "## ⚠️ Verdict: `needs fixes`",
-      "## 📋 Review",
       "### Findings",
-      "#### 🟠 Fractional expiry",
+      "#### 🟠 `src/auth.ts:21` — Fractional expiry",
       "### Linked-issue AC",
       "### ✅ Verified",
       "### 🗑️ Considered & rejected",
@@ -924,7 +970,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
     const headings = body.split("\n").filter((line) => /^ {0,3}#{1,6} /.test(line));
     expect(headings).toEqual([
       "## ✅ Verdict: `ship it`",
-      "## 📋 Review",
       "### Findings",
       "### Linked-issue AC",
       "### ✅ Verified",
@@ -944,7 +989,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
     );
     expect(body).toContain("\\## 📋 Review");
     expect(body).toContain("\\---");
-    expect(body.split("\n").filter((line) => line === "## 📋 Review")).toHaveLength(1);
+    expect(body.split("\n").filter((line) => line === "## 📋 Review")).toHaveLength(0);
     expect(body).toContain("**What this PR does**: Adds an expiry guard");
   });
 
@@ -1058,7 +1103,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
       expect(body.split("\n").filter((line) => /^ {0,3}([-=]+[ \t]*$|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/.test(line))).toHaveLength(0);
       expect(body.split("\n").filter((line) => /^ {0,3}#{1,6} /.test(line))).toEqual([
         "## ✅ Verdict: `ship it`",
-        "## 📋 Review",
         "### Findings",
         "### Linked-issue AC",
         "### ✅ Verified",
@@ -1096,7 +1140,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
       expect(body.split("\n").filter((line) => /^ {0,3}([|>]|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/.test(line))).toHaveLength(0);
       expect(body.split("\n").filter((line) => /^ {0,3}#{1,6} /.test(line))).toEqual([
         "## ✅ Verdict: `ship it`",
-        "## 📋 Review",
         "### Findings",
         "### Linked-issue AC",
         "### ✅ Verified",
@@ -1122,7 +1165,6 @@ describe("report sections (mstar.report/v1 side document)", () => {
       expect(body.split("\n").filter((line) => /^ {0,3}[-=]+\s*$/.test(line))).toHaveLength(0);
       expect(body.split("\n").filter((line) => /^#{2,4} /.test(line))).toEqual([
         "## ✅ Verdict: `ship it`",
-        "## 📋 Review",
         "### Findings",
         "### Linked-issue AC",
         "### ✅ Verified",
@@ -1143,7 +1185,8 @@ describe("report sections (mstar.report/v1 side document)", () => {
         { report, revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>" },
       );
       expect(body.startsWith("## ✅ Verdict: `ship it`")).toBe(true);
-      expect(body.indexOf("**What this PR does**")).toBeGreaterThan(body.indexOf("## 📋 Review"));
+      expect(body.indexOf("**What this PR does**")).toBeGreaterThan(body.indexOf("## ✅ Verdict: `ship it`"));
+      expect(body.indexOf("**What this PR does**")).toBeLessThan(body.indexOf("### Findings"));
       expect(body).toContain("### Linked-issue AC");
       expect(warns).toEqual([]);
     } finally {
@@ -1215,6 +1258,27 @@ describe("report sections (mstar.report/v1 side document)", () => {
       sinceSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     });
     expect(body).toContain("Review 4 · commit 0123456 · since bbbbbbb");
+  });
+
+  test("buildPreparedReviewBody propagates round, headSha, gateFloor and emptyFindingsText into the Gate Card head", () => {
+    const headSha = "0123456789abcdef0123456789abcdef01234567";
+    const publicationMarker = buildPublicationMarker({
+      publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      headSha,
+      kind: "review",
+    });
+    const body = buildPreparedReviewBody({
+      output: { schema: "mstar.review/v1", verdict: "ship it" as const, findings: [] },
+      omittedFindings: 0,
+      round: 5,
+      headSha,
+      publicationMarker,
+      gateFloor: 60,
+      emptyFindingsText: "Nothing to report.",
+    });
+    expect(body).toContain("## ✅ Verdict: `ship it`\n\nRound 5 · `0123456` · Gate 60");
+    expect(body).toContain("### Findings\n\nNothing to report.");
+    expect(body).not.toContain("## 📋 Review");
   });
 });
 
@@ -1440,7 +1504,6 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
       },
     });
     expect(body.length).toBeLessThanOrEqual(REVIEW_BODY_LIMIT);
-    expect(body).toContain("…");
     expect(body).toContain("*(+3 more findings omitted)*");
     expect(body).toContain("<summary>Revalidated findings</summary>");
     for (const heading of reportTailHeadings) expect(body).toContain(heading);
