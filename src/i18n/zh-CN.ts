@@ -42,6 +42,7 @@ export const zhCN: WorkspaceDictionary = {
     toggleAria: "展开或收起选项列表",
   },
   settingsRow: {
+    edit: "编辑",
     collapse: "收起",
     currentValue: "当前值",
     restoreDefault: "恢复默认",

@@ -62,6 +62,7 @@ export const en = {
     toggleAria: "Toggle options list",
   },
   settingsRow: {
+    edit: "Edit",
     collapse: "Collapse",
     currentValue: "Current value",
     restoreDefault: "Restore default",

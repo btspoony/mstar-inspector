@@ -341,7 +341,7 @@ export function SettingsRow({
             title={editTitle}
             onClick={editing ? cancelEdit : startEdit}
           >
-            {editing ? (collapseLabel ?? t(locale, "settingsRow.collapse")) : t(locale, "common.edit")}
+            {editing ? (collapseLabel ?? t(locale, "settingsRow.collapse")) : t(locale, "settingsRow.edit")}
           </Button>
         ) : null}
         {onRestore !== undefined ? (

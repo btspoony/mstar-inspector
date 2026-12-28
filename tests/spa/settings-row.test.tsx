@@ -312,7 +312,7 @@ describe("SettingsRow", () => {
     }
   });
 
-  test("zh-CN uses the common 修改/取消/保存 labels", async () => {
+  test("zh-CN uses the 编辑/取消/保存 labels", async () => {
     const row = await mountRow(
       {
         onSave: async () => ({ ok: true, message: "工作区名称已更新。" }),
@@ -321,8 +321,8 @@ describe("SettingsRow", () => {
     );
     try {
       const { container, win } = row;
-      expect(button(container, "修改")).toBeDefined();
-      await click(win, button(container, "修改"));
+      expect(button(container, "编辑")).toBeDefined();
+      await click(win, button(container, "编辑"));
       expect(button(container, "取消")).toBeDefined();
       expect(button(container, "保存")).toBeDefined();
       expect(container.textContent).not.toContain("保存名称");

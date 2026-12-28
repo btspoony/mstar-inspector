@@ -366,7 +366,7 @@ describe("workspace configuration", () => {
     }
   });
 
-  test("zh-CN renders the inline edit with common 修改/取消/保存 labels and no verb+noun save label", async () => {
+  test("zh-CN renders the inline edit with 编辑/取消/保存 labels and no verb+noun save label", async () => {
     const fetchStub = stubFetch();
     const page = await mountPage({ locale: "zh_CN" });
     try {
@@ -381,7 +381,7 @@ describe("workspace configuration", () => {
       expect(text).not.toContain("审查并发");
       expect(text).not.toContain("多推策略");
       expect(text).not.toContain("连推防抖");
-      await click(win, button(container, "修改"));
+      await click(win, button(container, "编辑"));
       expect(nameInput(container)?.value).toBe("Acme");
       expect(button(container, "取消")).toBeDefined();
       expect(button(container, "保存")).toBeDefined();

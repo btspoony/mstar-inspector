@@ -749,7 +749,7 @@ describe("single-value review configuration UX (shared contract)", () => {
           expect(readSpaRowValue(row!, "zh_CN"), `${id}/${key} current value`).toBe(
             expectedRowValueText(key, scenario, "zh_CN"),
           );
-          const edit = view.rowButton(key, t("zh_CN", "common.edit" as DictionaryKey));
+          const edit = view.rowButton(key, t("zh_CN", "settingsRow.edit" as DictionaryKey));
           if (scenario.expected.editable.includes(key)) {
             expect(edit?.hasAttribute("disabled"), `edit ${key}`).toBe(false);
           } else {

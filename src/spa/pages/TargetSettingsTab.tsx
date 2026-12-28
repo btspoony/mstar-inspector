@@ -217,7 +217,7 @@ function RepositorySettingRow({
     !isRepository && settingKey === "paused"
       ? "targets.settings.pausedDescShared"
       : SETTING_DESC_KEYS[settingKey];
-  const editLabel = t(locale, "common.edit");
+  const editLabel = t(locale, "settingsRow.edit");
   const collapseLabel = t(locale, "targets.settings.collapse");
   const restoreLabel = t(locale, "targets.settings.restore");
   return (
