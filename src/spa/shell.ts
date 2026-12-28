@@ -4,7 +4,7 @@ import type { SpaBoot } from "./boot";
 import { matchSpaRoute, workspaceRefOf, type SpaPageId } from "./routes";
 import { pullRequestRefOf, type PullRequestRow } from "./pages/data";
 
-export const BREADCRUMB_LABELS_EVENT = "mstar:breadcrumb-labels";
+export { BREADCRUMB_LABELS_EVENT } from "./pages/data";
 
 export type BreadcrumbEntityLabels = {
   repoLabel?: string | null;

@@ -3641,6 +3641,8 @@ function isSandboxImageList(value: unknown): value is Array<{ id: string; enable
  * field by field like {@link parseSettings} — a payload that cannot round-trip
  * fails the parse instead of rendering a control the server would refuse.
  */
+export const BREADCRUMB_LABELS_EVENT = "mstar:breadcrumb-labels";
+
 export function parseBotSettings(data: unknown): BotSettingsPayload | null {
   if (!isRecord(data)) return null;
   if (!isRecord(data.app)) return null;
@@ -3701,6 +3703,17 @@ export function parseBotSettings(data: unknown): BotSettingsPayload | null {
       data.client_secret_github_app_id <= 0)
   ) {
     return null;
+  }
+  if (typeof window !== "undefined" && typeof window.CustomEvent === "function") {
+    const rawLabel = (typeof app.name === "string" ? app.name : null) ?? app.github_name ?? app.github_slug;
+    const botLabel = rawLabel?.trim() ?? "";
+    if (app.id.trim() !== "" && botLabel !== "") {
+      window.dispatchEvent(
+        new window.CustomEvent(BREADCRUMB_LABELS_EVENT, {
+          detail: { botId: app.id, botLabel },
+        }),
+      );
+    }
   }
   return {
     ...(data as BotSettingsPayload),

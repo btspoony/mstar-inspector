@@ -130,6 +130,29 @@ export function CommandPalette({
     }
   }
 
+  function onOptionKeyDown(event: ReactKeyboardEvent<HTMLDivElement>, index: number): void {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (visible.length === 0) return;
+      const next = event.key === "ArrowDown"
+        ? (index + 1) % visible.length
+        : (index - 1 + visible.length) % visible.length;
+      setActiveIndex(next);
+      listRef.current?.querySelectorAll<HTMLElement>('[data-slot="command-palette-option"]')[next]?.focus();
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      if (event.nativeEvent.isComposing) return;
+      event.preventDefault();
+      execute(index);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setOpen(false);
+    }
+  }
+
   function onInputKeyDown(event: ReactKeyboardEvent<HTMLInputElement>): void {
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -221,10 +244,15 @@ export function CommandPalette({
                     id={optionDomId(item)}
                     role="option"
                     aria-selected={active}
+                    tabIndex={active ? 0 : -1}
                     data-active={active ? "true" : undefined}
                     data-slot="command-palette-option"
                     onMouseDown={(event) => event.preventDefault()}
                     onMouseEnter={() => setActiveIndex(index)}
+                    onFocus={() => {
+                      if (index !== selectedIndex) setActiveIndex(index);
+                    }}
+                    onKeyDown={(event) => onOptionKeyDown(event, index)}
                     onClick={() => execute(index)}
                     className={`flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left text-sm ${
                       active
@@ -242,6 +270,8 @@ export function CommandPalette({
           {!hasCachedPrs ? (
             <div
               data-slot="command-palette-pr-empty"
+              role="status"
+              aria-live="polite"
               className="border-t border-(--border-subtle) px-3 py-2 text-xs text-(--text-faint)"
             >
               {t(locale, "nav.commandPalettePrEmpty")}

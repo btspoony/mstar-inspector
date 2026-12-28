@@ -299,6 +299,10 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     problems.push(
                       `375px workspace name illegible: text=${nameText} w=${nameRect?.width} h=${nameRect?.height}`,
                     );
+                  } else if (workspaceName.scrollWidth > workspaceName.clientWidth + 1) {
+                    problems.push(
+                      `375px workspace name truncated: sw=${workspaceName.scrollWidth} cw=${workspaceName.clientWidth} text=${nameText}`,
+                    );
                   }
                 }
                 if (group.startsWith("pr-detail")) {
@@ -402,7 +406,11 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
               }
             }
           } finally {
-            await page.close();
+            try {
+              if (!page.isClosed()) await page.close();
+            } catch {
+              // Browser connection already gone under concurrent full-suite runs.
+            }
           }
         }),
       );

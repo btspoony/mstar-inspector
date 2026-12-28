@@ -118,9 +118,15 @@ export function WorkspaceSwitcher({
             variant="outline"
             size="sm"
             title={current?.name ?? model.label}
-            className="w-full max-w-full min-w-0 shrink overflow-hidden"
+            className="h-auto min-h-(--control-h-sm) w-full max-w-full min-w-0 shrink whitespace-normal py-1"
           >
-            <span data-slot="workspace-switcher-name" className="min-w-0 flex-1 truncate text-left">{current?.name ?? model.label}</span>
+            <span
+              data-slot="workspace-switcher-name"
+              title={current?.name ?? model.label}
+              className="min-w-0 flex-1 break-words text-left text-xs leading-tight sm:text-sm"
+            >
+              {current?.name ?? model.label}
+            </span>
             {plan === undefined ? null : (
               <span className="hidden shrink-0 rounded-full border border-(--tone-accent-border) px-1.5 text-xs text-(--tone-accent-fg) sm:inline-flex">
                 {planPillLabel(locale, currentMembership?.planId ?? "", plan)}

@@ -5,6 +5,7 @@ import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { Layout } from "../../src/spa/Layout";
+import { BotDetailPage } from "../../src/spa/pages/BotDetailPage";
 import { AccountMenu } from "../../src/spa/components/AccountMenu";
 import { CommandPalette } from "../../src/spa/components/CommandPalette";
 import { cachedApiJson, clearQueryCache, retainedPayloadCount } from "../../src/spa/query-cache";
@@ -86,6 +87,27 @@ function keydown(win: Window, target: Dispatchable, key: string, init: Record<st
   const event = new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init } as never);
   return act(async () => {
     target.dispatchEvent(event as never);
+  });
+}
+
+// happy-dom does not implement native Tab traversal; step along the dialog's
+// tabbable DOM order when (and only when) no trap handler prevented default.
+function pressTab(win: Window, shiftKey = false): Promise<void> {
+  return act(async () => {
+    const dialog = document.querySelector('[data-slot="command-palette-dialog"]');
+    const active = document.activeElement as HTMLElement | null;
+    if (dialog === null || active === null) throw new Error("palette dialog must be open with focus inside");
+    const event = new win.KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+    (active as unknown as Dispatchable).dispatchEvent(event as never);
+    if (event.defaultPrevented) return;
+    const stops = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => el.tabIndex >= 0);
+    const current = stops.indexOf(active);
+    const next = (current + (shiftKey ? -1 : 1) + stops.length) % stops.length;
+    stops[next]?.focus();
   });
 }
 
@@ -226,6 +248,62 @@ describe("Task 2 shell, breadcrumb labels and 375px switcher", () => {
     expect(fetchCalls.filter((href) => href.includes("/api/review-bots"))).toHaveLength(0);
   });
 
+  test("real BotDetailPage /bot parse updates Layout breadcrumb with zero extra requests", async () => {
+    const botId = "app_dash_primary";
+    const pathname = `/dashboard/acme/bots/${botId}`;
+    const body = {
+      can_manage: true,
+      owned: true,
+      archived: false,
+      app: {
+        github_app_id: null,
+        id: botId,
+        name: "Dawn Brass Primary",
+        description: null,
+        status: null,
+        scope: "owned",
+        sandbox_image_id: "omp",
+        multiplier: 1,
+        monthly_rp: null,
+        last_webhook_at: null,
+        github_name: null,
+        github_slug: null,
+        github_description: null,
+        github_html_url: null,
+        github_avatar_url: null,
+        github_metadata_synced_at: null,
+      },
+      installations: [],
+      keys: [],
+      model_chain: null,
+      model_roles: {},
+      model_chains: [],
+      custom_providers: [],
+      configured_providers: [],
+      provider_catalog_version: "fixture-catalog",
+      provider_eligibility: {},
+      model_role_ids: [],
+      custom_provider_api_ids: [],
+      sandbox_images: [{ id: "omp", enabled: true }],
+    };
+    const { win, fetchCalls } = await mountNode(
+      createElement(Layout, {
+        boot: baseBoot({ locale: "en" }),
+        pathname,
+        flash: null,
+        children: createElement(BotDetailPage, { boot: baseBoot({ locale: "en" }), botId }),
+      }),
+      `http://localhost${pathname}`,
+      {
+        fetchBody: (href) => (href.endsWith(`/api/review-bots/${botId}/bot`) ? body : {}),
+      },
+    );
+    const current = () => win.document.querySelector('[data-slot="topbar-breadcrumb"] [aria-current="page"]');
+    expect(current()?.textContent).toBe("Dawn Brass Primary");
+    expect(fetchCalls.filter((href) => href.endsWith(`/api/review-bots/${botId}/bot`))).toHaveLength(1);
+    expect(fetchCalls.filter((href) => href.endsWith("/api/review-bots"))).toHaveLength(0);
+  });
+
   test("375px switcher keeps the workspace name visible and hides the trigger plan chip", async () => {
     const { win } = await mountNode(
       createElement(Layout, { boot: baseBoot(), pathname: "/dashboard/acme/repos", flash: null, children: createElement("p", null, "body") }),
@@ -236,7 +314,9 @@ describe("Task 2 shell, breadcrumb labels and 375px switcher", () => {
     const trigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
     const nameNode = trigger?.querySelector('[data-slot="workspace-switcher-name"]');
     expect(nameNode?.textContent).toBe("Atelier Synth Engineering");
-    expect(nameNode?.className).toContain("truncate");
+    expect(nameNode?.getAttribute("title")).toBe("Atelier Synth Engineering");
+    expect(nameNode?.className).not.toContain("truncate");
+    expect(nameNode?.className).toContain("break-words");
     expect(nameNode?.className).not.toContain("hidden");
     const planChip = [...(trigger?.querySelectorAll("span") ?? [])].find(
       (node) => node.textContent === t("zh_CN", "nav.planPro"),
@@ -501,6 +581,8 @@ describe("CommandPalette", () => {
     expect(input).not.toBeNull();
     const hint = () => view.win.document.querySelector('[data-slot="command-palette-pr-empty"]');
     expect(hint()?.textContent).toBe(t("en", "nav.commandPalettePrEmpty"));
+    expect(hint()?.getAttribute("role")).toBe("status");
+    expect(hint()?.getAttribute("aria-live")).toBe("polite");
     expect(view.fetchCalls.filter((href) => href.includes("pull-requests"))).toHaveLength(0);
 
     await act(async () => {
@@ -517,5 +599,69 @@ describe("CommandPalette", () => {
     await settle(2);
     expect(hint()?.textContent).toBe(t("zh_CN", "nav.commandPalettePrEmpty"));
     expect(view.fetchCalls.filter((href) => href.includes("pull-requests"))).toHaveLength(0);
+  });
+
+  test("options use roving tabindex: Tab/Shift+Tab reach options, arrows move focus, Enter/Space activate, Esc closes", async () => {
+    const view = await mountPalette();
+    await keydown(view.win, view.win, "k", { metaKey: true });
+    await settle(4);
+    expect(document.activeElement).toBe(view.input());
+    const checkRoving = () => {
+      const opts = view.options();
+      const activeTabbable = opts.filter((node) => node.getAttribute("tabindex") === "0");
+      expect(activeTabbable).toHaveLength(1);
+      for (const node of opts) {
+        expect(node.getAttribute("tabindex")).toBe(
+          node.getAttribute("aria-selected") === "true" ? "0" : "-1",
+        );
+      }
+    };
+    checkRoving();
+
+    // Tab from combobox input reaches the active option (native / Radix path).
+    await pressTab(view.win);
+    expect(document.activeElement).toBe(view.options()[0] as unknown as Element);
+
+    // ArrowDown on the focused option moves focus and aria-activedescendant together.
+    await keydown(view.win, view.options()[0]!, "ArrowDown");
+    expect(view.options()[1]?.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(view.options()[1] as unknown as Element);
+    expect(view.input()?.getAttribute("aria-activedescendant")).toBe(view.options()[1]?.id ?? null);
+    checkRoving();
+
+    // Shift+Tab from the active option returns to the combobox input; Tab returns to that same active option.
+    await pressTab(view.win, true);
+    expect(document.activeElement).toBe(view.input());
+    await pressTab(view.win);
+    expect(document.activeElement).toBe(view.options()[1] as unknown as Element);
+    checkRoving();
+
+    // Escape from a focused option closes the dialog.
+    await keydown(view.win, view.options()[1]!, "Escape");
+    await settle(4);
+    expect(view.dialog()).toBeNull();
+
+    // Space on a focused option activates its action and closes the dialog.
+    await keydown(view.win, view.win, "k", { ctrlKey: true });
+    await settle(4);
+    await view.typeQuery("Theme:");
+    expect(view.options()).toHaveLength(1);
+    await pressTab(view.win);
+    expect(document.activeElement).toBe(view.options()[0] as unknown as Element);
+    await keydown(view.win, view.options()[0]!, " ");
+    await settle(4);
+    expect(view.themeCalls).toEqual(["light"]);
+    expect(view.dialog()).toBeNull();
+
+    // Enter on a focused option likewise activates its action.
+    await keydown(view.win, view.win, "k", { metaKey: true });
+    await settle(4);
+    await view.typeQuery("Language:");
+    expect(view.options()).toHaveLength(1);
+    await pressTab(view.win);
+    await keydown(view.win, view.options()[0]!, "Enter");
+    await settle(4);
+    expect(view.localeCalls).toBe(1);
+    expect(view.dialog()).toBeNull();
   });
 });
