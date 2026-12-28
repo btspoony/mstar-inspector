@@ -5,6 +5,7 @@ import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
 import type { SpaBoot } from "../../src/spa/boot";
 import { WorkspaceSettingsPage } from "../../src/spa/pages/WorkspaceSettingsPage";
+import { WorkspaceRerunBadgeRow } from "../../src/spa/pages/WorkspaceRerunBadgeRow";
 import { installDom } from "./dom";
 
 const PATH = "/dashboard/ws_acme/settings?tab=configuration";
@@ -98,6 +99,11 @@ async function click(win: Window, node: Element | null | undefined): Promise<voi
   await flush();
 }
 
+async function openPolicyEditor(win: Window, row: Element | null | undefined): Promise<void> {
+  const edit = row?.querySelector('[data-slot="settings-row-edit"]');
+  await click(win, edit);
+}
+
 async function mountConfig(options: {
   locale?: SpaBoot["locale"];
   memberships?: NonNullable<SpaBoot["memberships"]>;
@@ -138,7 +144,7 @@ async function mountConfig(options: {
 }
 
 describe("workspace bot-PR policy row", () => {
-  test("owner and admin see the row without common.edit; member does not see or fetch it", async () => {
+  test("owner and admin see a summary row with edit affordance; member does not see or fetch it", async () => {
     for (const role of ["owner", "admin"] as const) {
       const fetchStub = stubFetch();
       const page = await mountConfig({
@@ -152,7 +158,8 @@ describe("workspace bot-PR policy row", () => {
         const editButtons = [...(row?.querySelectorAll("button") ?? [])].filter(
           (node) => node.textContent?.trim() === t("en", "common.edit"),
         );
-        expect(editButtons).toEqual([]);
+        expect(editButtons).toHaveLength(1);
+        expect(row?.querySelector("form")).toBeNull();
         expect(
           fetchStub.calls.filter((call) => call.url === "/dashboard/ws_acme/api/settings/bot-pr-policy"),
         ).toHaveLength(1);
@@ -175,7 +182,7 @@ describe("workspace bot-PR policy row", () => {
     }
   });
 
-  test("loads stored policy and shows allowlist only when mode is allow_list", async () => {
+  test("loads stored policy as a summary and shows allowlist only when mode is allow_list", async () => {
     const fetchStub = stubFetch((call) =>
       call.url.endsWith("/api/settings/bot-pr-policy")
         ? json({ mode: "allow_list", allowlist: ["dependabot", "renovate"] })
@@ -183,6 +190,10 @@ describe("workspace bot-PR policy row", () => {
     );
     const page = await mountConfig();
     try {
+      expect(page.modeSelect()).toBeNull();
+      expect(page.allowlist()).toBeNull();
+      expect(page.row()?.querySelector('[data-slot="settings-row-value"]')?.textContent).toContain("dependabot");
+      await openPolicyEditor(page.win, page.row());
       expect(page.modeSelect()?.value).toBe("allow_list");
       expect(page.allowlist()?.value).toBe("dependabot\nrenovate");
       expect(page.row()?.textContent).toContain(
@@ -211,6 +222,7 @@ describe("workspace bot-PR policy row", () => {
     const fetchStub = stubFetch();
     const page = await mountConfig();
     try {
+      await openPolicyEditor(page.win, page.row());
       await changeSelect(page.win, page.modeSelect(), "allow_list");
 
       await typeTextarea(page.win, page.allowlist(), "bad_bot!");
@@ -251,6 +263,7 @@ describe("workspace bot-PR policy row", () => {
     });
     const page = await mountConfig();
     try {
+      await openPolicyEditor(page.win, page.row());
       await changeSelect(page.win, page.modeSelect(), "allow_list");
       await typeTextarea(
         page.win,
@@ -259,7 +272,7 @@ describe("workspace bot-PR policy row", () => {
       );
       expect(page.saveButton()?.disabled).toBe(false);
 
-      await submit(page.win, page.row()?.querySelector("form") ?? null);
+      await submit(page.win, page.row()?.querySelector('[data-slot="settings-row-editor"]') ?? null);
 
       expect(fetchStub.calls.filter((call) => call.method === "PUT")).toEqual([
         {
@@ -268,8 +281,8 @@ describe("workspace bot-PR policy row", () => {
           body: JSON.stringify({ mode: "allow_list", allowlist: ["dependabot", "renovate"] }),
         },
       ]);
-      expect(page.allowlist()?.value).toBe("dependabot\nrenovate");
-      expect(page.saveButton()?.disabled).toBe(true);
+      expect(page.allowlist()).toBeNull();
+      expect(page.row()?.querySelector('[data-slot="settings-row-value"]')?.textContent).toContain("dependabot");
       expect(page.row()?.querySelector('[role="status"]')?.textContent).toBe(
         t("en", "workspace.botPrPolicySaved"),
       );
@@ -290,6 +303,7 @@ describe("workspace bot-PR policy row", () => {
     });
     const page = await mountConfig();
     try {
+      await openPolicyEditor(page.win, page.row());
       await changeSelect(page.win, page.modeSelect(), "allow_list");
       await typeTextarea(page.win, page.allowlist(), "dependabot[bot]");
       await submit(page.win, page.row()?.querySelector("form") ?? null);
@@ -336,6 +350,7 @@ describe("workspace bot-PR policy row", () => {
       mode = "ok";
       await click(page.win, retry);
       expect(page.row()?.querySelector('[role="alert"]')).toBeNull();
+      await openPolicyEditor(page.win, page.row());
       expect(page.modeSelect()?.value).toBe("all");
     } finally {
       await page.close();
@@ -362,6 +377,8 @@ describe("workspace bot-PR policy row", () => {
     });
     try {
       expect(page.row()?.textContent).toContain(t("zh_CN", "workspace.botPrPolicyHeading"));
+      expect(page.modeSelect()).toBeNull();
+      await openPolicyEditor(page.win, page.row());
       expect(page.modeSelect()?.value).toBe("ignore");
       expect(page.allowlist()).toBeNull();
 
@@ -371,6 +388,7 @@ describe("workspace bot-PR policy row", () => {
       });
       await flush();
 
+      await openPolicyEditor(page.win, page.row());
       expect(page.modeSelect()?.value).toBe("allow_list");
       expect(page.allowlist()?.value).toBe("renovate");
       expect(
@@ -428,6 +446,7 @@ describe("workspace bot-PR policy row", () => {
         fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/bot-pr-policy")),
       ).toHaveLength(1);
 
+      await openPolicyEditor(page.win, page.row());
       await changeSelect(page.win, page.modeSelect(), "allow_list");
       await typeTextarea(page.win, page.allowlist(), "dependabot[bot]");
 
@@ -445,4 +464,95 @@ describe("workspace bot-PR policy row", () => {
       fetchStub.restore();
     }
   });
+
+  test("Escape cancels an open draft and reverts the editor to the baseline", async () => {
+    const fetchStub = stubFetch();
+    const page = await mountConfig();
+    try {
+      await openPolicyEditor(page.win, page.row());
+      await changeSelect(page.win, page.modeSelect(), "allow_list");
+      await typeTextarea(page.win, page.allowlist(), "dependabot[bot]");
+      const editor = page.row()?.querySelector('[data-slot="settings-row-editor"]')!;
+      await act(async () => {
+        editor.querySelector("textarea")!.dispatchEvent(
+          new page.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as never,
+        );
+      });
+      await flush();
+      expect(page.modeSelect()).toBeNull();
+      expect(page.allowlist()).toBeNull();
+      expect(fetchStub.calls.some((call) => call.method === "PUT")).toBe(false);
+
+      await openPolicyEditor(page.win, page.row());
+      expect(page.modeSelect()?.value).toBe("ignore");
+      expect(page.allowlist()).toBeNull();
+    } finally {
+      await page.close();
+      fetchStub.restore();
+    }
+  });
 });
+
+describe("workspace rerun badge SettingsRow", () => {
+  test("shows enabled/disabled summary and saves or cancels the inline toggle", async () => {
+    const puts: string[] = [];
+    const fetchStub = stubFetch((call) => {
+      if (call.url.endsWith("/api/settings/rerun-badge") && call.method === "PUT") {
+        puts.push(call.body);
+        return json({ suppressPublicRepoBadge: JSON.parse(call.body).suppressPublicRepoBadge });
+      }
+      if (call.url.endsWith("/api/settings/rerun-badge") && call.method === "GET") {
+        return json({ suppressPublicRepoBadge: false });
+      }
+      return undefined;
+    });
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings?tab=configuration");
+    const raw = win.document.createElement("div");
+    win.document.body.appendChild(raw);
+    const root = createRoot(raw as unknown as Element);
+    await act(async () =>
+      root.render(createElement(WorkspaceRerunBadgeRow, { locale: "en", workspaceRef: "ws_acme" })),
+    );
+    await flush();
+    const row = () =>
+      (raw as unknown as Element).querySelector('[data-setting="workspace-rerun-badge"]') as Element;
+    const checkbox = () => row().querySelector('input[type="checkbox"]') as HTMLInputElement | null;
+    try {
+      expect(row().getAttribute("data-slot")).toBe("settings-row");
+      expect(row().querySelector('[data-slot="settings-row-value"]')?.textContent).toContain(
+        t("en", "workspace.rerunBadgeStateEnabled"),
+      );
+      expect(checkbox()).toBeNull();
+
+      await click(win, row().querySelector('[data-slot="settings-row-edit"]'));
+      const editorBox = row().querySelector('[data-slot="settings-row-editor"]');
+      expect(editorBox?.className).toContain("bg-(--surface-inset)");
+      expect(checkbox()?.checked).toBe(false);
+      await click(win, checkbox());
+      expect(checkbox()?.checked).toBe(true);
+      await click(win, buttonIn(row(), t("en", "common.cancel")));
+      expect(checkbox()).toBeNull();
+      expect(puts).toEqual([]);
+
+      await click(win, row().querySelector('[data-slot="settings-row-edit"]'));
+      await click(win, checkbox());
+      await click(win, buttonIn(row(), t("en", "common.save")));
+      expect(puts).toEqual([JSON.stringify({ suppressPublicRepoBadge: true })]);
+      expect(checkbox()).toBeNull();
+      expect(row().querySelector('[data-slot="settings-row-value"]')?.textContent).toContain(
+        t("en", "workspace.rerunBadgeStateDisabled"),
+      );
+      expect(row().querySelector('[role="status"]')?.textContent).toBe(t("en", "workspace.rerunBadgeSaved"));
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+      fetchStub.restore();
+    }
+  });
+});
+
+function buttonIn(scope: Element, label: string): HTMLButtonElement | undefined {
+  return [...scope.querySelectorAll("button")].find(
+    (node) => node.textContent?.trim() === label,
+  ) as HTMLButtonElement | undefined;
+}

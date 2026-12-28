@@ -608,6 +608,8 @@ describe("review configuration card contracts against fixture scenarios", () => 
       const rows = [...view.container.querySelectorAll('[data-slot="repo-config-row"]')];
       expect(rows.map((row) => row.getAttribute("data-setting"))).toEqual([...SETTING_KEYS]);
       expect(rows.every((row) => row.getAttribute("data-state") === "shared")).toBe(true);
+      expect(rows.every((row) => row.className.includes("md:grid-cols-"))).toBe(true);
+      expect(view.container.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
       expect(rows.every((row) => !row.className.includes("tone-warn-solid"))).toBe(true);
       expect(view.container.textContent).not.toContain(t("en", "targets.settings.inheritedBadge"));
       expect(view.container.textContent).not.toContain(t("en", "targets.settings.overriddenBadge"));

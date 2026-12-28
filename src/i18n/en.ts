@@ -61,6 +61,12 @@ export const en = {
     noResults: "No matching options",
     toggleAria: "Toggle options list",
   },
+  settingsRow: {
+    collapse: "Collapse",
+    currentValue: "Current value",
+    restoreDefault: "Restore default",
+    loading: "Loading…",
+  },
   common: {
     pageTitle: "{page} — {brand}",
     maintenance: {
@@ -1420,6 +1426,10 @@ export const en = {
     botPrPolicyRetry: "Retry",
     botPrPolicySaved: "Bot PR review policy updated.",
     botPrPolicySaveFailed: "Could not save bot PR review policy — try again.",
+    botPrPolicyAllowlistSummary: "{count} allowlist entries · {preview}",
+    botPrPolicyAllowlistNone: "Allowlist is empty",
+    rerunBadgeStateEnabled: "Enabled",
+    rerunBadgeStateDisabled: "Disabled",
     rerunBadgeHeading: "Public repository rerun badge",
     rerunBadgeDescription:
       "Show a static link in GitHub review comments that opens the rerun confirmation page for this workspace.",
@@ -1998,6 +2008,16 @@ export const en = {
     languageEs: "Español",
     languageFr: "Français",
     languageDe: "Deutsch",
+    customRulesDescription: "Project-specific instructions appended to review prompts.",
+    globsDescription: "Files and directories skipped by review in this scope.",
+    branchesDescription: "Branches or branch patterns included in review.",
+    languageDescription: "Language used for review prose and summaries.",
+    customRulesEmpty: "No custom review rules",
+    customRulesSummaryChars: "{count} characters",
+    globsEmpty: "No ignored paths",
+    globsCount: "{count} path rules",
+    branchesAll: "All branches",
+    branchesCount: "{count} branches",
   },
   manifest: {
     title: "Create GitHub App",

@@ -41,6 +41,12 @@ export const zhCN: WorkspaceDictionary = {
     noResults: "无匹配选项",
     toggleAria: "展开或收起选项列表",
   },
+  settingsRow: {
+    collapse: "收起",
+    currentValue: "当前值",
+    restoreDefault: "恢复默认",
+    loading: "加载中…",
+  },
   common: {
     pageTitle: "{page} — {brand}",
     maintenance: {
@@ -1332,6 +1338,10 @@ export const zhCN: WorkspaceDictionary = {
     botPrPolicyRetry: "重试",
     botPrPolicySaved: "Bot PR 审查策略已更新。",
     botPrPolicySaveFailed: "Bot PR 审查策略保存失败，请重试。",
+    botPrPolicyAllowlistSummary: "白名单 {count} 项 · {preview}",
+    botPrPolicyAllowlistNone: "白名单为空",
+    rerunBadgeStateEnabled: "已启用",
+    rerunBadgeStateDisabled: "已关闭",
     rerunBadgeHeading: "公开仓库重跑徽标",
     rerunBadgeDescription:
       "在 GitHub 审查评论中显示一个静态链接，打开此工作区的重新审查确认页。",
@@ -1852,6 +1862,16 @@ export const zhCN: WorkspaceDictionary = {
     languageEs: "西班牙语",
     languageFr: "法语",
     languageDe: "德语",
+    customRulesDescription: "附加到审查提示词中的项目专属说明。",
+    globsDescription: "当前范围审查时跳过的文件和目录。",
+    branchesDescription: "纳入审查的分支或分支模式。",
+    languageDescription: "审查说明与摘要使用的语言。",
+    customRulesEmpty: "未设置自定义审查规则",
+    customRulesSummaryChars: "{count} 个字符",
+    globsEmpty: "未设置忽略路径",
+    globsCount: "{count} 条忽略规则",
+    branchesAll: "全部分支",
+    branchesCount: "{count} 个分支",
   },
   manifest: {
     title: "创建 GitHub App",

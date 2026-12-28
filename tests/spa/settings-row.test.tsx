@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Window } from "happy-dom";
 import { t } from "../../src/i18n";
@@ -326,6 +326,134 @@ describe("SettingsRow", () => {
       expect(button(container, "取消")).toBeDefined();
       expect(button(container, "保存")).toBeDefined();
       expect(container.textContent).not.toContain("保存名称");
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("custom editor uses a 3-column summary, inset editor surface, Esc stopPropagation, and restore-default", async () => {
+    let restored = 0;
+    let customDraft = "a\nb";
+    const saved: string[] = [];
+    let bubbleCount = 0;
+    const row = await mountRow({
+      value: <span>Custom summary</span>,
+      badge: createElement("span", { "data-slot": "test-badge" }, "Inherited"),
+      onRestore: () => {
+        restored += 1;
+      },
+      restoreLabel: "Restore default",
+      editor: (
+        <textarea
+          id="custom-editor-input"
+          defaultValue={customDraft}
+          onChange={(event) => {
+            customDraft = event.target.value;
+          }}
+        />
+      ),
+      onEditorSave: async () => {
+        saved.push(customDraft);
+        return { ok: true, message: "Custom saved" };
+      },
+    });
+    try {
+      const { container, win } = row;
+      const rootNode = container.querySelector('[data-slot="settings-row"]')!;
+      expect(rootNode.className).toContain("md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto]");
+      expect(container.querySelector('[data-slot="test-badge"]')?.textContent).toBe("Inherited");
+      expect(container.querySelector('[data-slot="settings-row-value"]')?.textContent).toBe("Custom summary");
+      expect(container.querySelector("textarea")).toBeNull();
+
+      const restore = button(container, "Restore default")!;
+      await click(win, restore);
+      expect(restored).toBe(1);
+
+      await click(win, button(container, t("en", "common.edit")));
+      const editorBox = container.querySelector('[data-slot="settings-row-editor"]')!;
+      expect(editorBox).not.toBeNull();
+      expect(editorBox.className).toContain("bg-(--surface-inset)");
+      expect(editorBox.querySelector("textarea")).not.toBeNull();
+
+      win.document.body.addEventListener("keydown", () => {
+        bubbleCount += 1;
+      });
+      await act(async () => {
+        editorBox.querySelector("textarea")!.dispatchEvent(
+          new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event,
+        );
+      });
+      expect(container.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(bubbleCount).toBe(0);
+
+      await click(win, button(container, t("en", "common.edit")));
+      const reopenedDraft = customDraft;
+      expect(container.querySelector("textarea")).not.toBeNull();
+      const form = container.querySelector('[data-slot="settings-row-editor"]')!;
+      await act(async () => {
+        form.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+      });
+      expect(saved).toEqual([reopenedDraft]);
+      expect(container.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toBe("Custom saved");
+    } finally {
+      await row.close();
+    }
+  });
+
+  test("custom onEditorSave failure shows error in the editor; controlled open and external error work", async () => {
+    function ControlledHarness() {
+      const [open, setOpen] = useState(false);
+      return createElement(SettingsRow, {
+        locale: "en",
+        id: "controlled-row",
+        title: "Controlled setting",
+        description: "Controlled description",
+        value: "Stored",
+        editing: open,
+        onEdit: () => setOpen(true),
+        onCancel: () => setOpen(false),
+        error: open ? "External validation message" : null,
+        editor: createElement("input", { id: "controlled-custom-input" }),
+      });
+    }
+    const { win, cleanup } = installDom("http://localhost/dashboard/ws_acme/settings");
+    const raw = win.document.createElement("div");
+    win.document.body.appendChild(raw);
+    const root = createRoot(raw as unknown as Element);
+    const container = raw as unknown as Element;
+    await act(async () => root.render(createElement(ControlledHarness)));
+    try {
+      await click(win, button(container, t("en", "common.edit")));
+      expect(container.querySelector('[data-slot="settings-row-editor"]')).not.toBeNull();
+      expect(container.querySelector('[data-slot="settings-row-editor"] [role="alert"]')?.textContent).toBe(
+        "External validation message",
+      );
+      await click(win, button(container, t("en", "common.cancel")));
+      expect(container.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      cleanup();
+    }
+
+    let fail = true;
+    const row = await mountRow({
+      editor: createElement("input", { id: "async-custom-input" }),
+      onEditorSave: async () =>
+        fail
+          ? { ok: false, message: "Rejected by server" }
+          : { ok: true, message: "Accepted" },
+    });
+    try {
+      await click(row.win, button(row.container, t("en", "common.edit")));
+      await click(row.win, button(row.container, t("en", "common.save")));
+      expect(row.container.querySelector('[data-slot="settings-row-editor"] [role="alert"]')?.textContent).toBe(
+        "Rejected by server",
+      );
+      fail = false;
+      await click(row.win, button(row.container, t("en", "common.save")));
+      expect(row.container.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
+      expect(row.container.querySelector('[role="status"]')?.textContent).toBe("Accepted");
     } finally {
       await row.close();
     }

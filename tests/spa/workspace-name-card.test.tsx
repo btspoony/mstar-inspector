@@ -468,7 +468,7 @@ describe("workspace configuration", () => {
       expect(text).toContain(t("en", "workspace.deleteOwnerOnly"));
       expect(text).not.toContain(t("en", "workspace.nameHeading"));
       expect(nameInput(admin.container)).toBeNull();
-      expect(button(admin.container, t("en", "common.edit"))).toBeUndefined();
+      expect(admin.container.querySelector('[data-setting="workspace-name"]')).toBeNull();
       expect(button(admin.container, t("en", "workspace.deleteButton"))).toBeUndefined();
     } finally {
       await admin.close();

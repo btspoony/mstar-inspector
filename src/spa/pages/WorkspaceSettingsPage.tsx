@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t, type Locale } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
 import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from "@design-system";
 import { ApiError, fetchJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
-import { SettingsRow } from "../components/SettingsRow";
+import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
 import { useActivatedTabs } from "../components/use-activated-tabs";
 import { usePathname } from "../router";
 import { matchSpaRoute, workspaceRefOf } from "../routes";
@@ -160,8 +160,6 @@ function WorkspaceBotPrPolicyRow({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [savedCopy, setSavedCopy] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const aliveRef = useRef(true);
 
@@ -177,8 +175,6 @@ function WorkspaceBotPrPolicyRow({
     const url = `${apiBase()}/api/settings/bot-pr-policy`;
     setLoading(true);
     setLoadFailed(false);
-    setSaveError(null);
-    setSavedCopy(null);
     setBaseline(null);
     void (async () => {
       try {
@@ -216,14 +212,20 @@ function WorkspaceBotPrPolicyRow({
   const saveDisabled =
     loading || saving || loadFailed || baseline === null || !dirty || validationError !== null;
   const loadError = loadFailed ? t(locale, "workspace.botPrPolicyLoadFailed") : null;
-  const shownError = saveError ?? validationError;
   const modeSelectId = "workspace-bot-pr-policy-mode";
   const allowlistId = "workspace-bot-pr-policy-allowlist";
-  const allowlistErrorId = "workspace-bot-pr-policy-allowlist-error";
+  const allowlistErrorId = "workspace-bot-pr-policy-error";
 
-  async function submit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (saveDisabled || baseline === null) return;
+  function resetDraft(policy: BotPrPolicy | null): void {
+    if (policy === null) return;
+    setMode(policy.mode);
+    setAllowlistText(policy.allowlist.join("\n"));
+  }
+
+  async function savePolicy(): Promise<SettingsRowSaveResult | undefined> {
+    if (saveDisabled || baseline === null) {
+      return { ok: false, message: validationError ?? t(locale, "workspace.botPrPolicySaveFailed") };
+    }
     const payloadAllowlist =
       mode === "allow_list"
         ? draftAllowlist !== null && draftAllowlist.ok
@@ -231,55 +233,57 @@ function WorkspaceBotPrPolicyRow({
           : []
         : baseline.allowlist;
     setSaving(true);
-    setSaveError(null);
-    setSavedCopy(null);
     try {
       const { status, body: rawText } = await putJson(`${apiBase()}/api/settings/bot-pr-policy`, {
         mode,
         allowlist: payloadAllowlist,
       });
-      if (!aliveRef.current) return;
+      if (!aliveRef.current) return undefined;
       const body = parseJsonText(rawText);
       if (status < 200 || status >= 300) {
-        setSaveError(readServerError(body) ?? t(locale, "workspace.botPrPolicySaveFailed"));
-        return;
+        return {
+          ok: false,
+          message: readServerError(body) ?? t(locale, "workspace.botPrPolicySaveFailed"),
+        };
       }
       const parsed = parseBotPrPolicyResponse(body);
       if (parsed === null) {
-        setSaveError(t(locale, "workspace.botPrPolicySaveFailed"));
-        return;
+        return { ok: false, message: t(locale, "workspace.botPrPolicySaveFailed") };
       }
       setBaseline(parsed);
       setMode(parsed.mode);
       setAllowlistText(parsed.allowlist.join("\n"));
-      setSavedCopy(t(locale, "workspace.botPrPolicySaved"));
+      return { ok: true, message: t(locale, "workspace.botPrPolicySaved") };
     } catch (err) {
-      if (!aliveRef.current || isRedirectApiError(err)) return;
-      setSaveError(t(locale, "workspace.botPrPolicySaveFailed"));
+      if (!aliveRef.current || isRedirectApiError(err)) return undefined;
+      return { ok: false, message: t(locale, "workspace.botPrPolicySaveFailed") };
     } finally {
       if (aliveRef.current) setSaving(false);
     }
   }
 
-  return (
-    <div
-      data-slot="settings-row"
-      data-setting="workspace-bot-pr-policy"
-      className="grid gap-4 border-b border-(--border-subtle) py-5 last:border-b-0 md:grid-cols-12 md:items-start md:gap-6"
-    >
-      <div className="flex min-w-0 flex-col gap-1 md:col-span-4">
-        <h3 className="text-sm font-medium text-(--text-primary)">
-          {t(locale, "workspace.botPrPolicyHeading")}
-        </h3>
-        <p className="text-xs leading-relaxed text-(--text-muted)">
-          {t(locale, "workspace.botPrPolicyDescription")}
-        </p>
-      </div>
-      {loadError !== null ? (
-        <div className="flex flex-wrap items-center gap-3 md:col-span-8">
-          <p role="alert" className="text-xs text-(--tone-danger-fg)">
+  const title = t(locale, "workspace.botPrPolicyHeading");
+  const description = t(locale, "workspace.botPrPolicyDescription");
+  const modeLabel = (value: BotPrPolicyMode): string =>
+    value === "ignore"
+      ? t(locale, "workspace.botPrPolicyModeIgnore")
+      : value === "allow_list"
+        ? t(locale, "workspace.botPrPolicyModeAllowList")
+        : t(locale, "workspace.botPrPolicyModeAll");
+
+  if (loadError !== null) {
+    return (
+      <SettingsRow
+        locale={locale}
+        id="workspace-bot-pr-policy"
+        title={title}
+        description={description}
+        value={
+          <span role="alert" className="text-xs text-(--tone-danger-fg)">
             {loadError}
-          </p>
+          </span>
+        }
+        action={
           <Button
             type="button"
             variant="outline"
@@ -288,9 +292,45 @@ function WorkspaceBotPrPolicyRow({
           >
             {t(locale, "workspace.botPrPolicyRetry")}
           </Button>
+        }
+      />
+    );
+  }
+
+  if (baseline === null) {
+    return (
+      <SettingsRow
+        locale={locale}
+        id="workspace-bot-pr-policy"
+        title={title}
+        description={description}
+        value={t(locale, "settingsRow.loading")}
+      />
+    );
+  }
+
+  return (
+    <SettingsRow
+      locale={locale}
+      id="workspace-bot-pr-policy"
+      title={title}
+      description={description}
+      value={
+        <div className="flex flex-col gap-0.5">
+          <span>{modeLabel(baseline.mode)}</span>
+          <span className="text-xs font-normal text-(--text-muted)">
+            {baseline.allowlist.length === 0
+              ? t(locale, "workspace.botPrPolicyAllowlistNone")
+              : t(locale, "workspace.botPrPolicyAllowlistSummary", {
+                  count: baseline.allowlist.length,
+                  preview: baseline.allowlist.slice(0, 3).join(", "),
+                })}
+          </span>
         </div>
-      ) : (
-        <form className="flex flex-col gap-4 md:col-span-8" onSubmit={(event) => void submit(event)}>
+      }
+      disabled={loading || saving}
+      editor={({ busy }) => (
+        <div className="flex flex-col gap-4">
           <div className="flex max-w-sm flex-col gap-1.5">
             <label htmlFor={modeSelectId} className="text-xs font-medium text-(--text-secondary)">
               {t(locale, "workspace.botPrPolicyModeLabel")}
@@ -298,14 +338,10 @@ function WorkspaceBotPrPolicyRow({
             <select
               id={modeSelectId}
               value={mode}
-              disabled={loading || saving}
+              disabled={loading || saving || busy}
               onChange={(event) => {
                 const next = event.target.value;
-                if (isBotPrPolicyMode(next)) {
-                  setMode(next);
-                  setSaveError(null);
-                  setSavedCopy(null);
-                }
+                if (isBotPrPolicyMode(next)) setMode(next);
               }}
               className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -322,15 +358,11 @@ function WorkspaceBotPrPolicyRow({
               <textarea
                 id={allowlistId}
                 value={allowlistText}
-                disabled={loading || saving}
+                disabled={loading || saving || busy}
                 placeholder={t(locale, "workspace.botPrPolicyAllowlistPlaceholder")}
                 aria-invalid={validationError !== null ? true : undefined}
                 aria-describedby={validationError !== null ? allowlistErrorId : undefined}
-                onChange={(event) => {
-                  setAllowlistText(event.target.value);
-                  setSaveError(null);
-                  setSavedCopy(null);
-                }}
+                onChange={(event) => setAllowlistText(event.target.value)}
                 className="min-h-24 w-full max-w-md rounded-sm border border-(--border-default) bg-(--surface-card) px-3 py-2 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
               />
               <p className="text-xs text-(--text-muted)">
@@ -340,34 +372,14 @@ function WorkspaceBotPrPolicyRow({
               </p>
             </div>
           ) : null}
-          {shownError !== null ? (
-            <p id={allowlistErrorId} role="alert" className="text-xs text-(--tone-danger-fg)">
-              {shownError}
-            </p>
-          ) : null}
-          <div className="flex flex-wrap items-center gap-3">
-            <Button
-              type="submit"
-              size="sm"
-              disabled={saveDisabled}
-              status={saving ? "loading" : undefined}
-            >
-              {t(locale, "common.save")}
-            </Button>
-            {saving ? (
-              <span role="status" className="sr-only">
-                {t(locale, "common.saving")}
-              </span>
-            ) : null}
-            {savedCopy !== null ? (
-              <p role="status" className="text-xs text-(--tone-success-fg)">
-                {savedCopy}
-              </p>
-            ) : null}
-          </div>
-        </form>
+        </div>
       )}
-    </div>
+      onEditorSave={savePolicy}
+      saveDisabled={saveDisabled}
+      error={validationError}
+      onEdit={() => resetDraft(baseline)}
+      onCancel={() => resetDraft(baseline)}
+    />
   );
 }
 
