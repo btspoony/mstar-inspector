@@ -87,21 +87,22 @@ type BalanceTier = "healthy" | "low" | "exhausted";
 type TopUpPillModel = {
   tier: BalanceTier;
   label: string;
+  remainingPercent: number;
   actionLabel: string | null;
   onActivate: () => void;
 };
 
 const PILL_TONE: Record<BalanceTier, { box: string; dot: string }> = {
   healthy: {
-    box: "border border-(--tone-neutral-border) bg-(--surface-inset) text-(--text-secondary)",
-    dot: "bg-(--tone-neutral-solid)",
+    box: "border border-(--border-subtle) bg-(--surface-recessed) text-(--text-secondary) hover:text-(--text-primary)",
+    dot: "bg-(--brand-mark-gold)",
   },
   low: {
-    box: "border border-(--tone-warn-border) bg-(--tone-warn-bg) text-(--tone-warn-fg)",
+    box: "border border-(--tone-warn-border) bg-(--surface-recessed) text-(--text-secondary) hover:text-(--text-primary)",
     dot: "bg-(--tone-warn-solid)",
   },
   exhausted: {
-    box: "border border-(--tone-danger-border) bg-(--tone-danger-bg) text-(--tone-danger-fg)",
+    box: "border border-(--tone-danger-border) bg-(--surface-recessed) text-(--text-secondary) hover:text-(--text-primary)",
     dot: "bg-(--tone-danger-solid)",
   },
 };
@@ -130,6 +131,10 @@ function useTopUpPillModel(onAfter?: () => void): TopUpPillModel | null {
   return {
     tier,
     label: formatCreditMicros(allowance.availableMicros),
+    remainingPercent:
+      allowance.totalMicros > 0
+        ? Math.max(0, Math.min(100, (allowance.availableMicros / allowance.totalMicros) * 100))
+        : 0,
     actionLabel,
     onActivate: () => {
       onAfter?.();
@@ -281,12 +286,26 @@ function SidebarNavBody({
                   : pillModel.label
               }
               onClick={pillModel.onActivate}
-              className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-2 text-left text-(length:--typo-label-12-size) font-medium outline-none transition-colors duration-(--duration-fast) ease-(--ease-in-out) focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${collapsed ? "justify-center px-0" : ""} ${PILL_TONE[pillModel.tier].box}`}
+              className={`flex w-full items-center justify-between gap-(--spacing-2) rounded-(--radius-control) px-2.5 py-2 text-left text-(length:--typo-label-12-size) outline-none transition-colors duration-(--duration-base) ease-(--ease-in-out) focus-visible:ring-2 focus-visible:ring-(--focus-ring) ${collapsed ? "justify-center px-0" : ""} ${PILL_TONE[pillModel.tier].box}`}
             >
               {collapsed ? (
                 <span aria-hidden="true" className={`size-2 shrink-0 rounded-(--radius-pill) ${PILL_TONE[pillModel.tier].dot}`} />
               ) : (
-                <TopUpPillInner model={pillModel} />
+                <span className="w-full min-w-0">
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 text-xs text-(--text-muted)">Credits</span>
+                    <span className="truncate font-semibold text-(--text-primary) tabular-nums">{pillModel.label}</span>
+                    {pillModel.actionLabel !== null ? (
+                      <span className="shrink-0 font-semibold text-(--text-muted)">{pillModel.actionLabel}</span>
+                    ) : null}
+                  </span>
+                  <span aria-hidden="true" className="mt-1.5 block h-1 w-full overflow-hidden rounded-full bg-(--surface-inset)">
+                    <span
+                      className="block h-full rounded-full bg-(--brand-mark-gold)"
+                      style={{ width: `${pillModel.remainingPercent}%` }}
+                    />
+                  </span>
+                </span>
               )}
             </button>
           ) : null}

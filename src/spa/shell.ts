@@ -4,6 +4,20 @@ import type { SpaBoot } from "./boot";
 import { matchSpaRoute, workspaceRefOf, type SpaPageId } from "./routes";
 import { pullRequestRefOf, type PullRequestRow } from "./pages/data";
 
+export const BREADCRUMB_LABELS_EVENT = "mstar:breadcrumb-labels";
+
+export type BreadcrumbEntityLabels = {
+  repoLabel?: string | null;
+  botLabel?: string | null;
+};
+
+export type BreadcrumbLabelsEventDetail = {
+  targetId?: string;
+  repoLabel?: string | null;
+  botId?: string;
+  botLabel?: string | null;
+};
+
 export type ShellNavItem = { href: string; label: string; current: boolean };
 export type SidebarNavGroup = { id: NavGroupId; label: string; items: ShellNavItem[] };
 export type BreadcrumbSegment = { label: string; href?: string; current: boolean };
@@ -118,10 +132,18 @@ const BREADCRUMB_LABELS: Record<SpaPageId, DictionaryKey> = {
   onboarding: "manifest.onboarding.title",
 };
 
+const UUID_LIKE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Internal opaque ids (`tgt_*`, `bot-*` slugs, UUIDs) never render raw in the topbar breadcrumb. */
+function isOpaqueEntityId(value: string): boolean {
+  return /^tgt_/i.test(value) || /^bot[-_]/i.test(value) || UUID_LIKE.test(value);
+}
+
 export function buildBreadcrumbModel(
   locale: Locale,
   pathname: string,
   search = "",
+  entityLabels: BreadcrumbEntityLabels = {},
 ): BreadcrumbSegment[] {
   const route = matchSpaRoute(pathname);
   const params = new URLSearchParams(search);
@@ -139,16 +161,46 @@ export function buildBreadcrumbModel(
   }
   // `/repos/all` only lives to redirect into workspace destinations; never label it.
   if (route?.page === "repos" && route.targetId !== undefined && route.targetId !== "all") {
-    const current = params.get("repo") || route.targetId;
+    const listLabel = t(locale, "nav.targets");
+    const repoParam = params.get("repo");
+    const repoLabel =
+      repoParam !== null && repoParam !== "" && !isOpaqueEntityId(repoParam)
+        ? repoParam
+        : entityLabels?.repoLabel != null && entityLabels.repoLabel !== "" && !isOpaqueEntityId(entityLabels.repoLabel)
+          ? entityLabels.repoLabel
+          : isOpaqueEntityId(route.targetId)
+            ? null
+            : route.targetId;
+    if (repoLabel === null) return [{ label: listLabel, current: true }];
+    const rawPr = params.get("pr");
+    const prRef = rawPr === null ? null : pullRequestRefOf(rawPr);
+    if (prRef !== null) {
+      return [
+        { label: listLabel, href: navHref("/dashboard/repos", wsRef), current: false },
+        {
+          label: repoLabel,
+          href: navHref(`/dashboard/repos/${encodeURIComponent(route.targetId)}`, wsRef),
+          current: false,
+        },
+        { label: `#${prRef.number}`, current: true },
+      ];
+    }
     return [
-      { label: t(locale, "nav.targets"), href: navHref("/dashboard/repos", wsRef), current: false },
-      { label: current, current: true },
+      { label: listLabel, href: navHref("/dashboard/repos", wsRef), current: false },
+      { label: repoLabel, current: true },
     ];
   }
   if (route?.page === "bot-detail") {
+    const botLabel =
+      entityLabels?.botLabel != null && entityLabels.botLabel !== ""
+        ? entityLabels.botLabel
+        : isOpaqueEntityId(route.botId)
+          ? null
+          : route.botId;
+    if (botLabel === null) return [{ label: t(locale, "nav.bots"), current: true }];
     return [
       { label: t(locale, "nav.bots"), href: navHref("/dashboard/bots", wsRef), current: false },
-      { label: route.botId, current: true },
+      { label: botLabel, current: true },
     ];
   }
   if (route?.page === "app-detail") {

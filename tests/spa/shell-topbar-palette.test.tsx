@@ -1,0 +1,422 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { act, createElement, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import type { Window } from "happy-dom";
+import { t } from "../../src/i18n";
+import type { SpaBoot } from "../../src/spa/boot";
+import { Layout } from "../../src/spa/Layout";
+import { AccountMenu } from "../../src/spa/components/AccountMenu";
+import { CommandPalette } from "../../src/spa/components/CommandPalette";
+import { cachedApiJson, clearQueryCache, retainedPayloadCount } from "../../src/spa/query-cache";
+import { apiBase } from "../../src/spa/workspace-base";
+import { botNameLabelOf, scopedPullRequestsUrl, targetRepoLabelOf } from "../../src/spa/pages/data";
+import { buildSidebarModel } from "../../src/spa/shell";
+import { installDom } from "./dom";
+
+const json = (body: unknown): Response =>
+  new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+
+const baseBoot = (overrides: Partial<SpaBoot> = {}): SpaBoot => ({
+  locale: "zh_CN",
+  login: "octocat",
+  name: "The Octocat",
+  workspaceRef: "acme",
+  deploymentMode: "saas",
+  memberships: [{ id: "acme", slug: "acme", name: "Atelier Synth Engineering", role: "owner", plan: "Pro", planId: "pro" }],
+  ...overrides,
+});
+
+async function settle(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) await act(async () => Bun.sleep(0));
+}
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+  clearQueryCache();
+});
+
+async function mountNode(
+  node: ReactNode,
+  url: string,
+  options: { fetchBody?: (url: string) => unknown; seed?: (trackFetches: (active: boolean) => void) => Promise<void> } = {},
+) {
+  const { win, cleanup } = installDom(url);
+  const scope = globalThis as unknown as Record<string, unknown>;
+  const prevPopState = scope.PopStateEvent;
+  scope.PopStateEvent = win.PopStateEvent;
+  const realFetch = globalThis.fetch;
+  const fetchCalls: string[] = [];
+  let trackFetches = true;
+  const stubFetch = (async (input: RequestInfo | URL) => {
+    const href = String(input);
+    if (trackFetches) fetchCalls.push(href);
+    return json(options.fetchBody?.(href) ?? {});
+  }) as unknown as typeof fetch;
+  globalThis.fetch = stubFetch;
+  clearQueryCache();
+  Object.defineProperty(win, "innerWidth", { value: 375, configurable: true });
+  if (options.seed) {
+    await options.seed((active) => {
+      trackFetches = active;
+    });
+  }
+  trackFetches = true;
+  globalThis.fetch = stubFetch;
+
+  const container = win.document.createElement("div");
+  win.document.body.appendChild(container);
+  const root: Root = createRoot(container as unknown as Element);
+  cleanups.push(async () => {
+    await act(async () => root.unmount());
+    globalThis.fetch = realFetch;
+    if (prevPopState === undefined) delete scope.PopStateEvent;
+    else scope.PopStateEvent = prevPopState;
+    clearQueryCache();
+    cleanup();
+  });
+  await act(async () => root.render(node));
+  await settle();
+  return { win, container, root, fetchCalls };
+}
+
+type Dispatchable = { dispatchEvent: (...args: never[]) => unknown };
+
+function keydown(win: Window, target: Dispatchable, key: string, init: Record<string, unknown> = {}): Promise<void> {
+  const event = new win.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init } as never);
+  return act(async () => {
+    target.dispatchEvent(event as never);
+  });
+}
+
+describe("Task 2 shell, breadcrumb labels and 375px switcher", () => {
+  test("sidebar nav groups localize to 审查 / 配置 in zh_CN and Review / Configure in en", async () => {
+    expect(buildSidebarModel(baseBoot(), "/dashboard/acme/prs").groups?.map((group) => group.label)).toEqual([
+      "审查",
+      "配置",
+    ]);
+    expect(buildSidebarModel(baseBoot({ locale: "en" }), "/dashboard/acme/prs").groups?.map((group) => group.label)).toEqual([
+      "Review",
+      "Configure",
+    ]);
+    const { win } = await mountNode(createElement(Layout, { boot: baseBoot(), pathname: "/dashboard/acme/prs", flash: null, children: createElement("p", null, "body") }), "http://localhost/dashboard/acme/prs");
+    const labels = [...win.document.querySelectorAll('[data-slot="sidebar-group-label"]')].map((node) => node.textContent);
+    expect(labels).toEqual(["审查", "配置"]);
+  });
+
+  test("defensive label derivation reads target/bot payloads and returns null for malformed shapes", () => {
+    expect(targetRepoLabelOf({ targets: [{ target_id: "tgt_1", repo_owner: "acme", repo_name: "web" }] }, "tgt_1")).toBe("acme/web");
+    expect(targetRepoLabelOf({ target: { target_id: "tgt_1", repo_owner: "acme", repo_name: "api" } }, "tgt_1")).toBe("acme/api");
+    expect(targetRepoLabelOf({ targets: [{ target_id: "tgt_1", repo_owner: null }] }, "tgt_1")).toBeNull();
+    expect(targetRepoLabelOf(null, "tgt_1")).toBeNull();
+    expect(botNameLabelOf({ bots: [{ id: "bot-1", name: "Reviewer" }] }, "bot-1")).toBe("Reviewer");
+    expect(botNameLabelOf({ app: { id: "bot-1", name: "Chain Bot" } }, "bot-1")).toBe("Chain Bot");
+    expect(botNameLabelOf({ bots: [{ id: "bot-1", name: "  " }] }, "bot-1")).toBeNull();
+  });
+
+  test("topbar breadcrumbs show cached owner/repo, bot name and #N without leaking opaque ids or firing reads", async () => {
+    const targetDetailUrl = "/dashboard/acme/api/targets/tgt_web";
+    const botsListUrl = "/dashboard/acme/api/review-bots";
+    const { win, root, fetchCalls } = await mountNode(
+      createElement(Layout, { boot: baseBoot(), pathname: "/dashboard/acme/repos/tgt_web", flash: null, children: createElement("p", null, "body") }),
+      "http://localhost/dashboard/acme/repos/tgt_web",
+      {
+        fetchBody: (href) => {
+          if (href.includes("/api/targets/tgt_web")) return { target: { target_id: "tgt_web", repo_owner: "acme", repo_name: "web" } };
+          if (href.endsWith("/api/review-bots")) return { bots: [{ id: "bot-synth", name: "Atelier Reviewer" }] };
+          return {};
+        },
+        seed: async (trackFetches) => {
+          trackFetches(false);
+          await cachedApiJson(targetDetailUrl).promise;
+          await cachedApiJson(botsListUrl).promise;
+        },
+      },
+    );
+    const repoCrumb = win.document.querySelector('[data-slot="topbar-breadcrumb"]');
+    expect(repoCrumb?.textContent).toContain("acme/web");
+    expect(repoCrumb?.textContent).not.toContain("tgt_");
+    const repoFetches = fetchCalls.filter((url) => url.includes(targetDetailUrl)).length;
+    expect(repoFetches).toBe(0);
+
+    await act(async () => {
+      win.history.pushState(null, "", "/dashboard/acme/repos/tgt_web?pr=acme%2Fweb%2F42");
+      root.render(
+        createElement(Layout, {
+          boot: baseBoot(),
+          pathname: "/dashboard/acme/repos/tgt_web",
+          flash: null,
+          children: createElement("p", null, "body"),
+        }),
+      );
+      win.dispatchEvent(new win.PopStateEvent("popstate"));
+    });
+    await settle();
+    expect(win.document.querySelector('[data-slot="topbar-breadcrumb"]')?.textContent).toContain("#42");
+
+    // Bot breadcrumb resolves from cached /api/review-bots snapshot without reading bot API again.
+    const botFetchesBefore = fetchCalls.filter((url) => url.endsWith(botsListUrl)).length;
+    await act(async () => {
+      win.history.pushState(null, "", "/dashboard/acme/bots/bot-synth");
+      root.render(
+        createElement(Layout, {
+          boot: baseBoot(),
+          pathname: "/dashboard/acme/bots/bot-synth",
+          flash: null,
+          children: createElement("p", null, "body"),
+        }),
+      );
+      win.dispatchEvent(new win.PopStateEvent("popstate"));
+    });
+    await settle();
+    const botCrumb = win.document.querySelector('[data-slot="topbar-breadcrumb"]');
+    expect(botCrumb?.textContent).toContain("Atelier Reviewer");
+    expect(botCrumb?.textContent).not.toContain("bot-");
+    expect(fetchCalls.filter((url) => url.endsWith(botsListUrl)).length).toBe(botFetchesBefore);
+  });
+
+  test("375px switcher keeps the workspace name visible and hides the trigger plan chip", async () => {
+    const { win } = await mountNode(
+      createElement(Layout, { boot: baseBoot(), pathname: "/dashboard/acme/repos", flash: null, children: createElement("p", null, "body") }),
+      "http://localhost/dashboard/acme/repos",
+    );
+    expect(win.innerWidth).toBe(375);
+    const header = win.document.querySelector("header");
+    const trigger = header?.querySelector('[data-slot="dropdown-menu-trigger"]');
+    const nameNode = trigger?.querySelector('[data-slot="workspace-switcher-name"]');
+    expect(nameNode?.textContent).toBe("Atelier Synth Engineering");
+    expect(nameNode?.className).toContain("truncate");
+    expect(nameNode?.className).not.toContain("hidden");
+    const planChip = [...(trigger?.querySelectorAll("span") ?? [])].find(
+      (node) => node.textContent === t("zh_CN", "nav.planPro"),
+    );
+    expect(planChip).toBeDefined();
+    expect(planChip?.className).toContain("hidden");
+    expect(planChip?.className).toContain("sm:inline-flex");
+    expect(trigger?.parentElement?.className).toContain("w-32");
+    expect(trigger?.parentElement?.className).not.toContain("w-20");
+  });
+});
+
+describe("AccountMenu avatar popover", () => {
+  test("Enter/Space open, Esc and click-outside close, and logout link clears query cache", async () => {
+    const { win, container } = await mountNode(
+      createElement(AccountMenu, { locale: "en", login: "octocat", name: "The Octocat" }),
+      "http://localhost/dashboard/acme/prs",
+    );
+    const trigger = container.querySelector('[data-slot="account-menu-trigger"]');
+    expect(trigger).not.toBeNull();
+    expect(trigger?.getAttribute("aria-label")).toBe("Account menu");
+    expect(trigger?.getAttribute("aria-haspopup")).toBe("menu");
+    const content = () => win.document.querySelector('[data-slot="account-menu-content"]');
+    expect(content()).toBeNull();
+
+    await keydown(win, trigger!, "Enter");
+    await settle(4);
+    expect(trigger?.getAttribute("aria-expanded")).toBe("true");
+    expect(content()).not.toBeNull();
+    const identity = win.document.querySelector('[data-slot="account-menu-identity"]');
+    expect(identity?.textContent).toContain("The Octocat");
+    expect(identity?.textContent).toContain("@octocat");
+
+    const logout = win.document.querySelector('[data-slot="account-menu-logout"]');
+    expect(logout?.getAttribute("href")).toBe("/dashboard/logout");
+    expect(logout?.getAttribute("aria-label")).toBe("Logout");
+    expect(logout?.textContent).toContain("Logout");
+
+    // Seed retained cache so clearQueryCache has observable effect.
+    globalThis.fetch = (async () => json({ ok: true })) as unknown as typeof fetch;
+    await cachedApiJson("/api/cache-probe").promise;
+    expect(retainedPayloadCount()).toBeGreaterThan(0);
+    const guard = (event: { target?: unknown; preventDefault(): void }) => {
+      const target = event.target;
+      if (
+        target !== null &&
+        typeof target === "object" &&
+        "getAttribute" in target &&
+        typeof target.getAttribute === "function" &&
+        target.getAttribute("href") === "/dashboard/logout"
+      ) {
+        event.preventDefault();
+      }
+    };
+    win.document.addEventListener("click", guard as never);
+    await act(async () => {
+      logout?.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true }) as never);
+    });
+    await settle(4);
+    win.document.removeEventListener("click", guard as never);
+    expect(retainedPayloadCount()).toBe(0);
+
+    // Space reopens, Escape closes.
+    await keydown(win, trigger!, " ");
+    await settle(4);
+    expect(content()).not.toBeNull();
+    await keydown(win, win.document, "Escape");
+    await settle(6);
+    expect(content()).toBeNull();
+
+    // Reopen via Enter and close on outside pointerdown.
+    await keydown(win, trigger!, "Enter");
+    await settle(4);
+    expect(content()).not.toBeNull();
+    await act(async () => {
+      win.document.body.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }) as never);
+    });
+    await settle(6);
+    expect(content()).toBeNull();
+  });
+
+  test("Layout topbar drops bare account text and top-level logout link in favor of AccountMenu", async () => {
+    const { win } = await mountNode(
+      createElement(Layout, { boot: baseBoot({ locale: "en" }), pathname: "/dashboard/acme/prs", flash: null, children: createElement("p", null, "body") }),
+      "http://localhost/dashboard/acme/prs",
+    );
+    const header = win.document.querySelector("header");
+    expect(header?.textContent).not.toContain("The Octocat (octocat)");
+    expect(header?.querySelector('a[href="/dashboard/logout"]')).toBeNull();
+    expect(header?.querySelector('[data-slot="account-menu-trigger"]')).not.toBeNull();
+    expect(header?.querySelector('[data-slot="command-palette-trigger"]')).not.toBeNull();
+  });
+});
+
+describe("CommandPalette", () => {
+  const prPayload = {
+    pull_requests: [
+      {
+        number: 418,
+        owner: "acme",
+        repo: "web",
+        title: "Fix webhook retry",
+        state: "open",
+        head_sha: "abc1234",
+        first_seen_at: "2026-12-28T00:00:00Z",
+        last_seen_at: "2026-12-28T01:00:00Z",
+        reviewing: { state: "none" },
+        latest_review: null,
+        failure_count: 0,
+      },
+    ],
+    repos: ["acme/web"],
+  };
+
+  async function mountPalette() {
+    const themeCalls: string[] = [];
+    let localeCalls = 0;
+    const boot = baseBoot({ locale: "en" });
+    const view = await mountNode(
+      createElement(CommandPalette, {
+        boot,
+        pathname: "/dashboard/acme/prs",
+        theme: "dark",
+        onThemeChange: (next: string) => themeCalls.push(next),
+        onSwitchLocale: () => {
+          localeCalls += 1;
+        },
+      }),
+      "http://localhost/dashboard/acme/prs",
+    );
+    const base = apiBase("/dashboard/acme/prs");
+    globalThis.fetch = (async () => json(prPayload)) as unknown as typeof fetch;
+    await cachedApiJson(scopedPullRequestsUrl(base, { kind: "workspace" })).promise;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      view.fetchCalls.push(String(input));
+      return json({});
+    }) as typeof fetch;
+    const input = () => view.win.document.querySelector('[role="dialog"] input') as HTMLInputElement | null;
+    const options = () => [...view.win.document.querySelectorAll('[role="dialog"] [role="option"]')];
+    const dialog = () => view.win.document.querySelector('[data-slot="command-palette-dialog"]');
+    const typeQuery = async (value: string) => {
+      const field = input();
+      const setValue = Object.getOwnPropertyDescriptor(view.win.HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setValue?.call(field, value);
+        field?.dispatchEvent(new view.win.Event("input", { bubbles: true }) as never);
+      });
+    };
+    const selectedIndex = () => options().findIndex((node) => node.getAttribute("aria-selected") === "true");
+    return {
+      ...view,
+      themeCalls,
+      get localeCalls() {
+        return localeCalls;
+      },
+      input,
+      options,
+      dialog,
+      typeQuery,
+      selectedIndex,
+    };
+  }
+
+  test("opens via trigger button and Ctrl+K/⌘K, navigates with ArrowUp/ArrowDown and jumps to nav on Enter", async () => {
+    const view = await mountPalette();
+    const trigger = view.container.querySelector('[data-slot="command-palette-trigger"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger?.dispatchEvent(new view.win.MouseEvent("click", { bubbles: true, cancelable: true }) as never);
+    });
+    await settle(4);
+    expect(view.dialog()).not.toBeNull();
+    await keydown(view.win, view.input()!, "Escape");
+    await settle(6);
+    expect(view.dialog()).toBeNull();
+
+    const beforeOpenFetches = view.fetchCalls.length;
+    await keydown(view.win, view.win, "k", { ctrlKey: true });
+    await settle(4);
+    expect(view.dialog()).not.toBeNull();
+    expect(view.win.document.activeElement === (view.input() as unknown)).toBe(true);
+    // Palette reads cached snapshots only — opening issues zero new API reads.
+    expect(view.fetchCalls.length).toBe(beforeOpenFetches);
+
+    const initialLabels = view.options().map((node) => node.textContent);
+    expect(initialLabels.some((label) => label?.includes("PR Queue"))).toBe(true);
+    expect(initialLabels.some((label) => label?.includes("#418 Fix webhook retry"))).toBe(true);
+    expect(view.selectedIndex()).toBe(0);
+    await keydown(view.win, view.input()!, "ArrowDown");
+    expect(view.selectedIndex()).toBe(1);
+    await keydown(view.win, view.input()!, "ArrowUp");
+    expect(view.selectedIndex()).toBe(0);
+
+    // Filter to PR #418 and press Enter to jump to the cached PR detail URL.
+    await view.typeQuery("#418");
+    expect(view.options()).toHaveLength(1);
+    await keydown(view.win, view.input()!, "Enter");
+    await settle(4);
+    expect(view.dialog()).toBeNull();
+    expect(view.win.location.pathname).toBe("/dashboard/acme/prs");
+    expect(new URLSearchParams(view.win.location.search).get("pr")).toBe("acme/web/418");
+
+    // ⌘K reopens, filter to a nav destination and jump with Enter.
+    await keydown(view.win, view.win, "k", { metaKey: true });
+    await settle(4);
+    await view.typeQuery("Insights");
+    expect(view.options().some((node) => node.textContent?.includes("Insights"))).toBe(true);
+    await keydown(view.win, view.input()!, "Enter");
+    await settle(4);
+    expect(view.dialog()).toBeNull();
+    expect(view.win.location.pathname).toBe("/dashboard/acme/insights");
+  });
+
+  test("palette toggles Dark/Light theme and switches locale via callbacks", async () => {
+    const view = await mountPalette();
+    await keydown(view.win, view.win, "k", { metaKey: true });
+    await settle(4);
+    await view.typeQuery("Theme:");
+    expect(view.options()).toHaveLength(1);
+    await keydown(view.win, view.input()!, "Enter");
+    await settle(4);
+    expect(view.themeCalls).toEqual(["light"]);
+    expect(view.dialog()).toBeNull();
+
+    await keydown(view.win, view.win, "k", { ctrlKey: true });
+    await settle(4);
+    await view.typeQuery("Language:");
+    expect(view.options()).toHaveLength(1);
+    await keydown(view.win, view.input()!, "Enter");
+    await settle(4);
+    expect(view.localeCalls).toBe(1);
+    expect(view.dialog()).toBeNull();
+  });
+});

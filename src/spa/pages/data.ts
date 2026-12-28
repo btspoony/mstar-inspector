@@ -2927,6 +2927,44 @@ export function parseTargets(data: unknown): TargetListRow[] | null {
   return rows;
 }
 /**
+ * Human `owner/repo` label for one target from an already-read payload (the
+ * target list or the target detail), derived defensively field by field so a
+ * partial or legacy row never throws. Never calls the network.
+ */
+export function targetRepoLabelOf(data: unknown, targetId: string): string | null {
+  if (!isRecord(data)) return null;
+  const rows: unknown[] = Array.isArray(data.targets)
+    ? data.targets.filter((row) => isRecord(row) && row.target_id === targetId)
+    : [];
+  if (isRecord(data.target) && data.target.target_id === targetId) rows.push(data.target);
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const { repo_owner: owner, repo_name: name } = row;
+    if (typeof owner === "string" && owner.trim() !== "" && typeof name === "string" && name.trim() !== "") {
+      return `${owner}/${name}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Human bot display name for `botId` from an already-read bot list or bot
+ * settings payload; null when no readable name is present.
+ */
+export function botNameLabelOf(data: unknown, botId: string): string | null {
+  if (!isRecord(data)) return null;
+  const rows: unknown[] = Array.isArray(data.bots)
+    ? data.bots.filter((row) => isRecord(row) && row.id === botId)
+    : [];
+  if (isRecord(data.app)) rows.push(data.app);
+  for (const row of rows) {
+    if (!isRecord(row) || row.id !== botId) continue;
+    if (typeof row.name === "string" && row.name.trim() !== "") return row.name;
+    if (typeof row.github_name === "string" && row.github_name.trim() !== "") return row.github_name;
+  }
+  return null;
+}
+/**
  * The installation-repositories face. `degraded` says some installation failed
  * while the rest answered, so the dialog can offer what it has and say so.
  * `claimed` is the bot-wide duplicate predicate the insert will apply: a

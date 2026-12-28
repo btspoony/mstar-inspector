@@ -56,7 +56,11 @@ describe("shell models", () => {
     ]);
 
     const sidebar = buildSidebarModel(admin, "/dashboard/acme/prs");
-    expect(sidebar.groups?.map((group) => group.label)).toEqual(["Review", "Configure"]);
+    expect(sidebar.groups?.map((group) => group.label)).toEqual(["审查", "配置"]);
+    expect(buildSidebarModel(member, "/dashboard/acme/prs").groups?.map((group) => group.label)).toEqual([
+      "Review",
+      "Configure",
+    ]);
     expect(sidebar.groups?.map((group) => group.items.map((item) => item.label))).toEqual([
       ["PR 队列", "质量洞察"],
       ["仓库", "机器人", "应用", "设置"],
@@ -238,6 +242,30 @@ describe("shell models", () => {
     expect(members[0]?.href).toBe("/dashboard/acme/settings");
     expect(buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", "?tab=billing").map((seg) => seg.label)).toEqual(["设置"]);
     expect(buildBreadcrumbModel("en", "/dashboard/acme/repos", "").map((seg) => seg.label)).toEqual(["Repositories"]);
+  });
+
+  test("breadcrumbs prefer human repo and bot labels and never leak opaque tgt_* or bot-* ids", () => {
+    const repoSegments = buildBreadcrumbModel("zh_CN", "/dashboard/acme/repos/tgt_web", "", {
+      repoLabel: "acme/web",
+    });
+    expect(repoSegments.map((seg) => seg.label)).toEqual(["仓库", "acme/web"]);
+    expect(repoSegments[0]?.href).toBe("/dashboard/acme/repos");
+
+    const repoPr = buildBreadcrumbModel("zh_CN", "/dashboard/acme/repos/tgt_web", "?pr=acme%2Fweb%2F42", {
+      repoLabel: "acme/web",
+    });
+    expect(repoPr.map((seg) => seg.label)).toEqual(["仓库", "acme/web", "#42"]);
+
+    const unresolvedRepo = buildBreadcrumbModel("zh_CN", "/dashboard/acme/repos/tgt_web", "");
+    expect(unresolvedRepo.map((seg) => seg.label)).toEqual(["仓库"]);
+    expect(unresolvedRepo.map((seg) => seg.label).join(" ")).not.toContain("tgt_");
+
+    const botSegments = buildBreadcrumbModel("zh_CN", "/dashboard/acme/bots/bot-synth", "", {
+      botLabel: "Atelier Reviewer",
+    });
+    expect(botSegments.map((seg) => seg.label)).toEqual(["机器人", "Atelier Reviewer"]);
+    const unresolvedBot = buildBreadcrumbModel("zh_CN", "/dashboard/acme/bots/bot-synth", "");
+    expect(unresolvedBot.map((seg) => seg.label).join(" ")).not.toContain("bot-");
   });
 
   test("/repos/all stays matched for redirect and its breadcrumb never renders the retired 所有仓库 label", () => {

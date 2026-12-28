@@ -201,7 +201,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(header?.contains(trigger ?? null)).toBe(true);
     expect(sidebarOf(shell)?.getAttribute("data-collapsed")).toBe("false");
     const labels = [...shell.container.querySelectorAll('[data-slot="sidebar-group-label"]')].map((n) => n.textContent);
-    expect(labels).toEqual(["Review", "Configure"]);
+    expect(labels).toEqual(["审查", "配置"]);
     const navLinks = [...shell.container.querySelectorAll('[data-slot="sidebar-content"] a')].map((a) =>
       a.getAttribute("href"),
     );
@@ -270,9 +270,7 @@ describe("Atelier topbar and grouped sidebar", () => {
     expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe("acme/api");
 
     await shell.goTo("/dashboard/acme/bots/bot-7");
-    expect(breadcrumbOf(shell)?.querySelector("a")?.textContent).toBe("机器人");
-    expect(breadcrumbOf(shell)?.querySelector("a")?.getAttribute("href")).toBe("/dashboard/acme/bots");
-    expect(breadcrumbOf(shell)?.querySelector('[aria-current="page"]')?.textContent).toBe("bot-7");
+    expect(breadcrumbOf(shell)?.textContent ?? "").not.toContain("bot-7");
 
     await shell.goTo("/dashboard/acme/apps/app-9");
     expect(breadcrumbOf(shell)?.querySelector("a")?.textContent).toBe("应用");
