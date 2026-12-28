@@ -624,3 +624,31 @@ describe("admin quota Credits-first and effective-date copy", () => {
     }
   });
 });
+
+describe("workspace MCP borderless FlowSection copy", () => {
+  test("section headings, hints, client tab labels, and copy a11y labels resolve in both locales", () => {
+    const keys = [
+      "workspace.mcpTokensEndpointLabel",
+      "workspace.mcpTokensEndpointHint",
+      "workspace.mcpTokensConnectHeading",
+      "workspace.mcpTokensConnectCopyAria",
+      "workspace.mcpTokensApiKeyHeading",
+      "workspace.mcpTokensApiKeyDescription",
+      "workspace.mcpTokensLabelField",
+    ] as const;
+    for (const key of keys) {
+      for (const locale of LOCALES) {
+        const value = t(locale, key, key === "workspace.mcpTokensConnectCopyAria" ? { client: "Cursor" } : undefined);
+        expect(value.trim().length, `${locale} ${key}`).toBeGreaterThan(0);
+      }
+      expect(t("en", key, { client: "Cursor" })).not.toBe(t("zh_CN", key, { client: "Cursor" }));
+    }
+    const enClients = [
+      t("en", "workspace.mcpTokensConnectClaudeLabel"),
+      t("en", "workspace.mcpTokensConnectCursorLabel"),
+      t("en", "workspace.mcpTokensConnectCodexLabel"),
+    ];
+    expect(new Set(enClients).size).toBe(3);
+    expect(t("zh_CN", "workspace.mcpTokensEndpointLabel")).toContain("MCP");
+  });
+});

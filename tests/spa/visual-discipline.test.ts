@@ -285,6 +285,15 @@ describe("visual discipline guard", () => {
     expect(violations, `visual discipline violations:\n${message}`).toEqual([]);
   });
 
+  test("WorkspaceMcpTokensRow renders on FlowSection hairline planes without boxed surface-card sections", () => {
+    const source = readFileSync(join(SPA_DIR, "pages/WorkspaceMcpTokensRow.tsx"), "utf8");
+    expect(source).toContain("<FlowSection");
+    const boxedClasses = [...source.matchAll(/className="([^"]*)"/g)]
+      .map((match) => match[1]!.split(/\s+/))
+      .filter((tokens) => tokens.includes("p-4"));
+    expect(boxedClasses).toEqual([]);
+  });
+
   test("src/spa sources never reference prefers-color-scheme (Dawn Brass theme comes from data-theme)", () => {
     const hits = SPA_TARGETS.filter((file) =>
       readFileSync(file, "utf8").includes("prefers-color-scheme"),

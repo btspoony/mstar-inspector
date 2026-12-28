@@ -587,6 +587,12 @@ describe("workspace settings tabs", () => {
         expect(page.win.location.search).toBe("?tab=mcp");
         expect(page.container.querySelector('[data-setting="workspace-mcp-tokens"]')).not.toBeNull();
         expect(page.container.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
+        const mcpPanel = page.container.querySelector('[data-slot="workspace-mcp-panel"]')!;
+        expect(mcpPanel.querySelectorAll('section[data-slot="flow-section"]')).toHaveLength(3);
+        for (const section of mcpPanel.querySelectorAll("section")) {
+          expect(section.className).not.toContain("bg-(--surface-card)");
+          expect(section.className).not.toContain("p-4");
+        }
         expect(calls.filter((url) => url.includes("mcp-tokens"))).toEqual([]);
       } finally {
         await page.close();

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type SubmitEvent } from "react";
 import { t, type Locale } from "../../i18n";
-import { Button, StatusBadge } from "@design-system";
+import { Button, FlowSection, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, postJson } from "../api";
 import { readBoot } from "../boot";
 import { spaClick } from "../spa-click";
@@ -308,257 +308,225 @@ export function WorkspaceMcpTokensRow({
     <div
       data-slot="workspace-mcp-panel"
       data-setting="workspace-mcp-tokens"
-      className="flex flex-col gap-6"
+      className="flex flex-col"
     >
-      <p className="text-xs leading-relaxed text-(--text-muted)">
-        {t(locale, "workspace.mcpTokensDescription")}
-      </p>
-
-      <section
-        data-slot="mcp-endpoint-section"
-        aria-label={t(locale, "workspace.mcpTokensEndpointLabel")}
-        className="flex flex-col gap-3 rounded-sm border border-(--border-default) bg-(--surface-card) p-4"
+      <FlowSection
+        title={t(locale, "workspace.mcpTokensEndpointLabel")}
+        subtitle={t(locale, "workspace.mcpTokensDescription")}
       >
-        <h3 className="text-sm font-medium text-(--text-primary)">
-          {t(locale, "workspace.mcpTokensEndpointLabel")}
-        </h3>
-        <div className="flex flex-wrap items-center gap-2">
-          <code
-            id={endpointId}
-            className="min-w-0 rounded-sm border border-(--border-default) px-3 py-1.5 font-mono text-xs break-all text-(--text-primary)"
-          >
-            {endpointUrl}
-          </code>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => void copyText("endpoint", endpointUrl)}
-          >
-            {copyOutcome?.target === "endpoint" && copyOutcome.ok
-              ? t(locale, "workspace.mcpTokensCopied")
-              : t(locale, "workspace.mcpTokensCopy")}
-          </Button>
-        </div>
-        <p className="text-xs text-(--text-muted)">
-          {t(locale, "workspace.mcpTokensEndpointHint")}
-        </p>
-      </section>
-
-      {entitlementKnown && mcpAllowed ? (
-        <section
-          data-slot="mcp-token-connect-guide"
-          className="flex flex-col gap-3 rounded-sm border border-(--border-default) bg-(--surface-card) p-4"
-        >
-          <div className="flex flex-col gap-1">
-            <h3 className="text-sm font-medium text-(--text-primary)">
-              {t(locale, "workspace.mcpTokensConnectHeading")}
-            </h3>
-            <p className="text-xs leading-relaxed text-(--text-secondary)">
-              {t(locale, "workspace.mcpTokensConnectOauthDescription", { endpoint: endpointUrl })}
-            </p>
-          </div>
-          <div
-            role="tablist"
-            aria-label={t(locale, "workspace.mcpTokensConnectHeading")}
-            className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-sm bg-(--surface-inset) p-1"
-          >
-            {connectSnippets.map((snippet, index) => {
-              const selected = snippet.id === activeSnippet.id;
-              return (
-                <button
-                  key={snippet.id}
-                  id={`mcp-client-tab-${snippet.id}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  aria-controls="mcp-client-tabpanel"
-                  onClick={() => setActiveClient(snippet.id)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-                    event.preventDefault();
-                    const delta = event.key === "ArrowRight" ? 1 : -1;
-                    const next =
-                      connectSnippets[
-                        (index + delta + connectSnippets.length) % connectSnippets.length
-                      ]!;
-                    setActiveClient(next.id);
-                    event.currentTarget.ownerDocument
-                      .getElementById(`mcp-client-tab-${next.id}`)
-                      ?.focus();
-                  }}
-                  className={
-                    selected
-                      ? "rounded-sm bg-(--surface-card) px-3 py-1.5 text-xs font-medium text-(--text-primary)"
-                      : "rounded-sm px-3 py-1.5 text-xs font-medium text-(--text-muted) hover:text-(--text-primary)"
-                  }
-                >
-                  {snippet.label}
-                </button>
-              );
-            })}
-          </div>
-          <div
-            role="tabpanel"
-            id="mcp-client-tabpanel"
-            aria-labelledby={`mcp-client-tab-${activeSnippet.id}`}
-          >
-            <div data-snippet={activeSnippet.id} className="flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-(--border-default) px-3 py-2">
-                <pre className="min-w-0 font-mono text-xs break-all whitespace-pre-wrap text-(--text-primary)">
-                  {activeSnippet.text}
-                </pre>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-label={t(locale, "workspace.mcpTokensConnectCopyAria", { client: activeSnippet.label })}
-                  onClick={() => void copyText(`connect-${activeSnippet.id}`, activeSnippet.text)}
-                >
-                  {copyOutcome?.target === `connect-${activeSnippet.id}` && copyOutcome.ok
-                    ? t(locale, "workspace.mcpTokensCopied")
-                    : t(locale, "workspace.mcpTokensCopy")}
-                </Button>
-              </div>
-              {activeSnippet.id === "codex" ? (
-                <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensConnectHttpHint")}</p>
-              ) : null}
-              <div className="flex flex-col gap-1 pt-1">
-                <span className="text-xs font-medium text-(--text-secondary)">
-                  {t(locale, "workspace.mcpTokensConnectSamplePromptLabel")}
-                </span>
-                <p data-slot="mcp-token-connect-sample-prompt" className="text-xs leading-relaxed text-(--text-primary)">
-                  {t(locale, "workspace.mcpTokensConnectSamplePrompt")}
-                </p>
-              </div>
-            </div>
-          </div>
-        </section>
-      ) : null}
-
-      <section
-        data-slot="mcp-api-key-section"
-        className="flex flex-col gap-4 rounded-sm border border-(--border-default) bg-(--surface-card) p-4"
-      >
-        <div className="flex flex-col gap-1">
-          <h3 className="text-sm font-medium text-(--text-primary)">
-            {t(locale, "workspace.mcpTokensApiKeyHeading")}
-          </h3>
-          <p className="text-xs leading-relaxed text-(--text-secondary)">
-            {t(locale, "workspace.mcpTokensApiKeyDescription")}
-          </p>
-        </div>
-
-        {entitlementKnown && mcpAllowed ? (
-          <form className="flex flex-col gap-3" onSubmit={(event) => void mint(event)}>
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor={labelId} className="text-xs font-medium text-(--text-secondary)">
-                {t(locale, "workspace.mcpTokensLabelField")}
-              </label>
-              <input
-                id={labelId}
-                type="text"
-                maxLength={MAX_LABEL_LENGTH}
-                value={label}
-                disabled={minting}
-                placeholder={t(locale, "workspace.mcpTokensLabelPlaceholder")}
-                onChange={(event) => {
-                  setLabel(event.target.value);
-                  setMintError(null);
-                }}
-                className="h-(--control-h-md) w-full max-w-sm rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
-              />
-            </div>
-            {mintError !== null ? (
-              <p data-slot="mcp-token-mint-error" role="alert" className="text-xs text-(--tone-danger-fg)">
-                {mintError}
+        <div data-slot="mcp-endpoint-section">
+          <div className="grid grid-cols-1 gap-3 border-y border-(--border-subtle) py-3 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4">
+            <div className="flex min-w-0 flex-col gap-1">
+              <h3 className="text-sm font-medium text-(--text-primary)">
+                {t(locale, "workspace.mcpTokensEndpointLabel")}
+              </h3>
+              <p className="text-xs leading-relaxed text-(--text-muted)">
+                {t(locale, "workspace.mcpTokensEndpointHint")}
               </p>
-            ) : null}
-            <div>
-              <Button type="submit" size="sm" disabled={mintDisabled} status={minting ? "loading" : undefined}>
-                {minting ? t(locale, "workspace.mcpTokensMinting") : t(locale, "workspace.mcpTokensMintAction")}
-              </Button>
             </div>
-          </form>
-        ) : entitlementKnown ? (
-          <div
-            data-slot="mcp-token-pro-lock"
-            className="flex flex-col items-start gap-2 rounded-sm border border-(--border-default) bg-(--surface-card) p-3 text-xs text-(--text-secondary)"
-          >
-            <p>{t(locale, "workspace.mcpTokensProLockNotice")}</p>
-            <a
-              href={upgradeHref}
-              onClick={(event) => spaClick(upgradeHref, event)}
-              className="text-sm font-medium text-(--focus-ring) hover:underline"
-            >
-              {t(locale, "workspace.mcpTokensUpgradeAction")}
-            </a>
-          </div>
-        ) : null}
-
-        {mintedSecret !== null ? (
-          <div
-            data-slot="mcp-token-secret"
-            className="flex flex-col gap-2 rounded-sm border border-(--border-default) bg-(--surface-card) p-3"
-          >
-            <p className="text-xs font-medium text-(--text-primary)">
-              {t(locale, "workspace.mcpTokensSecretLabel")}
-            </p>
-            <p className="text-xs leading-relaxed text-(--text-secondary)">
-              {t(locale, "workspace.mcpTokensSecretOnce")}
-            </p>
-            <code className="font-mono text-xs break-all text-(--text-primary)">{mintedSecret}</code>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 items-center md:border-l md:border-(--border-subtle) md:pl-4">
+              <code
+                id={endpointId}
+                className="min-w-0 font-mono text-xs break-all text-(--text-primary)"
+              >
+                {endpointUrl}
+              </code>
+            </div>
+            <div className="flex items-center md:justify-end">
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => void copyText("secret", mintedSecret)}
+                onClick={() => void copyText("endpoint", endpointUrl)}
               >
-                {copyOutcome?.target === "secret" && copyOutcome.ok
+                {copyOutcome?.target === "endpoint" && copyOutcome.ok
                   ? t(locale, "workspace.mcpTokensCopied")
                   : t(locale, "workspace.mcpTokensCopy")}
               </Button>
-              <Button type="button" variant="ghost" size="sm" onClick={() => setMintedSecret(null)}>
-                {t(locale, "workspace.mcpTokensDismissSecret")}
-              </Button>
             </div>
           </div>
-        ) : null}
+        </div>
+      </FlowSection>
 
-        {copyFailed !== null ? (
-          <p data-slot="mcp-token-copy-error" role="alert" className="text-xs text-(--tone-danger-fg)">
-            {copyFailed}
-          </p>
-        ) : null}
-
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-sm font-medium text-(--text-primary)">
-              {t(locale, "workspace.mcpTokensListHeading")}
-            </h4>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={listLoading}
-              onClick={() => void loadTokens()}
+      {entitlementKnown && mcpAllowed ? (
+        <FlowSection
+          title={t(locale, "workspace.mcpTokensConnectHeading")}
+          subtitle={t(locale, "workspace.mcpTokensConnectOauthDescription", { endpoint: endpointUrl })}
+        >
+          <div data-slot="mcp-token-connect-guide" className="flex flex-col gap-3">
+            <div
+              role="tablist"
+              aria-label={t(locale, "workspace.mcpTokensConnectHeading")}
+              className="flex max-w-full flex-wrap items-center gap-1 border-b border-(--border-subtle)"
             >
-              {tokens !== null
-                ? t(locale, "workspace.mcpTokensRefreshAction")
-                : t(locale, "workspace.mcpTokensLoadAction")}
-            </Button>
+              {connectSnippets.map((snippet, index) => {
+                const selected = snippet.id === activeSnippet.id;
+                return (
+                  <button
+                    key={snippet.id}
+                    id={`mcp-client-tab-${snippet.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    aria-controls="mcp-client-tabpanel"
+                    tabIndex={selected ? 0 : -1}
+                    onClick={() => setActiveClient(snippet.id)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+                      event.preventDefault();
+                      const delta = event.key === "ArrowRight" ? 1 : -1;
+                      const next =
+                        connectSnippets[
+                          (index + delta + connectSnippets.length) % connectSnippets.length
+                        ]!;
+                      setActiveClient(next.id);
+                      event.currentTarget.ownerDocument
+                        .getElementById(`mcp-client-tab-${next.id}`)
+                        ?.focus();
+                    }}
+                    className={
+                      selected
+                        ? "-mb-px border-b-2 border-(--brand-mark-gold) px-3 py-1.5 text-xs font-semibold text-(--text-primary)"
+                        : "-mb-px border-b-2 border-transparent px-3 py-1.5 text-xs font-medium text-(--text-muted) hover:text-(--text-primary)"
+                    }
+                  >
+                    {snippet.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              role="tabpanel"
+              id="mcp-client-tabpanel"
+              aria-labelledby={`mcp-client-tab-${activeSnippet.id}`}
+            >
+              <div data-snippet={activeSnippet.id} className="flex flex-col gap-3">
+                <div className="flex flex-wrap items-start justify-between gap-3 rounded-sm bg-(--surface-inset) px-3 py-2.5">
+                  <pre className="min-w-0 flex-1 font-mono text-xs break-all whitespace-pre-wrap text-(--text-primary)">
+                    {activeSnippet.text}
+                  </pre>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={t(locale, "workspace.mcpTokensConnectCopyAria", { client: activeSnippet.label })}
+                    onClick={() => void copyText(`connect-${activeSnippet.id}`, activeSnippet.text)}
+                  >
+                    {copyOutcome?.target === `connect-${activeSnippet.id}` && copyOutcome.ok
+                      ? t(locale, "workspace.mcpTokensCopied")
+                      : t(locale, "workspace.mcpTokensCopy")}
+                  </Button>
+                </div>
+                {activeSnippet.id === "codex" ? (
+                  <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensConnectHttpHint")}</p>
+                ) : null}
+                <div className="flex flex-col gap-1 border-l-2 border-(--brand-mark-gold) pl-3">
+                  <span className="text-xs font-medium text-(--text-secondary)">
+                    {t(locale, "workspace.mcpTokensConnectSamplePromptLabel")}
+                  </span>
+                  <p data-slot="mcp-token-connect-sample-prompt" className="text-xs leading-relaxed text-(--text-primary)">
+                    {t(locale, "workspace.mcpTokensConnectSamplePrompt")}
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
-          {listLoading ? (
-            <p role="status" className="text-xs text-(--text-muted)">
-              {t(locale, "workspace.mcpTokensLoading")}
+        </FlowSection>
+      ) : null}
+
+      <FlowSection
+        title={t(locale, "workspace.mcpTokensApiKeyHeading")}
+        subtitle={t(locale, "workspace.mcpTokensApiKeyDescription")}
+      >
+        <div data-slot="mcp-api-key-section" className="flex flex-col gap-4">
+          {entitlementKnown && mcpAllowed ? (
+            <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => void mint(event)}>
+              <div className="flex w-full flex-col gap-1.5 sm:max-w-xs">
+                <label htmlFor={labelId} className="text-xs font-medium text-(--text-secondary)">
+                  {t(locale, "workspace.mcpTokensLabelField")}
+                </label>
+                <input
+                  id={labelId}
+                  type="text"
+                  maxLength={MAX_LABEL_LENGTH}
+                  value={label}
+                  disabled={minting}
+                  placeholder={t(locale, "workspace.mcpTokensLabelPlaceholder")}
+                  onChange={(event) => {
+                    setLabel(event.target.value);
+                    setMintError(null);
+                  }}
+                  className="h-(--control-h-md) w-full rounded-sm border border-(--border-default) bg-(--surface-card) px-3 font-mono text-xs text-(--text-primary) outline-none placeholder:text-(--text-muted) focus-visible:border-(--focus-ring) focus-visible:ring-2 focus-visible:ring-(--focus-ring) disabled:cursor-not-allowed disabled:opacity-50"
+                />
+              </div>
+              <Button type="submit" size="sm" disabled={mintDisabled} status={minting ? "loading" : undefined}>
+                {minting ? t(locale, "workspace.mcpTokensMinting") : t(locale, "workspace.mcpTokensMintAction")}
+              </Button>
+              {mintError !== null ? (
+                <p data-slot="mcp-token-mint-error" role="alert" className="w-full text-xs text-(--tone-danger-fg)">
+                  {mintError}
+                </p>
+              ) : null}
+            </form>
+          ) : entitlementKnown ? (
+            <div
+              data-slot="mcp-token-pro-lock"
+              className="flex flex-wrap items-center justify-between gap-3 border-y border-(--border-subtle) py-3 text-xs text-(--text-secondary)"
+            >
+              <p>{t(locale, "workspace.mcpTokensProLockNotice")}</p>
+              <a
+                href={upgradeHref}
+                onClick={(event) => spaClick(upgradeHref, event)}
+                className="text-sm font-medium text-(--focus-ring) hover:underline"
+              >
+                {t(locale, "workspace.mcpTokensUpgradeAction")}
+              </a>
+            </div>
+          ) : null}
+
+          {mintedSecret !== null ? (
+            <div
+              data-slot="mcp-token-secret"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-sm bg-(--surface-inset) p-3"
+            >
+              <div className="flex min-w-0 flex-col gap-1">
+                <p className="text-xs font-medium text-(--text-primary)">
+                  {t(locale, "workspace.mcpTokensSecretLabel")}
+                </p>
+                <p className="text-xs leading-relaxed text-(--text-secondary)">
+                  {t(locale, "workspace.mcpTokensSecretOnce")}
+                </p>
+                <code className="font-mono text-xs break-all text-(--text-primary)">{mintedSecret}</code>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void copyText("secret", mintedSecret)}
+                >
+                  {copyOutcome?.target === "secret" && copyOutcome.ok
+                    ? t(locale, "workspace.mcpTokensCopied")
+                    : t(locale, "workspace.mcpTokensCopy")}
+                </Button>
+                <Button type="button" variant="ghost" size="sm" onClick={() => setMintedSecret(null)}>
+                  {t(locale, "workspace.mcpTokensDismissSecret")}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {copyFailed !== null ? (
+            <p data-slot="mcp-token-copy-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+              {copyFailed}
             </p>
           ) : null}
-          {loadFailed ? (
-            <div className="flex flex-wrap items-center gap-3">
-              <p data-slot="mcp-token-load-error" role="alert" className="text-xs text-(--tone-danger-fg)">
-                {t(locale, "workspace.mcpTokensLoadFailed")}
-              </p>
+
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-medium text-(--text-primary)">
+                {t(locale, "workspace.mcpTokensListHeading")}
+              </h4>
               <Button
                 type="button"
                 variant="outline"
@@ -566,111 +534,134 @@ export function WorkspaceMcpTokensRow({
                 disabled={listLoading}
                 onClick={() => void loadTokens()}
               >
-                {t(locale, "workspace.mcpTokensRetry")}
+                {tokens !== null
+                  ? t(locale, "workspace.mcpTokensRefreshAction")
+                  : t(locale, "workspace.mcpTokensLoadAction")}
               </Button>
             </div>
-          ) : null}
-          {revokeError !== null ? (
-            <p data-slot="mcp-token-revoke-error" role="alert" className="text-xs text-(--tone-danger-fg)">
-              {revokeError}
-            </p>
-          ) : null}
-          {!loadFailed && tokens !== null ? (
-            tokens.length === 0 ? (
-              <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensEmpty")}</p>
-            ) : (
-              <ul className="flex flex-col">
-                {tokens.map((token) => {
-                  const active = token.revokedAt === null;
-                  const confirming = confirmingId === token.id;
-                  return (
-                    <li
-                      key={token.id}
-                      data-token-id={token.id}
-                      className="flex flex-col gap-2 border-b border-(--border-subtle) py-3 last:border-b-0"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-sm font-medium text-(--text-primary)">{token.label}</span>
-                        <StatusBadge tone={active ? "success" : "neutral"}>
-                          {t(
-                            locale,
-                            active ? "workspace.mcpTokensStatusActive" : "workspace.mcpTokensStatusRevoked",
-                          )}
-                        </StatusBadge>
-                      </div>
-                      <dl className="grid gap-1 text-xs text-(--text-muted) sm:grid-cols-2">
-                        <div className="flex gap-1.5">
-                          <dt>{t(locale, "workspace.mcpTokensFingerprintLabel")}:</dt>
-                          <dd className="font-mono text-(--text-primary)">{token.fingerprint}</dd>
+            {listLoading ? (
+              <p role="status" className="text-xs text-(--text-muted)">
+                {t(locale, "workspace.mcpTokensLoading")}
+              </p>
+            ) : null}
+            {loadFailed ? (
+              <div className="flex flex-wrap items-center gap-3">
+                <p data-slot="mcp-token-load-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+                  {t(locale, "workspace.mcpTokensLoadFailed")}
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={listLoading}
+                  onClick={() => void loadTokens()}
+                >
+                  {t(locale, "workspace.mcpTokensRetry")}
+                </Button>
+              </div>
+            ) : null}
+            {revokeError !== null ? (
+              <p data-slot="mcp-token-revoke-error" role="alert" className="text-xs text-(--tone-danger-fg)">
+                {revokeError}
+              </p>
+            ) : null}
+            {!loadFailed && tokens !== null ? (
+              tokens.length === 0 ? (
+                <p className="text-xs text-(--text-muted)">{t(locale, "workspace.mcpTokensEmpty")}</p>
+              ) : (
+                <ul className="flex flex-col divide-y divide-(--border-subtle) border-y border-(--border-subtle)">
+                  {tokens.map((token) => {
+                    const active = token.revokedAt === null;
+                    const confirming = confirmingId === token.id;
+                    return (
+                      <li
+                        key={token.id}
+                        data-token-id={token.id}
+                        className="flex flex-col gap-2 py-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-medium text-(--text-primary)">{token.label}</span>
+                          <StatusBadge tone={active ? "success" : "neutral"}>
+                            {t(
+                              locale,
+                              active ? "workspace.mcpTokensStatusActive" : "workspace.mcpTokensStatusRevoked",
+                            )}
+                          </StatusBadge>
                         </div>
-                        <div className="flex gap-1.5">
-                          <dt>{t(locale, "workspace.mcpTokensScopesLabel")}:</dt>
-                          <dd className="font-mono text-(--text-primary)">{token.scopes.join(", ")}</dd>
-                        </div>
-                        <div className="flex gap-1.5">
-                          <dt>{t(locale, "workspace.mcpTokensCreatedLabel")}:</dt>
-                          <dd className="text-(--text-primary)">{formatTimestamp(token.createdAt)}</dd>
-                        </div>
-                        <div className="flex gap-1.5">
-                          <dt>{t(locale, "workspace.mcpTokensLastUsedLabel")}:</dt>
-                          <dd className="text-(--text-primary)">
-                            {token.lastUsedAt === null
-                              ? t(locale, "workspace.mcpTokensNeverUsed")
-                              : formatTimestamp(token.lastUsedAt)}
-                          </dd>
-                        </div>
-                      </dl>
-                      {active ? (
-                        confirming ? (
-                          <div className="flex flex-col gap-2">
-                            <p className="text-xs text-(--text-muted)">
-                              {t(locale, "workspace.mcpTokensRevokeConfirmHint", { label: token.label })}
-                            </p>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Button
-                                type="button"
-                                variant="destructive-outline"
-                                size="sm"
-                                disabled={revokingId !== null}
-                                onClick={() => void revoke(token)}
-                              >
-                                {t(locale, "workspace.mcpTokensRevokeConfirm")}
-                              </Button>
+                        <dl className="grid gap-1 text-xs text-(--text-muted) sm:grid-cols-2">
+                          <div className="flex gap-1.5">
+                            <dt>{t(locale, "workspace.mcpTokensFingerprintLabel")}:</dt>
+                            <dd className="font-mono text-(--text-primary)">{token.fingerprint}</dd>
+                          </div>
+                          <div className="flex gap-1.5">
+                            <dt>{t(locale, "workspace.mcpTokensScopesLabel")}:</dt>
+                            <dd className="font-mono text-(--text-primary)">{token.scopes.join(", ")}</dd>
+                          </div>
+                          <div className="flex gap-1.5">
+                            <dt>{t(locale, "workspace.mcpTokensCreatedLabel")}:</dt>
+                            <dd className="text-(--text-primary)">{formatTimestamp(token.createdAt)}</dd>
+                          </div>
+                          <div className="flex gap-1.5">
+                            <dt>{t(locale, "workspace.mcpTokensLastUsedLabel")}:</dt>
+                            <dd className="text-(--text-primary)">
+                              {token.lastUsedAt === null
+                                ? t(locale, "workspace.mcpTokensNeverUsed")
+                                : formatTimestamp(token.lastUsedAt)}
+                            </dd>
+                          </div>
+                        </dl>
+                        {active ? (
+                          confirming ? (
+                            <div className="flex flex-col gap-2">
+                              <p className="text-xs text-(--text-muted)">
+                                {t(locale, "workspace.mcpTokensRevokeConfirmHint", { label: token.label })}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Button
+                                  type="button"
+                                  variant="destructive-outline"
+                                  size="sm"
+                                  disabled={revokingId !== null}
+                                  onClick={() => void revoke(token)}
+                                >
+                                  {t(locale, "workspace.mcpTokensRevokeConfirm")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={revokingId !== null}
+                                  onClick={() => setConfirmingId(null)}
+                                >
+                                  {t(locale, "workspace.mcpTokensRevokeCancel")}
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div>
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                disabled={revokingId !== null}
-                                onClick={() => setConfirmingId(null)}
+                                onClick={() => {
+                                  setConfirmingId(token.id);
+                                  setRevokeError(null);
+                                }}
                               >
-                                {t(locale, "workspace.mcpTokensRevokeCancel")}
+                                {t(locale, "workspace.mcpTokensRevokeAction")}
                               </Button>
                             </div>
-                          </div>
-                        ) : (
-                          <div>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              onClick={() => {
-                                setConfirmingId(token.id);
-                                setRevokeError(null);
-                              }}
-                            >
-                              {t(locale, "workspace.mcpTokensRevokeAction")}
-                            </Button>
-                          </div>
-                        )
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            )
-          ) : null}
+                          )
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )
+            ) : null}
+          </div>
         </div>
-      </section>
+      </FlowSection>
     </div>
   );
 }
