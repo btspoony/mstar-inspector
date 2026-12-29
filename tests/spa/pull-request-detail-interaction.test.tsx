@@ -542,17 +542,13 @@ describe("pull request detail (mounted)", () => {
     );
     try {
       const read = () => ({
-        verdict: container.querySelectorAll('[data-slot="metric-value"]')[0]?.textContent ?? "",
+        verdict: container.querySelector('[data-slot="verdict-summary"] [data-slot="status-badge"]')?.textContent ?? "",
         meta: container.querySelector('[data-slot="pr-meta"]')?.textContent ?? "",
       });
-      expect(read().verdict).toBe("ship it");
+      expect(read().verdict).toBe(t("en", "pullRequests.verdictShipIt"));
       expect(read().meta).toContain("model-00");
 
       await press(win, container.querySelectorAll<HTMLElement>('[role="tab"]')[1]);
-      const activity = () =>
-        [...container.querySelectorAll('[data-slot="activity-entry"]')].map((row) => row.textContent ?? "");
-      const aside = activity();
-      expect(aside.length).toBeGreaterThan(0);
       const pagerButton = (label: string) =>
         [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
@@ -566,15 +562,17 @@ describe("pull request detail (mounted)", () => {
         t("en", "pullRequests.reviewRound", { round: 2 }),
         t("en", "pullRequests.reviewRound", { round: 1 }),
       ]);
-      expect(read()).toEqual({ verdict: "ship it", meta: expect.stringContaining("model-00") });
+      expect(read()).toEqual({
+        verdict: t("en", "pullRequests.verdictShipIt"),
+        meta: expect.stringContaining("model-00"),
+      });
       expect(read().meta).not.toContain("model-10");
-      expect(activity()).toEqual(aside);
     } finally {
       await unmount();
     }
   });
 
-  test("the aside names the newest reviews and failures while the PR opens on findings", async () => {
+  test("Reviews and Failures tabs hold history and failures with no aside rail", async () => {
     const corpus = Array.from({ length: 12 }, (_, index) => ({
       verdict: "ship it",
       model: `model-${String(index).padStart(2, "0")}`,
@@ -592,24 +590,20 @@ describe("pull request detail (mounted)", () => {
     try {
       const tabs = () => [...container.querySelectorAll<HTMLElement>('[role="tab"]')];
       expect(tabs()[0]?.getAttribute("aria-selected")).toBe("true");
-      const text = () => container.textContent ?? "";
-      const activity = () =>
-        [...container.querySelectorAll('[data-slot="activity-entry"], [data-slot="timeline-truncated"]')].map(
-          (row) => row.textContent ?? "",
-        );
-      expect(text()).toContain(t("en", "pullRequests.timelineReview", { verdict: "ship it" }));
-      expect(text()).toContain(t("en", "pullRequests.timelineFailure", { stage: "sandbox" }));
-      expect(text()).toContain(t("en", "pullRequests.timelineHidden", { count: 6 }));
-      const aside = activity();
+      expect(container.querySelector("aside")).toBeNull();
 
       await press(win, tabs()[1]);
+      expect(container.textContent).toContain("model-00");
       const pagerButton = (label: string) =>
         [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
         );
       await press(win, pagerButton(t("en", "common.longList.next")));
-      expect(text()).toContain("model-10");
-      expect(activity()).toEqual(aside);
+      expect(container.textContent).toContain("model-10");
+
+      await press(win, tabs()[2]);
+      expect(container.querySelectorAll('[data-slot="failure-stage"]').length).toBeGreaterThan(0);
+      expect(container.textContent).toContain("sandbox");
     } finally {
       await unmount();
     }
@@ -1405,7 +1399,9 @@ describe("pull request detail (mounted)", () => {
       expect(text()).not.toContain("App A pull request");
       const requested = (suffix: string) => fetches.some((url) => url.endsWith(suffix));
       expect(requested("/api/targets/2/pull-requests/acme/web/133")).toBe(true);
-      expect(requested("/api/targets/2/pull-requests/acme/web/133/findings?offset=0&limit=10")).toBe(true);
+      expect(
+        requested("/api/targets/2/pull-requests/acme/web/133/findings?offset=0&limit=10&include_resolved=1"),
+      ).toBe(true);
     } finally {
       await unmount();
     }
@@ -1459,11 +1455,8 @@ describe("the failures scope control reaches history over the wire", () => {
       expect(failuresReads).toHaveLength(1);
       expect(failuresReads[0]).not.toContain("scope=");
       expect(container.querySelectorAll('[data-slot="failure-stage"]')).toHaveLength(0);
-      expect(
-        [...container.querySelectorAll('[data-slot="metric"]')].find(
-          (metric) => metric.querySelector('[data-slot="metric-key"]')?.textContent === t("en", "pullRequests.failures"),
-        )?.querySelector('[data-slot="metric-value"]')?.textContent,
-      ).toBe("0");
+      expect(failuresTab?.textContent).toContain("0");
+      expect(container.querySelector('[data-slot="metric-band"]')).toBeNull();
       expect(container.querySelector('[role="tabpanel"] p')?.textContent).toBe(
         t("en", "pullRequests.noFailures"),
       );
@@ -1513,11 +1506,8 @@ describe("the failures scope control reaches history over the wire", () => {
       await press(win, failuresTab);
 
       expect(container.querySelectorAll('[data-slot="failure-stage"]')).toHaveLength(0);
-      expect(
-        [...container.querySelectorAll('[data-slot="metric"]')].find(
-          (metric) => metric.querySelector('[data-slot="metric-key"]')?.textContent === t("zh_CN", "pullRequests.failures"),
-        )?.querySelector('[data-slot="metric-value"]')?.textContent,
-      ).toBe("0");
+      expect(failuresTab?.textContent).toContain("0");
+      expect(container.querySelector('[data-slot="metric-band"]')).toBeNull();
       expect(scopeControl(container)?.getAttribute("aria-label")).toBe(
         t("zh_CN", "pullRequests.failureScope"),
       );
@@ -2338,6 +2328,92 @@ describe("PR detail finding selection for Copy Fix Prompt (N)", () => {
       expect(textarea?.value).toBe(expected ?? "");
       expect(textarea?.value).toContain("[nit]");
       expect(textarea?.value).not.toContain("[may-fix]");
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("Findings toolbar Select all / Clear update M / K and Copy Fix Prompt (N) live", async () => {
+    const { container, win, unmount } = await mountView(
+      createElement(PullRequestDetailView, {
+        locale: "en",
+        detail: scene().detail,
+        records: recordsOf(scene().pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+      }),
+    );
+    try {
+      const bar = () => container.querySelector<HTMLElement>('[data-slot="findings-selection-bar"]')!;
+      const copy = () => container.querySelector<HTMLButtonElement>('[data-slot="copy-fix-prompt"]')!;
+      expect(bar().textContent).toContain("3 / 3 selected");
+      expect(copy().textContent).toContain("Copy Fix Prompt (3)");
+
+      await press(win, bar().querySelector('[data-slot="findings-clear"]'));
+      expect(bar().textContent).toContain("0 / 3 selected");
+      expect(copy().textContent).toContain("Copy Fix Prompt (0)");
+      expect(copy().disabled).toBe(true);
+      expect(
+        [...container.querySelectorAll<HTMLInputElement>('[data-slot="finding-select"]')].every((box) => !box.checked),
+      ).toBe(true);
+
+      await press(win, bar().querySelector('[data-slot="findings-select-all"]'));
+      expect(bar().textContent).toContain("3 / 3 selected");
+      expect(copy().textContent).toContain("Copy Fix Prompt (3)");
+      expect(copy().disabled).toBe(false);
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("feedback controls sit inside expanded .fd while collapsed card shows only rated badge", async () => {
+    const finding = { ...scene().pages.findings.items[1]!, review_finding_id: "rf-1" };
+    const s = scene({ findings: page([finding], 1) });
+    const { container, win, unmount } = await mountView(
+      createElement(PullRequestDetailView, {
+        locale: "en",
+        detail: s.detail,
+        records: recordsOf(s.pages),
+        onEnsureSection: () => {},
+        onLoadPage: () => {},
+        canManage: true,
+        feedback: [{
+          id: "fb-1",
+          workspaceId: "ws-1",
+          targetId: "t-1",
+          reviewFindingId: "rf-1",
+          owner: "acme",
+          repo: "web",
+          prNumber: 133,
+          findingId: finding.finding_id,
+          signal: "helpful",
+          note: null,
+          category: "correctness",
+          filePath: finding.file_path,
+          mergeClass: "should-fix",
+          createdBy: "alice",
+          createdAt: "2026-12-27T00:00:00.000Z",
+          updatedBy: "alice",
+          updatedAt: "2026-12-27T00:00:00.000Z",
+          promotedAt: null,
+          promotedKind: null,
+          promotedValue: null,
+          promotedScope: null,
+        }],
+      }),
+    );
+    try {
+      const card = container.querySelector('[data-slot="finding"]')!;
+      const fold = card.querySelector<HTMLButtonElement>('button[aria-controls]')!;
+      const detail = card.querySelector<HTMLElement>('[data-slot="finding-detail"]')!;
+      expect(detail.hidden).toBe(true);
+      expect(card.querySelector('[data-slot="finding-rated-badge"]')).not.toBeNull();
+      expect(card.querySelector('[data-slot="finding-header"] [data-slot="finding-feedback"]')).toBeNull();
+      expect(detail.querySelectorAll('[data-slot="finding-feedback-signal"]')).toHaveLength(4);
+
+      await press(win, fold);
+      expect(detail.hidden).toBe(false);
+      expect(detail.querySelector('[data-slot="finding-feedback"]')).not.toBeNull();
     } finally {
       await unmount();
     }

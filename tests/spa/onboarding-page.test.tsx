@@ -1695,8 +1695,8 @@ describe("onboarding-visual harness fixtures", () => {
       remainingDays: null,
     };
     await withVisualHarness("view=repos-empty&scenario=self-hosted", async (win, doc) => {
-      // Real TargetsPage output includes the product EmptyState above the card.
-      expect(doc.body.textContent).toContain(t("en", "targets.emptyTitle"));
+      // The merged zero-repository state is a single centered onboarding card.
+      expect(doc.querySelector('[data-slot="repos-onboarding-card"]')).not.toBeNull();
       const card = doc.querySelector('[data-slot="repos-onboarding-card"]')!;
       expect(card).not.toBeNull();
       const text = card.textContent ?? "";

@@ -1,14 +1,7 @@
 import { FINDING_SEVERITIES, isFindingSeverity } from "../../contracts/finding-severity";
 import { t, type Locale } from "../../i18n";
-import { formatRelativeTime } from "../relative-time";
 import { CATCH_ALL_SEVERITY } from "./data";
-import type {
-  PullRequestCounts,
-  PullRequestFailure,
-  PullRequestFinding,
-  PullRequestHead,
-  PullRequestReview,
-} from "./data";
+import type { PullRequestCounts, PullRequestFinding } from "./data";
 
 /** The three record families the detail face switches between. */
 export type RecordFamily = "findings" | "reviews" | "failures";
@@ -16,7 +9,7 @@ export type RecordFamily = "findings" | "reviews" | "failures";
 const SEVERITY_PRESENTATION = {
   "must-fix": { labelKey: "pullRequests.severityMustFix", tone: "danger" },
   "should-fix": { labelKey: "pullRequests.severityShouldFix", tone: "warn" },
-  "may-fix": { labelKey: "pullRequests.severityMayFix", tone: "warn" },
+  "may-fix": { labelKey: "pullRequests.severityMayFix", tone: "accent" },
   nit: { labelKey: "pullRequests.severityNit", tone: "neutral" },
 } as const;
 
@@ -43,7 +36,77 @@ export const SEVERITY_FILTER_OPTIONS = [
 ];
 
 /** A tone a severity bucket can wear. */
-export type SeverityTone = "danger" | "warn" | "neutral";
+export type SeverityTone = "danger" | "warn" | "accent" | "neutral";
+
+/** Parse `caps` from a string[] or a JSON-encoded/plain string into a clean list. */
+export function parseCapsList(raw: unknown): string[] {
+  let value = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "") return [];
+    try {
+      value = JSON.parse(trimmed);
+    } catch {
+      return trimmed
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part !== "");
+    }
+  }
+  if (typeof value === "string") return value.trim() === "" ? [] : [value.trim()];
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item !== "");
+}
+
+export type InlineSegment = { kind: "text" | "code"; value: string };
+export type FindingBlock =
+  | { kind: "text"; segments: InlineSegment[] }
+  | { kind: "code"; code: string };
+
+function textSegments(chunk: string): InlineSegment[] {
+  const segments: InlineSegment[] = [];
+  const pushText = (part: string): void => {
+    const clean = part.replace(/`+/g, "");
+    if (clean !== "") segments.push({ kind: "text", value: clean });
+  };
+  const re = /`([^`\n]+)`/g;
+  let last = 0;
+  for (const match of chunk.matchAll(re)) {
+    const index = match.index ?? 0;
+    pushText(chunk.slice(last, index));
+    segments.push({ kind: "code", value: match[1] ?? "" });
+    last = index + match[0].length;
+  }
+  pushText(chunk.slice(last));
+  return segments;
+}
+
+/**
+ * Split model finding/fix markdown into plain text (with inline-code spans)
+ * and fenced code blocks so JSX renders them as text nodes without raw
+ * markdown fences or a single backtick delimiter leaking into the DOM.
+ */
+export function parseFindingBlocks(text: string): FindingBlock[] {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const blocks: FindingBlock[] = [];
+  const pushText = (chunk: string): void => {
+    const segments = textSegments(chunk);
+    if (segments.length > 0) blocks.push({ kind: "text", segments });
+  };
+  const fence = /```[^\n`]*\n([\s\S]*?)(?:\n?```|$)/g;
+  let last = 0;
+  for (const match of normalized.matchAll(fence)) {
+    const index = match.index ?? 0;
+    pushText(normalized.slice(last, index));
+    blocks.push({ kind: "code", code: match[1] ?? "" });
+    last = index + match[0].length;
+  }
+  pushText(normalized.slice(last));
+  return blocks;
+}
 
 type SeverityGroup = {
   key: string;
@@ -239,89 +302,5 @@ export function copyOutcomeLabel(
   return t(locale, "pullRequests.copyError");
 }
 
-/**
- * The event-row cap: at most this many merged review/failure rows render, then
- * the PR's first-sighting row. The "earlier events not shown" note is one row
- * more, rendered only when the cap actually dropped an event — so the aside
- * renders `TIMELINE_LIMIT + 1` rows when the history fits the cap and
- * `TIMELINE_LIMIT + 2` at most, which is the DOM the cap tests pin.
- */
-const TIMELINE_LIMIT = 7;
-
 /** How long the copy action's outcome stays on the button before it reverts. */
 export const COPY_OUTCOME_MS = 2000;
-
-/** One merged activity row: a review, a failure, or the PR's first sighting. */
-type ActivityEntry = {
-  at: string;
-  key: string;
-  tone: ActivityTone;
-  label: string;
-  meta: string;
-};
-
-/**
- * The aside's one list, newest first. A truncation note says what the cap
- * dropped; it describes events NEWER than the first sighting, so it sits
- * directly above that row rather than under it.
- */
-type TimelineRow = ActivityEntry | { key: "timeline-truncated"; hidden: number };
-
-/**
- * Derive the aside timeline from the LOADED pages: the merged review/failure
- * history capped at `TIMELINE_LIMIT`, the truncation note when the cap dropped
- * anything, then the PR's own first sighting as the anchor. A section that is
- * not loaded yet contributes no rows — the aside describes the reads the face
- * actually made — but the truncation count reads the per-section TOTALS, so it
- * reports the PR's real remaining history rather than the loaded window's.
- */
-export function timelineRows(
-  locale: Locale,
-  pr: PullRequestHead,
-  reviews: readonly PullRequestReview[],
-  failures: readonly PullRequestFailure[],
-  totals: PullRequestCounts,
-): TimelineRow[] {
-  const history: ActivityEntry[] = [
-    ...reviews.map((review, index) => {
-      const label =
-        review.verdict === ""
-          ? t(locale, "pullRequests.timelineReviewNoVerdict")
-          : t(locale, "pullRequests.timelineReview", { verdict: review.verdict });
-      const attribution = reviewAttribution(locale, review);
-      const when = formatRelativeTime(review.reviewed_at, locale);
-      return {
-        at: review.reviewed_at,
-        key: `review-${index}`,
-        tone: verdictTone(review.verdict),
-        label,
-        meta: attribution === "" ? when : `${when} · ${attribution}`,
-      };
-    }),
-    ...failures.map((failure, index) => ({
-      at: failure.created_at,
-      key: `failure-${index}`,
-      tone: "danger" as const,
-      label:
-        failure.stage === ""
-          ? t(locale, "pullRequests.timelineFailureNoStage")
-          : t(locale, "pullRequests.timelineFailure", { stage: failure.stage }),
-      meta: formatRelativeTime(failure.created_at, locale),
-    })),
-  ].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
-  const shown = history.slice(0, TIMELINE_LIMIT);
-  const hidden = totals.reviews + totals.failures - shown.length;
-  const truncated: TimelineRow[] =
-    hidden > 0 ? [{ key: "timeline-truncated", hidden }] : [];
-  return [
-    ...shown,
-    ...truncated,
-    {
-      at: pr.first_seen_at,
-      key: "first-seen",
-      tone: "neutral",
-      label: t(locale, "pullRequests.timelineFirstSeen"),
-      meta: formatRelativeTime(pr.first_seen_at, locale),
-    },
-  ];
-}

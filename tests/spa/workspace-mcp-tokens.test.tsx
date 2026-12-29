@@ -237,7 +237,12 @@ describe("workspace MCP tokens row", () => {
             ?.closest('[data-slot="flow-section"]')?.textContent,
         ).toContain("Authorization: Bearer");
         expect(page.labelInput()).not.toBeNull();
-        expect(fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens"))).toEqual([]);
+        expect(findButton(page.row(), t("en", "workspace.mcpTokensLoadAction"))).toBeUndefined();
+        expect(
+          fetchStub.calls.filter(
+            (call) => call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens"),
+          ),
+        ).toHaveLength(1);
       } finally {
         await page.close();
         fetchStub.restore();
@@ -324,8 +329,6 @@ describe("workspace MCP tokens row", () => {
     );
     const page = await mountConfig();
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
-
       expect(fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens"))).toHaveLength(1);
       const items = [...(page.row()?.querySelectorAll("li[data-token-id]") ?? [])];
       expect(items).toHaveLength(3);
@@ -337,6 +340,9 @@ describe("workspace MCP tokens row", () => {
       expect(items[0]?.textContent).toContain(t("en", "workspace.mcpTokensNeverUsed"));
       expect(items[0]?.textContent).toContain(t("en", "workspace.mcpTokensStatusActive"));
       expect(findButton(items[0], t("en", "workspace.mcpTokensRevokeAction"))).toBeDefined();
+      expect(findButton(items[0], t("en", "workspace.mcpTokensRevokeAction"))?.getAttribute("data-variant")).toBe(
+        "destructive",
+      );
 
       expect(items[1]?.textContent).toContain("2026-12-27 08:15 UTC");
       expect(items[2]?.textContent).toContain(t("en", "workspace.mcpTokensStatusRevoked"));
@@ -366,7 +372,6 @@ describe("workspace MCP tokens row", () => {
       writes.push(text);
     });
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
       expect(listReads).toBe(1);
       await typeInput(page.win, page.labelInput(), "  Laptop CLI  ");
       await submit(page.win, page.labelInput()?.closest("form") ?? null);
@@ -460,8 +465,6 @@ describe("workspace MCP tokens row", () => {
     });
     const page = await mountConfig();
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
-
       await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRevokeAction")));
       expect(page.row()?.textContent).toContain(
         t("en", "workspace.mcpTokensRevokeConfirmHint", { label: ACTIVE_TOKEN.label }),
@@ -504,7 +507,6 @@ describe("workspace MCP tokens row", () => {
     });
     const page = await mountConfig();
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
       expect(page.row()?.querySelector('[data-slot="mcp-token-load-error"]')?.textContent).toBe(
         t("en", "workspace.mcpTokensLoadFailed"),
       );
@@ -530,6 +532,8 @@ describe("workspace MCP tokens row", () => {
     try {
       const mintButton = findButton(page.row(), t("en", "workspace.mcpTokensMintAction"));
       expect(mintButton?.disabled).toBe(true);
+      expect(page.labelInput()?.classList.contains("h-7.5")).toBe(true);
+      expect(mintButton?.classList.contains("h-7.5")).toBe(true);
       const mintClasses = mintButton?.className.split(/\s+/) ?? [];
       expect(mintClasses).toContain("disabled:bg-(--button-disabled-bg)");
       expect(mintClasses).toContain("disabled:text-(--button-disabled-fg)");
@@ -580,8 +584,6 @@ describe("workspace MCP tokens row", () => {
     });
     const page = await mountConfig();
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
-
       const lock = page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]');
       expect(lock?.textContent).toContain(t("en", "workspace.mcpTokensProLockNotice"));
       const upgradeLink = lock?.querySelector("a");
@@ -656,7 +658,6 @@ describe("workspace MCP tokens row", () => {
     );
     const page = await mountConfig();
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
       expect(page.labelInput()).not.toBeNull();
       expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
     } finally {
@@ -673,7 +674,6 @@ describe("workspace MCP tokens row", () => {
     );
     const page = await mountConfig();
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
       expect(page.labelInput()).not.toBeNull();
       expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
     } finally {
@@ -710,7 +710,6 @@ describe("workspace MCP tokens row", () => {
     );
     const page = await mountConfig({ locale: "en" });
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
       expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')?.textContent).toContain(
         t("en", "workspace.mcpTokensProLockNotice"),
       );
@@ -736,7 +735,6 @@ describe("workspace MCP tokens row", () => {
     );
     const page = await mountConfig({ locale: "en" });
     try {
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
       expect(page.row()?.textContent).toContain(t("en", "workspace.mcpTokensApiKeyHeading"));
 
       await page.rerender("zh_CN");
@@ -754,12 +752,17 @@ describe("workspace MCP tokens row", () => {
     }
   });
 
-  test("connect guide shows for self-hosted and allowed SaaS and hides for locked or unknown entitlement", async () => {
-    const fetchStub = stubFetch();
+  test("connect guide auto-loads and shows for allowed plans and hides when the API reports locked", async () => {
+    let apiMcpAllowed = true;
+    const fetchStub = stubFetch((call) =>
+      call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens")
+        ? json({ tokens: [], mcp_allowed: apiMcpAllowed })
+        : undefined,
+    );
     try {
       const selfHosted = await mountRow();
       try {
-        expect(selfHosted.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
+        expect(selfHosted.row()?.querySelector('[data-slot="mcp-token-connect-guide"]') !== null).toBe(true);
       } finally {
         await selfHosted.close();
       }
@@ -769,7 +772,7 @@ describe("workspace MCP tokens row", () => {
         memberships: [{ ...baseBoot.memberships![0]!, planId: "pro", plan: "Pro" }],
       });
       try {
-        expect(saasPro.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
+        expect(saasPro.row()?.querySelector('[data-slot="mcp-token-connect-guide"]') !== null).toBe(true);
       } finally {
         await saasPro.close();
       }
@@ -780,27 +783,21 @@ describe("workspace MCP tokens row", () => {
       });
       try {
         expect(saasFree.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).toBeNull();
-        expect(saasFree.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).not.toBeNull();
+        expect(saasFree.row()?.querySelector('[data-slot="mcp-token-pro-lock"]') !== null).toBe(true);
       } finally {
         await saasFree.close();
       }
 
-      const unknown = await mountRow({
-        deploymentMode: "unknown" as SpaBoot["deploymentMode"],
+      apiMcpAllowed = false;
+      const apiLocked = await mountRow({
+        deploymentMode: "saas",
+        memberships: [{ ...baseBoot.memberships![0]!, planId: "pro", plan: "Pro" }],
       });
       try {
-        expect(unknown.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).toBeNull();
-        expect(unknown.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).toBeNull();
+        expect(apiLocked.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).toBeNull();
+        expect(apiLocked.row()?.querySelector('[data-slot="mcp-token-pro-lock"]') !== null).toBe(true);
       } finally {
-        await unknown.close();
-      }
-
-      const apiDriven = await mountRow();
-      try {
-        await click(apiDriven.win, findButton(apiDriven.row(), t("en", "workspace.mcpTokensLoadAction")));
-        expect(apiDriven.row()?.querySelector('[data-slot="mcp-token-connect-guide"]')).not.toBeNull();
-      } finally {
-        await apiDriven.close();
+        await apiLocked.close();
       }
     } finally {
       fetchStub.restore();
@@ -808,9 +805,10 @@ describe("workspace MCP tokens row", () => {
   });
 
   test("horizontal client tabs render exactly one snippet and sample prompt at a time and switch on click", async () => {
+    let apiMcpAllowed = true;
     const fetchStub = stubFetch((call) =>
       call.url.endsWith("/api/settings/mcp-tokens") && call.method === "GET"
-        ? json({ tokens: [], mcp_allowed: false, plan_id: "free" })
+        ? json({ tokens: [], mcp_allowed: apiMcpAllowed, plan_id: apiMcpAllowed ? "pro" : "free" })
         : undefined,
     );
     const page = await mountConfig();
@@ -885,8 +883,9 @@ describe("workspace MCP tokens row", () => {
       expect(visibleSnippets()[0]?.getAttribute("data-snippet")).toBe("codex");
       expect(snippetBox(page.row(), "claude-code")).toBeNull();
       expect(snippetBox(page.row(), "cursor")).toBeNull();
-      expect(snippetText("codex")).toContain("http://localhost/mcp");
-      expect(snippetText("codex")).toContain("Authorization: Bearer <token>");
+      expect(snippetText("codex")).toContain("[mcp_servers.mstar_inspector]");
+      expect(snippetText("codex")).toContain('url = "http://localhost/mcp"');
+      expect(snippetText("codex")).toContain('bearer_token_env_var = "MSI_MCP_TOKEN"');
       expect(snippetBox(page.row(), "codex")?.querySelector("button")?.getAttribute("aria-label")).toBeTruthy();
       expect(
         guide()?.querySelector('[data-slot="mcp-token-connect-sample-prompt"]')?.textContent,
@@ -903,8 +902,9 @@ describe("workspace MCP tokens row", () => {
       expect(clientTab("Codex")?.getAttribute("aria-selected")).toBe("true");
       expect(visibleSnippets().map((node) => node.getAttribute("data-snippet"))).toEqual(["codex"]);
 
-      // mcp_allowed=false from the API hides the guide again.
-      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensLoadAction")));
+      // A refresh reporting mcp_allowed=false hides the guide again.
+      apiMcpAllowed = false;
+      await click(page.win, findButton(page.row(), t("en", "workspace.mcpTokensRefreshAction")));
       expect(guide()).toBeNull();
       expect(page.row()?.querySelector('[data-slot="mcp-token-pro-lock"]')).not.toBeNull();
     } finally {
@@ -937,7 +937,11 @@ describe("workspace MCP tokens row", () => {
       const steps = [
         { id: "claude-code", label: "Claude Code", text: "claude mcp add --transport http mstar-inspector http://localhost/mcp" },
         { id: "cursor", label: "Cursor", text: cursorExpected },
-        { id: "codex", label: "Codex", text: "URL: http://localhost/mcp\nAuthorization: Bearer <token>" },
+        {
+          id: "codex",
+          label: "Codex",
+          text: '[mcp_servers.mstar_inspector]\nurl = "http://localhost/mcp"\nbearer_token_env_var = "MSI_MCP_TOKEN"',
+        },
       ] as const;
       for (const step of steps) {
         await selectClient(step.label);
@@ -999,8 +1003,10 @@ describe("workspace MCP tokens row", () => {
       }));
       expect(sample()).toBe(t("zh_CN", "workspace.mcpTokensConnectSamplePrompt"));
       expect(
-        fetchStub.calls.filter((call) => call.url.endsWith("/api/settings/mcp-tokens")),
-      ).toEqual([]);
+        fetchStub.calls.filter(
+          (call) => call.method === "GET" && call.url.endsWith("/api/settings/mcp-tokens"),
+        ),
+      ).toHaveLength(1);
     } finally {
       await page.close();
       fetchStub.restore();

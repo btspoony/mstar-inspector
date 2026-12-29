@@ -173,14 +173,14 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
           // workspace change or losing canManage (effect re-run) resets it.
         },
       );
-      cachedApiJson<unknown>(`${apiBase()}/api/targets`, force ? { force: true } : {}).promise.then(
-        (data) => {
+      void fetch(`${apiBase()}/api/targets`, { credentials: "same-origin" })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data) => {
           if (!active || mine !== stamp) return;
           const rows = parseTargets(data);
           if (rows !== null) setReposCount(rows.length);
-        },
-        () => {},
-      );
+        })
+        .catch(() => {});
     };
     read(false);
     const onRefresh = () => read(true);

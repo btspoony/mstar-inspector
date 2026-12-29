@@ -294,12 +294,14 @@ describe("visual discipline guard", () => {
     expect(boxedClasses).toEqual([]);
   });
 
-  test("ChainsSection uses FlowSection + hairline SettingsRow planes without card boxes or tab shells", () => {
+  test("ChainsSection uses p1 recessed chain items with inline SettingsRow editors and no tab shells", () => {
     const source = readFileSync(join(SPA_DIR, "pages/SettingsPage.tsx"), "utf8");
     const body = source.slice(source.indexOf("function ChainsSection"), source.indexOf("function SeatsSection"));
     expect(body).toContain('data-slot="flow-section"');
+    expect(body).toContain('data-slot="model-chain-item"');
     expect(body).toContain("<SettingsRow");
-    expect(body).toContain("divide-y divide-(--border-subtle)");
+    expect(body).toContain("bg-(--surface-recessed)");
+    expect(body).not.toContain("divide-y divide-(--border-subtle)");
     expect(body).not.toContain("<SectionCard tier");
     expect(body).not.toContain("<Tabs");
   });

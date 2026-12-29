@@ -507,17 +507,12 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     }
                   }
                   if (expected.locale === "zh_CN" && section === "trends") {
-                    const verdictP = Array.from(doc.querySelectorAll("p")).find((p) =>
-                      (p.textContent ?? "").startsWith("结论："),
-                    );
-                    const lineText = verdictP?.textContent ?? "";
-                    if (
-                      verdictP === undefined ||
-                      !lineText.includes("可合并") ||
-                      !lineText.includes("需修复") ||
-                      /ship it|needs fixes|blocked|incomplete/i.test(lineText)
-                    ) {
-                      problems.push(`zh trends verdict line not localized: ${lineText}`);
+                    const bodyText = doc.body.textContent ?? "";
+                    if (bodyText.includes("Verdicts:")) {
+                      problems.push("legacy Verdicts line still rendered");
+                    }
+                    if (/ship it|needs fixes|blocked|incomplete/i.test(bodyText)) {
+                      problems.push("zh trends leaked English verdict text");
                     }
                   }
                   if (expected.locale === "zh_CN" && section === "quality") {
@@ -545,11 +540,9 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 }
 
                 if (group.startsWith("pr-detail") && expected.locale === "zh_CN") {
-                  const band = doc.querySelector('[data-slot="metric-band"]');
-                  const bandText = band?.textContent ?? "";
-                  const firstValue = doc.querySelector('[data-slot="metric-value"]')?.textContent?.trim() ?? "";
-                  if (!firstValue.includes("需修复") || /needs fixes|ship it|must-fix/i.test(bandText)) {
-                    problems.push(`zh PR metric band not localized: ${bandText}`);
+                  const bodyText = doc.body.textContent ?? "";
+                  if (/needs fixes|ship it|must-fix/i.test(bodyText)) {
+                    problems.push("zh PR detail leaked English verdict text");
                   }
                 }
 

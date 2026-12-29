@@ -590,7 +590,7 @@ export function AppsView({
     createBlock === "plan" ? (
       <div
         data-slot="upgrade-notice"
-        className="border-y border-(--border-subtle) py-4 text-center"
+        className="py-2 text-center"
       >
         <p className="text-sm text-(--text-muted)">{t(locale, "apps.createdUpgradeNotice")}</p>
       </div>
@@ -615,7 +615,10 @@ export function AppsView({
       ) : null}
       {loaded !== null ? (
         <>
-          <FlowSection title={t(locale, "apps.availableTitle")}>
+          <FlowSection
+            title={t(locale, "apps.availableTitle")}
+            className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 first:pt-4 last:pb-4"
+          >
             {defaultApp !== undefined && loaded.viewer.role !== "member" ? (
               <DefaultAppSelector
                 locale={locale}
@@ -635,7 +638,7 @@ export function AppsView({
                 </p>
               )
             ) : (
-              <ul className="flex flex-col border-t border-(--border-subtle)">
+              <ul className="flex flex-col divide-y divide-(--border-subtle)">
                 {available.map((app) => (
                   <AvailableAppCardView
                     key={app.id}
@@ -647,7 +650,10 @@ export function AppsView({
               </ul>
             )}
           </FlowSection>
-          <section data-slot="flow-section" className={styles.flowActionSection}>
+          <section
+            data-slot="flow-section"
+            className="flex flex-col gap-3 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
+          >
             <div data-slot="flow-section-header" className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
               <div className={styles.flowActionHeaderText}>
                 <h2 className={styles.flowActionTitle}>{t(locale, "apps.createdTitle")}</h2>
@@ -712,7 +718,7 @@ function AvailableAppCardView({
       data-slot="available-app-card"
       data-app-id={app.id}
       data-state={installation.state}
-      className="flex flex-col gap-2.5 border-b border-(--border-subtle) px-2 py-3.5 transition-colors last:border-b-0 hover:bg-(--surface-inset)"
+      className="flex flex-col gap-2.5 px-2 py-3.5 transition-colors hover:bg-(--surface-inset)"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
@@ -721,7 +727,7 @@ function AvailableAppCardView({
             {app.is_platform ? (
               <span className="font-mono text-xs text-(--text-faint)">{t(locale, "apps.cardPlatform")}</span>
             ) : null}
-            <StatusBadge tone={fact.tone} strength="quiet">{fact.label}</StatusBadge>
+            <StatusBadge tone={fact.tone} strength="soft">{fact.label}</StatusBadge>
           </span>
           {app.description !== null ? (
             <span className="text-sm text-(--text-secondary)">{app.description}</span>
@@ -819,7 +825,7 @@ export function AppsList({
       header: t(locale, "apps.tableStatus"),
       cell: (app) => {
         const pill = appStatusPill(locale, app);
-        return <StatusBadge tone={pill.tone} strength="quiet">{pill.label}</StatusBadge>;
+        return <StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>;
       },
     },
     {

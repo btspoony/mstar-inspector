@@ -31,7 +31,7 @@ export function InsightsPage({ boot }: { boot: SpaBoot }) {
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       <PageHeader title={t(locale, "nav.insights")} description={t(locale, "nav.insightsSubtitle")} />
       <AppInsightsTab
         locale={locale}

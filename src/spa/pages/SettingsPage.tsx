@@ -1037,16 +1037,20 @@ export function ChainsSection({
             onCreated={() => closeDraft()}
           />
         ) : null}
-        <div className="divide-y divide-(--border-subtle)">
+        <div className="flex flex-col gap-1.5">
           {tabs.map((tab) => {
             const stored = tab.isDefault ? payload.model_chain : tab.chain;
             const models = splitModelChain(stored).join(" → ");
             return (
-              <SettingsRow
+              <div
                 key={tab.id}
+                data-slot="model-chain-item"
+                className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2.5"
+              >
+              <SettingsRow
                 locale={locale}
                 id={`model-chain-${tab.id}`}
-                className="border-b-0"
+                className="border-b-0 py-0"
                 title={tab.isDefault ? t(locale, "settings.defaultChain") : tab.id}
                 description={
                   tab.isDefault
@@ -1116,6 +1120,7 @@ export function ChainsSection({
                   />
                 }
               />
+              </div>
             );
           })}
         </div>
@@ -1191,9 +1196,9 @@ export function SeatsSection({
           {payload.model_role_ids.map((role) => (
             <label
               key={role}
-              className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pt-3 pb-3 text-sm font-medium first:pt-0 last:pb-0"
+              className="grid grid-cols-1 items-center gap-2 py-3 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)] md:gap-4"
             >
-              <span>
+              <span className="text-sm font-medium text-(--text-primary)">
                 {role} — {roleHint(role)}
               </span>
               <SearchableCombobox
@@ -1278,7 +1283,7 @@ export function DraftChainPanel({
   return (
     <div
       data-slot="chain-create-panel"
-      className="flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-4"
+      className="flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-4"
       onKeyDown={(event) => {
         if (event.key === "Escape" && !busy) {
           event.preventDefault();
@@ -1427,7 +1432,7 @@ export function ChainEditor({
           {chain.map((selector, index) => (
             <li
               key={chainRowKey(chain, index)}
-              className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-(--radius-control) border border-(--border-default) bg-(--surface-inset) px-3 py-2"
+              className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-3 py-2"
             >
               <span className="min-w-0 break-all font-mono text-sm">{selector}</span>
               <div className="ms-auto flex flex-wrap items-center gap-1.5">
@@ -1453,7 +1458,7 @@ export function ChainEditor({
                 </Button>
                 <Button
                   type="button"
-                  variant="outline"
+                  variant="destructive"
                   size="sm"
                   disabled={busy || chain.length <= 1}
                   onClick={() => setChain(chain.filter((_, i) => i !== index))}

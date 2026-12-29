@@ -75,6 +75,7 @@ describe("the per-workspace ceiling editor", () => {
     const classes = surface.input(CEILING_LABEL)?.className.split(/\s+/) ?? [];
     expect(classes).toContain("w-48");
     expect(classes).not.toContain("w-32");
+    expect(surface.input(CEILING_LABEL)?.getAttribute("data-slot")).toBe("input");
     await surface.close();
   });
 

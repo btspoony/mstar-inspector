@@ -205,9 +205,8 @@ function typeInput(win: Window, input: Element, value: string): Promise<void> {
 
 function multiplierSurfaces(container: Element): { band: string; capability: string[] } {
   const band = container.querySelector('[data-slot="metric-band"]')?.textContent ?? "";
-  const capability = [...container.querySelectorAll("li")]
-    .map((li) => li.textContent ?? "")
-    .filter((text) => text.startsWith(`${t("en", "bots.fieldMultiplier")}:`));
+  const value = container.querySelector('[data-slot="bot-multiplier-value"]')?.textContent ?? "";
+  const capability = value === "" ? [] : [`${t("en", "bots.fieldMultiplier")}: ${value}`];
   return { band, capability };
 }
 
@@ -280,7 +279,8 @@ describe("the owner face", () => {
       await act(async () => editButton.click());
       const editor = defaultRow!.querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement | null;
       expect(editor).not.toBeNull();
-      expect(editor!.className).toContain("bg-(--surface-inset)");
+      expect(editor!.className).toContain("bg-(--surface-recessed)");
+      expect(editor!.closest('[data-slot="model-chain-item"]')).not.toBeNull();
       expect(editor!.querySelector('input[role="combobox"]')).not.toBeNull();
     } finally {
       await face.close();
@@ -418,8 +418,8 @@ describe("the owner face", () => {
   });
 });
 
-describe("the identity default chain strip", () => {
-  test("states identity and the default chain once at top, with no later default-chain restatement", async () => {
+describe("the overview default chain row", () => {
+  test("states identity once and places the default chain once inside the overview cards, without a floating strip", async () => {
     const base = botPayload();
     const chain = "openai/gpt-5, anthropic/claude";
     const face = await mountBot(
@@ -434,9 +434,10 @@ describe("the identity default chain strip", () => {
     try {
       const text = face.text();
       const value = face.container.querySelector('[data-slot="bot-default-chain-value"]');
-      expect(value?.textContent).toBe(
-        t("en", "botDetail.defaultChainReadonly", { models: "openai/gpt-5 → anthropic/claude" }),
-      );
+      expect(value?.textContent).toBe("openai/gpt-5 → anthropic/claude");
+      expect(face.container.querySelector('[data-slot="page-header"] [data-slot="bot-default-chain"]')).toBeNull();
+      expect(face.container.querySelector('[data-slot="page-header"] a[href$="/bots"]')).not.toBeNull();
+      expect(face.container.querySelector('[data-slot="page-header-actions"]')).not.toBeNull();
       expect(text.split("openai/gpt-5").length - 1).toBe(1);
       expect(text).not.toContain(
         t("en", "bots.capabilityDefaultChain", { models: "openai/gpt-5, anthropic/claude" }),
@@ -454,14 +455,13 @@ describe("the identity default chain strip", () => {
     }
   });
 
-  test("keeps the header default chain read-only with no edit button or inline editor", async () => {
+  test("keeps the overview default chain row read-only with no edit button or inline editor", async () => {
     const face = await mountBot(botPayload(), { openConfig: false });
     try {
       const strip = face.container.querySelector('[data-slot="bot-default-chain"]') as unknown as HTMLElement;
       expect(strip).not.toBeNull();
-      expect(strip.querySelector('[data-slot="bot-default-chain-value"]')?.textContent).toBe(
-        t("en", "botDetail.defaultChainReadonly", { models: "anthropic/claude" }),
-      );
+      expect(strip.closest('[data-slot="bot-overview-card"]')).not.toBeNull();
+      expect(strip.querySelector('[data-slot="bot-default-chain-value"]')?.textContent).toBe("anthropic/claude");
       expect(strip.querySelector('[data-slot="settings-row"]')).toBeNull();
       expect(strip.querySelector('[data-slot="settings-row-edit"]')).toBeNull();
       expect(strip.querySelector('[data-slot="settings-row-editor"]')).toBeNull();
@@ -512,7 +512,7 @@ describe("the identity default chain strip", () => {
       const gridClasses = grid.className.split(/\s+/);
       expect(gridClasses).toContain("grid-cols-1");
       expect(gridClasses).toContain("md:grid-cols-2");
-      const sectionTitles = [...grid.querySelectorAll('[data-slot="flow-section"] h2')].map(
+      const sectionTitles = [...grid.querySelectorAll('[data-slot="bot-overview-card"] h3')].map(
         (node) => node.textContent,
       );
       expect(sectionTitles).toEqual([
@@ -597,9 +597,7 @@ describe("the identity default chain strip", () => {
     const face = await mountBot(CONSUMER);
     try {
       const value = face.container.querySelector('[data-slot="bot-default-chain-value"]');
-      expect(value?.textContent).toBe(
-        t("en", "botDetail.defaultChainReadonly", { models: "anthropic/claude" }),
-      );
+      expect(value?.textContent).toBe("anthropic/claude");
       expect(face.text().split("anthropic/claude").length - 1).toBe(1);
       expect(face.text()).not.toContain(t("en", "botDetail.editDefaultChain"));
       expect(face.text()).not.toContain(t("en", "botDetail.goToConfig"));

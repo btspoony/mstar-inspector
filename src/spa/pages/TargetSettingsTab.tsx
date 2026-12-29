@@ -237,19 +237,19 @@ function RepositorySettingRow({
         unreadable || isRepository ? (
           <>
             {unreadable ? (
-              <StatusBadge tone="danger" strength="quiet">
+              <StatusBadge tone="danger" strength="soft">
                 {t(locale, "targets.settings.unreadableBadge")}
               </StatusBadge>
             ) : null}
             {isRepository ? (
-              <StatusBadge tone={overridden ? "warn" : "neutral"} strength="quiet">
+              <StatusBadge tone={overridden ? "warn" : "neutral"} strength="soft">
                 {t(locale, overridden ? "targets.settings.overriddenBadge" : "targets.settings.inheritedBadge")}
               </StatusBadge>
             ) : null}
           </>
         ) : undefined
       }
-      className={unreadable ? "border-l-2 border-l-(--tone-danger-fg) pl-3" : undefined}
+      className={unreadable ? "bg-(--tone-danger-bg)" : undefined}
       action={
         unreadable ? (
           <p className="w-full text-xs text-(--tone-danger-fg)">
@@ -470,11 +470,11 @@ function RepositorySettingEditor({
         </p>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        <Button type="button" size="sm" disabled={busy || depthPending} onClick={() => void submit()}>
-          {t(locale, busy ? "common.saving" : "common.save")}
-        </Button>
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onCancel}>
           {t(locale, "common.cancel")}
+        </Button>
+        <Button type="button" size="sm" disabled={busy || depthPending} onClick={() => void submit()}>
+          {t(locale, busy ? "common.saving" : "common.save")}
         </Button>
         {depthPending ? (
           // The picker starts with no selected item, so Standard needs its own explicit control.
@@ -647,7 +647,7 @@ export function ReviewSettingsCards({
   }
 
   return (
-    <section className="flex flex-col border-b border-(--border-subtle)">
+    <section className="flex flex-col rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-2">
       {(["trigger", "depth", "gate"] as const).map((key) => (
         <RepositorySettingRow
           key={key}

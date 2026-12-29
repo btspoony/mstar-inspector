@@ -182,19 +182,24 @@ describe("AC-6 Quality Insights hero polish", () => {
       for (const bar of costBars) expect(bar.getAttribute("class")).toContain("chart-fill-1");
       expect(costChart.querySelectorAll(".chart-fill-4")).toHaveLength(0);
 
+      for (const cell of cells) {
+        expect(cell.className).toContain("bg-(--surface-card)");
+        expect(cell.className).toContain("border-(--border-subtle)");
+        expect(cell.children).toHaveLength(2);
+      }
       const text = container.textContent ?? "";
       expect(text).not.toContain("Window total:");
       expect(text).not.toContain("Per attempt with recorded usage:");
       expect(text).toContain("estimate");
-      expect(text).toContain("740000");
+      expect(text).toContain("740,000");
       expect(text).toContain("$5.7600");
     } finally {
       await unmount();
     }
   });
 
-  test("StackedBarChart and TrendChart render dashed horizontal-only grids and 4px rounded bar tops", async () => {
-    for (const el of [
+  test("charts render dashed horizontal-only grids, bottom legends, no axis lines, and only top stacked bars rounded", async () => {
+    for (const [index, el] of [
       createElement(StackedBarChart, {
         ariaLabel: "Severity",
         buckets: [
@@ -214,18 +219,27 @@ describe("AC-6 Quality Insights hero polish", () => {
         ],
         seriesLabels: { reviews: "Reviews", findings: "Findings" },
       }),
-    ]) {
+    ].entries()) {
       const { container, unmount } = await mountElement(el);
       try {
         const hLines = [...container.querySelectorAll(".recharts-cartesian-grid-horizontal line")];
         expect(hLines.length).toBeGreaterThan(0);
         for (const line of hLines) expect(line.getAttribute("stroke-dasharray")).toBe("3 3");
         expect(container.querySelectorAll(".recharts-cartesian-grid-vertical line")).toHaveLength(0);
+        expect(container.querySelectorAll(".recharts-cartesian-axis-line")).toHaveLength(0);
 
-        const bars = [...container.querySelectorAll("path.recharts-rectangle")];
-        expect(bars.length).toBeGreaterThan(0);
-        for (const bar of bars) {
-          expect(bar.getAttribute("d") ?? "").toMatch(/A 4,4/);
+        const legend = container.querySelector(".chart-legend");
+        const svg = container.querySelector("svg");
+        expect(legend && svg ? svg.compareDocumentPosition(legend) & 4 : 0).toBeTruthy();
+
+        const lower = [...container.querySelectorAll("path.chart-fill-4")];
+        const top = [...container.querySelectorAll("path.chart-fill-3")];
+        if (index === 0) {
+          expect(lower.length).toBeGreaterThan(0);
+          for (const bar of lower) expect(bar.getAttribute("d") ?? "").not.toMatch(/A 4,4/);
+          for (const bar of top) expect(bar.getAttribute("d") ?? "").toMatch(/A 4,4/);
+        } else {
+          for (const bar of top) expect(bar.getAttribute("d") ?? "").toMatch(/A 4,4/);
         }
       } finally {
         await unmount();
@@ -398,16 +412,16 @@ describe("AC-6 Quality Insights hero polish", () => {
       ]);
       expect(page.container.querySelector('input[role="combobox"]')).not.toBeNull();
       expect(page.container.querySelectorAll('[data-slot="chart-csv"]')).toHaveLength(2);
-
-      const cal = page.container.querySelector('[data-slot="insights-calibration"]');
-      expect(cal).not.toBeNull();
-      expect(cal?.textContent).toContain("平均交付分");
-      expect(cal?.textContent).toContain("86");
-      expect(cal?.textContent).toContain("平均置信度");
-      expect(cal?.textContent).toContain("84%");
-      expect(cal?.textContent).toContain("高置信占比");
-      expect(cal?.textContent).toContain("71%");
-      expect(page.container.textContent).not.toContain("must-fix");
+      // p1: Calibration lives on Tab 2 bottom, not Tab 1; no FlowSection h2 or Verdicts bare line.
+      expect(page.container.querySelector('[data-slot="insights-calibration"]')).toBeNull();
+      expect(page.container.textContent).not.toContain("结论：");
+      expect(page.container.textContent).not.toContain("窗口：");
+      const trendCards = page.container.querySelectorAll('[data-slot="insights-kpi"]');
+      expect(trendCards).toHaveLength(3);
+      for (const card of trendCards) {
+        expect(card.children).toHaveLength(2);
+        expect(card.className).toContain("bg-(--surface-card)");
+      }
 
       await page.clickTab("质量与热点");
       expect(page.container.querySelector('[data-slot="insights-quality-categories"]')).not.toBeNull();
@@ -418,6 +432,24 @@ describe("AC-6 Quality Insights hero polish", () => {
       expect(qualityText).toContain("沙箱暂不可用");
       expect(qualityText).toContain("超时");
       expect(qualityText).toContain("正确性");
+
+      const cal = page.container.querySelector('[data-slot="insights-calibration"]');
+      expect(cal).not.toBeNull();
+      expect(cal?.className).toContain("bg-(--surface-recessed)");
+      expect(cal?.textContent).toContain("平均交付分");
+      expect(cal?.textContent).toContain("86");
+      expect(cal?.textContent).toContain("平均置信度");
+      expect(cal?.textContent).toContain("84%");
+      expect(cal?.textContent).toContain("高置信占比");
+      expect(cal?.textContent).toContain("71%");
+      const details = cal?.querySelector('[data-slot="calibration-details"]') as HTMLElement | null;
+      const toggle = cal?.querySelector('[data-slot="calibration-details-toggle"]') as HTMLButtonElement | null;
+      expect(details?.hidden).toBe(true);
+      expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => toggle?.click());
+      expect(details?.hidden).toBe(false);
+      expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+      expect(page.container.textContent).not.toContain("must-fix");
 
       await page.clickTab("用量与费用");
       expect(page.container.textContent).toContain("gpt-5.2");

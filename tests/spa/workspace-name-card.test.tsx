@@ -213,7 +213,9 @@ describe("workspace configuration", () => {
         fetchStub.calls
           .filter(
             (call) =>
-              !call.url.endsWith("/api/support/grants") && !call.url.endsWith("/api/pull-requests"),
+              !call.url.endsWith("/api/support/grants") &&
+              !call.url.endsWith("/api/pull-requests") &&
+              !call.url.endsWith("/api/targets"),
           )
           .map((call) => `${call.method} ${call.url}`),
       ).toEqual([

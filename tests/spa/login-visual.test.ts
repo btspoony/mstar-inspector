@@ -10,27 +10,33 @@ const pagesCss = readFileSync(join(spaRoot, "pages.module.css"), "utf8");
 describe("login SPA face (A3)", () => {
   test("behavior face is unchanged: signed-in redirect + GitHub form POST", () => {
     expect(loginPage).toContain('if (boot.login) window.location.replace("/dashboard")');
-    expect(loginPage).toContain('<form method="post" action="/dashboard/login">');
+    expect(loginPage).toContain('method="post" action="/dashboard/login"');
     expect(loginPage).toContain("<GitHubMark />");
     expect(loginPage).toContain('{t(locale, "login.signIn")}');
     expect(loginPage).toContain('{t(locale, "login.title")}');
     expect(loginPage).toContain('{t(locale, "login.description")}');
-    expect(loginPage).toContain('{t(locale, "login.trust")}');
+    expect(loginPage).toContain('t(locale, "login.trust")');
     expect(loginPage).toContain('{t(locale, "login.openAccess")}');
     expect(loginPage).toContain('action="/dashboard/locale"');
   });
 
-  test("centered-card reinforced form: wordmark echo + Dawn Brass sheen + concise heading card", () => {
+  test("p1 borderless centered hero: 40px logo lockup, Dawn Brass sheen and bordered tool buttons", () => {
     expect(loginPage).toContain('import { Logo } from "../components/AppSidebar"');
     expect(loginPage).toContain('{t(locale, "nav.brand")}');
     expect(loginPage).toContain("min-h-svh flex-col items-center justify-center");
     expect(loginPage).toContain("max-w-md");
     expect(loginPage).toContain("styles.dawnBrassHero");
+    expect(loginPage).toContain("[&_svg]:size-10");
+    expect(loginPage).toContain('variant="outline"');
+    expect(loginPage).not.toContain('variant="ghost"');
+    expect(loginPage).not.toContain("<Card");
   });
 
-  test("the card title is the page's one hero heading, off the off-shelf scale", () => {
-    expect(loginPage.match(/<CardTitle/g)).toHaveLength(1);
+  test("the borderless h1 is the page's one hero heading with a gold-dot trust strip", () => {
+    expect(loginPage.match(/<CardTitle/g)).toBeNull();
+    expect(loginPage.match(/<h1/g)).toHaveLength(1);
     expect(loginPage).toContain('{t(locale, "login.title")}');
+    expect(loginPage).toContain("text-(--brand-mark-gold)");
     expect(loginPage).not.toContain("text-xl");
   });
 

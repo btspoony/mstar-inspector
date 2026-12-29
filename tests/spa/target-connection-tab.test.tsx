@@ -94,6 +94,14 @@ describe("target connection tab (static SSR)", () => {
     expect(markup).toContain("complete review history are kept");
   });
 
+  test("bound App sits in a card and danger zone uses right-aligned destructive action", () => {
+    const markup = renderTab(true);
+    expect(markup).toContain('data-slot="target-danger-zone"');
+    expect(markup).toContain("justify-between");
+    expect(markup).toContain("bg-(--button-danger-bg)");
+    expect(markup).not.toContain("md:border-l");
+  });
+
   test("a member sees the identity read-only with no remove action", () => {
     const markup = renderTab(false);
     expect(markup).toContain("Acme Inspector");

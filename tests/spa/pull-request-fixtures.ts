@@ -451,7 +451,7 @@ export function quotaRefusalFailure(
  * the tests assert. They answer an empty page at once and stay out of
  * `fetches`, whose counts are about the list/head reads.
  */
-export async function mountTabWithGatedFetch(initialPr: string) {
+export async function mountTabWithGatedFetch(initialPr: string, scopeKind: "target" | "workspace" = "target") {
   type Gate = { url: string; promise: Promise<Response>; resolve: (response: Response) => void };
   const gates: Gate[] = [];
   const fetches: string[] = [];
@@ -485,7 +485,7 @@ export async function mountTabWithGatedFetch(initialPr: string) {
     setTarget = setTargetId;
     return createElement(AppPullRequestsTab, {
       locale: "en",
-      scope: { kind: "target", targetId },
+      scope: scopeKind === "workspace" ? { kind: "workspace" } : { kind: "target", targetId },
       search,
       onSearch: set,
     });

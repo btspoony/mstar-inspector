@@ -26,10 +26,11 @@ export type PrFixPromptFinding = {
   line_end?: number | null;
   title?: string | null;
   body?: string | null;
+  fix?: string | null;
 };
 
 export type PrFixPromptScope = "all" | "must-fix" | "should-fix";
-export type PrFixPromptFormat = "markdown" | "checklist" | "json";
+export type PrFixPromptFormat = "markdown" | "cursor" | "codex" | "checklist" | "json";
 
 export type PrFixPromptInput = {
   pr: {
@@ -64,6 +65,7 @@ type PreparedFinding = {
   lineEnd: number | null;
   title: string;
   body: string;
+  fix: string;
 };
 
 function cleanText(value: string | null | undefined): string {
@@ -95,6 +97,14 @@ function orderedFindings(
     .map(({ finding }) => finding);
 }
 
+export function countPrFixPromptFindings(
+  findings: readonly PrFixPromptFinding[],
+  scope: PrFixPromptScope,
+  includeNit: boolean,
+): number {
+  return orderedFindings(findings, includeNit, scope).length;
+}
+
 function prepareFinding(finding: PrFixPromptFinding): PreparedFinding {
   return {
     mergeClass: mergeClassOf(finding),
@@ -104,6 +114,7 @@ function prepareFinding(finding: PrFixPromptFinding): PreparedFinding {
     lineEnd: finding.line_end ?? null,
     title: cleanText(finding.title),
     body: cleanText(finding.body),
+    fix: cleanText(finding.fix),
   };
 }
 
@@ -135,25 +146,19 @@ function formatItem(item: PreparedFinding, index: number, bodyLimit: number): st
   const categoryPart = item.category === "" ? "" : ` (${item.category})`;
   const heading = `${index + 1}. [${item.mergeClass}]${locationPart}${categoryPart} — ${item.title}`;
   const body = excerptBody(item.body, bodyLimit);
-  return body === "" ? heading : `${heading}\n${body}`;
+  const fix = excerptBody(item.fix, bodyLimit);
+  const lines = [heading];
+  if (body !== "") lines.push(body);
+  if (fix !== "") lines.push(fix.includes("\n") ? `Fix:\n${fix}` : `Fix: ${fix}`);
+  return lines.join("\n");
 }
 
 function renderPrompt(header: string, items: readonly PreparedFinding[], bodyLimit: number): string {
-  const content = [
+  return [
     header,
     ...items.map((item, index) => formatItem(item, index, bodyLimit)),
     PR_FIX_PROMPT_VERIFICATION_INSTRUCTION,
   ].join("\n\n");
-  let maxRun = 0;
-  let run = 0;
-  for (const ch of content) {
-    if (ch === "`") {
-      run += 1;
-      if (run > maxRun) maxRun = run;
-    } else run = 0;
-  }
-  const fence = "`".repeat(Math.max(3, maxRun + 1));
-  return `${fence}\n${content}\n${fence}`;
 }
 
 function renderChecklist(items: readonly PreparedFinding[]): string[] {
@@ -175,24 +180,39 @@ function buildChecklist(items: readonly PreparedFinding[], budget: number): stri
   return single === "" ? null : single;
 }
 
-function renderJson(prNumber: number, headSha: string, items: readonly PreparedFinding[], bodyLimit: number): string {
+function renderJson(
+  prNumber: number,
+  headSha: string,
+  items: readonly PreparedFinding[],
+  bodyLimit: number,
+): string {
   // Whitelisted public fields only; never spread raw finding payloads (internal ids/RP fields).
-  return JSON.stringify({
-    pr: prNumber,
-    head_sha: headSha,
-    findings: items.map((item) => ({
-      merge_class: item.mergeClass,
-      category: item.category,
-      file_path: item.filePath,
-      line_start: item.lineStart,
-      line_end: item.lineEnd,
-      title: item.title,
-      body: excerptBody(item.body, bodyLimit),
-    })),
-  });
+  return JSON.stringify(
+    {
+      pr: prNumber,
+      head_sha: headSha,
+      findings: items.map((item) => ({
+        merge_class: item.mergeClass,
+        category: item.category,
+        file_path: item.filePath,
+        line_start: item.lineStart,
+        line_end: item.lineEnd,
+        title: item.title,
+        body: excerptBody(item.body, bodyLimit),
+        fix: excerptBody(item.fix, bodyLimit),
+      })),
+    },
+    null,
+    2,
+  );
 }
 
-function buildJson(prNumber: number, headSha: string, items: readonly PreparedFinding[], budget: number): string | null {
+function buildJson(
+  prNumber: number,
+  headSha: string,
+  items: readonly PreparedFinding[],
+  budget: number,
+): string | null {
   for (let kept = items.length; kept >= 1; kept -= 1) {
     const candidate = renderJson(prNumber, headSha, items.slice(0, kept), BODY_EXCERPT_MAX);
     if (candidate.length <= budget) return candidate;
@@ -221,9 +241,17 @@ export function buildPrFixPrompt(input: PrFixPromptInput): string | null {
   const prepared = ordered.map(prepareFinding);
   if (format === "checklist") return buildChecklist(prepared, budget);
   if (format === "json") return buildJson(prNumber, headSha, prepared, budget);
-  const header = `Fix prompt for ${cleanText(input.pr.owner)}/${cleanText(input.pr.repo)}#${prNumber}${headSha === "" ? "" : ` (head ${headSha})`}`;
 
-  // Drop lowest-priority tail items first; the fence length is recomputed per render.
+  const target = `${cleanText(input.pr.owner)}/${cleanText(input.pr.repo)}#${prNumber}`;
+  const suffix = headSha === "" ? "" : ` (head ${headSha})`;
+  const header =
+    format === "cursor"
+      ? `@${cleanText(input.pr.repo)} Fix ${target}${suffix}:`
+      : format === "codex"
+        ? `Patch ${target}${headSha === "" ? "" : ` at ${headSha}`}:`
+        : `Fix prompt for ${target}${suffix}`;
+
+  // Drop lowest-priority tail items first until the prompt fits the budget.
   for (let kept = prepared.length; kept >= 1; kept -= 1) {
     const candidate = renderPrompt(header, prepared.slice(0, kept), BODY_EXCERPT_MAX);
     if (candidate.length <= budget) return candidate;

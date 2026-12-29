@@ -548,10 +548,11 @@ describe("AppInsightsTab promotion candidates wiring", () => {
       expect(quality?.textContent).toContain("60.0%");
       expect(card).not.toBeNull();
       expect(card?.textContent).toContain(t("en", "insights.quality.promotionCandidatesLoadFailed"));
-      const qualityIndex = [...(quality?.parentElement?.children ?? [])].indexOf(quality as Element);
-      const cardIndex = [...(card?.parentElement?.children ?? [])].indexOf(card as Element);
-      expect(quality?.parentElement).toBe(card?.parentElement);
-      expect(cardIndex).toBeGreaterThan(qualityIndex);
+      expect(quality).not.toBeNull();
+      expect(card).not.toBeNull();
+      expect(
+        (quality?.compareDocumentPosition(card as Element) ?? 0) & 4, // Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy();
     } finally {
       await view.close();
     }

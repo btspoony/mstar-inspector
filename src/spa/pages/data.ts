@@ -84,6 +84,8 @@ export type InsightsCalibration = {
     legacy_unversioned: number;
   };
   dimensions?: Partial<Record<CalibrationDimensionKey, InsightsCalibrationDimension>>;
+  /** Reviews whose tally.caps array is non-empty (defensive optional). */
+  capped_reviews?: number;
 };
 export type InsightsSummary = {
   window_days: number;
@@ -1557,10 +1559,11 @@ export function parseInsightsCalibration(value: unknown): InsightsCalibration | 
       }
     }
   }
+  const cappedReviews = nonNegativeInteger(value.capped_reviews);
   const hasDimensions = Object.keys(validDimensions).length > 0;
   const hasAverage =
     avg_score_pct !== null || avg_confidence_pct !== null || high_confidence_share !== null;
-  if (!hasAverage && byCalibrationStatus === undefined && !hasDimensions) {
+  if (!hasAverage && byCalibrationStatus === undefined && !hasDimensions && cappedReviews === null) {
     return undefined;
   }
   return {
@@ -1569,6 +1572,7 @@ export function parseInsightsCalibration(value: unknown): InsightsCalibration | 
     high_confidence_share,
     ...(byCalibrationStatus !== undefined ? { by_calibration_status: byCalibrationStatus } : {}),
     ...(hasDimensions ? { dimensions: validDimensions } : {}),
+    ...(cappedReviews !== null ? { capped_reviews: cappedReviews } : {}),
   };
 }
 export function parseInsights(data: unknown): InsightsSummary | null {
@@ -1797,6 +1801,10 @@ export type PullRequestHead = {
   first_seen_at: string;
   last_seen_at: string;
   reviewing: PullRequestReviewing;
+  /** Optional author login projected from pull_requests.author_login. */
+  author_login?: string | null;
+  /** Effective gate minimum score for this PR (frontend falls back to 80). */
+  check_min_score?: number | null;
 };
 export type PullRequestRowSeverityCounts = {
   must_fix?: number;
@@ -1828,6 +1836,8 @@ export type PullRequestReview = {
   severity_counts: Record<string, number>;
   score?: number | null;
   confidence_pct?: number | null;
+  caps?: string | string[] | null;
+  score_version?: string | null;
 };
 /**
  * The detail head's newest review. The head read carries the attribution
@@ -1835,10 +1845,12 @@ export type PullRequestReview = {
  * belong to the paged reviews section, which is the only payload that counts
  * them.
  */
+export type PullRequestScoreFactor = string | Record<string, unknown>;
 export type PullRequestScoreDimension = {
   score: number | null;
   weight?: number;
   applicable?: boolean;
+  factors?: PullRequestScoreFactor[];
 };
 export type PullRequestScoreDimensions = Record<string, PullRequestScoreDimension>;
 export type PullRequestLatestReview = {
@@ -1852,6 +1864,9 @@ export type PullRequestLatestReview = {
   confidence_tier?: string | null;
   calibration_status?: string | null;
   dimensions?: PullRequestScoreDimensions | null;
+  round?: number | null;
+  caps?: string | string[] | null;
+  score_version?: string | null;
 };
 /**
  * One review-failure log row — the diagnostic payload this tab exists for.
@@ -1901,6 +1916,9 @@ export type PullRequestFinding = {
   review_round: number | null;
   review_finding_id?: string;
   fix?: string;
+  state?: "open" | "addressed" | "dismissed";
+  last_seen_round?: number | null;
+  resolution_summary?: string | null;
 };
 
 export type FindingFeedbackSignal = "helpful" | "false_positive" | "intentional" | "noisy_style";
@@ -2016,6 +2034,14 @@ function parsePullRequestHead(value: unknown): PullRequestHead | null {
   if (typeof value.number !== "number" || !Number.isFinite(value.number)) return null;
   if (typeof value.owner !== "string" || typeof value.repo !== "string") return null;
   if (typeof value.first_seen_at !== "string" || typeof value.last_seen_at !== "string") return null;
+  const authorLogin =
+    typeof value.author_login === "string" && value.author_login.trim() !== ""
+      ? value.author_login.trim()
+      : null;
+  const checkMinScore =
+    typeof value.check_min_score === "number" && Number.isFinite(value.check_min_score)
+      ? value.check_min_score
+      : null;
   return {
     number: value.number,
     owner: value.owner,
@@ -2026,6 +2052,8 @@ function parsePullRequestHead(value: unknown): PullRequestHead | null {
     first_seen_at: value.first_seen_at,
     last_seen_at: value.last_seen_at,
     reviewing: parsePullRequestReviewing(value.reviewing),
+    ...(authorLogin !== null ? { author_login: authorLogin } : {}),
+    ...(checkMinScore !== null ? { check_min_score: checkMinScore } : {}),
   };
 }
 function parsePullRequestReviewing(value: unknown): PullRequestReviewing {
@@ -2087,6 +2115,11 @@ function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
     typeof value.calibration_status === "string" && value.calibration_status.trim() !== ""
       ? value.calibration_status.trim()
       : null;
+  const caps = parseCaps(value.caps);
+  const scoreVersion =
+    typeof value.score_version === "string" && value.score_version.trim() !== ""
+      ? value.score_version.trim()
+      : null;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     reviewed_at: value.reviewed_at,
@@ -2096,6 +2129,8 @@ function parseRowLatestReview(value: unknown): PullRequestRow["latest_review"] {
     ...(confidencePct !== null ? { confidence_pct: confidencePct } : {}),
     ...(confidenceTier !== null ? { confidence_tier: confidenceTier } : {}),
     ...(calibrationStatus !== null ? { calibration_status: calibrationStatus } : {}),
+    ...(caps !== null ? { caps } : {}),
+    ...(scoreVersion !== null ? { score_version: scoreVersion } : {}),
   };
 }
 function positiveInteger(value: unknown): number | null {
@@ -2118,6 +2153,11 @@ function parsePullRequestReview(value: unknown): PullRequestReview | null {
     value.confidence_pct <= 100
       ? value.confidence_pct
       : null;
+  const caps = parseCaps(value.caps);
+  const scoreVersion =
+    typeof value.score_version === "string" && value.score_version.trim() !== ""
+      ? value.score_version.trim()
+      : null;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     model: typeof value.model === "string" ? value.model : "",
@@ -2129,7 +2169,19 @@ function parsePullRequestReview(value: unknown): PullRequestReview | null {
     severity_counts: parseSeverityCounts(value.severity_counts),
     ...(score !== null ? { score } : {}),
     ...(confidencePct !== null ? { confidence_pct: confidencePct } : {}),
+    ...(caps !== null ? { caps } : {}),
+    ...(scoreVersion !== null ? { score_version: scoreVersion } : {}),
   };
+}
+function parseCaps(raw: unknown): string | string[] | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed === "" ? null : trimmed;
+  }
+  if (Array.isArray(raw) && raw.every((entry) => typeof entry === "string")) {
+    return raw as string[];
+  }
+  return null;
 }
 function parseSeverityCounts(raw: unknown): Record<string, number> {
   if (typeof raw !== "string") return {};
@@ -2187,6 +2239,15 @@ export function parsePullRequestFinding(value: unknown): PullRequestFinding | nu
   if (!isRecord(value)) return null;
   if (typeof value.finding_id !== "string") return null;
   if (typeof value.line !== "number" && value.line !== null) return null;
+  const state =
+    value.state === "open" || value.state === "addressed" || value.state === "dismissed"
+      ? value.state
+      : undefined;
+  const lastSeenRound = positiveInteger(value.last_seen_round);
+  const resolutionSummary =
+    typeof value.resolution_summary === "string" && value.resolution_summary.trim() !== ""
+      ? value.resolution_summary.trim()
+      : null;
   return {
     finding_id: value.finding_id,
     severity: typeof value.severity === "string" ? value.severity : "",
@@ -2197,6 +2258,9 @@ export function parsePullRequestFinding(value: unknown): PullRequestFinding | nu
     review_round: positiveInteger(value.review_round),
     ...(typeof value.review_finding_id === "string" ? { review_finding_id: value.review_finding_id } : {}),
     ...(typeof value.fix === "string" && value.fix.trim() !== "" ? { fix: value.fix } : {}),
+    ...(state !== undefined ? { state } : {}),
+    ...(lastSeenRound !== null ? { last_seen_round: lastSeenRound } : {}),
+    ...(resolutionSummary !== null ? { resolution_summary: resolutionSummary } : {}),
   };
 }
 
@@ -2369,10 +2433,16 @@ function parseScoreDimensions(raw: unknown): PullRequestScoreDimensions | null {
     if (score === null && entry.score !== null) continue;
     if (score !== null && (score < 0 || score > 100)) continue;
     const weight = finiteCount(entry.weight);
+    const factors = Array.isArray(entry.factors)
+      ? entry.factors.filter(
+          (factor): factor is PullRequestScoreFactor => typeof factor === "string" || isRecord(factor),
+        )
+      : undefined;
     dimensions[key] = {
       score,
       ...(weight !== null ? { weight } : {}),
       ...(typeof entry.applicable === "boolean" ? { applicable: entry.applicable } : {}),
+      ...(factors !== undefined && factors.length > 0 ? { factors } : {}),
     };
   }
   return Object.keys(dimensions).length > 0 ? dimensions : null;
@@ -2404,6 +2474,12 @@ function parseLatestReview(value: unknown): PullRequestLatestReview | null {
       ? value.calibration_status.trim()
       : null;
   const dimensions = parseScoreDimensions(value.dimensions);
+  const round = positiveInteger(value.round);
+  const caps = parseCaps(value.caps);
+  const scoreVersion =
+    typeof value.score_version === "string" && value.score_version.trim() !== ""
+      ? value.score_version.trim()
+      : null;
   return {
     verdict: typeof value.verdict === "string" ? value.verdict : "",
     model: typeof value.model === "string" ? value.model : "",
@@ -2415,6 +2491,9 @@ function parseLatestReview(value: unknown): PullRequestLatestReview | null {
     ...(confidenceTier !== null ? { confidence_tier: confidenceTier } : {}),
     ...(calibrationStatus !== null ? { calibration_status: calibrationStatus } : {}),
     ...(dimensions !== null ? { dimensions } : {}),
+    ...(round !== null ? { round } : {}),
+    ...(caps !== null ? { caps } : {}),
+    ...(scoreVersion !== null ? { score_version: scoreVersion } : {}),
   };
 }
 /**

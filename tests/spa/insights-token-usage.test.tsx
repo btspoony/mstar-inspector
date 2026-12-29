@@ -147,9 +147,10 @@ describe("TokenUsageSection", () => {
       const cells = rows.map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent));
       expect(cells[0]).toEqual(["ark", "deepseek-v4-flash", "5", "150", "10", "5", "60", "225", "$0.7500"]);
       expect(cells[1]).toEqual(["openai", "gpt-5.2", "1", "7", "0", "0", "3", "10", "$0.1250"]);
-      expect(page.container.textContent).toContain(
-        t("en", "insights.tokenUsage.totalSummary", { tokens: 235, cost: "0.8750" }),
-      );
+      const tfoot = page.container.querySelector("tfoot");
+      expect(tfoot?.textContent).toContain("235");
+      expect(tfoot?.textContent).toContain("$0.8750");
+      expect(page.container.querySelector('[data-slot="token-usage-table"]')?.className).toContain("bg-(--surface-card)");
       expect(page.calls).toEqual(["/dashboard/ws_two/api/targets/t-1/token-usage?window=30"]);
     } finally {
       await page.close();
@@ -212,26 +213,30 @@ describe("TokenUsageSection", () => {
       for (const key of ["input", "cacheRead", "cacheWrite", "output"] as const) {
         expect(text).toContain(t("en", `insights.tokenUsage.${key}`));
       }
-      // Exact totals stay in the detail table instead of a duplicate paragraph below the charts.
+      // Exact totals stay in the table tfoot instead of a duplicate paragraph below the charts.
       expect(text).not.toContain(
         t("en", "insights.tokenUsage.chartSummary", { tokens: 235, cost: "0.8750", attempts: 4 }),
       );
       expect(text).not.toContain("Per attempt with recorded usage:");
-      expect(text).toContain(t("en", "insights.tokenUsage.totalSummary", { tokens: 235, cost: "0.8750" }));
-      expect(text).toContain(t("en", "insights.tokenUsage.estimateNote"));
+      expect(text).not.toContain(
+        t("en", "insights.tokenUsage.totalSummary", { tokens: 235, cost: "0.8750" }),
+      );
+      const tableCard = page.container.querySelector('[data-slot="token-usage-table"]');
+      expect(tableCard?.textContent).toContain(t("en", "insights.tokenUsage.estimateNote"));
+      expect(tableCard?.querySelector("tfoot")?.textContent).toContain("$0.8750");
     } finally {
       await page.close();
     }
   });
 
-  test("the attempt copy is scoped to attempts WITH recorded usage — the API count is unchanged", async () => {
+  test("the attempt copy moves into the first KPI's accessible label rather than an asymmetric subtext", async () => {
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(USAGE));
     try {
-      const text = page.container.textContent ?? "";
-      // Failed/interrupted attempts may leave no usage row, so every attempt
-      // mention says "recorded usage" rather than claiming all attempts.
-      expect(text).toContain("4 attempts with recorded usage");
-      expect(text).not.toMatch(/(?<!recorded usage(?::| · ))\battempts\b(?! with recorded usage)/);
+      const kpis = page.container.querySelector('[data-slot="token-usage-kpis"]')!;
+      expect(kpis.textContent).not.toContain("4 attempts with recorded usage");
+      expect(kpis.querySelectorAll('[data-slot="token-usage-kpi"]')[0]?.getAttribute("aria-label")).toContain(
+        "4 attempts with recorded usage",
+      );
     } finally {
       await page.close();
     }
@@ -259,7 +264,12 @@ describe("TokenUsageSection", () => {
         expect(cells[2]?.getAttribute("title")).toBe("58.75");
         expect(cells[3]?.getAttribute("title")).toBe(String(USAGE.total.cost_usd / USAGE.attempts));
         expect(cells[3]?.getAttribute("title")).toBe("0.21875");
-        expect(kpis?.textContent).toContain(t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: 4 }));
+        expect(kpis?.textContent).not.toContain(
+          t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: 4 }),
+        );
+        expect(cells[0]?.getAttribute("aria-label")).toContain(
+          t(locale, "insights.tokenUsage.kpiAttemptsContext", { count: 4 }),
+        );
 
         const firstChart = page.container.querySelector('[data-slot="charts-grid"]');
         expect(firstChart).not.toBeNull();
@@ -377,7 +387,7 @@ describe("TokenUsageSection", () => {
     });
   });
 
-  test("both charts render a 64px YAxis — 7-digit token counts and $x.xxxx ticks fit", async () => {
+  test("both charts use compact 40px YAxis slots with simplified ticks, no axis line, and thousands-formatted table totals", async () => {
     const BIG: TokenUsagePayload = {
       ...USAGE,
       buckets: [
@@ -394,11 +404,16 @@ describe("TokenUsageSection", () => {
     };
     const page = await mount({ scope: { kind: "target", targetId: "t-1" }, windowDays: "30" }, () => json(BIG));
     try {
-      const axisLines = [...page.container.querySelectorAll(".recharts-yAxis line")];
-      expect(axisLines).toHaveLength(2);
-      for (const line of axisLines) {
-        expect(line.getAttribute("width")).toBe("64");
-      }
+      expect(page.container.querySelectorAll(".recharts-yAxis line")).toHaveLength(0);
+      const clipRects = [...page.container.querySelectorAll("clipPath rect")];
+      expect(clipRects.length).toBeGreaterThanOrEqual(2);
+      for (const rect of clipRects.slice(0, 2)) expect(rect.getAttribute("x")).toBe("40");
+      const yTickTexts = [...page.container.querySelectorAll(".recharts-yAxis .recharts-cartesian-axis-tick-value")].map(
+        (el) => el.textContent ?? "",
+      );
+      expect(yTickTexts.some((tick) => tick.includes("1,234"))).toBe(false);
+      expect(page.container.querySelector("tfoot")?.textContent).toContain("1,234,567");
+      expect(page.container.querySelector("tfoot")?.textContent).toContain("1,959,134");
       expect(page.container.textContent).toContain("$12.3456");
     } finally {
       await page.close();
@@ -484,11 +499,13 @@ describe("TokenUsageSection", () => {
 
 describe("TokenUsageCharts", () => {
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`${locale} renders translated chart headings and the estimate note`, () => {
+    test(`${locale} renders translated chart headings without floating estimate note (note lives in table footer)`, () => {
       const html = renderToStaticMarkup(createElement(TokenUsageCharts, { locale, usage: USAGE }));
       expect(html).toContain(t(locale, "insights.tokenUsage.tokensHeading"));
       expect(html).toContain(t(locale, "insights.tokenUsage.costHeading"));
-      expect(html).toContain(t(locale, "insights.tokenUsage.estimateNote"));
+      expect(html).not.toContain(t(locale, "insights.tokenUsage.estimateNote"));
+      const tableHtml = renderToStaticMarkup(createElement(TokenUsageTable, { locale, usage: USAGE }));
+      expect(tableHtml).toContain(t(locale, "insights.tokenUsage.estimateNote"));
     });
   }
 
@@ -499,13 +516,15 @@ describe("TokenUsageCharts", () => {
 
 describe("TokenUsageTable locales", () => {
   for (const locale of ["en", "zh_CN"] as const) {
-    test(`${locale} renders translated headers and the total line`, () => {
+    test(`${locale} renders translated headers and tfoot totals`, () => {
       const html = renderToStaticMarkup(createElement(TokenUsageTable, { locale, usage: USAGE }));
       expect(html).toContain(t(locale, "insights.tokenUsage.provider"));
       expect(html).toContain(t(locale, "insights.tokenUsage.cacheRead"));
-      expect(html).toContain(
+      expect(html).not.toContain(
         t(locale, "insights.tokenUsage.totalSummary", { tokens: 235, cost: "0.8750" }),
       );
+      expect(html).toContain("<tfoot>");
+      expect(html).toContain("$0.8750");
     });
   }
 

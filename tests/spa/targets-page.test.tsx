@@ -232,17 +232,16 @@ describe("repository list (static SSR)", () => {
     expect(targetRow).toContain(">2<");
   });
 
-  test("an empty workspace states the empty case without a pinned 所有仓库 row", () => {
+  test("an empty workspace renders one centered .zr 3-step card with no duplicate EmptyState or table", () => {
     const markup = renderView([], () => {});
     expect(markup).not.toContain(t("en", "targets.allRepositories"));
     expect(markup).not.toContain('href="/dashboard/acme/repos/all"');
-    expect(markup).toContain(t("en", "targets.emptyTitle"));
-    expect(markup).toContain(t("en", "targets.emptyDescription"));
-    // R5: the empty state's single call to action is 添加仓库.
-    const action = /<div data-slot="empty-state-action"[^>]*>([\s\S]*?)<\/div>/.exec(markup);
-    if (action === null) throw new Error("the empty state rendered no action");
-    expect(action[0]).toContain("<button ");
-    expect(action[0]).toContain(`>${t("en", "targets.add")}</button>`);
+    expect(markup.match(/data-slot="repos-onboarding-card"/g)).toHaveLength(1);
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.title"));
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.description"));
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.stepReview"));
+    expect(markup).not.toContain('data-slot="empty-state"');
+    expect(markup).not.toContain("<table");
   });
 
   test("the default face omits a pending target's row link", () => {
@@ -281,7 +280,8 @@ describe("repository list (static SSR)", () => {
     ]);
     expect(markup).toContain(t("en", "targets.heading"));
     expect(markup).not.toContain("Repositories reviewed by this workspace and their review settings.");
-    expect(markup).not.toContain('data-slot="page-header-subtitle"');
+    expect(markup).toContain('data-slot="page-header-subtitle"');
+    expect(markup).toContain(t("en", "targets.subtitle"));
     expect(markup).not.toContain("acme/web");
     expect(markup).not.toContain('data-slot="metric-band"');
     expect(markup).not.toContain('data-slot="metric"');
@@ -434,8 +434,10 @@ describe("the zero-target empty state (mounted)", () => {
     });
     try {
       expect(view.dialog()).toBeNull();
-      const emptyState = view.win.document.querySelector('[data-slot="empty-state-action"]');
-      const action = [...(emptyState?.querySelectorAll("button") ?? [])].find(
+      expect(view.win.document.querySelector('[data-slot="repos-onboarding-card"]')).not.toBeNull();
+      expect(view.win.document.querySelector('[data-slot="empty-state"]')).toBeNull();
+      const headerActions = view.win.document.querySelector('[data-slot="page-header-actions"]');
+      const action = [...(headerActions?.querySelectorAll("button") ?? [])].find(
         (button) => button.textContent === t("en", "targets.add"),
       );
       expect(action).toBeDefined();
@@ -463,16 +465,19 @@ describe("the zero-target onboarding card (Task 3)", () => {
       ),
     );
 
-  test("renders the 2-step card alongside the existing EmptyState semantics", () => {
+  test("renders the single centered 3-step .zr card with gold step numbers and primary actions", () => {
     const raw = renderEmpty({ installHref: installUrl, canManage: true });
     const markup = raw.replaceAll("&amp;", "&").replaceAll("&lt;", "<");
+    expect(markup.match(/data-slot="repos-onboarding-card"/g)).toHaveLength(1);
     expect(markup).toContain('data-slot="repos-onboarding-card"');
     expect(markup).toContain(`aria-label="${t("en", "targets.emptyOnboarding.stepGroupLabel")}"`);
     expect(markup).toContain(t("en", "targets.emptyOnboarding.stepInstall"));
     expect(markup).toContain(t("en", "targets.emptyOnboarding.stepConfigure"));
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.stepReview"));
     expect(markup).not.toContain(t("en", "targets.allRepositories"));
-    expect(markup).toContain(t("en", "targets.emptyTitle"));
-    expect(markup).toContain(t("en", "targets.emptyDescription"));
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.title"));
+    expect(markup).toContain(t("en", "targets.emptyOnboarding.description"));
+    expect(markup).not.toContain('data-slot="empty-state"');
     const primary = /<a [^>]*data-slot="repos-onboarding-primary"[^>]*>/.exec(markup);
     expect(primary).not.toBeNull();
     expect(primary?.[0]).toContain(`href="${installUrl}"`);
@@ -482,7 +487,6 @@ describe("the zero-target onboarding card (Task 3)", () => {
     const pill = /<span [^>]*data-slot="repos-onboarding-pill"[^>]*>([\s\S]*?)<\/span>/.exec(markup);
     expect(pill).not.toBeNull();
     expect(pill?.[1]).toBe("< 30s · 1 OAuth");
-    expect(pill?.[0]).toContain("ml-auto");
   });
 
   test("SaaS empty card renders the ZH < 30s · 1 次授权 pill in the stepper; self-hosted renders no pill", () => {
@@ -3602,6 +3606,21 @@ describe("repository detail page (mounted)", () => {
     try {
       const root = view.win.document.querySelector('[data-slot="tabs"]');
       expect(root?.className).toContain("gap-(--spacing-4)");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test("opening a PR from the repo list drops outer PageHeader and tab bar, keeping PullRequestDetail in place", async () => {
+    const view = await mountDetail(
+      (wire) =>
+        wire.url.endsWith("/api/targets/t-1") ? wireJson(targetPayload(0)) : wireJson({}, 500),
+      { path: "/dashboard/acme/repos/t-1?pr=acme%2Fapi%2F421" },
+    );
+    try {
+      expect(view.win.document.querySelector('[data-slot="page-header"]')).toBeNull();
+      expect(view.win.document.querySelectorAll('[role="tab"]')).toHaveLength(0);
+      expect(view.win.document.querySelector('[data-slot="tabs"]')).not.toBeNull();
     } finally {
       await view.unmount();
     }

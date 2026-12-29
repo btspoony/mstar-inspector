@@ -273,7 +273,7 @@ describe("ReviewRulesCard", () => {
         const opened = await openField(page.win, page.container, field);
         expect(opened.value).not.toBeUndefined();
         const editorBox = fieldWrap(page.container, field)?.querySelector('[data-slot="settings-row-editor"]');
-        expect(editorBox?.className).toContain("bg-(--surface-inset)");
+        expect(editorBox?.className).toContain("bg-(--surface-recessed)");
         expect(fieldSaveButton(page.container, field)?.disabled).toBe(true);
         await click(page.win, editButton(page.container, field));
       }

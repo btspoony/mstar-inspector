@@ -261,9 +261,8 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
       expect(classes(reviewRules)).toContain("border-(--border-subtle)");
       expect(classes(reviewRules)).not.toContain("bg-(--surface-card)");
       expect(classes(reviewRules)).not.toContain("border");
-      expect(reviewRules?.querySelector("h2")?.className).toContain(
-        "text-(length:--typo-heading-16-size)",
-      );
+      expect(reviewRules?.querySelector("h2")?.className).toContain("text-sm");
+      expect(reviewRules?.querySelector("h2")?.className).toContain("font-semibold");
       expect(reviewRules?.querySelectorAll('[data-slot="settings-row"]').length).toBe(4);
 
       // MCP: borderless FlowSections, recessed command well, horizontal underline client tabs.
@@ -292,17 +291,22 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
       expect(classes(membersCard)).toContain("bg-(--surface-card)");
       expect(classes(membersCard)).toContain("border-(--border-subtle)");
       expect(membersCard?.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
-      expect(panel.querySelector("#member-invite-login")).not.toBeNull();
+      expect(panel.querySelector('[data-slot="seat-chip"]')).not.toBeNull();
+      const inviteTrigger = panel.querySelector('[data-slot="members-invite-trigger"]');
+      expect(inviteTrigger).not.toBeNull();
+      await click(page.win, inviteTrigger);
+      expect(page.win.document.querySelector("#member-invite-login")).not.toBeNull();
 
-      // 常规: borderless SettingsRow + danger FlowSection with destructive trigger and no double rule.
+      // 常规: borderless SettingsRow + p1 danger srw row with red title and right-aligned destructive button.
       await click(page.win, byLabel("常规"));
       panel = page.activePanel();
       expect(panel.querySelector('[data-slot="settings-row"][data-setting="workspace-name"]')).not.toBeNull();
       const dangerZone = panel.querySelector('[data-slot="workspace-danger-zone"]');
       expect(dangerZone).not.toBeNull();
       expect(classes(dangerZone)).not.toContain("border-b");
-      expectBorderlessFlowSections(dangerZone as unknown as DomElement);
-      const deleteTrigger = [...panel.querySelectorAll("button")].find(
+      const deleteRow = dangerZone?.querySelector('[data-slot="workspace-delete-row"]');
+      expect(deleteRow?.querySelector("h3")?.className).toContain("text-(--tone-danger-fg)");
+      const deleteTrigger = [...(deleteRow?.querySelectorAll("button") ?? [])].find(
         (node) => node.textContent?.trim() === t("zh_CN", "workspace.deleteButton"),
       );
       expect(deleteTrigger?.getAttribute("data-variant")).toBe("destructive");

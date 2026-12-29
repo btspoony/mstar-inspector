@@ -65,11 +65,11 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(disabled).not.toContain("disabled:opacity-50");
   });
 
-  test("AppInsightsTab section tabs share the line-tab classes while 7/30/90 days stays an outline hairline ToggleGroup", () => {
+  test("AppInsightsTab workspace tabs use single-hairline line tabs and 32px window/repo controls", () => {
     const html = renderToStaticMarkup(
       createElement(AppInsightsTab, {
         locale: "zh_CN",
-        scope: { kind: "target", targetId: "tgt_1" },
+        scope: { kind: "workspace" },
         search: { tab: "settings", window: "30", repo: "", pr: "", section: "quality" },
         onSearch: () => {},
         canManage: false,
@@ -95,10 +95,37 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(active).toContain('data-section="quality"');
     expect(active).toContain('aria-selected="true"');
 
+    const [toolbarTag = ""] = html.match(/<div[^>]*role="region"[^>]*>/) ?? [];
+    expect(toolbarTag).toContain("border-b border-(--border-subtle)");
     const [toggleGroupTag = ""] = html.match(/<div[^>]*data-slot="toggle-group"[^>]*>/) ?? [];
     expect(toggleGroupTag).toContain('data-variant="outline"');
     expect(toggleGroupTag).toContain('data-size="sm"');
     const items = html.match(/data-slot="toggle-group-item"/g) ?? [];
     expect(items).toHaveLength(3);
+    expect(html.replaceAll("&amp;", "&").replaceAll("&gt;", ">")).toContain("[&>div]:h-8");
+  });
+
+  test("AppInsightsTab inside repository detail uses underline-free segment tabs so nested lines never double up", () => {
+    const html = renderToStaticMarkup(
+      createElement(AppInsightsTab, {
+        locale: "zh_CN",
+        scope: { kind: "target", targetId: "tgt_1" },
+        search: { tab: "settings", window: "30", repo: "", pr: "", section: "quality" },
+        onSearch: () => {},
+        canManage: false,
+      }),
+    );
+    const [toolbarTag = ""] = html.match(/<div[^>]*role="region"[^>]*>/) ?? [];
+    expect(toolbarTag).not.toContain("border-b");
+    const [tablistTag = ""] = html.match(/<div[^>]*role="tablist"[^>]*>/) ?? [];
+    expect(tablistTag).toContain('data-variant="segment"');
+    expect(tablistTag).not.toContain("border-b");
+    const tabs = html.match(/<button[^>]*role="tab"[^>]*>/g) ?? [];
+    expect(tabs).toHaveLength(3);
+    for (const tab of tabs) {
+      expect(tab).not.toContain("after:bg-");
+      expect(tab).not.toContain("border-b-2");
+    }
+    expect(html).not.toContain('data-slot="searchable-combobox"');
   });
 });

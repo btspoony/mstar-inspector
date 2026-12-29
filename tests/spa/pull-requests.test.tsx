@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
-import { formatRelativeTime } from "../../src/spa/relative-time";
 import {
   parsePullRequestList,
   pullRequestRefOf,
@@ -141,14 +140,13 @@ describe("tab shell rendering (static SSR)", () => {
 });
 
 describe("pull requests list face (static SSR)", () => {
-  test("a row renders the PR title, state badge and latest verdict", () => {
+  test("a row renders the PR title, state pill and latest verdict", () => {
     const markup = renderToStaticMarkup(
       createElement(PullRequestsListView, { locale: "en", rows: [ROW_OPEN, ROW_CLOSED], onOpen: noSearch }),
     );
     expect(markup).toContain("#42");
     expect(markup).toContain("Add the export button");
     expect(markup).toContain("acme/web");
-    expect(markup).toContain(t("en", "pullRequests.state.open"));
     expect(markup).toContain(t("en", "pullRequests.state.closed"));
     expect(markup).toContain(t("en", "pullRequests.verdictShipIt"));
     expect(markup).toContain("Revert the cache change");
@@ -216,55 +214,51 @@ describe("pull requests list face (static SSR)", () => {
   });
 });
 
-describe("reviewing-now badge on the list row (D11)", () => {
+describe("reviewing-now indicator on the list row (p1)", () => {
   const ACQUIRED_AT = new Date(Date.now() - 5 * 60_000).toISOString();
 
-  const replay = (reviewing: PullRequestReviewing): string =>
-    renderToStaticMarkup(
-      createElement(PullRequestsListView, {
-        locale: "en",
-        rows: [{ ...ROW_OPEN, reviewing }],
-        onOpen: noSearch,
-      }),
+  const inspectRow = (
+    reviewing: PullRequestReviewing,
+    check: (row: HTMLElement) => void,
+  ): Promise<void> =>
+    withMarkup(
+      renderToStaticMarkup(
+        createElement(PullRequestsListView, {
+          locale: "en",
+          rows: [{ ...ROW_OPEN, reviewing }],
+          onOpen: noSearch,
+        }),
+      ),
+      (container) => {
+        const row = container.querySelector("[data-row-key]") as HTMLElement | null;
+        expect(row).not.toBeNull();
+        check(row!);
+      },
     );
 
-  const badges = (markup: string): Promise<string[]> =>
-    withMarkup(markup, (container) =>
-      [...container.querySelectorAll('[data-slot="status-badge"]')].map((badge) => badge.textContent ?? ""),
-    );
-  const stateIconTitle = (markup: string): Promise<string | null | undefined> =>
-    withMarkup(markup, (container) =>
-      container.querySelector('[data-slot="queue-state-icon"]')?.getAttribute("title"),
-    );
+  test("a live lock paints the amber Re-verifying pill on line 1 with no duplicate status badge", () =>
+    inspectRow({ state: "live", head_sha: "abc1234def567", acquired_at: ACQUIRED_AT }, (row) => {
+      const pill = row.querySelector('[data-slot="queue-reverify"]') as HTMLElement | null;
+      expect(pill).not.toBeNull();
+      expect(pill?.textContent).toBe(t("en", "pullRequests.reverifyBadge"));
+      expect(pill?.className).toContain("bg-(--tone-warn-bg)");
+      expect(row.querySelector('[data-slot="status-badge"]')).toBeNull();
+      expect(row.querySelector('[data-slot="queue-state-icon"]')).toBeNull();
+    }));
 
-  test("a live lock paints the badge carrying the attempt's head sha", async () => {
-    const markup = replay({ state: "live", head_sha: "abc1234def567", acquired_at: ACQUIRED_AT });
-    const texts = await badges(markup);
-    expect(await stateIconTitle(markup)).toBe(t("en", "pullRequests.state.open"));
-    expect(texts).toEqual([t("en", "pullRequests.reviewingHead", { head: "abc1234" })]);
-  });
+  test("no live lock paints no Re-verifying pill and no reviewing badge", () =>
+    inspectRow({ state: "none" }, (row) => {
+      expect(row.querySelector('[data-slot="queue-reverify"]')).toBeNull();
+      expect(row.querySelector('[data-slot="status-badge"]')).toBeNull();
+    }));
 
-  test("a live lock with no head sha carries its acquisition time instead", async () => {
-    const texts = await badges(replay({ state: "live", head_sha: "", acquired_at: ACQUIRED_AT }));
-    expect(texts[0]).toBe(
-      t("en", "pullRequests.reviewingSince", { time: formatRelativeTime(ACQUIRED_AT, "en") }),
-    );
-  });
-
-  test("no live lock leaves the state pill alone — no badge, no label of its own", async () => {
-    const markup = replay({ state: "none" });
-    const texts = await badges(markup);
-    expect(await stateIconTitle(markup)).toBe(t("en", "pullRequests.state.open"));
-    expect(texts).toEqual([]);
-  });
-
-  test("an unreadable inflight read paints unknown — not reviewing, not idle", async () => {
-    const markup = replay({ state: "unknown" });
-    const texts = await badges(markup);
-    expect(await stateIconTitle(markup)).toBe(t("en", "pullRequests.state.open"));
-    expect(texts).toEqual([t("en", "pullRequests.reviewingUnknown")]);
-    expect(texts.join(" ")).not.toContain(t("en", "pullRequests.reviewingHead", { head: "abc1234" }));
-  });
+  test("an unreadable inflight read paints unknown — not Re-verifying", () =>
+    inspectRow({ state: "unknown" }, (row) => {
+      expect(row.querySelector('[data-slot="queue-reverify"]')).toBeNull();
+      const badge = row.querySelector('[data-slot="status-badge"]') as HTMLElement | null;
+      expect(badge?.textContent).toBe(t("en", "pullRequests.reviewingUnknown"));
+      expect(badge?.getAttribute("data-tone")).toBe("neutral");
+    }));
 });
 
 describe("pull requests data plane (pure helpers)", () => {
@@ -688,7 +682,7 @@ describe("pull requests tab (mounted)", () => {
   });
 
   test("the toolbar offers payload repos absent from the window; a selection drives the request, all returns to it, refresh keeps the filter", async () => {
-    const { container, fetches, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    const { container, fetches, win, resolve, unmount } = await mountTabWithGatedFetch("", "workspace");
     const repoParamReads = () => fetches.filter((url) => url.includes("repo=acme%2Fapi"));
     const unfilteredReads = () => fetches.filter((url) => url.endsWith("/pull-requests"));
     const openOptions = async () => {
@@ -742,7 +736,7 @@ describe("pull requests tab (mounted)", () => {
   });
 
   test("a failed new repository filter never relabels the previous rows", async () => {
-    const { container, text, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    const { container, text, win, resolve, unmount } = await mountTabWithGatedFetch("", "workspace");
     try {
       await act(async () =>
         resolve("/pull-requests", jsonResponse({ pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] })),
@@ -783,7 +777,7 @@ describe("pull requests tab (mounted)", () => {
           (button) => button.textContent === t("en", "common.retry"),
         ),
       ).toBe(true);
-      expect(container.querySelector('[role="combobox"]')).not.toBeNull();
+      expect(container.querySelector('[role="combobox"]')).toBeNull();
     } finally {
       await unmount();
     }
@@ -823,7 +817,7 @@ describe("pull requests tab (mounted)", () => {
   });
 
   test("a failed filtered read keeps the toolbar reachable; choosing all re-reads unfiltered", async () => {
-    const { container, fetches, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    const { container, fetches, win, resolve, unmount } = await mountTabWithGatedFetch("", "workspace");
     const repoParamReads = () => fetches.filter((url) => url.includes("repo=acme%2Fapi"));
     const unfilteredReads = () => fetches.filter((url) => url.endsWith("/pull-requests"));
     const payload = { pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] };
@@ -866,7 +860,7 @@ describe("pull requests tab (mounted)", () => {
   });
 
   test("a filter change keeps every repository option while its read is in flight", async () => {
-    const { container, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    const { container, win, resolve, unmount } = await mountTabWithGatedFetch("", "workspace");
     const payload = { pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] };
     const openOptions = async (): Promise<Array<string | null>> => {
       await press(win, container.querySelector('[role="combobox"]'));
@@ -911,7 +905,7 @@ describe("pull requests tab (mounted)", () => {
   });
 
   test("a failed filtered read keeps every option and can switch to another repository", async () => {
-    const { container, fetches, win, resolve, unmount } = await mountTabWithGatedFetch("");
+    const { container, fetches, win, resolve, unmount } = await mountTabWithGatedFetch("", "workspace");
     const payload = { pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] };
     const repoReads = (encoded: string) => fetches.filter((url) => url.includes(`repo=${encoded}`));
     const openOptions = async (): Promise<Element[]> => {
@@ -954,35 +948,23 @@ describe("pull requests tab (mounted)", () => {
     }
   });
 
-  test("the repo filter resets to all when the tab switches targets (I-001)", async () => {
-    const { container, fetches, win, switchTarget, resolve, unmount } = await mountTabWithGatedFetch("");
-    const payload = { pull_requests: [ROW_OPEN, ROW_CLOSED], repos: ["acme/api", "acme/web"] };
+  test("target scope hides the repository dropdown and never sends repo= across target switches", async () => {
+    const { container, fetches, switchTarget, resolve, unmount } = await mountTabWithGatedFetch("");
+    const payload = { pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] };
     try {
       await act(async () => resolve("/pull-requests", jsonResponse(payload)));
       await act(async () => {});
-      await press(win, container.querySelector('[role="combobox"]'));
-      const option = [...win.document.querySelectorAll('[role="option"]')].find(
-        (row) => row.textContent === "acme/api",
-      );
-      await press(win, option as unknown as Element);
-      expect(fetches.filter((url) => url.includes("repo=acme%2Fapi"))).toHaveLength(1);
-      await act(async () =>
-        resolve("repo=acme%2Fapi", jsonResponse({ pull_requests: [ROW_CLOSED], repos: ["acme/api", "acme/web"] })),
-      );
-      await act(async () => {});
-      expect(container.textContent ?? "").toContain("Revert the cache change");
-      expect(container.textContent ?? "").not.toContain("Add the export button");
+      expect(container.textContent ?? "").toContain("Add the export button");
+      expect(container.querySelector('[role="combobox"]')).toBeNull();
 
       await switchTarget("2");
       const targetTwoReads = fetches.filter((url) => url.includes("/targets/2/"));
       expect(targetTwoReads).toHaveLength(1);
       expect(targetTwoReads[0]).not.toContain("repo=");
+      expect(fetches.every((url) => !url.includes("repo="))).toBe(true);
       await act(async () => resolve("/targets/2/pull-requests", jsonResponse(payload)));
       await act(async () => {});
-      expect(container.textContent ?? "").toContain("Add the export button");
-      expect(container.querySelector<HTMLInputElement>('[role="combobox"]')?.value).toBe(
-        t("en", "pullRequests.filterRepoAll"),
-      );
+      expect(container.querySelector('[role="combobox"]')).toBeNull();
     } finally {
       await unmount();
     }

@@ -93,6 +93,11 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 6; i += 1) await act(async () => {});
 }
 
+async function clickRerunAndConfirm(container: HTMLElement, win: Window): Promise<void> {
+  await click(win, findButton(container, "Rerun review"));
+  await click(win, findButton(container, "Confirm Rerun"));
+}
+
 async function click(win: Window, node: Element | null | undefined): Promise<void> {
   if (node == null) throw new Error("click target is null");
   await act(async () => {
@@ -172,21 +177,29 @@ function renderDetail(
 const PR_URL = `http://localhost${REPO_PATH}?tab=pull-requests&pr=acme%2Fapi%2F42`;
 
 describe("PR detail rerun action and ?rerun=1 confirmation", () => {
-  test("renders the Rerun review action with explicit billing disclosure and no POST on mount", async () => {
+  test("renders compact Rerun action, moves billing disclosure into confirm prompt and posts nothing before Confirm", async () => {
     const stub = makeDetailFetch();
     const page = await mountNode(PR_URL, renderDetail(), stub.fetch);
     try {
       expect(page.container.textContent).toContain("Rerun review");
-      expect(page.container.textContent).toContain("new review round");
+      expect(page.container.textContent).not.toContain("new review round");
+      expect(page.container.querySelector('[data-slot="rerun-confirm-inline"]')).toBeNull();
+      expect(stub.calls.filter((call) => call.method === "POST")).toHaveLength(0);
+
+      await click(page.win, findButton(page.container, "Rerun review"));
+      expect(page.container.querySelector('[data-slot="rerun-confirm-inline"]')).not.toBeNull();
       expect(page.container.textContent).toContain("consumes workspace review quota");
       expect(page.container.textContent).toContain("no new model charge");
       expect(stub.calls.filter((call) => call.method === "POST")).toHaveLength(0);
+
+      await click(page.win, findButton(page.container, "Confirm Rerun"));
+      expect(stub.calls.filter((call) => call.method === "POST")).toHaveLength(1);
     } finally {
       await page.close();
     }
   });
 
-  test("ZH locale renders the Rerun action and billing disclosure with parity copy", async () => {
+  test("ZH locale renders the Rerun action and moves billing disclosure into confirm prompt", async () => {
     const stub = makeDetailFetch();
     const page = await mountNode(
       PR_URL,
@@ -196,6 +209,8 @@ describe("PR detail rerun action and ?rerun=1 confirmation", () => {
     );
     try {
       expect(page.container.textContent).toContain(zhCN.pullRequests.rerunAction);
+      expect(page.container.textContent).not.toContain(zhCN.pullRequests.rerunBillingDisclosure);
+      await click(page.win, findButton(page.container, zhCN.pullRequests.rerunAction));
       expect(page.container.textContent).toContain(zhCN.pullRequests.rerunBillingDisclosure);
     } finally {
       await page.close();
@@ -242,7 +257,7 @@ describe("PR detail rerun action and ?rerun=1 confirmation", () => {
       stub.fetch,
     );
     try {
-      await click(page.win, findButton(page.container, "Rerun review"));
+      await clickRerunAndConfirm(page.container, page.win);
       const posts = stub.calls.filter((call) => call.method === "POST");
       expect(posts).toHaveLength(1);
       expect(posts[0]!.url).toBe("/dashboard/ws_acme/api/pull-requests/acme/api/42/rerun");
@@ -259,7 +274,7 @@ describe("PR detail rerun action and ?rerun=1 confirmation", () => {
       });
       const page = await mountNode(PR_URL, renderDetail(), stub.fetch);
       try {
-        await click(page.win, findButton(page.container, "Rerun review"));
+        await clickRerunAndConfirm(page.container, page.win);
         const expected = canUseComment
           ? "You don’t have permission to rerun this review here. To rerun on GitHub, mention the bot in a PR comment."
           : "You don’t have permission to rerun this review.";
@@ -305,7 +320,7 @@ describe("PR detail rerun action and ?rerun=1 confirmation", () => {
     });
     const page1 = await mountNode(PR_URL, renderDetail(), already.fetch);
     try {
-      await click(page1.win, findButton(page1.container, "Rerun review"));
+      await clickRerunAndConfirm(page1.container, page1.win);
       expect(page1.container.textContent).toContain("A review is already running for this commit.");
     } finally {
       await page1.close();
@@ -316,7 +331,7 @@ describe("PR detail rerun action and ?rerun=1 confirmation", () => {
     });
     const page2 = await mountNode(PR_URL, renderDetail(), refused.fetch);
     try {
-      await click(page2.win, findButton(page2.container, "Rerun review"));
+      await clickRerunAndConfirm(page2.container, page2.win);
       expect(page2.container.textContent).toContain(en.pullRequests.rerunFailed);
       expect(page2.container.textContent).not.toContain("operational_paused");
     } finally {
@@ -352,7 +367,7 @@ describe("WorkspaceRerunBadgeRow", () => {
     try {
       const row = page.container.querySelector('[data-setting="workspace-rerun-badge"]');
       expect(row).not.toBeNull();
-      expect(row?.textContent).toContain("Suppress the rerun badge on public repositories");
+      expect(row?.textContent).toContain(en.workspace.rerunBadgeHeading);
       await click(page.win, findButton(row as HTMLElement, t("en", "common.edit")));
       const checkbox = row?.querySelector('input[type="checkbox"]') as unknown as HTMLInputElement;
       expect(checkbox.checked).toBe(false);

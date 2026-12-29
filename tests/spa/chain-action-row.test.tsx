@@ -21,7 +21,7 @@ describe("I-000647: the chain editor's action row hangs off the trailing edge", 
       }),
     );
 
-  test("the picker, add, save and cancel share one wrapping, right-aligned row inside the --surface-inset panel", async () => {
+  test("the picker, add, save and cancel share one wrapping, right-aligned row inside the recessed panel", async () => {
     const row = await withMarkup(panelHtml(), (container) => {
       const find = (label: string) =>
         [...container.querySelectorAll("button")].find((node) => node.textContent === label) ?? null;
@@ -38,7 +38,7 @@ describe("I-000647: the chain editor's action row hangs off the trailing edge", 
       expect(cancel!.parentElement).toBe(shared);
       expect(shared.contains(picker)).toBe(true);
       const panel = container.querySelector('[data-slot="chain-create-panel"]');
-      expect(panel?.className).toContain("bg-(--surface-inset)");
+      expect(panel?.className).toContain("bg-(--surface-recessed)");
       return { classes: [...shared.classList], label: save!.textContent };
     });
 

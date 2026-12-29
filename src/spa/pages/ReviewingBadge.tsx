@@ -14,8 +14,8 @@ import type { PullRequestReviewing } from "./data";
  * superseded, or abandoned label of its own. `unknown` paints a quiet neutral
  * note so a failed inflight read can never be read as idle.
  *
- * Both strengths are `quiet` (edge + label, no tint): the filled soft face is
- * reserved for the PR's own state pill it sits beside.
+ * Live reviews use an amber (`warn`) soft pill matching the queue's reviewing
+ * accent; `unknown` stays a quiet neutral note.
  */
 export function ReviewingBadge({
   locale,
@@ -38,7 +38,7 @@ export function ReviewingBadge({
   }
   const head = reviewing.head_sha.slice(0, 7);
   return (
-    <StatusBadge tone="accent" strength="quiet">
+    <StatusBadge tone="warn" strength="soft">
       {head === ""
         ? t(locale, "pullRequests.reviewingSince", {
             time: formatRelativeTime(reviewing.acquired_at, locale),

@@ -633,47 +633,53 @@ export function BotQuotaOverridesEditor({
   return (
     <div className="flex flex-col gap-3" data-slot="bot-quota-overrides">
       <p className="text-sm text-muted-foreground">{t(locale, "bots.overridesHint")}</p>
-      {notice === null ? null : <p className="text-sm text-(--tone-warn-fg)">{notice}</p>}
+      {notice === null ? null : <PageNotice kind="error" message={notice} />}
       {rows.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t(locale, "bots.overridesEmpty")}</p>
       ) : (
-        <ul className="flex flex-col gap-1">
+        <ul className="flex flex-col gap-1.5">
           {rows.map((row) => (
-            <li key={row.workspaceId} className="flex items-center justify-between gap-2 text-sm">
-              <span className="font-mono text-xs">{row.workspaceId}</span>
-              <span className="tabular-nums">{formatCredits(row.monthlyRp, rpPerCredit)}</span>
-              <button
-                type="button"
-                className="text-xs underline"
-                disabled={busy}
-                aria-label={t(locale, "bots.overrideClear", { workspace: row.workspaceId })}
-                onClick={() => void write(row.workspaceId, null)}
-              >
-                {t(locale, "bots.overrideClearLabel")}
-              </button>
+            <li
+              key={row.workspaceId}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) px-2.5 py-1.5 text-xs"
+            >
+              <span className="font-mono">{row.workspaceId}</span>
+              <div className="flex items-center gap-2">
+                <span className="tabular-nums">{formatCredits(row.monthlyRp, rpPerCredit)}</span>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  disabled={busy}
+                  aria-label={t(locale, "bots.overrideClear", { workspace: row.workspaceId })}
+                  onClick={() => void write(row.workspaceId, null)}
+                >
+                  {t(locale, "bots.overrideClearLabel")}
+                </Button>
+              </div>
             </li>
           ))}
         </ul>
       )}
       <div className="flex flex-wrap items-end gap-2">
-        <input
-          className="w-56 rounded-md border border-(--border-default) px-2 py-1 text-sm"
+        <Input
+          className="h-7.5 w-56 bg-(--surface-recessed)"
           aria-label={t(locale, "bots.overrideWorkspace")}
           placeholder={t(locale, "bots.overrideWorkspace")}
           value={workspaceId}
           onChange={(event) => setWorkspaceId(event.target.value)}
         />
-        <input
-          className="w-48 rounded-md border border-(--border-default) px-2 py-1 text-sm tabular-nums"
+        <Input
+          className="h-7.5 w-48 bg-(--surface-recessed) tabular-nums"
           aria-label={`${t(locale, "botDetail.share.monthlyCap")} (${t(locale, "credits.unit")})`}
           placeholder={`${t(locale, "botDetail.share.monthlyCap")} (${t(locale, "credits.unit")})`}
           value={ceiling}
           onChange={(event) => setCeiling(event.target.value)}
         />
-        <Button type="button" variant="outline" disabled={busy} onClick={cancel}>
+        <Button type="button" variant="outline" size="sm" className="h-7.5" disabled={busy} onClick={cancel}>
           {t(locale, "common.cancel")}
         </Button>
-        <Button type="button" disabled={busy || !dirty} onClick={submit}>
+        <Button type="button" size="sm" className="h-7.5" disabled={busy || !dirty} onClick={submit}>
           {t(locale, "common.save")}
         </Button>
       </div>

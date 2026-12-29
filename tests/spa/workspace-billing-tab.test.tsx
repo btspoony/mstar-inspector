@@ -230,7 +230,7 @@ describe("WorkspaceBillingTab", () => {
     try {
       const banner = page.container.querySelector('[data-slot="billing-banner"]');
       expect(banner).not.toBeNull();
-      expect(banner?.getAttribute("role")).toBe("alert");
+      expect(banner?.querySelector('[role="alert"]')).not.toBeNull();
       shouldFail = false;
       await click(page.win, banner?.querySelector("button"));
       expect(page.container.querySelector('[data-slot="billing-banner"]')).toBeNull();
@@ -627,6 +627,9 @@ describe("WorkspaceBillingTab", () => {
         expect(rows[0]!.querySelector("time")?.textContent).toBe("2026-12-01 08:09 UTC");
         expect(rows[0]!.textContent).toContain("+2.50 Credits");
         expect(rows[1]!.textContent).toContain("-1.25 Credits");
+        expect(rows[0]!.lastElementChild?.className).toContain("text-(--tone-success-fg)");
+        expect(rows[1]!.lastElementChild?.className).not.toContain("text-(--tone-success-fg)");
+        expect(rows[0]!.className).toContain("grid-cols-12");
         expect(rows[0]!.querySelector('[data-slot="ledger-lot-source"]')?.textContent).toContain(
           t(locale, "workspace.billingLotSourceSubscription"),
         );

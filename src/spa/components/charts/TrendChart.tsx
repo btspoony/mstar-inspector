@@ -38,16 +38,6 @@ export const TrendChart = memo(function TrendChart({
 
   return (
     <div ref={containerRef}>
-      <div className="chart-legend">
-        <span className="chart-legend-item">
-          <span className={`chart-legend-swatch ${REVIEWS.swatch}`} aria-hidden="true" />
-          <span className="chart-legend-label">{seriesLabels.reviews}</span>
-        </span>
-        <span className="chart-legend-item">
-          <span className={`chart-legend-swatch ${FINDINGS.swatch}`} aria-hidden="true" />
-          <span className="chart-legend-label">{seriesLabels.findings}</span>
-        </span>
-      </div>
       <RBarChart
         data={points}
         width={width}
@@ -64,10 +54,11 @@ export const TrendChart = memo(function TrendChart({
           dataKey="week"
           interval={stackedXAxisInterval(points.length, width, Y_AXIS_W, PAD_R)}
           tickFormatter={(week: string) => formatDateLabel(week)}
+          axisLine={false}
           tickLine={false}
           height={AXIS_H}
         />
-        <YAxis width={Y_AXIS_W} allowDecimals={false} tickLine={false} />
+        <YAxis width={Y_AXIS_W} allowDecimals={false} axisLine={false} tickLine={false} />
         <Tooltip
           cursor={false}
           labelFormatter={(week) => formatDateLabel(String(week))}
@@ -88,6 +79,16 @@ export const TrendChart = memo(function TrendChart({
           isAnimationActive={false}
         />
       </RBarChart>
+      <div className="chart-legend">
+        <span className="chart-legend-item">
+          <span className={`chart-legend-swatch ${REVIEWS.swatch}`} aria-hidden="true" />
+          <span className="chart-legend-label">{seriesLabels.reviews}</span>
+        </span>
+        <span className="chart-legend-item">
+          <span className={`chart-legend-swatch ${FINDINGS.swatch}`} aria-hidden="true" />
+          <span className="chart-legend-label">{seriesLabels.findings}</span>
+        </span>
+      </div>
     </div>
   );
 });

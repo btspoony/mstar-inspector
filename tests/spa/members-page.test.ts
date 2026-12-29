@@ -394,22 +394,33 @@ describe("members list (rendered)", () => {
         expect(container.querySelector('[data-slot="error-state"]')).toBeNull();
         expect(container.querySelectorAll('[data-slot="list-row"]').length).toBe(2);
         const invitesReads = calls.filter((url) => url.endsWith("/api/members/invites"));
-        const inviteInput = container.querySelector("#member-invite-login");
+        const inviteTrigger = container.querySelector(
+          '[data-slot="members-invite-trigger"]',
+        ) as HTMLButtonElement | null;
+        const inviteInput = () => win.document.querySelector("#member-invite-login");
         const hasRemoveOrRoleMenu = [...container.querySelectorAll("button")].some((button) =>
           (button.getAttribute("aria-label") ?? "").startsWith(
             t("en", "members.actionsMenuLabel", { login: "" }),
           ),
         );
+        expect(container.querySelector('[data-slot="seat-chip"]')).not.toBeNull();
         if (role === "member") {
           expect(invitesReads).toEqual([]);
-          expect(inviteInput).toBeNull();
+          expect(inviteTrigger).toBeNull();
+          expect(inviteInput()).toBeNull();
           expect(hasRemoveOrRoleMenu).toBe(false);
           expect(container.textContent).not.toContain("hubot");
         } else {
           expect(invitesReads.length).toBeGreaterThan(0);
-          expect(inviteInput).not.toBeNull();
+          expect(inviteTrigger).not.toBeNull();
+          await act(async () => inviteTrigger?.click());
+          expect(inviteInput()).not.toBeNull();
           expect(hasRemoveOrRoleMenu).toBe(true);
           expect(container.textContent).toContain("hubot");
+          const revokeButton = [...container.querySelectorAll("button")].find(
+            (button) => button.textContent === t("en", "members.revoke"),
+          );
+          expect(revokeButton?.getAttribute("data-variant")).toBe("destructive");
         }
       } finally {
         await act(async () => root.unmount());

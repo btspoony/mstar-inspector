@@ -15,7 +15,6 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-  FlowSection,
   Input,
   Select,
   SelectContent,
@@ -302,6 +301,8 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
   const [notice, setNotice] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [inviteLogin, setInviteLogin] = useState("");
   const [inviteRole, setInviteRole] = useState<"admin" | "member">("member");
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteError, setInviteError] = useState<{ kind: NoticeKind; message: string } | null>(null);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -343,17 +344,18 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
     if (busy) return;
     const key = inviteLoginNoticeKey(inviteLogin);
     if (key) {
-      setNotice({ kind: "error", message: t(locale, key, { login: inviteLogin }) });
+      setInviteError({ kind: "error", message: t(locale, key, { login: inviteLogin }) });
       return;
     }
     const trimmed = inviteLogin.trim();
     const existed = members?.some((m) => m.github_login.toLowerCase() === trimmed.toLowerCase()) ?? false;
     setBusy(true);
+    setInviteError(null);
     try {
       const { status, body } = await postMemberWrite(base, { kind: "invite", login: trimmed, role: inviteRole });
       if (status >= 400) {
         const failure = inviteFailureNotice(status, body, existed);
-        setNotice({ kind: failure.kind, message: t(locale, failure.key, { login: trimmed }) });
+        setInviteError({ kind: failure.kind, message: t(locale, failure.key, { login: trimmed }) });
         return;
       }
       await load({ background: true });
@@ -362,8 +364,10 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
         message: t(locale, existed ? "notice.warn.alreadyMember" : "notice.success.invited", { login: trimmed }),
       });
       setInviteLogin("");
+      setInviteOpen(false);
+      setInviteError(null);
     } catch {
-      setNotice({ kind: "error", message: t(locale, "notice.error.inviteFailed", { login: trimmed }) });
+      setInviteError({ kind: "error", message: t(locale, "notice.error.inviteFailed", { login: trimmed }) });
     } finally {
       setBusy(false);
     }
@@ -452,7 +456,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
       align: "right",
       cell: (invite) => (
         <Button
-          variant="ghost"
+          variant="destructive"
           size="sm"
           disabled={busy}
           onClick={() => setPending({ kind: "revoke", invite })}
@@ -467,19 +471,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
     <div className="flex flex-col gap-6">
       {embedded ? null : (
         <PageHeader
-          title={
-            <span className="inline-flex flex-wrap items-center gap-(--spacing-3)">
-              {t(locale, "members.heading")}
-              {state === "ok" && members && workspace ? (
-                <SeatChip
-                  locale={locale}
-                  memberCount={members.length}
-                  memberLimit={workspace.memberLimit}
-                  deploymentMode={boot.deploymentMode}
-                />
-              ) : null}
-            </span>
-          }
+          title={t(locale, "members.heading")}
           description={t(locale, "members.visibleToMembers")}
         />
       )}
@@ -489,18 +481,73 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
       {state === "error" ? <ErrorState locale={locale} onRetry={() => void load()} /> : null}
       {state === "ok" && members && workspace ? (
         <>
-          {canInvite ? (
-            <form
-              className="flex flex-wrap items-end gap-3 border-b border-(--border-subtle) pb-5"
-              onSubmit={(event) => void onInvite(event)}
-            >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SeatChip
+              locale={locale}
+              memberCount={members.length}
+              memberLimit={workspace.memberLimit}
+              deploymentMode={boot.deploymentMode}
+            />
+            {canInvite ? (
+              <Button
+                type="button"
+                size="sm"
+                className="ml-auto h-7.5"
+                data-slot="members-invite-trigger"
+                onClick={() => {
+                  setInviteError(null);
+                  setInviteOpen(true);
+                }}
+              >
+                {t(locale, "members.inviteButton")}
+              </Button>
+            ) : null}
+          </div>
+          {members.length === 0 ? (
+            <EmptyState title={t(locale, "members.emptyTitle")} />
+          ) : (
+            <MembersList
+              locale={locale}
+              members={members}
+              viewerLogin={boot.login}
+              memberRole={memberRole}
+              canInvite={canInvite}
+              onAction={setPending}
+            />
+          )}
+          {showsPendingInvites(memberRole, invites) ? (
+            <section className="flex flex-col gap-2">
+              <h3 className="text-sm font-semibold text-(--text-primary)">
+                {t(locale, "members.pendingHeading")}
+              </h3>
+              <DataTable columns={inviteColumns} rows={invites} rowKey={(invite) => invite.id} />
+            </section>
+          ) : null}
+        </>
+      ) : null}
+      <Dialog
+        open={inviteOpen}
+        onOpenChange={(open) => {
+          if (!busy) {
+            setInviteOpen(open);
+            if (!open) setInviteError(null);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t(locale, "members.inviteButton")}</DialogTitle>
+            <DialogDescription>{t(locale, "members.visibleToMembers")}</DialogDescription>
+          </DialogHeader>
+          <form className="flex flex-col gap-4" onSubmit={(event) => void onInvite(event)}>
+            <div className="flex flex-wrap items-end gap-3">
               <div className="flex flex-col gap-1.5">
                 <label className="text-xs font-medium text-(--text-secondary)" htmlFor="member-invite-login">
                   {t(locale, "members.inviteLabel")}
                 </label>
                 <Input
                   id="member-invite-login"
-                  className="w-64 max-w-full"
+                  className="h-7.5 w-64 max-w-full bg-(--surface-recessed)"
                   autoComplete="off"
                   value={inviteLogin}
                   onChange={(event) => setInviteLogin(event.target.value)}
@@ -515,7 +562,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
                   value={inviteRole}
                   onValueChange={(value) => setInviteRole(value as "admin" | "member")}
                 >
-                  <SelectTrigger className="w-32" aria-labelledby="member-invite-role-label">
+                  <SelectTrigger className="h-7.5 w-32" aria-labelledby="member-invite-role-label">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -524,30 +571,21 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
                   </SelectContent>
                 </Select>
               </div>
+            </div>
+            {inviteError ? <PageNotice kind={inviteError.kind} message={inviteError.message} /> : null}
+            <DialogFooter>
+              <DialogClose asChild>
+                <Button type="button" variant="outline" disabled={busy}>
+                  {t(locale, "common.cancel")}
+                </Button>
+              </DialogClose>
               <Button type="submit" disabled={busy}>
                 {t(locale, "members.inviteButton")}
               </Button>
-            </form>
-          ) : null}
-          {members.length === 0 ? (
-            <EmptyState title={t(locale, "members.emptyTitle")} />
-          ) : (
-            <MembersList
-              locale={locale}
-              members={members}
-              viewerLogin={boot.login}
-              memberRole={memberRole}
-              canInvite={canInvite}
-              onAction={setPending}
-            />
-          )}
-          {showsPendingInvites(memberRole, invites) ? (
-            <FlowSection title={t(locale, "members.pendingHeading")}>
-              <DataTable columns={inviteColumns} rows={invites} rowKey={(invite) => invite.id} />
-            </FlowSection>
-          ) : null}
-        </>
-      ) : null}
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={pending !== null}
         onOpenChange={(open) => {

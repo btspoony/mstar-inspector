@@ -315,8 +315,8 @@ describe("Task 2 shell, breadcrumb labels and 375px switcher", () => {
     const nameNode = trigger?.querySelector('[data-slot="workspace-switcher-name"]');
     expect(nameNode?.textContent).toBe("Atelier Synth Engineering");
     expect(nameNode?.getAttribute("title")).toBe("Atelier Synth Engineering");
-    expect(nameNode?.className).toContain("truncate");
-    expect(nameNode?.className).toContain("min-w-0");
+    expect(nameNode?.className).not.toContain("truncate");
+    expect(nameNode?.className).toContain("break-words");
     expect(nameNode?.className).not.toContain("hidden");
     const planChip = [...(trigger?.querySelectorAll("span") ?? [])].find(
       (node) => node.textContent === t("zh_CN", "nav.planPro"),

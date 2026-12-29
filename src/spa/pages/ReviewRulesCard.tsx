@@ -658,12 +658,12 @@ export function ReviewRulesCard({
       data-slot="review-rules-card"
       data-mode={mode}
       aria-labelledby={`${idPrefix}-heading`}
-      className="flex flex-col gap-3 border-b border-(--border-subtle) pt-4 pb-4 first:pt-1 last:border-b-0 [&>:last-child]:border-b-0"
+      className="flex flex-col gap-3 border-b border-(--border-subtle) pt-3 pb-0"
     >
       <div className="flex min-w-0 flex-col gap-1">
         <h2
           id={`${idPrefix}-heading`}
-          className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)"
+          className="text-sm font-semibold text-(--text-primary)"
         >
           {t(locale, "reviewRules.heading")}
         </h2>
@@ -709,10 +709,15 @@ export function ReviewRulesCard({
                 ? restoreFeedback.message
                 : null;
             return (
-              <div key={field} data-review-field={field}>
+              <div
+                key={field}
+                data-review-field={field}
+                className="border-b border-(--border-subtle) last:border-b-0"
+              >
                 <SettingsRow
                   locale={locale}
                   id={`${idPrefix}-${FIELD_IDS[field]}`}
+                  className="border-b-0"
                   title={label}
                   description={t(locale, FIELD_DESC_KEYS[field])}
                   value={summaryFor(field, baseline)}

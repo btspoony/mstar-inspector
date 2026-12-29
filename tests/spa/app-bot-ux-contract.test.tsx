@@ -534,7 +534,7 @@ describe("3. absence — the consumer bot face carries no owner machinery", () =
       ] as const) {
         expect(text, present).toContain(t("en", present));
       }
-      expect(face.container.querySelectorAll('[data-slot="flow-section"]').length).toBe(3);
+      expect(face.container.querySelectorAll('[data-slot="bot-overview-card"]').length).toBe(3);
       expect(text).toContain("Acme"); // the served billing source
 
       // (b) Not one recognisable owner value, anywhere in the DOM — text or

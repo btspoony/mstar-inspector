@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronRight, Search, X } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, Search, X } from "lucide-react";
 import { t } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
 import { MetricBand, type Metric } from "@/components/MetricBand";
@@ -353,7 +353,7 @@ function useChainOrderEditor(
   return { busy, notice, move, remove, add };
 }
 /**
- * The installed face's chain section — ONE control surface: the row ↑↓✕
+ * The installed face's chain section — ONE control surface: the row reorder/remove
  * controls live in the table's actions column and 添加机器人 sits in the
  * section header. A member (`can_edit_chain` false) gets the same rows with the
  * controls ABSENT, not disabled. The creator face carries no chain at all —
@@ -407,7 +407,7 @@ export function InstalledChainSection({
   return (
     <section
       data-slot="installed-chain"
-      className="flex flex-col gap-3 border-b border-(--border-subtle) pt-4 pb-4 first:pt-1 last:border-b-0 last:pb-0"
+      className="flex flex-col gap-3 rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4"
     >
       <div className="relative flex flex-wrap items-start justify-between gap-x-3.5 gap-y-2">
         <div className="flex flex-col gap-1">
@@ -442,13 +442,13 @@ export function InstalledChainSection({
       <NoticeRegion notice={notice} />
       {visibleChain.length === 0 ? (
         <div>
-          <StatusBadge tone="warn" strength="quiet">{t(locale, "apps.chain.empty")}</StatusBadge>
+          <StatusBadge tone="warn" strength="soft">{t(locale, "apps.chain.empty")}</StatusBadge>
         </div>
       ) : (
         <div className="overflow-x-auto">
           <div
             data-slot="installed-chain-header"
-            className={`grid ${rowGrid} items-center gap-3 border-y border-(--border-subtle) px-3 py-2 font-mono text-xs text-(--text-muted)`}
+            className={`grid ${rowGrid} items-center gap-3 border-b border-(--border-subtle) px-3 py-2 font-mono text-xs text-(--text-muted)`}
           >
             <span>{t(locale, "apps.chain.columnBot")}</span>
             <span>{t(locale, "apps.chain.columnProvider")}</span>
@@ -502,27 +502,27 @@ export function InstalledChainSection({
                           <Button
                             type="button"
                             variant="ghost"
-                            size="sm"
+                            size="icon-xs"
                             disabled={busy || index === 0}
                             aria-label={t(locale, "apps.chain.moveUp", { bot: row.name })}
                             onClick={() => move(index, index - 1)}
                           >
-                            ↑
+                            <ArrowUp aria-hidden="true" />
                           </Button>
                           <Button
                             type="button"
                             variant="ghost"
-                            size="sm"
+                            size="icon-xs"
                             disabled={busy || index === visibleChain.length - 1}
                             aria-label={t(locale, "apps.chain.moveDown", { bot: row.name })}
                             onClick={() => move(index, index + 1)}
                           >
-                            ↓
+                            <ArrowDown aria-hidden="true" />
                           </Button>
                           <Button
                             type="button"
-                            variant="ghost"
-                            size="sm"
+                            variant="destructive"
+                            size="icon-xs"
                             disabled={busy}
                             aria-label={t(locale, "apps.chain.removeBot", { bot: row.name })}
                             onClick={(event) => {
@@ -532,7 +532,7 @@ export function InstalledChainSection({
                               setRemovalId(row.bot_id);
                             }}
                           >
-                            ✕
+                            <X aria-hidden="true" />
                           </Button>
                         </span>
                       ) : null}
@@ -951,7 +951,7 @@ function AddBotDialog({
                           </span>
                         </span>
                         {mounted ? (
-                          <StatusBadge tone="neutral" strength="quiet">{t(locale, "appDetail.installed.mounted")}</StatusBadge>
+                          <StatusBadge tone="neutral" strength="soft">{t(locale, "appDetail.installed.mounted")}</StatusBadge>
                         ) : (
                           <span
                             aria-hidden="true"
@@ -1090,7 +1090,7 @@ export function InstalledAppFace({
         actions={
           <span className="flex items-center gap-2">
             <span className="font-mono text-xs text-(--text-faint)">{t(locale, "apps.origin.installed")}</span>
-            <StatusBadge tone={pill.tone} strength="quiet">{pill.label}</StatusBadge>
+            <StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>
           </span>
         }
         metrics={<MetricBand metrics={metrics} />}
@@ -1112,13 +1112,15 @@ export function InstalledAppFace({
         </Suspense>
       ) : null}
       {payload.can_manage && !payload.blocked ? (
-        <AppInstallSection
-          locale={locale}
-          app={payload.app}
-          installation={payload.installation}
-          blocked={payload.blocked}
-          showIdentity={false}
-        />
+        <div className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-2 [&>section]:border-b-0">
+          <AppInstallSection
+            locale={locale}
+            app={payload.app}
+            installation={payload.installation}
+            blocked={payload.blocked}
+            showIdentity={false}
+          />
+        </div>
       ) : null}
       {installations.length > 0 ? (
         // The consumer's own attached accounts: this workspace's roster, never
@@ -1132,13 +1134,14 @@ export function InstalledAppFace({
               : "settings.installationsCount",
             { count: installations.length },
           )}
+          className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 first:pt-4 last:pb-4"
         >
-          <ul data-slot="installed-roster" className="flex flex-col border-t border-(--border-subtle)">
+          <ul data-slot="installed-roster" className="flex flex-col divide-y divide-(--border-subtle)">
             {installations.map((row) => (
               <li
                 key={row.installation_id}
                 data-installation-id={String(row.installation_id)}
-                className="flex flex-wrap items-center justify-between gap-2 border-b border-(--border-subtle) px-2 py-2 text-sm transition-colors last:border-b-0 hover:bg-(--surface-inset)"
+                className="flex flex-wrap items-center justify-between gap-2 px-2 py-2 text-sm transition-colors hover:bg-(--surface-inset)"
               >
                 <span className="font-medium text-(--text-primary)">{row.account_login ?? t(locale, "common.time.unknown")}</span>
                 <span className="font-mono text-xs text-(--text-muted) tabular-nums">
@@ -1203,7 +1206,7 @@ export function TargetHeader({
       <PageHeader
         title={appDisplayName(payload.app)}
         description={t(locale, "apps.by", { login: payload.app.created_by ?? "—" })}
-        actions={<StatusBadge tone={pill.tone} strength="quiet">{pill.label}</StatusBadge>}
+        actions={<StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>}
         metrics={<MetricBand metrics={metrics} />}
       />
       {blockedMessage ? <PageNotice kind="warn" message={blockedMessage} /> : null}
@@ -1390,27 +1393,31 @@ export function AppDetailView({
           />
         </div>
         <TabsContent value="settings" forceMount>
-          <div className="flex flex-col">
+          <div className="flex flex-col gap-4">
             {payload.blocked ? null : (
-              <AppInfoSection
-                locale={locale}
-                app={payload.app}
-                workspaceId={payload.workspace_id}
-                canManage={true}
-                onReload={onReload}
-                credentialsSlot={
-                  <AppCredentialsTable
-                    locale={locale}
-                    githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
-                    configured={payload.client_secret_configured === true}
-                    settable={payload.client_secret_settable === true}
-                    onReload={onReload}
-                  />
-                }
-              />
+              <div className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-2 [&>section]:border-b-0 [&_section]:border-b-0">
+                <AppInfoSection
+                  locale={locale}
+                  app={payload.app}
+                  workspaceId={payload.workspace_id}
+                  canManage={true}
+                  onReload={onReload}
+                  credentialsSlot={
+                    <AppCredentialsTable
+                      locale={locale}
+                      githubAppId={payload.client_secret_github_app_id ?? payload.app.github_app_id}
+                      configured={payload.client_secret_configured === true}
+                      settable={payload.client_secret_settable === true}
+                      onReload={onReload}
+                    />
+                  }
+                />
+              </div>
             )}
             {opsPayload === null ? null : (
-              <TargetOpsZone locale={locale} payload={opsPayload as TargetSettingsPayload} onReload={onReload} />
+              <div className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-2 [&>section]:border-b-0">
+                <TargetOpsZone locale={locale} payload={opsPayload as TargetSettingsPayload} onReload={onReload} />
+              </div>
             )}
             {bot === null || bot.can_manage !== true ? null : bot.official_workspace === true ? (
               <AppShareSection locale={locale} appId={appId} app={payload.app} onReload={onReload} />
@@ -1440,16 +1447,20 @@ export function AppDetailView({
         </TabsContent>
         <TabsContent value="installations" forceMount>
           {isActivated("installations") ? (
-            <div className="flex flex-col">
-              <AppInstallSection
-                locale={locale}
-                app={payload.app}
-                installation={payload.installation}
-                blocked={payload.blocked}
-                showIdentity={false}
-              />
+            <div className="flex flex-col gap-4">
+              <div className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-2 [&>section]:border-b-0">
+                <AppInstallSection
+                  locale={locale}
+                  app={payload.app}
+                  installation={payload.installation}
+                  blocked={payload.blocked}
+                  showIdentity={false}
+                />
+              </div>
               {bot === null ? null : (
-                <AppInstallationsSection locale={locale} installations={bot.installations} />
+                <div className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-4 py-2 [&>section]:border-b-0">
+                  <AppInstallationsSection locale={locale} installations={bot.installations} />
+                </div>
               )}
             </div>
           ) : null}
@@ -1539,11 +1550,14 @@ export function AppShareSection({
   }
   const sharing = app.scope === "shared";
   return (
-    <FlowSection title={t(locale, "bots.fieldSharing")}>
+    <FlowSection
+      title={t(locale, "bots.fieldSharing")}
+      className="rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) p-4 first:pt-4 last:pb-4"
+    >
       <div className="flex flex-col gap-2" data-slot="app-share">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <StatusBadge tone={sharing ? "accent" : "neutral"} strength="quiet">
+            <StatusBadge tone={sharing ? "accent" : "neutral"} strength="soft">
               {t(locale, sharing ? "apps.shareAppStateOn" : "apps.shareAppStateOff")}
             </StatusBadge>
             <span className="text-sm text-(--text-muted)">

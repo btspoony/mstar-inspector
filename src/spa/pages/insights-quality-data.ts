@@ -27,6 +27,10 @@ const qualityMetricsSchema = z.object({
   unverifiable_count: z.number(),
   unverifiable_by_reason: z.record(z.string(), z.number()),
   top_categories: z.array(z.object({ category: z.string(), count: z.number() })),
+  first_pass_rate: z.number().nullable().optional(),
+  first_pass_reviews: z.number().optional(),
+  first_pass_passed: z.number().optional(),
+  median_fix_cycle_ms: z.number().nullable().optional(),
   hotspot_files: z.array(
     z.object({
       file_path: z.string(),
@@ -34,6 +38,7 @@ const qualityMetricsSchema = z.object({
       total: z.number(),
       addressed: z.number(),
       open: z.number(),
+      must_fix: z.number().optional(),
     }),
   ),
   total_credit_micros: z.number(),
@@ -82,6 +87,14 @@ export function formatRate(rate: number | null): string {
 
 export function formatMicrosAsCredits(micros: number | null): string {
   return micros === null ? "—" : formatCreditMicros(micros);
+}
+
+/** Compact fix-cycle duration (`45s`, `12m`, `1.4h`) matching the p1 KPI face; `null` renders `—`. */
+export function formatFixCycleMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
+  if (ms < 3_600_000) return `${Math.max(1, Math.round(ms / 60_000))}m`;
+  return `${(ms / 3_600_000).toFixed(1).replace(/\.0$/, "")}h`;
 }
 
 /** Top unverifiable reasons by count desc, then reason asc (code-unit order). */

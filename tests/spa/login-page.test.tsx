@@ -118,10 +118,13 @@ describe("LoginPage R-LOGIN face and real auth behavior", () => {
         'button[aria-label]',
       ) as unknown as HTMLButtonElement;
       expect(themeButton).not.toBeNull();
+      // p1 theme icon shows the target mode: dark shows Sun, light shows Moon.
+      expect(themeButton.querySelector("svg")?.getAttribute("class")).toContain("lucide-sun");
       await act(async () => {
         themeButton.click();
       });
       expect(win.document.documentElement.dataset.theme).toBe("light");
+      expect(themeButton.querySelector("svg")?.getAttribute("class")).toContain("lucide-moon");
       expect(win.localStorage.getItem("mstar-theme")).toBe("light");
       expect(win.localStorage.getItem("mstar.dashboard.theme")).toBe("light");
 

@@ -30,6 +30,7 @@ import {
 } from "@design-system";
 import { PageHeader } from "@/components/PageHeader";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
+import { Logo } from "../components/AppSidebar";
 import { EmptyState } from "../components/state/EmptyState";
 import { ErrorState } from "../components/state/ErrorState";
 import { PageSkeleton } from "../components/state/PageSkeleton";
@@ -274,7 +275,11 @@ export function TargetsView({
       header: t(locale, "targets.columnState"),
       cell: (row) => {
         const pill = targetStatusPill(locale, row);
-        return <StatusBadge tone={pill.tone}>{pill.label}</StatusBadge>;
+        return (
+          <StatusBadge tone={pill.tone} strength="soft">
+            {pill.label}
+          </StatusBadge>
+        );
       },
     },
     {
@@ -300,11 +305,160 @@ export function TargetsView({
       ),
     },
   ];
+  const steps = [
+    ["01", t(locale, "targets.emptyOnboarding.stepInstall")],
+    ["02", t(locale, "targets.emptyOnboarding.stepConfigure")],
+    ["03", t(locale, "targets.emptyOnboarding.stepReview")],
+  ] as const;
   return (
     <div className="flex flex-col gap-6">
       <PageHeader title={t(locale, "targets.heading")} description={t(locale, "targets.subtitle")} actions={addControl} />
       {state === "error" ? <ErrorState locale={locale} onRetry={onRetry} /> : null}
-      {state === "ok" ? (
+      {state === "ok" && all.length === 0 ? (
+        <section
+          data-slot="repos-onboarding-card"
+          className="mx-auto my-7 flex w-full max-w-2xl flex-col items-center rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card) px-6 py-8 text-center"
+        >
+          <div className="mb-4 [&_svg]:size-11">
+            <Logo />
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <h2 className="text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) font-semibold text-(--text-primary)">
+              {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedTitle" : "targets.emptyOnboarding.title")}
+            </h2>
+            {!isSelfHosted ? (
+              <span
+                data-slot="repos-onboarding-pill"
+                className="inline-flex items-center rounded-(--radius-pill) border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
+              >
+                {t(locale, "targets.emptyOnboarding.pill")}
+              </span>
+            ) : null}
+          </div>
+          <p className="mx-auto mt-2 max-w-lg text-sm text-(--text-muted)">
+            {t(
+              locale,
+              isSelfHosted
+                ? "targets.emptyOnboarding.selfHostedDescription"
+                : "targets.emptyOnboarding.description",
+            )}
+          </p>
+          <div
+            role="group"
+            aria-label={t(locale, "targets.emptyOnboarding.stepGroupLabel")}
+            className="mt-5 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-3"
+          >
+            {steps.map(([number, label]) => (
+              <div
+                key={number}
+                className="rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-3"
+              >
+                <div className="font-mono text-xs font-semibold text-(--brand-mark-gold)">{number}</div>
+                <div className="mt-1 text-sm font-medium text-(--text-primary)">{label}</div>
+              </div>
+            ))}
+          </div>
+          {onboardingCanManage ? null : (
+            <p role="note" className="mt-4 text-sm text-(--text-muted)">
+              {t(locale, "targets.emptyOnboarding.readOnly")}
+            </p>
+          )}
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            {isSelfHosted && onboardingCanManage ? (
+              <Button asChild>
+                <a
+                  data-slot="repos-onboarding-primary"
+                  href={appsHref}
+                  onClick={(event) => spaClick(appsHref, event)}
+                >
+                  {t(locale, "targets.emptyOnboarding.selfHostedPrimary")}
+                </a>
+              </Button>
+            ) : !isSelfHosted &&
+              onboardingCanManage &&
+              !onboardingInstallLoading &&
+              onboardingInstallationState === "pending" &&
+              continueSetupHref !== null ? (
+              <Button asChild>
+                <a
+                  data-slot="repos-onboarding-primary"
+                  href={continueSetupHref}
+                  onClick={(event) => spaClick(continueSetupHref, event)}
+                >
+                  {t(locale, "targets.emptyOnboarding.continueSetup")}
+                </a>
+              </Button>
+            ) : !isSelfHosted &&
+              onboardingCanManage &&
+              !onboardingInstallLoading &&
+              onboardingInstallationState === "installed" &&
+              onAdd !== undefined ? (
+              <Button
+                type="button"
+                data-slot="repos-onboarding-primary"
+                onClick={onAdd}
+              >
+                {t(locale, "targets.add")}
+              </Button>
+            ) : showNotInstalledActions &&
+              onboardingInstallHref !== null ? (
+              <Button asChild>
+                <a data-slot="repos-onboarding-primary" href={onboardingInstallHref}>
+                  {t(locale, "targets.emptyOnboarding.primary")}
+                </a>
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                data-slot="repos-onboarding-primary"
+                disabled={!onboardingCanManage || (!isSelfHosted && onboardingInstallLoading)}
+                aria-busy={!isSelfHosted && onboardingCanManage && onboardingInstallLoading ? true : undefined}
+                onClick={(event) => {
+                  if (onboardingCanManage && (isSelfHosted || !onboardingInstallLoading)) {
+                    spaClick(appsHref, event);
+                  }
+                }}
+              >
+                {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedPrimary" : "targets.emptyOnboarding.primary")}
+              </Button>
+            )}
+            {showConnectExisting ? (
+              <Button
+                type="button"
+                variant="outline"
+                data-slot="repos-onboarding-connect"
+                disabled={onboardingConnectBusy}
+                aria-busy={onboardingConnectBusy ? true : undefined}
+                onClick={onboardingOnConnectExisting}
+              >
+                {t(
+                  locale,
+                  onboardingConnectBusy
+                    ? "targets.emptyOnboarding.connecting"
+                    : "targets.emptyOnboarding.connectExisting",
+                )}
+              </Button>
+            ) : null}
+            <a
+              data-slot="repos-onboarding-manage"
+              href={appsHref}
+              onClick={(event) => spaClick(appsHref, event)}
+              className="text-sm text-(--text-muted) no-underline hover:text-(--text-primary) hover:underline"
+            >
+              {t(locale, "targets.emptyOnboarding.manage")}
+            </a>
+          </div>
+          {showNotInstalledActions && onboardingConnectError ? (
+            <div className="mt-4 w-full">
+              <PageNotice
+                kind="error"
+                message={t(locale, "targets.emptyOnboarding.connectFailed")}
+              />
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+      {state === "ok" && all.length > 0 ? (
         <div className="flex flex-col gap-4">
           {uninstalledCount > 0 ? (
             <div className="flex justify-end">
@@ -341,163 +495,7 @@ export function TargetsView({
               };
             }}
           />
-          {all.length === 0 ? (
-            <>
-              <EmptyState
-                title={t(locale, "targets.emptyTitle")}
-                description={t(locale, "targets.emptyDescription")}
-                action={
-                  onAdd === undefined ? undefined : (
-                    <Button type="button" onClick={onAdd}>
-                      {t(locale, "targets.add")}
-                    </Button>
-                  )
-                }
-              />
-              <section
-                data-slot="repos-onboarding-card"
-                className="flex flex-col gap-4 border-y border-(--border-subtle) py-5"
-              >
-                <div
-                  role="group"
-                  aria-label={t(locale, "targets.emptyOnboarding.stepGroupLabel")}
-                  className="flex flex-wrap items-center gap-2 text-sm font-medium"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <span className="inline-flex size-5 items-center justify-center rounded-full border border-(--tone-accent-border) bg-(--tone-accent-bg) text-xs font-semibold text-(--tone-accent-fg) tabular-nums">
-                      1
-                    </span>
-                    <span>{t(locale, "targets.emptyOnboarding.stepInstall")}</span>
-                  </span>
-                  <span aria-hidden="true" className="text-muted-foreground">→</span>
-                  <span className="inline-flex items-center gap-2">
-                    <span className="inline-flex size-5 items-center justify-center rounded-full border border-(--border-subtle) bg-(--surface-inset) text-xs font-semibold text-muted-foreground tabular-nums">
-                      2
-                    </span>
-                    <span>{t(locale, "targets.emptyOnboarding.stepConfigure")}</span>
-                  </span>
-                  {!isSelfHosted ? (
-                    <span
-                      data-slot="repos-onboarding-pill"
-                      className="ml-auto inline-flex items-center rounded-sm border border-(--tone-accent-border) bg-(--tone-accent-bg) px-2 py-0.5 text-xs font-medium text-(--tone-accent-fg)"
-                    >
-                      {t(locale, "targets.emptyOnboarding.pill")}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="flex flex-col gap-1">
-                  <h2 className="text-(length:--typo-heading-16-size) leading-(--typo-heading-16-line) tracking-(--typo-heading-16-tracking) font-(weight:--typo-heading-16-weight) text-(--text-primary)">
-                    {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedTitle" : "targets.emptyOnboarding.title")}
-                  </h2>
-                  <p className="text-sm text-muted-foreground">
-                    {t(
-                      locale,
-                      isSelfHosted
-                        ? "targets.emptyOnboarding.selfHostedDescription"
-                        : "targets.emptyOnboarding.description",
-                    )}
-                  </p>
-                </div>
-                {onboardingCanManage ? null : (
-                  <p role="note" className="text-sm text-muted-foreground">
-                    {t(locale, "targets.emptyOnboarding.readOnly")}
-                  </p>
-                )}
-                <div className="flex flex-wrap items-center gap-3">
-                  {isSelfHosted && onboardingCanManage ? (
-                    <Button asChild>
-                      <a
-                        data-slot="repos-onboarding-primary"
-                        href={appsHref}
-                        onClick={(event) => spaClick(appsHref, event)}
-                      >
-                        {t(locale, "targets.emptyOnboarding.selfHostedPrimary")}
-                      </a>
-                    </Button>
-                  ) : !isSelfHosted &&
-                    onboardingCanManage &&
-                    !onboardingInstallLoading &&
-                    onboardingInstallationState === "pending" &&
-                    continueSetupHref !== null ? (
-                    <Button asChild>
-                      <a
-                        data-slot="repos-onboarding-primary"
-                        href={continueSetupHref}
-                        onClick={(event) => spaClick(continueSetupHref, event)}
-                      >
-                        {t(locale, "targets.emptyOnboarding.continueSetup")}
-                      </a>
-                    </Button>
-                  ) : !isSelfHosted &&
-                    onboardingCanManage &&
-                    !onboardingInstallLoading &&
-                    onboardingInstallationState === "installed" &&
-                    onAdd !== undefined ? (
-                    <Button
-                      type="button"
-                      data-slot="repos-onboarding-primary"
-                      onClick={onAdd}
-                    >
-                      {t(locale, "targets.add")}
-                    </Button>
-                  ) : showNotInstalledActions &&
-                    onboardingInstallHref !== null ? (
-                    <Button asChild>
-                      <a data-slot="repos-onboarding-primary" href={onboardingInstallHref}>
-                        {t(locale, "targets.emptyOnboarding.primary")}
-                      </a>
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      data-slot="repos-onboarding-primary"
-                      disabled={!onboardingCanManage || (!isSelfHosted && onboardingInstallLoading)}
-                      aria-busy={!isSelfHosted && onboardingCanManage && onboardingInstallLoading ? true : undefined}
-                      onClick={(event) => {
-                        if (onboardingCanManage && (isSelfHosted || !onboardingInstallLoading)) {
-                          spaClick(appsHref, event);
-                        }
-                      }}
-                    >
-                      {t(locale, isSelfHosted ? "targets.emptyOnboarding.selfHostedPrimary" : "targets.emptyOnboarding.primary")}
-                    </Button>
-                  )}
-                  {showConnectExisting ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      data-slot="repos-onboarding-connect"
-                      disabled={onboardingConnectBusy}
-                      aria-busy={onboardingConnectBusy ? true : undefined}
-                      onClick={onboardingOnConnectExisting}
-                    >
-                      {t(
-                        locale,
-                        onboardingConnectBusy
-                          ? "targets.emptyOnboarding.connecting"
-                          : "targets.emptyOnboarding.connectExisting",
-                      )}
-                    </Button>
-                  ) : null}
-                  <a
-                    data-slot="repos-onboarding-manage"
-                    href={appsHref}
-                    onClick={(event) => spaClick(appsHref, event)}
-                    className="text-sm text-muted-foreground no-underline hover:text-foreground hover:underline"
-                  >
-                    {t(locale, "targets.emptyOnboarding.manage")}
-                  </a>
-                </div>
-                {showNotInstalledActions && onboardingConnectError ? (
-                  <PageNotice
-                    kind="error"
-                    message={t(locale, "targets.emptyOnboarding.connectFailed")}
-                  />
-                ) : null}
-              </section>
-            </>
-          ) : null}
-          {all.length > 0 && rows.length === 0 ? (
+          {rows.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               {t(locale, "targets.filterEmptyAvailable")}
             </p>
@@ -1944,6 +1942,9 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
   const title = name === "" ? t(locale, "targets.status.uninstalled") : name;
   const description = target.app_name ?? undefined;
   const scope: ReadScope = { kind: "target", targetId: target.target_id };
+  // Single-repo PR detail carries its own back link + `.ph` header (p1): drop
+  // the outer repo PageHeader and 4-tab bar while keeping the tab tree mounted.
+  const repoPrDetailOpen = tab === "pull-requests" && pullRequestRefOf(search.pr) !== null;
   const canManage = canManageHere(boot);
   const addressedRef = workspaceRefOf(window.location.pathname) ?? boot.workspaceRef;
   const billingMembership =
@@ -1955,29 +1956,33 @@ function SingleTargetDetailPage({ boot, targetId }: { boot: SpaBoot; targetId: s
     (billingMembership.role === "owner" || billingMembership.role === "admin");
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader
-        title={title}
-        description={description}
-        backLink={<TargetDetailBackLink locale={locale} />}
-      />
+      {repoPrDetailOpen ? null : (
+        <PageHeader
+          title={title}
+          description={description}
+          backLink={<TargetDetailBackLink locale={locale} />}
+        />
+      )}
       {notice ? <PageNotice kind={notice.kind} message={notice.message} /> : null}
       <Tabs value={tab} onValueChange={commitTab} className="gap-(--spacing-4)">
-        <div className="relative w-full min-w-0">
-          <TabsList
-            variant="line"
-            className="group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
-          >
-            <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
-            <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
-            <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
-            <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
-          </TabsList>
-          <div
-            data-slot="tabs-scroll-cue"
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 w-(--spacing-8) bg-linear-to-r from-transparent to-(--surface-page) sm:hidden"
-          />
-        </div>
+        {repoPrDetailOpen ? null : (
+          <div className="relative w-full min-w-0">
+            <TabsList
+              variant="line"
+              className="group-data-[orientation=horizontal]/tabs:h-10 w-full min-w-0 justify-start gap-4 overflow-x-auto border-b border-(--border-subtle) p-0"
+            >
+              <TabsTrigger value="pull-requests">{t(locale, "targets.tabPullRequests")}</TabsTrigger>
+              <TabsTrigger value="insights">{t(locale, "targets.tabInsights")}</TabsTrigger>
+              <TabsTrigger value="settings">{t(locale, "targets.settings.heading")}</TabsTrigger>
+              <TabsTrigger value="connection">{t(locale, "targets.connection.heading")}</TabsTrigger>
+            </TabsList>
+            <div
+              data-slot="tabs-scroll-cue"
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 w-(--spacing-8) bg-linear-to-r from-transparent to-(--surface-page) sm:hidden"
+            />
+          </div>
+        )}
         <TabsContent value="pull-requests" forceMount>
           {isActivated("pull-requests") ? (
             <AppPullRequestsTab

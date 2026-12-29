@@ -1001,7 +1001,7 @@ describe("ChainsSection inline builders and create flow", () => {
       await click(buttonByText(t("en", "settings.addChain")));
       const panel = host.querySelector('[data-slot="chain-create-panel"]') as unknown as HTMLElement;
       expect(panel).not.toBeNull();
-      expect(panel.className).toContain("bg-(--surface-inset)");
+      expect(panel.className).toContain("bg-(--surface-recessed)");
       expect(panel.textContent).toContain(t("en", "settings.chainNameRule"));
 
       const input = panel.querySelector("input#chain-create-name") as unknown as HTMLInputElement;

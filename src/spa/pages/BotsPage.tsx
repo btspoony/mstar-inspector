@@ -176,14 +176,14 @@ function BotsSections({
       : []),
   ];
   return (
-    <div className="overflow-hidden rounded-md border border-(--border-default)">
+    <div className="overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)">
       <Table>
-        <TableHeader className="bg-(--surface-raised)">
+        <TableHeader className="bg-(--surface-card) [&_tr]:border-(--border-subtle)">
           <TableRow className="h-(--row-h-compact) hover:bg-inherit">
             {columns.map((column, index) => (
               <TableHead
                 key={index}
-                className={`h-full text-xs tracking-(--typo-label-12-tracking)${
+                className={`h-full text-xs font-medium text-(--text-faint)${
                   column.align === "right" ? " text-right" : ""
                 }`}
               >
@@ -501,7 +501,9 @@ export function CreateBotDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button disabled={disabled}>{t(locale, "bots.create.open")}</Button>
+        <Button size="sm" className="h-7.5" disabled={disabled}>
+          {t(locale, "bots.create.open")}
+        </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
