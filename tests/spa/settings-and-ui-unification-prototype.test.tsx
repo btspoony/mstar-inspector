@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { t } from "../../src/i18n";
@@ -9,7 +9,18 @@ const FIXTURE_PATH = join(REPO, "src/design-system/prototypes/settings-and-ui-un
 const PROTOTYPE_PATH = join(REPO, "src/design-system/prototypes/settings-and-ui-unification.html");
 const DASHBOARD_POLISH_PATH = join(REPO, "src/design-system/prototypes/dashboard-launch-polish.html");
 const KNOWLEDGE_PATH = join(REPO, ".agents/knowledge/best-practices/unified-settings-card-and-row-grammar.md");
-const CHANGELOG_PATH = join(REPO, ".changes/unreleased/settings-ui-unification.md");
+const CHANGELOG_FRAGMENT = "settings-ui-unification.md";
+
+function resolveChangelogFragmentPath(filename: string): string | null {
+  const unreleased = join(REPO, ".changes/unreleased", filename);
+  if (existsSync(unreleased)) return unreleased;
+  const archive = join(REPO, ".changes/archive");
+  for (const dir of readdirSync(archive)) {
+    const candidate = join(archive, dir, filename);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
 
 const FIXTURE = JSON.parse(readFileSync(FIXTURE_PATH, "utf8")) as {
   version: number;
@@ -229,11 +240,14 @@ describe("p1 structural contract in the SPA source", () => {
 
   test("knowledge capture and bilingual changelog are tracked", () => {
     expect(existsSync(KNOWLEDGE_PATH)).toBe(true);
-    expect(existsSync(CHANGELOG_PATH)).toBe(true);
+    const changelogPath = resolveChangelogFragmentPath(CHANGELOG_FRAGMENT);
+    expect(changelogPath).not.toBeNull();
+    if (!changelogPath) throw new Error("changelog fragment not found");
+    expect(existsSync(changelogPath)).toBe(true);
     const knowledge = readFileSync(KNOWLEDGE_PATH, "utf8");
     expect(knowledge.startsWith("---")).toBe(true);
     expect(knowledge).toContain("Unified settings card");
-    const changelog = readFileSync(CHANGELOG_PATH, "utf8");
+    const changelog = readFileSync(changelogPath, "utf8");
     expect(changelog).toContain("category: Changed");
     expect(changelog).toContain("<!-- CN -->");
   });
