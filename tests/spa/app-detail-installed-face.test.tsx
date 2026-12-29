@@ -411,7 +411,9 @@ describe("installed face — manager", () => {
       const remove = container.querySelector('[aria-label="Remove Security Scanner from the chain"]');
       expect(remove?.querySelector("svg.lucide-x")).not.toBeNull();
       expect(remove?.getAttribute("class")).toContain("bg-(--button-danger-bg)");
-      for (const badge of section?.querySelectorAll('[data-slot="status-badge"]') ?? []) {
+      const badges = [...container.querySelectorAll('[data-slot="status-badge"]')];
+      expect(badges.length).toBeGreaterThan(0);
+      for (const badge of badges) {
         expect(badge.getAttribute("data-strength")).toBe("soft");
       }
     });

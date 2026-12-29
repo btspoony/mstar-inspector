@@ -1,14 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../../src/i18n";
 import {
   parsePullRequestList,
   pullRequestRefOf,
   scopedPullRequestsUrl,
+  type AppDetailSearch,
   type PullRequestDetail,
   type PullRequestReviewing,
   type PullRequestRow,
+  type ReadScope,
   type SettingsManagePayload,
   type SettingsPayload,
 } from "../../src/spa/pages/data";
@@ -965,6 +967,60 @@ describe("pull requests tab (mounted)", () => {
       await act(async () => resolve("/targets/2/pull-requests", jsonResponse(payload)));
       await act(async () => {});
       expect(container.querySelector('[role="combobox"]')).toBeNull();
+    } finally {
+      await unmount();
+    }
+  });
+
+  test("a workspace-scope repository filter resets when the scope switches to a target", async () => {
+    const fetches: string[] = [];
+    const payload = { pull_requests: [ROW_OPEN], repos: ["acme/api", "acme/web"] };
+    let setScope: (next: ReadScope) => void = () => {};
+    function Harness() {
+      const [scope, set] = useState<ReadScope>({ kind: "workspace" });
+      const [search, setSearch] = useState<AppDetailSearch>({
+        tab: "settings",
+        window: "30",
+        repo: "",
+        pr: "",
+      });
+      setScope = set;
+      return createElement(AppPullRequestsTab, {
+        locale: "en",
+        scope,
+        search,
+        onSearch: setSearch,
+      });
+    }
+    const { container, win, unmount } = await mountView(createElement(Harness), {
+      fetch: (async (input: unknown) => {
+        const url = String(input);
+        fetches.push(url);
+        if (url.includes("repo=acme%2Fapi")) {
+          return jsonResponse({ pull_requests: [ROW_CLOSED], repos: ["acme/api", "acme/web"] });
+        }
+        return jsonResponse(payload);
+      }) as unknown as typeof fetch,
+    });
+    try {
+      await act(async () => {});
+      expect(container.querySelector('[role="combobox"]')).not.toBeNull();
+      await press(win, container.querySelector('[role="combobox"]'));
+      const option = [...win.document.querySelectorAll('[role="option"]')].find(
+        (row) => row.textContent === "acme/api",
+      );
+      await press(win, option as unknown as Element);
+      await act(async () => {});
+      expect(fetches.some((url) => url.includes("repo=acme%2Fapi"))).toBe(true);
+      expect(container.textContent ?? "").toContain("Revert the cache change");
+
+      await act(async () => setScope({ kind: "target", targetId: "2" }));
+      await act(async () => {});
+      const targetReads = fetches.filter((url) => url.includes("/targets/2/pull-requests"));
+      expect(targetReads).toHaveLength(1);
+      expect(targetReads[0]).not.toContain("repo=");
+      expect(container.querySelector('[role="combobox"]')).toBeNull();
+      expect(container.textContent ?? "").toContain("Add the export button");
     } finally {
       await unmount();
     }

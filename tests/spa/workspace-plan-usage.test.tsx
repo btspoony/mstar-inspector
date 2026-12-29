@@ -1698,7 +1698,8 @@ describe("Plan & Usage Top-Up AllowanceCard and inline notice CTAs", () => {
           expect(cardCtas.length, `${item.planId} ${item.tier} AllowanceCard Top-Up CTA (${locale})`).toBeGreaterThanOrEqual(1);
           expect(allowanceCard!.querySelectorAll('[role="progressbar"]')).toHaveLength(1);
           const fill = allowanceCard!.querySelector('[data-slot="plan-usage-progress-fill"]');
-          if (fill !== null) expect(fill.className).toContain("bg-(--brand-mark-gold)");
+          expect(fill).not.toBeNull();
+          expect(fill!.className).toContain("bg-(--brand-mark-gold)");
 
           if (item.tier !== "healthy") {
             const outsideCtas = [...view.node.querySelectorAll("button")].filter(
