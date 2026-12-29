@@ -874,7 +874,8 @@ describe("report sections (mstar.report/v1 side document)", () => {
       { report, revalidated: buildRevalidatedSection(coverage, rows) },
     );
     expect(body.match(/<summary>Revalidated findings & rejected leads/g)).toHaveLength(1);
-    expect(body).toContain("- **Resolved**: Fractional expiry comparison — fixed in diff, thread resolved.");
+    expect(body).toContain("- **Resolved**: Fractional expiry comparison — fixed in diff.");
+    expect(body).not.toContain("thread resolved");
   });
 
   test("a complete context fold drops the Coverage line and a truncated context keeps it", () => {
@@ -892,7 +893,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
     };
     const complete = buildRevalidatedSection(completeCoverage, rows);
     expect(complete).not.toContain("- **Coverage**");
-    expect(complete).toContain("- **Resolved**: Resolved one — fixed in diff, thread resolved.");
+    expect(complete).toContain("- **Resolved**: Resolved one — fixed in diff.");
     const truncated = buildRevalidatedSection({ ...completeCoverage, contextCoverage: "truncated" }, rows);
     expect(truncated).toContain("- **Coverage**: assessed 1 of 1 prior finding(s) this round");
     expect(truncated).toContain("Review context was truncated.");
@@ -1322,6 +1323,26 @@ describe("report sections (mstar.report/v1 side document)", () => {
       },
     );
     expect(nested).toContain("- outer");
+
+    const indented = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "abc1234",
+          overview: "Adds a guard.",
+          linkedIssueAc: "none",
+          verified: "- outer\n  - nested\n",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(indented).toContain("- outer");
+    expect(indented).toContain("  \\- nested");
+    expect(indented.split("\n").filter((line) => /^ {0,3}- nested$/.test(line))).toHaveLength(0);
   });
 
   test("AC alert: clean TIP renders expanded ACs with a separate Verified fold; absent AC omits the block", () => {
@@ -1439,6 +1460,55 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(body).not.toContain("> [!TIP]");
     expect(body).toContain("> [!WARNING]");
     expect(body).toContain("Linked-issue AC: 1 / 2 passed");
+  });
+
+  test("AC parsing never counts not met / partially met / partial as passed", () => {
+    for (const [ac, count] of [
+      ["- AC-1 — not met", "0 / 1 passed"],
+      ["- AC-1 — partially met", "0 / 1 passed"],
+      ["- AC-1 — partial", "0 / 1 passed"],
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).not.toContain("> [!TIP]");
+      expect(body).toContain("> [!WARNING]");
+      expect(body).toContain(`Linked-issue AC: ${count}`);
+    }
+
+    const mixed = buildReviewBody(
+      { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+      0,
+      {
+        report: {
+          schema: "mstar.report/v1",
+          headSha: "e7c109b",
+          overview: "Fixes it.",
+          linkedIssueAc: "- AC-1 — met\n- AC-2 — not met\n- AC-3 — partially met",
+          verified: "none",
+          rejected: "none",
+          planToFix: "none",
+        },
+        revalidated: "none",
+      },
+    );
+    expect(mixed).not.toContain("> [!TIP]");
+    expect(mixed).toContain("Linked-issue AC: 1 / 3 passed");
+    expect(mixed).toContain("❌ AC-2 — not met");
+    expect(mixed).toContain("⚠️ AC-3 — partially met");
   });
 
   test("sinceSha merges into the top metadata line between the sha and the gate", () => {

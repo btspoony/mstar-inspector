@@ -75,6 +75,8 @@ export type ReviewTargetRow = {
   review_trigger_mode: ReviewTriggerMode;
   review_level: string | null;
   check_min_score: number;
+  /** Joined from the target's live workspace; present on getForExecution rows. */
+  workspace_check_min_score?: number | null;
   check_pass_verdicts: string;
   created_by: string;
   created_at: string;
@@ -1366,7 +1368,12 @@ export function createTargetsStore(db: TargetsStoreBatchD1) {
 
     async getForExecution(targetId: string): Promise<ReviewTargetRow | null> {
       return db
-        .prepare(`SELECT * FROM review_targets WHERE id = ? AND deleted_at IS NULL`)
+        .prepare(
+          `SELECT t.*, w.check_min_score AS workspace_check_min_score
+             FROM review_targets t
+             LEFT JOIN workspaces w ON w.id = t.workspace_id AND w.deleted_at IS NULL
+            WHERE t.id = ? AND t.deleted_at IS NULL`,
+        )
         .bind(targetId)
         .first<ReviewTargetRow>();
     },

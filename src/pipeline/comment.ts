@@ -524,8 +524,7 @@ function buildRevalidatedFoldBody(coverage: ClosureCoverage, rows: ClosureRow[])
       const thread = row.thread === "-" || row.thread === "" ? "" : `, ${row.thread}`;
       if (row.disposition === "addressed") {
         resolved += 1;
-        const threadNote = thread === "" ? ", thread resolved" : thread;
-        lines.push(`- **Resolved**: ${title} — ${detail}${threadNote}.`);
+        lines.push(`- **Resolved**: ${title} — ${detail}${thread}.`);
       } else if (row.disposition === "dismissed") {
         dismissed += 1;
         lines.push(`- **Dismissed**: ${title} — ${detail}${thread}.`);
@@ -559,7 +558,7 @@ export function buildRevalidatedSection(coverage: ClosureCoverage, rows: Closure
 const REPORT_STRUCTURE_LINE =
   /^( {0,3})(#{1,6}(?:\s|$)|(?=[^\n]*\|)(?=[^\n]*-)[-|: \t]*$|(?:[-*_][ \t]*){3,}$|(?:=+|-+)[ \t]*$|`{3,}|~{3,}|\||>|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/;
 
-const REPORT_BULLET_LINE = /^( {0,3})- (.*)$/;
+const REPORT_BULLET_LINE = /^- (.*)$/;
 
 function escapeStructureLine(line: string): string {
   const match = REPORT_STRUCTURE_LINE.exec(line);
@@ -617,12 +616,10 @@ function neutralizeReportText(text: string): string {
     .map((line) => {
       const bullet = REPORT_BULLET_LINE.exec(line);
       const thematicBreak = /^ {0,3}(?:-[ \t]*){3,}$/.test(line);
-      if (bullet !== null && !thematicBreak && bullet[2]!.trim() !== "") {
-        const content = escapeStructureLine(bullet[2]!);
-        // A nested bullet stays inert; the single-level `- ` bullet is preserved.
-        const safe = /^- ([^]*)$/.test(content) && content.trim() !== "" ? `\\${content}` : content;
-        return `${bullet[1]!}- ${safe}`;
+      if (bullet !== null && !thematicBreak && bullet[1]!.trim() !== "") {
+        return `- ${escapeStructureLine(bullet[1]!)}`;
       }
+      // Only column-0 `- ` bullets are preserved; indented bullets fall through to inert text.
       return escapeStructureLine(line);
     })
     .join("\n");
@@ -642,11 +639,22 @@ function reportBulletLines(value: string): string[] {
     .filter((line) => line !== "");
 }
 
+type AcStatus = "met" | "partial" | "unmet" | "unknown";
+
+/** Only a positive `met` counts; negated and partial forms never pass. */
+function acLineStatus(line: string): AcStatus {
+  if (/\bunmet\b|\bnot\s+met\b/i.test(line)) return "unmet";
+  if (/\bpartially\s+met\b|\bpartial(?:ly)?\b|\bcut\b/i.test(line)) return "partial";
+  if (/\bmet\b/i.test(line)) return "met";
+  return "unknown";
+}
+
 function decorateAcLine(line: string): string {
   if (/^(?:[✅❌⚠️]|\[)/u.test(line)) return line;
-  if (/\bunmet\b/i.test(line)) return `❌ ${line}`;
-  if (/\bcut\b/i.test(line) || /\bpartial\b/i.test(line)) return `⚠️ ${line}`;
-  if (/\bmet\b/i.test(line)) return `✅ ${line}`;
+  const status = acLineStatus(line);
+  if (status === "unmet") return `❌ ${line}`;
+  if (status === "partial") return `⚠️ ${line}`;
+  if (status === "met") return `✅ ${line}`;
   return line;
 }
 
@@ -671,9 +679,10 @@ function buildLinkedIssueBlocks(report: ReportDoc | null, review: ReviewOutput):
   let unmet = 0;
   let cut = 0;
   for (const line of acLines) {
-    if (/\bunmet\b/i.test(line)) unmet += 1;
-    else if (/\bcut\b/i.test(line)) cut += 1;
-    else if (/\bmet\b/i.test(line)) met += 1;
+    const status = acLineStatus(line);
+    if (status === "unmet") unmet += 1;
+    else if (status === "partial") cut += 1;
+    else if (status === "met") met += 1;
   }
   const total = acLines.length;
   const passed = met;

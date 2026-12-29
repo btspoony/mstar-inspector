@@ -598,7 +598,7 @@ describe("prepareAttempt", () => {
     expect(step.prepared.gateFloor).toBeUndefined();
   });
 
-  test("gateFloor resolves only from a target override and omits fail-open when inherited", async () => {
+  test("gateFloor resolves from a target override or the inherited workspace default without another query", async () => {
     const { deps, db } = await makeDeps();
     db.raw.prepare("UPDATE workspaces SET check_min_score = 70 WHERE id = 'default'").run();
     db.raw
@@ -613,8 +613,7 @@ describe("prepareAttempt", () => {
     h.sandbox.resolvedSha = SHA;
     const inherited = await prepareAttempt(deps, makeRef(inheritedPayload));
     if (inherited.kind !== "prepared") throw new Error(`prepare did not hand off: ${inherited.kind}`);
-    // No extra workspace read here: inherited floors are omitted fail-open.
-    expect(inherited.prepared.gateFloor).toBeUndefined();
+    expect(inherited.prepared.gateFloor).toBe(70);
 
     db.raw
       .prepare(

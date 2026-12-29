@@ -5507,13 +5507,11 @@ async function preparePhase(
           prNumber: payload.pr_number,
         });
   let gateFloor: number | undefined;
-  if (
-    targetRow !== null &&
-    (reviewConfigOverrideMask(targetRow) & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score) !== 0
-  ) {
-    gateFloor = isCheckMinScoreValue(targetRow.check_min_score)
-      ? targetRow.check_min_score
-      : DEFAULT_CHECK_MIN_SCORE;
+  if (targetRow !== null) {
+    const overridden =
+      (reviewConfigOverrideMask(targetRow) & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score) !== 0;
+    const raw = overridden ? targetRow.check_min_score : targetRow.workspace_check_min_score;
+    gateFloor = isCheckMinScoreValue(raw) ? raw : DEFAULT_CHECK_MIN_SCORE;
   }
   const admittedSnapshot: PreparedAttempt = {
       headSha,
