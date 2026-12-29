@@ -397,11 +397,14 @@ const {
   reportEligibility,
   recomputeFilteredEnvelope,
   buildScoringSignals,
+  resynthesizeAfterReport,
   SUMMARY_MD_BUDGET,
 } = (await import(RUNTIME_OMP_SPEC)) as {
   buildScoringSignals: (input: {
     level: ReviewLevel;
     reconFacts: readonly string[];
+    prChangedPaths?: readonly string[];
+    ciStatus?: "green" | "failing" | "pending" | "none";
     coverage?: unknown;
     truncatedScopes?: readonly string[];
     prContext?: { prBody: string; issues: readonly unknown[] };
@@ -411,6 +414,13 @@ const {
     contextIncomplete?: boolean;
     findings?: readonly unknown[];
   }) => Record<string, unknown>;
+  resynthesizeAfterReport: (
+    envelope: MstarReviewV1,
+    input: AgentRuntimeRunInput,
+    baseScoring: Record<string, unknown>,
+    report: { doc: unknown; unmetAc?: readonly { unsafeToShip: boolean; surface?: "implementation" | "tests" | "docs" }[] } | null,
+    origin?: unknown,
+  ) => MstarReviewV1;
   ompAgentRuntime: AgentRuntime;
   superviseSeats: (opts: {
     seats: readonly SupervisedSeat[];
@@ -2932,7 +2942,14 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
         recheck: recheckInput(),
         settled: closedSettled,
       }),
-    ).toMatchObject({ hasSpec: true, revalidationClosed: true });
+    ).toMatchObject({ hasSpec: false, revalidationClosed: true });
+    expect(
+      buildScoringSignals({
+        level: "quick",
+        reconFacts: ["1\t0\tsrc/a.ts"],
+        prContext: { prBody: "", issues: [{ number: 1, title: "t", body: "- [ ] AC-1 token rejected" }] },
+      }),
+    ).toMatchObject({ hasSpec: true });
     expect(
       buildScoringSignals({
         level: "quick",
@@ -3042,6 +3059,89 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
     });
     expect(mixed.hasExecutableChanges).toBe(true);
     expect(mixed.changeSize).toEqual({ changedLines: 3 });
+  });
+
+  test("buildScoringSignals uses full PR changed paths for changedPaths and hasExecutableChanges", () => {
+    const signals = buildScoringSignals({
+      level: "default",
+      reconFacts: ["1\t0\tREADME.md"],
+      prChangedPaths: ["README.md", "src/auth/token.ts"],
+      ciStatus: "green",
+      prContext: { prBody: "", issues: [{ number: 1, title: "Spec", body: "- [ ] AC-1 rejects expired token" }] },
+    });
+    expect(signals.changedPaths).toEqual(["README.md", "src/auth/token.ts"]);
+    expect(signals.hasExecutableChanges).toBe(true);
+    expect(signals.ciStatus).toBe("green");
+    expect(signals.hasSpec).toBe(true);
+
+    const docsOnly = buildScoringSignals({
+      level: "default",
+      reconFacts: ["1\t0\tsrc/a.ts"],
+      prChangedPaths: ["README.md", "docs/guide.md"],
+      ciStatus: "failing",
+    });
+    expect(docsOnly.changedPaths).toEqual(["README.md", "docs/guide.md"]);
+    expect(docsOnly.hasExecutableChanges).toBe(false);
+    expect(docsOnly.ciStatus).toBe("failing");
+  });
+
+  test("buildScoringSignals and recomputeFilteredEnvelope filter negative truncated-scope disclaimers", () => {
+    const signals = buildScoringSignals({
+      level: "default",
+      reconFacts: ["1\t0\tsrc/a.ts"],
+      truncatedScopes: ["No truncated scopes.", "None", "src/big.ts (truncated)"],
+    });
+    expect(signals.truncatedScopes).toEqual(["src/big.ts (truncated)"]);
+
+    const envelope = synthesizeReview({
+      findings: [],
+      truncated_scopes: ["No truncated scopes.", "src/big.ts (truncated)"],
+    });
+    const recomputed = recomputeFilteredEnvelope(envelope, [], {
+      reviewLevel: "default",
+      hasExecutableChanges: true,
+      truncatedScopes: ["No truncated scopes.", "src/big.ts (truncated)"],
+    });
+    expect(recomputed.truncated_scopes).toEqual(["src/big.ts (truncated)"]);
+  });
+
+  test("resynthesizeAfterReport applies unmetAc to dimensions and fails open to the pre-report envelope", () => {
+    const input = {
+      ...BASE_INPUT,
+      prContext: {
+        prBody: "",
+        issues: [{ number: 7, title: "Spec", body: "- [ ] AC-1 rejects expired tokens\n- [ ] AC-2 logs failures" }],
+      },
+    };
+    const envelope = synthesizeReview({
+      findings: [],
+      target: { owner: "acme", repo: "widgets", pr: 7, head_sha: HEAD_SHA },
+      scoring: { reviewLevel: "default", hasSpec: true, hasExecutableChanges: true, changeSize: { changedLines: 10 } },
+    });
+    const scoring = {
+      reviewLevel: "default",
+      hasSpec: true,
+      hasExecutableChanges: true,
+      changeSize: { changedLines: 10 },
+    };
+    const resynthesized = resynthesizeAfterReport(
+      envelope,
+      input,
+      scoring,
+      { doc: { schema: "mstar.report/v1" }, unmetAc: [{ unsafeToShip: true, surface: "implementation" }] },
+    );
+    expect(resynthesized.verdict).toBe("blocked");
+    expect(resynthesized.tally?.dimensions?.spec_alignment.applicable).toBe(true);
+    expect(resynthesized.tally?.dimensions?.spec_alignment.factors).toContain("unmet-ac-unsafe");
+
+    const skipped = resynthesizeAfterReport(envelope as never, input, scoring, null);
+    expect(skipped).toEqual(envelope);
+
+    const invalid = resynthesizeAfterReport(envelope as never, input, scoring, {
+      doc: { schema: "mstar.report/v1" },
+      unmetAc: [{ unsafeToShip: "yes" as never }],
+    });
+    expect(invalid).toEqual(envelope);
   });
 
   test("buildScoringSignals keeps executable code under .github/ executable", () => {
@@ -4306,6 +4406,46 @@ describe("ompAgentRuntime.runReview — report seat (mstar.report/v1)", () => {
     expect(subagentRequests).toHaveLength(1);
   });
 
+  test("quick/default: report unmetAc resynthesizes spec_alignment and a failed report fails open", async () => {
+    const AC_CONTEXT = {
+      prBody: "Closes #7",
+      issues: [{ number: 7, title: "Guard", body: "- [ ] AC-1 reject expired tokens" }],
+    };
+    seatResults = [
+      { data: seatPayload({ findings: [] }) },
+      {
+        data: {
+          ...REPORT,
+          unmetAc: [{ unsafeToShip: true, surface: "implementation" }],
+        },
+      },
+    ];
+    const result = await ompAgentRuntime.runReview({
+      ...BASE_INPUT,
+      level: "quick",
+      prContext: AC_CONTEXT,
+    });
+    expect(result.report).toEqual(BOUND_REPORT);
+    expect(result.envelope.verdict).toBe("blocked");
+    expect(result.envelope.tally?.dimensions?.spec_alignment.applicable).toBe(true);
+    expect(result.envelope.tally?.dimensions?.spec_alignment.factors).toContain("unmet-ac-unsafe");
+
+    seatResults = [{ data: seatPayload({ findings: [] }) }, { error: "model unavailable" }];
+    const spy = spyOn(console, "error").mockImplementation(() => {});
+    let failed: ReviewRunResult;
+    try {
+      failed = await ompAgentRuntime.runReview({
+        ...BASE_INPUT,
+        level: "quick",
+        prContext: AC_CONTEXT,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(failed.report).toBeNull();
+    expect(failed.envelope.verdict).toBe("ship it");
+  });
+
   test("a failed report seat resolves null — the review is untouched", async () => {
     seatResults = [{ data: seatPayload() }, { error: "model unavailable" }];
     const spy = spyOn(console, "error").mockImplementation(() => {});
@@ -4333,6 +4473,27 @@ describe("ompAgentRuntime.runReview — report seat (mstar.report/v1)", () => {
       spy.mockRestore();
     }
     expect(result.report).toBeNull();
+  });
+
+  test("deep: report unmetAc resynthesizes the envelope while preserving the parent verdict origin", async () => {
+    const AC_CONTEXT = {
+      prBody: "Closes #7",
+      issues: [{ number: 7, title: "Guard", body: "- [ ] AC-1 reject expired tokens" }],
+    };
+    parentYields = [deepEnvelope()];
+    seatResults = [
+      {
+        data: {
+          ...REPORT,
+          unmetAc: [{ unsafeToShip: false, surface: "tests" }],
+        },
+      },
+    ];
+    const result = await ompAgentRuntime.runReview({ ...DEEP_INPUT, prContext: AC_CONTEXT });
+    expect(result.report).toEqual(BOUND_REPORT);
+    expect(result.envelope.verdict).toBe("needs fixes");
+    expect(result.envelope.tally?.dimensions?.spec_alignment.applicable).toBe(true);
+    expect(result.envelope.tally?.dimensions?.spec_alignment.factors).toContain("unmet-ac-non-code");
   });
 
   test("deep: the report seat runs on its OWN session after the parent turn and the recheck seat settled", async () => {

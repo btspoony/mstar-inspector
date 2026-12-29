@@ -202,6 +202,8 @@ export async function resolvedRunnerInput(
     recheck: prepared.recheckInput,
     recheckAssignmentMaxBytes: prepared.recheckAssignmentMaxBytes,
     prContext: prepared.prContext,
+    ...(prepared.prChangedPaths === undefined ? {} : { prChangedPaths: prepared.prChangedPaths }),
+    ...(prepared.ciStatus === undefined ? {} : { ciStatus: prepared.ciStatus }),
     ...(prepared.captureFailed === true || prepared.pendingApplyFailed === true
       ? { contextIncomplete: true }
       : {}),

@@ -116,10 +116,21 @@ export type CapabilityHost = {
   models: readonly CapabilityHostModel[];
 };
 
+export const CI_STATUSES = ["green", "failing", "pending", "none"] as const;
+export type CiStatus = (typeof CI_STATUSES)[number];
+
+export function isCiStatus(value: unknown): value is CiStatus {
+  return typeof value === "string" && (CI_STATUSES as readonly string[]).includes(value);
+}
+
 export type AgentRuntimeRunInput = {
   level: ReviewLevel;
   worktreePath: string;
   reconFacts: readonly string[];
+  /** Full-PR changed paths (mergeBase..head), independent of the increment diff. */
+  prChangedPaths?: readonly string[];
+  /** Non-self CI status of the reviewed head, collected Worker-side. */
+  ciStatus?: CiStatus;
   modelSelectors: readonly string[];
   modelOverrides?: Record<string, string>;
   agentDir: string;

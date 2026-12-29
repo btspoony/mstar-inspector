@@ -60,6 +60,7 @@ import {
   REVIEW_MARKER_RE,
 } from "./review-markers";
 import { classifyGithubRateLimit } from "../contracts/failure-stages";
+import { fetchCiStatus, type CiStatus } from "./ci-status";
 
 export type { ListDiscussionInput };
 export type { DiscoveryResult, ResolveOutcome };
@@ -287,37 +288,7 @@ function stripFactEcho(
  * degraded when it cannot fit alone. `limit` lets the prepared body pass its
  * marker-reserved ceiling, so the two clamps agree on what the tail may consume.
  */
-type CardRenderOptions = RenderReviewMarkdownOptions & { sinceSha?: string };
-
-/** Rebuild the top metadata line so `since` sits before `Gate`. */
-function applyCardMetadata(
-  body: string,
-  review: ReviewOutput,
-  options: CardRenderOptions | undefined,
-): string {
-  const sinceSha = options?.sinceSha;
-  if (sinceSha === undefined || sinceSha === "") return body;
-  const verdictHead = renderVerdictHead(review, undefined);
-  if (!body.startsWith(verdictHead)) return body;
-  const segments: string[] = [];
-  if (typeof options?.round === "number") segments.push(`Round ${options.round}`);
-  if (typeof options?.headSha === "string") {
-    const sha = options.headSha.replace(/[\r\n]+/g, " ").slice(0, 7);
-    if (sha !== "") segments.push(`\`${sha}\``);
-  }
-  const since = sinceSha.replace(/[\r\n]+/g, " ").slice(0, 7);
-  if (since !== "") segments.push(`since \`${since}\``);
-  if (typeof options?.gateFloor === "number") {
-    const score = typeof review.tally?.scorePct === "number" ? review.tally.scorePct : null;
-    const passed = score !== null && score >= options.gateFloor;
-    segments.push(`Gate ${options.gateFloor}${passed ? " passed" : ""}`);
-  }
-  const engineHead = renderVerdictHead(review, options);
-  const rest = body.startsWith(engineHead)
-    ? body.slice(engineHead.length)
-    : body.slice(verdictHead.length);
-  return `${verdictHead}\n\n${segments.join(" · ")}${rest}`;
-}
+type CardRenderOptions = RenderReviewMarkdownOptions;
 
 export function buildReviewBody(
   output: ReviewOutput,
@@ -393,12 +364,11 @@ export function buildReviewBody(
   const needsInsert =
     reportParts !== undefined || actionBar !== "" || fixPrompt !== undefined;
   const composeCore = (fixPromptSection: string): string => {
-    if (!needsInsert) return applyCardMetadata(engineCore, rendered, renderOptions);
-    const inserted = insertReportFields(engineCore, reportParts?.report ?? null, rendered, renderOptions, {
+    if (!needsInsert) return engineCore;
+    return insertReportFields(engineCore, reportParts?.report ?? null, rendered, renderOptions, {
       actionBar,
       fixPromptSection,
     });
-    return applyCardMetadata(inserted, rendered, renderOptions);
   };
   const assemble = (core: string): string =>
     [clampKeepingHead(core, coreBudget), seatLine, footer, tail]
@@ -1441,6 +1411,11 @@ export type ReviewCommenter = {
   }): Promise<ResolveOutcome>;
   checks?: ChecksAdapter;
   getAppIdentity?(): Promise<{ githubAppId: number; slug: string } | null>;
+  getCiStatus?(input: {
+    scope: Scope;
+    headSha: string;
+    githubAppId?: number;
+  }): Promise<CiStatus>;
 };
 /**
  * Structural auth surface for the createAppAuth strategy. `AuthInterface` is
@@ -3144,6 +3119,25 @@ export function createReviewCommenter(env: CommenterEnv, options?: ReviewComment
     async listDiscussion(input) {
       const octokit = await getOctokit({ installationId: input.installationId, repo: input.repo });
       return listDiscussionWithOctokit(octokit as unknown as GraphqlOctokit, input);
+    },
+    async getCiStatus(input) {
+      try {
+        const grant = await mintGrant({
+          installationId: input.scope.installationId,
+          repo: input.scope.repo,
+          purpose: "review-write",
+        });
+        return await fetchCiStatus({
+          owner: input.scope.owner,
+          repo: input.scope.repo,
+          headSha: input.headSha,
+          token: grant.token,
+          ...(input.githubAppId === undefined ? {} : { githubAppId: input.githubAppId }),
+          ...(boundedFetch === undefined ? {} : { fetchImpl: boundedFetch }),
+        });
+      } catch {
+        return "none";
+      }
     },
     /**
      * Exact observation over the same purpose-scoped client (recovery §5.3).

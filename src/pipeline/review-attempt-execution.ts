@@ -273,6 +273,7 @@ import {
   PR_CONTEXT_MAX_ISSUES,
   type PrContext,
 } from "../../packages/shared/src/report-wire";
+import { isCiStatus, type CiStatus } from "../../packages/shared/src/runtime";
 import {
   FAILURE_SUMMARIES,
   REVIEW_HALT_CODES,
@@ -1675,6 +1676,186 @@ type ParsedDiffFile = {
   hunks: ParsedDiffHunk[];
 };
 
+const MAX_PR_CHANGED_PATHS = 2_000;
+const MAX_PR_CHANGED_PATH_CHARS = 500;
+
+/** Decode git's C-quoted path form (`"a/ren\tamed.txt"`, octal UTF-8 bytes). */
+function unquoteGitPath(raw: string): string {
+  const text = raw.endsWith("\t") ? raw.slice(0, -1) : raw;
+  if (!text.startsWith('"') || !text.endsWith('"') || text.length < 2) return text;
+  const bytes: number[] = [];
+  const inner = text.slice(1, -1);
+  const encoder = new TextEncoder();
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch !== "\\") {
+      bytes.push(...encoder.encode(ch));
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) break;
+    if (next >= "0" && next <= "7") {
+      const octal = inner.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(octal)) {
+        bytes.push(parseInt(octal, 8));
+        i += 3;
+        continue;
+      }
+    }
+    const escapes: Record<string, number> = { t: 9, n: 10, r: 13, '"': 34, "\\": 92 };
+    if (escapes[next] !== undefined) {
+      bytes.push(escapes[next]!);
+      i += 1;
+      continue;
+    }
+    bytes.push(...encoder.encode(next));
+    i += 1;
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+function stripDiffPathPrefix(path: string, prefix: "a/" | "b/"): string {
+  return path.startsWith(prefix) ? path.slice(2) : path;
+}
+
+/** Collect every changed path from a complete unified diff, including binary/mode-only/rename records. */
+export function parseFullDiffChangedPaths(diffText: string): string[] {
+  const paths: string[] = [];
+  let gitHeaderRest: string | null = null;
+  let renameFrom: string | null = null;
+  let renameTo: string | null = null;
+  let oldPath: string | null = null;
+  let newPath: string | null = null;
+
+  const flush = (): void => {
+    const record: string[] = [];
+    if (renameTo !== null) record.push(renameTo);
+    if (renameFrom !== null) record.push(renameFrom);
+    if (record.length === 0) {
+      if (newPath !== null) record.push(newPath);
+      if (oldPath !== null) record.push(oldPath);
+    }
+    if (record.length === 0 && gitHeaderRest !== null) {
+      const header = gitHeaderRest;
+      const quoted = /^"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"$/.exec(header);
+      if (quoted !== null) {
+        record.push(stripDiffPathPrefix(unquoteGitPath(`"${quoted[2]!}"`), "b/"));
+      } else if (header.startsWith("a/")) {
+        const body = header.slice(2);
+        let selected: string | undefined;
+        let searchFrom = 0;
+        while (true) {
+          const at = body.indexOf(" b/", searchFrom);
+          if (at < 0) break;
+          const left = body.slice(0, at);
+          const right = body.slice(at + 3);
+          if (left === right) {
+            selected = right;
+            break;
+          }
+          if (selected === undefined) selected = right;
+          searchFrom = at + 3;
+        }
+        if (selected !== undefined) record.push(selected);
+      }
+    }
+    paths.push(...record);
+    gitHeaderRest = null;
+    renameFrom = null;
+    renameTo = null;
+    oldPath = null;
+    newPath = null;
+  };
+
+  for (const line of diffText.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      flush();
+      gitHeaderRest = line.slice("diff --git ".length);
+      continue;
+    }
+    if (gitHeaderRest === null) continue;
+    if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
+      renameFrom = unquoteGitPath(line.slice(line.indexOf(" from ") + 6));
+      continue;
+    }
+    if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+      renameTo = unquoteGitPath(line.slice(line.indexOf(" to ") + 4));
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const target = unquoteGitPath(line.slice(4));
+      if (target !== "/dev/null") oldPath = stripDiffPathPrefix(target, "a/");
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const target = unquoteGitPath(line.slice(4));
+      if (target !== "/dev/null") newPath = stripDiffPathPrefix(target, "b/");
+      continue;
+    }
+  }
+  flush();
+  return paths;
+}
+
+/** Expand numstat path fields, including `{old => new}` rename forms. */
+export function expandNumstatChangedPaths(numstatLines: readonly string[]): string[] {
+  const paths: string[] = [];
+  for (const line of numstatLines) {
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const rawPath = unquoteGitPath(parts.slice(2).join("\t"));
+    if (rawPath.includes(" => ")) {
+      const braced = /^(.*)\{([^{}]*) => ([^{}]*)\}(.*)$/.exec(rawPath);
+      if (braced !== null) {
+        const [, head, oldMiddle, newMiddle, tail] = braced;
+        paths.push(`${head}${oldMiddle}${tail}`, `${head}${newMiddle}${tail}`);
+      } else {
+        const at = rawPath.indexOf(" => ");
+        paths.push(rawPath.slice(0, at), rawPath.slice(at + 4));
+      }
+      continue;
+    }
+    paths.push(rawPath);
+  }
+  return paths;
+}
+
+export function resolvePrChangedPaths(input: {
+  parsedFullPaths: readonly string[] | undefined;
+  sinceSha: string | null;
+  lineCommentDiffPrefix: string | undefined;
+  numstatLines: readonly string[];
+}): string[] {
+  const raw =
+    input.parsedFullPaths !== undefined
+      ? input.parsedFullPaths
+      : input.sinceSha === null
+        ? expandNumstatChangedPaths(input.numstatLines)
+        : [
+            ...(input.lineCommentDiffPrefix === undefined
+              ? []
+              : parseFullDiffChangedPaths(input.lineCommentDiffPrefix)),
+            ...expandNumstatChangedPaths(input.numstatLines),
+          ];
+  return sanitizeChangedPaths(raw);
+}
+
+/** Single-line, non-empty, deduplicated and bounded repo-relative paths. */
+export function sanitizeChangedPaths(paths: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of paths) {
+    const trimmed = raw.replace(/\r/g, "").trim();
+    if (trimmed === "" || trimmed.includes("\n") || trimmed.includes("\0") || trimmed === "/dev/null") continue;
+    const bounded = trimmed.slice(0, MAX_PR_CHANGED_PATH_CHARS);
+    if (seen.has(bounded)) continue;
+    seen.add(bounded);
+    out.push(bounded);
+    if (out.length >= MAX_PR_CHANGED_PATHS) break;
+  }
+  return out;
+}
+
 function parseUnifiedDiffFiles(diffText: string): ParsedDiffFile[] {
   const files: ParsedDiffFile[] = [];
   let current: ParsedDiffFile | null = null;
@@ -2987,6 +3168,10 @@ export type PreparedAttempt = {
   recheckAssignmentMaxBytes: number | undefined;
   prContext: PrContext | undefined;
   priorFindings?: PriorFinding[];
+  /** Full-PR changed paths (mergeBase..head), independent of the increment diff. */
+  prChangedPaths?: string[];
+  /** Non-self CI status of the reviewed head, collected Worker-side. */
+  ciStatus?: CiStatus;
   sinceSha: string | null;
   diffText: string;
   /** Bounded diff prefix retained on overflow; proves only the hunks it contains. */
@@ -5007,6 +5192,10 @@ async function preparePhase(
   const diffText = diffRead.text ?? "";
   const lineCommentDiffPrefix =
     diffRead.failure === "overflow" ? boundedReadPrefix(diffStdout) : undefined;
+  const parsedFullPaths =
+    diffRead.failure === null && diffRead.text !== null && diffRead.text !== ""
+      ? parseFullDiffChangedPaths(diffRead.text)
+      : undefined;
   let diffFileState: "empty" | "captured" | "overflow" | "unreadable" =
     diffRead.failure ?? (diffRead.text === "" ? "empty" : "captured");
 
@@ -5192,6 +5381,12 @@ async function preparePhase(
     .split("\n")
     .map((line) => line.trimEnd())
     .filter((line) => line !== "");
+  const prChangedPaths = resolvePrChangedPaths({
+    parsedFullPaths,
+    sinceSha,
+    lineCommentDiffPrefix,
+    numstatLines,
+  });
 
   const emptyDiffFile =
     diffFileState === "empty" && numstatLines.length === 0 && (sinceSha !== null || numstat.exitCode !== 0);
@@ -5431,6 +5626,17 @@ async function preparePhase(
       ),
     caCertPath,
   );
+  let ciStatus: CiStatus = "none";
+  try {
+    ciStatus =
+      (await commenter.getCiStatus?.({
+        scope: lifecycleScope,
+        headSha,
+        githubAppId,
+      })) ?? "none";
+  } catch {
+    ciStatus = "none";
+  }
 
   // Bound the whole base-rules fetch to ONE aggregate window before anchoring
   // the runner budget, so slow/failed fetches cannot eat anchored runner time.
@@ -5536,6 +5742,8 @@ async function preparePhase(
       recheckAssignmentMaxBytes,
       prContext,
       ...priorFindingsSnapshotField(priorFindings, [token, ...progress.secretValues]),
+      ...(prChangedPaths.length === 0 ? {} : { prChangedPaths }),
+      ciStatus,
       sinceSha,
       diffText,
       lineCommentDiffPrefix,
@@ -5820,6 +6028,8 @@ function legacyInputOf(preparedOnly: PreparedAttempt | null) {
           prContext: preparedOnly.prContext,
           priorFindings: preparedOnly.priorFindings,
           reviewPolicy: preparedOnly.reviewPolicy,
+          ...(preparedOnly.prChangedPaths === undefined ? {} : { prChangedPaths: preparedOnly.prChangedPaths }),
+          ...(preparedOnly.ciStatus === undefined ? {} : { ciStatus: preparedOnly.ciStatus }),
           seats: preparedOnly.seatSelection?.seats,
           ...(preparedOnly.captureFailed || preparedOnly.pendingApplyFailed ? { contextIncomplete: true } : {}),
         },
@@ -6169,6 +6379,8 @@ export async function reviewAttempt(
               prContext: preparedOnly.prContext,
               priorFindings: preparedOnly.priorFindings,
               reviewPolicy: preparedOnly.reviewPolicy,
+              ...(preparedOnly.prChangedPaths === undefined ? {} : { prChangedPaths: preparedOnly.prChangedPaths }),
+              ...(preparedOnly.ciStatus === undefined ? {} : { ciStatus: preparedOnly.ciStatus }),
               seats: preparedOnly.seatSelection?.seats,
               ...(preparedOnly.captureFailed || preparedOnly.pendingApplyFailed ? { contextIncomplete: true } : {}),
             },
@@ -9460,6 +9672,16 @@ export function decodeWorkflowInput(
       if (!policy.ok) return null;
       prepared.reviewPolicy = policy.value;
     }
+  if (prepared.prChangedPaths !== undefined) {
+    if (
+      !Array.isArray(prepared.prChangedPaths) ||
+      prepared.prChangedPaths.some((path) => typeof path !== "string" || path.trim() === "" || /[\r\n]/.test(path))
+    ) {
+      return null;
+    }
+    prepared.prChangedPaths = sanitizeChangedPaths(prepared.prChangedPaths);
+  }
+  if (prepared.ciStatus !== undefined && !isCiStatus(prepared.ciStatus)) return null;
   if (prepared.gateFloor !== undefined) {
     if (!isCheckMinScoreValue(prepared.gateFloor)) return null;
   }

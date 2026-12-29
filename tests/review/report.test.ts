@@ -3,6 +3,7 @@ import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-sch
 
 import {
   REPORT_OUTPUT_SCHEMA,
+  hasExplicitAcceptanceCriteria,
   reportAssignment,
   revalidatedNotes,
   runReportSeat,
@@ -40,6 +41,31 @@ describe("REPORT_OUTPUT_SCHEMA", () => {
     }
     expect(validate({ ...NARRATIVE, overview: 7 })).toBe(false);
     expect(validate({ ...NARRATIVE, schema: "mstar.review/v1" })).toBe(false);
+  });
+});
+
+describe("hasExplicitAcceptanceCriteria", () => {
+  test("requires a linked issue with an explicit AC checklist", () => {
+    expect(hasExplicitAcceptanceCriteria(undefined)).toBe(false);
+    expect(hasExplicitAcceptanceCriteria({ prBody: "", issues: [] })).toBe(false);
+    expect(
+      hasExplicitAcceptanceCriteria({
+        prBody: "",
+        issues: [{ number: 1, title: "Guard", body: "- reject expired tokens" }],
+      }),
+    ).toBe(false);
+    expect(
+      hasExplicitAcceptanceCriteria({
+        prBody: "",
+        issues: [{ number: 1, title: "Guard", body: "- [ ] token expired -> reject" }],
+      }),
+    ).toBe(true);
+    expect(
+      hasExplicitAcceptanceCriteria({
+        prBody: "",
+        issues: [{ number: 1, title: "Guard", body: "## Acceptance Criteria\n- token expiry enforced" }],
+      }),
+    ).toBe(true);
   });
 });
 
