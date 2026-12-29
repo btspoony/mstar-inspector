@@ -6,8 +6,14 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   Input,
   Select,
+  SelectContent,
+  SelectItem,
   SelectTrigger,
   SelectValue,
   Tabs,
@@ -17,6 +23,7 @@ import {
 import { SettingsCard, StatusBadge } from "../../src/design-system";
 import { DataTable } from "../../src/spa/components/DataTable";
 import { SettingsRow } from "../../src/spa/components/SettingsRow";
+import { BotsView } from "../../src/spa/pages/BotsPage";
 
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
@@ -40,10 +47,24 @@ function Harness() {
         </Button>
         <Input aria-label="Sample input" defaultValue="Sample" />
         <Select value="one">
-          <SelectTrigger aria-label="Sample select">
+          <SelectTrigger aria-label="Sample select" data-testid="popover-select-trigger">
             <SelectValue />
           </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="one">One</SelectItem>
+            <SelectItem value="two">Two</SelectItem>
+          </SelectContent>
         </Select>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="outline" data-testid="popover-menu-trigger">
+              Menu
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent>
+            <DropdownMenuItem>Item</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <StatusBadge tone="success">Active</StatusBadge>
       </div>
       <Tabs value="one">
@@ -74,6 +95,51 @@ function Harness() {
         ]}
         rows={rows}
         rowKey={(row) => row.id}
+      />
+      <BotsView
+        locale={locale}
+        base="/dashboard/acme"
+        state={{
+          kind: "ok",
+          payload: {
+            workspace_id: "acme",
+            plan_monthly_rp: null,
+            rp_per_credit: 1000,
+            shared_bot_allowed: true,
+            bots: [
+              {
+                id: "bot-owned",
+                name: "Studio Reviewer",
+                description: "Default code review bot",
+                workspace_id: "acme",
+                workspace_name: "Acme",
+                owned: true,
+                can_manage: true,
+                scope: "owned",
+                multiplier: 1,
+                month_used_rp: 1240,
+                effective_ceiling: null,
+                archived: false,
+              },
+              {
+                id: "bot-shared",
+                name: "Docs Scanner",
+                description: null,
+                workspace_id: "ws-platform",
+                workspace_name: "Platform",
+                owned: false,
+                can_manage: false,
+                scope: "shared",
+                multiplier: 4,
+                month_used_rp: 90,
+                effective_ceiling: 5000,
+                archived: false,
+              },
+            ],
+          },
+        }}
+        canCreate
+        onCreated={() => {}}
       />
     </main>
   );

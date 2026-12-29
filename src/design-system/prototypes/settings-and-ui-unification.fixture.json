@@ -2,7 +2,7 @@
   "version": 1,
   "prototype": "src/design-system/prototypes/settings-and-ui-unification.html",
   "prototypeRevision": "p1",
-  "theme": "Dawn Brass v0.9",
+  "theme": "Dawn Brass v0.8",
   "settingsCard": {
     "slot": "settings-card",
     "surface": "var(--surface-card)",

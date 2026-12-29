@@ -1076,10 +1076,9 @@ describe("workspace settings tabs", () => {
       const tabsRoot = page.container.querySelector('[data-slot="tabs"]');
       expect(tabsRoot?.className).toContain("gap-(--spacing-4)");
       const tabsList = page.container.querySelector('[data-slot="tabs-list"]');
-      expect(tabsList?.className).toContain("flex-wrap");
-      expect(tabsList?.className).toContain("sm:flex-nowrap");
-      expect(tabsList?.className).toContain("group-data-[orientation=horizontal]/tabs:h-auto");
-      expect(tabsList?.className).toContain("sm:group-data-[orientation=horizontal]/tabs:h-(--tab-h)");
+      expect(tabsList?.className).toContain("flex-nowrap");
+      expect(tabsList?.className).toContain("overflow-x-auto");
+      expect(tabsList?.className).toContain("group-data-[orientation=horizontal]/tabs:h-(--tab-h)");
     } finally {
       await page.close();
     }

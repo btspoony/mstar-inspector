@@ -102,7 +102,7 @@ describe("unified tab and control grammar (AC-3)", () => {
     expect(toggleGroupTag).toContain('data-size="sm"');
     const items = html.match(/data-slot="toggle-group-item"/g) ?? [];
     expect(items).toHaveLength(3);
-    expect(html.replaceAll("&amp;", "&").replaceAll("&gt;", ">")).toContain("[&>div]:h-8");
+    expect(html.replaceAll("&amp;", "&").replaceAll("&gt;", ">")).toContain("h-(--control-h-md)");
   });
 
   test("AppInsightsTab inside repository detail uses underline-free segment tabs so nested lines never double up", () => {

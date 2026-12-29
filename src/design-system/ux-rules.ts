@@ -1170,8 +1170,8 @@ const CORE_SIZING_PRIMITIVES: Readonly<Record<string, true>> = {
   "src/design-system/primitives/table.tsx": true,
   "src/design-system/patterns/status-badge.tsx": true,
 };
-const H_7_5_TOKEN = /(?:^|[\s"'`])((?:[a-z0-9-]+:)*h-7\.5)(?=[\s"'`]|$)/g;
-const HARDCODED_CONTROL_TOKEN = /(?:^|[\s"'`])((?:[a-z0-9-]+:)*(?:h-9|h-10|text-sm))(?=[\s"'`]|$)/g;
+const H_7_5_TOKEN = /(?:^|[\s"'`])((?:[^\s"'`]*:)*h-7\.5!?)(?=[\s"'`]|$)/g;
+const HARDCODED_CONTROL_TOKEN = /(?:^|[\s"'`])((?:[^\s"'`]*:)*(?:h-9|h-10|text-sm)!?)(?=[\s"'`]|$)/g;
 
 /**
  * Rule 9: density and control sizing stay on the single-source tokens.

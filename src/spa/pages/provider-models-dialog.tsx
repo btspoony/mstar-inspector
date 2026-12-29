@@ -339,7 +339,7 @@ export function ProviderModelsDialog({
                 <label className="flex flex-col gap-1.5 text-sm font-medium">
                   {t(locale, "settings.providers.models.detailsSelectLabel")}
                   <select
-                    className="h-9 rounded-(--radius-control) border border-(--border-default) bg-(--surface-page) px-2 text-sm"
+                    className="h-(--control-h-md) rounded-(--radius-control) border border-(--border-default) bg-(--surface-page) px-2 text-(length:--typo-button-13-size) leading-(--typo-button-13-line)"
                     value={detailId}
                     onChange={(event) => setDetailsFor(event.target.value)}
                   >
@@ -396,7 +396,7 @@ export function ProviderModelsDialog({
                   />
                   <select
                     aria-label={t(locale, "settings.providers.models.fields.reasoning", { model: detailId })}
-                    className="h-9 rounded-(--radius-control) border border-(--border-default) bg-(--surface-page) px-2 text-sm"
+                    className="h-(--control-h-md) rounded-(--radius-control) border border-(--border-default) bg-(--surface-page) px-2 text-(length:--typo-button-13-size) leading-(--typo-button-13-line)"
                     value={detailState.reasoning}
                     onChange={(event) => setField(detailId, "reasoning", event.target.value)}
                   >

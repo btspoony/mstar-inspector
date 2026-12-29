@@ -1,7 +1,7 @@
 ---
 version: "0.9"
 name: mstar-inspector Console
-description: "Dawn Brass v0.9 dual-theme design system for the mstar-inspector developer dashboard, aligned with inspector.mstar.page. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a deep recessed well plane (surface-recessed), solid slate and warm-stone hairlines, a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.8 retunes the surface ladder, opaque hairline ladder and six harmonious chart fills (all distinct from chart marks, >=4.01:1 on page/card/inset) while keeping the D14 26-survivor palette and the 131-token semantic layer (52 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse. v0.9 compacts the control, row, tab and radius scale to the approved prototype and adds 13px/11px semantic typography roles."
+description: "Dawn Brass v0.9 dual-theme design system for the mstar-inspector developer dashboard, aligned with inspector.mstar.page. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a deep recessed well plane (surface-recessed), solid slate and warm-stone hairlines, a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.8 retunes the surface ladder, opaque hairline ladder and six harmonious chart fills (all distinct from chart marks, >=4.01:1 on page/card/inset) while keeping the D14 26-survivor palette and the 153-token semantic layer (52 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse. v0.9 compacts the control, row, tab and radius scale to the approved prototype and adds 13px/11px semantic typography roles."
 
 # Runtime default = dark. Top-level colors: mirrors themes.dark.colors so
 # {colors.X} component refs resolve to the console default. Light values
@@ -682,8 +682,8 @@ one file under `themes:`.
 | Layer | Count | Contains | May reference |
 |-------|-------|----------|---------------|
 | primitive | 32 | 26 palette steps, 2 font stacks, 4 breakpoints | nothing — raw values only |
-| semantic | 131 | 52 colour tokens, 5 control/row heights, 3 radii, 9 spacing steps, 55 typography properties, 5 motion values, 2 shadows | the primitive layer |
-| component | 33 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the monochrome solid hover step: `#c9ced8` in dark, `#34445a` in light, distinct from the ivory/midnight `tone-accent-solid` fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md`, `field-padding`) are literals, not tokens |
+| semantic | 153 | 52 colour tokens, 7 control/tab/row heights, 3 radii, 9 spacing steps, 75 typography properties, 5 motion values, 2 shadows | the primitive layer |
+| component | 35 | button variants and sizes, the text field, the card | **the semantic layer only**, with two recorded carve-outs: `button-primary-hover-bg` names the primitive `brand-600` (the monochrome solid hover step: `#c9ced8` in dark, `#34445a` in light, distinct from the ivory/midnight `tone-accent-solid` fill, while the ops variant can still re-map it), and the padding values (`button-padding-xs/sm/md/lg`, `field-padding`) are literals, not tokens |
 
 The boundary rule is a **fact** of the tree as of 2026-11-01 (the console
 migration): component and page
@@ -1319,9 +1319,10 @@ exists to prevent; a page whose shape genuinely differs is reported, not
 absorbed by a page-specific prop.
 
 **The fixed type scale** — `heading-24` (page title), `heading-16` (section
-and card titles; `SettingsCard` headers use `label-14` semibold for the dense
-settings surface), `label-12` (uppercase muted labels, table headers); no
-other step, and none smaller.
+titles), `label-14` (`SettingsCard` and `Card` titles semibold), `label-13`
+(body/control labels, tabs, settings rows), `label-12` (muted micro labels),
+`label-11` (badges and table headers); `copy-13` is the body default and no
+surface drops below `label-11`.
 
 **The three spacing steps** — `spacing-6` (24px) between a page's blocks,
 `spacing-4` (16px) between related groups, `spacing-3` (12px) inside a header
@@ -1397,8 +1398,9 @@ declares. List and paging faces live in
 instead of restating them — and the settings/commercial faces live in
 [Settings rows and commercial faces](#settings-rows-and-commercial-faces):
 
-- **Table** — container radius + hairline shell; header band on
-  `surface-raised` at `label-12`; cells `copy-14`; row hairline
+- **Table** — container radius + hairline shell; header row `row-h-compact`
+  (34px) at `label-11`; cells `copy-13`; data rows `row-h-comfort` (40px);
+  row hairline
   `border-subtle`; row hover `surface-inset`. Tabular figures on numeric
   columns. A row may expand to a details row: `DataTable` takes an opt-in
   `details` renderer plus `expandedKey`, and the open row is followed by
@@ -1408,17 +1410,17 @@ instead of restating them — and the settings/commercial faces live in
   open — the primitive stays hook-free — and a caller passing neither prop
   renders the plain table, byte-identical, with no second row.
 - **Sidebar / console chrome** — `surface-shell` band, `border-default`
-  hairline, `label-14` labels. Active item: the accent tint through the
+  hairline, `label-13` labels. Active item: the accent tint through the
   bridge's `--sidebar-primary` with the `on-brand`-faced label; hover and
   open-hover keep the neutral `surface-overlay` tint; no edge marker
   (AD-641 — the brand accent edge is retired). Muted meta uses
   `text-secondary`.
 - **Tabs** — two faces, one component, chosen by `variant` at the
   consumption site: the **page-level line tab** (full-width list over a
-  bottom hairline, `heading-16` triggers, 40px bar, active = `text-primary`
-  + 2px underline) and the **embedded segmented pill** (`surface-inset`
-  strip, 36px bar, `label-14` triggers on the control radius, active
-  segment = `surface-card` fill + `text-primary`). Page IA navigates with
+  bottom hairline, `label-13` triggers, 36px `tab-h` bar, active =
+  `text-primary` + 2px underline) and the **embedded segmented pill**
+  (`surface-inset` strip, 36px `tab-h` bar, `label-13` triggers on the
+  control radius, active segment = `surface-card` fill + `text-primary`). Page IA navigates with
   the line face; intra-card segmentation keeps the pill; a face never mixes
   the two vocabularies.
 - **Notice** — the soft strength of its tone at `copy-14`, control radius,
@@ -1537,7 +1539,7 @@ The commercial surfaces share the existing vocabulary and add no tokens:
   review count. The Members and Pending invitations cards are flush
   `SettingsCard` + `DataTable` surfaces; the invite action sits in the Members
   card header action slot.
-- **Settings tabs** — the page-level line tab (`heading-16` triggers) carries
+- **Settings tabs** — the page-level line tab (`label-13` triggers, 36px `tab-h` bar) carries
   Plan & Usage, Billing and Configuration; the set follows the live membership
   plan, never the plan display name. `?tab=` names the active tab; a click
   rewrites it with `history.replaceState`, so the URL changes without adding a

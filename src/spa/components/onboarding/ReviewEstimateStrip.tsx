@@ -63,7 +63,7 @@ export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripPr
         <div className="overflow-x-auto">
           <Table>
             <TableHeader>
-              <TableRow>
+              <TableRow className="h-(--row-h-compact)">
                 <TableHead>{t(locale, "onboarding.tierColumn")}</TableHead>
                 <TableHead>{t(locale, "onboarding.sharedReviewsColumn")}</TableHead>
                 <TableHead>{t(locale, "onboarding.byokReviewsColumn")}</TableHead>
@@ -73,7 +73,7 @@ export function ReviewEstimateStrip({ locale, estimates }: ReviewEstimateStripPr
             </TableHeader>
             <TableBody>
               {rows.map((row) => (
-                <TableRow key={row.tier} data-tier={row.tier}>
+                <TableRow key={row.tier} data-tier={row.tier} className="h-(--row-h-comfort)">
                   <TableCell className="font-medium">{estimateTierLabel(locale, row.tier)}</TableCell>
                   <TableCell>{row.shared.reviews}</TableCell>
                   <TableCell>{row.byok.reviews}</TableCell>

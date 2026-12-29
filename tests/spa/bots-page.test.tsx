@@ -157,6 +157,8 @@ describe("two sections, not a filter", () => {
     expect(html).toContain("bg-(--surface-card)");
     expect(html).toContain("border-(--border-subtle)");
     expect(html).toContain("h-(--control-h-sm)");
+    expect(html).toContain("text-(length:--typo-label-11-size)");
+    expect(html).not.toContain("text-xs font-medium");
     expect(html.split('data-slot="table"').length - 1).toBe(1);
     const ownedAt = html.indexOf(t("en", "bots.list.ownedSection"));
     const sharedAt = html.indexOf(t("en", "bots.list.sharedSection"));

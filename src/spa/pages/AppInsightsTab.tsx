@@ -218,7 +218,7 @@ export function AppInsightsTab({
               ariaLabel={t(locale, "insights.filterRepo")}
               placeholder={t(locale, "insights.filterRepoAll")}
               disabled={repoSelectDisabled}
-              className="w-56 max-w-full [&>div]:h-8"
+              className="w-56 max-w-full"
             />
           ) : null}
         </div>

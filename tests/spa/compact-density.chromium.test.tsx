@@ -100,6 +100,8 @@ const EXPECTED_PRIMITIVES: Readonly<Record<string, string>> = {
   selectHeight: "30px",
   selectRadius: "6px",
   cardRadius: "10px",
+  cardPaddingTop: "16px",
+  cardContentPaddingLeft: "16px",
 };
 
 test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
@@ -224,9 +226,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 }
                 const tabsList = first('[data-slot="tabs-list"][data-orientation="horizontal"]');
                 if (tabsList) {
-                  const tabsStyle = getComputedStyle(tabsList);
-                  const singleRow = tabsStyle.flexWrap !== "wrap" || Number.parseFloat(tabsStyle.height) <= 40;
-                  if (singleRow) metrics.tabsListHeight = tabsStyle.height;
+                  metrics.tabsListHeight = getComputedStyle(tabsList).height;
                   const trigger = first('[data-slot="tabs-trigger"]');
                   if (trigger) metrics.tabsTriggerFontSize = getComputedStyle(trigger).fontSize;
                 }
@@ -240,6 +240,17 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 if (bodyRow) {
                   const rowHeight = Number.parseFloat(getComputedStyle(bodyRow).height);
                   if (!(rowHeight >= 40)) problems.push(`table body row height=${rowHeight} < 40`);
+                }
+                const estimate = doc.querySelector<HTMLDetailsElement>('[data-slot="plan-estimate-breakdown"]');
+                if (estimate) {
+                  estimate.open = true;
+                  const estimateRow = estimate.querySelector<HTMLElement>('[data-slot="table-body"] tr');
+                  if (estimateRow) {
+                    const estimateHeight = Number.parseFloat(getComputedStyle(estimateRow).height);
+                    if (!(estimateHeight >= 40)) {
+                      problems.push(`estimate body row height=${estimateHeight} < 40`);
+                    }
+                  }
                 }
                 const settingsCard = first('[data-slot="settings-card"]');
                 if (settingsCard) metrics.settingsCardRadius = getComputedStyle(settingsCard).borderTopLeftRadius;
@@ -433,6 +444,14 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
               const th = query('[data-slot="table-head"]');
               if (th) metrics.tableHeadFontSize = getComputedStyle(th).fontSize;
             }
+            for (const row of doc.querySelectorAll<HTMLElement>('[data-slot="table-header"] tr')) {
+              const rowHeight = getComputedStyle(row).height;
+              if (rowHeight !== "34px") problems.push(`table header row height=${rowHeight} expected=34px`);
+            }
+            for (const th of doc.querySelectorAll<HTMLElement>('[data-slot="table-head"]')) {
+              const fontSize = getComputedStyle(th).fontSize;
+              if (fontSize !== "11px") problems.push(`table head font-size=${fontSize} expected=11px`);
+            }
             const bodyRow = query('[data-slot="table-body"] tr');
             if (bodyRow) {
               const rowHeight = Number.parseFloat(getComputedStyle(bodyRow).height);
@@ -441,7 +460,12 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
             const settingsCard = query('[data-slot="settings-card"]');
             if (settingsCard) metrics.settingsCardRadius = getComputedStyle(settingsCard).borderTopLeftRadius;
             const card = query('[data-slot="card"]');
-            if (card) metrics.cardRadius = getComputedStyle(card).borderTopLeftRadius;
+            if (card) {
+              metrics.cardRadius = getComputedStyle(card).borderTopLeftRadius;
+              metrics.cardPaddingTop = getComputedStyle(card).paddingTop;
+            }
+            const cardContent = query('[data-slot="card-content"]');
+            if (cardContent) metrics.cardContentPaddingLeft = getComputedStyle(cardContent).paddingLeft;
             const rowTitle = query('[data-slot="settings-row"] h3');
             if (rowTitle) metrics.settingsRowTitleFontSize = getComputedStyle(rowTitle).fontSize;
             const rowValue = query('[data-slot="settings-row-value"]');
@@ -455,6 +479,35 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
           for (const [metric, value] of Object.entries(result.metrics)) {
             (observed[metric] ??= new Set()).add(value);
           }
+        }
+
+        const popoverCell = PRIMITIVE_CELLS[0]!;
+        const [popoverWidth, popoverHeight] = popoverCell.viewport.split("x").map(Number);
+        await page.setViewport({ width: popoverWidth!, height: popoverHeight!, deviceScaleFactor: 1 });
+        await page.goto(`${pageUrl}${popoverCell.search}`, {
+          waitUntil: "domcontentloaded",
+          timeout: 30_000,
+        });
+        await page.waitForFunction(
+          () => document.documentElement.dataset.harnessReady === "true",
+          { timeout: 30_000, polling: 50 },
+        );
+        await page.click('[data-testid="popover-select-trigger"]');
+        await page.waitForSelector('[data-slot="select-content"]', { visible: true, timeout: 10_000 });
+        const selectContentRadius = await page.evaluate(
+          () => getComputedStyle(document.querySelector('[data-slot="select-content"]')!).borderTopLeftRadius,
+        );
+        if (selectContentRadius !== "10px") {
+          failures.push(`select-content radius=${selectContentRadius} expected=10px`);
+        }
+        await page.keyboard.press("Escape");
+        await page.click('[data-testid="popover-menu-trigger"]');
+        await page.waitForSelector('[data-slot="dropdown-menu-content"]', { visible: true, timeout: 10_000 });
+        const menuContentRadius = await page.evaluate(
+          () => getComputedStyle(document.querySelector('[data-slot="dropdown-menu-content"]')!).borderTopLeftRadius,
+        );
+        if (menuContentRadius !== "10px") {
+          failures.push(`dropdown-menu-content radius=${menuContentRadius} expected=10px`);
         }
       } finally {
         if (!page.isClosed()) await page.close();

@@ -183,7 +183,7 @@ function BotsSections({
             {columns.map((column, index) => (
               <TableHead
                 key={index}
-                className={`h-full text-xs font-medium text-(--text-faint)${
+                className={`h-full text-(--text-faint)${
                   column.align === "right" ? " text-right" : ""
                 }`}
               >

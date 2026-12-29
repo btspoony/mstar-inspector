@@ -185,14 +185,15 @@ function walkUxFiles(dir: string, files: string[]): void {
     const rel = path.relative(ROOT, full).split(path.sep).join("/");
     if (
       (rel.startsWith("src/i18n/") && rel.endsWith(".ts")) ||
-      (rel.startsWith("src/spa/") && rel.endsWith(".tsx"))
+      (rel.startsWith("src/spa/") && (rel.endsWith(".ts") || rel.endsWith(".tsx"))) ||
+      (rel.startsWith("src/design-system/") && (rel.endsWith(".ts") || rel.endsWith(".tsx")))
     ) {
       files.push(rel);
     }
   }
 }
 
-function readSizingSources(): UxSourceFile[] {
+export function readSizingSources(): UxSourceFile[] {
   const files: string[] = [];
   walkUxFiles(path.join(ROOT, "src/spa"), files);
   walkUxFiles(path.join(ROOT, "src/design-system"), files);
