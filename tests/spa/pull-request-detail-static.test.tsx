@@ -1178,6 +1178,38 @@ describe("pull request detail face (static SSR)", () => {
     expect(read.rowText).not.toMatch(/^\s*·|·\s*$/);
   });
 
+  test("the failures list renders inside a card container without left accent bars", async () => {
+    const read = await withMarkup(
+      face({
+        findings: page([]),
+        reviews: page([]),
+        failures: page([
+          { stage: "runner", error: "first boom", message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:00:00", token_total: null, cost_usd: null, rp: null },
+          { stage: "runner", error: "second boom", message: null, error_code: null, track_id: null, created_at: "2026-10-31 23:10:00", token_total: null, cost_usd: null, rp: null },
+        ]),
+      }),
+      (container) => {
+        const card = container.querySelector<HTMLElement>('[data-slot="failures-list-container"]');
+        const rows = [...container.querySelectorAll<HTMLElement>('[role="tabpanel"] li[data-tone="danger"]')];
+        return {
+          cardClass: card?.className ?? "",
+          cardBg: card?.className ?? "",
+          cardBorder: card?.className ?? "",
+          rows: rows.map((row) => row.className),
+        };
+      },
+    );
+    expect(read.cardClass).toContain("rounded-(--radius-control)");
+    expect(read.cardBg).toContain("bg-(--surface-card)");
+    expect(read.cardBorder).toContain("border border-(--border-subtle)");
+    expect(read.rows).toHaveLength(2);
+    for (const rowClass of read.rows) {
+      expect(rowClass).not.toContain("border-l-2");
+      expect(rowClass).toContain("border-b border-(--border-subtle)");
+      expect(rowClass).toContain("last:border-b-0");
+    }
+  });
+
   test("a classified failure's first line carries its summary, code and shortened track id", async () => {
     const classified = {
       stage: "runner" as const,

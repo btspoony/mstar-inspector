@@ -1948,7 +1948,11 @@ export function PullRequestDetailView({
                 }
                 getItemKey={() => "failures-page"}
                 renderItem={(failurePage) => (
-                  <ul className="flex flex-col border-t border-(--border-subtle)">
+                  <div
+                    data-slot="failures-list-container"
+                    className="overflow-hidden rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)"
+                  >
+                  <ul className="flex flex-col">
                     {failurePage.items.map((failure, index) => {
                       const lines = failure.error.replace(/(\r?\n)+$/, "").split(/\r?\n/);
                       const summary = failure.message ?? lines[0] ?? "";
@@ -1970,7 +1974,7 @@ export function PullRequestDetailView({
                         <li
                           key={failureKey}
                           data-tone="danger"
-                          className="flex flex-col gap-2 border-b border-l-2 border-(--border-subtle) border-l-(--tone-danger-fg) py-3 pr-2 pl-3"
+                          className="flex flex-col gap-2 border-b border-(--border-subtle) px-3 py-3 last:border-b-0"
                         >
                           <div className="flex flex-wrap items-center gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)">
                             {failure.stage === "" ? null : (
@@ -2098,6 +2102,7 @@ export function PullRequestDetailView({
                       );
                     })}
                   </ul>
+                  </div>
                 )}
                 loading={records.failures.status === "loading"}
                 error={records.failures.status === "error" ? t(locale, "common.loadFailed") : null}
