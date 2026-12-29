@@ -145,7 +145,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
         zeroAllContainerOverflowCells: 0,
         centeredMetricCells: 0,
         toolbarLayoutPassCells: 0,
-        mcpBorderlessPassCells: 0,
+        mcpCardPassCells: 0,
         chainStructurePassCells: 0,
         chainValidationPassCells: 0,
         contrastPassCells: 0,
@@ -464,14 +464,14 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
 
                 if (entry.view === "mcp") {
                   if (
-                    measure.surfaceCardBoxes === 0 &&
-                    result.surfaceCardComputedBoxes === 0 &&
-                    measure.mcpFlowSections === 3
+                    measure.surfaceCardBoxes === 3 &&
+                    result.surfaceCardComputedBoxes === 3 &&
+                    measure.mcpSettingsCards === 3
                   ) {
-                    summary.mcpBorderlessPassCells += 1;
+                    summary.mcpCardPassCells += 1;
                   } else {
                     failures.push(
-                      `${label}: MCP surface-card boxes class=${measure.surfaceCardBoxes} computed=${result.surfaceCardComputedBoxes} flowSections=${measure.mcpFlowSections}`,
+                      `${label}: MCP settings cards class=${measure.surfaceCardBoxes} computed=${result.surfaceCardComputedBoxes} cards=${measure.mcpSettingsCards}`,
                     );
                   }
                 }
@@ -557,7 +557,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
       expect(summary.zeroAllContainerOverflowCells).toBe(48);
       expect(summary.centeredMetricCells).toBe(48);
       expect(summary.toolbarLayoutPassCells).toBe(24);
-      expect(summary.mcpBorderlessPassCells).toBe(8);
+      expect(summary.mcpCardPassCells).toBe(8);
       expect(summary.chainStructurePassCells).toBe(8);
       expect(summary.chainValidationPassCells).toBe(8);
       expect(summary.contrastPassCells).toBe(48);

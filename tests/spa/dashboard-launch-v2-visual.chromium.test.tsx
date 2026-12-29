@@ -183,6 +183,7 @@ function expectedCopyFor(group: LaunchV2ScenarioName, locale: Locale) {
     emptyQueueTitle: t(locale, "pullRequests.emptyTitle"),
     zeroRepoCta: t(locale, "pullRequests.zeroRepoCta"),
     goToConfig: t(locale, "botDetail.goToConfig"),
+    backToOverview: t(locale, "botDetail.backToOverview"),
     addChain: t(locale, "settings.addChain"),
     closeNewChain: t(locale, "settings.closeNewChain"),
     removeChainItem: t(locale, "settings.remove"),
@@ -523,7 +524,7 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                 } else if (group.startsWith("settings-")) {
                   expectActiveTab();
                   if (group === "settings-plan-usage") {
-                    if (doc.querySelector('[data-slot="plan-usage-hero"]') === null) {
+                    if (doc.querySelector('[data-region="plan-usage-hero"]') === null) {
                       problems.push("plan-usage-hero missing");
                     }
                   } else if (group === "settings-billing") {
@@ -533,11 +534,11 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                       problems.push("billing error banner rendered");
                     }
                   } else if (group === "settings-policy") {
-                    if (doc.querySelector('[data-slot="workspace-review-policy"]') === null) {
+                    const panel = doc.querySelector('[data-slot="workspace-review-policy"]');
+                    if (panel === null) {
                       problems.push("workspace-review-policy missing");
-                    }
-                    if (doc.querySelector('[data-slot="workspace-behavior-policy"]') === null) {
-                      problems.push("workspace-behavior-policy missing");
+                    } else if (panel.querySelectorAll('section[data-slot="settings-card"]').length !== 3) {
+                      problems.push("workspace-review-policy does not render three SettingsCards");
                     }
                   } else if (group === "settings-mcp") {
                     const panel = doc.querySelector('[data-slot="workspace-mcp-panel"]');
@@ -592,21 +593,13 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
                     if (getComputedStyle(header).justifyContent !== "space-between") {
                       problems.push("bot detail tab header is not justify-between");
                     }
-                    const btn = Array.from(header.querySelectorAll("button")).find(
-                      (b) => b.textContent?.trim() === exp.goToConfig,
+                    const extraToggle = Array.from(header.querySelectorAll("button")).find(
+                      (b) =>
+                        b.textContent?.trim() === exp.goToConfig ||
+                        b.textContent?.trim() === exp.backToOverview,
                     );
-                    if (!btn) {
-                      problems.push("Go to config action missing from bot detail tab header");
-                    } else {
-                      const btnRect = btn.getBoundingClientRect();
-                      const listRect = list.getBoundingClientRect();
-                      const headerRect = header.getBoundingClientRect();
-                      if (btnRect.width === 0 || btnRect.right > headerRect.right + 1) {
-                        problems.push(`Go to config button out of header bounds: ${btnRect.right} > ${headerRect.right}`);
-                      }
-                      if (exp.viewport === "1440x900" && btnRect.left < listRect.right) {
-                        problems.push("Go to config button overlaps tabs on desktop instead of sitting right");
-                      }
+                    if (extraToggle) {
+                      problems.push("redundant bot detail config toggle still rendered");
                     }
                   }
                   const grid = doc.querySelector<HTMLElement>('[data-slot="bot-overview-grid"]');

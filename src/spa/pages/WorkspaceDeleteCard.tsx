@@ -9,7 +9,6 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  FlowSection,
   Input,
 } from "@design-system";
 import { postForm } from "../api";
@@ -102,9 +101,9 @@ export function WorkspaceDeleteCard({
   if (role !== "owner") return null;
   if (refusal !== null) {
     return (
-      <FlowSection title={t(locale, "workspace.deleteHeading")} subtitle={t(locale, "workspace.deleteDescription")}>
+      <div data-slot="workspace-delete-row" className="px-5 py-3.5 max-sm:px-3.5 max-sm:py-3">
         <PageNotice kind={refusal.kind} message={t(locale, refusal.key)} />
-      </FlowSection>
+      </div>
     );
   }
 
@@ -139,7 +138,7 @@ export function WorkspaceDeleteCard({
   return (
     <div
       data-slot="workspace-delete-row"
-      className="grid grid-cols-1 items-start gap-3 py-3 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:gap-4"
+      className="grid grid-cols-1 items-start gap-3 px-5 py-3.5 max-sm:px-3.5 max-sm:py-3 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:gap-4"
     >
       <div className="flex min-w-0 flex-col gap-1">
         <h3 className="text-sm font-medium text-(--tone-danger-fg)">

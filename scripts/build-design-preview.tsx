@@ -400,6 +400,11 @@ const SPECIMENS: Readonly<Record<string, ReactElement>> = {
       Body
     </patterns.FlowSection>
   ),
+  SettingsCard: (
+    <patterns.SettingsCard title="Settings card" subtitle="One card grammar">
+      Body
+    </patterns.SettingsCard>
+  ),
   Input: <P.Input placeholder="Input" />,
   Select: (
     <P.Select open>

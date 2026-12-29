@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type SubmitEvent } from "react";
 import { t, type Locale } from "../../i18n";
-import { Button, FlowSection, Input, StatusBadge } from "@design-system";
+import { Button, Input, SettingsCard, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, postJson } from "../api";
 import { readBoot } from "../boot";
 import { spaClick } from "../spa-click";
@@ -313,11 +313,16 @@ export function WorkspaceMcpTokensRow({
     <div
       data-slot="workspace-mcp-panel"
       data-setting="workspace-mcp-tokens"
-      className="flex flex-col"
+      className="flex flex-col gap-(--spacing-4)"
     >
-      <FlowSection
-        title={t(locale, "workspace.mcpTokensEndpointLabel")}
-        subtitle={t(locale, "workspace.mcpTokensDescription")}
+      <SettingsCard
+        title={t(locale, "workspace.mcpTokensEndpointHeading")}
+        subtitle={t(locale, "workspace.mcpTokensEndpointSubtitle")}
+        badge={
+          <StatusBadge tone="success" strength="soft">
+            Streamable HTTP
+          </StatusBadge>
+        }
       >
         <div data-slot="mcp-endpoint-section">
           <div className="grid grid-cols-1 gap-3 py-3 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:items-start md:gap-4">
@@ -349,10 +354,10 @@ export function WorkspaceMcpTokensRow({
             </div>
           </div>
         </div>
-      </FlowSection>
+      </SettingsCard>
 
       {entitlementKnown && mcpAllowed ? (
-        <FlowSection
+        <SettingsCard
           title={t(locale, "workspace.mcpTokensConnectHeading")}
           subtitle={t(locale, "workspace.mcpTokensConnectOauthDescription", { endpoint: endpointUrl })}
         >
@@ -434,12 +439,26 @@ export function WorkspaceMcpTokensRow({
               </div>
             </div>
           </div>
-        </FlowSection>
+        </SettingsCard>
       ) : null}
 
-      <FlowSection
+      <SettingsCard
         title={t(locale, "workspace.mcpTokensApiKeyHeading")}
         subtitle={t(locale, "workspace.mcpTokensApiKeyDescription")}
+        action={
+          tokens !== null ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7.5"
+              disabled={listLoading}
+              onClick={() => void loadTokens()}
+            >
+              {t(locale, "workspace.mcpTokensRefreshAction")}
+            </Button>
+          ) : undefined
+        }
       >
         <div data-slot="mcp-api-key-section" className="flex flex-col gap-4">
           {entitlementKnown && mcpAllowed ? (
@@ -536,18 +555,6 @@ export function WorkspaceMcpTokensRow({
               <h4 className="text-xs font-medium text-(--text-secondary)">
                 {t(locale, "workspace.mcpTokensListHeading")}
               </h4>
-              {tokens !== null ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7.5"
-                  disabled={listLoading}
-                  onClick={() => void loadTokens()}
-                >
-                  {t(locale, "workspace.mcpTokensRefreshAction")}
-                </Button>
-              ) : null}
             </div>
             {listLoading ? (
               <p role="status" className="text-xs text-(--text-muted)">
@@ -674,7 +681,7 @@ export function WorkspaceMcpTokensRow({
             ) : null}
           </div>
         </div>
-      </FlowSection>
+      </SettingsCard>
     </div>
   );
 }

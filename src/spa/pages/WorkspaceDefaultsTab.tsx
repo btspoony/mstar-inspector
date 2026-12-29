@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { t, type Locale } from "../../i18n";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
@@ -48,45 +49,51 @@ export function WorkspaceDefaultsTab({
   payload,
   canManage,
   onReload,
+  behavior,
 }: {
   locale: Locale;
-  payload: WorkspaceDefaultsPayload;
+  payload: WorkspaceDefaultsPayload | null;
   canManage: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
+  behavior?: ReactNode;
 }) {
+  const triggersTitle = t(locale, "workspace.reviewPolicyCardTriggers");
+  const triggersSubtitle = t(locale, "workspace.reviewPolicyCardTriggersSubtitle");
+  const eligibilityTitle = t(locale, "workspace.reviewPolicyCardEligibility");
+  const eligibilitySubtitle = t(locale, "workspace.reviewPolicyCardEligibilitySubtitle");
+  const settings: TargetPolicySettings = payload?.defaults ?? {
+    trigger_mode: "open",
+    review_level: null,
+    check_min_score: 0,
+    check_pass_verdicts: [],
+    check_pass_verdicts_readable: true,
+    review_drafts: false,
+    review_enabled: true,
+  };
   return (
     <div className="flex flex-col gap-(--spacing-4)">
-      <section
-        data-slot="workspace-default-policies-group"
-        aria-label={t(locale, "workspace.reviewPolicyGroupDefaults")}
-        className="flex flex-col"
-      >
-        <div className="pb-2">
-          <h2 className="text-sm font-semibold text-(--text-primary)">
-            {t(locale, "workspace.reviewPolicyGroupDefaults")}
-          </h2>
-        </div>
-        <ReviewSettingsCards
-          locale={locale}
-          presentation="shared"
-          settings={payload.defaults}
-          path={`${apiBase()}/api/targets/defaults`}
-          readOnly={!canManage}
-          onReload={onReload}
-        />
-      </section>
-      <section
-        data-slot="workspace-default-rules-group"
-        aria-label={t(locale, "workspace.reviewPolicyGroupRules")}
-        className="flex flex-col"
-      >
-        <ReviewRulesCard
-          locale={locale}
-          mode="workspace"
-          canManage={canManage}
-          onReload={onReload}
-        />
-      </section>
+      <ReviewSettingsCards
+        locale={locale}
+        presentation="shared"
+        settings={settings}
+        path={`${apiBase()}/api/targets/defaults`}
+        readOnly={!canManage || payload === null}
+        onReload={onReload}
+        section="all"
+        cards
+        rowsReady={payload !== null}
+        triggersTitle={triggersTitle}
+        triggersSubtitle={triggersSubtitle}
+        eligibilityTitle={eligibilityTitle}
+        eligibilitySubtitle={eligibilitySubtitle}
+        behavior={behavior}
+      />
+      <ReviewRulesCard
+        locale={locale}
+        mode="workspace"
+        canManage={canManage}
+        onReload={onReload}
+      />
     </div>
   );
 }

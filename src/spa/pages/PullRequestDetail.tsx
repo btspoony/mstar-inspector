@@ -1621,27 +1621,10 @@ export function PullRequestDetailView({
                     {reviewPage.items.map((review, index) => {
                       const attribution = reviewAttribution(locale, review);
                       const durationLabel = t(locale, "pullRequests.reviewDurationLabel");
-                      const countLine: ReactNode[] = [];
-                      if (review.verdict !== "") {
-                        countLine.push(
-                          <StatusBadge key="verdict" tone={verdictTone(review.verdict)}>
-                            {review.verdict}
-                          </StatusBadge>,
-                        );
-                      }
-                      for (const group of reviewClassCounts(locale, review.severity_counts)) {
-                        countLine.push(
-                          <span
-                            key={group.key}
-                            data-slot="review-class-count"
-                            data-severity={group.key}
-                            className="text-(--text-muted)"
-                          >
-                            {group.label}{" "}
-                            <span className="font-mono tabular-nums text-(--text-secondary)">{group.count}</span>
-                          </span>,
-                        );
-                      }
+                      const counts = reviewClassCounts(locale, review.severity_counts);
+                      const hasCounts = review.verdict !== "" || counts.length > 0;
+                      const hasMeta =
+                        review.head_sha !== "" || attribution !== "" || review.duration_ms !== null;
                       const score =
                         typeof review.score === "number" && Number.isFinite(review.score) ? review.score : null;
                       const scoreTone =
@@ -1649,91 +1632,111 @@ export function PullRequestDetailView({
                       return (
                         <li
                           key={`${review.reviewed_at}-${review.head_sha}-${index}`}
-                          className="flex flex-wrap items-center gap-(--spacing-4) border-b border-(--border-subtle) py-3 last:border-b-0"
+                          className="flex flex-wrap items-center gap-(--spacing-4) border-b border-(--border-subtle) px-4 py-3.5 last:border-b-0 max-sm:flex-col max-sm:items-start max-sm:gap-2.5"
                         >
-                          <div className="flex min-w-0 flex-1 flex-col gap-1">
+                          <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                             <div
                               data-slot="review-head"
-                              className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)"
+                              className="flex flex-wrap items-center gap-x-2 gap-y-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)"
                             >
                               {review.round === null ? null : (
                                 <span data-slot="review-round" className={ROUND_CHIP}>
                                   {t(locale, "pullRequests.reviewRound", { round: review.round })}
                                 </span>
                               )}
-                              {review.head_sha === "" ? null : (
-                                <a
-                                  data-slot="head-sha"
-                                  href={githubCommitUrl(pr.owner, pr.repo, review.head_sha)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={t(locale, "pullRequests.openCommitOnGithub", {
-                                    sha: review.head_sha.slice(0, 7),
-                                  })}
-                                  className="inline-flex items-center gap-1 font-mono text-(--text-muted) underline-offset-2 hover:underline"
+                              {hasCounts ? (
+                                <div
+                                  data-slot="review-counts"
+                                  className="flex flex-wrap items-center gap-x-2 gap-y-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) max-sm:basis-full"
                                 >
-                                  {review.head_sha.slice(0, 7)}
-                                  <ExternalLink aria-hidden="true" className="size-3" />
-                                </a>
-                              )}
-                              {attribution === "" ? null : (
-                                <span className="text-(--text-muted)">{attribution}</span>
-                              )}
-                              {review.duration_ms === null ? null : (
-                                <span
-                                  data-slot="review-duration"
-                                  className="tabular-nums text-(--text-muted)"
-                                >
-                                  <span className="sr-only">{durationLabel}{" "}</span>
-                                  {formatReviewDuration(locale, review.duration_ms)}
-                                </span>
-                              )}
-                            </div>
-                            {countLine.length === 0 ? null : (
-                              <div
-                                data-slot="review-counts"
-                                className="flex flex-wrap items-center text-(length:--typo-label-12-size) leading-(--typo-label-12-line)"
-                              >
-                                {countLine.map((node, position) => (
-                                  <Fragment key={position}>
-                                    {position === 0 ? null : (
-                                      <span aria-hidden="true" className="text-(--text-faint)">
-                                        {" · "}
+                                  {review.verdict === "" ? null : (
+                                    <StatusBadge tone={verdictTone(review.verdict)}>
+                                      {review.verdict}
+                                    </StatusBadge>
+                                  )}
+                                  {counts.map((group, position) => (
+                                    <Fragment key={group.key}>
+                                      {review.verdict !== "" || position > 0 ? " " : null}
+                                      <span
+                                        data-slot="review-class-count"
+                                        data-severity={group.key}
+                                        className="text-(--text-muted)"
+                                      >
+                                        {group.label}{" "}
+                                        <span className="font-mono tabular-nums text-(--text-secondary)">
+                                          {group.count}
+                                        </span>
                                       </span>
-                                    )}
-                                    {node}
-                                  </Fragment>
-                                ))}
+                                    </Fragment>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                            {hasMeta ? (
+                              <div
+                                data-slot="review-meta"
+                                className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-muted)"
+                              >
+                                {review.head_sha === "" ? null : (
+                                  <a
+                                    data-slot="head-sha"
+                                    href={githubCommitUrl(pr.owner, pr.repo, review.head_sha)}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    aria-label={t(locale, "pullRequests.openCommitOnGithub", {
+                                      sha: review.head_sha.slice(0, 7),
+                                    })}
+                                    className="inline-flex items-center gap-1 font-mono text-(--text-muted) underline-offset-2 hover:underline"
+                                  >
+                                    {review.head_sha.slice(0, 7)}
+                                    <ExternalLink aria-hidden="true" className="size-3" />
+                                  </a>
+                                )}
+                                {review.head_sha !== "" && (attribution !== "" || review.duration_ms !== null) ? (
+                                  <span aria-hidden="true">·</span>
+                                ) : null}
+                                {attribution === "" ? null : <span>{attribution}</span>}
+                                {attribution !== "" && review.duration_ms !== null ? (
+                                  <span aria-hidden="true">·</span>
+                                ) : null}
+                                {review.duration_ms === null ? null : (
+                                  <span data-slot="review-duration" className="tabular-nums">
+                                    <span className="sr-only">{durationLabel}{" "}</span>
+                                    {formatReviewDuration(locale, review.duration_ms)}
+                                  </span>
+                                )}
+                              </div>
+                            ) : null}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-3 max-sm:w-full max-sm:justify-between">
+                            {score === null || scoreTone === null ? null : (
+                              <div
+                                data-slot="review-scores"
+                                className="flex shrink-0 flex-wrap items-center justify-end gap-1.5"
+                              >
+                                <span
+                                  data-slot="review-score"
+                                  data-tone={scoreTone}
+                                  title={t(locale, "pullRequests.scoreLabel")}
+                                  className={
+                                    scoreTone === "success"
+                                      ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums"
+                                      : scoreTone === "warn"
+                                        ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-warn-fg) tabular-nums"
+                                        : "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-danger-fg) tabular-nums"
+                                  }
+                                >
+                                  {score}
+                                </span>
                               </div>
                             )}
-                          </div>
-                          {score === null || scoreTone === null ? null : (
                             <div
-                              data-slot="review-scores"
-                              className="flex shrink-0 flex-wrap items-center justify-end gap-1.5"
+                              data-slot="review-time"
+                              className="min-w-12 text-right tabular-nums text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-faint)"
+                              title={review.reviewed_at}
                             >
-                              <span
-                                data-slot="review-score"
-                                data-tone={scoreTone}
-                                title={t(locale, "pullRequests.scoreLabel")}
-                                className={
-                                  scoreTone === "success"
-                                    ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-success-border) bg-(--tone-success-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-success-fg) tabular-nums"
-                                    : scoreTone === "warn"
-                                      ? "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-warn-border) bg-(--tone-warn-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-warn-fg) tabular-nums"
-                                      : "inline-flex min-w-8 items-center justify-center rounded-md border border-(--tone-danger-border) bg-(--tone-danger-bg) px-1.5 py-0.5 font-mono text-xs font-semibold text-(--tone-danger-fg) tabular-nums"
-                                }
-                              >
-                                {score}
-                              </span>
+                              {formatRelativeTime(review.reviewed_at, locale)}
                             </div>
-                          )}
-                          <div
-                            data-slot="review-time"
-                            className="flex w-20 shrink-0 items-center justify-center self-stretch tabular-nums text-(length:--typo-label-12-size) leading-(--typo-label-12-line) text-(--text-faint)"
-                            title={review.reviewed_at}
-                          >
-                            {formatRelativeTime(review.reviewed_at, locale)}
                           </div>
                         </li>
                       );
@@ -1974,7 +1977,7 @@ export function PullRequestDetailView({
                         <li
                           key={failureKey}
                           data-tone="danger"
-                          className="flex flex-col gap-2 border-b border-(--border-subtle) px-3 py-3 last:border-b-0"
+                          className="flex flex-col gap-2 border-b border-(--border-subtle) px-4 py-3.5 last:border-b-0"
                         >
                           <div className="flex flex-wrap items-center gap-2 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)">
                             {failure.stage === "" ? null : (

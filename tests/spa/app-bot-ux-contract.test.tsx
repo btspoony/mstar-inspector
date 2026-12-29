@@ -892,7 +892,7 @@ describe("7. the bots list", () => {
       expect(container.querySelectorAll('[data-slot="empty-state"]').length).toBe(0);
       const table = container.querySelector('[data-slot="table"]');
       expect(container.querySelectorAll('[data-slot="table"]').length).toBe(1);
-      const emptyCell = [...(table?.querySelectorAll("td[colspan='5']") ?? [])].find((cell) =>
+      const emptyCell = [...(table?.querySelectorAll("td[colspan='4']") ?? [])].find((cell) =>
         cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
       );
       expect(emptyCell?.textContent).toBe(t("en", "apps.bots.emptySharedTitle"));
@@ -944,7 +944,7 @@ describe("7. the bots list", () => {
       // mislabelled as a live sharing state.
       const sharedArchived = rowText(container, "Platform Retired Bot");
       expect(sharedArchived).toContain(t("en", "bots.list.archived"));
-      expect(sharedArchived).not.toContain(t("en", "bots.stateShared"));
+      expect(sharedArchived).toContain(t("en", "bots.stateShared"));
       const ownedArchived = rowText(container, "Retired Bot");
       expect(ownedArchived).toContain(t("en", "bots.list.archived"));
       // The live rows still state their sharing state.

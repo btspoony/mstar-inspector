@@ -37,7 +37,7 @@
       "/dashboard/:ws/settings?tab=review-policy",
       "/dashboard/:ws/settings?tab=mcp",
       "/dashboard/:ws/settings?tab=members",
-      "/dashboard/:ws/settings?tab=general"
+      "/dashboard/:ws/settings?tab=configuration"
     ],
     "allowedDetailRoutes": [
       "pr-detail",
@@ -56,7 +56,7 @@
     "containers": [".pn", ".mbd", ".kp", ".fc", ".dt"],
     "requiredBorder": "1px solid var(--border-subtle)",
     "requiredBackground": "var(--surface-card)",
-    "settingsRowDivider": "none",
+    "settingsRowDivider": "1px solid var(--border-subtle)",
     "settingsRowForbiddenClasses": ["md:border-l"]
   },
   "insights": {

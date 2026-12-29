@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Morning Star Inspector — Settings &amp; Dashboard UI Unification (p1)</title>
+<style>
+:root{--surface-recessed:#08101c;--surface-page:#0b1524;--surface-shell:#111d2f;--surface-card:#111d2f;--surface-raised:#17263b;--surface-inset:#1e2e45;--surface-overlay:#20324b;--surface-scrim:#0b1524ad;--border-subtle:#1f3046;--border-default:#2e3f57;--border-strong:#3d5270;--text-primary:#f5f1e8;--text-secondary:#c9ced8;--text-muted:#a3aec0;--text-faint:#a3aec0;--tone-neutral-bg:#1e2e45;--tone-neutral-border:#2e3f57;--tone-neutral-fg:#c9ced8;--tone-neutral-solid:#a3aec0;--tone-accent-bg:#24213f;--tone-accent-border:#5a548c;--tone-accent-fg:#bdb6ee;--tone-accent-solid:#ede5d3;--tone-success-bg:#0f332c;--tone-success-border:#1e6b57;--tone-success-fg:#6fddb4;--tone-success-solid:#6fddb4;--tone-warn-bg:#3a260f;--tone-warn-border:#7a5320;--tone-warn-fg:#ffb86a;--tone-warn-solid:#ffb86a;--tone-danger-bg:#3a1a21;--tone-danger-border:#7a3a45;--tone-danger-fg:#ff8f9c;--tone-danger-solid:#ff8f9c;--chart-1:#b8b1eb;--chart-2:#52cfa3;--chart-3:#ebb065;--chart-4:#f07b8a;--chart-5:#7aa2f7;--chart-6:#b794f4;--brand-mark-navy:#111d2f;--brand-mark-gold:#ebcb84;--on-brand:#0b1524;--on-danger-solid:#0b1524;--focus-ring:#ada3f5;--proto-bg:#060c16;--rc:6px;--rk:10px;--pop:0 16px 40px rgba(2,6,14,.55),0 0 0 1px var(--border-default);--fs:"Outfit",ui-sans-serif,system-ui,-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;--fm:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--ga:rgba(189,182,238,.12);--gb:rgba(235,203,132,.07)}
+:root[data-theme="light"]{--surface-recessed:#eae4d8;--surface-page:#f6f3ec;--surface-shell:#efeae0;--surface-card:#fffdf8;--surface-raised:#fffdf8;--surface-inset:#e3ddd0;--surface-overlay:#ece7dc;--surface-scrim:#13233a52;--border-subtle:#ddd6c7;--border-default:#ccc4b3;--border-strong:#b3aa96;--text-primary:#13233a;--text-secondary:#34445a;--text-muted:#4a5463;--text-faint:#4a5463;--tone-neutral-bg:#e3ddd0;--tone-neutral-border:#ccc4b3;--tone-neutral-fg:#4a5463;--tone-neutral-solid:#4a5463;--tone-accent-bg:#ecebf7;--tone-accent-border:#b9b6e0;--tone-accent-fg:#474889;--tone-accent-solid:#13233a;--tone-success-bg:#e0f5ec;--tone-success-border:#9adbc4;--tone-success-fg:#00654a;--tone-success-solid:#00654a;--tone-warn-bg:#fdf0dc;--tone-warn-border:#e7c58a;--tone-warn-fg:#764e00;--tone-warn-solid:#764e00;--tone-danger-bg:#fbe7ea;--tone-danger-border:#e3a6b0;--tone-danger-fg:#a82239;--tone-danger-solid:#a82239;--chart-1:#3d3f7d;--chart-2:#0f7256;--chart-3:#9a5b08;--chart-4:#b92b43;--chart-5:#2e5fa8;--chart-6:#5b3e96;--brand-mark-navy:#0b1524;--brand-mark-gold:#946a1c;--on-brand:#faf7f0;--on-danger-solid:#faf7f0;--focus-ring:#4f4fa8;--proto-bg:#e2dac9;--pop:0 14px 32px rgba(19,35,58,.16),0 0 0 1px var(--border-default);--ga:rgba(71,72,137,.08);--gb:rgba(148,106,28,.06)}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--proto-bg);color:var(--text-primary);font:13px/1.5 var(--fs);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+button,input,select,textarea{font:inherit;color:inherit}button{background:0;border:0;padding:0;cursor:pointer}
+a{color:var(--tone-accent-fg);text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.mono,code,pre{font-family:var(--fm)}.tn{font-variant-numeric:tabular-nums}
+.xs{font-size:11px}.sm{font-size:12px}.mu{color:var(--text-muted)}.sec{color:var(--text-secondary)}
+.ok{color:var(--tone-success-fg)}.wa{color:var(--tone-warn-fg)}.ba{color:var(--tone-danger-fg)}.ac{color:var(--tone-accent-fg)}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.bt{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+/* Prototype bar */
+.pbar{position:sticky;top:0;z-index:60;background:var(--surface-recessed);border-bottom:1px solid var(--border-default);padding:7px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.pv-wrap,.pbar-c{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.ptag{font:600 10.5px var(--fm);color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;padding-right:8px;margin-right:4px;border-right:1px solid var(--border-subtle);white-space:nowrap}
+.pvb{padding:4px 9px;border-radius:var(--rc);font-size:12px;color:var(--text-secondary);border:1px solid transparent;white-space:nowrap}
+.pvb:hover{background:var(--surface-raised);color:var(--text-primary)}
+.pvb.on{background:var(--surface-raised);color:var(--text-primary);border-color:var(--border-strong);font-weight:600}
+.seg{display:inline-flex;align-items:center;padding:2px;border-radius:var(--rc);background:var(--surface-page);border:1px solid var(--border-subtle)}
+.seg button{padding:3px 8px;border-radius:4px;font-size:11.5px;color:var(--text-muted);white-space:nowrap}
+.seg button.on{background:var(--surface-inset);color:var(--text-primary);font-weight:600}
+/* Stage & shell */
+.stg{min-height:calc(100vh - 44px);display:flex;justify-content:center;align-items:stretch}
+.stg.mob{padding:18px 8px 36px;align-items:flex-start}
+.frm{width:100%;min-height:calc(100vh - 44px);background:var(--surface-page);display:flex;flex-direction:column;min-width:0}
+.stg.mob .frm{width:375px;max-width:100%;min-height:760px;border:1px solid var(--border-strong);border-radius:16px;overflow:hidden;box-shadow:var(--pop)}
+.sh{display:flex;flex:1 1 auto;min-height:0;min-width:0;position:relative;background:var(--surface-page)}
+.sb{width:214px;flex:0 0 214px;background:var(--surface-shell);border-right:1px solid var(--border-subtle);display:flex;flex-direction:column}
+.br{height:48px;padding:0 14px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--border-subtle)}
+.br strong{font-size:13.5px;font-weight:650}.br .sub{font:600 9.5px var(--fm);color:var(--text-muted);letter-spacing:.08em}
+.nv{flex:1 1 auto;padding:12px 8px}.ng{margin-bottom:14px}.ngt{font-size:10px;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em;padding:0 10px 5px}
+.ni{width:100%;display:flex;align-items:center;gap:9px;padding:7px 10px;border-radius:var(--rc);color:var(--text-secondary);font-size:13px;margin-bottom:2px;position:relative;text-align:left}
+.ni:hover{background:var(--surface-inset);color:var(--text-primary)}
+.ni.on{background:var(--surface-raised);color:var(--text-primary);font-weight:600;box-shadow:inset 0 0 0 1px var(--border-default)}
+.ni.on::before{content:"";position:absolute;left:-8px;top:6px;bottom:6px;width:2px;border-radius:0 2px 2px 0;background:var(--brand-mark-gold)}
+.nbd{margin-left:auto;font:11px var(--fm);color:var(--text-muted)}
+.sb-ft{padding:10px 14px;border-top:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-muted);display:flex;align-items:center;gap:8px}
+.av{width:22px;height:22px;border-radius:999px;background:var(--tone-accent-bg);border:1px solid var(--tone-accent-border);color:var(--tone-accent-fg);font:600 10.5px var(--fm);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+.scrim-sb{display:none}.mbtn{display:none;width:30px;height:30px;align-items:center;justify-content:center;border-radius:var(--rc);border:1px solid var(--border-subtle);background:var(--surface-card);flex-shrink:0}
+.mc{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
+.tb{height:48px;flex:0 0 48px;background:var(--surface-shell);border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 18px}
+.wsb{display:inline-flex;align-items:center;gap:7px;padding:4px 9px;border-radius:var(--rc);border:1px solid var(--border-subtle);background:var(--surface-card);font-size:12.5px;font-weight:600;white-space:nowrap}
+.wsp{font-size:10px;font-weight:600;color:var(--tone-accent-fg);background:var(--tone-accent-bg);border:1px solid var(--tone-accent-border);padding:1px 6px;border-radius:4px}
+.ct{flex:1 1 auto;padding:22px 26px 44px;min-width:0}.wp{max-width:1040px;margin:0 auto;width:100%;min-width:0}
+.ph{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+.pt{margin:0;font-size:21px;font-weight:600;letter-spacing:-.02em;line-height:1.28}.pds{margin:3px 0 0;font-size:12.5px;color:var(--text-muted)}
+.bk{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted);margin-bottom:10px}.bk:hover{color:var(--text-primary)}
+/* Line tabs */
+.tbar{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--border-subtle);margin-bottom:18px;overflow-x:auto;scrollbar-width:none}
+.tbar::-webkit-scrollbar{display:none}.ts{display:flex;align-items:center;gap:4px;flex-shrink:0}
+.tbt{padding:9px 12px;font-size:13px;color:var(--text-muted);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.tbt:hover{color:var(--text-primary)}.tbt.on{color:var(--text-primary);border-bottom-color:var(--tone-accent-fg);font-weight:600}
+.tcnt{font:11px var(--fm);color:var(--text-muted);padding:0 5px;border-radius:999px;background:var(--surface-inset)}
+/* Controls */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:30px;padding:0 12px;border-radius:var(--rc);border:1px solid var(--border-default);background:var(--surface-raised);color:var(--text-primary);font-size:12.5px;font-weight:500;white-space:nowrap}
+.btn:hover:not(:disabled){border-color:var(--border-strong);background:var(--surface-overlay)}.btn:disabled{opacity:.48;cursor:not-allowed}
+.bp{background:var(--tone-accent-solid);color:var(--on-brand);border-color:var(--tone-accent-solid);font-weight:600}.bp:hover:not(:disabled){opacity:.9;background:var(--tone-accent-solid)}
+.bgh{background:transparent;border-color:transparent;color:var(--text-secondary)}.bgh:hover:not(:disabled){background:var(--surface-inset);border-color:transparent}
+.bdng{background:var(--tone-danger-bg);color:var(--tone-danger-fg);border-color:var(--tone-danger-border)}.bdng:hover:not(:disabled){border-color:var(--tone-danger-fg)}
+.bdng-s{background:var(--tone-danger-solid);color:var(--on-danger-solid);border-color:var(--tone-danger-solid);font-weight:600}
+.bsm{height:26px;padding:0 9px;font-size:12px}
+/* Badges */
+.bg{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:500;line-height:1.35;border:1px solid var(--tone-neutral-border);background:var(--tone-neutral-bg);color:var(--tone-neutral-fg);white-space:nowrap}
+.bg.ok{color:var(--tone-success-fg);background:var(--tone-success-bg);border-color:var(--tone-success-border)}
+.bg.warn{color:var(--tone-warn-fg);background:var(--tone-warn-bg);border-color:var(--tone-warn-border)}
+.bg.bad{color:var(--tone-danger-fg);background:var(--tone-danger-bg);border-color:var(--tone-danger-border)}
+.bg.acc{color:var(--tone-accent-fg);background:var(--tone-accent-bg);border-color:var(--tone-accent-border)}
+.bg.sq{border-radius:5px;font-family:var(--fm);font-size:10.5px;padding:1px 6px}
+.seat{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font:600 11px var(--fm);font-variant-numeric:tabular-nums;background:var(--surface-inset);border:1px solid var(--border-default);color:var(--text-secondary)}
+/* Unified .pn SettingsCard */
+.stk{display:flex;flex-direction:column;gap:16px}
+.pn{background:var(--surface-card);border:1px solid var(--border-subtle);border-radius:var(--rk);overflow:hidden;min-width:0}
+.pn.dng{border-color:var(--tone-danger-border)}
+.pn-hd{padding:14px 20px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.pn.dng .pn-hd{background:var(--tone-danger-bg);border-bottom-color:var(--tone-danger-border)}
+.pn-hl{min-width:0;display:flex;flex-direction:column;gap:2px}
+.pn-tr{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pn-t{margin:0;font-size:14px;font-weight:600;color:var(--text-primary);letter-spacing:-.01em}
+.pn.dng .pn-t{color:var(--tone-danger-fg)}.pn-s{margin:0;font-size:12px;color:var(--text-muted)}
+.pn-bd{padding:16px 20px}.pn-bd.fl{padding:0}
+/* SettingsRow */
+.srw{display:grid;grid-template-columns:minmax(180px,240px) minmax(0,1fr) auto;align-items:start;gap:14px;padding:14px 20px;border-bottom:1px solid var(--border-subtle)}
+.srw:last-child{border-bottom:0}
+.srw-l{font-size:13px;font-weight:550;color:var(--text-primary);display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.srw-d{font-size:12px;color:var(--text-muted);margin-top:2px;line-height:1.45}
+.srw-v{min-width:0;font-size:13px;color:var(--text-secondary)}
+.srw-a{display:flex;align-items:center;gap:6px;justify-content:flex-end;flex-wrap:wrap}
+/* Inputs & switch */
+.inp,.sel,.txa{width:100%;max-width:420px;padding:6px 10px;border-radius:var(--rc);border:1px solid var(--border-default);background:var(--surface-recessed);color:var(--text-primary);font-size:13px}
+.inp.n{max-width:110px;padding:5px 8px}.inp.err,.txa.err{border-color:var(--tone-danger-fg)}
+.txa{min-height:68px;resize:vertical;font:12px/1.5 var(--fm)}
+.em{margin-top:5px;font-size:12px;color:var(--tone-danger-fg)}
+.sw{position:relative;width:36px;height:20px;border-radius:999px;background:var(--surface-inset);border:1px solid var(--border-default);flex-shrink:0}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:999px;background:var(--text-secondary);transition:transform .14s}
+.sw[aria-checked="true"]{background:var(--tone-accent-solid);border-color:var(--tone-accent-solid)}
+.sw[aria-checked="true"]::after{transform:translateX(16px);background:var(--on-brand)}
+/* Wells & code */
+.wl{background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:8px;padding:12px 14px}
+.cw{background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:8px;padding:12px 14px;font:12px/1.58 var(--fm);color:var(--text-secondary);overflow-x:auto;white-space:pre;margin:0}
+.ub{display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:8px;padding:8px 12px;min-width:0}
+.ub code{font-size:12.5px;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chip{padding:2px 8px;border-radius:5px;background:var(--surface-recessed);border:1px solid var(--border-subtle);font:11.5px var(--fm);color:var(--text-secondary)}
+.secb{background:var(--tone-warn-bg);border:1px solid var(--tone-warn-border);border-radius:8px;padding:12px 14px;margin-bottom:14px;display:flex;flex-direction:column;gap:8px}
+.secc{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:6px;padding:7px 10px}
+.secc code{font-size:12px;word-break:break-all}
+/* DataTable */
+.tw{overflow-x:auto;width:100%}
+table.dt{width:100%;border-collapse:collapse;font-size:12.5px}
+.dt th{text-align:left;font-size:11px;font-weight:600;color:var(--text-muted);padding:10px 20px;border-bottom:1px solid var(--border-subtle);background:var(--surface-recessed);white-space:nowrap}
+.dt td{padding:12px 20px;border-bottom:1px solid var(--border-subtle);color:var(--text-secondary);vertical-align:middle}
+.dt tbody tr:last-child td{border-bottom:0}.dt tr.cl{cursor:pointer}.dt tr.cl:hover td{background:var(--surface-raised)}
+.dt .num{text-align:right;font-family:var(--fm);font-variant-numeric:tabular-nums;white-space:nowrap}
+.dt .ac-c{text-align:right;white-space:nowrap;width:1%}
+.cp{color:var(--text-primary);font-weight:550;display:flex;align-items:center;gap:7px;flex-wrap:wrap}.cs{font-size:11.5px;color:var(--text-muted);margin-top:2px}
+/* Metrics & Hero */
+.pbt{height:8px;border-radius:999px;background:var(--surface-recessed);border:1px solid var(--border-subtle);overflow:hidden}
+.pbf{height:100%;border-radius:999px;background:var(--chart-2)}
+.kps{display:grid;gap:12px}.kps.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.kp{background:var(--surface-card);border:1px solid var(--border-subtle);border-radius:var(--rk);padding:14px 16px}
+.kpv{font-size:24px;font-weight:650;letter-spacing:-.025em;font-variant-numeric:tabular-nums;margin-top:4px;line-height:1.15}
+.ms{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-bottom:1px solid var(--border-subtle)}
+.mc-c{padding:14px 20px;border-right:1px solid var(--border-subtle)}.mc-c:last-child{border-right:0}
+.g2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.kv{display:flex;align-items:center;justify-content:space-between;padding:9px 20px;border-bottom:1px solid var(--border-subtle);font-size:12.5px;gap:8px}.kv:last-child{border-bottom:0}
+.gt{border:1px solid var(--border-default);border-radius:11px;padding:18px 20px;margin-bottom:16px;background:radial-gradient(560px 140px at 14% 0%,var(--ga),transparent 72%),radial-gradient(360px 110px at 88% 0%,var(--gb),transparent 70%),var(--surface-card)}
+.gsc{font-size:40px;line-height:1;font-weight:700;letter-spacing:-.04em;font-variant-numeric:tabular-nums;color:var(--tone-success-fg)}
+.gtw{position:relative;padding-top:18px;margin-top:12px}.gtk{height:10px;border-radius:999px;background:var(--surface-recessed);border:1px solid var(--border-subtle);position:relative}
+.gfl{height:100%;border-radius:999px;background:var(--chart-2)}.gmk{position:absolute;left:80%;top:-6px;bottom:-6px;width:2px;background:var(--text-primary)}
+.gml{position:absolute;left:80%;top:0;transform:translateX(-50%);font:600 10.5px var(--fm);color:var(--text-secondary);white-space:nowrap}
+.gsl{position:relative;height:15px;font:10px var(--fm);color:var(--text-muted);margin-top:7px}.gst{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.sct{width:100%;display:flex;align-items:center;justify-content:space-between;padding:13px 20px;font-size:13.5px;font-weight:600;text-align:left}.sct.on{border-bottom:1px solid var(--border-subtle)}
+.dms{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:14px 20px}
+.dm{background:var(--surface-recessed);border:1px solid var(--border-subtle);border-radius:8px;padding:11px 12px}
+.dmb{height:4px;border-radius:999px;background:var(--surface-inset);margin-top:8px;overflow:hidden}.dmb>span{display:block;height:100%;background:var(--chart-2);border-radius:999px}
+/* ReviewHistoryRow */
+.rl{list-style:none;margin:0;padding:0}
+.rr{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 16px;border-bottom:1px solid var(--border-subtle)}.rr:last-child{border-bottom:0}
+.rr-m{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:6px}
+.rr-t{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rcnt{display:inline-flex;align-items:center;column-gap:8px;row-gap:4px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary)}
+.rr-mt{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--text-muted)}
+.rr-r{display:flex;align-items:center;gap:12px;flex-shrink:0}
+.scb{min-width:38px;height:28px;padding:0 8px;border-radius:var(--rc);display:inline-flex;align-items:center;justify-content:center;font:700 13px var(--fm);font-variant-numeric:tabular-nums;border:1px solid transparent}
+.scb.ok{color:var(--tone-success-fg);background:var(--tone-success-bg);border-color:var(--tone-success-border)}
+.scb.warn{color:var(--tone-warn-fg);background:var(--tone-warn-bg);border-color:var(--tone-warn-border)}
+.rt{font-size:12px;color:var(--text-muted);text-align:right;white-space:nowrap;min-width:48px}
+.fc{border:1px solid var(--border-subtle);border-radius:var(--rk);background:var(--surface-card);overflow:hidden}
+.fc-h{padding:13px 16px;display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.fc-b{padding:12px 16px;border-top:1px solid var(--border-subtle);background:var(--surface-recessed)}
+/* Popover, modal, toast, DS */
+.mw{position:relative;display:inline-flex;justify-content:flex-end}
+.mp{position:absolute;right:0;top:calc(100% + 4px);z-index:40;min-width:146px;background:var(--surface-overlay);border:1px solid var(--border-default);border-radius:8px;padding:4px;box-shadow:var(--pop);text-align:left}
+.mp button{width:100%;display:flex;padding:6px 10px;border-radius:5px;font-size:12.5px;color:var(--text-primary);text-align:left}.mp button:hover{background:var(--surface-inset)}.mp button.dng{color:var(--tone-danger-fg)}
+.ms-s{position:fixed;inset:0;z-index:90;background:var(--surface-scrim);display:flex;align-items:center;justify-content:center;padding:16px}
+.md{width:100%;max-width:430px;background:var(--surface-card);border:1px solid var(--border-default);border-radius:12px;box-shadow:var(--pop);overflow:hidden}
+.md-h{padding:14px 20px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between}
+.md-b{padding:16px 20px;display:flex;flex-direction:column;gap:12px}
+.md-f{padding:12px 20px;border-top:1px solid var(--border-subtle);background:var(--surface-recessed);display:flex;justify-content:flex-end;gap:8px}
+.fld label{display:block;font-size:12px;font-weight:550;color:var(--text-secondary);margin-bottom:5px}
+.ag{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin-top:12px}
+.an{padding:8px 10px;border-radius:6px;background:var(--surface-recessed);border:1px solid var(--border-subtle);font:11px/1.45 var(--fm);color:var(--text-secondary)}
+.an strong{display:block;color:var(--tone-accent-fg);margin-bottom:2px}
+.dr{padding:10px 14px;border-radius:8px;background:var(--tone-accent-bg);border:1px solid var(--tone-accent-border);font-size:12px;color:var(--text-primary)}
+.emp{padding:26px 20px;text-align:center;color:var(--text-muted)}
+.tst{position:fixed;right:18px;bottom:18px;z-index:100;background:var(--surface-overlay);border:1px solid var(--tone-success-border);color:var(--text-primary);padding:9px 14px;border-radius:8px;box-shadow:var(--pop);font-size:12.5px;max-width:calc(100vw - 36px)}
+.tst.bad{border-color:var(--tone-danger-border);color:var(--tone-danger-fg)}
+/* Mobile (simulator + real narrow viewport) */
+.stg.mob .sb{position:absolute;left:0;top:0;bottom:0;z-index:50;transform:translateX(-100%);transition:transform .16s;box-shadow:var(--pop)}
+.stg.mob .sh.sbo .sb{transform:translateX(0)}.stg.mob .sh.sbo .scrim-sb{display:block;position:absolute;inset:0;z-index:45;background:var(--surface-scrim)}
+.stg.mob .mbtn{display:inline-flex}.stg.mob .tb{padding:0 12px}.stg.mob .tb-r{display:none}.stg.mob .ct{padding:16px 12px 32px}
+.stg.mob .pn-hd{padding:12px 14px}.stg.mob .pn-bd{padding:14px}.stg.mob .pn-bd.fl{padding:0}
+.stg.mob .srw{grid-template-columns:1fr;gap:8px;padding:13px 14px}.stg.mob .srw-a{justify-content:flex-start}
+.stg.mob .kps.c4,.stg.mob .g2,.stg.mob .ms,.stg.mob .dms{grid-template-columns:1fr}
+.stg.mob .mc-c{border-right:0;border-bottom:1px solid var(--border-subtle)}.stg.mob .mc-c:last-child{border-bottom:0}
+.stg.mob .dt th,.stg.mob .dt td{padding:9px 12px}.stg.mob .rr{flex-direction:column;align-items:flex-start;gap:10px}.stg.mob .rr-r{width:100%;justify-content:space-between}.stg.mob .ub{flex-wrap:wrap}.stg.mob .pt{font-size:18px}
+@media(max-width:720px){
+.sb{position:fixed;left:0;top:0;bottom:0;z-index:55;transform:translateX(-100%);transition:transform .16s;box-shadow:var(--pop)}
+.sh.sbo .sb{transform:translateX(0)}.sh.sbo .scrim-sb{display:block;position:fixed;inset:0;z-index:50;background:var(--surface-scrim)}
+.mbtn{display:inline-flex}.tb{padding:0 12px}.tb-r{display:none}.ct{padding:16px 12px 32px}
+.pn-hd{padding:12px 14px}.pn-bd{padding:14px}.pn-bd.fl{padding:0}
+.srw{grid-template-columns:1fr;gap:8px;padding:13px 14px}.srw-a{justify-content:flex-start}
+.kps.c4,.g2,.ms,.dms{grid-template-columns:1fr}.mc-c{border-right:0;border-bottom:1px solid var(--border-subtle)}.mc-c:last-child{border-bottom:0}
+.dt th,.dt td{padding:9px 12px}.rr{flex-direction:column;align-items:flex-start;gap:10px}.rr-r{width:100%;justify-content:space-between}.ub{flex-wrap:wrap}.pt{font-size:18px}
+}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(function(){
+"use strict";
+var SK="mstar.proto.ui-unification.v1";
+function rd(){try{var r=localStorage.getItem(SK);return r?JSON.parse(r):{}}catch(e){return{}}}
+function wr(o){try{localStorage.setItem(SK,JSON.stringify(o))}catch(e){}}
+var sv=rd(),S={
+  view:sv.view||"settings",stab:sv.stab||"review-policy",
+  theme:sv.theme==="light"?"light":"dark",lang:sv.lang==="en"?"en":"zh",
+  vp:sv.vp==="mobile"?"mobile":"desktop",sbOpen:false,
+  ws:"Atelier Synth",wsEd:false,wsDr:"Atelier Synth",wsEr:"",
+  crLeft:68.4,crTot:100,lotF:"all",
+  gate:80,gateEd:false,gateDr:"80",gateEr:"",
+  drafts:true,paused:false,botP:"dependabot-only",botPEd:false,botPDr:"dependabot-only",rerun:true,
+  rules:"优先检查幂等锁释放路径与并发边界；跨租户权限校验保持严格阻断。",rulesEd:false,rulesDr:"",
+  ign:"docs/**\n**/*.snap\n*.lock",ignEd:false,ignDr:"",ignEr:"",outL:"auto",
+  mcpC:"claude",nkN:"",nkE:"90d",sec:null,
+  keys:[
+    {id:"k1",n:"macbook-cli",p:"msi_live_9f3c",lu:"2 小时前",luE:"2h ago",e:"2027-03-12"},
+    {id:"k2",n:"cursor-desktop",p:"msi_live_4a81",lu:"昨天",luE:"Yesterday",e:"2027-02-28"}
+  ],
+  seatLim:10,
+  mem:[
+    {id:"m1",l:"dana",r:"owner",j:"2026-08-14",me:1},
+    {id:"m2",l:"ken-chen",r:"admin",j:"2026-09-22",me:0},
+    {id:"m3",l:"mira-lin",r:"member",j:"2026-11-05",me:0}
+  ],
+  inv:[{id:"i1",l:"tomas-wu",r:"member",e:"2027-01-05"}],
+  menu:null,modal:null,invL:"",invR:"member",invEr:"",delC:"",topAmt:"25",tst:null,tt:null,
+  prT:"reviews",scOpen:true,fOpen:"f1",inT:"quality",
+  bMode:"list",bFree:false,bdT:"overview",
+  rgOv:true,rgVal:85,rdOv:false,riOv:true,
+  dsV:"default",dsB:"rows"
+};
+function pv(){wr({view:S.view,stab:S.stab,theme:S.theme,lang:S.lang,vp:S.vp})}
+function E(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}
+function T(z,e){return S.lang==="zh"?z:e}
+function tip(m,k){if(S.tt)clearTimeout(S.tt);S.tst={m:m,k:k||"ok"};ren();S.tt=setTimeout(function(){S.tst=null;ren()},2400)}
+function cp(t,l){try{if(navigator.clipboard)navigator.clipboard.writeText(t).catch(function(){})}catch(e){}tip((l||T("已复制","Copied"))+" · "+t.slice(0,28))}
+function I(n,sz){
+  var p={pr:'<path d="M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9v6a3 3 0 0 1-3 3H9"/>',
+    ch:'<path d="M4 19h16M7 16v-5M12 16V7M17 16v-8"/>',
+    rp:'<path d="M4 5a2 2 0 0 1 2-2h12a1 1 0 0 1 1 1v15H6a2 2 0 0 0-2 2V5zM4 18a2 2 0 0 1 2-2h13"/>',
+    bt:'<rect x="5" y="8" width="14" height="10" rx="2"/><path d="M12 4v4M9 13h.01M15 13h.01"/>',
+    st:'<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>',
+    ds:'<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/>',
+    mn:'<path d="M4 7h16M4 12h16M4 17h16"/>',cp:'<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    ex:'<path d="M14 4h6v6M20 4l-9 9M10 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/>',
+    mr:'<circle cx="6" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="18" cy="12" r="1.4"/>',
+    rf:'<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>',bk:'<path d="M15 6l-6 6 6 6"/>'};
+  var s=sz||15;return'<svg width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(p[n]||"")+'</svg>';
+}
+function star(){return'<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="var(--brand-mark-navy)" stroke="var(--border-default)"/><path d="M12 4.2L13.9 10.1L19.8 12L13.9 13.9L12 19.8L10.1 13.9L4.2 12L10.1 10.1Z" fill="var(--brand-mark-gold)"/></svg>'}
+function pn(t,b,o){o=o||{};return'<section class="pn'+(o.d?' dng':'')+'"><div class="pn-hd"><div class="pn-hl"><div class="pn-tr"><h2 class="pn-t">'+t+'</h2>'+(o.bg||'')+'</div>'+(o.s?'<p class="pn-s">'+o.s+'</p>':'')+'</div>'+(o.a?'<div class="row">'+o.a+'</div>':'')+'</div><div class="pn-bd'+(o.f?' fl':'')+'">'+b+'</div></section>'}
+function sr(l,d,v,a,x){return'<div class="srw"><div><div class="srw-l">'+l+(x||'')+'</div>'+(d?'<div class="srw-d">'+d+'</div>':'')+'</div><div class="srw-v">'+v+'</div><div class="srw-a">'+(a||'')+'</div></div>'}
+function shT(){return'<span class="bg acc">'+T("共享","Shared")+'</span>'}
+function rBg(r){var m={owner:["acc","所有者","Owner"],admin:["ok","管理员","Admin"],member:["","成员","Member"]}[r]||["","成员","Member"];return'<span class="bg '+m[0]+'">'+T(m[1],m[2])+'</span>'}
+function bpL(v){return{"skip-all":T("跳过全部机器人 PR","Skip all bot PRs"),"dependabot-only":T("仅审查 Dependabot","Dependabot only"),"review-all":T("审查所有机器人 PR","Review all bot PRs")}[v]||v}
+function tb(arr,attr,cur){return'<div class="tbar" role="tablist"><div class="ts">'+arr.map(function(x){var on=cur===x[0];return'<button class="tbt'+(on?' on':'')+'" role="tab" aria-selected="'+on+'" '+attr+'="'+x[0]+'">'+x[1]+(x[2]!=null?' <span class="tcnt">'+x[2]+'</span>':'')+'</button>'}).join("")+'</div></div>'}
+function tbl(hs,rs){return'<div class="tw"><table class="dt"><thead><tr>'+hs.map(function(h){return'<th'+(h[1]?' class="'+h[1]+'"':'')+'>'+h[0]+'</th>'}).join("")+'</tr></thead><tbody>'+rs+'</tbody></table></div>'}
+function sw(k,on,lb){return'<button class="sw" role="switch" aria-checked="'+on+'" data-tg="'+k+'" aria-label="'+lb+'"></button>'}
+function seg(items,attr,cur){return'<div class="seg">'+items.map(function(x){return'<button class="'+(cur===x[0]?'on':'')+'" '+attr+'="'+x[0]+'">'+x[1]+'</button>'}).join("")+'</div>'}
+function pBar(){
+  var vs=[["settings",T("工作区设置 (6 Tab)","Workspace Settings")],["pr-detail",T("PR 详情 #418","PR Detail #418")],["insights",T("质量洞察 · 机器人效率","Insights · Bot Efficiency")],["bots",T("机器人列表与详情","Bots & Detail")],["repo-settings",T("单仓设置","Repo Settings")],["ds-patterns",T("组件规范 (DS)","DS Patterns")]];
+  return'<header class="pbar"><div class="pv-wrap"><span class="ptag">P1 · Dawn Brass v0.8</span>'+vs.map(function(v){return'<button class="pvb'+(S.view===v[0]?' on':'')+'" data-view="'+v[0]+'">'+v[1]+'</button>'}).join("")+'</div><div class="pbar-c">'
+    +seg([["desktop",T("桌面 1440","Desktop 1440")],["mobile",T("移动 375","Mobile 375")]],"data-vp",S.vp)
+    +seg([["dark",T("暗色","Dark")],["light",T("亮色","Light")]],"data-th",S.theme)
+    +seg([["zh","中文"],["en","EN"]],"data-lg",S.lang)+'</div></header>';
+}
+function sBar(){
+  var g=[
+    [T("审查","Review"),[["pr-detail","pr",T("PR 队列","PR Queue"),"5"],["insights","ch",T("质量洞察","Quality Insights")]]],
+    [T("配置","Configure"),[["repo-settings","rp",T("代码仓","Repositories"),"3"],["bots","bt",T("机器人","Bots")],["settings","st",T("设置","Settings")]]],
+    [T("规范","System"),[["ds-patterns","ds",T("组件规范","DS Patterns")]]]
+  ];
+  return'<div class="scrim-sb" data-act="cl-sb"></div><aside class="sb"><div class="br">'+star()+'<div><strong>Morning Star</strong><div class="sub">INSPECTOR</div></div></div><nav class="nv">'
+    +g.map(function(gr){return'<div class="ng"><div class="ngt">'+gr[0]+'</div>'+gr[1].map(function(i){return'<button class="ni'+(S.view===i[0]?' on':'')+'" data-view="'+i[0]+'">'+I(i[1])+'<span>'+i[2]+'</span>'+(i[3]?'<span class="nbd">'+i[3]+'</span>':'')+'</button>'}).join("")+'</div>'}).join("")
+    +'</nav><div class="sb-ft"><span class="av">D</span><div><div style="color:var(--text-primary);font-weight:550">@dana</div><div class="xs mu">Owner</div></div></div></aside>';
+}
+function tBar(){return'<header class="tb"><div class="row" style="flex-wrap:nowrap"><button class="mbtn" data-act="tg-sb" aria-label="Menu">'+I("mn")+'</button><span class="wsb">'+E(S.ws)+' <span class="wsp">Pro</span></span></div><div class="tb-r mono xs tn mu">'+T("可用额度","Credits")+' '+S.crLeft.toFixed(2)+'</div></header>'}
+
+/* === VIEW 1: SETTINGS (6 TABS) === */
+function vSettings(){
+  var ts=[["plan-usage",T("套餐与用量","Plan & Usage")],["billing",T("账单","Billing")],["review-policy",T("审查策略","Review Policy")],["mcp","MCP"],["members",T("成员","Members")],["configuration",T("常规","General")]];
+  var fn={"plan-usage":sPlan,"billing":sBill,"review-policy":sPol,"mcp":sMcp,"members":sMem,"configuration":sGen}[S.stab]||sPol;
+  return'<div class="ph"><div><h1 class="pt">'+T("工作区设置","Workspace Settings")+'</h1><p class="pds">'+T("全部 6 个 Tab 统一采用 .pn 卡片语法（10px 圆角 · 14px 20px 标题栏 · px-5 行分割）。","All 6 tabs share one unified .pn surface card grammar.")+'</p></div></div>'+tb(ts,"data-stab",S.stab)+fn();
+}
+function sPlan(){
+  var pct=Math.min(100,Math.round(S.crLeft/S.crTot*100)),used=Math.max(0,S.crTot-S.crLeft);
+  var bars=[14,22,18,28,36,24,31,42,27,34,19,25].map(function(v,i){var h=Math.round(v/44*56);return'<rect x="'+(i*28+6)+'" y="'+(62-h)+'" width="18" height="'+h+'" rx="3" fill="var(--chart-1)"/>'}).join("");
+  return'<div class="stk">'
+    +pn(T("当前套餐与周期","Current plan & cycle"),
+      sr(T("当前套餐","Plan"),T("含每月 100 Credits 额度。","Includes 100 monthly Credits."),'<strong>Pro</strong> · $29 / '+T("月","mo"))
+      +sr(T("计费周期","Billing cycle"),"",'<span class="mono tn">2026-12-01 → 2026-12-31</span>')
+      +sr(T("座席额度","Seat allowance"),T("当前工作区已激活成员数。","Active members in this workspace."),'<span class="seat">'+S.mem.length+' / '+S.seatLim+'</span>','<button class="btn bsm" data-stab="members">'+T("查看成员","View members")+'</button>'),
+      {f:1,bg:'<span class="bg acc">Pro · '+T("自动续费","Auto-renew")+'</span>',a:'<button class="btn bsm" data-act="tip-plan">'+T("管理订阅","Manage plan")+'</button>'})
+    +pn(T("本月可用额度","Available credits this month"),
+      '<div class="bt" style="margin-bottom:10px"><div><span class="mono tn" style="font-size:26px;font-weight:700">'+S.crLeft.toFixed(2)+'</span> <span class="mu mono">/ '+S.crTot.toFixed(2)+' Credits</span></div><span class="bg ok">'+pct+'% '+T("剩余","left")+'</span></div>'
+      +'<div class="pbt"><div class="pbf" style="width:'+pct+'%"></div></div>'
+      +'<div class="row sm mu" style="margin-top:10px;gap:18px"><span>'+T("月度赠送","Monthly grant")+': <strong class="mono tn" style="color:var(--text-primary)">42.10</strong></span><span>'+T("充值余额","Top-up")+': <strong class="mono tn" style="color:var(--text-primary)">'+Math.max(0,S.crLeft-42.1).toFixed(2)+'</strong></span></div>',
+      {s:T("优先扣减即将过期的赠送批次。","Soonest-expiring lots consumed first."),a:'<button class="btn bp bsm" data-act="op-top">'+T("充值 Credits","Top up Credits")+'</button>'})
+    +pn(T("本月审查用量","Review usage this month"),
+      '<div class="ms"><div class="mc-c"><div class="xs mu">'+T("已完成审查","Completed")+'</div><div class="kpv">42</div></div><div class="mc-c"><div class="xs mu">'+T("已消耗额度","Used")+'</div><div class="kpv">'+used.toFixed(2)+'</div></div><div class="mc-c"><div class="xs mu">'+T("单次均值","Avg / run")+'</div><div class="kpv">0.75</div></div></div>'
+      +'<div style="padding:14px 20px"><svg viewBox="0 0 342 66" width="100%" height="66" role="img" aria-label="12-day trend">'+bars+'</svg></div>',{f:1})
+    +'</div>';
+}
+function sBill(){
+  var lots=[
+    ["LOT-2026-12",T("Pro 月度赠送","Pro monthly grant"),"42.10 / 100.00",1,"2027-01-01"],
+    ["LOT-TOP-089",T("手动充值","Manual top-up"),"26.30 / 50.00",1,"2027-12-01"],
+    ["LOT-2026-11",T("Pro 月度赠送","Pro monthly grant"),"0.00 / 100.00",0,"2026-12-01"],
+    ["LOT-PROMO-02",T("内测激励","Beta promo"),"0.00 / 20.00",0,"2026-10-15"]
+  ].filter(function(x){return S.lotF==="all"?1:S.lotF==="active"?x[3]:!x[3]});
+  var led=[
+    ["2026-12-29 11:42",T("PR 审查扣费","Review charge"),"synth-web #418 (R2)","-0.78",1],
+    ["2026-12-29 09:16",T("PR 审查扣费","Review charge"),"synth-web #418 (R1)","-0.92",1],
+    ["2026-12-26 15:08",T("手动充值入账","Top-up"),"LOT-TOP-089","+50.00",0],
+    ["2026-12-01 00:00",T("Pro 月度赠送","Pro grant"),"LOT-2026-12","+100.00",0]
+  ];
+  return'<div class="stk">'
+    +pn(T("额度批次","Credit lots"),tbl([[T("批次","Lot")],[T("来源","Source")],[T("剩余 / 总额","Remaining"),"num"],[T("状态","Status")],[T("过期时间","Expires"),"num"]],
+      lots.map(function(l){return'<tr><td class="mono" style="color:var(--text-primary)">'+l[0]+'</td><td>'+l[1]+'</td><td class="num">'+l[2]+'</td><td>'+(l[3]?'<span class="bg ok">'+T("生效中","Active")+'</span>':'<span class="bg">'+T("已用尽","Depleted")+'</span>')+'</td><td class="num">'+l[4]+'</td></tr>'}).join("")),
+      {f:1,a:seg([["all",T("全部","All")],["active",T("生效中","Active")],["closed",T("已过期或用尽","Expired/used")]],"data-lot",S.lotF)})
+    +pn(T("近期额度变动","Recent credit activity"),tbl([[T("时间","Time")],[T("事项","Event")],[T("关联 PR / 批次","Reference")],[T("变动","Delta"),"num"]],
+      led.map(function(r){return'<tr><td class="mono xs mu" style="white-space:nowrap">'+r[0]+'</td><td style="color:var(--text-primary)">'+r[1]+'</td><td class="mono">'+r[2]+'</td><td class="num '+(r[4]?'':'ok')+'">'+r[3]+'</td></tr>'}).join("")),{f:1})
+    +'</div>';
+}
+function sPol(){
+  var gv=S.gateEd?'<div><div class="row"><input id="i-gate" class="inp n mono tn'+(S.gateEr?' err':'')+'" type="number" min="0" max="100" value="'+E(S.gateDr)+'"><span class="mu sm">/ 100</span></div>'+(S.gateEr?'<div class="em">'+E(S.gateEr)+'</div>':'<div class="xs mu" style="margin-top:4px">'+T("输入 0–100 整数（可试 -5 或 120 验证错误恢复）","Integer 0–100 (try -5 or 120)")+'</div>')+'</div>':'<strong class="mono tn" style="color:var(--text-primary)">'+S.gate+' / 100</strong> <span class="xs mu">· '+T("低于该值判定未通过","Fails below this")+'</span>';
+  var ga=S.gateEd?'<button class="btn bp bsm" data-act="sv-gate">'+T("保存","Save")+'</button><button class="btn bsm" data-act="cx-gate">'+T("取消","Cancel")+'</button>':'<button class="btn bsm" data-act="ed-gate">'+T("编辑","Edit")+'</button>';
+  var bv=S.botPEd?'<select id="i-botp" class="sel" style="max-width:240px">'+["skip-all","dependabot-only","review-all"].map(function(k){return'<option value="'+k+'"'+(S.botPDr===k?' selected':'')+'>'+bpL(k)+'</option>'}).join("")+'</select>':'<span class="bg acc">'+bpL(S.botP)+'</span>';
+  var ba=S.botPEd?'<button class="btn bp bsm" data-act="sv-botp">'+T("保存","Save")+'</button><button class="btn bsm" data-act="cx-botp">'+T("取消","Cancel")+'</button>':'<button class="btn bsm" data-act="ed-botp">'+T("编辑","Edit")+'</button>';
+  var rv=S.rulesEd?'<textarea id="i-rules" class="txa" style="font-family:var(--fs)">'+E(S.rulesDr)+'</textarea>':'<div class="sec">'+E(S.rules)+'</div>';
+  var ra=S.rulesEd?'<button class="btn bp bsm" data-act="sv-rules">'+T("保存","Save")+'</button><button class="btn bsm" data-act="cx-rules">'+T("取消","Cancel")+'</button>':'<button class="btn bsm" data-act="ed-rules">'+T("编辑","Edit")+'</button>';
+  var iv=S.ignEd?'<div><textarea id="i-ign" class="txa'+(S.ignEr?' err':'')+'">'+E(S.ignDr)+'</textarea>'+(S.ignEr?'<div class="em">'+E(S.ignEr)+'</div>':'<div class="xs mu" style="margin-top:4px">'+T("每行一个 glob，留空提交将提示校验错误","One glob per line")+'</div>')+'</div>':'<div class="chips">'+S.ign.split("\n").filter(Boolean).map(function(p){return'<span class="chip">'+E(p)+'</span>'}).join("")+'</div>';
+  var ia=S.ignEd?'<button class="btn bp bsm" data-act="sv-ign">'+T("保存","Save")+'</button><button class="btn bsm" data-act="cx-ign">'+T("取消","Cancel")+'</button>':'<button class="btn bsm" data-act="ed-ign">'+T("编辑","Edit")+'</button>';
+  var ol='<select id="i-outl" class="sel" style="max-width:210px"><option value="auto"'+(S.outL==="auto"?' selected':'')+'>'+T("自动（随 PR 语言）","Auto (match PR)")+'</option><option value="zh"'+(S.outL==="zh"?' selected':'')+'>简体中文</option><option value="en"'+(S.outL==="en"?' selected':'')+'>English</option></select>';
+  return'<div class="stk">'
+    +pn(T("审查触发与门禁","Triggers & gate"),
+      sr(T("审查触发","Review trigger"),T("PR 创建或推送新提交时排队。","Queued on open and new commits."),'<span class="bg ok">'+T("自动 · PR 更新时","Auto · on push")+'</span>','<span class="xs mu">'+T("仓库可覆盖","Overridable")+'</span>')
+      +sr(T("评审深度","Review depth"),T("平衡耗时与验证深度。","Balances latency & thoroughness."),'<span class="bg">balanced · '+T("标准","Standard")+'</span>')
+      +sr(T("审查门禁","Gate score"),T("达到该分数方可标记通过。","Minimum pass score."),gv,ga),
+      {f:1,s:T("工作区默认触发时机、深度与门禁阈值。","Default trigger, depth, and gate threshold.")})
+    +pn(T("准入与自动化行为","Eligibility & automation"),
+      sr(T("审查草稿 PR","Review draft PRs"),T("Draft 阶段是否运行自动审查。","Run review while still draft."),'<span class="sec">'+(S.drafts?T("开启","Enabled"):T("关闭","Disabled"))+'</span>',sw("drafts",S.drafts,T("审查草稿 PR","Review draft PRs")))
+      +sr(T("暂停审查","Pause reviews"),T("临时停止触发新任务。","Pause queuing new reviews."),'<span class="'+(S.paused?'wa':'sec')+'">'+(S.paused?T("已暂停新任务","Paused"):T("正常运行中","Active"))+'</span>',sw("paused",S.paused,T("暂停审查","Pause reviews")))
+      +sr(T("机器人 PR 策略","Bot PR policy"),T("是否自动审查机器人提交。","Handle automated bot PRs."),bv,ba)
+      +sr(T("PR 评论重跑链接","Re-run link in PR comments"),T("在评论底部附加重跑入口。","Show quick re-run link."),'<span class="sec">'+(S.rerun?T("显示","Shown"):T("隐藏","Hidden"))+'</span>',sw("rerun",S.rerun,T("重跑链接","Re-run link"))),
+      {f:1,bg:S.paused?'<span class="bg warn">'+T("已暂停","Paused")+'</span>':'',s:T("控制草稿 PR、暂停状态、机器人 PR 与重跑链接。","Drafts, pause state, bot PRs, and re-run link.")})
+    +pn(T("审查规则与范围","Rules & scope"),
+      sr(T("自定义审查规则","Custom instructions"),T("追加到系统评审指令。","Appended across repos."),rv,ra)
+      +sr(T("路径忽略规则","Ignore paths"),T("匹配 glob 的文件不计入 diff。","Excluded from diff scope."),iv,ia)
+      +sr(T("目标分支","Target branches"),"",'<div class="chips"><span class="chip">main</span><span class="chip">release/*</span></div>')
+      +sr(T("输出语言","Output language"),"",ol),
+      {f:1,s:T("附加准则、忽略路径、目标分支与输出语言。","Instructions, globs, branches, and language.")})
+    +'</div>';
+}
+function sMcp(){
+  var ep="https://inspector.mstar.page/mcp";
+  var sn={
+    claude:'claude mcp add --transport http mstar-console '+ep+' \\\n  --header "Authorization: Bearer $MSTAR_MCP_KEY"',
+    cursor:'{\n  "mcpServers": {\n    "mstar-console": {\n      "url": "'+ep+'",\n      "headers": { "Authorization": "Bearer ${env:MSTAR_MCP_KEY}" }\n    }\n  }\n}',
+    codex:'codex mcp add mstar-console --url '+ep+' \\\n  --bearer-token-env-var MSTAR_MCP_KEY'
+  };
+  var sc=S.sec?'<div class="secb"><div class="bt"><strong class="wa sm">'+T("令牌已创建 · 仅展示一次","Token created · shown once")+'</strong><button class="btn bsm" data-act="cl-sec">'+T("我已保存","Done")+'</button></div><div class="secc"><code>'+E(S.sec)+'</code><button class="btn bsm" data-act="cp-sec">'+I("cp",13)+T("复制","Copy")+'</button></div></div>':'';
+  return'<div class="stk">'
+    +pn(T("MCP 端点","MCP endpoint"),'<div class="ub"><code>'+ep+'</code><button class="btn bsm" data-act="cp-ep">'+I("cp",13)+T("复制地址","Copy URL")+'</button></div>',{bg:'<span class="bg ok">Streamable HTTP</span>',s:T("接入外部编码助手的统一 HTTP 端点。","Streamable HTTP endpoint for coding agents.")})
+    +pn(T("连接编码助手","Connect coding assistant"),
+      '<div class="bt" style="margin-bottom:10px">'+seg([["claude","Claude Code"],["cursor","Cursor"],["codex","Codex"]],"data-mcpc",S.mcpC)+'<button class="btn bsm" data-act="cp-sn">'+I("cp",13)+T("复制配置","Copy")+'</button></div>'
+      +'<pre class="cw">'+E(sn[S.mcpC])+'</pre>'
+      +'<div class="wl" style="margin-top:12px"><div class="xs mu" style="margin-bottom:3px">'+T("示例提示词","Sample prompt")+'</div><div class="sm" style="color:var(--text-primary)">'+T("列出 atelier/synth-web 上最近未通过门禁的 PR，并汇总必须修复项。","List recent failing PRs on atelier/synth-web and summarize must-fix findings.")+'</div></div>',
+      {s:T("选择客户端查看配置命令。","Pick a client for setup instructions.")})
+    +pn(T("API Key 令牌","API Key tokens"),
+      '<div style="padding:14px 20px;border-bottom:1px solid var(--border-subtle)">'+sc+'<div class="row"><input id="i-nkn" class="inp" style="max-width:220px" placeholder="'+T("令牌名称，如 ci-bot","Token name, e.g. ci-bot")+'" value="'+E(S.nkN)+'"><select id="i-nke" class="sel" style="max-width:110px"><option value="30d"'+(S.nkE==="30d"?' selected':'')+'>'+T("30 天","30d")+'</option><option value="90d"'+(S.nkE==="90d"?' selected':'')+'>'+T("90 天","90d")+'</option><option value="365d"'+(S.nkE==="365d"?' selected':'')+'>'+T("1 年","1y")+'</option></select><button class="btn bp bsm" data-act="mk-key">'+T("创建令牌","Create token")+'</button></div></div>'
+      +tbl([[T("名称","Name")],[T("前缀","Prefix")],[T("最近使用","Last used")],[T("过期时间","Expires"),"num"],[T("操作","Action"),"ac-c"]],
+        S.keys.length?S.keys.map(function(k){return'<tr><td style="color:var(--text-primary);font-weight:550">'+E(k.n)+'</td><td class="mono">'+E(k.p)+'…</td><td>'+T(k.lu,k.luE)+'</td><td class="num">'+E(k.e)+'</td><td class="ac-c"><button class="btn bsm bdng" data-rvk="'+k.id+'">'+T("撤销","Revoke")+'</button></td></tr>'}).join(""):'<tr><td colspan="5" class="emp">'+T("暂无有效令牌","No active tokens")+'</td></tr>'),
+      {f:1,a:'<button class="btn bsm" data-act="rf-key">'+I("rf",13)+T("刷新","Refresh")+'</button>',s:T("明文仅展示一次，撤销后立即失效。","Shown once at creation; revocation is immediate.")})
+    +'</div>';
+}
+function sMem(){
+  var used=S.mem.length;
+  var mc=pn(T("成员","Members"),
+    tbl([[T("成员","Member")],[T("角色","Role")],[T("加入时间","Joined"),"num"],[T("操作","Action"),"ac-c"]],
+      S.mem.map(function(m){
+        var op=S.menu===m.id;
+        var ac=m.me?'<span class="xs mu">—</span>':'<div class="mw"><button class="btn bsm bgh" data-mm="'+m.id+'" aria-label="Actions" aria-expanded="'+op+'">'+I("mr")+'</button>'+(op?'<div class="mp" role="menu"><button data-mr="'+m.id+':'+(m.r==="admin"?"member":"admin")+'">'+(m.r==="admin"?T("设为成员","Make member"):T("设为管理员","Make admin"))+'</button><button class="dng" data-mrm="'+m.id+'">'+T("移除成员","Remove")+'</button></div>':'')+'</div>';
+        return'<tr><td><div class="cp"><span class="av">'+m.l[0].toUpperCase()+'</span><span>@'+E(m.l)+'</span>'+(m.me?'<span class="bg">'+T("你","You")+'</span>':'')+'</div></td><td>'+rBg(m.r)+'</td><td class="num">'+m.j+'</td><td class="ac-c">'+ac+'</td></tr>';
+      }).join("")),
+    {f:1,bg:'<span class="seat">'+used+' / '+S.seatLim+'</span>',a:'<button class="btn bp bsm" data-act="op-inv">'+T("邀请成员","Invite member")+'</button>',s:T("所有角色列严格对齐同一左边界。","Role column strictly aligned across all rows.")});
+  var ic=pn(T("待接受的邀请","Pending invitations"),
+    S.inv.length?tbl([[T("GitHub 登录名","GitHub login")],[T("角色","Role")],[T("过期时间","Expires"),"num"],[T("操作","Action"),"ac-c"]],
+      S.inv.map(function(i){return'<tr><td><div class="cp mono">@'+E(i.l)+'</div></td><td>'+rBg(i.r)+'</td><td class="num">'+i.e+'</td><td class="ac-c"><button class="btn bsm bdng" data-rvi="'+i.id+'">'+T("撤销","Revoke")+'</button></td></tr>'}).join("")):'<div class="emp">'+T("暂无待接受的邀请","No pending invitations")+'</div>',
+    {f:S.inv.length>0,bg:S.inv.length?'<span class="seat">'+S.inv.length+'</span>':'',s:T("受邀成员通过 GitHub 登录后自动加入。","Accepted automatically on GitHub sign-in.")});
+  return'<div class="stk">'+mc+ic+'</div>';
+}
+function sGen(){
+  var nv=S.wsEd?'<div><input id="i-ws" class="inp'+(S.wsEr?' err':'')+'" value="'+E(S.wsDr)+'">'+(S.wsEr?'<div class="em">'+E(S.wsEr)+'</div>':'')+'</div>':'<strong style="color:var(--text-primary)">'+E(S.ws)+'</strong>';
+  var na=S.wsEd?'<button class="btn bp bsm" data-act="sv-ws">'+T("保存","Save")+'</button><button class="btn bsm" data-act="cx-ws">'+T("取消","Cancel")+'</button>':'<button class="btn bsm" data-act="ed-ws">'+T("编辑","Edit")+'</button>';
+  return'<div class="stk">'
+    +pn(T("工作区信息","Workspace details"),
+      sr(T("工作区名称","Workspace name"),T("即时同步到顶部切换器。","Syncs to topbar switcher."),nv,na)
+      +sr(T("工作区标识","Workspace slug"),"",'<span class="mono">atelier-synth</span>')
+      +sr(T("创建时间","Created"),"",'<span class="mono tn">2026-08-14</span>'),{f:1})
+    +pn(T("危险操作","Danger zone"),
+      sr(T("删除工作区","Delete workspace"),T("永久删除所有审查记录、令牌与设置。","Permanently delete history, tokens, and settings."),
+        '<span class="ba sm">'+T("需输入名称二次确认","Requires typed confirmation")+'</span>',
+        '<button class="btn bdng bsm" data-act="op-del">'+T("删除工作区","Delete workspace")+'</button>'),
+      {f:1,d:1,s:T("不可逆操作，请谨慎执行。","Irreversible action.")})
+    +'</div>';
+}
+
+/* === VIEW 2: PR DETAIL #418 === */
+function vPr(){
+  var revs=[
+    [T("第 2 轮","Round 2"),"ship it","ok",[[T("必须修复","Must fix"),0,""],[T("建议修复","Should fix"),0,""],[T("可选改进","May fix"),2,"accent"]],"a4c9f12","opencode-go/deepseek-v4.1-flash",T("1 分 5 秒","1m 5s"),94,"ok",T("刚刚","Just now")],
+    [T("第 1 轮","Round 1"),"needs fixes","warn",[[T("必须修复","Must fix"),1,"danger"],[T("建议修复","Should fix"),2,"warn"],[T("可选改进","May fix"),0,""]],"7b2d901","opencode-go/deepseek-v4.1-flash",T("1 分 42 秒","1m 42s"),54,"warn",T("2 小时前","2h ago")]
+  ];
+  var dims=[[T("正确性","Correctness"),"45%",95],[T("安全与契约","Security & contracts"),"25%",96],[T("规格对齐","Spec alignment"),"15%",88],[T("验证与整洁度","Verification & hygiene"),"15%",92]];
+  var bd="";
+  if(S.prT==="reviews"){
+    bd=pn(T("审查记录","Review history"),'<ul class="rl">'+revs.map(function(r){
+      var cs=r[3].map(function(c){return'<span style="'+(c[2]&&c[1]>0?'color:var(--tone-'+c[2]+'-fg);font-weight:550':'color:var(--text-muted)')+'">'+c[0]+' <span class="mono tn">'+c[1]+'</span></span>'}).join("");
+      return'<li class="rr"><div class="rr-m"><div class="rr-t"><span class="bg sq">'+r[0]+'</span><span class="bg '+r[2]+'">'+r[1]+'</span><div class="rcnt">'+cs+'</div></div><div class="rr-mt"><a href="#c" class="mono" data-act="tip-sha" data-sha="'+r[4]+'">'+r[4]+' '+I("ex",11)+'</a><span>·</span><span class="mono">'+r[5]+'</span><span>·</span><span>'+r[6]+'</span></div></div><div class="rr-r"><span class="scb '+r[8]+'">'+r[7]+'</span><span class="rt">'+r[9]+'</span></div></li>';
+    }).join("")+'</ul>',{f:1,bg:'<span class="seat">2</span>',s:T("px-4 py-3.5 留白 · 独立间距计数 · 去重模型归属 · 时间右对齐。","px-4 py-3.5 padding, spaced counts, dedup model, right-aligned time.")});
+  }else if(S.prT==="findings"){
+    var op=S.fOpen==="f1";
+    bd='<div class="stk"><div class="fc"><div class="fc-h"><div><div class="row" style="gap:6px;margin-bottom:4px"><span class="bg acc">'+T("可选改进","May fix")+'</span><span class="mono xs mu">src/checkout/idempotency.ts:169</span></div><div style="font-weight:600">'+T("租约超时回收时上报监控计数","Emit metric on stale lease recovery")+'</div></div><button class="btn bsm" data-act="tg-f">'+(op?T("收起","Hide"):T("详情","Details"))+'</button></div>'
+      +(op?'<div class="fc-b"><div class="xs mu" style="margin-bottom:3px">WHY</div><div class="sm" style="margin-bottom:8px">'+T("回收激增通常代表网关停顿，当前缺少可观测信号。","Reclaim spikes signal gateway stalls.")+'</div><pre class="cw">+ metrics.inc("checkout.lease_reclaimed");</pre></div>':'')+'</div>'
+      +'<div class="fc"><div class="fc-h"><div><div class="row" style="gap:6px;margin-bottom:4px"><span class="bg acc">'+T("可选改进","May fix")+'</span><span class="mono xs mu">src/checkout/lock.ts:44</span></div><div style="font-weight:600">'+T("为重试退避增加随机抖动","Add bounded jitter to lock retry backoff")+'</div></div><span class="xs mu">'+T("第 2 轮","Round 2")+'</span></div></div></div>';
+  }else{
+    bd=pn(T("失败运行记录","Failed attempts"),'<ul class="rl"><li class="rr"><div class="rr-m"><div class="rr-t"><span class="bg sq">'+T("第 1 轮 · 重试 1","Round 1 · Retry 1")+'</span><span class="bg bad">'+T("沙箱超时","Sandbox timeout")+'</span></div><div class="rr-mt"><span class="mono">7b2d901</span><span>·</span><span class="mono">exit 124</span><span>·</span><span>'+T("已由后续重试恢复","Recovered by retry")+'</span></div></div><div class="rr-r"><span class="rt">'+T("2 小时前","2h ago")+'</span></div></li></ul>',{f:1,bg:'<span class="seat">1</span>'});
+  }
+  return'<button class="bk" data-view="settings">'+I("bk",14)+T("返回 PR 队列","Back to PR Queue")+'</button>'
+    +'<div class="ph"><div><h1 class="pt"><span class="mono mu" style="font-size:15px">#418</span> '+T("结账幂等性持久化与锁回收","Checkout idempotency persistence & lock")+'</h1><p class="pds">atelier/synth-web · <span class="mono">a4c9f12</span> · @dana</p></div><div class="row"><button class="btn bsm" data-act="tip-rr">'+T("重新审查","Re-run")+'</button><button class="btn bp bsm" data-act="cp-fx">'+T("复制修复提示词 (2)","Copy fix prompt (2)")+'</button></div></div>'
+    +'<div class="gt"><div class="row" style="align-items:baseline;gap:10px"><span class="gsc">94</span><span class="mono mu" style="font-size:15px">/ 100</span><span class="bg ok">'+T("高于门禁 80","Above gate 80")+'</span><span class="bg ok">ship it</span></div>'
+    +'<div class="gtw"><span class="gml">'+T("门禁 80","Gate 80")+'</span><div class="gtk"><div class="gfl" style="width:94%"></div><span class="gmk"></span></div><div class="gsl"><span class="gst" style="left:0">0</span><span class="gst" style="left:25%">25</span><span class="gst" style="left:50%">50</span><span class="gst" style="left:80%">80</span><span class="gst" style="left:100%">100</span></div></div></div>'
+    +'<section class="pn" style="margin-bottom:16px"><button class="sct'+(S.scOpen?' on':'')+'" aria-expanded="'+S.scOpen+'" data-act="tg-sc"><span>'+T("四维评分卡","4-Dimension Scorecard")+'</span><span class="mu">'+(S.scOpen?'▾':'▸')+'</span></button>'
+    +(S.scOpen?'<div class="dms">'+dims.map(function(d){return'<div class="dm"><div class="bt"><span class="sm" style="color:var(--text-primary)">'+d[0]+'</span><span class="mono xs mu">'+d[1]+'</span></div><div class="mono tn" style="font-size:18px;font-weight:700;margin-top:4px">'+d[2]+'</div><div class="dmb"><span style="width:'+d[2]+'%"></span></div></div>'}).join("")+'</div>':'')+'</section>'
+    +tb([["findings",T("发现","Findings"),2],["reviews",T("审查","Reviews"),2],["failures",T("失败","Failures"),1]],"data-prtab",S.prT)+bd;
+}
+
+/* === VIEW 3: INSIGHTS === */
+function vIns(){
+  var bd="";
+  if(S.inT==="quality"){
+    bd='<div class="kps c4" style="margin-bottom:16px">'
+      +[[T("修复中位耗时","Median fix cycle"),"1.4h",""],[T("首次通过率","First-pass rate"),"64%",""],[T("复核闭环率","Re-verify closure"),"92%","ok"],[T("未校验运行","Unverified runs"),"8","wa"]].map(function(k){return'<div class="kp"><div class="sm mu">'+k[0]+'</div><div class="kpv '+k[2]+'">'+k[1]+'</div></div>'}).join("")+'</div>'
+      +pn(T("各机器人效率","Per-bot efficiency"),
+        tbl([[T("机器人","Bot")],[T("审查次数","Reviews"),"num"],[T("平均分","Avg score"),"num"],[T("通过率","Pass rate"),"num"],[T("单次均价","Avg credits"),"num"],[T("中位耗时","Median time"),"num"]],
+          '<tr><td><div class="cp"><span>Deepseek v41f</span>'+shT()+'</div><div class="cs">Wood</div></td><td class="num">26</td><td class="num">88</td><td class="num ok">73%</td><td class="num">0.42</td><td class="num">1m 08s</td></tr>'
+          +'<tr><td><div class="cp"><span>Atelier Reviewer</span></div><div class="cs">Atelier Synth</div></td><td class="num">16</td><td class="num">84</td><td class="num">62%</td><td class="num">1.15</td><td class="num">1m 39s</td></tr>'),
+        {f:1,s:T("共享机器人内联柔和「共享」标签，无第 3 行原始 shared 文本。","Inline soft Shared badge; no raw 3rd line.")})
+      +'<div class="g2" style="margin-top:16px">'
+      +pn(T("高频问题类别","Top categories"),'<div class="kv"><span>'+T("正确性","Correctness")+'</span><span class="mono tn">38</span></div><div class="kv"><span>'+T("安全与契约","Security")+'</span><span class="mono tn">24</span></div><div class="kv"><span>'+T("规格对齐","Spec")+'</span><span class="mono tn">16</span></div>',{f:1})
+      +pn(T("热点文件","Hotspot files"),'<div class="kv"><span class="mono sm">src/checkout/idempotency.ts</span><span class="mono ba">12</span></div><div class="kv"><span class="mono sm">src/auth/sso-callback.ts</span><span class="mono wa">9</span></div><div class="kv"><span class="mono sm">src/billing/prorate.ts</span><span class="mono">7</span></div>',{f:1})+'</div>';
+  }else if(S.inT==="trends"){
+    bd='<div class="g2">'
+      +pn(T("严重度分布","Findings by severity"),'<svg viewBox="0 0 360 130" width="100%" height="130"><rect x="30" y="62" width="44" height="58" rx="4" fill="var(--chart-4)"/><rect x="112" y="36" width="44" height="84" rx="4" fill="var(--chart-3)"/><rect x="194" y="18" width="44" height="102" rx="4" fill="var(--chart-6)"/><rect x="276" y="56" width="44" height="64" rx="4" fill="var(--chart-5)"/></svg><div class="row sm mu" style="justify-content:space-around"><span>Must</span><span>Should</span><span>May</span><span>Nit</span></div>')
+      +pn(T("结论分布","Reviews by verdict"),'<svg viewBox="0 0 360 130" width="100%" height="130"><rect x="52" y="22" width="58" height="98" rx="4" fill="var(--chart-2)"/><rect x="150" y="64" width="58" height="56" rx="4" fill="var(--chart-3)"/><rect x="248" y="92" width="58" height="28" rx="4" fill="var(--chart-4)"/></svg><div class="row sm mu" style="justify-content:space-around"><span>ship it</span><span>needs fixes</span><span>blocked</span></div>')+'</div>';
+  }else{
+    bd=pn(T("模型与额度消耗","Model usage & cost"),tbl([[T("提供方 / 模型","Provider / model")],[T("审查次数","Reviews"),"num"],["Tokens","num"],["Credits","num"]],
+      '<tr><td class="mono">opencode-go / deepseek-v4.1-flash</td><td class="num">26</td><td class="num">462,000</td><td class="num">10.92</td></tr><tr><td class="mono">anthropic / claude-sonnet-4-5</td><td class="num">16</td><td class="num">284,000</td><td class="num">18.40</td></tr>'),{f:1});
+  }
+  return'<div class="ph"><div><h1 class="pt">'+T("质量洞察","Quality Insights")+'</h1><p class="pds">'+T("吞吐趋势、热点分布与各机器人效率。","Throughput, hotspots, and per-bot efficiency.")+'</p></div></div>'+tb([["trends",T("审查趋势","Review trends")],["quality",T("质量与热点","Quality & hotspots")],["usage",T("用量与费用","Usage & cost")]],"data-itab",S.inT)+bd;
+}
+
+/* === VIEW 4: BOTS LIST & DETAIL === */
+function vBots(){
+  var ct='<div class="row">'+seg([["list",T("列表","List")],["detail",T("详情 (Atelier Reviewer)","Detail (Atelier Reviewer)")]],"data-bmode",S.bMode)+(S.bMode==="list"?seg([["0",T("自有 1 个","1 owned")],["1",T("0 个自有 (Free 视角)","0 owned (Free)")]],"data-bfree",S.bFree?"1":"0"):'')+'</div>';
+  var hs=[[T("名称","Name")],[T("提供方","Provider")],[T("倍率","Multiplier"),"num"],[T("标准单次","Std / run"),"num"],[T("本月已用 (Credits)","Used (Credits)"),"num"]];
+  if(S.bMode==="list"){
+    var ob=S.bFree?'<div class="emp"><div style="color:var(--text-primary);font-weight:550;margin-bottom:4px">'+T("暂无自有机器人","No owned bots")+'</div><div class="xs">'+T("Free 计划可直接挂载下方共享机器人。","You can still mount shared bots below.")+'</div></div>'
+      :tbl(hs,'<tr class="cl" data-bmode="detail"><td><div class="cp"><span>Atelier Reviewer</span></div><div class="cs mono">claude-sonnet-4-5</div></td><td>Anthropic</td><td class="num">×1.0</td><td class="num">1.15</td><td class="num">18.40</td></tr>');
+    return'<div class="ph"><div><h1 class="pt">'+T("机器人","Bots")+'</h1><p class="pds">'+T("无冗余「共享状态」列；仅共享机器人内联标注「共享」。","No Sharing column; inline Shared badge only on shared bots.")+'</p></div>'+ct+'</div><div class="stk">'
+      +pn(T("自有机器人","Owned bots"),ob,{f:1,bg:'<span class="seat">'+(S.bFree?0:1)+'</span>',a:'<button class="btn bp bsm" data-act="tip-nb">'+T("新建机器人","New bot")+'</button>'})
+      +pn(T("共享给我的机器人","Shared with me"),tbl(hs,'<tr><td><div class="cp"><span>Deepseek v41f</span>'+shT()+'</div><div class="cs">Wood · opencode-go/deepseek-v4.1-flash</div></td><td>OpenCode Go</td><td class="num">×0.5</td><td class="num">0.42</td><td class="num">10.92</td></tr>'),{f:1,s:T("由伙伴工作区共享。","Shared from partner workspaces.")})+'</div>';
+  }
+  var db=S.bdT==="overview"
+    ?pn(T("运行概览","Overview"),'<div class="ms"><div class="mc-c"><div class="xs mu">'+T("计费倍率","Multiplier")+'</div><div class="kpv mono">×1.0</div></div><div class="mc-c"><div class="xs mu">'+T("本月已用","Used")+'</div><div class="kpv">18.40</div></div><div class="mc-c"><div class="xs mu">'+T("已挂载仓库","Mounted repos")+'</div><div class="kpv mono">2</div></div></div><div class="kv"><span>atelier/synth-web</span><span class="bg ok">'+T("默认","Default")+'</span></div><div class="kv"><span>atelier/synth-billing</span><span class="bg">'+T("已挂载","Mounted")+'</span></div>',{f:1})
+    :pn(T("模型链配置","Model chain"),sr(T("主模型","Primary"),"",'<span class="mono">anthropic / claude-sonnet-4-5</span>','<button class="btn bsm" data-act="tip-mb">'+T("更换","Change")+'</button>')+sr(T("兜底模型","Fallback"),"",'<span class="mono">opencode-go / deepseek-v4.1-flash</span>')+sr(T("可见性","Visibility"),"",'<span class="sec">'+T("仅本工作区","Private")+'</span>'),{f:1});
+  return'<button class="bk" data-bmode="list">'+I("bk",14)+T("返回机器人列表","Back to Bots")+'</button><div class="ph"><div><h1 class="pt">Atelier Reviewer</h1><p class="pds">Anthropic · <span class="mono">claude-sonnet-4-5</span></p></div>'+ct+'</div>'+tb([["overview",T("概览","Overview")],["config",T("配置","Configuration")]],"data-bdtab",S.bdT)+db;
+}
+
+/* === VIEW 5: REPO SETTINGS === */
+function vRepo(){
+  var ob=function(x){return x?'<span class="bg acc">'+T("已覆盖","Overridden")+'</span>':'<span class="bg">'+T("继承默认","Inherited")+'</span>'};
+  return'<button class="bk" data-view="settings">'+I("bk",14)+T("返回代码仓","Back to Repositories")+'</button>'
+    +'<div class="ph"><div><h1 class="pt mono" style="font-size:19px">atelier/synth-web</h1><p class="pds">'+T("复用统一 .pn SettingsCard 语法，支持「已覆盖 / 继承默认」与恢复默认。","Reuses .pn SettingsCard grammar with Overridden / Inherited badges.")+'</p></div></div>'
+    +tb([["pr",T("PR 列表","Pull requests")],["rev",T("审查记录","Reviews")],["set",T("设置","Settings")]],"data-rtab","set")
+    +'<div class="stk">'
+    +pn(T("审查触发与门禁","Triggers & gate"),
+      sr(T("审查门禁","Gate score"),T("工作区默认 80。","Default 80."),'<strong class="mono tn" style="color:var(--text-primary)">'+(S.rgOv?S.rgVal:S.gate)+' / 100</strong>',S.rgOv?'<button class="btn bsm bgh" data-rrs="g">'+T("恢复默认","Reset")+'</button>':'<button class="btn bsm" data-rst="g">'+T("设为 85","Set 85")+'</button>',ob(S.rgOv))
+      +sr(T("评审深度","Review depth"),"",'<span class="bg">balanced · '+T("标准","Standard")+'</span>','',ob(0)),{f:1})
+    +pn(T("准入状态","Eligibility"),
+      sr(T("审查草稿 PR","Review draft PRs"),T("工作区默认：开启。","Default: Enabled."),'<span class="sec">'+((S.rdOv?false:S.drafts)?T("开启","Enabled"):T("关闭","Disabled"))+'</span>',S.rdOv?'<button class="btn bsm bgh" data-rrs="d">'+T("恢复默认","Reset")+'</button>':'<button class="btn bsm" data-rst="d">'+T("覆盖为关闭","Override off")+'</button>',ob(S.rdOv))
+      +sr(T("机器人 PR 策略","Bot PR policy"),"",'<span class="bg acc">'+bpL(S.botP)+'</span>','',ob(0)),{f:1})
+    +pn(T("审查规则与范围","Rules & scope"),
+      sr(T("路径忽略规则","Ignore paths"),"",S.riOv?'<div class="chips"><span class="chip">e2e/fixtures/**</span><span class="chip">**/*.snap</span></div>':'<div class="chips"><span class="chip">docs/**</span><span class="chip">*.lock</span></div>',S.riOv?'<button class="btn bsm bgh" data-rrs="i">'+T("恢复默认","Reset")+'</button>':'<button class="btn bsm" data-rst="i">'+T("覆盖规则","Override")+'</button>',ob(S.riOv))
+      +sr(T("目标分支","Target branches"),"",'<div class="chips"><span class="chip">main</span><span class="chip">release/*</span></div>','',ob(0))
+      +sr(T("输出语言","Output language"),"",'<span class="sec">'+T("自动（随 PR 语言）","Auto (match PR)")+'</span>','',ob(0)),{f:1})+'</div>';
+}
+
+/* === VIEW 6: DS PATTERNS === */
+function vDs(){
+  var dg=S.dsV==="danger",tbM=S.dsB==="table";
+  var sp=pn(dg?T("危险操作","Danger zone"):T("审查触发与门禁","Triggers & gate"),
+    tbM?tbl([[T("成员","Member")],[T("角色","Role")],[T("加入时间","Joined"),"num"]],'<tr><td><div class="cp">@dana</div></td><td>'+rBg("owner")+'</td><td class="num">2026-08-14</td></tr><tr><td><div class="cp">@ken-chen</div></td><td>'+rBg("admin")+'</td><td class="num">2026-09-22</td></tr>')
+      :sr(T("示例设置项","Sample setting"),T("3 列网格在 375px 自动堆叠。","Stacks cleanly at 375px."),'<span class="mono">80 / 100</span>','<button class="btn bsm">'+T("编辑","Edit")+'</button>')+sr(T("危险操作行","Destructive row"),"",'<span class="mu sm">—</span>','<button class="btn bdng bsm">'+T("删除","Delete")+'</button>'),
+    {f:1,d:dg,bg:dg?'':'<span class="seat">3 / 10</span>',a:dg?'':'<button class="btn bp bsm">'+T("主按钮","Action")+'</button>'});
+  return'<div class="ph"><div><h1 class="pt">'+T("组件规范 (DS Patterns)","DS Patterns")+'</h1><p class="pds">'+T("沉淀至 src/design-system/ 的 3 项可复用规范。","Interactive specimens for the 3 promoted patterns.")+'</p></div></div><div class="stk">'
+    +pn("1. SettingsCard",sp+'<div class="ag"><div class="an"><strong>Surface</strong>--surface-card · 1px --border-subtle · r10</div><div class="an"><strong>Header band</strong>padding 14px 20px · border-bottom</div><div class="an"><strong>Stack rhythm</strong>gap 16px · inner row 14px 20px</div></div>',
+      {a:seg([["default","default"],["danger","danger"]],"data-dsv",S.dsV)+seg([["rows","SettingsRow"],["table","DataTable flush"]],"data-dsb",S.dsB),s:T("工作区 6 Tab、单仓设置与 Bot 配置共用。","Shared by all settings and bot config views.")})
+    +pn("2. ReviewHistoryRow",'<ul class="rl"><li class="rr"><div class="rr-m"><div class="rr-t"><span class="bg sq">'+T("第 2 轮","Round 2")+'</span><span class="bg ok">ship it</span><div class="rcnt"><span class="mu">'+T("必须修复","Must fix")+' <span class="mono">0</span></span><span style="color:var(--tone-accent-fg);font-weight:550">'+T("可选改进","May fix")+' <span class="mono">2</span></span></div></div><div class="rr-mt"><span class="mono">a4c9f12</span><span>·</span><span class="mono">opencode-go/deepseek-v4.1-flash</span><span>·</span><span>'+T("1 分 5 秒","1m 5s")+'</span></div></div><div class="rr-r"><span class="scb ok">94</span><span class="rt">'+T("刚刚","Just now")+'</span></div></li></ul><div style="padding:0 16px 14px"><div class="ag"><div class="an"><strong>Padding</strong>14px 16px (px-4 py-3.5)</div><div class="an"><strong>Counts gap</strong>column-gap: 8px (never glued)</div><div class="an"><strong>Dedup &amp; align</strong>No b0- dup · time right-aligned</div></div></div>',{f:1,s:T("PR 详情「审查」与「失败」Tab 行结构。","Row anatomy for Reviews & Failures tabs.")})
+    +pn("3. Shared inline StatusBadge",'<div class="g2" style="margin-bottom:12px"><div class="wl"><div class="xs mu" style="margin-bottom:6px">'+T("共享机器人","Shared bot")+'</div><div class="cp"><span>Deepseek v41f</span>'+shT()+'</div><div class="cs">Wood</div></div><div class="wl"><div class="xs mu" style="margin-bottom:6px">'+T("自有机器人（隐藏「未共享」）","Owned bot (no Not shared tag)")+'</div><div class="cp"><span>Atelier Reviewer</span></div><div class="cs">Atelier Synth</div></div></div><div class="dr">'+T("规范：tone=\"accent\" strength=\"soft\"，固定「共享 / Shared」，移除列表「共享状态」列并隐藏原始 bot_scope 文本。","Rule: tone=\"accent\" strength=\"soft\", label Shared/共享; hide Not shared & Sharing column; never print raw bot_scope.")+'</div>')
+    +'</div>';
+}
+
+/* === MODALS === */
+function vMod(){
+  if(!S.modal)return"";
+  if(S.modal==="invite"){
+    return'<div class="ms-s" data-act="cl-md"><div class="md" role="dialog" aria-modal="true" data-stop="1"><div class="md-h"><h3 class="pn-t">'+T("邀请成员","Invite member")+'</h3><button class="btn bsm bgh" data-act="cl-md">✕</button></div><div class="md-b"><div class="fld"><label for="i-inl">'+T("GitHub 登录名","GitHub login")+'</label><input id="i-inl" class="inp'+(S.invEr?' err':'')+'" placeholder="e.g. alex-dev" value="'+E(S.invL)+'">'+(S.invEr?'<div class="em">'+E(S.invEr)+'</div>':'')+'</div><div class="fld"><label for="i-inr">'+T("角色","Role")+'</label><select id="i-inr" class="sel"><option value="member"'+(S.invR==="member"?' selected':'')+'>'+T("成员","Member")+'</option><option value="admin"'+(S.invR==="admin"?' selected':'')+'>'+T("管理员","Admin")+'</option></select></div></div><div class="md-f"><button class="btn" data-act="cl-md">'+T("取消","Cancel")+'</button><button class="btn bp" data-act="sb-inv">'+T("发送邀请","Send invite")+'</button></div></div></div>';
+  }
+  if(S.modal==="del"){
+    var ok=S.delC.trim()===S.ws;
+    return'<div class="ms-s" data-act="cl-md"><div class="md" role="dialog" aria-modal="true" data-stop="1"><div class="md-h" style="background:var(--tone-danger-bg);border-bottom-color:var(--tone-danger-border)"><h3 class="pn-t" style="color:var(--tone-danger-fg)">'+T("删除工作区","Delete workspace")+'</h3><button class="btn bsm bgh" data-act="cl-md">✕</button></div><div class="md-b"><p class="sm sec" style="margin:0">'+T("请输入","Type")+' <strong class="mono" style="color:var(--text-primary)">'+E(S.ws)+'</strong> '+T("以确认永久删除（演示）。","to confirm deletion (demo).")+'</p><input id="i-del" class="inp" value="'+E(S.delC)+'" placeholder="'+E(S.ws)+'"></div><div class="md-f"><button class="btn" data-act="cl-md">'+T("取消","Cancel")+'</button><button class="btn bdng-s" data-act="cf-del"'+(ok?'':' disabled')+'>'+T("确认删除","Confirm delete")+'</button></div></div></div>';
+  }
+  return'<div class="ms-s" data-act="cl-md"><div class="md" role="dialog" aria-modal="true" data-stop="1"><div class="md-h"><h3 class="pn-t">'+T("充值 Credits","Top up Credits")+'</h3><button class="btn bsm bgh" data-act="cl-md">✕</button></div><div class="md-b"><div class="fld"><label for="i-top">'+T("金额","Amount")+'</label><select id="i-top" class="sel"><option value="25"'+(S.topAmt==="25"?' selected':'')+'>+25 Credits ($7.50)</option><option value="50"'+(S.topAmt==="50"?' selected':'')+'>+50 Credits ($15.00)</option><option value="100"'+(S.topAmt==="100"?' selected':'')+'>+100 Credits ($28.00)</option></select></div></div><div class="md-f"><button class="btn" data-act="cl-md">'+T("取消","Cancel")+'</button><button class="btn bp" data-act="sb-top">'+T("确认充值","Add credits")+'</button></div></div></div>';
+}
+
+function ren(){
+  document.documentElement.setAttribute("data-theme",S.theme);
+  document.documentElement.setAttribute("lang",S.lang==="zh"?"zh-CN":"en");
+  var v={"settings":vSettings,"pr-detail":vPr,"insights":vIns,"bots":vBots,"repo-settings":vRepo,"ds-patterns":vDs}[S.view]||vSettings;
+  document.getElementById("app").innerHTML=pBar()+'<div class="stg'+(S.vp==="mobile"?' mob':'')+'"><div class="frm"><div class="sh'+(S.sbOpen?' sbo':'')+'">'+sBar()+'<div class="mc">'+tBar()+'<main class="ct"><div class="wp">'+v()+'</div></main></div></div></div></div>'+vMod()+(S.tst?'<div class="tst'+(S.tst.k==="bad"?' bad':'')+'" role="status">'+E(S.tst.m)+'</div>':'');
+}
+
+document.addEventListener("click",function(e){
+  var el=e.target.closest("[data-stop],[data-view],[data-vp],[data-th],[data-lg],[data-stab],[data-lot],[data-mcpc],[data-prtab],[data-itab],[data-bmode],[data-bfree],[data-bdtab],[data-dsv],[data-dsb],[data-tg],[data-act],[data-rvk],[data-rvi],[data-mm],[data-mr],[data-mrm],[data-rrs],[data-rst],[data-rtab]");
+  if(!e.target.closest(".mw")&&S.menu){S.menu=null;ren();if(!el)return}
+  if(!el||(el.hasAttribute("data-stop")&&el===e.target.closest(".md")))return;
+  var d=el.dataset;
+  if(d.view){S.view=d.view;S.sbOpen=false;pv();ren();return}
+  if(d.vp){S.vp=d.vp;S.sbOpen=false;pv();ren();return}
+  if(d.th){S.theme=d.th;pv();ren();return}
+  if(d.lg){S.lang=d.lg;pv();ren();return}
+  if(d.stab){S.stab=d.stab;S.view="settings";pv();ren();return}
+  if(d.lot){S.lotF=d.lot;ren();return}
+  if(d.mcpc){S.mcpC=d.mcpc;ren();return}
+  if(d.prtab){S.prT=d.prtab;ren();return}
+  if(d.itab){S.inT=d.itab;ren();return}
+  if(d.bmode){S.bMode=d.bmode;ren();return}
+  if(d.bfree){S.bFree=d.bfree==="1";ren();return}
+  if(d.bdtab){S.bdT=d.bdtab;ren();return}
+  if(d.dsv){S.dsV=d.dsv;ren();return}
+  if(d.dsb){S.dsB=d.dsb;ren();return}
+  if(d.rtab){if(d.rtab!=="set")tip(T("演示聚焦「设置」分页","Focused on Settings tab"));return}
+  if(d.tg){S[d.tg]=!S[d.tg];tip(T("已更新设置","Setting updated"));return}
+  if(d.rvk){S.keys=S.keys.filter(function(k){return k.id!==d.rvk});tip(T("令牌已撤销","Token revoked"));return}
+  if(d.rvi){S.inv=S.inv.filter(function(i){return i.id!==d.rvi});tip(T("邀请已撤销","Invitation revoked"));return}
+  if(d.mm){S.menu=S.menu===d.mm?null:d.mm;ren();return}
+  if(d.mr){var p=d.mr.split(":");S.mem=S.mem.map(function(m){return m.id===p[0]?Object.assign({},m,{r:p[1]}):m});S.menu=null;tip(T("角色已更新","Role updated"));return}
+  if(d.mrm){S.mem=S.mem.filter(function(m){return m.id!==d.mrm});S.menu=null;tip(T("成员已移除","Member removed"));return}
+  if(d.rrs){if(d.rrs==="g")S.rgOv=false;if(d.rrs==="d")S.rdOv=false;if(d.rrs==="i")S.riOv=false;tip(T("已恢复工作区默认","Reset to default"));return}
+  if(d.rst){if(d.rst==="g")S.rgOv=true;if(d.rst==="d")S.rdOv=true;if(d.rst==="i")S.riOv=true;tip(T("已保存覆盖项","Override saved"));return}
+  var a=d.act;if(!a)return;
+  if(a==="tg-sb"){S.sbOpen=!S.sbOpen;ren()}
+  else if(a==="cl-sb"){S.sbOpen=false;ren()}
+  else if(a==="cl-md"){if(e.target===el||el.tagName==="BUTTON"){S.modal=null;S.invEr="";S.delC="";ren()}}
+  else if(a==="op-inv"){S.modal="invite";S.invL="";S.invR="member";S.invEr="";ren()}
+  else if(a==="sb-inv"){var l=(document.getElementById("i-inl")||{}).value||"";l=l.trim().replace(/^@/,"");if(!/^[a-zA-Z0-9-]{2,39}$/.test(l)){S.invL=l;S.invEr=T("请输入合法 GitHub 登录名（≥2字符）。","Valid GitHub login (≥2 chars).");ren();return}S.inv.unshift({id:"i"+Date.now(),l:l,r:S.invR,e:"2027-01-12"});S.modal=null;tip(T("已邀请 @"+l,"Invited @"+l))}
+  else if(a==="op-del"){S.modal="del";S.delC="";ren()}
+  else if(a==="cf-del"){if(S.delC.trim()!==S.ws)return;S.modal=null;S.delC="";tip(T("确认通过（演示不删数据）","Delete confirmed (demo)"))}
+  else if(a==="op-top"){S.modal="top";ren()}
+  else if(a==="sb-top"){var ad=parseFloat(S.topAmt)||25;S.crLeft+=ad;S.crTot+=ad;S.modal=null;tip(T("已充值 +"+ad+" Credits","Added +"+ad+" Credits"))}
+  else if(a==="ed-gate"){S.gateEd=true;S.gateDr=String(S.gate);S.gateEr="";ren()}
+  else if(a==="cx-gate"){S.gateEd=false;S.gateEr="";ren()}
+  else if(a==="sv-gate"){var raw=((document.getElementById("i-gate")||{}).value||"").trim(),n=Number(raw);if(raw===""||!Number.isInteger(n)||n<0||n>100){S.gateDr=raw;S.gateEr=T("门禁必须是 0–100 的整数。","Must be an integer 0–100.");ren();return}S.gate=n;S.gateEd=false;S.gateEr="";tip(T("门禁已保存为 "+n,"Gate saved: "+n))}
+  else if(a==="ed-botp"){S.botPEd=true;S.botPDr=S.botP;ren()}
+  else if(a==="cx-botp"){S.botPEd=false;ren()}
+  else if(a==="sv-botp"){S.botP=S.botPDr;S.botPEd=false;tip(T("机器人 PR 策略已更新","Bot PR policy updated"))}
+  else if(a==="ed-rules"){S.rulesEd=true;S.rulesDr=S.rules;ren()}
+  else if(a==="cx-rules"){S.rulesEd=false;ren()}
+  else if(a==="sv-rules"){S.rules=(S.rulesDr||"").trim()||T("（无附加规则）","(None)");S.rulesEd=false;tip(T("审查规则已保存","Rules saved"))}
+  else if(a==="ed-ign"){S.ignEd=true;S.ignDr=S.ign;S.ignEr="";ren()}
+  else if(a==="cx-ign"){S.ignEd=false;S.ignEr="";ren()}
+  else if(a==="sv-ign"){var v=(S.ignDr||"").trim();if(!v){S.ignEr=T("请至少保留一条路径规则。","Enter at least one glob.");ren();return}S.ign=v.split("\n").map(function(x){return x.trim()}).filter(Boolean).join("\n");S.ignEd=false;S.ignEr="";tip(T("忽略路径已保存","Ignore paths saved"))}
+  else if(a==="ed-ws"){S.wsEd=true;S.wsDr=S.ws;S.wsEr="";ren()}
+  else if(a==="cx-ws"){S.wsEd=false;S.wsEr="";ren()}
+  else if(a==="sv-ws"){var w=(S.wsDr||"").trim();if(w.length<2){S.wsEr=T("名称至少 2 个字符。","Min 2 characters.");ren();return}S.ws=w;S.wsEd=false;S.wsEr="";tip(T("工作区名称已更新","Workspace name updated"))}
+  else if(a==="cp-ep"){cp("https://inspector.mstar.page/mcp",T("端点已复制","Endpoint copied"))}
+  else if(a==="cp-sn"){cp(S.mcpC+" config",T("配置已复制","Snippet copied"))}
+  else if(a==="rf-key"){tip(T("令牌列表已刷新","Refreshed"))}
+  else if(a==="mk-key"){var kn=(S.nkN||"").trim();if(!kn){tip(T("请输入令牌名称","Enter token name"),"bad");return}var r1=Math.random().toString(36).slice(2,6),sec="msi_live_"+r1+"_"+Math.random().toString(36).slice(2,12);S.keys.unshift({id:"k"+Date.now(),n:kn,p:"msi_live_"+r1,lu:"未使用",luE:"Never",e:S.nkE==="30d"?"2027-01-28":S.nkE==="365d"?"2027-12-29":"2027-03-29"});S.nkN="";S.sec=sec;tip(T("已创建 "+kn,"Created "+kn))}
+  else if(a==="cp-sec"){cp(S.sec||"",T("明文已复制","Secret copied"))}
+  else if(a==="cl-sec"){S.sec=null;ren()}
+  else if(a==="tg-sc"){S.scOpen=!S.scOpen;ren()}
+  else if(a==="tg-f"){S.fOpen=S.fOpen?null:"f1";ren()}
+  else if(a==="tip-sha"){e.preventDefault();tip("Commit "+d.sha)}
+  else if(a==="cp-fx"){cp("Fix 2 May-fix findings on #418",T("提示词已复制","Prompt copied"))}
+  else if(a==="tip-rr"){tip(T("已排队重新审查（演示）","Re-run queued (demo)"))}
+  else if(a==="tip-plan"){tip(T("演示：打开订阅管理门户","Demo: billing portal"))}
+  else if(a==="tip-nb"){tip(T("演示：打开新建机器人抽屉","Demo: new bot drawer"))}
+  else if(a==="tip-mb"){tip(T("演示：切换主模型","Demo: model picker"))}
+});
+document.addEventListener("input",function(e){
+  var id=e.target.id,v=e.target.value;
+  if(id==="i-del"){S.delC=v;var b=document.querySelector('[data-act="cf-del"]');if(b)b.disabled=v.trim()!==S.ws}
+  else if(id==="i-nkn")S.nkN=v;else if(id==="i-gate")S.gateDr=v;else if(id==="i-ws")S.wsDr=v;
+  else if(id==="i-rules")S.rulesDr=v;else if(id==="i-ign")S.ignDr=v;else if(id==="i-inl")S.invL=v;
+});
+document.addEventListener("change",function(e){
+  var id=e.target.id,v=e.target.value;
+  if(id==="i-outl"){S.outL=v;tip(T("输出语言已更新","Language updated"))}
+  else if(id==="i-nke")S.nkE=v;else if(id==="i-botp")S.botPDr=v;else if(id==="i-inr")S.invR=v;else if(id==="i-top")S.topAmt=v;
+});
+document.addEventListener("keydown",function(e){
+  if(e.key==="Escape"&&(S.modal||S.menu||S.sbOpen)){S.modal=null;S.menu=null;S.sbOpen=false;S.invEr="";S.delC="";ren()}
+});
+ren();
+})();
+</script>
+</body>
+</html>

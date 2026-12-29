@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type SubmitEvent } from "react";
+import { useCallback, useEffect, useState, type ReactNode, type SubmitEvent } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { t, type Locale } from "../../i18n";
 import {
@@ -21,11 +21,10 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  SettingsCard,
   StatusBadge,
 } from "@design-system";
 import { DataTable, type DataTableColumn } from "@/components/DataTable";
-import { GroupCard, GroupCardBody, GroupCardHeader } from "@/components/GroupCard";
-import { ListRow, ListRowGroup } from "@/components/ListRow";
 import { PageHeader } from "@/components/PageHeader";
 import { fetchJson, postForm } from "../api";
 import type { SpaBoot } from "../boot";
@@ -202,6 +201,8 @@ export function MembersList({
   memberRole,
   canInvite,
   onAction,
+  seatChip,
+  inviteAction,
 }: {
   locale: Locale;
   members: MemberRow[];
@@ -209,82 +210,105 @@ export function MembersList({
   memberRole: WorkspaceRole | null;
   canInvite: boolean;
   onAction: (action: PendingAction) => void;
+  seatChip?: ReactNode;
+  inviteAction?: ReactNode;
 }) {
   const ownerCount = members.filter((m) => m.role === "owner").length;
+  const columns: DataTableColumn<MemberRow>[] = [
+    {
+      header: t(locale, "members.membersLabel"),
+      cell: (member) => {
+        const isViewer =
+          viewerLogin !== null && member.github_login.toLowerCase() === viewerLogin.toLowerCase();
+        return (
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-sm font-medium text-(--text-primary)">
+              {member.github_login}
+            </span>
+            {isViewer ? (
+              <span className="text-xs text-(--text-muted)">({t(locale, "members.you")})</span>
+            ) : null}
+          </span>
+        );
+      },
+    },
+    {
+      header: t(locale, "members.roleLabel"),
+      cell: (member) => (
+        <StatusBadge tone={member.role === "owner" ? "accent" : "neutral"} strength="quiet">
+          {t(locale, `members.role.${member.role}`)}
+        </StatusBadge>
+      ),
+    },
+    {
+      header: t(locale, "members.tableJoined"),
+      align: "right",
+      cell: (member) => (
+        <span className="font-mono text-xs tabular-nums" title={member.created_at}>
+          {formatRelativeTime(member.created_at, locale)}
+        </span>
+      ),
+    },
+    {
+      header: t(locale, "members.tableActions"),
+      align: "right",
+      cell: (member) => {
+        const isViewer =
+          viewerLogin !== null && member.github_login.toLowerCase() === viewerLogin.toLowerCase();
+        const soleOwner = member.role === "owner" && ownerCount === 1;
+        const roleBlocked = memberRole !== "owner";
+        const protectedMember = soleOwner || (memberRole === "admin" && member.role !== "member");
+        const nextRole: "admin" | "member" = member.role === "member" ? "admin" : "member";
+        if (!canInvite || isViewer) return null;
+        return (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t(locale, "members.actionsMenuLabel", { login: member.github_login })}
+              >
+                <MoreHorizontal />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                disabled={protectedMember || roleBlocked}
+                onSelect={() => onAction({ kind: "role", member, nextRole })}
+              >
+                {t(locale, member.role === "member" ? "members.makeAdmin" : "members.makeMember")}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                disabled={protectedMember}
+                onSelect={() => onAction({ kind: "remove", member })}
+              >
+                {t(locale, "members.remove")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        );
+      },
+    },
+  ];
 
   return (
-    <GroupCard>
-      <GroupCardHeader title={t(locale, "members.membersLabel")} />
-      <GroupCardBody className="px-0 pb-0">
-        <ListRowGroup>
-          {members.map((member) => {
-            const isViewer =
-              viewerLogin !== null && member.github_login.toLowerCase() === viewerLogin.toLowerCase();
-            const soleOwner = member.role === "owner" && ownerCount === 1;
-            const roleBlocked = memberRole !== "owner";
-            const protectedMember = soleOwner || (memberRole === "admin" && member.role !== "member");
-            const nextRole: "admin" | "member" = member.role === "member" ? "admin" : "member";
-            return (
-              <ListRow
-                key={member.id}
-                identity={
-                  <>
-                    {member.github_login}
-                    {isViewer ? (
-                      <span className="ml-2 text-(--text-muted)">({t(locale, "members.you")})</span>
-                    ) : null}
-                  </>
-                }
-                status={
-                  <StatusBadge
-                    tone={member.role === "owner" ? "accent" : "neutral"}
-                    strength="quiet"
-                  >
-                    {t(locale, `members.role.${member.role}`)}
-                  </StatusBadge>
-                }
-                meta={
-                  <span className="font-mono text-xs tabular-nums" title={member.created_at}>
-                    {`${t(locale, "members.tableJoined")} · ${formatRelativeTime(member.created_at, locale)}`}
-                  </span>
-                }
-                actions={
-                  canInvite && !isViewer ? (
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={t(locale, "members.actionsMenuLabel", { login: member.github_login })}
-                        >
-                          <MoreHorizontal />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        <DropdownMenuItem
-                          disabled={protectedMember || roleBlocked}
-                          onSelect={() => onAction({ kind: "role", member, nextRole })}
-                        >
-                          {t(locale, member.role === "member" ? "members.makeAdmin" : "members.makeMember")}
-                        </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem
-                          variant="destructive"
-                          disabled={protectedMember}
-                          onSelect={() => onAction({ kind: "remove", member })}
-                        >
-                          {t(locale, "members.remove")}
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  ) : null
-                }
-              />
-            );
-          })}
-        </ListRowGroup>
-      </GroupCardBody>
-    </GroupCard>
+    <SettingsCard
+      title={t(locale, "members.membersLabel")}
+      badge={seatChip}
+      action={inviteAction}
+      flush
+    >
+      <DataTable
+        bare
+        scrollable
+        columns={columns}
+        rows={members}
+        rowKey={(member) => member.id}
+        empty={<EmptyState title={t(locale, "members.emptyTitle")} />}
+      />
+    </SettingsCard>
   );
 }
 
@@ -445,6 +469,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
     },
     {
       header: t(locale, "members.tableExpires"),
+      align: "right",
       cell: (invite) => (
         <span className="font-mono text-xs text-(--text-muted) tabular-nums" title={invite.expires_at}>
           {formatRelativeTime(invite.expires_at, locale)}
@@ -468,7 +493,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
   ];
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-(--spacing-4)">
       {embedded ? null : (
         <PageHeader
           title={t(locale, "members.heading")}
@@ -481,47 +506,56 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
       {state === "error" ? <ErrorState locale={locale} onRetry={() => void load()} /> : null}
       {state === "ok" && members && workspace ? (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <SeatChip
-              locale={locale}
-              memberCount={members.length}
-              memberLimit={workspace.memberLimit}
-              deploymentMode={boot.deploymentMode}
-            />
-            {canInvite ? (
-              <Button
-                type="button"
-                size="sm"
-                className="ml-auto h-7.5"
-                data-slot="members-invite-trigger"
-                onClick={() => {
-                  setInviteError(null);
-                  setInviteOpen(true);
-                }}
-              >
-                {t(locale, "members.inviteButton")}
-              </Button>
-            ) : null}
-          </div>
-          {members.length === 0 ? (
-            <EmptyState title={t(locale, "members.emptyTitle")} />
-          ) : (
-            <MembersList
-              locale={locale}
-              members={members}
-              viewerLogin={boot.login}
-              memberRole={memberRole}
-              canInvite={canInvite}
-              onAction={setPending}
-            />
-          )}
+          <MembersList
+            locale={locale}
+            members={members}
+            viewerLogin={boot.login}
+            memberRole={memberRole}
+            canInvite={canInvite}
+            onAction={setPending}
+            seatChip={
+              <SeatChip
+                locale={locale}
+                memberCount={members.length}
+                memberLimit={workspace.memberLimit}
+                deploymentMode={boot.deploymentMode}
+              />
+            }
+            inviteAction={
+              canInvite ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7.5"
+                  data-slot="members-invite-trigger"
+                  onClick={() => {
+                    setInviteError(null);
+                    setInviteOpen(true);
+                  }}
+                >
+                  {t(locale, "members.inviteButton")}
+                </Button>
+              ) : undefined
+            }
+          />
           {showsPendingInvites(memberRole, invites) ? (
-            <section className="flex flex-col gap-2">
-              <h3 className="text-sm font-semibold text-(--text-primary)">
-                {t(locale, "members.pendingHeading")}
-              </h3>
-              <DataTable columns={inviteColumns} rows={invites} rowKey={(invite) => invite.id} />
-            </section>
+            <SettingsCard
+              title={t(locale, "members.pendingHeading")}
+              badge={
+                <span className="inline-flex items-center rounded-(--radius-pill) border border-(--border-default) bg-(--surface-inset) px-2 py-0.5 font-mono text-xs tabular-nums text-(--text-secondary)">
+                  {invites.length}
+                </span>
+              }
+              flush
+            >
+              <DataTable
+                bare
+                scrollable
+                columns={inviteColumns}
+                rows={invites}
+                rowKey={(invite) => invite.id}
+              />
+            </SettingsCard>
           ) : null}
         </>
       ) : null}

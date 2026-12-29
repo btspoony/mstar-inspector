@@ -189,22 +189,10 @@ export function measureAtelierU1(doc: Document = document): AtelierU1Measure {
 
   let memberMetaOverlapCount = 0;
   let prevRowBottom = Number.NEGATIVE_INFINITY;
-  let prevMetaBottom = Number.NEGATIVE_INFINITY;
-  for (const memberRow of doc.querySelectorAll('[data-slot="list-row"]')) {
+  for (const memberRow of doc.querySelectorAll('section[data-slot="settings-card"] tbody tr')) {
     const rowRect = memberRow.getBoundingClientRect();
-    const meta = memberRow.querySelector('[data-slot="list-row-meta"]');
-    const metaRect = meta?.getBoundingClientRect();
-    if (
-      rowRect.top < prevRowBottom - 0.5 ||
-      (metaRect !== undefined &&
-        (metaRect.bottom > rowRect.bottom + 0.5 ||
-          metaRect.top < rowRect.top - 0.5 ||
-          metaRect.top < prevMetaBottom - 0.5))
-    ) {
-      memberMetaOverlapCount += 1;
-    }
+    if (rowRect.top < prevRowBottom - 0.5) memberMetaOverlapCount += 1;
     prevRowBottom = rowRect.bottom;
-    if (metaRect !== undefined) prevMetaBottom = metaRect.bottom;
   }
 
   const sidebar = doc.querySelector('[data-slot="sidebar"][data-collapsed]');

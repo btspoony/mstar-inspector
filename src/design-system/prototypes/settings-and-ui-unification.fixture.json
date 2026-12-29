@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "prototype": "src/design-system/prototypes/settings-and-ui-unification.html",
+  "prototypeRevision": "p1",
+  "theme": "Dawn Brass v0.8",
+  "settingsCard": {
+    "slot": "settings-card",
+    "surface": "var(--surface-card)",
+    "border": "1px solid var(--border-subtle)",
+    "dangerBorder": "var(--tone-danger-border)",
+    "radiusToken": "--radius-container",
+    "headerPadding": "14px 20px",
+    "bodyPadding": "16px 20px",
+    "flushPadding": "0",
+    "tones": ["default", "danger"]
+  },
+  "settingsTabs": ["plan-usage", "billing", "review-policy", "mcp", "members", "configuration"],
+  "reviewPolicyCards": {
+    "workspace": ["reviewPolicyCardTriggers", "reviewPolicyCardEligibility", "reviewRules.heading"],
+    "repository": ["targets.settings.sectionTriggers", "targets.settings.sectionEligibility", "reviewRules.heading"],
+    "forbiddenSubHeading": "targets.settings.sectionState"
+  },
+  "membersTable": {
+    "columns": ["members.membersLabel", "members.roleLabel", "members.tableJoined", "members.tableActions"],
+    "seatChipInHeader": true,
+    "inviteInHeader": true,
+    "forbiddenSlots": ["group-card", "list-row"]
+  },
+  "dangerCard": {
+    "tone": "danger",
+    "region": "workspace-danger-zone",
+    "titleKey": "workspace.dangerHeading"
+  },
+  "reviewHistoryRow": {
+    "rowPaddingX": "px-4",
+    "rowPaddingY": "py-3.5",
+    "countsGap": "gap-x-2",
+    "timeAlign": "text-right",
+    "forbiddenClasses": ["w-20 shrink-0 items-center justify-center"]
+  },
+  "sharedBadge": {
+    "tone": "accent",
+    "strength": "soft",
+    "labelKey": "bots.stateShared",
+    "forbiddenColumnKey": "bots.fieldSharing",
+    "forbiddenRawField": "row.bot_scope"
+  },
+  "botDetail": {
+    "forbiddenButtonKeys": ["botDetail.goToConfig", "botDetail.backToOverview"]
+  },
+  "scorecardTitle": {
+    "key": "pullRequests.scoringScorecard",
+    "required": ["四维评分卡", "4-Dimension Scorecard"],
+    "forbidden": ["Scoring V2"]
+  },
+  "hiddenInvariants": {
+    "runtimeHarnessStrings": ["Runtime Harness", "Sandbox Runtime"],
+    "allowedOccurrences": 0
+  },
+  "redaction": {
+    "externalLinks": 0,
+    "cdn": 0,
+    "localProcessIds": 0
+  }
+}

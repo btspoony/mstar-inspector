@@ -188,7 +188,7 @@ describe("two sections, not a filter", () => {
       const noticeRows = table!.querySelectorAll('[data-slot="shared-free-notice"]');
       expect(noticeRows).toHaveLength(1);
       const notice = noticeRows[0]!;
-      expect(notice.querySelector("td")?.getAttribute("colspan")).toBe("5");
+      expect(notice.querySelector("td")?.getAttribute("colspan")).toBe("4");
       expect(notice.textContent).toContain(t("en", "bots.sharedFree.upgradeBody"));
       expect(notice.textContent).toContain(t("en", "bots.sharedFree.upgradeAction"));
       expect(notice.textContent).not.toContain(t("en", "bots.sharedFree.memberHint"));
@@ -275,8 +275,8 @@ describe("inline group counts", () => {
 describe("row facts", () => {
   test("sharing state pill, multiplier and pure Credits values under the unit-headed column", () => {
     const html = render(payload());
-    expect(html).toContain(t("en", "bots.stateOwn"));
     expect(html).toContain(t("en", "bots.stateShared"));
+    expect(html).not.toContain(t("en", "bots.fieldSharing"));
     expect(html).toContain("×4");
     expect(html).toContain(t("en", "credits.usedThisMonthColumn"));
     // SHARED: 90 RP used against a 5,000 RP ceiling at 1,000 RP/Credit.
@@ -298,7 +298,9 @@ describe("row facts", () => {
     // The archived state replaces the sharing pill on that row only.
     const archivedRow = html.split("<tr ").find((part) => part.includes("Security Scanner")) ?? "";
     expect(archivedRow).toContain(t("en", "bots.list.archived"));
-    expect(archivedRow).not.toContain(t("en", "bots.stateShared"));
+    expect(archivedRow).toContain(t("en", "bots.stateShared"));
+    const archivedFirstCell = archivedRow.match(/<td[^>]*>([\s\S]*?)<\/td>/)?.[1] ?? "";
+    expect(archivedFirstCell).toContain(t("en", "bots.list.archived"));
   });
 
   test("owner-shared rows show stored 0.6 and 3 while unshared rows stay ×1", () => {
@@ -340,7 +342,7 @@ describe("row facts", () => {
     expect(html.split('data-slot="table"').length - 1).toBe(1);
     await withMarkup(html, (container) => {
       const table = container.querySelector('[data-slot="table"]');
-      const emptyCell = [...(table?.querySelectorAll("td[colspan='5']") ?? [])].find(
+      const emptyCell = [...(table?.querySelectorAll("td[colspan='4']") ?? [])].find(
         (cell) => cell.textContent?.includes(t("en", "apps.bots.emptySharedTitle")),
       );
       expect(emptyCell).toBeTruthy();
@@ -614,11 +616,11 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
     expect(html).toContain(t("en", "bots.list.costStandardColumn"));
     await withMarkup(html, (container) => {
       const headers = [...container.querySelectorAll("thead th")].map((th) => th.textContent);
-      expect(headers).toHaveLength(7);
-      expect(headers[4]).toBe(t("en", "bots.list.costStandardColumn"));
-      expect(headers[5]).toBe(t("en", "bots.list.estReviewsColumn"));
+      expect(headers).toHaveLength(6);
+      expect(headers[3]).toBe(t("en", "bots.list.costStandardColumn"));
+      expect(headers[4]).toBe(t("en", "bots.list.estReviewsColumn"));
       const rows = [...container.querySelectorAll("tbody tr")].filter(
-        (tr) => tr.querySelector('[data-slot="cell-primary"], a') && !tr.querySelector('[data-slot="table-group-row"]') && tr.querySelectorAll("td").length === 7,
+        (tr) => tr.querySelector('[data-slot="cell-primary"], a') && !tr.querySelector('[data-slot="table-group-row"]') && tr.querySelectorAll("td").length === 6,
       );
       expect(rows).toHaveLength(2);
       expect(rows[0]!.textContent).toContain(formatCreditMicros(2_500_000));
@@ -638,7 +640,7 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
       expect(html).not.toContain(t("en", "bots.list.estReviewsColumn"));
       expect(html).not.toContain(formatCreditMicros(2_500_000));
       await withMarkup(html, (container) => {
-        expect(container.querySelectorAll("thead th")).toHaveLength(5);
+        expect(container.querySelectorAll("thead th")).toHaveLength(4);
         const sharedFreeNotice = container.querySelector('[data-slot="shared-free-notice"]');
         expect(sharedFreeNotice).toBeNull();
       });
@@ -651,7 +653,7 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
       review_estimates: ESTIMATES,
     });
     await withMarkup(html, (container) => {
-      const emptyCell = [...container.querySelectorAll("td[colspan='7']")].find(
+      const emptyCell = [...container.querySelectorAll("td[colspan='6']")].find(
         (cell) => cell.textContent === t("en", "apps.bots.emptySharedTitle"),
       );
       expect(emptyCell).toBeTruthy();
@@ -792,6 +794,9 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
     });
     const rowFor = (name: string) => html.split("<tr ").find((part) => part.includes(name)) ?? "";
     expect(rowFor(shared.name)).toContain('data-locked="true"');
+    const lockedFirstCell =
+      rowFor(shared.name).match(/<td[^>]*>([\s\S]*?)<\/td>/)?.[1] ?? "";
+    expect(lockedFirstCell).toContain('data-locked="true"');
     expect(rowFor(published06.name)).not.toContain('data-locked="true"');
     expect(rowFor(OWNED.name)).not.toContain('data-locked="true"');
     // HF-MULT: owner and consumer both see stored 0.6 on a shared Bot, ×1 on unshared.

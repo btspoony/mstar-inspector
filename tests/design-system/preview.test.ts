@@ -103,11 +103,18 @@ describe("design-system preview", () => {
   test("carries a specimen for every exported component, and accounts for the impaintable ones", () => {
     const coverage = previewCoverage(html);
     expect(coverage.specimens).toBe(coverage.expectedSpecimens);
-    expect(coverage.expectedSpecimens).toBe(34);
+    expect(coverage.expectedSpecimens).toBe(36);
     expect(coverage.painted).toBe(coverage.expectedPainted);
     expect(coverage.unpainted).toBe(coverage.expectedUnpainted);
     expect(coverage.expectedPainted).toBeGreaterThan(0);
     expect(coverage.expectedUnpainted).toBeGreaterThan(0);
+  });
+
+  test("preview showcases SettingsCard default, danger and flush states", () => {
+    expect(html).toContain('data-slot="settings-card"');
+    expect(html).toContain('data-tone="danger"');
+    expect(html).toContain('data-slot="settings-card-body"');
+    expect(html).toContain("Shared");
   });
 
   test("fails when a primitive specimen is missing from a theme", () => {

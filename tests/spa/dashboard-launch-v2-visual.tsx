@@ -775,7 +775,7 @@ export function scenarioDomReady(config: LaunchV2Config): boolean {
     case "settings-plan-usage":
       return (
         activePageTabText(doc) === t(locale, "workspace.tabPlanUsage") &&
-        doc.querySelector('[data-slot="plan-usage-hero"]') !== null
+        doc.querySelector('[data-region="plan-usage-hero"]') !== null
       );
     case "settings-billing":
       return (
@@ -788,7 +788,7 @@ export function scenarioDomReady(config: LaunchV2Config): boolean {
       return (
         activePageTabText(doc) === t(locale, "workspace.tabReviewPolicy") &&
         panel !== null &&
-        panel.querySelector('[data-slot="workspace-behavior-policy"]') !== null
+        panel.querySelectorAll('section[data-slot="settings-card"]').length === 3
       );
     }
     case "settings-mcp": {

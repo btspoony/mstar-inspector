@@ -493,6 +493,24 @@ describe("Task 4 quality filters and tables", () => {
         total_credit_micros: 3_000_000,
         cost_per_addressed_finding_micros: null,
       },
+      {
+        bot_id: "bot-shared",
+        bot_name: "Shared Sentinel",
+        bot_workspace_name: "Wood",
+        bot_scope: "shared",
+        reviews: 3,
+        addressed_findings: 2,
+        total_credit_micros: 4_000_000,
+        cost_per_addressed_finding_micros: 2_000_000,
+      },
+      {
+        bot_id: "legacy-shared",
+        bot_scope: "shared",
+        reviews: 1,
+        addressed_findings: 0,
+        total_credit_micros: 1_000_000,
+        cost_per_addressed_finding_micros: null,
+      },
     ],
   };
 
@@ -544,6 +562,15 @@ describe("Task 4 quality filters and tables", () => {
       expect(rows[0]?.[0]).toContain("Sentinel");
       expect(rows[0]?.[0]).toContain("Platform Workspace");
       expect(rows[1]?.[0]).toBe("legacy-bot");
+      const sharedRow = container.querySelectorAll('[data-slot="insights-quality-bots"] tbody tr')[2]!;
+      const sharedBadge = sharedRow.querySelector('[data-slot="status-badge"]');
+      expect(sharedBadge?.textContent).toBe("Shared");
+      expect(sharedBadge?.getAttribute("data-tone")).toBe("accent");
+      expect(sharedBadge?.getAttribute("data-strength")).toBe("soft");
+      expect(sharedRow.textContent).not.toContain("shared");
+      const fallbackRow = container.querySelectorAll('[data-slot="insights-quality-bots"] tbody tr')[3]!;
+      expect(fallbackRow.textContent).toContain("legacy-shared");
+      expect(fallbackRow.querySelector('[data-slot="status-badge"]')?.textContent).toBe("Shared");
     });
   });
 

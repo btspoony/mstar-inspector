@@ -247,16 +247,6 @@ export function BotDetailPage({ boot, botId }: { boot: SpaBoot; botId: string })
             <TabsTrigger value="overview">{t(locale, "botDetail.tab.overview")}</TabsTrigger>
             <TabsTrigger value="config">{t(locale, "botDetail.tab.config")}</TabsTrigger>
           </TabsList>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => setTab(tab === "overview" ? "config" : "overview")}
-          >
-            {tab === "overview"
-              ? t(locale, "botDetail.goToConfig")
-              : t(locale, "botDetail.backToOverview")}
-          </Button>
         </div>
         <TabsContent value="overview" forceMount className="pt-4">
           {overviewGrid}

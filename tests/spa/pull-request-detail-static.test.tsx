@@ -270,8 +270,8 @@ describe("pull request detail data plane (pure helpers)", () => {
     );
     expect(classLines).toEqual([
       "needs fixes",
-      `needs fixes · ${t("en", "pullRequests.severityNit")} 1`,
-      `needs fixes · ${t("en", "pullRequests.severityMustFix")} 1 · ${t("en", "pullRequests.severityShouldFix")} 2 · ${t("en", "pullRequests.severityOther")} 9`,
+      `needs fixes ${t("en", "pullRequests.severityNit")} 1`,
+      `needs fixes ${t("en", "pullRequests.severityMustFix")} 1 ${t("en", "pullRequests.severityShouldFix")} 2 ${t("en", "pullRequests.severityOther")} 9`,
     ]);
     const legacyFinding = parseRecordPage("findings", {
       items: [{ ...FINDINGS[0], review_round: 1.5 }],
@@ -854,12 +854,13 @@ describe("pull request detail face (static SSR)", () => {
       summaryText: container.querySelector('[data-slot="verdict-summary"]')?.textContent ?? "",
       badges: container.querySelectorAll('[role="tabpanel"] [data-slot="status-badge"]').length,
       head: reviewHead(container, 1),
+      meta: container.querySelector('[data-slot="review-meta"]')?.textContent ?? "",
       counts: container.querySelector('[data-slot="review-counts"]')?.textContent ?? null,
     }));
     expect(read.summaryText).toContain(t("en", "pullRequests.noVerdict"));
     expect(read.badges).toBe(0);
-    expect(read.head).toContain("openrouter");
     expect(read.head).not.toContain(" · ");
+    expect(read.meta).toContain("openrouter");
     expect(read.counts).toBeNull();
   });
 
@@ -908,8 +909,9 @@ describe("pull request detail face (static SSR)", () => {
       rows: [...container.querySelectorAll('[data-slot="review-head"]')].map((head) => {
         const row = head.closest("li")!;
         return {
-          lines: row.querySelectorAll('[data-slot="review-head"], [data-slot="review-counts"]').length,
+          lines: row.querySelectorAll('[data-slot="review-head"], [data-slot="review-meta"]').length,
           head: head.textContent ?? "",
+          meta: row.querySelector('[data-slot="review-meta"]')?.textContent ?? "",
           counts: row.querySelector('[data-slot="review-counts"]')?.textContent ?? null,
           timeInHead: head.textContent?.includes(formatRelativeTime("2026-11-01 09:00:00", "en")) ?? false,
           time: row.querySelector('[data-slot="review-time"]')?.textContent ?? null,
@@ -939,6 +941,7 @@ describe("pull request detail face (static SSR)", () => {
       bodies: [...container.querySelectorAll('[role="tabpanel"] p[id]')].map((body) => body.textContent ?? ""),
       latestHead: reviewHead(container, 2),
       olderHead: reviewHead(container, 1),
+      metas: [...container.querySelectorAll('[data-slot="review-meta"]')].map((node) => node.textContent ?? ""),
     }));
     expect(read.selected).toEqual([false, true, false]);
     expect(read.rows).toHaveLength(3);
@@ -949,8 +952,8 @@ describe("pull request detail face (static SSR)", () => {
       t("en", "pullRequests.reviewRound", { round: 1 }),
     ]);
     expect(read.rows.map((row) => row.counts)).toEqual([
-      `ship it · ${t("en", "pullRequests.severityMustFix")} 2 · ${t("en", "pullRequests.severityNit")} 1`,
-      `ship it · ${t("en", "pullRequests.severityNit")} 1`,
+      `ship it ${t("en", "pullRequests.severityMustFix")} 2 ${t("en", "pullRequests.severityNit")} 1`,
+      `ship it ${t("en", "pullRequests.severityNit")} 1`,
       "ship it",
     ]);
     expect(read.rows.map((row) => row.time)).toEqual([
@@ -993,11 +996,12 @@ describe("pull request detail face (static SSR)", () => {
     ).toEqual([{ text: durationText("zh_CN"), title: null, labels: 1 }]);
     expect(read.foldControls).toBe(0);
     expect(read.bodies).toEqual([]);
-    expect(read.latestHead).toContain(
+    expect(read.latestHead).toContain(t("en", "pullRequests.reviewRound", { round: 2 }));
+    expect(read.metas[0]).toContain(
       t("en", "pullRequests.reviewMeta", { model: "kimi-for-coding", provider: "openrouter" }),
     );
-    expect(read.olderHead).toContain("kimi-for-coding");
-    expect(read.olderHead).not.toContain(" · ");
+    expect(read.metas[1]).toContain("kimi-for-coding");
+    expect((read.metas[1] ?? "").split("kimi-for-coding").length - 1).toBe(1);
     expect(markup).not.toContain("Everything the last round asked for is in.");
     expect(markup).not.toContain(t("en", "pullRequests.noReviews"));
   });
@@ -1047,13 +1051,13 @@ describe("pull request detail face (static SSR)", () => {
     );
     const otherLabel = t("en", "pullRequests.severityOther");
     expect(read).toEqual([
-      { text: `comment · ${otherLabel} 3`, severities: [CATCH_ALL_SEVERITY] },
+      { text: `comment ${otherLabel} 3`, severities: [CATCH_ALL_SEVERITY] },
       {
-        text: `ship it · ${t("en", "pullRequests.severityMustFix")} 1 · ${otherLabel} 2`,
+        text: `ship it ${t("en", "pullRequests.severityMustFix")} 1 ${otherLabel} 2`,
         severities: ["must-fix", CATCH_ALL_SEVERITY],
       },
       {
-        text: `ship it · ${t("en", "pullRequests.severityMustFix")} 2 · ${t("en", "pullRequests.severityShouldFix")} 3 · ${t("en", "pullRequests.severityNit")} 1`,
+        text: `ship it ${t("en", "pullRequests.severityMustFix")} 2 ${t("en", "pullRequests.severityShouldFix")} 3 ${t("en", "pullRequests.severityNit")} 1`,
         severities: ["must-fix", "should-fix", "nit"],
       },
     ]);

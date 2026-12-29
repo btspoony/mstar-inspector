@@ -165,7 +165,7 @@ describe("CP1 Past Due badge and blocked modal face", () => {
     test(`Past Due hero badge replaces Active and modal shows blocked title with Manage CTA (${locale})`, async () => {
       const view = await mountPage({ locale, pastDue: true });
       try {
-        const hero = view.node.querySelector('[data-slot="plan-usage-hero"]');
+        const hero = view.node.querySelector('[data-region="plan-usage-hero"]');
         expect(hero).not.toBeNull();
         const badge = hero!.querySelector('[data-slot="status-badge"]');
         expect(badge?.textContent?.trim()).toBe(t(locale, "workspace.billingStatusPastDue"));

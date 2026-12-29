@@ -801,10 +801,12 @@ tokens. Carve-outs keep the rule honest:
   `#1e2e45`, light `#e3ddd0`.
 
 Container grammar (Goal Contract §3.3): unframed Atelier hairline sections are
-the default for top-level groups and settings rows; `1px solid border-subtle`
-(or `border-default` for emphasis) on `surface-card` is reserved for data
-charts, code wells, summary cards, dialogs and onboarding cards — never stacked
-two or three bordered frames deep.
+the default for top-level groups; settings pages are the exception — every
+logical settings group renders inside one `SettingsCard` (`surface-card` +
+`1px solid border-subtle` + container radius, see [SettingsCard](#settingscard)),
+stacked at `spacing-4`. Bordered frames are also used for data charts, code
+wells, summary cards, dialogs and onboarding cards — never stacked two or three
+bordered frames deep.
 
 `surface-scrim` is not a plane but the veil under an overlay: a midnight navy veil
 (`#0b1524ad`) in dark and a midnight-navy-tinted veil (`#13233a52`) in light. It is one
@@ -1147,6 +1149,41 @@ a width-only border would paint the hairline in the text colour. Tier wrappers
 (`SectionCard`) vary the hairline strength (emphasis vs standard) rather than
 the elevation, and never invent a third radius.
 
+### SettingsCard
+
+`SettingsCard` (`src/design-system/patterns/settings-card.tsx`, exported from
+`@design-system`) is the unified `.pn` settings surface shared by every
+workspace settings tab and single-repository settings:
+`surface-card` fill, 1px `border-subtle` hairline (danger tone:
+`tone-danger-border` with a danger-tinted header band and danger title), and
+container radius. The header band is `px-5 py-3.5` with a bottom hairline and
+carries the title (`label-14` semibold), an optional subtitle (`label-12` in
+`text-muted`), an optional inline badge and an optional trailing action. The
+body is `px-5 py-4` (`max-sm:px-3.5 max-sm:py-3.5`) or `p-0` when `flush` for
+edge-to-edge `DataTable` / `SettingsRow` lists; `SettingsRow` rows keep their
+own `px-5 py-3.5` inset and bottom hairline, and a `DataTable` inside a flush
+card drops its own border and radius (`bare`). A settings page never mixes
+`FlowSection`, `GroupCard`/`ListRow` and `SettingsCard`: each logical group is
+one `SettingsCard` stacked at `gap-4`.
+
+### ReviewHistoryRow
+
+A PR-detail review-history `<li>` uses `px-4 py-3.5` padding and two lines. Line
+1 holds the round chip, the verdict `StatusBadge` and the severity counts in a
+`gap-x-2` flex row — counts are never glued with `·`. Line 2 holds the commit
+SHA link, the deduplicated model attribution (strip a synthetic `b<N>-` prefix
+and collapse equal model/provider pairs) and the duration, separated by `·`.
+The right side holds the score chip and a right-aligned relative timestamp
+(`text-right`; no fixed width and no centering).
+
+### Inline Shared badge
+
+Shared bots carry one soft accent `StatusBadge` (`tone="accent"
+strength="soft"`, label `共享` / `Shared`) inline beside the bot name on the bot
+list and the per-bot efficiency table. There is no `Sharing` column, no raw
+`bot_scope` line and no `Not shared` tag; archived and lock badges sit inline
+beside the name.
+
 ### List page
 
 `PageHeader` carries the page title. Descriptions are Default-Omit: a
@@ -1178,7 +1215,8 @@ context, not a shipped component.
 
 ### Settings-row page
 
-`PageHeader` plus tabs or sections. Simple scalar values use `SettingsRow`;
+`PageHeader` plus tabs or sections; every logical group renders inside a
+`SettingsCard`. Simple scalar values use `SettingsRow`;
 complex forms use one dirty-state primary `保存`/`Save` per section and viewport
 with `取消`/`Cancel`, disabled until the draft changes and preserving the draft
 on cancel or failed save. Allowed save-button values are exactly `保存`,
@@ -1202,7 +1240,7 @@ no hidden tab's reads.
   [Settings rows and commercial faces](#settings-rows-and-commercial-faces)).
   It shows no records.
 - **Billing** (`WorkspaceBillingTab`) is the lazy records tab: exactly two
-  GroupCards — Credit lots, then Credit ledger — each a `LongListPagination`
+  SettingsCards — Credit lots, then Credit ledger — each a `LongListPagination`
   load-more list over a keyset route. Lots carry a status filter and a status
   `StatusBadge`; ledger rows follow [Ledger rows](#ledger-rows); both follow
   [Long lists and pagination](#long-lists-and-pagination).
@@ -1237,7 +1275,8 @@ exists to prevent; a page whose shape genuinely differs is reported, not
 absorbed by a page-specific prop.
 
 **The fixed type scale** — `heading-24` (page title), `heading-16` (section
-and card titles), `label-12` (uppercase muted labels, table headers); no
+and card titles; `SettingsCard` headers use `label-14` semibold for the dense
+settings surface), `label-12` (uppercase muted labels, table headers); no
 other step, and none smaller.
 
 **The three spacing steps** — `spacing-6` (24px) between a page's blocks,
@@ -1447,10 +1486,13 @@ directly with their own dirty state and save/cancel controls; they do not use
 
 The commercial surfaces share the existing vocabulary and add no tokens:
 
-- **Members seat chip** — a `label-12`, `tabular-nums`, neutral pill beside the
-  page title reads only accepted members, and shows `count / limit` only for a
-  positive SaaS member limit; self-hosted and unlimited plans read as the count
-  alone. It never carries a plan badge or review count.
+- **Members seat chip** — a `label-12`, `tabular-nums`, neutral pill in the
+  Members card header badge slot reads only accepted members, and shows
+  `count / limit` only for a positive SaaS member limit; self-hosted and
+  unlimited plans read as the count alone. It never carries a plan badge or
+  review count. The Members and Pending invitations cards are flush
+  `SettingsCard` + `DataTable` surfaces; the invite action sits in the Members
+  card header action slot.
 - **Settings tabs** — the page-level line tab (`heading-16` triggers) carries
   Plan & Usage, Billing and Configuration; the set follows the live membership
   plan, never the plan display name. `?tab=` names the active tab; a click
@@ -1461,9 +1503,9 @@ The commercial surfaces share the existing vocabulary and add no tokens:
   therefore always open the tab the address names. A tab mounts on its first
   selection and stays mounted.
 - **Plan & Usage** — `WorkspacePlanUsage` is one adaptive view inside the
-  first settings tab, not separate card stacks. Group cards carry the plan
-  hero/status, allowance progress, shared/own breakdown and the subscription
-  controls; records are the Billing tab's. Exceptions (`past_due`,
+  first settings tab, not separate card stacks. `SettingsCard` blocks carry the
+  plan hero/status, allowance progress, shared/own breakdown and the
+  subscription controls; records are the Billing tab's. Exceptions (`past_due`,
   `cancelAtPeriodEnd`, exhausted allowance and reserved Credits) are inline
   Notices or notes that never require expansion; the accounting help is a
   non-modal tooltip opening on hover/focus/click and closing on Escape, blur or
@@ -1473,7 +1515,7 @@ The commercial surfaces share the existing vocabulary and add no tokens:
   a raw enum value; strategy and status labels resolve through typed
   dictionary-key maps.
 - **Billing** — `WorkspaceBillingTab` is a SaaS tab for every plan except
-  `unlimited`. Two GroupCards in a fixed order: Credit lots (an All / Active /
+  `unlimited`. Two SettingsCards in a fixed order: Credit lots (an All / Active /
   Expired-or-depleted filter as `aria-pressed` header buttons, lot rows per
   [Ledger rows](#ledger-rows)) and Credit ledger. Each list pages through
   `LongListPagination` load-more; a failed load keeps its rows, announces the

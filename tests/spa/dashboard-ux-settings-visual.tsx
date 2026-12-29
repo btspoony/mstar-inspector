@@ -670,7 +670,7 @@ export function scenarioDomReady(config: DashboardUxSettingsConfig): boolean {
     case "settings-plan":
       return (
         activePageTabText(doc) === t(locale, "workspace.tabPlanUsage") &&
-        doc.querySelector('[data-slot="plan-usage-hero"]') !== null
+        doc.querySelector('[data-region="plan-usage-hero"]') !== null
       );
     case "settings-review-policy": {
       const panel = doc.querySelector('[data-slot="workspace-review-policy"]');
@@ -680,7 +680,7 @@ export function scenarioDomReady(config: DashboardUxSettingsConfig): boolean {
       return (
         policyRows === 5 &&
         summaryRows === 6 &&
-        panel.querySelector('[data-slot="workspace-behavior-policy"]') !== null
+        panel.querySelectorAll('section[data-slot="settings-card"]').length === 3
       );
     }
     case "settings-mcp": {

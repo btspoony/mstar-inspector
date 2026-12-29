@@ -285,13 +285,10 @@ describe("visual discipline guard", () => {
     expect(violations, `visual discipline violations:\n${message}`).toEqual([]);
   });
 
-  test("WorkspaceMcpTokensRow renders on FlowSection hairline planes without boxed surface-card sections", () => {
+  test("WorkspaceMcpTokensRow renders on unified SettingsCard surfaces", () => {
     const source = readFileSync(join(SPA_DIR, "pages/WorkspaceMcpTokensRow.tsx"), "utf8");
-    expect(source).toContain("<FlowSection");
-    const boxedClasses = [...source.matchAll(/className="([^"]*)"/g)]
-      .map((match) => match[1]!.split(/\s+/))
-      .filter((tokens) => tokens.includes("p-4"));
-    expect(boxedClasses).toEqual([]);
+    expect(source).toContain("<SettingsCard");
+    expect(source).not.toContain("<FlowSection");
   });
 
   test("ChainsSection uses p1 recessed chain items with inline SettingsRow editors and no tab shells", () => {

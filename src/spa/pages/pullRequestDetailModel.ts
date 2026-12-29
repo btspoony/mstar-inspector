@@ -259,14 +259,18 @@ export function verdictTone(verdict: string): ActivityTone {
  * provider. Takes the attribution fields alone: the paged rows and the head's
  * newest review share them, and nothing else here.
  */
+const SYNTHETIC_BOT_PREFIX = /^b\d+-/;
+
 export function reviewAttribution(
   locale: Locale,
   review: { model: string; provider: string },
 ): string {
-  if (review.provider === "") return review.model;
-  if (review.model === "") return review.provider;
-  if (review.provider === review.model) return review.model;
-  return t(locale, "pullRequests.reviewMeta", { model: review.model, provider: review.provider });
+  const model = review.model.trim().replace(SYNTHETIC_BOT_PREFIX, "");
+  const provider = review.provider.trim().replace(SYNTHETIC_BOT_PREFIX, "");
+  if (provider === "") return model;
+  if (model === "") return provider;
+  if (provider === model) return model;
+  return t(locale, "pullRequests.reviewMeta", { model, provider });
 }
 
 /**

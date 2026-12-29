@@ -3,7 +3,7 @@ import { Button, StatusBadge, type StatusTone } from "@design-system";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
 import { fetchJson } from "../api";
 import type { SpaBoot } from "../boot";
-import { GroupCard, GroupCardBody, GroupCardHeader } from "../components/GroupCard";
+import { SettingsCard } from "@design-system";
 import { LongListPagination } from "../components/LongListPagination";
 import { apiBase } from "../workspace-base";
 import {
@@ -169,40 +169,40 @@ function LotsGroupCard({
   }, [filter]);
 
   return (
-    <GroupCard aria-label={t(locale, "workspace.billingLotsHeading")}>
-      <GroupCardHeader
-        title={t(locale, "workspace.billingLotsHeading")}
-        actions={
-          <div
-            role="group"
-            aria-label={t(locale, "workspace.billingLotsFilterLabel")}
-            className="inline-flex flex-wrap items-center overflow-hidden rounded-md border border-(--border-default) bg-(--surface-recessed)"
-          >
-            {LOTS_FILTERS.map((value) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={filter === value}
-                data-filter={value}
-                className="border-r border-(--border-subtle) px-2.5 py-1 text-xs text-(--text-muted) last:border-r-0 aria-pressed:bg-(--surface-raised) aria-pressed:font-medium aria-pressed:text-(--text-primary) hover:text-(--text-primary)"
-                onClick={() => {
-                  if (filter === value) return;
-                  setItems([]);
-                  setNextCursor(null);
-                  setError(null);
-                  setLoading(true);
-                  setLoadingMore(false);
-                  setFilter(value);
-                }}
-              >
-                {t(locale, FILTER_COPY[value])}
-              </button>
-            ))}
-          </div>
-        }
-      />
-      <GroupCardBody>
-        <div className="flex flex-col gap-(--spacing-3)">
+    <SettingsCard
+      dataRegion="billing-lots"
+      ariaLabel={t(locale, "workspace.billingLotsHeading")}
+      title={t(locale, "workspace.billingLotsHeading")}
+      action={
+        <div
+          role="group"
+          aria-label={t(locale, "workspace.billingLotsFilterLabel")}
+          className="inline-flex flex-wrap items-center overflow-hidden rounded-md border border-(--border-default) bg-(--surface-recessed)"
+        >
+          {LOTS_FILTERS.map((value) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={filter === value}
+              data-filter={value}
+              className="border-r border-(--border-subtle) px-2.5 py-1 text-xs text-(--text-muted) last:border-r-0 aria-pressed:bg-(--surface-raised) aria-pressed:font-medium aria-pressed:text-(--text-primary) hover:text-(--text-primary)"
+              onClick={() => {
+                if (filter === value) return;
+                setItems([]);
+                setNextCursor(null);
+                setError(null);
+                setLoading(true);
+                setLoadingMore(false);
+                setFilter(value);
+              }}
+            >
+              {t(locale, FILTER_COPY[value])}
+            </button>
+          ))}
+        </div>
+      }
+    >
+      <div className="flex flex-col gap-(--spacing-3)">
           {pendingFreeGrant !== null ? (
             <div
               data-slot="pending-free-grant"
@@ -282,9 +282,8 @@ function LotsGroupCard({
             }
             ariaLabel={t(locale, "workspace.billingLotsNavLabel")}
           />
-        </div>
-      </GroupCardBody>
-    </GroupCard>
+      </div>
+    </SettingsCard>
   );
 }
 
@@ -330,9 +329,11 @@ function LedgerGroupCard({ locale }: { locale: Locale }) {
   }, []);
 
   return (
-    <GroupCard aria-label={t(locale, "workspace.billingLedgerHeading")}>
-      <GroupCardHeader title={t(locale, "workspace.billingLedgerHeading")} />
-      <GroupCardBody>
+    <SettingsCard
+      dataRegion="billing-ledger"
+      ariaLabel={t(locale, "workspace.billingLedgerHeading")}
+      title={t(locale, "workspace.billingLedgerHeading")}
+    >
         {items.length > 0 ? (
           <div className="hidden grid-cols-12 items-center gap-2 border-b border-(--border-subtle) pb-2 text-xs font-medium text-(--text-faint) sm:grid">
             <span className="col-span-4">{t(locale, "workspace.billingColumnType")}</span>
@@ -404,8 +405,7 @@ function LedgerGroupCard({ locale }: { locale: Locale }) {
             </p>
           }
           ariaLabel={t(locale, "workspace.billingLedgerNavLabel")}
-        />
-      </GroupCardBody>
-    </GroupCard>
+          />
+    </SettingsCard>
   );
 }

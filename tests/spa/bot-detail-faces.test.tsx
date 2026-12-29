@@ -491,7 +491,7 @@ describe("the overview default chain row", () => {
     }
   });
 
-  test("owner tab bar uses line tabs with go-to-config right-aligned in the header row and a 2-column overview grid", async () => {
+  test("owner tab bar uses line tabs with no extra config toggle button and a 2-column overview grid", async () => {
     const face = await mountBot(botPayload(), { openConfig: false });
     try {
       const pathname = face.win.location.pathname;
@@ -521,13 +521,12 @@ describe("the overview default chain row", () => {
         t("en", "bots.fieldCapability"),
       ]);
 
-      const goToConfig = [...tabHeader.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "botDetail.goToConfig"),
-      );
-      expect(goToConfig).toBeDefined();
-      expect(overviewPanel.contains(goToConfig!)).toBe(false);
-      await act(async () => goToConfig!.click());
-      for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
+      expect(
+        [...tabHeader.querySelectorAll("button")].find(
+          (button) => button.textContent === t("en", "botDetail.goToConfig"),
+        ),
+      ).toBeUndefined();
+      await openConfigTab(face.win, face.container as unknown as Element);
 
       const tabs = [...face.container.querySelectorAll('[role="tab"]')];
       const overviewTab = tabs.find((tab) => tab.textContent === t("en", "botDetail.tab.overview"));
@@ -539,11 +538,28 @@ describe("the overview default chain row", () => {
       expect(face.win.location.pathname).toBe(pathname);
       expect(face.container.querySelector('[data-slot="bot-default-chain"] button')).toBeNull();
 
-      const backToOverview = [...tabHeader.querySelectorAll("button")].find(
-        (button) => button.textContent === t("en", "botDetail.backToOverview"),
-      );
-      expect(backToOverview).toBeDefined();
-      await act(async () => backToOverview!.click());
+      expect(
+        [...tabHeader.querySelectorAll("button")].find(
+          (button) => button.textContent === t("en", "botDetail.backToOverview"),
+        ),
+      ).toBeUndefined();
+      const overviewTabButton = [...tabHeader.querySelectorAll('[role="tab"]')].find(
+        (tab) => tab.textContent === t("en", "botDetail.tab.overview"),
+      ) as unknown as HTMLElement;
+      const pointer = (type: string) =>
+        new face.win.PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+      const mouse = (type: string) =>
+        new face.win.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+      const events = [
+        pointer("pointerdown"),
+        mouse("mousedown"),
+        pointer("pointerup"),
+        mouse("mouseup"),
+        mouse("click"),
+      ] as unknown as Event[];
+      await act(async () => {
+        for (const event of events) overviewTabButton.dispatchEvent(event);
+      });
       for (let flush = 0; flush < 4; flush += 1) await act(async () => {});
       expect(overviewTab?.getAttribute("data-state")).toBe("active");
       expect(face.win.location.pathname).toBe(pathname);

@@ -256,6 +256,110 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
               for (const unmatched of unmatchedRequests) {
                 failures.push(`${label}: unmatched fixture request ${unmatched}`);
               }
+              const falsifierProblems = await page.evaluate((view) => {
+                const problems: string[] = [];
+                const isSettings = view.startsWith("settings-") || view === "repo-settings";
+                if (isSettings) {
+                  const probe = document.createElement("div");
+                  probe.style.backgroundColor = "var(--surface-card)";
+                  document.body.appendChild(probe);
+                  const cardBg = getComputedStyle(probe).backgroundColor;
+                  probe.remove();
+                  const cards = Array.from(
+                    document.querySelectorAll<HTMLElement>('section[data-slot="settings-card"]'),
+                  );
+                  if (cards.length === 0) problems.push(`${view}: no settings-card`);
+                  for (const card of cards) {
+                    const style = getComputedStyle(card);
+                    if (style.backgroundColor !== cardBg) {
+                      problems.push(`${view}: settings-card bg ${style.backgroundColor} != ${cardBg}`);
+                    }
+                    if (style.borderTopWidth !== "1px") {
+                      problems.push(`${view}: settings-card border ${style.borderTopWidth}`);
+                    }
+                    if (parseFloat(style.borderRadius) <= 0) {
+                      problems.push(`${view}: settings-card radius ${style.borderRadius}`);
+                    }
+                  }
+                  if (document.querySelector('[data-slot="flow-section"]')) {
+                    problems.push(`${view}: flow-section present`);
+                  }
+                  for (const row of Array.from(
+                    document.querySelectorAll<HTMLElement>(
+                      '[data-slot="settings-row"], [data-slot="repo-config-row"]',
+                    ),
+                  )) {
+                    if (row.closest('section[data-slot="settings-card"]') === null) {
+                      problems.push(`${view}: naked row`);
+                    }
+                  }
+                  const expectedCounts: Record<string, number> = {
+                    "settings-review-policy": 3,
+                    "settings-mcp": 3,
+                    "settings-general": 2,
+                    "repo-settings": 3,
+                  };
+                  if (
+                    expectedCounts[view] !== undefined &&
+                    cards.length !== expectedCounts[view]
+                  ) {
+                    problems.push(
+                      `${view}: expected ${expectedCounts[view]} settings-card, got ${cards.length}`,
+                    );
+                  }
+                  if (view === "settings-members") {
+                    const firstTable = document.querySelector(
+                      'section[data-slot="settings-card"] table tbody',
+                    );
+                    const roleLefts = Array.from(firstTable?.querySelectorAll("tr") ?? []).map(
+                      (tr) => tr.querySelectorAll("td")[1]?.getBoundingClientRect().left ?? NaN,
+                    );
+                    if (
+                      roleLefts.length === 0 ||
+                      roleLefts.some((left) => Math.abs(left - roleLefts[0]!) > 0.5)
+                    ) {
+                      problems.push(`${view}: role column misaligned ${roleLefts.join(",")}`);
+                    }
+                    if (
+                      document.querySelector(
+                        '[data-slot="settings-card-header"] [data-slot="seat-chip"]',
+                      ) === null
+                    ) {
+                      problems.push(`${view}: seat chip not in card header`);
+                    }
+                    if (
+                      document.querySelector(
+                        '[data-slot="settings-card-header"] [data-slot="members-invite-trigger"]',
+                      ) === null
+                    ) {
+                      problems.push(`${view}: invite not in card header`);
+                    }
+                  }
+                }
+                if (view === "bots") {
+                  const headers = Array.from(document.querySelectorAll("thead th")).map((th) =>
+                    (th.textContent ?? "").trim(),
+                  );
+                  if (headers.some((header) => /共享状态|Sharing/i.test(header))) {
+                    problems.push("bots: Sharing column present");
+                  }
+                  const firstCellBadges = Array.from(document.querySelectorAll("tbody tr")).filter(
+                    (tr) => tr.querySelector('td [data-slot="status-badge"]') !== null,
+                  ).length;
+                  if (firstCellBadges === 0) problems.push("bots: no inline badge in name cell");
+                }
+                if (view === "bot-detail") {
+                  const header = document.querySelector('[data-slot="bot-detail-tab-header"]');
+                  const buttons = Array.from(header?.querySelectorAll("button") ?? []).filter(
+                    (button) => button.getAttribute("role") !== "tab",
+                  );
+                  if (buttons.length > 0) {
+                    problems.push(`bot-detail: extra header buttons ${buttons.length}`);
+                  }
+                }
+                return problems;
+              }, entry.view);
+              for (const problem of falsifierProblems) failures.push(`${label}: ${problem}`);
               summary.measuredCells += 1;
               summary.totalProbes += measure.containerOverflows.length;
               summary.maxDocumentOverflow = Math.max(summary.maxDocumentOverflow, measure.documentOverflow);

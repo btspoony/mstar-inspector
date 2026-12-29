@@ -129,9 +129,9 @@ describe("atelier-u1 visual scenarios and product DOM", () => {
             (tab) => tab.getAttribute("aria-selected") === "true",
           );
           expect(selectedTab?.textContent).toBe(t("en", "workspace.tabMembers"));
-          const memberRows = [...document.querySelectorAll('[data-slot="list-row"]')].map(
-            (el) => el.textContent ?? "",
-          );
+          const memberRows = [
+            ...(document.querySelector('section[data-slot="settings-card"] tbody')?.querySelectorAll("tr") ?? []),
+          ].map((el) => el.textContent ?? "");
           expect(memberRows.length).toBe(4);
           for (const login of ["synth-dana", "synth-lee", "synth-morgan", "synth-rin"]) {
             expect(memberRows.some((text) => text.includes(login))).toBe(true);

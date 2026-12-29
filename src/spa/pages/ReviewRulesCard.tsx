@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { t, type DictionaryKey, type Locale } from "../../i18n";
-import { Button, StatusBadge } from "@design-system";
+import { Button, SettingsCard, StatusBadge } from "@design-system";
 import { ApiError, fetchJson, putJson } from "../api";
 import { SettingsRow, type SettingsRowSaveResult } from "../components/SettingsRow";
 import { SearchableCombobox } from "../components/SearchableCombobox";
@@ -661,39 +661,30 @@ export function ReviewRulesCard({
   ];
 
   return (
-    <section
-      data-slot="review-rules-card"
-      data-mode={mode}
-      aria-labelledby={`${idPrefix}-heading`}
-      className="flex flex-col gap-3 border-b border-(--border-subtle) pt-3 pb-0"
-    >
-      <div className="flex min-w-0 flex-col gap-1">
-        <h2
-          id={`${idPrefix}-heading`}
-          className="text-sm font-semibold text-(--text-primary)"
-        >
-          {t(locale, "reviewRules.heading")}
-        </h2>
-        <p className="max-w-2xl text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) text-(--text-muted)">
-          {t(
-            locale,
-            mode === "workspace"
-              ? "reviewRules.descriptionWorkspace"
-              : "reviewRules.descriptionRepository",
-          )}
-        </p>
-      </div>
+    <div data-slot="review-rules-card" data-mode={mode}>
+      <SettingsCard
+        ariaLabelledby={`${idPrefix}-heading`}
+        title={<span id={`${idPrefix}-heading`}>{t(locale, "reviewRules.heading")}</span>}
+        subtitle={t(
+          locale,
+          mode === "workspace"
+            ? "reviewRules.descriptionWorkspace"
+            : "reviewRules.descriptionRepository",
+        )}
+        flush
+      >
       {!canManage ? (
-        <p className="rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) px-4 py-3 text-sm text-(--tone-warn-fg)">
-          {t(locale, "reviewRules.readOnlyNotice")}
-        </p>
-      ) : null}
-      {!canManage ? null : phase === "loading" ? (
-        <p role="status" className="text-xs text-(--text-muted)">
+        <div className="px-5 py-4">
+          <p className="rounded-sm border border-(--tone-warn-border) bg-(--tone-warn-bg) px-4 py-3 text-sm text-(--tone-warn-fg)">
+            {t(locale, "reviewRules.readOnlyNotice")}
+          </p>
+        </div>
+      ) : phase === "loading" ? (
+        <p role="status" className="px-5 py-4 text-xs text-(--text-muted)">
           {t(locale, "reviewRules.loading")}
         </p>
       ) : phase === "error" ? (
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 px-5 py-4">
           <p role="alert" className="text-xs text-(--tone-danger-fg)">
             {t(locale, "reviewRules.loadFailed")}
           </p>
@@ -773,6 +764,7 @@ export function ReviewRulesCard({
           })}
         </div>
       ) : null}
-    </section>
+      </SettingsCard>
+    </div>
   );
 }

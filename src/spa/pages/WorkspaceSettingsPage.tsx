@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { t, type Locale } from "../../i18n";
 import { PageHeader } from "@/components/PageHeader";
-import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from "@design-system";
+import { Button, SettingsCard, Tabs, TabsContent, TabsList, TabsTrigger } from "@design-system";
 import { ApiError, fetchJson, putJson } from "../api";
 import type { SpaBoot } from "../boot";
 import { SearchableCombobox } from "../components/SearchableCombobox";
@@ -464,31 +464,23 @@ function WorkspaceReviewPolicyPanel({
           {retryButton}
         </div>
       ) : null}
-      {payload !== null ? (
-        <WorkspaceDefaultsTab
-          locale={locale}
-          payload={payload}
-          canManage={canManage}
-          onReload={reloadDefaults}
-        />
-      ) : !loadFailed ? (
+      <WorkspaceDefaultsTab
+        locale={locale}
+        payload={payload}
+        canManage={canManage}
+        onReload={reloadDefaults}
+        behavior={
+          <>
+            <WorkspaceBotPrPolicyRow locale={locale} workspaceRef={workspaceRef} />
+            <WorkspaceRerunBadgeRow locale={locale} workspaceRef={workspaceRef} />
+          </>
+        }
+      />
+      {payload === null && !loadFailed ? (
         <p role="status" className="text-xs text-(--text-muted)">
           {t(locale, "settingsRow.loading")}
         </p>
       ) : null}
-      <section
-        data-slot="workspace-behavior-policy"
-        aria-label={t(locale, "workspace.reviewPolicyGroupBehavior")}
-        className="flex flex-col"
-      >
-        <div className="pb-2">
-          <h2 className="text-sm font-semibold text-(--text-primary)">
-            {t(locale, "workspace.reviewPolicyGroupBehavior")}
-          </h2>
-        </div>
-        <WorkspaceBotPrPolicyRow locale={locale} workspaceRef={workspaceRef} />
-        <WorkspaceRerunBadgeRow locale={locale} workspaceRef={workspaceRef} />
-      </section>
     </div>
   );
 }
@@ -660,19 +652,33 @@ export function WorkspaceSettingsPage({ boot }: { boot: SpaBoot }) {
                     data-slot="workspace-configuration-rows"
                     className="flex flex-col"
                   >
-                    {isOwner ? <WorkspaceNameCard locale={boot.locale} storedName={membership.name} /> : null}
+                    {isOwner ? (
+                      <SettingsCard
+                        title={t(boot.locale, "workspace.infoHeading")}
+                        flush
+                      >
+                        <WorkspaceNameCard locale={boot.locale} storedName={membership.name} />
+                      </SettingsCard>
+                    ) : null}
                   </section>
                   {isOwner ? (
                     <section
                       data-slot="workspace-danger-zone"
-                      aria-label={t(boot.locale, "workspace.deleteHeading")}
+                      aria-label={t(boot.locale, "workspace.dangerHeading")}
                       className="flex flex-col"
                     >
-                      <WorkspaceDeleteCard
-                        locale={boot.locale}
-                        role={membership.role}
-                        workspaceName={membership.name}
-                      />
+                      <SettingsCard
+                        tone="danger"
+                        title={t(boot.locale, "workspace.dangerHeading")}
+                        subtitle={t(boot.locale, "workspace.dangerSubtitle")}
+                        flush
+                      >
+                        <WorkspaceDeleteCard
+                          locale={boot.locale}
+                          role={membership.role}
+                          workspaceName={membership.name}
+                        />
+                      </SettingsCard>
                     </section>
                   ) : (
                     <p className="text-sm text-(--text-muted)">

@@ -357,6 +357,62 @@ test.skipIf(CHROME_EXECUTABLE === null && !process.env.CI)(
               }, expectedInsights);
 
               const { measure, insights } = measured;
+              if (entry.view === "pr-detail") {
+                const prProblems = await page.evaluate(async () => {
+                  const problems: string[] = [];
+                  const text = document.body.textContent ?? "";
+                  if (/Scoring V2/.test(text)) problems.push("Scoring V2 present");
+                  if (
+                    document.querySelector('[data-slot="score-gate-value"]') !== null &&
+                    !/四维评分卡|4-Dimension Scorecard/.test(text)
+                  ) {
+                    problems.push("scorecard title missing");
+                  }
+                  const reviewsTab = Array.from(
+                    document.querySelectorAll<HTMLElement>('[role="tab"]'),
+                  ).find((tab) => /Reviews|审查/.test(tab.textContent ?? ""));
+                  if (reviewsTab !== undefined) {
+                    const pointer = (type: string) =>
+                      new PointerEvent(type, { bubbles: true, cancelable: true, button: 0 });
+                    const mouse = (type: string) =>
+                      new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+                    for (const event of [
+                      pointer("pointerdown"),
+                      mouse("mousedown"),
+                      pointer("pointerup"),
+                      mouse("mouseup"),
+                      mouse("click"),
+                    ]) {
+                      reviewsTab.dispatchEvent(event);
+                    }
+                  }
+                  const settle = Promise.withResolvers<void>();
+                  setTimeout(settle.resolve, 250);
+                  await settle.promise;
+                  const rows = Array.from(document.querySelectorAll("li")).filter(
+                    (li) => li.querySelector('[data-slot="review-head"]') !== null,
+                  );
+                  if (rows.length === 0) problems.push("no review rows");
+                  for (const row of rows) {
+                    const paddingLeft = parseFloat(getComputedStyle(row).paddingLeft);
+                    if (paddingLeft < 16) problems.push(`review li padding-left=${paddingLeft}`);
+                    const counts = row.querySelector('[data-slot="review-counts"]');
+                    const children = Array.from(counts?.children ?? []);
+                    for (let i = 1; i < children.length; i += 1) {
+                      const prev = children[i - 1]!.getBoundingClientRect();
+                      const cur = children[i]!.getBoundingClientRect();
+                      const gap = cur.left - prev.right;
+                      if (Math.abs(gap - 8) > 1.5) problems.push(`counts gap=${gap}`);
+                    }
+                    const time = row.querySelector('[data-slot="review-time"]');
+                    if (time && getComputedStyle(time).textAlign !== "right") {
+                      problems.push(`time align=${getComputedStyle(time).textAlign}`);
+                    }
+                  }
+                  return problems;
+                });
+                for (const problem of prProblems) failures.push(`${label}: ${problem}`);
+              }
               summary.measuredCells += 1;
               summary.totalProbes += measure.containerOverflows.length;
               summary.maxDocumentOverflow = Math.max(summary.maxDocumentOverflow, measure.documentOverflow);
