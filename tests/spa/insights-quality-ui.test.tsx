@@ -625,7 +625,7 @@ describe("Task 4 quality filters and tables", () => {
       expect(tabs.map((tab) => tab.textContent)).toEqual(["审查趋势", "质量与热点", "用量与费用"]);
       expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
       for (const tab of tabs) {
-        expect(tab.className).toContain("text-sm");
+        expect(tab.className).toContain("text-(length:--typo-label-13-size)");
         expect(tab.className).toContain("after:bg-(--tone-accent-fg)");
         expect(tab.className).not.toContain("heading-16");
         expect(tab.className).not.toContain("brand-mark-gold");

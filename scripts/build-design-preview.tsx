@@ -127,7 +127,7 @@ const FAMILIES: readonly { readonly kind: Specimen; readonly test: (name: string
   { kind: "radius", test: (name) => /(?:^|-)radius(?:-|$)/.test(name) },
   { kind: "spacing", test: (name) => name.startsWith("spacing-") },
   { kind: "padding", test: (name) => /(?:^|-)padding(?:-|$)/.test(name) },
-  { kind: "height", test: (name) => /^control-h-|^row-h-|(?:^|-)height(?:-|$)/.test(name) },
+  { kind: "height", test: (name) => /^control-h-|^row-h-|^tab-h$|(?:^|-)height(?:-|$)/.test(name) },
   { kind: "motion", test: (name) => name.startsWith("duration-") || name.startsWith("ease-") },
   { kind: "family", test: (name) => name.startsWith("font-") },
   { kind: "type", test: (name) => name.startsWith("typo-") },

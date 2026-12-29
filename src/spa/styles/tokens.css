@@ -57,12 +57,14 @@
 
   /* semantic · shared + dark */
   --control-h-xs: 24px;
-  --control-h-sm: 32px;
-  --control-h-md: 40px;
-  --row-h-compact: 38px;
-  --row-h-comfort: 48px;
-  --radius-control: 8px;
-  --radius-container: 12px;
+  --control-h-sm: 26px;
+  --control-h-md: 30px;
+  --control-h-lg: 38px;
+  --tab-h: 36px;
+  --row-h-compact: 34px;
+  --row-h-comfort: 40px;
+  --radius-control: 6px;
+  --radius-container: 10px;
   --radius-pill: 9999px;
   --spacing-1: 4px;
   --spacing-2: 8px;
@@ -98,11 +100,21 @@
   --typo-label-14-weight: 500;
   --typo-label-14-line: 1.4;
   --typo-label-14-tracking: 0;
+  --typo-label-13-family: var(--font-sans);
+  --typo-label-13-size: 13px;
+  --typo-label-13-weight: 500;
+  --typo-label-13-line: 1.4;
+  --typo-label-13-tracking: 0;
   --typo-label-12-family: var(--font-sans);
   --typo-label-12-size: 12px;
   --typo-label-12-weight: 500;
   --typo-label-12-line: 1.4;
   --typo-label-12-tracking: 0.01em;
+  --typo-label-11-family: var(--font-sans);
+  --typo-label-11-size: 11px;
+  --typo-label-11-weight: 500;
+  --typo-label-11-line: 1.35;
+  --typo-label-11-tracking: 0.01em;
   --typo-copy-16-family: var(--font-sans);
   --typo-copy-16-size: 16px;
   --typo-copy-16-weight: 400;
@@ -113,11 +125,21 @@
   --typo-copy-14-weight: 400;
   --typo-copy-14-line: 1.55;
   --typo-copy-14-tracking: 0;
+  --typo-copy-13-family: var(--font-sans);
+  --typo-copy-13-size: 13px;
+  --typo-copy-13-weight: 400;
+  --typo-copy-13-line: 1.5;
+  --typo-copy-13-tracking: 0;
   --typo-button-14-family: var(--font-sans);
   --typo-button-14-size: 14px;
   --typo-button-14-weight: 500;
   --typo-button-14-line: 1.4;
   --typo-button-14-tracking: 0;
+  --typo-button-13-family: var(--font-sans);
+  --typo-button-13-size: 13px;
+  --typo-button-13-weight: 500;
+  --typo-button-13-line: 1.4;
+  --typo-button-13-tracking: 0;
   --typo-button-12-family: var(--font-sans);
   --typo-button-12-size: 12px;
   --typo-button-12-weight: 500;
@@ -206,22 +228,24 @@
   --button-height-xs: var(--control-h-xs);
   --button-height-sm: var(--control-h-sm);
   --button-height-md: var(--control-h-md);
+  --button-height-lg: var(--control-h-lg);
   --button-padding-xs: 0 8px;
-  --button-padding-sm: 0 12px;
-  --button-padding-md: 0 14px;
+  --button-padding-sm: 0 9px;
+  --button-padding-md: 0 12px;
+  --button-padding-lg: 0 16px;
   --button-radius: var(--radius-control);
   --field-bg: var(--surface-page);
   --field-fg: var(--text-primary);
   --field-border: var(--border-default);
   --field-placeholder: var(--text-faint);
   --field-height: var(--control-h-md);
-  --field-padding: 0 12px;
+  --field-padding: 0 10px;
   --field-radius: var(--radius-control);
   --card-bg: var(--surface-card);
   --card-fg: var(--text-primary);
   --card-border: var(--border-default);
   --card-radius: var(--radius-container);
-  --card-padding: var(--spacing-6);
+  --card-padding: var(--spacing-4);
 }
 
 /* Stored manual choice — the only light face; unset stays dark. */

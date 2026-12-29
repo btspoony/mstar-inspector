@@ -1,7 +1,7 @@
 ---
-version: "0.8"
+version: "0.9"
 name: mstar-inspector Console
-description: "Dawn Brass v0.8 dual-theme design system for the mstar-inspector developer dashboard, aligned with inspector.mstar.page. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a deep recessed well plane (surface-recessed), solid slate and warm-stone hairlines, a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.8 retunes the surface ladder, opaque hairline ladder and six harmonious chart fills (all distinct from chart marks, >=4.01:1 on page/card/inset) while keeping the D14 26-survivor palette and the 131-token semantic layer (52 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse."
+description: "Dawn Brass v0.9 dual-theme design system for the mstar-inspector developer dashboard, aligned with inspector.mstar.page. Calm, authoritative, state through color + copy; a midnight navy surface ladder in dark (warm alabaster in light) carrying a deep recessed well plane (surface-recessed), solid slate and warm-stone hairlines, a twilight lavender accent, a pure monochrome primary CTA (ivory in dark, midnight navy in light), and brass reserved for the brand star mark, with focus reserved for links and keyboard focus. v0.8 retunes the surface ladder, opaque hairline ladder and six harmonious chart fills (all distinct from chart marks, >=4.01:1 on page/card/inset) while keeping the D14 26-survivor palette and the 131-token semantic layer (52 color tokens including per-theme brand-mark-navy / brand-mark-gold) that component and page code consume exclusively. Dark is the default theme — deterministic in every browser; the navbar theme toggle stores a manual choice (localStorage mstar.dashboard.theme, light|dark) and the stored choice wins; unset renders dark (the OS preference is not consulted); light is a first-class face, not a parity checkbox. Supersedes the earlier theme lock (2026-09-04, user instruction). Upstream direction: baseline reference → token source → generated stylesheet and fixture → this document; the document is raised onto the fixture, never the reverse. v0.9 compacts the control, row, tab and radius scale to the approved prototype and adds 13px/11px semantic typography roles."
 
 # Runtime default = dark. Top-level colors: mirrors themes.dark.colors so
 # {colors.X} component refs resolve to the console default. Light values
@@ -297,11 +297,29 @@ typography:
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
+  label-14:
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontSize: "14px"
+    fontWeight: "500"
+    lineHeight: "1.4"
+    letterSpacing: "0"
+  label-13:
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontSize: "13px"
+    fontWeight: "500"
+    lineHeight: "1.4"
+    letterSpacing: "0"
   label-12:
     fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "12px"
     fontWeight: "500"
     lineHeight: "1.4"
+    letterSpacing: "0.01em"
+  label-11:
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontSize: "11px"
+    fontWeight: "500"
+    lineHeight: "1.35"
     letterSpacing: "0.01em"
   copy-16:
     fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
@@ -315,9 +333,21 @@ typography:
     fontWeight: "400"
     lineHeight: "1.55"
     letterSpacing: "0"
+  copy-13:
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontSize: "13px"
+    fontWeight: "400"
+    lineHeight: "1.5"
+    letterSpacing: "0"
   button-14:
     fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "14px"
+    fontWeight: "500"
+    lineHeight: "1.4"
+    letterSpacing: "0"
+  button-13:
+    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
+    fontSize: "13px"
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
@@ -350,8 +380,8 @@ spacing:
 # items), md the container tier (cards, dialogs, panels) at exactly +4px,
 # full is pill-only (badges, avatars, spinners).
 rounded:
-  sm: 8px
-  md: 12px
+  sm: 6px
+  md: 10px
   full: 9999px
 
 # Theme-independent; short, physical, token-only. Movement animates
@@ -385,45 +415,50 @@ components:
     textColor: "{colors.on-brand}"
     borderColor: "{colors.tone-accent-solid}"
     hoverBackground: "{colors.brand-600}"
-    typography: "{typography.button-14}"
+    typography: "{typography.button-13}"
     rounded: "{rounded.sm}"
-    padding: "0 14px"
-    height: 40px
+    padding: "0 12px"
+    height: 30px
   button-secondary:
     backgroundColor: "{colors.surface-card}"
     textColor: "{colors.text-primary}"
     borderColor: "{colors.border-strong}"
-    typography: "{typography.button-14}"
+    typography: "{typography.button-13}"
     rounded: "{rounded.sm}"
-    padding: "0 14px"
-    height: 40px
+    padding: "0 12px"
+    height: 30px
   button-ghost:
     textColor: "{colors.text-muted}"
-    typography: "{typography.button-14}"
+    typography: "{typography.button-13}"
     rounded: "{rounded.sm}"
-    height: 40px
+    height: 30px
   button-danger:
     backgroundColor: "{colors.tone-danger-bg}"
     textColor: "{colors.tone-danger-fg}"
     borderColor: "{colors.tone-danger-border}"
-    typography: "{typography.button-14}"
+    typography: "{typography.button-13}"
     rounded: "{rounded.sm}"
-    padding: "0 14px"
-    height: 40px
+    padding: "0 12px"
+    height: 30px
   button-disabled:
     backgroundColor: "{colors.surface-inset}"
     textColor: "{colors.text-faint}"
     borderColor: "{colors.border-default}"
-    typography: "{typography.button-14}"
-    rounded: "{rounded.sm}"
-    padding: "0 14px"
-    height: 40px
-  # Sizes ride the control-height tokens; only typography/padding/height vary.
-  button-sm:
-    typography: "{typography.button-14}"
+    typography: "{typography.button-13}"
     rounded: "{rounded.sm}"
     padding: "0 12px"
-    height: 32px
+    height: 30px
+  # Sizes ride the control-height tokens; only typography/padding/height vary.
+  button-sm:
+    typography: "{typography.button-12}"
+    rounded: "{rounded.sm}"
+    padding: "0 9px"
+    height: 26px
+  button-lg:
+    typography: "{typography.button-13}"
+    rounded: "{rounded.sm}"
+    padding: "0 16px"
+    height: 38px
   button-xs:
     typography: "{typography.button-12}"
     rounded: "{rounded.sm}"
@@ -434,16 +469,16 @@ components:
     textColor: "{colors.text-primary}"
     borderColor: "{colors.border-default}"
     placeholderColor: "{colors.text-faint}"
-    typography: "{typography.label-14}"
+    typography: "{typography.button-13}"
     rounded: "{rounded.sm}"
-    padding: "0 12px"
-    height: 40px
+    padding: "0 10px"
+    height: 30px
   card:
     backgroundColor: "{colors.surface-card}"
     textColor: "{colors.text-primary}"
     borderColor: "{colors.border-default}"
     rounded: "{rounded.md}"
-    padding: 24px
+    padding: 16px
   # Pattern faces — composed from the vocabulary; the {path} refs they keep
   # must resolve (no component-to-component refs, no spacing refs: the
   # frontmatter reference grammar is colors/typography/rounded only).
@@ -456,7 +491,7 @@ components:
     titleTypography: "{typography.heading-16}"
     subtitleTypography: "{typography.label-12}"
     subtitleTextColor: "{colors.text-muted}"
-    headerAction: "button-sm — the 32px control face"
+    headerAction: "button-sm — the 26px control face"
   list-row:
     borderColor: "{colors.border-default}"
     rounded: "{rounded.sm}"
@@ -502,7 +537,10 @@ Dawn Brass onto the generated fixture. **v0.8** aligns the console with
 `inspector.mstar.page` Dawn Brass v0.8: a deeper `surface-recessed` well plane,
 dark `surface-card` settled on the shell slate (`#111d2f`), opaque slate and
 warm-stone hairlines in place of milky alpha edges, and a harmonious 6-slot
-chart palette distinct from every mark. The palette keeps the D14 band-rule
+chart palette distinct from every mark. **v0.9** compacts the density scale to
+the approved prototype: 24/26/30/38px controls, 36px tab strip, 34/40px rows,
+6/10px radii, and additive 13px/11px semantic typography roles (`copy-13`,
+`label-13`, `button-13`, `label-11`) with `body` on `copy-13`. The palette keeps the D14 band-rule
 reduction's 26 surviving step names, the semantic layer is the vocabulary every
 component consumes, and this file states what the machine truth already holds:
 where the two disagree, the fixture wins and this document is wrong.
@@ -927,13 +965,14 @@ withholds the paint.
 
 ## Control heights, rows and radii
 
-Three named control heights — `control-h-xs` 24px, `control-h-sm` 32px,
-`control-h-md` 40px — and two row heights — `row-h-compact` 38px,
-`row-h-comfort` 48px. A control picks a height token, never a raw number.
+Four named control heights — `control-h-xs` 24px, `control-h-sm` 26px,
+`control-h-md` 30px, `control-h-lg` 38px — a `tab-h` 36px tab strip height,
+and two row heights — `row-h-compact` 34px, `row-h-comfort` 40px. A control
+picks a height token, never a raw number.
 
-Radius is two tiers plus the pill (AD-574): `radius-control` 8px — **the
+Radius is two tiers plus the pill (AD-574): `radius-control` 6px — **the
 control tier** (buttons, inputs, selects, tab triggers, menu items; the
-user-directly-manipulated face) — and `radius-container` 12px — **the
+user-directly-manipulated face) — and `radius-container` 10px — **the
 container tier** (cards, dialogs, popovers, panels), always exactly +4px
 above the control tier so nesting reads as deliberate. `radius-pill`
 (9999px) stays pill-only: badges, avatars, spinners. The shadcn bridge maps
@@ -995,18 +1034,21 @@ monospace` — no JetBrains Mono binary is bundled or preloaded.
 - `heading-24` — page title.
 - `heading-20` — panel titles.
 - `heading-16` — section titles, card titles.
-- `label-14` / `label-12` — nav, form labels, table headers, badges.
-- `copy-16` / `copy-14` — body and secondary copy.
-- `button-14` — button labels: the default control face and the SPA small
-  button (`components.button-sm`).
+- `label-14` / `label-13` / `label-12` — card and section titles, nav,
+  SettingsRow titles, tab triggers, form labels, menu items.
+- `label-11` — StatusBadge, DataTable `TableHead` headers and compact micro
+  pills; `letter-spacing: 0.01em`, `line-height: 1.35`.
+- `copy-16` / `copy-14` / `copy-13` — body and secondary copy; `copy-13`
+  (`13px`, `line-height: 1.5`) is the SPA `body` default.
+- `button-14` — legacy 14px button labels retained for SSR surfaces.
+- `button-13` — default control face (`Button` default/lg, `Input`,
+  `SelectTrigger`).
 - `button-12` — 12px labels: the SSR dashboard header action and the SPA's
-  `xs` ghost face (`components.button-xs`).
+  `xs` / `sm` button faces (`components.button-xs`, `components.button-sm`).
 - `mono-13` — ids, hashes, timestamps; use tabular figures.
 
-`label-12` is the scale's smallest step: there is no 11px token and no
-`label-11`. A surface needing smaller text moves to `label-12`, never to a
-one-off size. Dashboard numerals: `font-variant-numeric: tabular-nums` on
-counts, ids, and any column of figures a user might scan or compare.
+Dashboard numerals: `font-variant-numeric: tabular-nums` on counts, ids, and
+any column of figures a user might scan or compare.
 
 ## Spacing & Layout
 
@@ -1108,11 +1150,12 @@ in light; hover is the `brand-600` step `#c9ced8` dark / `#34445a` light — and
 (muted label, no fill), `button-danger` (the danger tone's soft faces),
 `button-disabled` (inset fill + faint label + `not-allowed`; a disabled
 placeholder must never look like a clickable primary). Sizes ride the height
-tokens: default `md` 40px (`0 14px`), `button-sm` 32px (`button-14` label,
-`0 12px`) — the SPA `ui/button` `size="sm"` face — and `button-xs` 24px
-(`button-12` label, `0 8px`) — the SPA `size="xs"` ghost face, the in-row
-action. The SSR dashboard's 32px header face reads the same size tokens
-(`button-height-sm`, `button-padding-sm`, `button-radius`).
+tokens: default `md` 30px (`button-13` label, `0 12px`), `button-lg` 38px
+(`button-13` label, `0 16px`) — the login CTA face — `button-sm` 26px
+(`button-12` label, `0 9px`) — the SPA `ui/button` `size="sm"` face — and
+`button-xs` 24px (`button-12` label, `0 8px`) — the SPA `size="xs"` ghost
+face, the in-row action. The SSR dashboard's 26px header face reads the same
+size tokens (`button-height-sm`, `button-padding-sm`, `button-radius`).
 
 **States** (all enabled variants): hover steps the fill one plane
 (primary → `brand-600`, secondary → `surface-overlay`); active holds;
@@ -1134,15 +1177,16 @@ persistent Notice face below the row.
 ### Input
 
 `field-*` in the component layer (`input` here): page fill, primary text,
-`border-default` edge, `text-faint` placeholder, `label-14`, control radius,
-40px, `0 12px`. States: hover holds the edge; focus wears `focus-ring` in
+`border-default` edge, `text-faint` placeholder, `button-13`, control radius,
+30px, `0 10px`. Mobile keeps a 16px base font to prevent iOS zoom, stepping to
+13px at `md`. States: hover holds the edge; focus wears `focus-ring` in
 the two-layer halo; error takes the danger tone's border + a `copy-14`
 message below; disabled takes the inset face.
 
 ### Card
 
-`surface-card` fill, `border-default` hairline, container radius, `spacing-6`
-(24px) padding, and **no elevation**: a hairline plus the surface step carries
+`surface-card` fill, `border-default` hairline, container radius, `spacing-4`
+(16px) padding, and **no elevation**: a hairline plus the surface step carries
 the definition, so a card sitting on a page never lifts off it. The border
 colour is always named — preflight leaves `border-color` at `currentColor`, so
 a width-only border would paint the hairline in the text colour. Tier wrappers

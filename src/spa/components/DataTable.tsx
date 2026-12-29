@@ -47,7 +47,7 @@ export function DataTable<T>({
               <TableHead
                 key={index}
                 className={cn(
-                  "h-full text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-faint)",
+                  "h-full text-(length:--typo-label-11-size) leading-(--typo-label-11-line) tracking-(--typo-label-11-tracking) font-(weight:--typo-label-11-weight) text-(--text-faint)",
                   column.align === "right" && "text-right",
                   column.className,
                 )}

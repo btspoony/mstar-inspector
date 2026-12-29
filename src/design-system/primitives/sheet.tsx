@@ -113,7 +113,7 @@ function SheetTitle({
   return (
     <SheetPrimitive.Title
       data-slot="sheet-title"
-      className={cn("font-semibold text-foreground", className)}
+      className={cn("text-(length:--typo-label-14-size) leading-(--typo-label-14-line) tracking-(--typo-label-14-tracking) font-semibold text-foreground", className)}
       {...props}
     />
   )
@@ -126,7 +126,7 @@ function SheetDescription({
   return (
     <SheetPrimitive.Description
       data-slot="sheet-description"
-      className={cn("text-sm text-muted-foreground", className)}
+      className={cn("text-(length:--typo-copy-13-size) leading-(--typo-copy-13-line) tracking-(--typo-copy-13-tracking) font-(weight:--typo-copy-13-weight) text-muted-foreground", className)}
       {...props}
     />
   )

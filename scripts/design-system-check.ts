@@ -379,7 +379,7 @@ function documentSlot(layer: string, name: string, theme: ThemeName): Slot {
 
   if (name.startsWith("shadow-")) return { path: `elevation.${name}.${theme}` };
 
-  if (/^(?:control|row)-h-/.test(name)) return { reason: NO_SLOT_GEOMETRY };
+  if (/^(?:control|row)-h-|^tab-h$/.test(name)) return { reason: NO_SLOT_GEOMETRY };
 
   if (layer === "primitive" && /^(?:font|breakpoint)-/.test(name)) return { reason: NO_SLOT_INVARIANT };
 
