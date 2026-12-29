@@ -72,7 +72,7 @@ export const SUMMARY_MD_LIMIT = 8000;
  * Issues comments cap the body at 65536 chars — an over-limit body would
  * fail at createComment/updateComment AFTER the container model run, and
  * every queue retry would fail again (→ DLQ). The ceiling leaves room for
- * the upsert marker + round header (~80 chars) on top.
+ * the round marker + publication marker on top.
  */
 export const REVIEW_BODY_LIMIT = 65000;
 
@@ -602,10 +602,9 @@ function escapeStructureLine(line: string): string {
  * Deliberate trade-off: `<https://…>` autolinks, and every other `<…>`, render
  * as literal text. That is the smaller risk: unescaped, `<` opens raw HTML and
  * a structure line re-heads the comment, and neither is recoverable once the
- * comment is published, while a literal URL still reads. A list or quote the
- * field carried on purpose loses its formatting the same way.
- *
- * `planToFix` is NOT passed through here — it is already fenced as code.
+ * comment is published, while a literal URL still reads. Column-0 `- ` bullets
+ * stay list items; indented bullets, quotes and other structure markers render
+ * as literal text.
  */
 function neutralizeReportText(text: string): string {
   return text
@@ -643,8 +642,8 @@ type AcStatus = "met" | "partial" | "unmet" | "unknown";
 
 /** Only a positive `met` counts; negated and partial forms never pass. */
 function acLineStatus(line: string): AcStatus {
-  if (/\bunmet\b|\bnot\s+met\b/i.test(line)) return "unmet";
-  if (/\bpartially\s+met\b|\bpartial(?:ly)?\b|\bcut\b/i.test(line)) return "partial";
+  if (/\bunmet\b|\b(?:not|never)\b[^.;|\n]*\bmet\b/i.test(line)) return "unmet";
+  if (/\bpartial(?:ly)?\b|\bcut\b/i.test(line)) return "partial";
   if (/\bmet\b/i.test(line)) return "met";
   return "unknown";
 }
@@ -875,10 +874,9 @@ export function parsePublicationMarker(body: string | null | undefined): Publica
 /**
  * Assemble the prepared REVIEW publication body (spec §7.7): the round
  * marker line, the marker-stripped review body (model text can never forge an
- * Inspector marker), then the round header as the trailer directly above the
- * publication marker. Clamped so both trusted markers and the header survive
- * the body limit. The round marker stays FIRST: `parseReviewRound` is
- * `^`-anchored and the comment-identity scan depends on it.
+ * Inspector marker), then the publication marker. Clamped so both trusted
+ * markers survive the body limit. The round marker stays FIRST:
+ * `parseReviewRound` is `^`-anchored and the comment-identity scan depends on it.
  */
 export function buildPreparedReviewBody(input: {
   output: ReviewOutput;

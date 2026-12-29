@@ -1468,9 +1468,13 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(body).toContain("Linked-issue AC: 1 / 2 passed");
   });
 
-  test("AC parsing never counts not met / partially met / partial as passed", () => {
+  test("AC parsing never counts negated or qualified met as passed", () => {
     for (const [ac, count] of [
       ["- AC-1 — not met", "0 / 1 passed"],
+      ["- AC-1 — not fully met", "0 / 1 passed"],
+      ["- AC-1 — not completely met", "0 / 1 passed"],
+      ["- AC-1 — not yet met", "0 / 1 passed"],
+      ["- AC-1 — never met", "0 / 1 passed"],
       ["- AC-1 — partially met", "0 / 1 passed"],
       ["- AC-1 — partial", "0 / 1 passed"],
     ] as const) {
@@ -1491,6 +1495,7 @@ describe("report sections (mstar.report/v1 side document)", () => {
         },
       );
       expect(body).not.toContain("> [!TIP]");
+      expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
       expect(body).toContain("> [!WARNING]");
       expect(body).toContain(`Linked-issue AC: ${count}`);
     }
