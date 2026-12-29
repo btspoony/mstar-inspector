@@ -3,7 +3,6 @@ import type { ReactElement, ReactNode } from "react";
 import { t, type DictionaryKey, type Locale } from "../i18n";
 import { DataTable } from "../spa/components/DataTable";
 import { GroupCard, GroupCardBody, GroupCardHeader } from "../spa/components/GroupCard";
-import { ListRow } from "../spa/components/ListRow";
 import { LongListPagination } from "../spa/components/LongListPagination";
 import { MetricBand } from "../spa/components/MetricBand";
 import { PageHeader } from "../spa/components/PageHeader";
@@ -175,60 +174,74 @@ function renderListPage(cell: PreviewCell): ReactElement {
     <PreviewCellFrame cell={cell}>
       <div className="flex min-h-full flex-col">
         <PageHeader
-          title={
-            <span className="inline-flex flex-wrap items-center gap-(--spacing-3)">
-              {t(LOCALE, "members.heading")}
+          title={t(LOCALE, "members.heading")}
+          description={t(LOCALE, "members.visibleToMembers")}
+        />
+        <div className="flex flex-col gap-(--spacing-4) p-(--spacing-6)">
+          <SettingsCard
+            dataRegion="list-members"
+            title={t(LOCALE, "members.membersLabel")}
+            badge={
               <span data-slot="seat-chip">
                 <StatusBadge tone="neutral" strength="soft" className="tabular-nums">
                   {seatLabel}
                 </StatusBadge>
               </span>
-            </span>
-          }
-          description={t(LOCALE, "members.visibleToMembers")}
-          actions={
-            <Button type="button" size="sm">
-              {t(LOCALE, "members.inviteButton")}
-            </Button>
-          }
-        />
-        <div className="flex flex-col gap-(--spacing-4) p-(--spacing-6)">
-          <GroupCard data-slot="list-members">
-            <GroupCardHeader title={t(LOCALE, "members.membersLabel")} />
-            <GroupCardBody>
-              <LongListPagination<MemberPreview>
-                mode="paged"
-                page={1}
-                pageSize={3}
-                total={MEMBER_COUNT}
-                items={MEMBERS}
-                getItemKey={(member) => member.login}
-                renderItem={(member) => (
-                  <div role="listitem">
-                    <ListRow
-                      identity={member.login}
-                      status={
-                        <StatusBadge tone="neutral" strength="soft">
-                          {t(LOCALE, member.roleKey)}
-                        </StatusBadge>
-                      }
-                      meta={
-                        member.isYou
-                          ? `${t(LOCALE, "members.you")} · ${member.joined}`
-                          : member.joined
-                      }
-                    />
-                  </div>
-                )}
-                loading={false}
-                error={null}
-                onRetry={NOOP}
-                emptyState={<p className="m-0 text-sm text-(--text-muted)">{t(LOCALE, "members.emptyTitle")}</p>}
-                ariaLabel={t(LOCALE, "common.longList.navLabel")}
-                onPageChange={NOOP}
-              />
-            </GroupCardBody>
-          </GroupCard>
+            }
+            action={
+              <Button type="button" size="sm">
+                {t(LOCALE, "members.inviteButton")}
+              </Button>
+            }
+            flush
+          >
+            <DataTable<MemberPreview>
+              bare
+              scrollable
+              columns={[
+                {
+                  header: t(LOCALE, "members.membersLabel"),
+                  cell: (member) => (
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-sm font-medium text-(--text-primary)">
+                        {member.login}
+                      </span>
+                      {member.isYou ? (
+                        <span className="text-xs text-(--text-muted)">
+                          ({t(LOCALE, "members.you")})
+                        </span>
+                      ) : null}
+                    </span>
+                  ),
+                },
+                {
+                  header: t(LOCALE, "members.roleLabel"),
+                  cell: (member) => (
+                    <StatusBadge
+                      tone={member.roleKey === "members.role.owner" ? "accent" : "neutral"}
+                      strength="quiet"
+                    >
+                      {t(LOCALE, member.roleKey)}
+                    </StatusBadge>
+                  ),
+                },
+                {
+                  header: t(LOCALE, "members.tableJoined"),
+                  align: "right",
+                  cell: (member) => (
+                    <span className="font-mono text-xs tabular-nums">{member.joined}</span>
+                  ),
+                },
+                {
+                  header: t(LOCALE, "members.tableActions"),
+                  align: "right",
+                  cell: () => <span className="text-xs text-(--text-muted)">—</span>,
+                },
+              ]}
+              rows={MEMBERS.slice(0, 3)}
+              rowKey={(member) => member.login}
+            />
+          </SettingsCard>
         </div>
       </div>
     </PreviewCellFrame>
@@ -262,8 +275,8 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
             title={t(LOCALE, "workspace.settingsHeading")}
             subtitle="Unified .pn settings card grammar."
             badge={
-              <StatusBadge tone="accent" strength="soft">
-                Shared
+              <StatusBadge tone={plan.headerTone ?? "neutral"} strength="soft">
+                {plan.label}
               </StatusBadge>
             }
             action={
@@ -360,26 +373,54 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
           >
             <DataTable<MemberPreview>
               bare
+              scrollable
               columns={[
                 {
                   header: "Member",
                   cell: (member) => (
-                    <span className="flex items-center gap-2">
-                      <span>{member.login}</span>
-                      {member.roleKey === "members.role.owner" ? (
-                        <StatusBadge tone="accent" strength="soft">
-                          Shared
-                        </StatusBadge>
-                      ) : null}
+                    <span className="font-mono text-sm font-medium text-(--text-primary)">
+                      {member.login}
                     </span>
                   ),
                 },
-                { header: "Role", cell: (member) => t(LOCALE, member.roleKey) },
+                {
+                  header: "Role",
+                  cell: (member) => (
+                    <StatusBadge
+                      tone={member.roleKey === "members.role.owner" ? "accent" : "neutral"}
+                      strength="quiet"
+                    >
+                      {t(LOCALE, member.roleKey)}
+                    </StatusBadge>
+                  ),
+                },
                 { header: "Joined", cell: (member) => member.joined, align: "right" },
+                {
+                  header: "Actions",
+                  cell: () => <span className="text-xs text-(--text-muted)">—</span>,
+                  align: "right",
+                },
               ]}
               rows={MEMBERS.slice(0, 2)}
               rowKey={(member) => member.login}
             />
+          </SettingsCard>
+          <SettingsCard title="Shared bots" subtitle="Inline soft badge only on shared bots." flush>
+            <div className="flex flex-col">
+              <div className="flex items-center justify-between gap-2 border-b border-(--border-subtle) px-5 py-3.5">
+                <span className="flex flex-wrap items-center gap-2 text-sm text-(--text-primary)">
+                  Deepseek v41f
+                  <StatusBadge tone="accent" strength="soft">
+                    Shared
+                  </StatusBadge>
+                </span>
+                <span className="text-xs text-(--text-muted)">Wood</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 px-5 py-3.5">
+                <span className="text-sm text-(--text-primary)">Atelier Reviewer</span>
+                <span className="text-xs text-(--text-muted)">Atelier Synth</span>
+              </div>
+            </div>
           </SettingsCard>
           <SettingsCard
             tone="danger"
@@ -713,18 +754,17 @@ function PlanHero({
 }): ReactElement {
   const face = STATUS_FACE[fixture.subscription.status];
   return (
-    <GroupCard data-slot="plan-usage-hero">
-      <GroupCardHeader
-        title={fixture.planName}
-        badge={
-          <StatusBadge tone={face.tone} strength="soft">
-            {t(LOCALE, face.copy)}
-          </StatusBadge>
-        }
-        summary={subtitle}
-        actions={actions}
-      />
-    </GroupCard>
+    <SettingsCard
+      dataRegion="plan-usage-hero"
+      title={fixture.planName}
+      badge={
+        <StatusBadge tone={face.tone} strength="soft">
+          {t(LOCALE, face.copy)}
+        </StatusBadge>
+      }
+      subtitle={subtitle}
+      action={actions}
+    />
   );
 }
 
@@ -736,17 +776,16 @@ function AllowanceCard({
   const heading = t(LOCALE, "workspace.planUsageAllowanceHeading");
   const totalPercent = Math.round((allowance.usedFraction + allowance.reservedFraction) * 100);
   return (
-    <GroupCard data-slot="plan-usage-allowance">
-      <GroupCardHeader
-        title={heading}
-        actions={
-          <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
-            {formatCreditMicros(allowance.availableMicros)}
-          </strong>
-        }
-      />
-      <GroupCardBody>
-        <div className="flex flex-col gap-(--spacing-3)">
+    <SettingsCard
+      dataRegion="plan-usage-allowance"
+      title={heading}
+      action={
+        <strong className="whitespace-nowrap text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) font-(weight:--typo-heading-24-weight) tabular-nums text-(--text-primary)">
+          {formatCreditMicros(allowance.availableMicros)}
+        </strong>
+      }
+    >
+      <div className="flex flex-col gap-(--spacing-3)">
           <div
             role="progressbar"
             aria-label={heading}
@@ -783,9 +822,8 @@ function AllowanceCard({
               </span>
             ) : null}
           </div>
-        </div>
-      </GroupCardBody>
-    </GroupCard>
+      </div>
+    </SettingsCard>
   );
 }
 
@@ -799,23 +837,22 @@ function UsageBreakdownCard({
   const model = deriveBreakdown(kind, fixture);
   const sharedCopy = SHARED_STATUS_COPY[model.shared.status];
   return (
-    <GroupCard data-slot="plan-usage-breakdown">
-      <GroupCardHeader
-        title={t(LOCALE, "workspace.planUsageBreakdownHeading")}
-        actions={
-          model.showTooltip ? (
-            <button
-              type="button"
-              className="cursor-pointer border-0 bg-transparent p-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted) underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus-ring)"
-              title={t(LOCALE, "workspace.planUsageAccountingTooltip")}
-            >
-              {t(LOCALE, "workspace.planUsageAccountingButton")}
-            </button>
-          ) : undefined
-        }
-      />
-      <GroupCardBody>
-        <div className="flex flex-col gap-(--spacing-3)">
+    <SettingsCard
+      dataRegion="plan-usage-breakdown"
+      title={t(LOCALE, "workspace.planUsageBreakdownHeading")}
+      action={
+        model.showTooltip ? (
+          <button
+            type="button"
+            className="cursor-pointer border-0 bg-transparent p-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted) underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus-ring)"
+            title={t(LOCALE, "workspace.planUsageAccountingTooltip")}
+          >
+            {t(LOCALE, "workspace.planUsageAccountingButton")}
+          </button>
+        ) : undefined
+      }
+    >
+      <div className="flex flex-col gap-(--spacing-3)">
           <div className="flex flex-col gap-(--spacing-1)">
             <div className="flex flex-wrap items-baseline gap-(--spacing-3)">
               <span className="text-sm font-medium text-(--text-primary)">
@@ -858,18 +895,15 @@ function UsageBreakdownCard({
               ) : null}
             </span>
           </div>
-        </div>
-      </GroupCardBody>
-    </GroupCard>
+      </div>
+    </SettingsCard>
   );
 }
 
 function RecordsCard({ fixture }: { readonly fixture: SubscriptionFixture }): ReactElement {
   return (
-    <GroupCard data-slot="plan-usage-records">
-      <GroupCardHeader title={t(LOCALE, "workspace.planUsageRecordsHeading")} />
-      <GroupCardBody>
-        <div className="flex flex-col gap-(--spacing-4)">
+    <SettingsCard dataRegion="plan-usage-records" title={t(LOCALE, "workspace.planUsageRecordsHeading")}>
+      <div className="flex flex-col gap-(--spacing-4)">
           <div className="flex flex-col gap-(--spacing-2)">
             <p className="m-0 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-muted)">
               {t(LOCALE, "workspace.billingLotsHeading")}
@@ -966,9 +1000,8 @@ function RecordsCard({ fixture }: { readonly fixture: SubscriptionFixture }): Re
               ariaLabel={t(LOCALE, "common.longList.navLabel")}
             />
           </div>
-        </div>
-      </GroupCardBody>
-    </GroupCard>
+      </div>
+    </SettingsCard>
   );
 }
 
@@ -984,22 +1017,20 @@ function renderSubscriptionUsagePage(cell: PreviewCell): ReactElement {
             description="Reviews completed by this workspace's own bot in the current UTC month."
           />
           <div className="flex flex-col gap-(--spacing-4) p-(--spacing-6)">
-            <GroupCard data-slot="plan-usage-self-hosted">
-              <GroupCardHeader
-                title={t(LOCALE, "workspace.usageHeading")}
-                summary={t(LOCALE, "workspace.usageWindow", { month: fixture.month })}
-              />
-              <GroupCardBody>
-                <div className="flex items-baseline gap-(--spacing-3)">
-                  <span className="text-sm text-(--text-muted)">
-                    {t(LOCALE, "workspace.usageOwnReviews")}
-                  </span>
-                  <span className="ml-auto text-sm font-medium tabular-nums text-(--text-primary)">
-                    {fixture.ownReviews}
-                  </span>
-                </div>
-              </GroupCardBody>
-            </GroupCard>
+            <SettingsCard
+              dataRegion="plan-usage-self-hosted"
+              title={t(LOCALE, "workspace.usageHeading")}
+              subtitle={t(LOCALE, "workspace.usageWindow", { month: fixture.month })}
+            >
+              <div className="flex items-baseline gap-(--spacing-3)">
+                <span className="text-sm text-(--text-muted)">
+                  {t(LOCALE, "workspace.usageOwnReviews")}
+                </span>
+                <span className="ml-auto text-sm font-medium tabular-nums text-(--text-primary)">
+                  {fixture.ownReviews}
+                </span>
+              </div>
+            </SettingsCard>
           </div>
         </div>
       </PreviewCellFrame>

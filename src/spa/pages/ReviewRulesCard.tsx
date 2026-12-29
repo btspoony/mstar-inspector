@@ -663,6 +663,7 @@ export function ReviewRulesCard({
   return (
     <div data-slot="review-rules-card" data-mode={mode}>
       <SettingsCard
+        ariaLabelledby={`${idPrefix}-heading`}
         title={<span id={`${idPrefix}-heading`}>{t(locale, "reviewRules.heading")}</span>}
         subtitle={t(
           locale,

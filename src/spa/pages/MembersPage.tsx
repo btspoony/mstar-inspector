@@ -302,6 +302,7 @@ export function MembersList({
     >
       <DataTable
         bare
+        scrollable
         columns={columns}
         rows={members}
         rowKey={(member) => member.id}
@@ -492,7 +493,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
   ];
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-(--spacing-4)">
       {embedded ? null : (
         <PageHeader
           title={t(locale, "members.heading")}
@@ -549,6 +550,7 @@ export function MembersPage({ boot, embedded = false }: { boot: SpaBoot; embedde
             >
               <DataTable
                 bare
+                scrollable
                 columns={inviteColumns}
                 rows={invites}
                 rowKey={(invite) => invite.id}

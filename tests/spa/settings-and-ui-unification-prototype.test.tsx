@@ -71,6 +71,7 @@ describe("settings-and-ui-unification tracked prototype fixture", () => {
     expect(FIXTURE.settingsCard.surface).toBe("var(--surface-card)");
     expect(FIXTURE.settingsCard.border).toBe("1px solid var(--border-subtle)");
     expect(FIXTURE.settingsCard.dangerBorder).toBe("var(--tone-danger-border)");
+    expect(FIXTURE.settingsCard.radiusToken).toBe("--radius-container");
     expect(FIXTURE.settingsCard.headerPadding).toBe("14px 20px");
     expect(FIXTURE.settingsCard.bodyPadding).toBe("16px 20px");
     expect(FIXTURE.settingsCard.flushPadding).toBe("0");
@@ -171,11 +172,11 @@ describe("p1 structural contract in the SPA source", () => {
     expect(members).not.toContain("GroupCard");
     expect(members).not.toContain("ListRow");
     expect(members).toContain("DataTable");
-    expect(defaults).toContain('section="triggers"');
-    expect(defaults).toContain('section="eligibility"');
-    expect(target).toContain('section="triggers"');
-    expect(target).toContain('section="eligibility"');
-    expect(target).not.toContain("sectionState\"");
+    expect(defaults).toContain("cards");
+    expect(defaults).toContain('section="all"');
+    expect(target).toContain("cards");
+    expect(target).toContain('section="all"');
+    expect(target).not.toContain("sectionState");
     expect(settingsPage).toContain('tone="danger"');
     expect(settingsPage).toContain("workspace.infoHeading");
     expect(settingsPage).toContain("workspace.dangerHeading");

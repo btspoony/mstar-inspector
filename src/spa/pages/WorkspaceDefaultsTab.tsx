@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { t, type Locale } from "../../i18n";
-import { SettingsCard } from "@design-system";
 import { apiBase } from "../workspace-base";
 import { isReviewLevel, isReviewTriggerMode, type ReviewLevel } from "./data";
 import { ReviewRulesCard } from "./ReviewRulesCard";
@@ -58,43 +57,37 @@ export function WorkspaceDefaultsTab({
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   behavior?: ReactNode;
 }) {
+  const triggersTitle = t(locale, "workspace.reviewPolicyCardTriggers");
+  const triggersSubtitle = t(locale, "workspace.reviewPolicyCardTriggersSubtitle");
+  const eligibilityTitle = t(locale, "workspace.reviewPolicyCardEligibility");
+  const eligibilitySubtitle = t(locale, "workspace.reviewPolicyCardEligibilitySubtitle");
+  const settings: TargetPolicySettings = payload?.defaults ?? {
+    trigger_mode: "open",
+    review_level: null,
+    check_min_score: 0,
+    check_pass_verdicts: [],
+    check_pass_verdicts_readable: true,
+    review_drafts: false,
+    review_enabled: true,
+  };
   return (
     <div className="flex flex-col gap-(--spacing-4)">
-      <SettingsCard
-        title={t(locale, "workspace.reviewPolicyCardTriggers")}
-        subtitle={t(locale, "workspace.reviewPolicyCardTriggersSubtitle")}
-        flush
-      >
-        {payload !== null ? (
-          <ReviewSettingsCards
-            locale={locale}
-            presentation="shared"
-            settings={payload.defaults}
-            path={`${apiBase()}/api/targets/defaults`}
-            readOnly={!canManage}
-            onReload={onReload}
-            section="triggers"
-          />
-        ) : null}
-      </SettingsCard>
-      <SettingsCard
-        title={t(locale, "workspace.reviewPolicyCardEligibility")}
-        subtitle={t(locale, "workspace.reviewPolicyCardEligibilitySubtitle")}
-        flush
-      >
-        {payload !== null ? (
-          <ReviewSettingsCards
-            locale={locale}
-            presentation="shared"
-            settings={payload.defaults}
-            path={`${apiBase()}/api/targets/defaults`}
-            readOnly={!canManage}
-            onReload={onReload}
-            section="eligibility"
-          />
-        ) : null}
-        {behavior}
-      </SettingsCard>
+      <ReviewSettingsCards
+        locale={locale}
+        presentation="shared"
+        settings={settings}
+        path={`${apiBase()}/api/targets/defaults`}
+        readOnly={!canManage || payload === null}
+        onReload={onReload}
+        section="all"
+        cards
+        rowsReady={payload !== null}
+        triggersTitle={triggersTitle}
+        triggersSubtitle={triggersSubtitle}
+        eligibilityTitle={eligibilityTitle}
+        eligibilitySubtitle={eligibilitySubtitle}
+        behavior={behavior}
+      />
       <ReviewRulesCard
         locale={locale}
         mode="workspace"

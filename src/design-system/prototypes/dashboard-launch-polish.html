@@ -285,9 +285,13 @@ button,input,select{font:inherit;color:inherit}button{background:0;border:0;padd
 
         <section id="settings" aria-label="Workspace Settings">
           <div class="ph"><div><h1 class="pt">Workspace Settings</h1><p class="pds">Manage plan, policies, MCP, and members.</p></div></div>
-          <div class="slst">
-            <div class="srw"><div><div style="font-weight:550">Workspace name</div><div class="xs mu">Shown in switcher &amp; comments.</div></div><div class="in">Atelier Synth</div><div class="row"><button class="btn bsm">Save</button></div></div>
-            <div class="srw"><div><span class="ba">Delete workspace</span></div><div></div><div class="row"><button class="btn bdg-btn bsm">Delete workspace</button></div></div>
+          <div class="pn" style="margin-bottom:14px;overflow:hidden">
+            <div style="padding:12px 14px;border-bottom:1px solid var(--border-subtle);font-size:12.5px;font-weight:600">Workspace details</div>
+            <div class="srw" style="padding:13px 14px;border-bottom:0"><div><div style="font-weight:550">Workspace name</div><div class="xs mu">Shown in switcher &amp; comments.</div></div><div class="in">Atelier Synth</div><div class="row"><button class="btn bsm">Save</button></div></div>
+          </div>
+          <div class="pn" style="border-color:var(--danger-border);overflow:hidden">
+            <div style="padding:12px 14px;border-bottom:1px solid var(--danger-border);background:var(--danger-bg);color:var(--danger-fg);font-size:12.5px;font-weight:600">Danger zone</div>
+            <div class="srw" style="padding:13px 14px;border-bottom:0"><div><span class="ba">Delete workspace</span><div class="xs mu">Irreversible action.</div></div><div></div><div class="row"><button class="btn bdg-btn bsm">Delete workspace</button></div></div>
           </div>
           <div class="mbd"><div class="mcl"><div class="xs mu">Multiplier</div><strong class="mono">×1</strong></div><div class="mcl"><div class="xs mu">Used this month</div><strong>1.24 Credits</strong></div><div class="mcl"><div class="xs mu">Mounted on</div><strong class="mono">1</strong></div></div>
           <div class="ci"><span class="mono xs">primary · claude-sonnet-4-5</span><button class="btn bsm bdg-btn">Remove</button></div>

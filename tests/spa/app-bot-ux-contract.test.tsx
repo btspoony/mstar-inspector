@@ -944,7 +944,7 @@ describe("7. the bots list", () => {
       // mislabelled as a live sharing state.
       const sharedArchived = rowText(container, "Platform Retired Bot");
       expect(sharedArchived).toContain(t("en", "bots.list.archived"));
-      expect(sharedArchived).not.toContain(t("en", "bots.stateShared"));
+      expect(sharedArchived).toContain(t("en", "bots.stateShared"));
       const ownedArchived = rowText(container, "Retired Bot");
       expect(ownedArchived).toContain(t("en", "bots.list.archived"));
       // The live rows still state their sharing state.

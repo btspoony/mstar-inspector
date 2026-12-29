@@ -801,10 +801,12 @@ tokens. Carve-outs keep the rule honest:
   `#1e2e45`, light `#e3ddd0`.
 
 Container grammar (Goal Contract §3.3): unframed Atelier hairline sections are
-the default for top-level groups and settings rows; `1px solid border-subtle`
-(or `border-default` for emphasis) on `surface-card` is reserved for data
-charts, code wells, summary cards, dialogs and onboarding cards — never stacked
-two or three bordered frames deep.
+the default for top-level groups; settings pages are the exception — every
+logical settings group renders inside one `SettingsCard` (`surface-card` +
+`1px solid border-subtle` + container radius, see [SettingsCard](#settingscard)),
+stacked at `spacing-4`. Bordered frames are also used for data charts, code
+wells, summary cards, dialogs and onboarding cards — never stacked two or three
+bordered frames deep.
 
 `surface-scrim` is not a plane but the veil under an overlay: a midnight navy veil
 (`#0b1524ad`) in dark and a midnight-navy-tinted veil (`#13233a52`) in light. It is one
@@ -1151,7 +1153,7 @@ the elevation, and never invent a third radius.
 
 `SettingsCard` (`src/design-system/patterns/settings-card.tsx`, exported from
 `@design-system`) is the unified `.pn` settings surface shared by every
-workspace settings tab, single-repository settings and bot configuration:
+workspace settings tab and single-repository settings:
 `surface-card` fill, 1px `border-subtle` hairline (danger tone:
 `tone-danger-border` with a danger-tinted header band and danger title), and
 container radius. The header band is `px-5 py-3.5` with a bottom hairline and
@@ -1273,7 +1275,8 @@ exists to prevent; a page whose shape genuinely differs is reported, not
 absorbed by a page-specific prop.
 
 **The fixed type scale** — `heading-24` (page title), `heading-16` (section
-and card titles), `label-12` (uppercase muted labels, table headers); no
+and card titles; `SettingsCard` headers use `label-14` semibold for the dense
+settings surface), `label-12` (uppercase muted labels, table headers); no
 other step, and none smaller.
 
 **The three spacing steps** — `spacing-6` (24px) between a page's blocks,
@@ -1500,9 +1503,9 @@ The commercial surfaces share the existing vocabulary and add no tokens:
   therefore always open the tab the address names. A tab mounts on its first
   selection and stays mounted.
 - **Plan & Usage** — `WorkspacePlanUsage` is one adaptive view inside the
-  first settings tab, not separate card stacks. Group cards carry the plan
-  hero/status, allowance progress, shared/own breakdown and the subscription
-  controls; records are the Billing tab's. Exceptions (`past_due`,
+  first settings tab, not separate card stacks. `SettingsCard` blocks carry the
+  plan hero/status, allowance progress, shared/own breakdown and the
+  subscription controls; records are the Billing tab's. Exceptions (`past_due`,
   `cancelAtPeriodEnd`, exhausted allowance and reserved Credits) are inline
   Notices or notes that never require expansion; the accounting help is a
   non-modal tooltip opening on hover/focus/click and closing on Escape, blur or
@@ -1512,7 +1515,7 @@ The commercial surfaces share the existing vocabulary and add no tokens:
   a raw enum value; strategy and status labels resolve through typed
   dictionary-key maps.
 - **Billing** — `WorkspaceBillingTab` is a SaaS tab for every plan except
-  `unlimited`. Two GroupCards in a fixed order: Credit lots (an All / Active /
+  `unlimited`. Two SettingsCards in a fixed order: Credit lots (an All / Active /
   Expired-or-depleted filter as `aria-pressed` header buttons, lot rows per
   [Ledger rows](#ledger-rows)) and Credit ledger. Each list pages through
   `LongListPagination` load-more; a failed load keeps its rows, announces the

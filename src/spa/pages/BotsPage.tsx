@@ -325,7 +325,8 @@ function botColumns(
             {nameNode}
             {bot.archived ? (
               <StatusBadge tone="neutral">{t(locale, "bots.list.archived")}</StatusBadge>
-            ) : bot.scope === "shared" ? (
+            ) : null}
+            {bot.scope === "shared" ? (
               <StatusBadge tone="accent" strength="soft">
                 {t(locale, "bots.stateShared")}
               </StatusBadge>

@@ -110,6 +110,13 @@ describe("design-system preview", () => {
     expect(coverage.expectedUnpainted).toBeGreaterThan(0);
   });
 
+  test("preview showcases SettingsCard default, danger and flush states", () => {
+    expect(html).toContain('data-slot="settings-card"');
+    expect(html).toContain('data-tone="danger"');
+    expect(html).toContain('data-slot="settings-card-body"');
+    expect(html).toContain("Shared");
+  });
+
   test("fails when a primitive specimen is missing from a theme", () => {
     const dropped = html.split('data-primitive="Toggle"').join('data-primitive-dropped="Toggle"');
     expect(dropped).not.toBe(html);

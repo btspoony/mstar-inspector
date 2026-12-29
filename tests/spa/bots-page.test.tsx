@@ -298,7 +298,7 @@ describe("row facts", () => {
     // The archived state replaces the sharing pill on that row only.
     const archivedRow = html.split("<tr ").find((part) => part.includes("Security Scanner")) ?? "";
     expect(archivedRow).toContain(t("en", "bots.list.archived"));
-    expect(archivedRow).not.toContain(t("en", "bots.stateShared"));
+    expect(archivedRow).toContain(t("en", "bots.stateShared"));
     const archivedFirstCell = archivedRow.match(/<td[^>]*>([\s\S]*?)<\/td>/)?.[1] ?? "";
     expect(archivedFirstCell).toContain(t("en", "bots.list.archived"));
   });

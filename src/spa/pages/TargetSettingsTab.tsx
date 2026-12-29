@@ -507,6 +507,13 @@ export function ReviewSettingsCards({
   readOnly,
   onReload,
   section = "all",
+  cards = false,
+  rowsReady = true,
+  triggersTitle,
+  triggersSubtitle,
+  eligibilityTitle,
+  eligibilitySubtitle,
+  behavior,
 }: {
   locale: Locale;
   presentation: ReviewSettingsPresentation;
@@ -516,6 +523,13 @@ export function ReviewSettingsCards({
   readOnly: boolean;
   onReload: (options?: { background?: boolean }) => Promise<boolean>;
   section?: "all" | "triggers" | "eligibility";
+  cards?: boolean;
+  rowsReady?: boolean;
+  triggersTitle?: ReactNode;
+  triggersSubtitle?: ReactNode;
+  eligibilityTitle?: ReactNode;
+  eligibilitySubtitle?: ReactNode;
+  behavior?: ReactNode;
 }) {
   const gateUnreadable = !settings.check_pass_verdicts_readable;
   const [busy, setBusy] = useState(false);
@@ -651,101 +665,112 @@ export function ReviewSettingsCards({
 
   const showTriggers = section !== "eligibility";
   const showEligibility = section !== "triggers";
+  const triggerRows = (["trigger", "depth", "gate"] as const).map((key) => (
+    <RepositorySettingRow
+      key={key}
+      locale={locale}
+      presentation={presentation}
+      settingKey={key}
+      overridden={isOverridden(key)}
+      gateUnreadable={gateUnreadable}
+      readOnly={busy || readOnly}
+      editing={editing === key}
+      error={rowError?.key === key ? rowError.message : null}
+      value={currentValue(key)}
+      registerEditButton={(node) => {
+        editButtons.current[key] = node;
+      }}
+      onEdit={() => {
+        setRowError(null);
+        setEditing(key);
+      }}
+      onCancel={() => closeEditor(key)}
+      onRestore={
+        presentation === "repository"
+          ? () => void save(key, { restore: [...SETTING_RESTORE_KEYS[key]] })
+          : undefined
+      }
+    >
+      {editing === key ? (
+        <RepositorySettingEditor
+          locale={locale}
+          presentation={presentation}
+          settingKey={key}
+          settings={settings}
+          busy={busy}
+          overridden={isOverridden(key)}
+          error={rowError?.key === key ? rowError.message : null}
+          onCancel={() => closeEditor(key)}
+          onSave={(fields) => save(key, fields)}
+        />
+      ) : null}
+    </RepositorySettingRow>
+  ));
+  const eligibilityRows = (["drafts", "paused"] as const).map((key) => (
+    <RepositorySettingRow
+      key={key}
+      locale={locale}
+      presentation={presentation}
+      settingKey={key}
+      overridden={isOverridden(key)}
+      gateUnreadable={false}
+      readOnly={busy || readOnly}
+      editing={editing === key}
+      error={rowError?.key === key ? rowError.message : null}
+      value={currentValue(key)}
+      description={
+        key === "paused" && !settings.review_enabled
+          ? t(locale, "targets.settings.pausedHintOn")
+          : undefined
+      }
+      registerEditButton={(node) => {
+        editButtons.current[key] = node;
+      }}
+      onEdit={() => {
+        setRowError(null);
+        setEditing(key);
+      }}
+      onCancel={() => closeEditor(key)}
+      onRestore={
+        presentation === "repository"
+          ? () => void save(key, { restore: [...SETTING_RESTORE_KEYS[key]] })
+          : undefined
+      }
+    >
+      {editing === key ? (
+        <RepositorySettingEditor
+          locale={locale}
+          presentation={presentation}
+          settingKey={key}
+          settings={settings}
+          busy={busy}
+          overridden={isOverridden(key)}
+          error={rowError?.key === key ? rowError.message : null}
+          onCancel={() => closeEditor(key)}
+          onSave={(fields) => save(key, fields)}
+        />
+      ) : null}
+    </RepositorySettingRow>
+  ));
+  if (cards) {
+    return (
+      <>
+        <SettingsCard title={triggersTitle} subtitle={triggersSubtitle} flush>
+          {showTriggers && rowsReady ? <div className="flex flex-col">{triggerRows}</div> : null}
+        </SettingsCard>
+        <SettingsCard title={eligibilityTitle} subtitle={eligibilitySubtitle} flush>
+          <div className="flex flex-col">
+            {showEligibility && rowsReady ? eligibilityRows : null}
+            {behavior}
+          </div>
+        </SettingsCard>
+      </>
+    );
+  }
   return (
     <div data-slot="review-settings-rows" className="flex flex-col">
-      {showTriggers
-        ? (["trigger", "depth", "gate"] as const).map((key) => (
-            <RepositorySettingRow
-              key={key}
-              locale={locale}
-              presentation={presentation}
-              settingKey={key}
-              overridden={isOverridden(key)}
-              gateUnreadable={gateUnreadable}
-              readOnly={busy || readOnly}
-              editing={editing === key}
-              error={rowError?.key === key ? rowError.message : null}
-              value={currentValue(key)}
-              registerEditButton={(node) => {
-                editButtons.current[key] = node;
-              }}
-              onEdit={() => {
-                setRowError(null);
-                setEditing(key);
-              }}
-              onCancel={() => closeEditor(key)}
-              onRestore={
-                presentation === "repository"
-                  ? () => void save(key, { restore: [...SETTING_RESTORE_KEYS[key]] })
-                  : undefined
-              }
-            >
-              {editing === key ? (
-                <RepositorySettingEditor
-                  locale={locale}
-                  presentation={presentation}
-                  settingKey={key}
-                  settings={settings}
-                  busy={busy}
-                  overridden={isOverridden(key)}
-                  error={rowError?.key === key ? rowError.message : null}
-                  onCancel={() => closeEditor(key)}
-                  onSave={(fields) => save(key, fields)}
-                />
-              ) : null}
-            </RepositorySettingRow>
-          ))
-        : null}
-      {showEligibility ? (
-        <>
-          {(["drafts", "paused"] as const).map((key) => (
-            <RepositorySettingRow
-              key={key}
-              locale={locale}
-              presentation={presentation}
-              settingKey={key}
-              overridden={isOverridden(key)}
-              gateUnreadable={false}
-              readOnly={busy || readOnly}
-              editing={editing === key}
-              error={rowError?.key === key ? rowError.message : null}
-              value={currentValue(key)}
-              description={
-                key === "paused" && !settings.review_enabled
-                  ? t(locale, "targets.settings.pausedHintOn")
-                  : undefined
-              }
-              registerEditButton={(node) => {
-                editButtons.current[key] = node;
-              }}
-              onEdit={() => {
-                setRowError(null);
-                setEditing(key);
-              }}
-              onCancel={() => closeEditor(key)}
-              onRestore={
-                presentation === "repository"
-                  ? () => void save(key, { restore: [...SETTING_RESTORE_KEYS[key]] })
-                  : undefined
-              }
-            >
-              {editing === key ? (
-                <RepositorySettingEditor
-                  locale={locale}
-                  presentation={presentation}
-                  settingKey={key}
-                  settings={settings}
-                  busy={busy}
-                  overridden={isOverridden(key)}
-                  error={rowError?.key === key ? rowError.message : null}
-                  onCancel={() => closeEditor(key)}
-                  onSave={(fields) => save(key, fields)}
-                />
-              ) : null}
-            </RepositorySettingRow>
-          ))}
-        </>
-      ) : null}
+      {showTriggers ? triggerRows : null}
+      {showEligibility ? eligibilityRows : null}
     </div>
   );
 }
@@ -822,38 +847,21 @@ export function TargetSettingsTab({
         </div>
       ) : null}
 
-      <SettingsCard
-        title={t(locale, "targets.settings.sectionTriggers")}
-        subtitle={t(locale, "targets.settings.sectionTriggersHint")}
-        flush
-      >
-        <ReviewSettingsCards
-          locale={locale}
-          presentation="repository"
-          settings={effective}
-          overrides={overrides}
-          path={path}
-          readOnly={!canManage}
-          onReload={onReload}
-          section="triggers"
-        />
-      </SettingsCard>
-      <SettingsCard
-        title={t(locale, "targets.settings.sectionEligibility")}
-        subtitle={t(locale, "targets.settings.sectionEligibilityHint")}
-        flush
-      >
-        <ReviewSettingsCards
-          locale={locale}
-          presentation="repository"
-          settings={effective}
-          overrides={overrides}
-          path={path}
-          readOnly={!canManage}
-          onReload={onReload}
-          section="eligibility"
-        />
-      </SettingsCard>
+      <ReviewSettingsCards
+        locale={locale}
+        presentation="repository"
+        settings={effective}
+        overrides={overrides}
+        path={path}
+        readOnly={!canManage}
+        onReload={onReload}
+        section="all"
+        cards
+        triggersTitle={t(locale, "targets.settings.sectionTriggers")}
+        triggersSubtitle={t(locale, "targets.settings.sectionTriggersHint")}
+        eligibilityTitle={t(locale, "targets.settings.sectionEligibility")}
+        eligibilitySubtitle={t(locale, "targets.settings.sectionEligibilityHint")}
+      />
       <ReviewRulesCard
         locale={locale}
         mode="repository"

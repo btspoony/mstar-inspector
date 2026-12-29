@@ -1632,7 +1632,7 @@ export function PullRequestDetailView({
                       return (
                         <li
                           key={`${review.reviewed_at}-${review.head_sha}-${index}`}
-                          className="flex flex-wrap items-center gap-(--spacing-4) border-b border-(--border-subtle) px-4 py-3.5 last:border-b-0"
+                          className="flex flex-wrap items-center gap-(--spacing-4) border-b border-(--border-subtle) px-4 py-3.5 last:border-b-0 max-sm:flex-col max-sm:items-start max-sm:gap-2.5"
                         >
                           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                             <div
@@ -1708,7 +1708,7 @@ export function PullRequestDetailView({
                               </div>
                             ) : null}
                           </div>
-                          <div className="flex shrink-0 items-center gap-3">
+                          <div className="flex shrink-0 items-center gap-3 max-sm:w-full max-sm:justify-between">
                             {score === null || scoreTone === null ? null : (
                               <div
                                 data-slot="review-scores"

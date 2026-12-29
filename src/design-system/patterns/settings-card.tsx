@@ -6,7 +6,7 @@ export type SettingsCardTone = "default" | "danger";
 
 /**
  * The unified `.pn` settings surface: one card grammar shared by every
- * settings tab, repository settings, and bot configuration.
+ * workspace settings tab and single-repository settings page.
  *
  * Surface: `--surface-card`, 1px `--border-subtle` (danger: `--tone-danger-border`),
  * container radius. Header band: `px-5 py-3.5` with a bottom hairline, optional
@@ -24,6 +24,7 @@ export function SettingsCard({
   children,
   id,
   ariaLabel,
+  ariaLabelledby,
   dataRegion,
 }: {
   title: ReactNode;
@@ -36,9 +37,11 @@ export function SettingsCard({
   children?: ReactNode;
   id?: string;
   ariaLabel?: string;
+  ariaLabelledby?: string;
   dataRegion?: string;
 }) {
   const danger = tone === "danger";
+  const hasBody = children !== undefined && children !== null;
   return (
     <section
       data-slot="settings-card"
@@ -46,6 +49,7 @@ export function SettingsCard({
       data-region={dataRegion}
       id={id}
       aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledby}
       className={cn(
         "flex min-w-0 flex-col overflow-hidden rounded-(--radius-container) border border-(--border-subtle) bg-(--surface-card)",
         danger && "border-(--tone-danger-border)",
@@ -55,8 +59,10 @@ export function SettingsCard({
       <div
         data-slot="settings-card-header"
         className={cn(
-          "flex flex-wrap items-center justify-between gap-3 border-b border-(--border-subtle) px-5 py-3.5 max-sm:px-3.5 max-sm:py-3",
-          danger && "border-b-(--tone-danger-border) bg-(--tone-danger-bg)",
+          "flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 max-sm:px-3.5 max-sm:py-3",
+          hasBody && "border-b border-(--border-subtle)",
+          danger && "bg-(--tone-danger-bg)",
+          danger && hasBody && "border-b-(--tone-danger-border)",
         )}
       >
         <div className="flex min-w-0 flex-col gap-0.5">
@@ -79,14 +85,18 @@ export function SettingsCard({
         </div>
         {action ? <div className="flex flex-wrap items-center gap-2">{action}</div> : null}
       </div>
-      {children === undefined || children === null ? null : (
+      {hasBody ? (
         <div
           data-slot="settings-card-body"
-          className={flush ? "p-0" : "px-5 py-4 max-sm:px-3.5 max-sm:py-3.5"}
+          className={
+            flush
+              ? "p-0 [&_[data-slot='settings-row']]:px-5 [&_[data-slot='settings-row']]:py-3.5 max-sm:[&_[data-slot='settings-row']]:px-3.5 max-sm:[&_[data-slot='settings-row']]:py-3 [&_[data-slot='repo-config-row']]:px-5 [&_[data-slot='repo-config-row']]:py-3.5 max-sm:[&_[data-slot='repo-config-row']]:px-3.5 max-sm:[&_[data-slot='repo-config-row']]:py-3"
+              : "px-5 py-4 max-sm:px-3.5 max-sm:py-3.5"
+          }
         >
           {children}
         </div>
-      )}
+      ) : null}
     </section>
   );
 }
