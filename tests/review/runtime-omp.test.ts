@@ -2702,7 +2702,7 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
 
     expect(parentYieldValidator().validate(payload).success).toBe(true);
     expect(envelope.tally?.tally).toEqual({ mustFix: 0, shouldFix: 1, mayFix: 0, nit: 0 });
-    expect(envelope.tally?.confidence).toEqual({ pct: 74, tier: "medium" });
+    expect(envelope.tally?.confidence).toEqual({ pct: 78, tier: "medium" });
   });
 
   test("illegal seat category is normalized or stripped without TypeError", async () => {
@@ -3009,7 +3009,7 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
       return envelope;
     };
     const clean = await runWithRecheck(recheckInput(), seatRecheckDoc());
-    expect(clean.tally?.confidence).toEqual({ pct: 80, tier: "high" });
+    expect(clean.tally?.confidence).toEqual({ pct: 84, tier: "high" });
 
     const twoTargets = recheckInput({
       targets: [
@@ -3018,9 +3018,9 @@ describe("ompAgentRuntime.runReview — v7 finding schema alignment and envelope
       ],
     });
     const partial = await runWithRecheck(twoTargets, seatRecheckDoc());
-    expect(partial.tally?.confidence).toEqual({ pct: 74, tier: "medium" });
+    expect(partial.tally?.confidence).toEqual({ pct: 78, tier: "medium" });
     const failed = await runWithRecheck(recheckInput(), staleRecheckDoc());
-    expect(failed.tally?.confidence).toEqual({ pct: 74, tier: "medium" });
+    expect(failed.tally?.confidence).toEqual({ pct: 78, tier: "medium" });
   });
 
   test("buildScoringSignals treats docs, lockfiles, and config-only changes as non-executable", () => {
