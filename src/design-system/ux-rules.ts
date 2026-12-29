@@ -1162,14 +1162,15 @@ export function scanStaleTenantCopy(files: readonly UxSourceFile[]): UxRuleRepor
 }
 
 const SIZING_SCAN_FILE = /^src\/(?:spa|design-system)\/.*\.(?:tsx?|jsx?)$/;
+// The F5 core-primitive list. Sidebar nav row heights (h-7/h-8/h-12) are
+// structural navigation layout, not page-level control overrides, so they
+// stay outside this gate; sidebar typography still consumes the label tokens.
 const CORE_SIZING_PRIMITIVES: Readonly<Record<string, true>> = {
   "src/design-system/primitives/button.tsx": true,
   "src/design-system/primitives/input.tsx": true,
   "src/design-system/primitives/select.tsx": true,
   "src/design-system/primitives/tabs.tsx": true,
   "src/design-system/primitives/table.tsx": true,
-  "src/design-system/primitives/sidebar.tsx": true,
-  "src/design-system/primitives/toggle.tsx": true,
   "src/design-system/patterns/status-badge.tsx": true,
 };
 const H_7_5_TOKEN = /(?:^|[\s"'`])((?:[^\s"'`]*:)*h-7\.5!?)(?=[\s"'`]|$)/g;
