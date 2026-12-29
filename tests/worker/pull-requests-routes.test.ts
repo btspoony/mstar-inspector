@@ -521,7 +521,7 @@ describe("GET /api/targets/:targetId/pull-requests/:owner/:repo/:number", () => 
       owner: "acme",
       repo: "widgets",
       author_login: null,
-      check_min_score: 60,
+      check_min_score: 80,
     });
     expect(body.pull_request).not.toHaveProperty("failure_count");
     expect(body.pull_request).not.toHaveProperty("latest_review");

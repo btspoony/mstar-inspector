@@ -2445,7 +2445,7 @@ describe("review gate (payload and ops)", () => {
       app: { github_visibility: string | null };
     };
     expect(body.can_manage).toBe(true);
-    expect(body.check_gate).toEqual({ min_score: 60, pass_verdicts: ["ship it"] });
+    expect(body.check_gate).toEqual({ min_score: 80, pass_verdicts: ["ship it"] });
     // F2: App identity fields are null on the bot-config payload.
     expect(body.app.github_visibility).toBeNull();
 

@@ -1283,7 +1283,7 @@ describe("pull request detail reads", () => {
     expect((await store.listPullRequests(SCOPE)).rows[0]!.author_login).toBe("octocat");
     expect((await store.getPullRequestDetail(SCOPE, "acme", "widgets", 131))!.head).toMatchObject({
       author_login: "octocat",
-      check_min_score: 60,
+      check_min_score: 80,
     });
     // Inheriting target reads the live workspace floor.
     db.raw.prepare("UPDATE review_targets SET follow_workspace_defaults = 1, review_config_override_mask = 0 WHERE id = ?").run(TARGET_ID);
@@ -1306,13 +1306,13 @@ describe("pull request detail reads", () => {
     // A missing workspace floor falls back to the shared default.
     db.raw.prepare("UPDATE workspaces SET check_min_score = NULL WHERE id = ?").run(WORKSPACE);
     db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 0, follow_workspace_defaults = 1 WHERE id = ?").run(TARGET_ID);
-    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(60);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(80);
     // An invalid stored target floor falls back to the shared default too.
     db.raw.run("PRAGMA ignore_check_constraints = ON");
     db.raw
       .prepare("UPDATE review_targets SET follow_workspace_defaults = 0, review_config_override_mask = 4, check_min_score = 150 WHERE id = ?")
       .run(TARGET_ID);
-    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(60);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(80);
     db.raw.run("PRAGMA ignore_check_constraints = OFF");
   });
 

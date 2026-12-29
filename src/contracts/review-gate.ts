@@ -13,7 +13,7 @@ export const CHECK_MIN_CONFIDENCE_MIN = 0;
 export const CHECK_MIN_CONFIDENCE_MAX = 100;
 
 /** The floor a new App starts at when its workspace has not chosen one. */
-export const DEFAULT_CHECK_MIN_SCORE = 60;
+export const DEFAULT_CHECK_MIN_SCORE = 80;
 
 /** Integer 0..100 — the one predicate the write faces and the reads share. */
 export function isCheckMinScoreValue(value: unknown): value is number {
