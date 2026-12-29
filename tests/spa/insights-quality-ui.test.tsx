@@ -246,7 +246,7 @@ describe("QualityMetricsSection static render", () => {
       const headers = [...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th')].map(
         (th) => th.textContent,
       );
-      expect(headers).toEqual(["所属仓库", "文件", "发现数", "必须修复"]);
+      expect(headers).toEqual(["仓库", "热点文件", "发现数", "必须修复"]);
       expect(rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr')[0]).toEqual([
         "acme/web",
         "src/a.ts",
@@ -509,7 +509,7 @@ describe("Task 4 quality filters and tables", () => {
       const headers = [...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th')].map(
         (th) => th.textContent,
       );
-      expect(headers[0]).toBe("所属仓库");
+      expect(headers[0]).toBe("仓库");
       expect(headers[1]).toBe(t("zh_CN", "insights.quality.file"));
       const rows = rowsOf(container, '[data-slot="insights-quality-hotspots"] tbody tr');
       expect(rows.map((row) => row.slice(0, 2))).toEqual([
@@ -529,7 +529,7 @@ describe("Task 4 quality filters and tables", () => {
         const headers = [
           ...container.querySelectorAll('[data-slot="insights-quality-hotspots"] thead th'),
         ].map((th) => th.textContent);
-        expect(headers).not.toContain("所属仓库");
+        expect(headers).not.toContain("仓库");
         expect(headers[0]).toBe(t("zh_CN", "insights.quality.file"));
       });
     }

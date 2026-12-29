@@ -543,12 +543,13 @@ describe("pull request detail (mounted)", () => {
     try {
       const read = () => ({
         verdict: container.querySelector('[data-slot="verdict-summary"] [data-slot="status-badge"]')?.textContent ?? "",
-        meta: container.querySelector('[data-slot="pr-meta"]')?.textContent ?? "",
       });
       expect(read().verdict).toBe(t("en", "pullRequests.verdictShipIt"));
-      expect(read().meta).toContain("model-00");
 
       await press(win, container.querySelectorAll<HTMLElement>('[role="tab"]')[1]);
+      const reviewHeads = () =>
+        [...container.querySelectorAll('[data-slot="review-head"]')].map((node) => node.textContent ?? "");
+      expect(reviewHeads()[0]).toContain("model-00");
       const pagerButton = (label: string) =>
         [...container.querySelectorAll<HTMLButtonElement>('[data-slot="long-list-nav"] button')].find(
           (button) => button.textContent === label,
@@ -564,9 +565,9 @@ describe("pull request detail (mounted)", () => {
       ]);
       expect(read()).toEqual({
         verdict: t("en", "pullRequests.verdictShipIt"),
-        meta: expect.stringContaining("model-00"),
       });
-      expect(read().meta).not.toContain("model-10");
+      expect(reviewHeads().join(" ")).toContain("model-10");
+      expect(reviewHeads().join(" ")).toContain("model-11");
     } finally {
       await unmount();
     }

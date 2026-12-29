@@ -1153,7 +1153,6 @@ export function PullRequestDetailView({
           severity: severityOption === undefined ? activeSeverity : t(locale, severityOption.labelKey),
         });
   const latestReview = detail.latest_review;
-  const latestAttribution = latestReview === null ? "" : reviewAttribution(locale, latestReview);
   const [copyOutcome, setCopyOutcome] = useState<Readonly<Record<string, "copied" | "failed">>>({});
   const copyTimers = useRef<Record<string, ReturnType<typeof setTimeout> | undefined>>({});
   const mounted = useRef(false);
@@ -1210,7 +1209,7 @@ export function PullRequestDetailView({
             <span className="mr-2 font-mono text-sm font-normal text-(--text-faint)">#{pr.number}</span>{" "}
             {pr.title}
           </h2>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-(--text-muted)">
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-(--text-muted)">
             <a
               href={githubPullRequestUrl(pr.owner, pr.repo, pr.number)}
               target="_blank"
@@ -1222,28 +1221,33 @@ export function PullRequestDetailView({
               })}
               className="inline-flex items-center gap-1 font-mono text-xs text-(--text-secondary) tabular-nums underline-offset-2 hover:underline"
             >
-              {t(locale, "pullRequests.prNumber", { owner: pr.owner, repo: pr.repo, number: pr.number })}
+              {pr.owner}/{pr.repo}
               <ExternalLink aria-hidden="true" className="size-3" />
             </a>
-            <StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>
-            <ReviewingBadge locale={locale} reviewing={pr.reviewing} />
             {pr.head_sha === "" ? null : (
-              <code
-                data-slot="head-sha"
-                className="font-mono text-xs text-(--text-muted)"
-                title={t(locale, "pullRequests.headSha")}
-              >
-                {pr.head_sha.slice(0, 7)}
-              </code>
+              <>
+                <span aria-hidden="true" className="text-(--text-faint)">·</span>
+                <code
+                  data-slot="head-sha"
+                  className="font-mono text-xs text-(--text-muted)"
+                  title={t(locale, "pullRequests.headSha")}
+                >
+                  {pr.head_sha.slice(0, 7)}
+                </code>
+              </>
             )}
             {authorLogin === null ? null : (
-              <span data-slot="pr-author" className="text-(--text-muted)">@{authorLogin}</span>
+              <>
+                <span aria-hidden="true" className="text-(--text-faint)">·</span>
+                <span data-slot="pr-author" className="text-(--text-muted)">@{authorLogin}</span>
+              </>
             )}
-            {latestAttribution === "" ? null : (
-              <span data-slot="pr-meta" className="font-mono text-xs text-(--text-faint)">
-                {latestAttribution}
-              </span>
-            )}
+            <span aria-hidden="true" className="text-(--text-faint)">·</span>
+            <span data-slot="pr-updated" className="text-(--text-muted)" title={pr.last_seen_at}>
+              {formatRelativeTime(pr.last_seen_at, locale)}
+            </span>
+            <StatusBadge tone={pill.tone} strength="soft">{pill.label}</StatusBadge>
+            <ReviewingBadge locale={locale} reviewing={pr.reviewing} />
           </div>
         </div>
         <div data-slot="pr-detail-actionbar" className="flex flex-wrap items-center gap-2">

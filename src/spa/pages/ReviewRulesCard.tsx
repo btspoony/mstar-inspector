@@ -86,7 +86,14 @@ function parseStringList(value: unknown): string[] | null {
 }
 
 function parseRulesValues(value: unknown): ReviewRulesValues | null {
-  const record = asRecord(value);
+  const direct = asRecord(value);
+  if (direct === null) return null;
+  // Tolerate a repository-shaped envelope (`{ effective: ... }`) served by
+  // test fixtures; the live workspace route returns the flat values object.
+  const record =
+    typeof direct.customRules === "string"
+      ? direct
+      : asRecord(direct.effective);
   if (record === null) return null;
   const pathIgnoreGlobs = parseStringList(record.pathIgnoreGlobs);
   const targetBranches = parseStringList(record.targetBranches);

@@ -22,7 +22,7 @@ import {
   PullRequestDetail as PullRequestDetailFace,
   PullRequestDetailView,
 } from "../../src/spa/pages/PullRequestDetail";
-import { defaultFamily, formatReviewDuration, recordId } from "../../src/spa/pages/pullRequestDetailModel";
+import { defaultFamily, formatReviewDuration, recordId, reviewAttribution } from "../../src/spa/pages/pullRequestDetailModel";
 import { withMarkup } from "./dom";
 import {
   DETAIL,
@@ -339,10 +339,11 @@ describe("pull request detail face (static SSR)", () => {
       expect(header).not.toBeNull();
       const shaChip = header.querySelector('[data-slot="head-sha"]')!;
       const metaRow = shaChip.parentElement!;
-      expect(metaRow.querySelector("a")?.textContent).toContain("acme/web #133");
+      expect(metaRow.querySelector("a")?.textContent).toContain("acme/web");
       expect(metaRow.textContent).toContain(t("en", "pullRequests.state.merged"));
       expect(metaRow.querySelector('[data-slot="pr-author"]')?.textContent).toBe("@mika");
-      expect(metaRow.querySelector('[data-slot="pr-meta"]')?.textContent).toContain("kimi-for-coding");
+      expect(metaRow.querySelector('[data-slot="pr-updated"]')?.textContent).not.toBe("");
+      expect(metaRow.querySelector('[data-slot="pr-meta"]')).toBeNull();
       expect(header.querySelector("h2")?.textContent).toBe("#133 Fix the login flow");
 
       const actionbar = header.querySelector('[data-slot="pr-detail-actionbar"]')!;
@@ -455,28 +456,27 @@ describe("pull request detail face (static SSR)", () => {
         rel: "noopener noreferrer",
         name: t("en", "pullRequests.openOnGithub", { owner: "acme", repo: "web", number: 133 }),
         glyph: true,
-        text: t("en", "pullRequests.prNumber", { owner: "acme", repo: "web", number: 133 }),
+        text: "acme/web",
       },
     ]);
   });
 
-  test("the header meta names GitHub, head sha, author and attribution without aside facts", async () => {
+  test("the header meta names GitHub, head sha, author and time without aside facts", async () => {
     const markup = face({}, { author_login: "dana" });
     const read = await withMarkup(markup, (container) => ({
       chips: [...container.querySelectorAll<HTMLElement>('[data-slot="head-sha"]')].map(
         (chip) => chip.textContent ?? "",
       ),
-      meta: container.querySelector('[data-slot="pr-meta"]')?.textContent ?? "",
+      updated: container.querySelector('[data-slot="pr-updated"]')?.textContent ?? "",
       author: container.querySelector('[data-slot="pr-author"]')?.textContent ?? "",
     }));
     expect(markup).toContain("Fix the login flow");
-    expect(markup).toContain("acme/web #133");
+    expect(markup).toContain("acme/web");
     expect(markup).toContain(t("en", "pullRequests.state.merged"));
     expect(read.chips).toEqual(["aaa111b"]);
     expect(read.author).toBe("@dana");
-    expect(read.meta).toContain(
-      t("en", "pullRequests.reviewMeta", { model: "kimi-for-coding", provider: "openrouter" }),
-    );
+    expect(read.updated).not.toBe("");
+    expect(markup).not.toContain('data-slot="pr-meta"');
     expect(markup).not.toContain(t("en", "pullRequests.firstSeen"));
     expect(markup).not.toContain(t("en", "pullRequests.lastSeen"));
     expect(
@@ -504,30 +504,10 @@ describe("pull request detail face (static SSR)", () => {
     ).toBe(false);
   });
 
-  test("a review whose configured head IS the serving provider prints its name once", async () => {
+  test("a review whose configured head IS the serving provider prints its name once", () => {
     const same = "commandcode/deepseek/deepseek-v4.1-flash";
-    const meta = await withMarkup(
-      face(
-        {
-          reviews: page([
-            {
-              verdict: "ship it",
-              model: same,
-              provider: same,
-              reviewed_at: "2026-11-01 08:00:00",
-              head_sha: "aaa111b",
-              round: 1,
-              duration_ms: null,
-              severity_counts: {},
-            },
-          ]),
-        },
-        {},
-        { verdict: "ship it", reviewed_at: "2026-11-01 08:00:00", model: same, provider: same },
-      ),
-      (container) => container.querySelector('[data-slot="pr-meta"]')?.textContent ?? "",
-    );
-    expect(meta.split(same).length - 1).toBe(1);
+    const attribution = reviewAttribution("en", { model: same, provider: same });
+    expect(attribution.split(same).length - 1).toBe(1);
   });
 
   test("hero and review badges paint a verdict with the same semantic tone", async () => {
