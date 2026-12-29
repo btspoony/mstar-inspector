@@ -643,20 +643,29 @@ type AcStatus = "met" | "partial" | "unmet" | "unknown";
 const AC_PARTIAL_RE = /\b(?:cut|partial(?:ly)?|partly)\b|\bin part\b/i;
 const AC_DISQUALIFIER_RE =
   /\b(?:not|never|no|without|pending|unverified|missing|failed|blocked|skipped)\b/i;
-const AC_SEPARATOR_RE = /—|–| - |: /g;
+const AC_SEPARATOR_RE = /—|–| - |: /;
 
-/** Only the status segment after the last separator counts; `;` never splits. */
-function acStatusSegment(line: string): string {
-  let start = 0;
-  for (const match of line.matchAll(AC_SEPARATOR_RE)) start = match.index + match[0].length;
-  return line.slice(start);
-}
-
-function acLineStatus(line: string): AcStatus {
-  const segment = acStatusSegment(line);
+function classifyAcSegment(segment: string): AcStatus {
   if (AC_PARTIAL_RE.test(segment)) return "partial";
   if (/\bunmet\b/i.test(segment) || AC_DISQUALIFIER_RE.test(segment)) return "unmet";
   if (/\bmet\b/i.test(segment)) return "met";
+  return "unknown";
+}
+
+/**
+ * The trailing segment wins when it carries a status token (`;` never splits).
+ * When it only holds a reason (`met: tests pass`), use the last status segment
+ * instead, keeping any negation in that same segment (`not met: fails`).
+ */
+function acLineStatus(line: string): AcStatus {
+  const segments = line.split(AC_SEPARATOR_RE);
+  const trailing = segments[segments.length - 1] ?? "";
+  const trailingStatus = classifyAcSegment(trailing);
+  if (trailingStatus !== "unknown") return trailingStatus;
+  for (let index = segments.length - 2; index >= 0; index -= 1) {
+    const status = classifyAcSegment(segments[index] ?? "");
+    if (status !== "unknown") return status;
+  }
   return "unknown";
 }
 

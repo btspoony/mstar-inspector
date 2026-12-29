@@ -1583,6 +1583,63 @@ describe("report sections (mstar.report/v1 side document)", () => {
     }
   });
 
+  test("AC parsing reads a status word followed by a reason as that status", () => {
+    for (const ac of [
+      "- AC-1 — met: tests pass",
+      "- AC-1 — met - verified by unit suite",
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).toContain("> [!TIP]");
+      expect(body).toContain("All 1 / 1 linked-issue ACs verified");
+      expect(body).toContain(`> - ✅ ${ac.slice(2)}`);
+      expect(body).not.toContain("> [!WARNING]");
+    }
+  });
+
+  test("AC parsing fails safe when the status before a reason is unmet or cut", () => {
+    for (const [ac, rendered] of [
+      ["- AC-1 — unmet: fails", "- ❌ AC-1 — unmet: fails"],
+      ["- AC-1 — cut: out of scope", "- ⚠️ AC-1 — cut: out of scope"],
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).not.toContain("> [!TIP]");
+      expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
+      expect(body).toContain("> [!WARNING]");
+      expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+      expect(body).toContain(rendered);
+    }
+  });
+
   test("sinceSha merges into the top metadata line between the sha and the gate", () => {
     const publicationMarker = buildPublicationMarker({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
