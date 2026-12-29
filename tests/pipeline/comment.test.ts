@@ -3408,6 +3408,22 @@ describe("Gate Card V1.1 placement and legacy V1 identity (contract §5)", () =>
     expect(unversioned).not.toContain("Delivery score cap");
   });
 
+  test("Gate Card V1.1 renders the 80 ceiling for an incomplete verdict cap", () => {
+    const capped: ReviewOutput = {
+      ...v2Output,
+      tally: {
+        ...v2Output.tally!,
+        verdict: "incomplete",
+        scorePct: 80,
+        caps: ["incomplete-verdict"],
+        score_version: SCORING_V2_SCORE_VERSION,
+      },
+    };
+    const body = buildReviewBody(capped);
+    expect(body).toContain("<details><summary>Score breakdown</summary>");
+    expect(body).toContain("- Delivery score cap: 80 (see confidence limits).");
+  });
+
   test("legacy V1 output with confidence-free tally has no score breakdown and is byte-identical to the renderer", () => {
     const legacy: ReviewOutput = {
       schema: "mstar.review/v1",

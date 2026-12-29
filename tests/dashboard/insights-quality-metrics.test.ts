@@ -1030,6 +1030,59 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(even.qualityMetrics.median_fix_cycle_ms).toBe(251);
   });
 
+  test("median_fix_cycle_ms boundaries: zero-duration sample, null assessment exclusion, flattened groups", async () => {
+    const db = createMigratedTestD1();
+    seedTenant(db, {
+      workspaceId: WORKSPACE,
+      botId: "bot-med2",
+      targetId: "target-med2",
+      owner: "acme",
+      repo: "med2",
+      repoId: 5302,
+      githubAppId: 9332,
+    });
+    seedReview(db, {
+      id: "r-med2",
+      targetId: "target-med2",
+      botId: "bot-med2",
+      owner: "acme",
+      repo: "med2",
+      prNumber: 1,
+    });
+    seedPublication(db, { id: "pub-med2", botId: "bot-med2", owner: "acme", repo: "med2", prNumber: 1 });
+    const seed = (id: string, mergeClass: string, duration: number | null) => {
+      seedFinding(db, {
+        id,
+        botId: "bot-med2",
+        targetId: "target-med2",
+        owner: "acme",
+        repo: "med2",
+        prNumber: 1,
+        publicationId: "pub-med2",
+        state: "addressed",
+        original: { mergeClass, filePath: "src/m.ts" },
+      });
+      if (duration === null) {
+        db.raw.prepare("UPDATE review_findings SET last_assessed_ms = NULL WHERE id = ?").run(id);
+      } else {
+        db.raw.prepare("UPDATE review_findings SET last_assessed_ms = created_ms + ? WHERE id = ?").run(duration, id);
+      }
+    };
+
+    seed("f-zero", "must-fix", 0);
+    const single = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(single.qualityMetrics.median_fix_cycle_ms).toBe(0);
+
+    seed("f-null-assessed", "must-fix", null);
+    const excluded = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(excluded.qualityMetrics.median_fix_cycle_ms).toBe(0);
+
+    seed("f-should", "should-fix", 300);
+    seed("f-nit", "nit", 200);
+    const flattened = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(flattened.qualityMetrics.median_fix_cycle_ms).toBe(200);
+  });
+
   test("hotspot_files counts must-fix findings in total/addressed/open buckets", async () => {
     const db = createMigratedTestD1();
     seedTenant(db, {

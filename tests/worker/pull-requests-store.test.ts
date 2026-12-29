@@ -1293,6 +1293,16 @@ describe("pull request detail reads", () => {
       .prepare("UPDATE review_targets SET follow_workspace_defaults = 0, review_config_override_mask = 4, check_min_score = 85 WHERE id = ?")
       .run(TARGET_ID);
     expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(85);
+    // The floor 0 is a valid integer override, never coerced to null or the default.
+    db.raw
+      .prepare("UPDATE review_targets SET follow_workspace_defaults = 0, review_config_override_mask = 4, check_min_score = 0 WHERE id = ?")
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(0);
+    expect((await store.getPullRequestDetail(SCOPE, "acme", "widgets", 131))!.head.check_min_score).toBe(0);
+    // An inherited floor 0 also survives as 0.
+    db.raw.prepare("UPDATE workspaces SET check_min_score = 0 WHERE id = ?").run(WORKSPACE);
+    db.raw.prepare("UPDATE review_targets SET follow_workspace_defaults = 1, review_config_override_mask = 0 WHERE id = ?").run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(0);
     // A missing workspace floor falls back to the shared default.
     db.raw.prepare("UPDATE workspaces SET check_min_score = NULL WHERE id = ?").run(WORKSPACE);
     db.raw.prepare("UPDATE review_targets SET review_config_override_mask = 0, follow_workspace_defaults = 1 WHERE id = ?").run(TARGET_ID);
@@ -1313,12 +1323,15 @@ describe("pull request detail reads", () => {
       ["r-v1", JSON.stringify({ tally: { caps: ["partial-seat-coverage"], score_version: "scoring-v2.0-beta.3" } })],
       ["r-empty", JSON.stringify({ tally: { caps: [], score_version: "   " } })],
       ["r-wrong", JSON.stringify({ tally: { caps: "nope", score_version: 7 } })],
+      ["r-badjson", "{not json"],
       ["r-null", null],
     ];
+    db.raw.run("PRAGMA ignore_check_constraints = ON");
     envelopes.forEach(([id, envelope], index) => {
       seedReview(db, id, `2026-01-03 00:00:0${index + 1}`, "approve", 2);
       db.raw.prepare("UPDATE reviews SET envelope = ? WHERE id = ?").run(envelope, id);
     });
+    db.raw.run("PRAGMA ignore_check_constraints = OFF");
     const head = await store.getPullRequestHead(SCOPE, "acme", "widgets", 131);
     expect(head!.latest_review).toMatchObject({
       round: 2,
@@ -1327,6 +1340,7 @@ describe("pull request detail reads", () => {
     });
     const page = await store.listPullRequestReviews(SCOPE, "acme", "widgets", 131, { offset: 0, limit: 10 });
     expect(page!.items.map((item) => [item.round, item.caps, item.score_version])).toEqual([
+      [2, null, null],
       [2, null, null],
       [2, null, null],
       [2, "[]", null],
@@ -1338,6 +1352,33 @@ describe("pull request detail reads", () => {
       caps: '["partial-seat-coverage"]',
       score_version: "scoring-v2.0-beta.3",
     });
+  });
+
+  test("a legacy NULL override mask falls back to follow_workspace_defaults for the gate floor", async () => {
+    const db = await detailFixture();
+    const store = createReviewBotsStore(db);
+    await store.upsertPullRequest(PR);
+    for (const trigger of db.raw
+      .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'review_targets'")
+      .all() as Array<{ name: string }>) {
+      db.raw.run(`DROP TRIGGER "${trigger.name}"`);
+    }
+    db.raw.run("ALTER TABLE review_targets DROP COLUMN review_config_override_mask");
+    db.raw.run(
+      "ALTER TABLE review_targets ADD COLUMN review_config_override_mask INTEGER DEFAULT 0 CHECK (review_config_override_mask BETWEEN 0 AND 63)",
+    );
+    db.raw.prepare("UPDATE workspaces SET check_min_score = 72 WHERE id = ?").run(WORKSPACE);
+    db.raw
+      .prepare(
+        "UPDATE review_targets SET check_min_score = 85, review_config_override_mask = NULL, follow_workspace_defaults = 1 WHERE id = ?",
+      )
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(72);
+    db.raw
+      .prepare("UPDATE review_targets SET review_config_override_mask = NULL, follow_workspace_defaults = 0 WHERE id = ?")
+      .run(TARGET_ID);
+    expect((await store.getPullRequestHead(SCOPE, "acme", "widgets", 131))!.check_min_score).toBe(85);
+    expect((await store.getPullRequestDetail(SCOPE, "acme", "widgets", 131))!.head.check_min_score).toBe(85);
   });
 
   test("includeResolved widens findings to addressed/dismissed with state, last_seen_round and resolution_summary", async () => {
