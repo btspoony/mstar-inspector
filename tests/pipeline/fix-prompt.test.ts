@@ -149,7 +149,8 @@ describe("buildAgentFixPrompt item rendering", () => {
     expect(fence.length).toBe(3);
     expect(content).toContain("Wrap me");
     expect(content).toContain("acme/widgets#42");
-    expect(content).toContain(PR.headSha);
+    expect(content).toContain("(head 0123456)");
+    expect(content).not.toContain(PR.headSha);
   });
 });
 
@@ -174,10 +175,11 @@ describe("buildAgentFixPrompt sanitization", () => {
     expect(output).toContain("[REDACTED]");
   });
 
-  test("preserves the trusted head SHA while redacting finding text", () => {
+  test("renders the 7-char head in the header while redacting finding text", () => {
     const output = buildAgentFixPrompt(input([finding("must-fix", "Hash leak", `leaked ${PR.headSha}`)]));
     expect(output).not.toBeNull();
-    expect(output!.split(PR.headSha).length - 1).toBe(1);
+    expect(output!.split("(head 0123456)").length - 1).toBe(1);
+    expect(output).not.toContain(PR.headSha);
     expect(output).toContain("[REDACTED]");
   });
 
@@ -299,6 +301,25 @@ describe("buildAgentFixPrompt strict maxChars budget", () => {
     );
     expect(three!.startsWith("<details><summary>📋 Fix prompt for AI coding agents (3 items)</summary>")).toBe(true);
     expect(buildAgentFixPromptSection(input([finding("nit", "Only nit", "body")]))).toBeNull();
+  });
+
+  test("budget-trimmed section heading counts only the items actually retained", () => {
+    const findings = [
+      finding("must-fix", "Must item", "Must body.", { file_path: "src/a.ts", line_start: 1 }),
+      finding("should-fix", "Should item", "Should body.", { file_path: "src/b.ts", line_start: 2 }),
+      finding("may-fix", "May item", "May body.", { file_path: "src/c.ts", line_start: 3 }),
+    ];
+    const two = buildAgentFixPromptSection(
+      input(findings.slice(0, 2), { maxChars: GITHUB_COMMENT_MAX_CHARS }),
+    )!;
+    // One char below the 2-item section fits only the leading must-fix item.
+    const trimmed = buildAgentFixPromptSection(input(findings, { maxChars: two.length - 1 }));
+    expect(trimmed).not.toBeNull();
+    expect(trimmed!.length).toBeLessThanOrEqual(two.length - 1);
+    expect(trimmed!.startsWith("<details><summary>📋 Fix prompt for AI coding agents (1 item)</summary>")).toBe(true);
+    expect(trimmed).toContain("Must item");
+    expect(trimmed).not.toContain("Should item");
+    expect(trimmed).not.toContain("May item");
   });
 
   test("prefers finding.fix and strips legacy nested labels from finding.body", () => {

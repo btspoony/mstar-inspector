@@ -325,10 +325,8 @@ import { readWorkspaceRerunBadgeSettings } from "../store/workspace-rerun-badge"
 import { deploymentModeOf, type DeploymentMode } from "../worker/env";
 import {
   createTargetsStore,
-  getWorkspaceReviewDefaults,
   reviewConfigOverrideMask,
   REVIEW_CONFIG_OVERRIDE_BITS,
-  type ReviewTargetRow,
 } from "../dashboard/targets-store";
 import { DEFAULT_CHECK_MIN_SCORE, isCheckMinScoreValue } from "../contracts/review-gate";
 import {
@@ -5509,19 +5507,13 @@ async function preparePhase(
           prNumber: payload.pr_number,
         });
   let gateFloor: number | undefined;
-  if (targetRow !== null) {
-    try {
-      const mask = reviewConfigOverrideMask(targetRow);
-      if ((mask & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score) !== 0) {
-        gateFloor = isCheckMinScoreValue(targetRow.check_min_score)
-          ? targetRow.check_min_score
-          : DEFAULT_CHECK_MIN_SCORE;
-      } else {
-        gateFloor = (await getWorkspaceReviewDefaults(deps.env.DB, targetRow.workspace_id)).checkMinScore;
-      }
-    } catch {
-      gateFloor = undefined;
-    }
+  if (
+    targetRow !== null &&
+    (reviewConfigOverrideMask(targetRow) & REVIEW_CONFIG_OVERRIDE_BITS.check_min_score) !== 0
+  ) {
+    gateFloor = isCheckMinScoreValue(targetRow.check_min_score)
+      ? targetRow.check_min_score
+      : DEFAULT_CHECK_MIN_SCORE;
   }
   const admittedSnapshot: PreparedAttempt = {
       headSha,

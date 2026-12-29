@@ -598,7 +598,7 @@ describe("prepareAttempt", () => {
     expect(step.prepared.gateFloor).toBeUndefined();
   });
 
-  test("gateFloor resolves from the target override and workspace default, and omits fail-open when absent", async () => {
+  test("gateFloor resolves only from a target override and omits fail-open when inherited", async () => {
     const { deps, db } = await makeDeps();
     db.raw.prepare("UPDATE workspaces SET check_min_score = 70 WHERE id = 'default'").run();
     db.raw
@@ -613,7 +613,8 @@ describe("prepareAttempt", () => {
     h.sandbox.resolvedSha = SHA;
     const inherited = await prepareAttempt(deps, makeRef(inheritedPayload));
     if (inherited.kind !== "prepared") throw new Error(`prepare did not hand off: ${inherited.kind}`);
-    expect(inherited.prepared.gateFloor).toBe(70);
+    // No extra workspace read here: inherited floors are omitted fail-open.
+    expect(inherited.prepared.gateFloor).toBeUndefined();
 
     db.raw
       .prepare(
@@ -4755,7 +4756,8 @@ describe("the SEC-01 publish gate", () => {
     expect(await publishAttempt(publishing, ref, collected.collected.publicationId)).toMatchObject({ outcome: { kind: "ok" } });
     const send = h.commenterCalls.find((call) => call.op === "post-prepared");
     const body = (send?.args as { body: string } | undefined)?.body ?? "";
-    expect(body).toContain(`commit ${SHA.slice(0, 7)}`);
+    expect(body).toContain(`Round 1 · \`${SHA.slice(0, 7)}\``);
+    expect(body).not.toContain(`commit ${SHA.slice(0, 7)}`);
     expect(body).toContain(`sha=${SHA}`);
   });
 

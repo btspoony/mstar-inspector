@@ -1017,7 +1017,7 @@ describe("recheck round attribution — status and row accounting (§7.7/§7.4/�
 
     expect(failureRows(db)).toHaveLength(0);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("assessed 1 of 1 prior finding(s) this round");
+    expect(prepared.body).not.toContain("- **Coverage**");
     expect(prepared.body).toContain("fixed in diff, checked against current code");
     expect(h.commenterCalls.some((c) => c.op === "resolve")).toBe(true);
   });

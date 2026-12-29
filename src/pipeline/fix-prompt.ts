@@ -188,18 +188,19 @@ function renderPrompt(header: string, items: readonly PreparedFinding[], bodyLim
   return `${fence}\n${content}\n${fence}`;
 }
 
-function renderWithinBudget(input: AgentFixPromptInput, budget: number): string | null {
+function renderWithinBudget(input: AgentFixPromptInput, budget: number): { prompt: string; count: number } | null {
   if (!(budget > 0)) return null;
   const secretValues = input.secretValues ?? [];
   const ordered = orderedFindings(input.findings, input.includeNit === true);
   if (ordered.length === 0) return null;
-  const header = `Fix prompt for ${sanitizeMetadata(input.pr.owner, secretValues)}/${sanitizeMetadata(input.pr.repo, secretValues)}#${input.pr.prNumber} (head ${sanitizeMetadata(input.pr.headSha, secretValues)})`;
+  const head = sanitizeMetadata(input.pr.headSha, secretValues).trim().slice(0, 7);
+  const header = `Fix prompt for ${sanitizeMetadata(input.pr.owner, secretValues)}/${sanitizeMetadata(input.pr.repo, secretValues)}#${input.pr.prNumber} (head ${head})`;
   const prepared = ordered.map((finding) => prepareFinding(finding, secretValues));
 
   // Drop lowest-priority tail items first; the fence length is recomputed per render.
   for (let kept = prepared.length; kept >= 1; kept -= 1) {
     const candidate = renderPrompt(header, prepared.slice(0, kept), BODY_EXCERPT_MAX);
-    if (candidate.length <= budget) return candidate;
+    if (candidate.length <= budget) return { prompt: candidate, count: kept };
   }
 
   const first = prepared.slice(0, 1);
@@ -211,19 +212,21 @@ function renderWithinBudget(input: AgentFixPromptInput, budget: number): string 
     if (renderPrompt(header, first, mid).length <= budget) low = mid;
     else high = mid - 1;
   }
-  return renderPrompt(header, first, low);
+  return { prompt: renderPrompt(header, first, low), count: 1 };
 }
 
 export function buildAgentFixPrompt(input: AgentFixPromptInput): string | null {
-  return renderWithinBudget(input, input.maxChars ?? GITHUB_COMMENT_MAX_CHARS);
+  return renderWithinBudget(input, input.maxChars ?? GITHUB_COMMENT_MAX_CHARS)?.prompt ?? null;
 }
 
 export function buildAgentFixPromptSection(input: AgentFixPromptInput): string | null {
   const maxChars = input.maxChars ?? GITHUB_COMMENT_MAX_CHARS;
-  const count = orderedFindings(input.findings, input.includeNit === true).length;
-  if (count === 0) return null;
-  const sectionOpen = `<details><summary>${SECTION_TITLE} (${count} ${count === 1 ? "item" : "items"})</summary>\n\n`;
-  const prompt = renderWithinBudget(input, maxChars - sectionOpen.length - SECTION_CLOSE.length);
-  if (prompt === null) return null;
-  return `${sectionOpen}${prompt}${SECTION_CLOSE}`;
+  const total = orderedFindings(input.findings, input.includeNit === true).length;
+  if (total === 0) return null;
+  const open = (count: number): string =>
+    `<details><summary>${SECTION_TITLE} (${count} ${count === 1 ? "item" : "items"})</summary>\n\n`;
+  // Reserve the longest heading (all items); the actual count only shortens it.
+  const rendered = renderWithinBudget(input, maxChars - open(total).length - SECTION_CLOSE.length);
+  if (rendered === null) return null;
+  return `${open(rendered.count)}${rendered.prompt}${SECTION_CLOSE}`;
 }

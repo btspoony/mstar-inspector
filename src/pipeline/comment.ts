@@ -348,12 +348,12 @@ export function buildReviewBody(
       const fix = fnd.fix === undefined ? undefined : dropAllSuggestionFences(fnd.fix);
       const legacy = splitLegacyFindingBody(body);
       if (!legacy.hadLegacy) {
-        return { ...fnd, body, ...(fix === undefined ? {} : { fix }) };
+        return { ...fnd, body: singleLineWhy(body), ...(fix === undefined ? {} : { fix }) };
       }
       const cleanedFix = fix !== undefined && fix.trim() !== "" ? fix : legacy.fixSketch;
       return {
         ...fnd,
-        body: legacy.why === "" ? body : legacy.why,
+        body: singleLineWhy(legacy.why),
         ...(cleanedFix.trim() === "" ? {} : { fix: cleanedFix }),
       };
     }),
@@ -361,7 +361,19 @@ export function buildReviewBody(
   if (rendered.summary_md !== undefined) {
     rendered = { ...rendered, summary_md: truncateSummary(rendered.summary_md) };
   }
-  const engineCore = renderReviewMarkdown(rendered, renderOptions);
+  const emptyFindingsText =
+    renderOptions?.emptyFindingsText ??
+    (rendered.verdict === "ship it" &&
+    rendered.findings.length === 0 &&
+    typeof renderOptions?.round === "number"
+      ? renderOptions.round > 1
+        ? `No open findings — all Round ${renderOptions.round - 1} items are resolved.`
+        : "No open findings — ready to merge."
+      : undefined);
+  const engineCore = renderReviewMarkdown(
+    rendered,
+    emptyFindingsText === undefined ? renderOptions : { ...renderOptions, emptyFindingsText },
+  );
   const seatLine = partialSeatCoverageLine(seatCoverage);
   const footer = omittedFindings > 0 ? `*(+${omittedFindings} more findings omitted)*` : "";
   const tail =
@@ -465,6 +477,16 @@ function humanPriorReason(reason: Assessment["reason"], evidenceKind: string | n
 const FINDINGS_HEADING = "### Findings";
 const REVALIDATED_TITLE = "Revalidated findings & rejected leads";
 
+/** Collapse plain multi-line Why prose into one bullet line; keep fenced blocks intact. */
+function singleLineWhy(body: string): string {
+  const lines = body.replace(/\r\n?/g, "\n").split("\n");
+  if (lines.some((line) => /^ {0,3}(`{3,}|~{3,})/.test(line))) return body;
+  return lines
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join(" ");
+}
+
 /** Plain-text fold body lines for prior findings; no internal labels leak. */
 function buildRevalidatedFoldBody(coverage: ClosureCoverage, rows: ClosureRow[]): {
   summary: string;
@@ -474,7 +496,9 @@ function buildRevalidatedFoldBody(coverage: ClosureCoverage, rows: ClosureRow[])
   const lines: string[] = [];
   let resolved = 0;
   let dismissed = 0;
-  if (coverage.selected > 0 || coverage.totalOpen > 0) {
+  const hasUnassessed =
+    coverage.invalidOutput > 0 || coverage.omitted > 0 || coverage.capped > 0 || coverage.assessed < coverage.selected;
+  if ((coverage.selected > 0 || coverage.totalOpen > 0) && (coverage.contextCoverage !== "complete" || hasUnassessed)) {
     const context =
       coverage.contextCoverage === "complete"
         ? ""
@@ -500,7 +524,8 @@ function buildRevalidatedFoldBody(coverage: ClosureCoverage, rows: ClosureRow[])
       const thread = row.thread === "-" || row.thread === "" ? "" : `, ${row.thread}`;
       if (row.disposition === "addressed") {
         resolved += 1;
-        lines.push(`- **Resolved**: ${title} — ${detail}${thread}.`);
+        const threadNote = thread === "" ? ", thread resolved" : thread;
+        lines.push(`- **Resolved**: ${title} — ${detail}${threadNote}.`);
       } else if (row.disposition === "dismissed") {
         dismissed += 1;
         lines.push(`- **Dismissed**: ${title} — ${detail}${thread}.`);
@@ -652,7 +677,13 @@ function buildLinkedIssueBlocks(report: ReportDoc | null, review: ReviewOutput):
   }
   const total = acLines.length;
   const passed = met;
-  const clean = review.verdict === "ship it" && review.findings.length === 0 && unmet === 0 && cut === 0 && total > 0;
+  const clean =
+    review.verdict === "ship it" &&
+    review.findings.length === 0 &&
+    unmet === 0 &&
+    cut === 0 &&
+    total > 0 &&
+    met === total;
   const decorated = acLines.map(decorateAcLine);
   if (clean) {
     const tip = [

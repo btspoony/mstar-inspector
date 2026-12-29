@@ -5268,7 +5268,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("fixed in diff, checked against current code");
     expect(prepared.body).toContain("not yet resolved");
-    expect(prepared.body).toContain("assessed 1 of 1 prior finding(s) this round");
+    expect(prepared.body).not.toContain("- **Coverage**");
 
     const findingRow = db.raw.query("SELECT state, last_assessed_ms, last_scheduled_ms FROM review_findings").get() as {
       state: string;
@@ -5373,7 +5373,7 @@ describe("finding recheck & closure (§7.7/§7.4/§7.10)", () => {
     const runnerInput = (await resolvedRunnerInput(h, db)) as { recheck?: { targets: RecheckTarget[] } };
     expect(runnerInput.recheck!.targets.map((target) => target.rowId)).toEqual([TARGET_ROW_ID]);
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
-    expect(prepared.body).toContain("assessed 1 of 1 prior finding(s) this round");
+    expect(prepared.body).not.toContain("- **Coverage**");
     const discoverIdx = h.commenterCalls.findIndex((c) => c.op === "discover");
     const resolveIdx = h.commenterCalls.findIndex((c) => c.op === "resolve");
     expect(discoverIdx).toBeGreaterThan(-1);
