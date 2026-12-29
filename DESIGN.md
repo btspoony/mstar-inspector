@@ -297,12 +297,6 @@ typography:
     fontWeight: "500"
     lineHeight: "1.4"
     letterSpacing: "0"
-  label-14:
-    fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
-    fontSize: "14px"
-    fontWeight: "500"
-    lineHeight: "1.4"
-    letterSpacing: "0"
   label-13:
     fontFamily: '"Outfit", ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif'
     fontSize: "13px"
