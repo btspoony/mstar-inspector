@@ -1165,7 +1165,7 @@ export function QualityMetricsSection({
       ? t(locale, "insights.quality.noUnverifiable")
       : reasons.map((row) => `${formatUnverifiableReason(locale, row.reason)} (${row.count})`).join(" · ");
 
-  // Pairwise legacy fallback when backend omits Track 1 fields: addressed / dismissal / truthfulness / cost.
+  // Pairwise legacy fallback when the additive backend metrics are absent: addressed / dismissal / truthfulness / cost.
   const legacyFallback = metrics.median_fix_cycle_ms == null && metrics.first_pass_rate == null;
   const kpis = [
     metrics.median_fix_cycle_ms != null

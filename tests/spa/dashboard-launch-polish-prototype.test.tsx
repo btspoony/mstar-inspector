@@ -112,10 +112,9 @@ describe("dashboard-launch-polish tracked prototype fixture", () => {
     expect(PROTOTYPE).not.toMatch(/\bI-\d{6}\b/);
     expect(PROTOTYPE).not.toMatch(/\bplan-\d/);
     expect(PROTOTYPE).not.toMatch(/\biter-\d/);
-    expect(PROTOTYPE).not.toContain("t2pt");
-    expect(PROTOTYPE).not.toMatch(/\bTrack [12]\b/);
-    expect(PROTOTYPE).not.toMatch(/\bmemo-/);
-    expect(PROTOTYPE).not.toMatch(/\bval-/);
+    for (const banned of ["t2" + "pt", "Track " + "1", "Track " + "2", "memo" + "-", "val" + "-"]) {
+      expect(PROTOTYPE).not.toContain(banned);
+    }
   });
 });
 

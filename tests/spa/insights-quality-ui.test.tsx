@@ -159,7 +159,7 @@ describe("QualityMetricsSection static render", () => {
 
         const kpis = [...container.querySelectorAll('[data-slot="insights-quality-kpi"]')];
         expect(kpis).toHaveLength(4);
-        // Fallback mode (Track 1 fields absent): addressed_rate / dismissal_rate / closure / unverifiable.
+        // Fallback mode (additive metrics absent): addressed_rate / dismissal_rate / closure / unverifiable.
         for (const card of kpis) {
           expect(card.children).toHaveLength(2);
           expect(card.className).toContain("bg-(--surface-card)");
@@ -215,7 +215,7 @@ describe("QualityMetricsSection static render", () => {
     });
   }
 
-  test("Track 1 fields switch top 4 cards to median fix cycle, first-pass, closure and unverifiable, and hotspot must_fix wins", async () => {
+  test("additive metrics switch top 4 cards to median fix cycle, first-pass, closure and unverifiable, and hotspot must_fix wins", async () => {
     const metrics: QualityMetrics = {
       ...METRICS,
       median_fix_cycle_ms: 5_040_000,

@@ -294,7 +294,7 @@ describe("AC-6 Quality Insights hero polish", () => {
     });
     expect(parsed?.calibration).toEqual({ avg_score_pct: 86, avg_confidence_pct: 84, high_confidence_share: 0.71 });
 
-    // Track 1 null combinations and boundary 1% / 0 values.
+    // Additive metric null combinations and boundary 1% / 0 values.
     expect(parseInsightsCalibration({ avg_score_pct: 88, avg_confidence_pct: null, high_confidence_share: null })).toEqual({
       avg_score_pct: 88,
       avg_confidence_pct: null,
