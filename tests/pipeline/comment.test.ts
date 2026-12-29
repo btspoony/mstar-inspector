@@ -41,7 +41,6 @@ import {
   REVIEW_BODY_LIMIT,
   safeDeploymentMode,
   SUMMARY_MD_LIMIT,
-  TRUNCATION_MARKER,
   truncateSummary,
   type ClosureCoverage,
   type ClosureRow,
@@ -1645,10 +1644,7 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
       expect((clamped.match(/<details>/g) ?? []).length).toBe(
         (clamped.match(/<\/details>/g) ?? []).length,
       );
-      expect(
-        clamped.includes("- **Resolved**: Prior finding — fixed in diff.") ||
-          clamped.includes(TRUNCATION_MARKER),
-      ).toBe(true);
+      expect(clamped).toContain("- **Resolved**: Prior finding — fixed in diff.");
     }
     expect(prepared).toContain("Round 7 · `0123456`");
     expect(prepared.trimEnd().endsWith(publicationMarker)).toBe(true);
@@ -1781,10 +1777,7 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     expect(body).toContain("…");
     for (const heading of reportTailHeadings) expect(body).toContain(heading);
     expect(body.endsWith("</details>")).toBe(true);
-    expect(
-      body.includes("- **Dismissed lead**: **Retry loop**: rejected — the diff never touches it.") ||
-        body.includes(TRUNCATION_MARKER),
-    ).toBe(true);
+    expect(body).toContain("- **Dismissed lead**: **Retry loop**: rejected — the diff never touches it.");
   });
 
   test("an over-budget body keeps the omitted-findings footer and the sections that disclose what was cut", () => {
