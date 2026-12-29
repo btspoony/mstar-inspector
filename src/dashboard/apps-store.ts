@@ -3,6 +3,7 @@ import { normalizeRfc3339 } from "../contracts/rfc3339";
 import { FINDING_SEVERITIES, MUST_FIX_SEVERITY } from "../contracts/finding-severity";
 import { CHAIN_MULTIPLIER_MAX, isBotMultiplier, isRpCeiling } from "../contracts/rp-limits";
 import { getSandboxImage } from "../contracts/sandbox-images";
+import { DEFAULT_CHECK_MIN_SCORE } from "../contracts/review-gate";
 import {
   FREE_PLAN_ID,
   PRO_PLAN_ID,
@@ -16,6 +17,8 @@ import {
   getProAppLimit,
 } from "./runtime-config-store";
 import {
+  REVIEW_CONFIG_OVERRIDE_ALL,
+  REVIEW_CONFIG_OVERRIDE_BITS,
   classifyCreateTargetFacts,
   createTargetStatements,
   repoAdmissionSql,
@@ -381,6 +384,43 @@ const reviewCalibrationStatusSql = (a: string) =>
   `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.calibration_status') = 'text' AND json_extract(${a}.envelope, '$.tally.calibration_status') IN ('beta', 'calibrated') THEN json_extract(${a}.envelope, '$.tally.calibration_status') ELSE NULL END`;
 const reviewDimensionsSql = (a: string) =>
   `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.dimensions') = 'object' THEN json_extract(${a}.envelope, '$.tally.dimensions') ELSE NULL END`;
+const reviewCapsSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.caps') = 'array' THEN json_extract(${a}.envelope, '$.tally.caps') ELSE NULL END`;
+const reviewScoreVersionSql = (a: string) =>
+  `CASE WHEN json_valid(${a}.envelope) AND json_type(${a}.envelope, '$.tally.score_version') = 'text' AND TRIM(json_extract(${a}.envelope, '$.tally.score_version'), ' ' || char(9) || char(10) || char(13)) <> '' THEN json_extract(${a}.envelope, '$.tally.score_version') ELSE NULL END`;
+const findingResolutionSummarySql = (a: string) =>
+  `CASE
+     WHEN json_valid(${a}.last_assessment_json)
+      AND json_type(${a}.last_assessment_json, '$.disposition') = 'text'
+      AND TRIM(json_extract(${a}.last_assessment_json, '$.disposition'), ' ' || char(9) || char(10) || char(13)) <> ''
+     THEN CASE
+       WHEN json_type(${a}.last_assessment_json, '$.reason') = 'text'
+        AND TRIM(json_extract(${a}.last_assessment_json, '$.reason'), ' ' || char(9) || char(10) || char(13)) <> ''
+       THEN json_extract(${a}.last_assessment_json, '$.disposition') || ': ' || json_extract(${a}.last_assessment_json, '$.reason')
+       ELSE json_extract(${a}.last_assessment_json, '$.disposition')
+     END
+     WHEN json_valid(${a}.last_assessment_json)
+      AND json_type(${a}.last_assessment_json, '$.reason') = 'text'
+      AND TRIM(json_extract(${a}.last_assessment_json, '$.reason'), ' ' || char(9) || char(10) || char(13)) <> ''
+     THEN json_extract(${a}.last_assessment_json, '$.reason')
+     ELSE NULL
+   END`;
+const pullRequestCheckMinScoreSql = `CASE
+     WHEN rt.id IS NULL THEN NULL
+     WHEN ((CASE
+       WHEN rt.review_config_override_mask IS NOT NULL THEN (rt.review_config_override_mask & ${REVIEW_CONFIG_OVERRIDE_ALL})
+       WHEN rt.follow_workspace_defaults = 1 THEN 0
+       ELSE ${REVIEW_CONFIG_OVERRIDE_ALL}
+     END) & ${REVIEW_CONFIG_OVERRIDE_BITS.check_min_score}) <> 0
+     THEN CASE
+       WHEN typeof(rt.check_min_score) = 'integer' AND rt.check_min_score BETWEEN 0 AND 100 THEN rt.check_min_score
+       ELSE ${DEFAULT_CHECK_MIN_SCORE}
+     END
+     ELSE CASE
+       WHEN typeof(w.check_min_score) = 'integer' AND w.check_min_score BETWEEN 0 AND 100 THEN w.check_min_score
+       ELSE ${DEFAULT_CHECK_MIN_SCORE}
+     END
+   END`;
 const findingOriginalJsonSql = (a: string) =>
   `CASE WHEN json_valid(${a}.original_json) THEN ${a}.original_json ELSE NULL END`;
 
@@ -622,6 +662,7 @@ export type PullRequestRow = {
   title: string | null;
   state: string;
   head_sha: string | null;
+  author_login: string | null;
   first_seen_at: string;
   last_seen_at: string;
   latest_review: {
@@ -3688,12 +3729,12 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           db
             .prepare(
               `WITH win AS (
-                 SELECT owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at
+                 SELECT owner, repo, pr_number, title, state, head_sha, author_login, first_seen_at, last_seen_at
                  FROM pull_requests WHERE ${ledgerScopeSql("pull_requests", scope)}${repoPredicate}
                  ORDER BY ${PULL_REQUEST_LEDGER_ORDER}
                  LIMIT ?
                )
-               SELECT w.owner, w.repo, w.pr_number, w.title, w.state, w.head_sha, w.first_seen_at, w.last_seen_at,
+               SELECT w.owner, w.repo, w.pr_number, w.title, w.state, w.head_sha, w.author_login, w.first_seen_at, w.last_seen_at,
                       (SELECT json_object(
                          'verdict', r.verdict,
                          'reviewed_at', r.reviewed_at,
@@ -3742,6 +3783,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         title: row.title,
         state: row.state,
         head_sha: row.head_sha,
+        author_login: row.author_login ?? null,
         first_seen_at: row.first_seen_at,
         last_seen_at: row.last_seen_at,
         latest_review: parseLatestReview(row.latest_review_json),
@@ -3767,18 +3809,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         db.batch([
           db
             .prepare(
-              `SELECT owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at
-               FROM pull_requests p WHERE ${ledgerScopeSql("p", scope)} AND p.owner = ? AND p.repo = ? AND p.pr_number = ?`,
+              `SELECT p.owner, p.repo, p.pr_number, p.title, p.state, p.head_sha, p.author_login,
+                      p.first_seen_at, p.last_seen_at,
+                      ${pullRequestCheckMinScoreSql} AS check_min_score
+               FROM pull_requests p
+               LEFT JOIN review_targets rt ON rt.id = p.target_id
+               LEFT JOIN workspaces w ON w.id = rt.workspace_id AND w.deleted_at IS NULL
+               WHERE ${ledgerScopeSql("p", scope)} AND p.owner = ? AND p.repo = ? AND p.pr_number = ?`,
             )
             .bind(...scopeBinds, owner, repo, prNumber),
           db
             .prepare(
-              `SELECT verdict, model, provider, reviewed_at, head_sha,
+              `SELECT verdict, model, provider, reviewed_at, head_sha, r.round,
                       ${reviewScoreSql("r")} AS score,
                       ${reviewConfidencePctSql("r")} AS confidence_pct,
                       ${reviewConfidenceTierSql("r")} AS confidence_tier,
                       ${reviewCalibrationStatusSql("r")} AS calibration_status,
-                      ${reviewDimensionsSql("r")} AS dimensions
+                      ${reviewDimensionsSql("r")} AS dimensions,
+                      ${reviewCapsSql("r")} AS caps,
+                      ${reviewScoreVersionSql("r")} AS score_version
                FROM reviews r
                WHERE ${ledgerScopeSql("r", scope)} AND r.owner = ? AND r.repo = ? AND r.pr_number = ?
                ORDER BY reviewed_at DESC, rowid DESC LIMIT 1`,
@@ -3787,7 +3836,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         ]),
         liveReviewLocks(scope.workspaceId),
       ]);
-      const row = results[0]!.results[0] as PullRequestBaseRow | undefined;
+      const row = results[0]!.results[0] as PullRequestHeadQueryRow | undefined;
       if (row === undefined) return null;
       return {
         ...row,
@@ -3850,18 +3899,25 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         db.batch([
           db
             .prepare(
-              `SELECT owner, repo, pr_number, title, state, head_sha, first_seen_at, last_seen_at
-               FROM pull_requests p WHERE ${ledgerScopeSql("p", scope)} AND p.owner = ? AND p.repo = ? AND p.pr_number = ?`,
+              `SELECT p.owner, p.repo, p.pr_number, p.title, p.state, p.head_sha, p.author_login,
+                      p.first_seen_at, p.last_seen_at,
+                      ${pullRequestCheckMinScoreSql} AS check_min_score
+               FROM pull_requests p
+               LEFT JOIN review_targets rt ON rt.id = p.target_id
+               LEFT JOIN workspaces w ON w.id = rt.workspace_id AND w.deleted_at IS NULL
+               WHERE ${ledgerScopeSql("p", scope)} AND p.owner = ? AND p.repo = ? AND p.pr_number = ?`,
             )
             .bind(...scopeBinds, owner, repo, prNumber),
           db
             .prepare(
-              `SELECT verdict, model, provider, reviewed_at, head_sha,
+              `SELECT verdict, model, provider, reviewed_at, head_sha, r.round,
                       ${reviewScoreSql("r")} AS score,
                       ${reviewConfidencePctSql("r")} AS confidence_pct,
                       ${reviewConfidenceTierSql("r")} AS confidence_tier,
                       ${reviewCalibrationStatusSql("r")} AS calibration_status,
-                      ${reviewDimensionsSql("r")} AS dimensions
+                      ${reviewDimensionsSql("r")} AS dimensions,
+                      ${reviewCapsSql("r")} AS caps,
+                      ${reviewScoreVersionSql("r")} AS score_version
                FROM reviews r
                WHERE ${ledgerScopeSql("r", scope)} AND r.owner = ? AND r.repo = ? AND r.pr_number = ?
                ORDER BY reviewed_at DESC, rowid DESC LIMIT 1`,
@@ -3894,7 +3950,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
         ]),
         liveReviewLocks(scope.workspaceId),
       ]);
-      const row = results[0]!.results[0] as PullRequestBaseRow | undefined;
+      const row = results[0]!.results[0] as PullRequestHeadQueryRow | undefined;
       if (row === undefined) return null;
       const findingsRow = results[2]!.results[0] as { total: number; must_fix: number } | undefined;
       return {
@@ -3934,13 +3990,15 @@ export function createReviewBotsStore(db: AppsStoreD1) {
           ? []
           : [page.severity];
       const scopeBinds = ledgerScopeBinds(scope);
+      const statePredicate =
+        page.includeResolved === true ? "rf.state IN ('open', 'addressed', 'dismissed')" : "rf.state = 'open'";
       const results = await db.batch([
         db.prepare(pullRequestExistsSql(scope)).bind(...scopeBinds, owner, repo, prNumber),
         db
           .prepare(
             `SELECT COUNT(*) AS n FROM review_findings rf
              WHERE ${ledgerScopeSql("rf", scope)}
-               AND rf.owner = ? AND rf.repo = ? AND rf.pr_number = ? AND rf.state = 'open'${filter}`,
+               AND rf.owner = ? AND rf.repo = ? AND rf.pr_number = ? AND ${statePredicate}${filter}`,
           )
           .bind(...scopeBinds, owner, repo, prNumber, ...filterBinds),
         db
@@ -3959,10 +4017,13 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                       THEN json_extract(rf.original_json, '$.fix')
                       ELSE NULL
                     END AS fix,
-                    rf.first_seen_round AS review_round
+                    rf.first_seen_round AS review_round,
+                    rf.state AS state,
+                    rf.last_seen_round AS last_seen_round,
+                    ${findingResolutionSummarySql("rf")} AS resolution_summary
              FROM review_findings rf
              WHERE ${ledgerScopeSql("rf", scope)}
-               AND rf.owner = ? AND rf.repo = ? AND rf.pr_number = ? AND rf.state = 'open'${filter}
+               AND rf.owner = ? AND rf.repo = ? AND rf.pr_number = ? AND ${statePredicate}${filter}
              ORDER BY rf.rowid DESC
              LIMIT ? OFFSET ?`,
           )
@@ -3996,6 +4057,7 @@ export function createReviewBotsStore(db: AppsStoreD1) {
             `SELECT x.verdict, x.model, x.provider, x.reviewed_at, x.head_sha,
                     x.round, x.duration_ms,
                     x.score, x.confidence_pct, x.confidence_tier, x.calibration_status, x.dimensions,
+                    x.caps, x.score_version,
                     (SELECT json_group_object(f.severity, f.n)
                        FROM (SELECT severity, COUNT(*) AS n FROM findings
                               WHERE review_id = x.id GROUP BY severity) f) AS severity_counts
@@ -4006,6 +4068,8 @@ export function createReviewBotsStore(db: AppsStoreD1) {
                           ${reviewConfidenceTierSql("r")} AS confidence_tier,
                           ${reviewCalibrationStatusSql("r")} AS calibration_status,
                           ${reviewDimensionsSql("r")} AS dimensions,
+                          ${reviewCapsSql("r")} AS caps,
+                          ${reviewScoreVersionSql("r")} AS score_version,
                           COALESCE(
                             r.round,
                             ROW_NUMBER() OVER (ORDER BY r.reviewed_at ASC, r.rowid ASC)
@@ -5099,9 +5163,12 @@ type PullRequestBaseRow = {
   title: string | null;
   state: string;
   head_sha: string | null;
+  author_login: string | null;
   first_seen_at: string;
   last_seen_at: string;
 };
+
+type PullRequestHeadQueryRow = PullRequestBaseRow & { check_min_score: number | null };
 
 export type PullRequestFindingRow = {
   review_finding_id: string;
@@ -5113,6 +5180,9 @@ export type PullRequestFindingRow = {
   body: string | null;
   fix: string | null;
   review_round: number;
+  state: "open" | "addressed" | "dismissed";
+  last_seen_round: number | null;
+  resolution_summary: string | null;
 };
 
 /** One `reviews` row as the detail face reads it — nullable columns honest. */
@@ -5130,6 +5200,8 @@ export type PullRequestReviewDetailRow = {
   confidence_tier: string | null;
   calibration_status: string | null;
   dimensions: string | null;
+  caps: string | null;
+  score_version: string | null;
 };
 
 /**
@@ -5186,7 +5258,10 @@ export type PullRequestFailuresPage = PullRequestRecordPage<PullRequestFailureDe
  * to the paged reviews section.
  */
 export type PullRequestHeadRow = PullRequestBaseRow & {
-  latest_review: Omit<PullRequestReviewDetailRow, "round" | "duration_ms" | "severity_counts"> | null;
+  latest_review:
+    | (Omit<PullRequestReviewDetailRow, "round" | "duration_ms" | "severity_counts"> & { round: number | null })
+    | null;
+  check_min_score: number | null;
   reviewing: PullRequestReviewing;
 };
 
@@ -5298,6 +5373,7 @@ export type PullRequestPageRequest = {
   severity?: string | null;
   unclassified?: boolean;
   history?: boolean;
+  includeResolved?: boolean;
 };
 
 /** One record section's page: the rows plus the total the pager counts against. */

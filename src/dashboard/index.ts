@@ -9085,12 +9085,14 @@ function pullRequestWireColumns(row: {
   title: string | null;
   state: string;
   head_sha: string | null;
+  author_login: string | null;
   reviewing: PullRequestReviewing;
 }) {
   return {
     title: row.title ?? "",
     state: row.state === "merged" || row.state === "closed" ? row.state : "open",
     head_sha: row.head_sha ?? "",
+    author_login: row.author_login ?? null,
     reviewing: row.reviewing,
   };
 }
@@ -9217,6 +9219,7 @@ const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) =
       owner: head.owner,
       repo: head.repo,
       ...pullRequestWireColumns(head),
+      check_min_score: head.check_min_score ?? null,
       first_seen_at: head.first_seen_at,
       last_seen_at: head.last_seen_at,
     },
@@ -9230,6 +9233,9 @@ const pullRequestDetailRoute = async (c: DashboardContext, gateOf: LedgerGate) =
             provider: head.latest_review.provider ?? "",
             reviewed_at: head.latest_review.reviewed_at,
             head_sha: head.latest_review.head_sha,
+            round: head.latest_review.round ?? null,
+            caps: head.latest_review.caps ?? null,
+            score_version: head.latest_review.score_version ?? null,
             score: head.latest_review.score ?? null,
             confidence_pct: head.latest_review.confidence_pct ?? null,
             confidence_tier: head.latest_review.confidence_tier ?? null,
@@ -9260,9 +9266,12 @@ const pullRequestRecordsRoute = async (
   if (section === "findings") {
     const rawSeverity = c.req.query("severity") ?? "";
     const rawUnclassified = c.req.query("unclassified") ?? "";
+    const rawIncludeResolved = c.req.query("include_resolved") ?? "";
     const unclassified = rawUnclassified === "1";
+    const includeResolved = rawIncludeResolved === "1";
     const malformed =
       (rawUnclassified !== "" && !unclassified) ||
+      (rawIncludeResolved !== "" && !includeResolved) ||
       (unclassified && rawSeverity !== "") ||
       (rawSeverity !== "" && !isFindingSeverity(rawSeverity));
     if (malformed) {
@@ -9276,6 +9285,7 @@ const pullRequestRecordsRoute = async (
       limit,
       severity: rawSeverity === "" ? null : rawSeverity,
       unclassified,
+      includeResolved,
     });
     if (page === null) return c.json({ error: "unknown pull request" }, 404);
     return c.json({
@@ -9289,6 +9299,9 @@ const pullRequestRecordsRoute = async (
         body: finding.body ?? "",
         fix: finding.fix ?? null,
         review_round: finding.review_round,
+        state: finding.state,
+        last_seen_round: finding.last_seen_round ?? null,
+        resolution_summary: finding.resolution_summary ?? null,
       })),
       total: page.total,
       limit,
@@ -9311,6 +9324,8 @@ const pullRequestRecordsRoute = async (
         confidence_tier: review.confidence_tier,
         calibration_status: review.calibration_status,
         dimensions: review.dimensions,
+        caps: review.caps ?? null,
+        score_version: review.score_version ?? null,
         duration_ms: review.duration_ms,
       })),
       total: page.total,
