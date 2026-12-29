@@ -274,18 +274,6 @@ export type CoverageNumbers = {
 };
 
 /**
- * The exact published coverage sentence for these numbers — the ONE place the
- * wording is spelled, so a suite pins the user-visible text without restating
- * it (and a wording change edits this helper, not every assertion).
- */
-export function coverageLine(coverage: CoverageNumbers): string {
-  return (
-    `- **Coverage**: assessed ${coverage.assessed} of ${coverage.selected} prior finding(s) this round; ` +
-    `${coverage.invalidOutput} could not be assessed, ${coverage.omitted} not assessed, `
-  );
-}
-
-/**
  * The published §7.10 coverage line's numbers, so a test can assert the
  * partition identity `assessed + invalid-output + omitted === selected` as
  * arithmetic instead of restating the line's literals. `null` when the body

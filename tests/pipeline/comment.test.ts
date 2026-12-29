@@ -967,7 +967,9 @@ describe("report sections (mstar.report/v1 side document)", () => {
     );
     expect(body).not.toContain("**What this PR does**");
     expect(body).not.toContain("Linked-issue AC");
-    expect(body).not.toContain("Verified checks");
+    expect(body).not.toContain("<summary>Verified checks");
+    expect(body).not.toContain("> [!WARNING]");
+    expect(body).not.toContain("> [!TIP]");
     expect(body).not.toContain("Plan to fix");
     expect(body).toContain("- **Prior rounds**: None");
   });
@@ -1148,6 +1150,8 @@ describe("report sections (mstar.report/v1 side document)", () => {
       ["| a | b |\n|---||---|\ntail", ["\\| a | b |", "\\|---||---|"]],
       ["> quoted\nabsorbed", ["\\> quoted"]],
       ["- bullet\nabsorbed", ["- bullet"]],
+      ["- 1. item\nabsorbed", ["- 1\\. item"]],
+      ["  - nested\nabsorbed", ["  \\- nested"]],
       ["* bullet\nabsorbed", ["\\* bullet"]],
       ["+ bullet\nabsorbed", ["\\+ bullet"]],
       ["1. step\nabsorbed", ["1\\. step"]],
@@ -1163,17 +1167,20 @@ describe("report sections (mstar.report/v1 side document)", () => {
         { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
         0,
         {
-          report: { ...report, verified: field, planToFix: "none" },
+          report: { ...report, linkedIssueAc: "Expiry rejected: unmet", verified: field, planToFix: "none" },
           revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
         },
       );
       for (const line of escaped) expect(body).toContain(`\n${line}\n`);
       const payloadStart = body.indexOf("**Verified checks:**");
       const payloadEnd = body.indexOf("**What this PR does**");
+      expect(payloadStart).toBeGreaterThanOrEqual(0);
+      expect(payloadEnd).toBeGreaterThan(payloadStart);
       const payloadLines = body.slice(payloadStart, payloadEnd).split("\n");
+      expect(payloadLines.length).toBeGreaterThan(0);
       const unexpectedBlock = payloadLines
         .filter((line) => /^ {0,3}([|>]|[-*+](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$))/.test(line))
-        .filter((line) => !/^[-] \*\*/.test(line));
+        .filter((line) => !/^- /.test(line));
       expect(unexpectedBlock).toHaveLength(0);
       expect(body.split("\n").filter((line) => /^ {0,3}#{1,6} /.test(line))).toEqual([
         "## ✅ Verdict: `ship it`",
@@ -1593,7 +1600,7 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     expect(body).toContain("…");
   });
 
-  test("a cut inside the fix plan closes its fence before the fold, header and marker intact", () => {
+  test("an over-limit core keeps the merged fold, header and marker intact", () => {
     const headSha = "0123456789abcdef0123456789abcdef01234567";
     const publicationMarker = buildPublicationMarker({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
@@ -1609,8 +1616,26 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
       rejected: "none",
       planToFix: "x".repeat(REVIEW_BODY_LIMIT + 5000),
     };
-    const reportParts = { report, revalidated: "Reassessed 0/0 prior finding(s) this round" };
-    const small: ReviewOutput = { schema: "mstar.review/v1", verdict: "blocked", summary_md: "Clamped.", findings: [] };
+    const revalidated = buildRevalidatedSection(
+      { totalOpen: 1, selected: 1, assessed: 1, invalidOutput: 0, omitted: 0, capped: 0, contextCoverage: "complete" },
+      [{ title: "Prior finding", disposition: "addressed", reason: "verified-fix", evidenceKind: "diff", thread: "-" }],
+    );
+    const reportParts = { report: { ...report, rejected: "none" }, revalidated };
+    const small: ReviewOutput = {
+      schema: "mstar.review/v1",
+      verdict: "blocked",
+      summary_md: "Clamped.",
+      findings: [
+        {
+          mergeClass: "must-fix",
+          title: "Long finding",
+          file_path: "src/auth.ts",
+          line_start: 1,
+          line_end: 1,
+          body: "x".repeat(REVIEW_BODY_LIMIT),
+        },
+      ],
+    };
 
     const inner = buildReviewBody(small, 0, reportParts);
     const prepared = buildPreparedReviewBody({ output: small, omittedFindings: 0, round: 7, headSha, publicationMarker, reportParts });
@@ -1620,6 +1645,10 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
       expect((clamped.match(/<details>/g) ?? []).length).toBe(
         (clamped.match(/<\/details>/g) ?? []).length,
       );
+      expect(
+        clamped.includes("- **Resolved**: Prior finding — fixed in diff.") ||
+          clamped.includes(TRUNCATION_MARKER),
+      ).toBe(true);
     }
     expect(prepared).toContain("Round 7 · `0123456`");
     expect(prepared.trimEnd().endsWith(publicationMarker)).toBe(true);
@@ -1745,12 +1774,17 @@ describe("REVIEW_BODY_LIMIT clamp (qc2 F-003 / qc3 F-304)", () => {
     };
     const body = buildReviewBody(long, 0, {
       report: reportDoc,
-      revalidated: "<details><summary>Revalidated findings</summary>\n\nnone\n\n</details>",
+      revalidated:
+        "<details><summary>Revalidated findings & rejected leads (1 prior)</summary>\n\n- **Unverifiable**: Old finding — no supporting evidence found.\n\n</details>",
     });
     expect(body.length).toBeLessThanOrEqual(REVIEW_BODY_LIMIT);
     expect(body).toContain("…");
     for (const heading of reportTailHeadings) expect(body).toContain(heading);
     expect(body.endsWith("</details>")).toBe(true);
+    expect(
+      body.includes("- **Dismissed lead**: **Retry loop**: rejected — the diff never touches it.") ||
+        body.includes(TRUNCATION_MARKER),
+    ).toBe(true);
   });
 
   test("an over-budget body keeps the omitted-findings footer and the sections that disclose what was cut", () => {

@@ -118,7 +118,6 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("review context was incomplete");
     expect(prepared.body).not.toContain("no supporting evidence found");
-    expect(prepared.body).toContain("review context was incomplete");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
@@ -173,7 +172,6 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     expect(prepared.body).toContain("assessed 0 of 1 prior finding(s) this round");
     expect(prepared.body).toContain("review context was incomplete");
     expect(prepared.body).not.toContain("no supporting evidence found");
-    expect(prepared.body).toContain("review context was incomplete");
     const findingRow = db.raw.query("SELECT last_assessed_ms FROM review_findings").get() as {
       last_assessed_ms: number | null;
     };
@@ -201,7 +199,6 @@ describe("recheck evidence catalog and window slicing (§7.3)", () => {
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     expect(prepared.body).toContain("review context was incomplete");
     expect(prepared.body).not.toContain("no supporting evidence found");
-    expect(prepared.body).toContain("review context was incomplete");
     expect(db.raw.query("SELECT * FROM review_failures").all()).toHaveLength(0);
   });
 

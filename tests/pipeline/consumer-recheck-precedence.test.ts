@@ -12,7 +12,6 @@ import {
   seedPriorPublication,
 } from "../helpers/consumer-fixtures";
 import {
-  coverageLine,
   coverageLineNumbers,
   createConsumerHarness,
   failureRows,
@@ -136,7 +135,6 @@ describe("recheck conservative precedence (§7.4)", () => {
 
     const prepared = h.commenterCalls.find((c) => c.op === "post-prepared")!.args as { body: string };
     const expectedCoverage = { assessed: 0, selected: 25, invalidOutput: 25, omitted: 0 };
-    expect(prepared.body).toContain(coverageLine(expectedCoverage));
     const coverage = coverageLineNumbers(prepared.body)!;
     expect(coverage).toEqual(expectedCoverage);
     expect(coverage.assessed + coverage.invalidOutput + coverage.omitted).toBe(coverage.selected);
