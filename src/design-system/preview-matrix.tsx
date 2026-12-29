@@ -300,7 +300,7 @@ function renderSettingsRowPage(cell: PreviewCell): ReactElement {
                   {t(LOCALE, "workspace.deleteDescription")}
                 </p>
               </div>
-              <Button type="button" variant="destructive-outline" size="sm">
+              <Button type="button" variant="destructive" size="sm">
                 {t(LOCALE, "workspace.deleteButton")}
               </Button>
             </div>

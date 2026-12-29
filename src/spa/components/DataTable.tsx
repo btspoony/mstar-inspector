@@ -31,15 +31,20 @@ export function DataTable<T>({
   if (rows.length === 0 && empty !== undefined) return <>{empty}</>;
 
   return (
-    <div className={cn("w-full", scrollable ? "overflow-x-auto" : "overflow-hidden")}>
+    <div
+      className={cn(
+        "w-full rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-card)",
+        scrollable ? "overflow-x-auto" : "overflow-hidden",
+      )}
+    >
       <Table>
-        <TableHeader className="[&_tr]:border-(--border-default)">
+        <TableHeader className="[&_tr]:border-(--border-subtle)">
           <TableRow className="h-(--row-h-compact) hover:bg-inherit">
             {columns.map((column, index) => (
               <TableHead
                 key={index}
                 className={cn(
-                  "h-full text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) uppercase text-(--text-muted)",
+                  "h-full text-(length:--typo-label-12-size) leading-(--typo-label-12-line) tracking-(--typo-label-12-tracking) font-(weight:--typo-label-12-weight) text-(--text-faint)",
                   column.align === "right" && "text-right",
                   column.className,
                 )}
@@ -60,7 +65,11 @@ export function DataTable<T>({
                   {columns.map((column, index) => (
                     <TableCell
                       key={index}
-                      className={cn(column.align === "right" && "text-right tabular-nums", column.className)}
+                      className={cn(
+                        "text-(--text-secondary)",
+                        column.align === "right" && "text-right tabular-nums",
+                        column.className,
+                      )}
                     >
                       {column.meta === undefined ? (
                         column.cell(row)

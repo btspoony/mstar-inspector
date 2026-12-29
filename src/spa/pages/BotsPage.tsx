@@ -110,6 +110,7 @@ export function BotsView({
     <div className="flex flex-col gap-6">
       <PageHeader
         title={t(locale, "bots.list.title")}
+        description={t(locale, "bots.list.subtitle")}
         actions={
           state.kind === "ok" && canCreate ? (
             <CreateBotDialog locale={locale} base={base} onCreated={onCreated} />

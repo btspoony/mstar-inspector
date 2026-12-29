@@ -603,7 +603,7 @@ export function AppsView({
     );
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader title={t(locale, "apps.heading")} />
+      <PageHeader title={t(locale, "apps.heading")} description={t(locale, "apps.subtitle")} />
       {installationFlow}
       {appsState.kind === "error" ? (
         <ErrorState

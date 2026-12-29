@@ -18,7 +18,7 @@ describe("PageHeader", () => {
     const [headerTag = ""] = html.match(/<header[^>]*>/) ?? [];
     expect(headerTag).not.toContain("border-b");
     expect(html).not.toContain("bg-(--surface-shell)");
-    expect(html).toContain("--typo-heading-24-size");
+    expect(html).toContain("--typo-heading-20-size");
   });
 
   test("subtitle is optional and follows the title", () => {

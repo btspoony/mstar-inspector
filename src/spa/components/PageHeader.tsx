@@ -21,7 +21,7 @@ export function PageHeader({
           <div className="flex flex-wrap items-start justify-between gap-(--spacing-4)">
             <h1
               data-slot="page-header-title"
-              className="font-semibold text-(length:--typo-heading-24-size) leading-(--typo-heading-24-line) tracking-(--typo-heading-24-tracking)"
+              className="font-semibold text-(length:--typo-heading-20-size) leading-(--typo-heading-20-line) tracking-(--typo-heading-20-tracking)"
             >
               {title}
             </h1>

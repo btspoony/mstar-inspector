@@ -68,6 +68,7 @@ export const en = {
     planFree: "Free",
     planPro: "Pro",
     planUnlimited: "Unlimited",
+    insightsSubtitle: "Throughput, hotspots, and model costs.",
   },
   combobox: {
     noResults: "No matching options",
@@ -218,6 +219,7 @@ export const en = {
   bots: {
     list: {
       title: "Bots",
+      subtitle: "Automated PR review bots and their policies.",
       ownedSection: "Bots I created",
       sharedSection: "Bots shared with me",
       archived: "Archived",
@@ -540,6 +542,7 @@ export const en = {
   },
   targets: {
     heading: "Repositories",
+    subtitle: "Connected repositories.",
     metricRepositories: "Repositories",
     metricReviews: "Reviews",
     metricReviews7d: "Reviews · last 7 days",
@@ -1173,6 +1176,7 @@ export const en = {
     shareAppSaved: "This app is now shared with every workspace.",
     unshareAppSaved: "This app is no longer shared.",
     heading: "Apps",
+    subtitle: "GitHub App & BYOK links.",
     create: "Create GitHub App",
     createUnavailable: {
       role: "Only a workspace owner or admin can create an App here.",
@@ -1324,6 +1328,7 @@ export const en = {
   },
   workspace: {
     settingsHeading: "Workspace settings",
+    settingsSubtitle: "Manage plan, policies, MCP, and members.",
     setupHeading: "Create a workspace",
     setupDescription:
       "You are not a member of a workspace yet. Create one and you become its owner — you can invite teammates afterwards.",

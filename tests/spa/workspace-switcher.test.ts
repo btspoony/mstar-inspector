@@ -367,7 +367,8 @@ describe("workspace switcher — rendered surface", () => {
       html.indexOf('data-slot="sidebar-header"'),
       html.indexOf('data-slot="sidebar-content"'),
     );
-    expect(sidebarHeader).toContain("Morning Star Inspector");
+    expect(sidebarHeader).toContain("Morning Star");
+    expect(sidebarHeader).toContain("Inspector");
     expect(sidebarHeader).not.toContain('data-slot="dropdown-menu-trigger"');
   });
 });

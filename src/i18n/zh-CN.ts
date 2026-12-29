@@ -48,6 +48,7 @@ export const zhCN: WorkspaceDictionary = {
     planFree: "免费版",
     planPro: "专业版",
     planUnlimited: "无限版",
+    insightsSubtitle: "审查吞吐、问题热点与模型成本。",
   },
   combobox: {
     noResults: "无匹配选项",
@@ -192,6 +193,7 @@ export const zhCN: WorkspaceDictionary = {
   bots: {
     list: {
       title: "机器人",
+      subtitle: "PR 自动审查机器人与策略。",
       ownedSection: "我创建的机器人",
       sharedSection: "共享给我的机器人",
       archived: "已归档",
@@ -491,6 +493,7 @@ export const zhCN: WorkspaceDictionary = {
   },
   targets: {
     heading: "仓库",
+    subtitle: "已挂载至工作区的仓库。",
     metricRepositories: "仓库",
     metricReviews: "评审总数",
     metricReviews7d: "近 7 天评审",
@@ -1108,6 +1111,7 @@ export const zhCN: WorkspaceDictionary = {
     shareAppSaved: "此应用现已共享给所有工作区。",
     unshareAppSaved: "此应用已停止共享。",
     heading: "应用",
+    subtitle: "GitHub App 与 BYOK 连接。",
     create: "创建 GitHub App",
     createUnavailable: {
       role: "只有工作区所有者或管理员可以在此创建 App。",
@@ -1253,6 +1257,7 @@ export const zhCN: WorkspaceDictionary = {
   },
   workspace: {
     settingsHeading: "工作区设置",
+    settingsSubtitle: "管理工作区套餐、策略、MCP 与成员。",
     setupHeading: "创建工作区",
     setupDescription: "你还不属于任何工作区。创建后你将成为它的所有者，之后可以邀请队友。",
     createDialogDescription: "为它命名，你将成为其所有者——之后可以邀请队友。",

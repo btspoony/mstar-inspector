@@ -140,7 +140,7 @@ export function WorkspaceDeleteCard({
     <FlowSection title={t(locale, "workspace.deleteHeading")} subtitle={t(locale, "workspace.deleteDescription")}>
       <Button
         type="button"
-        variant="destructive-outline"
+        variant="destructive"
         className="w-fit"
         disabled={busy}
         onClick={() => {

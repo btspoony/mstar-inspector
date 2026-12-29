@@ -1554,7 +1554,7 @@ export function AppShareSection({
             type="button"
             role="switch"
             aria-checked={sharing}
-            variant={sharing ? "destructive-outline" : "secondary"}
+            variant={sharing ? "destructive" : "secondary"}
             disabled={busy || stale !== null}
             onClick={() => {
               if (busy || stale !== null) return;

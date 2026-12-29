@@ -30,6 +30,7 @@ export type SidebarModel = {
   items: ShellNavItem[];
   groups?: SidebarNavGroup[];
   reviewingCount?: number;
+  reposCount?: number;
   operatorLink?: { href: string; label: string };
 };
 
@@ -104,6 +105,7 @@ export function buildSidebarModel(boot: SpaBoot, pathname: string): SidebarModel
     items,
     groups,
     reviewingCount: 0,
+    reposCount: 0,
     ...(boot.isOperator === true
       ? { operatorLink: { href: "/_internal_admin", label: t(boot.locale, "nav.platformOperations") } }
       : {}),
@@ -205,20 +207,15 @@ export function buildBreadcrumbModel(
     ];
   }
   if (route?.page === "app-detail") {
+    const listLabel = t(locale, "nav.apps");
+    if (isOpaqueEntityId(route.appId)) return [{ label: listLabel, current: true }];
     return [
-      { label: t(locale, "nav.apps"), href: navHref("/dashboard/apps", wsRef), current: false },
+      { label: listLabel, href: navHref("/dashboard/apps", wsRef), current: false },
       { label: route.appId, current: true },
     ];
   }
   if (route?.page === "settings") {
-    const label = t(locale, "nav.settings");
-    if (params.get("tab") === "members") {
-      return [
-        { label, href: navHref("/dashboard/settings", wsRef), current: false },
-        { label: t(locale, "nav.members"), current: true },
-      ];
-    }
-    return [{ label, current: true }];
+    return [{ label: t(locale, "nav.settings"), current: true }];
   }
   const key = route === null ? null : BREADCRUMB_LABELS[route.page];
   return [{ label: key === null ? t(locale, "nav.brand") : t(locale, key), current: true }];

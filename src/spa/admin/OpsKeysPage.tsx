@@ -278,7 +278,7 @@ export function OpsKeysPage({ locale }: { locale: Locale }) {
               <Button
                 type="button"
                 size="sm"
-                variant="destructive-outline"
+                variant="destructive"
                 disabled={revokingId !== null}
                 onClick={() => {
                   const row = pendingRevoke;

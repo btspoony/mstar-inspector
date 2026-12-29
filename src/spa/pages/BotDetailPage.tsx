@@ -487,7 +487,7 @@ function BotArchiveSection({
     <>
       <FlowSection title={t(locale, "botDetail.archive.dangerTitle")} subtitle={t(locale, "botDetail.archive.dangerHint")}>
         <div className="flex items-center gap-3">
-          <Button type="button" variant="destructive-outline" onClick={() => setOpen(true)}>
+          <Button type="button" variant="destructive" onClick={() => setOpen(true)}>
             {t(locale, "botDetail.archive.open")}
           </Button>
           <NoticeRegion notice={notice} />

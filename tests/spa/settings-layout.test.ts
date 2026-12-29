@@ -955,7 +955,7 @@ describe("ChainsSection inline builders and create flow", () => {
       await click(rowBySetting("model-chain-deep").querySelector('[data-slot="settings-row-edit"]'));
       const namedEditor = rowBySetting("model-chain-deep").querySelector('[data-slot="settings-row-editor"]') as unknown as HTMLElement;
       expect(namedEditor).not.toBeNull();
-      expect(namedEditor.className).toContain("bg-(--surface-inset)");
+      expect(namedEditor.className).toContain("bg-(--surface-recessed)");
       expect(namedEditor.querySelector('input[role="combobox"]')).not.toBeNull();
       const downButtons = buttonsIn(namedEditor).filter(
         (node) => node.getAttribute("aria-label") === t("en", "settings.moveChainDown"),
@@ -1315,7 +1315,7 @@ describe("seat assignment section", () => {
 });
 
 describe("operational action hierarchy", () => {
-  test("Disable is destructive-outline with reversible wording; Delete stays filled destructive behind its confirmation", () => {
+  test("Disable uses the single destructive variant with reversible wording; Delete stays destructive behind its confirmation", () => {
     const source = readSettingsSource();
     const opsBody = source.slice(source.indexOf("function OpsSection"), source.indexOf("function ChainsSection"));
     expect(opsBody).toContain("kind: \"disable\"");
@@ -1326,10 +1326,10 @@ describe("operational action hierarchy", () => {
     expect(source).toContain("settings.confirmDisableAction");
   });
 
-  test("the destructive-outline variant is tokenized on the shadcn Button: no raw hex fork", () => {
+  test("danger buttons use the single destructive variant on the shadcn Button: no raw hex fork", () => {
     const source = readFileSync(join(import.meta.dir, "../../src/design-system/primitives/button.tsx"), "utf8");
-    expect(source).toContain('"destructive-outline":');
-    const variantBlock = source.slice(source.indexOf('"destructive-outline":'), source.indexOf("secondary:"));
+    expect(source).not.toContain('"destructive-outline":');
+    const variantBlock = source.slice(source.indexOf("destructive:"), source.indexOf("outline:"));
     expect(variantBlock).not.toContain("dark:");
     expect(variantBlock).not.toContain("#");
   });

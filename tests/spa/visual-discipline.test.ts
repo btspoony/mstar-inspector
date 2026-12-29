@@ -25,7 +25,7 @@ const TARGETS = [...SPA_TARGETS, ...PRIMITIVE_TARGETS];
 
 const ARBITRARY_COLOUR = /\[(#[0-9a-fA-F]{3,8})/g;
 const ARBITRARY_GEOMETRY = /\[(\d+px|calc\(|color-mix\()/g;
-const DOCUMENTED_MEASURE = /max-w-\[(?:960|1200)px\]/g;
+const DOCUMENTED_MEASURE = /max-w-\[1080px\]/g;
 const HEX_OUTSIDE_FN = /#[0-9a-fA-F]{3,8}\b/g;
 const FN_SPAN = /\b(?:rgba|hsl)a?\([^)]*\)/g;
 const PALETTE_UTILITY = new RegExp(PALETTE_UTILITY_SOURCE, "g");
@@ -154,7 +154,7 @@ describe("visual discipline guard", () => {
     expect(
       matched(`<div className="bg-(--gray-200) text-(--gray-700) border-(--gray-400)" />`),
     ).toEqual([]);
-    expect(matched(`<div className={\`mx-auto w-full \${wide ? "max-w-[1200px]" : "max-w-[960px]"}\`} />`)).toEqual([]);
+    expect(matched(`<div className="mx-auto w-full max-w-[1080px]" />`)).toEqual([]);
     expect(matched(`<div className="text-(--brand-700) brand-700" />`)).toEqual([]);
     expect(matched(`style={{ color: "rgba(255,255,255,0.5)", borderColor: "hsl(#223 3% 4%)" }}`)).toEqual([]);
     expect(matched(`// #abcdef in a comment is still a violation`)).toEqual(["#abcdef"]);
@@ -270,7 +270,7 @@ describe("visual discipline guard", () => {
         `${relative(SPA_DIR, file)}:${match[0]}`,
       ),
     );
-    const expected = ["Layout.tsx:max-w-[1200px]", "Layout.tsx:max-w-[960px]"];
+    const expected = ["Layout.tsx:max-w-[1080px]"];
     expect([...hits].sort()).toEqual(expected.sort());
   });
 

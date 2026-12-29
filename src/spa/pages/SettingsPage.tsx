@@ -804,7 +804,7 @@ export function OpsSection({
           {botWritable ? (
             <OpsRow title={t(locale, "settings.opsDeliveryTitle")} copy={t(locale, "settings.opsDeliveryCopy")}>
               {app.status === "active" ? (
-                <Button type="button" variant="destructive-outline" onClick={() => onPending({ kind: "disable" })}>
+                <Button type="button" variant="destructive" onClick={() => onPending({ kind: "disable" })}>
                   {t(locale, "apps.actions.disable")}
                 </Button>
               ) : (
@@ -1071,7 +1071,7 @@ export function ChainsSection({
                   tab.isDefault ? undefined : (
                     <Button
                       type="button"
-                      variant="destructive-outline"
+                      variant="destructive"
                       size="sm"
                       onClick={() => onRemoveChain(tab.id)}
                     >

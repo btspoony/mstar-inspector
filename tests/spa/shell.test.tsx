@@ -230,17 +230,19 @@ describe("shell models", () => {
     ]);
   });
 
-  test("topbar breadcrumb model resolves queue detail, insights, settings members, and other page titles", () => {
+  test("topbar breadcrumb model resolves queue detail, insights, settings tabs, and other page titles", () => {
     const queueList = buildBreadcrumbModel("zh_CN", "/dashboard/acme/prs", "");
     expect(queueList.map((seg) => seg.label)).toEqual(["PR 队列"]);
     const queueDetail = buildBreadcrumbModel("zh_CN", "/dashboard/acme/prs", "?pr=acme/api/418");
     expect(queueDetail.map((seg) => seg.label)).toEqual(["PR 队列", "#418"]);
     expect(queueDetail[0]?.href).toBe("/dashboard/acme/prs");
     expect(buildBreadcrumbModel("zh_CN", "/dashboard/acme/insights", "").map((seg) => seg.label)).toEqual(["质量洞察"]);
-    const members = buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", "?tab=members");
-    expect(members.map((seg) => seg.label)).toEqual(["设置", "成员"]);
-    expect(members[0]?.href).toBe("/dashboard/acme/settings");
-    expect(buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", "?tab=billing").map((seg) => seg.label)).toEqual(["设置"]);
+    for (const tab of ["members", "billing", "plan-usage", "mcp"]) {
+      expect(
+        buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", `?tab=${tab}`).map((seg) => seg.label),
+      ).toEqual(["设置"]);
+    }
+    expect(buildBreadcrumbModel("zh_CN", "/dashboard/acme/settings", "").map((seg) => seg.label)).toEqual(["设置"]);
     expect(buildBreadcrumbModel("en", "/dashboard/acme/repos", "").map((seg) => seg.label)).toEqual(["Repositories"]);
   });
 

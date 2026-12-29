@@ -268,7 +268,7 @@ export function SettingsRow({
   };
   const editorNode = typeof editor === "function" ? editor(editorApi) : editor;
   const editorBoxClass =
-    "col-span-full flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-inset) p-4";
+    "col-span-full flex flex-col gap-3 rounded-(--radius-control) border border-(--border-subtle) bg-(--surface-recessed) p-3";
   const customFooter = (
     <div className="flex flex-wrap items-center gap-2">
       <Button type="button" variant="outline" size="sm" disabled={busy || disabled} onClick={cancelEdit}>
@@ -306,7 +306,7 @@ export function SettingsRow({
             : "view")
       }
       className={cn(
-        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-4 last:border-b-0 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_auto] md:items-center md:gap-4",
+        "grid grid-cols-1 gap-3 border-b border-(--border-subtle) py-3 last:border-b-0 md:grid-cols-[minmax(165px,230px)_minmax(0,1fr)_auto] md:items-start md:gap-4",
         className,
       )}
     >
@@ -317,7 +317,7 @@ export function SettingsRow({
         </div>
         <p className="text-xs leading-relaxed text-(--text-muted)">{description}</p>
       </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-3 md:border-l md:border-(--border-subtle) md:pl-4">
+      <div className="flex min-w-0 flex-wrap items-center gap-3">
         <span className="sr-only">{valueLabel ?? t(locale, "settingsRow.currentValue")}: </span>
         <div data-slot="settings-row-value" className="min-w-0 text-sm font-medium text-(--text-primary)">
           {isCustom || typeof value !== "string" ? value : currentText}

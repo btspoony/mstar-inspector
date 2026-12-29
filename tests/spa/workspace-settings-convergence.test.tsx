@@ -294,7 +294,7 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
       expect(membersCard?.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
       expect(panel.querySelector("#member-invite-login")).not.toBeNull();
 
-      // 常规: borderless SettingsRow + danger FlowSection with destructive-outline trigger and no double rule.
+      // 常规: borderless SettingsRow + danger FlowSection with destructive trigger and no double rule.
       await click(page.win, byLabel("常规"));
       panel = page.activePanel();
       expect(panel.querySelector('[data-slot="settings-row"][data-setting="workspace-name"]')).not.toBeNull();
@@ -305,7 +305,7 @@ describe("workspace settings 6-tab visual convergence (AC-3)", () => {
       const deleteTrigger = [...panel.querySelectorAll("button")].find(
         (node) => node.textContent?.trim() === t("zh_CN", "workspace.deleteButton"),
       );
-      expect(deleteTrigger?.getAttribute("data-variant")).toBe("destructive-outline");
+      expect(deleteTrigger?.getAttribute("data-variant")).toBe("destructive");
     } finally {
       await page.close();
     }

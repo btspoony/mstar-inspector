@@ -55,7 +55,7 @@ async function mountSidebar(sidebar: SidebarModel): Promise<{ container: Element
 }
 
 describe("AppSidebar brand mark and active navigation", () => {
-  test("renders the canonical Navy and Gold 4-point star and the 2px accent active bar on semantic tokens", () => {
+  test("renders the canonical Navy and Gold 4-point star and the 2px Dawn Brass active bar on brand tokens", () => {
     const html = render({
       ...model,
       items: [
@@ -83,7 +83,7 @@ describe("AppSidebar brand mark and active navigation", () => {
     expect(activeLink).toContain('aria-current="page"');
     expect(activeLink).toContain("relative");
     expect(activeLink).toContain("data-[active=true]:before:w-0.5");
-    expect(activeLink).toContain("data-[active=true]:before:bg-(--tone-accent-fg)");
+    expect(activeLink).toContain("data-[active=true]:before:bg-(--brand-mark-gold)");
     const inactiveLink = html.match(/<a[^>]*href="\/dashboard\/acme\/bots"[^>]*>/)?.[0] ?? "";
     expect(inactiveLink).toContain('data-active="false"');
   });

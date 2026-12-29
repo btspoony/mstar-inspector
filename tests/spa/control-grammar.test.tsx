@@ -54,13 +54,11 @@ describe("unified tab and control grammar (AC-3)", () => {
 
   test("Button destructive is soft danger and disabled states use disabled tokens without opacity dimming", () => {
     const danger = renderToStaticMarkup(createElement(Button, { variant: "destructive" }, "Remove"));
-    const outline = renderToStaticMarkup(createElement(Button, { variant: "destructive-outline" }, "Remove"));
     const disabled = renderToStaticMarkup(createElement(Button, { disabled: true }, "Saving"));
     expect(danger).toContain("bg-(--button-danger-bg)");
     expect(danger).toContain("text-(--button-danger-fg)");
+    expect(danger).toContain("border-(--button-danger-border)");
     expect(danger).not.toContain("bg-destructive");
-    expect(outline).toContain("bg-transparent");
-    expect(outline).toContain("text-(--button-danger-fg)");
     expect(disabled).toContain("disabled:bg-(--button-disabled-bg)");
     expect(disabled).toContain("disabled:text-(--button-disabled-fg)");
     expect(disabled).toContain("disabled:opacity-100");

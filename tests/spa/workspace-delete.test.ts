@@ -113,14 +113,13 @@ async function mountCard(respond: () => Response) {
 }
 
 describe("workspace delete card", () => {
-  test("the owner sees the heading, the description and a destructive-outline page trigger", () => {
+  test("the owner sees the heading, the description and a destructive page trigger", () => {
     const html = card("owner");
     expect(html).toContain(t("en", "workspace.deleteHeading"));
     expect(html).toContain(t("en", "workspace.deleteDescription"));
     expect(html).toContain(t("en", "workspace.deleteButton"));
     const triggerTag = html.match(/<button[^>]*>/)?.[0] ?? "";
-    expect(triggerTag).toContain('data-variant="destructive-outline"');
-    expect(triggerTag).not.toContain('data-variant="destructive"');
+    expect(triggerTag).toContain('data-variant="destructive"');
   });
 
   test("admin, member and an unresolved role render no destructive control", () => {

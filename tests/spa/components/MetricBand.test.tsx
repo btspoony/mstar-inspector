@@ -45,17 +45,25 @@ describe("MetricBand", () => {
     }
   });
 
-  test("four metrics render four separators, not five", () => {
+  test("the band is a bordered .mbd card with dividers between metric cells", () => {
     const html = render(four);
-    expect(separators(html)).toHaveLength(4);
-    expect(html.match(/data-orientation="horizontal"/g)).toHaveLength(1);
-    expect(html.match(/data-orientation="vertical"/g)).toHaveLength(3);
+    const band = html.match(/<div[^>]*data-slot="metric-band"[^>]*>/)?.[0] ?? "";
+    expect(band).toContain("border");
+    expect(band).toContain("border-(--border-subtle)");
+    expect(band).toContain("bg-(--surface-card)");
+    expect(band).toContain("rounded-(--radius-control)");
+    const cells = slotTags(html, "metric");
+    expect(cells).toHaveLength(4);
+    for (const cell of cells) {
+      expect(cell).toContain("border-(--border-subtle)");
+    }
   });
 
-  test("a single metric is one rule — nothing to divide", () => {
+  test("a single metric still renders the bordered card container", () => {
     const html = render([{ key: "Apps", value: 3 }]);
-    expect(separators(html)).toHaveLength(1);
-    expect(html).not.toContain('data-orientation="vertical"');
+    expect(html).toContain('data-slot="metric-band"');
+    expect(html).toContain("bg-(--surface-card)");
+    expect(separators(html)).toHaveLength(0);
   });
 
   test("no metrics render no band", () => {

@@ -645,20 +645,17 @@ describe("DESIGN.md v0.3 bridge re-point + base-component restyle", () => {
     const source = await Bun.file(join(PRIMITIVES_DIR, "button.tsx")).text();
     const base = /const buttonVariants = cva\(\s*"([^"]+)"/.exec(source)?.[1];
     const destructiveVariant = /destructive:\s*\n?\s*"([^"]+)"/.exec(source)?.[1];
-    const destructiveOutline = /"destructive-outline":\s*\n?\s*"([^"]+)"/.exec(source)?.[1];
-    if (!base || !destructiveVariant || !destructiveOutline) throw new Error("button variants are missing");
+    if (!base || !destructiveVariant) throw new Error("button variants are missing");
 
     expect(destructiveVariant).toContain("bg-(--button-danger-bg)");
     expect(destructiveVariant).toContain("text-(--button-danger-fg)");
     expect(destructiveVariant).toContain("border-(--button-danger-border)");
     expect(destructiveVariant).not.toContain("bg-destructive");
-    expect(destructiveOutline).toContain("bg-transparent");
-    expect(destructiveOutline).toContain("text-(--button-danger-fg)");
     expect(base).toContain("disabled:bg-(--button-disabled-bg)");
     expect(base).toContain("disabled:text-(--button-disabled-fg)");
     expect(base).toContain("disabled:opacity-100");
     expect(base).not.toContain("disabled:opacity-50");
-    for (const face of [base, destructiveVariant, destructiveOutline]) {
+    for (const face of [base, destructiveVariant]) {
       expect(face).not.toContain("dark:");
     }
 
