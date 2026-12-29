@@ -1522,6 +1522,37 @@ describe("report sections (mstar.report/v1 side document)", () => {
     expect(mixed).toContain("⚠️ AC-3 — partially met");
   });
 
+  test("AC parsing fails safe on qualified or pre-decorated lines", () => {
+    for (const [ac, rendered] of [
+      ["- AC-1 — not ready; unit tests met", "- ❌ AC-1 — not ready; unit tests met"],
+      ["- AC-1 — partly met", "- ⚠️ AC-1 — partly met"],
+      ["- AC-1 — met in part", "- ⚠️ AC-1 — met in part"],
+      ["✅ AC-1 — not fully met", "- ❌ AC-1 — not fully met"],
+    ] as const) {
+      const body = buildReviewBody(
+        { schema: "mstar.review/v1", verdict: "ship it", findings: [] },
+        0,
+        {
+          report: {
+            schema: "mstar.report/v1",
+            headSha: "e7c109b",
+            overview: "Fixes it.",
+            linkedIssueAc: ac,
+            verified: "none",
+            rejected: "none",
+            planToFix: "none",
+          },
+          revalidated: "none",
+        },
+      );
+      expect(body).not.toContain("> [!TIP]");
+      expect(body).not.toMatch(/All \d+ \/ \d+ linked-issue ACs verified/);
+      expect(body).toContain("> [!WARNING]");
+      expect(body).toContain("Linked-issue AC: 0 / 1 passed");
+      expect(body).toContain(rendered);
+    }
+  });
+
   test("sinceSha merges into the top metadata line between the sha and the gate", () => {
     const publicationMarker = buildPublicationMarker({
       publicationId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",

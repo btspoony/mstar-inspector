@@ -640,21 +640,24 @@ function reportBulletLines(value: string): string[] {
 
 type AcStatus = "met" | "partial" | "unmet" | "unknown";
 
-/** Only a positive `met` counts; negated and partial forms never pass. */
+const AC_PARTIAL_RE = /\b(?:cut|partial(?:ly)?|partly)\b|\bin part\b/i;
+const AC_DISQUALIFIER_RE =
+  /\b(?:unmet|cut|partial|partially|partly|in part|not|never|no|without|pending|unverified|missing|failed|blocked|skipped)\b/i;
+
+/** `met` counts only when no disqualifying or partial wording appears anywhere. */
 function acLineStatus(line: string): AcStatus {
-  if (/\bunmet\b|\b(?:not|never)\b[^.;|\n]*\bmet\b/i.test(line)) return "unmet";
-  if (/\bpartial(?:ly)?\b|\bcut\b/i.test(line)) return "partial";
+  if (AC_PARTIAL_RE.test(line)) return "partial";
+  if (AC_DISQUALIFIER_RE.test(line)) return "unmet";
   if (/\bmet\b/i.test(line)) return "met";
   return "unknown";
 }
 
 function decorateAcLine(line: string): string {
-  if (/^(?:[✅❌⚠️]|\[)/u.test(line)) return line;
-  const status = acLineStatus(line);
-  if (status === "unmet") return `❌ ${line}`;
-  if (status === "partial") return `⚠️ ${line}`;
-  if (status === "met") return `✅ ${line}`;
-  return line;
+  const bare = line.replace(/^(?:✅|❌|⚠️?)\s*/u, "");
+  const status = acLineStatus(bare);
+  if (status === "met") return `✅ ${bare}`;
+  if (status === "partial") return `⚠️ ${bare}`;
+  return `❌ ${bare}`;
 }
 
 /** Linked-issue AC Alert plus the Verified checks fold, rendered above the overview. */
