@@ -370,16 +370,26 @@ function DashboardChrome({ boot, pathname, flash, children }: LayoutProps) {
                   {theme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
                 </Button>
                 {boot.login ? (
-                  <AccountMenu
-                    locale={boot.locale}
-                    login={boot.login}
-                    name={boot.name}
-                    languageLabel={navbar.languageLabel}
-                    languageTarget={navbar.languageTarget}
-                    registerLocaleForm={(node) => {
-                      localeFormRef.current = node;
-                    }}
-                  />
+                  <>
+                    <AccountMenu
+                      locale={boot.locale}
+                      login={boot.login}
+                      name={boot.name}
+                      languageLabel={navbar.languageLabel}
+                      languageTarget={navbar.languageTarget}
+                    />
+                    {/* Always-mounted so the command palette can submit a locale switch while the menu is closed. */}
+                    <form
+                      ref={localeFormRef}
+                      className="hidden"
+                      method="post"
+                      action="/dashboard/locale"
+                      onSubmit={() => rememberLocaleChoice(navbar.languageTarget)}
+                      aria-hidden="true"
+                    >
+                      <input type="hidden" name="locale" value={navbar.languageTarget} />
+                    </form>
+                  </>
                 ) : (
                   <form
                     className="m-0"

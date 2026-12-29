@@ -15,14 +15,12 @@ export function AccountMenu({
   name,
   languageLabel,
   languageTarget,
-  registerLocaleForm,
 }: {
   locale: Locale;
   login: string;
   name: string | null;
   languageLabel?: string;
   languageTarget?: Locale;
-  registerLocaleForm?: (node: HTMLFormElement | null) => void;
 }) {
   const displayName = name !== null && name.trim() !== "" ? name : login;
   const initials = login.slice(0, 2).toUpperCase();
@@ -51,7 +49,6 @@ export function AccountMenu({
         </div>
         {languageLabel !== undefined && languageTarget !== undefined ? (
           <form
-            ref={registerLocaleForm}
             className="m-0"
             method="post"
             action="/dashboard/locale"
