@@ -1647,7 +1647,7 @@ export function PullRequestDetailView({
                               {hasCounts ? (
                                 <div
                                   data-slot="review-counts"
-                                  className="flex flex-wrap items-center gap-x-2 gap-y-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line)"
+                                  className="flex flex-wrap items-center gap-x-2 gap-y-1 text-(length:--typo-label-12-size) leading-(--typo-label-12-line) max-sm:basis-full"
                                 >
                                   {review.verdict === "" ? null : (
                                     <StatusBadge tone={verdictTone(review.verdict)}>

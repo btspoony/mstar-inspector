@@ -143,13 +143,16 @@ describe("settings-and-ui-unification tracked prototype fixture", () => {
 });
 
 describe("p1 structural contract in the SPA source", () => {
-  test("SettingsCard is exported from the design-system pattern tier", () => {
+  test("SettingsCard is exported from the design-system pattern tier and root barrel", () => {
     const index = readFileSync(join(REPO, "src/design-system/patterns/index.ts"), "utf8");
+    const root = readFileSync(join(REPO, "src/design-system/index.ts"), "utf8");
     const card = readFileSync(join(REPO, "src/design-system/patterns/settings-card.tsx"), "utf8");
     expect(index).toContain('export * from "./settings-card"');
+    expect(root).toContain('export * from "./patterns"');
     expect(card).toContain('data-slot="settings-card"');
     expect(card).toContain("tone");
     expect(card).toContain("flush");
+    expect(card).toContain('tone === "danger"');
   });
 
   test("all workspace settings tabs render inside SettingsCard with no naked FlowSection", () => {
@@ -182,6 +185,7 @@ describe("p1 structural contract in the SPA source", () => {
     const detail = readSpa("pages/PullRequestDetail.tsx");
     expect(detail).toContain("px-4 py-3.5");
     expect(detail).toContain("gap-x-2");
+    expect(detail).toContain('data-slot="review-meta"');
     expect(detail).not.toContain("w-20 shrink-0 items-center justify-center");
     expect(detail).not.toContain('{" · "}');
     expect(t("en", "pullRequests.scoringScorecard")).toBe("4-Dimension Scorecard");

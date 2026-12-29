@@ -299,6 +299,8 @@ describe("row facts", () => {
     const archivedRow = html.split("<tr ").find((part) => part.includes("Security Scanner")) ?? "";
     expect(archivedRow).toContain(t("en", "bots.list.archived"));
     expect(archivedRow).not.toContain(t("en", "bots.stateShared"));
+    const archivedFirstCell = archivedRow.match(/<td[^>]*>([\s\S]*?)<\/td>/)?.[1] ?? "";
+    expect(archivedFirstCell).toContain(t("en", "bots.list.archived"));
   });
 
   test("owner-shared rows show stored 0.6 and 3 while unshared rows stay ×1", () => {
@@ -792,6 +794,9 @@ describe("Bot Standard cost column and shared eligibility locks", () => {
     });
     const rowFor = (name: string) => html.split("<tr ").find((part) => part.includes(name)) ?? "";
     expect(rowFor(shared.name)).toContain('data-locked="true"');
+    const lockedFirstCell =
+      rowFor(shared.name).match(/<td[^>]*>([\s\S]*?)<\/td>/)?.[1] ?? "";
+    expect(lockedFirstCell).toContain('data-locked="true"');
     expect(rowFor(published06.name)).not.toContain('data-locked="true"');
     expect(rowFor(OWNED.name)).not.toContain('data-locked="true"');
     // HF-MULT: owner and consumer both see stored 0.6 on a shared Bot, ×1 on unshared.
