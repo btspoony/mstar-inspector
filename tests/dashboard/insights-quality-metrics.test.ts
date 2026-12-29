@@ -17,6 +17,10 @@ const EMPTY_QUALITY_METRICS: QualityMetrics = {
   open_count: 0,
   addressed_rate: null,
   dismissal_rate: null,
+  first_pass_rate: null,
+  first_pass_reviews: 0,
+  first_pass_passed: 0,
+  median_fix_cycle_ms: null,
   by_merge_class: {
     "must-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
     "should-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
@@ -518,9 +522,9 @@ describe("createInsightsStore qualityMetrics", () => {
     ]);
 
     expect(qm.hotspot_files).toEqual([
-      { repo: "Acme/Widgets", file_path: "src/a.ts", total: 2, addressed: 1, open: 1 },
-      { repo: "Acme/Widgets", file_path: "src/c.ts", total: 1, addressed: 0, open: 0 },
-      { repo: "acme/portal", file_path: "src/b.ts", total: 1, addressed: 0, open: 0 },
+      { repo: "Acme/Widgets", file_path: "src/a.ts", total: 2, addressed: 1, open: 1, must_fix: 1 },
+      { repo: "Acme/Widgets", file_path: "src/c.ts", total: 1, addressed: 0, open: 0, must_fix: 0 },
+      { repo: "acme/portal", file_path: "src/b.ts", total: 1, addressed: 0, open: 0, must_fix: 0 },
     ]);
 
     expect(qm.total_credit_micros).toBe(1_000_000);
@@ -663,7 +667,7 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(theirs.qualityMetrics.total_credit_micros).toBe(900_000);
     expect(theirs.qualityMetrics.top_categories).toEqual([{ category: "other-only", count: 1 }]);
     expect(theirs.qualityMetrics.hotspot_files).toEqual([
-      { repo: "Acme/Widgets", file_path: "other/file.ts", total: 1, addressed: 1, open: 0 },
+      { repo: "Acme/Widgets", file_path: "other/file.ts", total: 1, addressed: 1, open: 0, must_fix: 1 },
     ]);
     expect(theirs.qualityMetrics.by_bot).toEqual([
       {
@@ -769,7 +773,7 @@ describe("createInsightsStore qualityMetrics", () => {
     expect(workspace.qualityMetrics.total_credit_micros).toBe(100_000);
     expect(workspace.qualityMetrics.top_categories).toEqual([{ category: "cat-live", count: 1 }]);
     expect(workspace.qualityMetrics.hotspot_files).toEqual([
-      { repo: "acme/live", file_path: "live.ts", total: 1, addressed: 1, open: 0 },
+      { repo: "acme/live", file_path: "live.ts", total: 1, addressed: 1, open: 0, must_fix: 1 },
     ]);
     expect(workspace.qualityMetrics.by_bot.map((row) => row.bot_id)).toEqual(["bot-live"]);
 
@@ -885,6 +889,241 @@ describe("createInsightsStore qualityMetrics", () => {
     ]);
   });
 
+  test("first_pass counts only round-1 reviews and rates null without round-1 samples", async () => {
+    const db = createMigratedTestD1();
+    seedTenant(db, {
+      workspaceId: WORKSPACE,
+      botId: "bot-fp",
+      targetId: "target-fp",
+      owner: "acme",
+      repo: "fp",
+      repoId: 5201,
+      githubAppId: 9321,
+    });
+    const cases: Array<{ id: string; round?: number; verdict: string }> = [
+      { id: "fp-r1-ship", round: 1, verdict: "ship it" },
+      { id: "fp-r1-fix", round: 1, verdict: "needs fixes" },
+      { id: "fp-r2-ship", round: 2, verdict: "ship it" },
+      { id: "fp-null", verdict: "ship it" },
+    ];
+    cases.forEach((item, index) => {
+      seedReview(db, {
+        id: item.id,
+        targetId: "target-fp",
+        botId: "bot-fp",
+        owner: "acme",
+        repo: "fp",
+        prNumber: index + 1,
+        round: item.round,
+        verdict: item.verdict,
+      });
+    });
+
+    const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(insights.qualityMetrics.first_pass_reviews).toBe(2);
+    expect(insights.qualityMetrics.first_pass_passed).toBe(1);
+    expect(insights.qualityMetrics.first_pass_rate).toBe(0.5);
+
+    const noRoundOne = createMigratedTestD1();
+    seedTenant(noRoundOne, {
+      workspaceId: WORKSPACE,
+      botId: "bot-fp0",
+      targetId: "target-fp0",
+      owner: "acme",
+      repo: "fp0",
+      repoId: 5202,
+      githubAppId: 9322,
+    });
+    seedReview(noRoundOne, {
+      id: "fp0-r2",
+      targetId: "target-fp0",
+      botId: "bot-fp0",
+      owner: "acme",
+      repo: "fp0",
+      prNumber: 1,
+      round: 2,
+      verdict: "ship it",
+    });
+    const none = await createInsightsStore(noRoundOne, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(none.qualityMetrics.first_pass_reviews).toBe(0);
+    expect(none.qualityMetrics.first_pass_passed).toBe(0);
+    expect(none.qualityMetrics.first_pass_rate).toBeNull();
+
+    const zeroPass = createMigratedTestD1();
+    seedTenant(zeroPass, {
+      workspaceId: WORKSPACE,
+      botId: "bot-fpz",
+      targetId: "target-fpz",
+      owner: "acme",
+      repo: "fpz",
+      repoId: 5203,
+      githubAppId: 9323,
+    });
+    seedReview(zeroPass, {
+      id: "fpz-r1",
+      targetId: "target-fpz",
+      botId: "bot-fpz",
+      owner: "acme",
+      repo: "fpz",
+      prNumber: 1,
+      round: 1,
+      verdict: "needs fixes",
+    });
+    const failed = await createInsightsStore(zeroPass, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(failed.qualityMetrics.first_pass_reviews).toBe(1);
+    expect(failed.qualityMetrics.first_pass_passed).toBe(0);
+    expect(failed.qualityMetrics.first_pass_rate).toBe(0);
+  });
+
+  test("median_fix_cycle_ms is null without addressed samples, middle for odd, half-up midpoint for even", async () => {
+    const build = (durations: number[]) => {
+      const db = createMigratedTestD1();
+      seedTenant(db, {
+        workspaceId: WORKSPACE,
+        botId: "bot-med",
+        targetId: "target-med",
+        owner: "acme",
+        repo: "med",
+        repoId: 5301,
+        githubAppId: 9331,
+      });
+      seedReview(db, { id: "r-med", targetId: "target-med", botId: "bot-med", owner: "acme", repo: "med", prNumber: 1 });
+      seedPublication(db, { id: "pub-med", botId: "bot-med", owner: "acme", repo: "med", prNumber: 1 });
+      durations.forEach((duration, index) => {
+        seedFinding(db, {
+          id: `f-med-${index}`,
+          botId: "bot-med",
+          targetId: "target-med",
+          owner: "acme",
+          repo: "med",
+          prNumber: 1,
+          publicationId: "pub-med",
+          state: "addressed",
+          original: { mergeClass: "must-fix", filePath: "src/m.ts" },
+        });
+        db.raw
+          .prepare("UPDATE review_findings SET last_assessed_ms = created_ms + ? WHERE id = ?")
+          .run(duration, `f-med-${index}`);
+      });
+      // Open/dismissed findings without assessments must not enter the median.
+      seedFinding(db, {
+        id: "f-med-open",
+        botId: "bot-med",
+        targetId: "target-med",
+        owner: "acme",
+        repo: "med",
+        prNumber: 1,
+        publicationId: "pub-med",
+        state: "open",
+        original: { mergeClass: "nit", filePath: "src/m.ts" },
+      });
+      return db;
+    };
+
+    const empty = await createInsightsStore(build([]), { kind: "workspace", workspaceId: WORKSPACE });
+    expect(empty.qualityMetrics.median_fix_cycle_ms).toBeNull();
+
+    const odd = await createInsightsStore(build([300, 100, 200]), { kind: "workspace", workspaceId: WORKSPACE });
+    expect(odd.qualityMetrics.median_fix_cycle_ms).toBe(200);
+
+    const even = await createInsightsStore(build([100, 200, 301, 400]), { kind: "workspace", workspaceId: WORKSPACE });
+    expect(even.qualityMetrics.median_fix_cycle_ms).toBe(251);
+  });
+
+  test("median_fix_cycle_ms boundaries: zero-duration sample, null assessment exclusion, flattened groups", async () => {
+    const db = createMigratedTestD1();
+    seedTenant(db, {
+      workspaceId: WORKSPACE,
+      botId: "bot-med2",
+      targetId: "target-med2",
+      owner: "acme",
+      repo: "med2",
+      repoId: 5302,
+      githubAppId: 9332,
+    });
+    seedReview(db, {
+      id: "r-med2",
+      targetId: "target-med2",
+      botId: "bot-med2",
+      owner: "acme",
+      repo: "med2",
+      prNumber: 1,
+    });
+    seedPublication(db, { id: "pub-med2", botId: "bot-med2", owner: "acme", repo: "med2", prNumber: 1 });
+    const seed = (id: string, mergeClass: string, duration: number | null) => {
+      seedFinding(db, {
+        id,
+        botId: "bot-med2",
+        targetId: "target-med2",
+        owner: "acme",
+        repo: "med2",
+        prNumber: 1,
+        publicationId: "pub-med2",
+        state: "addressed",
+        original: { mergeClass, filePath: "src/m.ts" },
+      });
+      if (duration === null) {
+        db.raw.prepare("UPDATE review_findings SET last_assessed_ms = NULL WHERE id = ?").run(id);
+      } else {
+        db.raw.prepare("UPDATE review_findings SET last_assessed_ms = created_ms + ? WHERE id = ?").run(duration, id);
+      }
+    };
+
+    seed("f-zero", "must-fix", 0);
+    const single = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(single.qualityMetrics.median_fix_cycle_ms).toBe(0);
+
+    seed("f-null-assessed", "must-fix", null);
+    const excluded = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(excluded.qualityMetrics.median_fix_cycle_ms).toBe(0);
+
+    seed("f-must", "must-fix", 100);
+    seed("f-should", "should-fix", 300);
+    seed("f-nit", "nit", 200);
+    const flattened = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(flattened.qualityMetrics.median_fix_cycle_ms).toBe(150);
+  });
+
+  test("hotspot_files counts must-fix findings in total/addressed/open buckets", async () => {
+    const db = createMigratedTestD1();
+    seedTenant(db, {
+      workspaceId: WORKSPACE,
+      botId: "bot-mf",
+      targetId: "target-mf",
+      owner: "acme",
+      repo: "mf",
+      repoId: 5401,
+      githubAppId: 9341,
+    });
+    seedReview(db, { id: "r-mf", targetId: "target-mf", botId: "bot-mf", owner: "acme", repo: "mf", prNumber: 1 });
+    seedPublication(db, { id: "pub-mf", botId: "bot-mf", owner: "acme", repo: "mf", prNumber: 1 });
+    const rows: Array<{ id: string; state: "open" | "addressed" | "dismissed"; mergeClass: string }> = [
+      { id: "f-mf-1", state: "addressed", mergeClass: "must-fix" },
+      { id: "f-mf-2", state: "open", mergeClass: "must-fix" },
+      { id: "f-mf-3", state: "dismissed", mergeClass: "must-fix" },
+      { id: "f-mf-4", state: "open", mergeClass: "should-fix" },
+      { id: "f-mf-5", state: "open", mergeClass: "nit" },
+    ];
+    for (const row of rows) {
+      seedFinding(db, {
+        id: row.id,
+        botId: "bot-mf",
+        targetId: "target-mf",
+        owner: "acme",
+        repo: "mf",
+        prNumber: 1,
+        publicationId: "pub-mf",
+        state: row.state,
+        original: { mergeClass: row.mergeClass, filePath: "src/mf.ts" },
+      });
+    }
+
+    const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
+    expect(insights.qualityMetrics.hotspot_files).toEqual([
+      { repo: "acme/mf", file_path: "src/mf.ts", total: 5, addressed: 1, open: 3, must_fix: 3 },
+    ]);
+  });
+
   test("hotspot_files excludes null/empty/whitespace paths and breaks ties deterministically at 10", async () => {
     const db = createMigratedTestD1();
     seedTenant(db, {
@@ -932,16 +1171,16 @@ describe("createInsightsStore qualityMetrics", () => {
 
     const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
     expect(insights.qualityMetrics.hotspot_files).toEqual([
-      { repo: "acme/hot", file_path: "src/a.ts", total: 3, addressed: 1, open: 2 },
-      { repo: "acme/hot", file_path: "src/b.ts", total: 2, addressed: 1, open: 0 },
-      { repo: "acme/hot", file_path: "src/c.ts", total: 2, addressed: 0, open: 2 },
-      { repo: "acme/hot", file_path: "src/z-0.ts", total: 1, addressed: 0, open: 1 },
-      { repo: "acme/hot", file_path: "src/z-1.ts", total: 1, addressed: 0, open: 1 },
-      { repo: "acme/hot", file_path: "src/z-2.ts", total: 1, addressed: 0, open: 1 },
-      { repo: "acme/hot", file_path: "src/z-3.ts", total: 1, addressed: 0, open: 1 },
-      { repo: "acme/hot", file_path: "src/z-4.ts", total: 1, addressed: 0, open: 1 },
-      { repo: "acme/hot", file_path: "src/z-5.ts", total: 1, addressed: 0, open: 1 },
-      { repo: "acme/hot", file_path: "src/z-6.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/hot", file_path: "src/a.ts", total: 3, addressed: 1, open: 2, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/b.ts", total: 2, addressed: 1, open: 0, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/c.ts", total: 2, addressed: 0, open: 2, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/z-0.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/z-1.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/z-2.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/z-3.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/z-4.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/z-5.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
+      { repo: "acme/hot", file_path: "src/z-6.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
     ]);
   });
 
@@ -988,9 +1227,9 @@ describe("createInsightsStore qualityMetrics", () => {
 
     const insights = await createInsightsStore(db, { kind: "workspace", workspaceId: WORKSPACE });
     expect(insights.qualityMetrics.hotspot_files).toEqual([
-      { repo: "acme/beta", file_path: "src/index.ts", total: 2, addressed: 1, open: 1 },
-      { repo: "acme/alpha", file_path: "src/index.ts", total: 1, addressed: 0, open: 1 },
-      { repo: "acme/gamma", file_path: "src/index.ts", total: 1, addressed: 0, open: 1 },
+      { repo: "acme/beta", file_path: "src/index.ts", total: 2, addressed: 1, open: 1, must_fix: 0 },
+      { repo: "acme/alpha", file_path: "src/index.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
+      { repo: "acme/gamma", file_path: "src/index.ts", total: 1, addressed: 0, open: 1, must_fix: 0 },
     ]);
   });
 

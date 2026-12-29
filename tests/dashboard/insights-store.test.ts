@@ -300,6 +300,10 @@ describe("createInsightsStore", () => {
         open_count: 0,
         addressed_rate: null,
         dismissal_rate: null,
+        first_pass_rate: null,
+        first_pass_reviews: 0,
+        first_pass_passed: 0,
+        median_fix_cycle_ms: null,
         by_merge_class: {
           "must-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
           "should-fix": { total: 0, addressed: 0, dismissed: 0, open: 0 },
@@ -327,6 +331,7 @@ describe("createInsightsStore", () => {
       },
       calibration: {
         reviews_total: 0,
+        capped_reviews: 0,
         scored_reviews: 0,
         legacy_v1_reviews: 0,
         confidence_reviews: 0,
@@ -982,6 +987,7 @@ describe("createInsightsStore", () => {
     const insights = await createInsightsStore(db, FIXTURE_SCOPE);
     expect(insights.calibration).toMatchObject({
       reviews_total: 6,
+      capped_reviews: 0,
       scored_reviews: 2,
       legacy_v1_reviews: 4,
       confidence_reviews: 2,
@@ -1027,5 +1033,36 @@ describe("createInsightsStore", () => {
     });
     expect(insights.calibration.trend).toHaveLength(31);
     expect(insights.calibration.reviews_total).toBe(insights.reviewsTotal);
+  });
+
+  test("calibration.capped_reviews counts only envelope tally.caps arrays with at least one entry", async () => {
+    const db = createMigratedTestD1();
+    const envelope = (tally: unknown) => JSON.stringify({ tally });
+    const cases: Array<{ id: string; envelope: string | null }> = [
+      { id: "cap-array", envelope: envelope({ caps: ["partial-seat-coverage"] }) },
+      { id: "cap-multi", envelope: envelope({ caps: ["quick-depth", "truncated-scopes"] }) },
+      { id: "cap-empty", envelope: envelope({ caps: [] }) },
+      { id: "cap-object", envelope: envelope({ caps: { a: 1 } }) },
+      { id: "cap-string", envelope: envelope({ caps: "quick-depth" }) },
+      { id: "cap-missing", envelope: envelope({ scorePct: 80 }) },
+      { id: "cap-null", envelope: envelope({ caps: null }) },
+    ];
+    cases.forEach((item, index) => {
+      insertReview(db, {
+        id: item.id,
+        owner: "acme",
+        repo: "widgets",
+        pr_number: index + 1,
+        reviewedAt: reviewedAt(1),
+        verdict: "ship it",
+        findings: [],
+        envelope: item.envelope,
+      });
+    });
+
+    const insights = await createInsightsStore(db, FIXTURE_SCOPE);
+    expect(insights.reviewsTotal).toBe(cases.length);
+    expect(insights.calibration.reviews_total).toBe(cases.length);
+    expect(insights.calibration.capped_reviews).toBe(2);
   });
 });

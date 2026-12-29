@@ -3362,8 +3362,10 @@ describe("Gate Card V1.1 placement and legacy V1 identity (contract §5)", () =>
       null,
       { round: 2, headSha: "e7c109b123456789", gateFloor: 80 },
     );
-    expect(body.startsWith("## ✅ Verdict: `ship it` · 94 / 100 · High confidence (87%)")).toBe(true);
-    expect(body).toContain("Round 2 · `e7c109b` · Gate 80 · Confidence 87% (High)");
+    expect(body.startsWith("## ✅ Verdict: `ship it` · 94 / 100")).toBe(true);
+    expect(body).not.toContain("High confidence");
+    expect(body).toContain("Round 2 · `e7c109b` · Gate 80 passed");
+    expect(body).not.toContain("Confidence 87%");
     expect(body).toContain("| 🔴 Must-fix | 🟠 Should-fix | 🟡 May-fix | ⚪ Nit |");
     expect(body).toContain("<details><summary>Score breakdown</summary>");
     expect(body).toContain(`- Review confidence: 87% (High), ${SCORING_V2_CALIBRATION_STATUS} calibration.`);
@@ -3375,6 +3377,51 @@ describe("Gate Card V1.1 placement and legacy V1 identity (contract §5)", () =>
     expect(overviewAt).toBeGreaterThan(detailsClose);
     expect(overviewAt).toBeLessThan(findingsAt);
     expect(body.split("\n").filter((line) => line === "### Findings")).toHaveLength(1);
+  });
+
+  test("Gate Card V1.1 renders the delivery score cap only for the capped score version", () => {
+    const capped: ReviewOutput = {
+      ...v2Output,
+      tally: { ...v2Output.tally!, scorePct: 85, caps: ["partial-seat-coverage"] },
+    };
+    const body = buildReviewBody(capped);
+    expect(body).toContain("- Confidence limits: some seats unfinished.");
+    expect(body).toContain("- Delivery score cap: 85 (see confidence limits).");
+
+    const legacy: ReviewOutput = {
+      ...v2Output,
+      tally: {
+        ...v2Output.tally!,
+        scorePct: 85,
+        caps: ["partial-seat-coverage"],
+        score_version: "scoring-v2.0-beta.2",
+      },
+    };
+    const legacyBody = buildReviewBody(legacy);
+    expect(legacyBody).toContain("- Confidence limits: some seats unfinished.");
+    expect(legacyBody).not.toContain("Delivery score cap");
+
+    const unversioned = buildReviewBody({
+      ...v2Output,
+      tally: { ...v2Output.tally!, scorePct: 85, caps: ["partial-seat-coverage"], score_version: undefined },
+    });
+    expect(unversioned).not.toContain("Delivery score cap");
+  });
+
+  test("Gate Card V1.1 renders the 80 ceiling for an incomplete verdict cap", () => {
+    const capped: ReviewOutput = {
+      ...v2Output,
+      tally: {
+        ...v2Output.tally!,
+        verdict: "incomplete",
+        scorePct: 80,
+        caps: ["incomplete-verdict"],
+        score_version: SCORING_V2_SCORE_VERSION,
+      },
+    };
+    const body = buildReviewBody(capped);
+    expect(body).toContain("<details><summary>Score breakdown</summary>");
+    expect(body).toContain("- Delivery score cap: 80 (see confidence limits).");
   });
 
   test("legacy V1 output with confidence-free tally has no score breakdown and is byte-identical to the renderer", () => {

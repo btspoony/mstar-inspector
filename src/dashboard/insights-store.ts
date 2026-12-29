@@ -87,6 +87,7 @@ export type InsightsCalibrationTrendBucket = {
 
 export type InsightsCalibration = {
   reviews_total: number;
+  capped_reviews: number;
   scored_reviews: number;
   legacy_v1_reviews: number;
   confidence_reviews: number;
@@ -117,13 +118,24 @@ export type QualityMetrics = {
   open_count: number;
   addressed_rate: number | null;
   dismissal_rate: number | null;
+  first_pass_rate: number | null;
+  first_pass_reviews: number;
+  first_pass_passed: number;
+  median_fix_cycle_ms: number | null;
   by_merge_class: Record<"must-fix" | "should-fix" | "may-fix" | "nit", MergeClassCounts>;
   verified_fix_count: number;
   non_fix_dismissal_count: number;
   unverifiable_count: number;
   unverifiable_by_reason: Record<string, number>;
   top_categories: Array<{ category: string; count: number }>;
-  hotspot_files: Array<{ repo: string; file_path: string; total: number; addressed: number; open: number }>;
+  hotspot_files: Array<{
+    repo: string;
+    file_path: string;
+    total: number;
+    addressed: number;
+    open: number;
+    must_fix: number;
+  }>;
   total_credit_micros: number;
   cost_per_addressed_finding_micros: number | null;
   by_bot: Array<{
@@ -246,6 +258,10 @@ function calibrationStatusSql(column: string): string {
   return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.calibration_status') = 'text' AND json_extract(${column}, '$.tally.calibration_status') IN ('beta', 'calibrated') THEN json_extract(${column}, '$.tally.calibration_status') ELSE NULL END`;
 }
 
+function cappedReviewSql(column: string): string {
+  return `CASE WHEN json_valid(${column}) AND json_type(${column}, '$.tally.caps') = 'array' AND json_array_length(json_extract(${column}, '$.tally.caps')) > 0 THEN 1 ELSE 0 END`;
+}
+
 function dimensionScoreSql(column: string, dim: DimensionKey): string {
   return `CASE WHEN json_valid(${column}) AND json_extract(${column}, '$.tally.dimensions.${dim}.applicable') = 1 AND json_type(${column}, '$.tally.dimensions.${dim}.score') = 'integer' AND json_extract(${column}, '$.tally.dimensions.${dim}.score') BETWEEN 0 AND 100 THEN json_extract(${column}, '$.tally.dimensions.${dim}.score') ELSE NULL END`;
 }
@@ -264,10 +280,16 @@ type CalibrationGroupRow = {
   scored_count: number;
   confidence_sum: number;
   confidence_count: number;
+  first_pass_reviews: number;
+  first_pass_passed: number;
+  capped_reviews: number;
 } & Record<`d_${DimensionKey}_sum` | `d_${DimensionKey}_count`, number>;
 
 type CalibrationAccumulator = {
   reviews_total: number;
+  first_pass_reviews: number;
+  first_pass_passed: number;
+  capped_reviews: number;
   scored_reviews: number;
   score_sum: number;
   confidence_reviews: number;
@@ -283,6 +305,9 @@ type CalibrationAccumulator = {
 function emptyCalibrationAccumulator(): CalibrationAccumulator {
   return {
     reviews_total: 0,
+    first_pass_reviews: 0,
+    first_pass_passed: 0,
+    capped_reviews: 0,
     scored_reviews: 0,
     score_sum: 0,
     confidence_reviews: 0,
@@ -304,6 +329,9 @@ function emptyCalibrationAccumulator(): CalibrationAccumulator {
 function accumulateCalibration(acc: CalibrationAccumulator, row: CalibrationGroupRow): void {
   const count = Number(row.count);
   acc.reviews_total += count;
+  acc.first_pass_reviews += Number(row.first_pass_reviews);
+  acc.first_pass_passed += Number(row.first_pass_passed);
+  acc.capped_reviews += Number(row.capped_reviews);
   if (row.confidence_tier === "high") acc.confidence_high += count;
   else if (row.confidence_tier === "medium") acc.confidence_medium += count;
   else if (row.confidence_tier === "low") acc.confidence_low += count;
@@ -403,10 +431,22 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
 
   type DayTrendRow = { day_start: string; reviews: number; findings: number };
   type DistributionRow = { bucket_start: string; severity: string; count: number };
-  type LifecycleRow = { merge_class: string | null; state: string; count: number };
+  type LifecycleRow = {
+    merge_class: string | null;
+    state: string;
+    count: number;
+    addressed_durations: string | null;
+  };
   type RecheckRow = { disposition: string | null; reason: string; count: number };
   type CategoryRow = { category: string; count: number };
-  type HotspotRow = { repo: string; file_path: string; total: number; addressed: number; open: number };
+  type HotspotRow = {
+    repo: string;
+    file_path: string;
+    total: number;
+    addressed: number;
+    open: number;
+    must_fix: number;
+  };
   type TotalCostRow = { total: number };
   type BotRow = {
     bot_id: string;
@@ -431,6 +471,9 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
                 COUNT(${scorePctSql("r.envelope")}) AS scored_count,
                 COALESCE(SUM(${confidencePctSql("r.envelope")}), 0) AS confidence_sum,
                 COUNT(${confidencePctSql("r.envelope")}) AS confidence_count,
+                SUM(CASE WHEN r.round = 1 THEN 1 ELSE 0 END) AS first_pass_reviews,
+                SUM(CASE WHEN r.round = 1 AND r.verdict = 'ship it' THEN 1 ELSE 0 END) AS first_pass_passed,
+                COALESCE(SUM(${cappedReviewSql("r.envelope")}), 0) AS capped_reviews,
                 ${dimensionColumns}
          FROM reviews r
          WHERE ${whereSql}
@@ -490,7 +533,13 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   statements.push(
     db
       .prepare(
-        `SELECT json_extract(rf.original_json,'$.mergeClass') AS merge_class, rf.state AS state, COUNT(*) AS count
+        `SELECT json_extract(rf.original_json,'$.mergeClass') AS merge_class,
+                rf.state AS state,
+                COUNT(*) AS count,
+                json_group_array(
+                  CASE WHEN rf.state = 'addressed' AND rf.last_assessed_ms IS NOT NULL
+                       THEN rf.last_assessed_ms - rf.created_ms END
+                ) AS addressed_durations
          FROM review_findings rf
          WHERE ${rfWindowWhere}
          GROUP BY merge_class, state`,
@@ -523,7 +572,8 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
                 json_extract(rf.original_json,'$.filePath') AS file_path,
                 COUNT(*) AS total,
                 SUM(CASE WHEN rf.state = 'addressed' THEN 1 ELSE 0 END) AS addressed,
-                SUM(CASE WHEN rf.state = 'open' THEN 1 ELSE 0 END) AS open
+                SUM(CASE WHEN rf.state = 'open' THEN 1 ELSE 0 END) AS open,
+                SUM(CASE WHEN json_extract(rf.original_json,'$.mergeClass') = 'must-fix' THEN 1 ELSE 0 END) AS must_fix
          FROM review_findings rf
          WHERE ${rfWindowWhere}
            AND json_extract(rf.original_json,'$.filePath') IS NOT NULL
@@ -720,6 +770,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   const totalsAverages = calibrationAverages(calibrationTotals);
   const calibration: InsightsCalibration = {
     reviews_total: calibrationTotals.reviews_total,
+    capped_reviews: calibrationTotals.capped_reviews,
     scored_reviews: totalsAverages.scored_reviews,
     legacy_v1_reviews: calibrationTotals.reviews_total - totalsAverages.scored_reviews,
     confidence_reviews: totalsAverages.confidence_reviews,
@@ -800,9 +851,15 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
   let addressedCount = 0;
   let dismissedCount = 0;
   let openCount = 0;
+  const addressedDurations: number[] = [];
   for (const row of lifecycleRows) {
     const count = Number(row.count);
     totalFindings += count;
+    if (row.addressed_durations !== null) {
+      for (const duration of JSON.parse(row.addressed_durations) as unknown[]) {
+        if (typeof duration === "number" && Number.isFinite(duration)) addressedDurations.push(duration);
+      }
+    }
     if (row.state === "addressed") addressedCount += count;
     else if (row.state === "dismissed") dismissedCount += count;
     else if (row.state === "open") openCount += count;
@@ -813,6 +870,16 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       else if (row.state === "dismissed") bucket.dismissed += count;
       else if (row.state === "open") bucket.open += count;
     }
+  }
+
+  addressedDurations.sort((a, b) => a - b);
+  let medianFixCycleMs: number | null = null;
+  if (addressedDurations.length > 0) {
+    const mid = Math.floor(addressedDurations.length / 2);
+    medianFixCycleMs =
+      addressedDurations.length % 2 === 1
+        ? addressedDurations[mid]!
+        : roundHalfUp(addressedDurations[mid - 1]! + addressedDurations[mid]!, 2);
   }
 
   let verifiedFixCount = 0;
@@ -855,6 +922,13 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
     open_count: openCount,
     addressed_rate: totalFindings === 0 ? null : addressedCount / totalFindings,
     dismissal_rate: totalFindings === 0 ? null : dismissedCount / totalFindings,
+    first_pass_rate:
+      calibrationTotals.first_pass_reviews === 0
+        ? null
+        : calibrationTotals.first_pass_passed / calibrationTotals.first_pass_reviews,
+    first_pass_reviews: calibrationTotals.first_pass_reviews,
+    first_pass_passed: calibrationTotals.first_pass_passed,
+    median_fix_cycle_ms: medianFixCycleMs,
     by_merge_class,
     verified_fix_count: verifiedFixCount,
     non_fix_dismissal_count: nonFixDismissalCount,
@@ -867,6 +941,7 @@ export async function createInsightsStore(db: InsightsD1, opts: InsightsWindow):
       total: Number(row.total),
       addressed: Number(row.addressed),
       open: Number(row.open),
+      must_fix: Number(row.must_fix ?? 0),
     })),
     total_credit_micros: totalCreditMicros,
     cost_per_addressed_finding_micros:
